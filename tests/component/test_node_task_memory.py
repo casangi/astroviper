@@ -137,11 +137,13 @@ import xarray as xr
 import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging as node_tasks_imaging
 from astroviper.distributed_applications.imaging import image_cube_single_field
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.image_analysis import correcting_beam
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from astroviper.utils.data_tree import release_data_tree
-from astroviper.utils.telescope_layout import read_telescope_layout
 from tests.unit.node_tasks.imaging.cycle_test_utils import cyclic_garbage
 
 ARCSEC = np.pi / (180 * 3600)
@@ -237,7 +239,7 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 PHASES = [
     # the node task's loader and writer (both I/O engines), imported at every
     # call, so the module attributes wrapped here are what it calls
-    ("astroviper.utils.node_task_io", "load_processing_set", 2.5),
+    ("astroviper.node_tasks.load_data", "load_processing_set", 2.5),
     (
         "astroviper.processing_functions.imaging.imaging_setup.imaging_setup",
         "imaging_setup_single_field",
@@ -263,7 +265,7 @@ PHASES = [
         "calculate_plane_statistics",
         3.7,
     ),
-    ("astroviper.utils.io", "write_result_chunk", 2.5),
+    ("astroviper.utils.io.image_store", "write_result_chunk", 2.5),
 ]
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
@@ -1559,8 +1561,8 @@ def find_continuum_cube(directory):
     import zarr
     from xradio.image import make_empty_sky_image
 
-    from astroviper.utils.chunk_io import write_zarr_sharded
-    from astroviper.utils.io import (
+    from astroviper.utils.io.chunk_io import write_zarr_sharded
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )

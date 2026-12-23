@@ -33,6 +33,7 @@ from astroviper.distributed_applications.imaging.find_continuum_first_round impo
 from astroviper.distributed_applications.imaging.image_cube_single_field import (
     DISTRIBUTED_APPLICATION_TIMING_PHASES,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
     accumulate_moments,
     finalize_moments,
@@ -50,10 +51,11 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
 from astroviper.processing_functions.imaging.utils.spectral_windows import (
     window_rest_frequency,
 )
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from astroviper.utils.data_partitioning import COMPUTE_RESOURCES_KEYS
-from astroviper.utils.measurement_set_v2_input import msv2_engine_available
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.utils.io.measurement_set_v2_input import msv2_engine_available
 
 _ENGINE_AVAILABLE, _ENGINE_REASON = msv2_engine_available()
 requires_msv2_engine = pytest.mark.skipif(
@@ -454,7 +456,9 @@ def test_read_only_mappings_image_as_dicts(tmp_path):
     recorded arguments do not follow the caller's dicts."""
     from types import MappingProxyType
 
-    from astroviper.utils.beam_models import read_beam_polynomial_coefficients
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        read_beam_polynomial_coefficients,
+    )
 
     ps_store = _simulate_point_source(tmp_path)
     parallelism = {"frequency": 2}

@@ -14,12 +14,14 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     select_transform_matrix,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = np.array([5.233686, 0.710940])
 STOKES = (1.0, 0.2, 0.1, 0.05)  # I, Q, U, V (Jy)

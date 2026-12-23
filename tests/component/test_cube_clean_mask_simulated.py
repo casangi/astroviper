@@ -22,7 +22,7 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,

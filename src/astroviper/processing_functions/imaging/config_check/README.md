@@ -414,7 +414,7 @@ same predicates rather than keeping independent copies. The standalone
 controller retains its documented acceptance of integral float cycle counts;
 distributed configuration still requires integers.
 
-Output-layout validation uses the shared generic implementation in `utils.io`,
+Output-layout validation uses the shared generic implementation in `utils.io.image_store`,
 which also serves direct writers without introducing an upward layer dependency.
 Before mapping, it checks known image extents and explicit chunks; after mapping,
 it additionally checks task alignment and inferred chunk sizes. FITS direct
@@ -519,7 +519,7 @@ Direct calls without a cache recompute all diagnostics.
 
 After configuration validation, cube and continuum drivers check destination
 existence before opening the input or running metadata preflight. This read-only
-filesystem check lives in `utils.io`, follows XRADIO's actual Zarr naming policy,
+filesystem check lives in `utils.io.image_store`, follows XRADIO's actual Zarr naming policy,
 and checks the cube FITS output directory as supplied. It leaves existing files
 untouched, including when overwrite is enabled. Writers retain their final
 existence checks to catch destinations created after preflight.

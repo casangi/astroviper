@@ -814,7 +814,7 @@ def merge_find_continuum_moment_partials(
         finalize_moments,
         merge_moment_partials_in_tree_order,
     )
-    from astroviper.utils.chunk_io.zarr_chunks import (
+    from astroviper.utils.io.chunk_io.zarr_chunks import (
         read_array_region,
         retry_transient_io,
     )
@@ -928,12 +928,12 @@ def read_primary_beam_plane(
         (:func:`~astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions.primary_beam_masks`).
     counters : dict
         The read counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`.
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`.
     """
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         primary_beam_masks,
     )
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     counters = {}
     plane = read_array_region(
@@ -982,12 +982,12 @@ def read_primary_beam_edge_lines(
         Their boolean limit masks.
     counters : dict
         The read counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`.
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`.
     """
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         primary_beam_masks,
     )
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     path = os.path.join(input_image_store, primary_beam_variable)
     plane = {
@@ -1025,9 +1025,9 @@ def read_moment_maps(maps_store: str) -> tuple[np.ndarray, np.ndarray, dict]:
         channel contributed.
     counters : dict
         The read counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`.
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`.
     """
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     counters = {}
     integral, maximum = (
@@ -1075,7 +1075,7 @@ def write_region_masks(
         pack_plane_masks,
         tile_occupancy,
     )
-    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
     def write():
         group = zarr.open_group(regions_store, mode="w", zarr_format=3)
@@ -1125,7 +1125,7 @@ def write_joint_mask_store(path: str, joint_mask: xr.Dataset) -> dict:
     dict
         ``bytes``: the bytes stored in the chunks.
     """
-    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
     retry_transient_io(
         f"write of {path}",
@@ -1302,7 +1302,7 @@ def _stream_batches(
     import itertools
     from concurrent.futures import ThreadPoolExecutor
 
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     arrays = {role: _open_array(paths[role]) for role in role_tiles}
     cube = arrays["sky"]
@@ -1434,7 +1434,7 @@ def _open_array(path):
     read is retried."""
     import zarr
 
-    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
     return retry_transient_io(
         f"metadata of {path}", lambda: zarr.open_array(path, mode="r")
@@ -1470,7 +1470,7 @@ def _read_region(regions_store, name, n_m, counters):
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         unpack_plane_masks,
     )
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     packed = read_array_region(
         os.path.join(regions_store, name), {}, counters=counters

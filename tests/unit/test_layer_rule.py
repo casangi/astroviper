@@ -14,31 +14,10 @@ them only the functions meant for direct calls, which keep their checks.
 """
 
 import ast
-import collections
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "astroviper"
 LAYERS = ("distributed_applications", "node_tasks", "processing_functions", "utils")
-
-#: The imports of the tree that go up a layer, each inside a function:
-#: (importing file, module imported from). The test accepts them only inside
-#: a function and fails when one of them is gone, so that this list stays exact.
-UPWARD_IMPORTS = [
-    ("utils/io.py", "astroviper.processing_functions.imaging.imaging_conclude.restore"),
-    (
-        "utils/measurement_set_v2_input.py",
-        "astroviper.processing_functions.imaging.config_check",
-    ),
-    (
-        "utils/node_task_io.py",
-        "astroviper.processing_functions.imaging.utils.frequency_mapping",
-    ),
-    (
-        "utils/node_task_io.py",
-        "astroviper.processing_functions.imaging.utils.frequency_mapping",
-    ),
-]
-
 
 #: The stage packages of the imaging stack, whose entry is an imager's method.
 STAGE_PACKAGES = tuple(
@@ -109,8 +88,7 @@ def _in_stage_package(module):
 
 
 def _import_statements():
-    """(file, line, module imported from, top-level package of astroviper reached,
-    whether the statement is inside a function).
+    """(file, line, module imported from, top-level package of astroviper reached).
 
     One entry for each top-level package of astroviper that an import statement
     reaches; ``file`` is relative to src/astroviper.
@@ -119,12 +97,6 @@ def _import_statements():
         file = path.relative_to(SOURCE).as_posix()
         package = ["astroviper", *path.relative_to(SOURCE).parts[:-1]]
         tree = ast.parse(path.read_bytes(), filename=str(path))
-        nested = {
-            id(inner)
-            for outer in ast.walk(tree)
-            if isinstance(outer, ast.FunctionDef | ast.AsyncFunctionDef)
-            for inner in ast.walk(outer)
-        }
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 named = [(alias.name, alias.name) for alias in node.names]
@@ -140,35 +112,25 @@ def _import_statements():
                 if name.startswith("astroviper.")
             }
             for module, target in sorted(reached):
-                yield file, node.lineno, module, target, id(node) in nested
+                yield file, node.lineno, module, target
 
 
 def test_imports_go_down_or_sideways():
     assert all((SOURCE / layer).is_dir() for layer in LAYERS), SOURCE
     upward = [
-        (file, line, module, target, nested)
-        for file, line, module, target, nested in _import_statements()
+        f"{file}:{line} imports from {module} ({target})"
+        for file, line, module, target in _import_statements()
         if file.split("/")[0] in LAYERS
         and target in LAYERS
         and LAYERS.index(target) < LAYERS.index(file.split("/")[0])
     ]
-    found = collections.Counter(
-        (file, module) for file, _, module, _, nested in upward if nested
-    )
-    known = collections.Counter(UPWARD_IMPORTS)
-    new = [
-        f"{file}:{line} imports from {module} ({target})"
-        for file, line, module, target, nested in upward
-        if not nested or (file, module) in found - known
-    ]
-    assert not new, "Imports from a higher layer:\n" + "\n".join(new)
-    assert not known - found, f"No longer in the tree: {sorted(known - found)}"
+    assert not upward, "Imports from a higher layer:\n" + "\n".join(upward)
 
 
 def test_node_tasks_and_applications_reach_the_stages_through_the_imagers():
     found = {
         (file, module)
-        for file, _, module, _, _ in _import_statements()
+        for file, _, module, _ in _import_statements()
         if file.split("/")[0] in ("node_tasks", "distributed_applications")
         and _in_stage_package(module)
     }

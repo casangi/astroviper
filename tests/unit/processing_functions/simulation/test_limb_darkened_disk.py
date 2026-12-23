@@ -13,7 +13,9 @@ from astroviper.processing_functions.simulation import (
 from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
     cpp_kernel_available,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 DIAMETER = 1e-3  # radians

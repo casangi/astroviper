@@ -24,13 +24,13 @@ def make_primary_beam_single_field(
     pattern of the antenna, the square of the absolute value of the voltage
     pattern (``P = |V| ** 2``).  The beam is an antenna beam model of the
     simulator, evaluated per frequency channel with
-    :func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`
+    :func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`
     -- the function whose voltage pattern
-    :func:`~astroviper.processing_functions.simulation.antenna_beams.sample_jones`
+    :func:`~astroviper.processing_functions.antenna_beams.jones_beams.sample_jones`
     applies to simulated visibilities -- so it is zero beyond
     ``max_rad_1GHz / (frequency / 1 GHz)`` when the model has a cut, as CASA's
     ``.pb`` image.  By default it is the textbook obscured Airy pattern
-    (:func:`~astroviper.processing_functions.imaging.primary_beam.airy_disk.airy_disk_response`)
+    (:func:`~astroviper.processing_functions.antenna_beams.airy_disk.airy_disk_response`)
     without a cut, interpolated linearly from a table along one radius with
     spacing :data:`AIRY_TABLE_STEP` in ``r = rho k D / 2`` (within 1e-9 of
     it); ``beam_model`` gives another (the CASA ``PBMath1DAiry``
@@ -81,7 +81,7 @@ def make_primary_beam_single_field(
     beam_model : dict or xarray.Dataset, optional
         Analytic (dict) or beam-polynomial (dataset) antenna beam model, as
         ``beam_models`` of the simulator takes it
-        (:mod:`astroviper.utils.beam_models`), evaluated instead of the Airy
+        (:mod:`astroviper.processing_functions.antenna_beams.beam_models`), evaluated instead of the Airy
         disk (:func:`pack_primary_beam_model`); ``list_dish_diameters``,
         ``list_blockage_diameters`` and ``max_rad_1GHz`` are then not used.
 
@@ -92,7 +92,7 @@ def make_primary_beam_single_field(
 
     See Also
     --------
-    astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response
+    astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response
     astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.make_point_spread_function_single_field
     astroviper.processing_functions.imaging.imaging_conclude.primary_beam_correction.correct_sky_by_primary_beam
     """
@@ -102,7 +102,7 @@ def make_primary_beam_single_field(
     import pandas as pd
     import xarray as xr
 
-    from astroviper.processing_functions.simulation.antenna_beams import (
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         symmetric_beam_response,
     )
     from astroviper.utils.data_group_tools import (
@@ -191,7 +191,7 @@ def _radial_airy_response(packed_model, radius, frequency, ipower):
     ``radius`` (radians), interpolated from a table along one radius."""
     import numpy as np
 
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         SPEED_OF_LIGHT,
         airy_disk_response,
     )
@@ -222,9 +222,9 @@ def pack_primary_beam_model(beam_model, frequency):
     """The packed antenna beam model the primary beam is evaluated with.
 
     The model as
-    :func:`~astroviper.processing_functions.simulation.antenna_beams.evaluate_beam_models`
+    :func:`~astroviper.processing_functions.antenna_beams.jones_beams.evaluate_beam_models`
     gives it to the simulator (a beam polynomial reduced to the row
-    :func:`~astroviper.utils.beam_models.beam_polynomial_coefficient_index`
+    :func:`~astroviper.processing_functions.antenna_beams.beam_models.beam_polynomial_coefficient_index`
     picks at each frequency), packed.
 
     Parameters
@@ -238,7 +238,7 @@ def pack_primary_beam_model(beam_model, frequency):
     -------
     dict
         One element of
-        :func:`~astroviper.processing_functions.simulation.antenna_beams.pack_beam_models`.
+        :func:`~astroviper.processing_functions.antenna_beams.jones_beams.pack_beam_models`.
 
     Raises
     ------
@@ -247,7 +247,7 @@ def pack_primary_beam_model(beam_model, frequency):
     """
     import numpy as np
 
-    from astroviper.processing_functions.simulation.antenna_beams import (
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         evaluate_beam_models,
         pack_beam_models,
     )
@@ -264,11 +264,11 @@ def pack_primary_beam_model(beam_model, frequency):
 
 
 def _checked_primary_beam_model(beam_model):
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        normalize_beam_model,
+    )
     from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_cube_primary_beam,
-    )
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        normalize_beam_model,
     )
 
     check_cube_primary_beam({"beam_model": beam_model})
@@ -277,7 +277,9 @@ def _checked_primary_beam_model(beam_model):
 
 @functools.cache
 def _evla_beam_polynomial_coefficients():
-    from astroviper.utils.beam_models import read_beam_polynomial_coefficients
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        read_beam_polynomial_coefficients,
+    )
 
     return read_beam_polynomial_coefficients("EVLA_")
 
@@ -299,7 +301,7 @@ def resolve_primary_beam_params(primary_beam_params=None):
     primary_beam_params : dict, optional
         ``beam_model`` (an analytic dict or a beam-polynomial dataset, as
         ``beam_models`` of the simulator takes it; alone), or ``telescope``
-        (a key of :data:`astroviper.utils.beam_models.AIRY_DISK_MODELS`,
+        (a key of :data:`astroviper.processing_functions.antenna_beams.beam_models.AIRY_DISK_MODELS`,
         default ``"alma"``, which names ``airy_disk_model(telescope)``, the
         textbook Airy disk without a cut; ``"vla"`` names
         ``read_beam_polynomial_coefficients("EVLA_")``, the EVLA beam
@@ -323,17 +325,19 @@ def resolve_primary_beam_params(primary_beam_params=None):
     TypeError
         For a ``beam_model`` that is not a beam model.
     """
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
     from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_cube_primary_beam,
     )
-    from astroviper.utils.beam_models import airy_disk_model
 
     check_cube_primary_beam(primary_beam_params)
 
     if primary_beam_params is None:
         return {}
     if "beam_model" in primary_beam_params:
-        from astroviper.processing_functions.simulation.antenna_beams import (
+        from astroviper.processing_functions.antenna_beams.jones_beams import (
             normalize_beam_model,
         )
 

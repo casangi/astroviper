@@ -24,10 +24,10 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ZERO_MASK,
 )
-from astroviper.utils.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,

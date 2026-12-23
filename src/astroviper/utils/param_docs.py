@@ -107,8 +107,8 @@ def _target_files():
 
     root = pathlib.Path(__file__).resolve().parents[1]  # src/astroviper
     rel = [
-        "utils/node_task_io.py",
-        "utils/chunk_io/zarr_chunks.py",
+        "node_tasks/load_data.py",
+        "utils/io/chunk_io/zarr_chunks.py",
         "processing_functions/imaging/utils/frequency_mapping.py",
         "distributed_applications/imaging/image_cube_single_field.py",
         "distributed_applications/imaging/feather.py",
@@ -124,7 +124,7 @@ def _target_files():
         "distributed_applications/imaging/image_continuum_single_field.py",
         "node_tasks/imaging/image_cube_single_field.py",
         "node_tasks/imaging/image_continuum_single_field.py",
-        "utils/measurement_set_v2_input.py",
+        "utils/io/measurement_set_v2_input.py",
         "processing_functions/image_analysis/common_beam.py",
         "processing_functions/image_analysis/primary_beam_annulus_statistics.py",
         "processing_functions/image_analysis/make_auto_mask.py",

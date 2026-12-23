@@ -7,7 +7,9 @@ import astropy.units as u
 import numpy as np
 from astropy.time import Time
 
-from astroviper.utils.measurement_set_tools import baseline_antenna_pairs
+from astroviper.processing_functions.simulation.measurement_set_layout import (
+    baseline_antenna_pairs,
+)
 
 # The first GCRS sky offset frame adds its transforms to astropy's global
 # transform graph and resets the graph's caches, which the next transform

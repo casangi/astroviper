@@ -398,15 +398,15 @@ def test_residual_update_leaves_the_model_unchanged(
 def test_imaging_setup_uses_the_primary_beam_params():
     """primary_beam_params reach the primary beam of the setup (the VLA beam here),
     which the transform to Stokes leaves alone, also through image_cube_single_field."""
-    from astroviper.processing_functions.imaging.image_cube_single_field import (
-        image_cube_single_field,
-    )
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        polynomial_beam_response,
-    )
-    from astroviper.utils.beam_models import (
+    from astroviper.processing_functions.antenna_beams.beam_models import (
         EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ,
         read_beam_polynomial_coefficients,
+    )
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        polynomial_beam_response,
+    )
+    from astroviper.processing_functions.imaging.image_cube_single_field import (
+        image_cube_single_field,
     )
 
     image_params = {

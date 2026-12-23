@@ -29,6 +29,7 @@ from astroviper.distributed_applications.imaging.image_cube_single_field import 
     image_cube_single_field,
     read_parameters_file,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
 )
@@ -40,8 +41,9 @@ from astroviper.processing_functions.imaging.utils.imaging_parameter_heuristics 
     UNIFORM_DISK_HALF_POWER_WIDTH,
     image_size_for_field_of_view,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])

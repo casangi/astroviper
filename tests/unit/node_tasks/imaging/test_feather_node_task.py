@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import xarray as xr
 
+import astroviper.node_tasks.load_data as load_data
 import astroviper.processing_functions as pf
-import astroviper.utils.node_task_io as node_task_io
 from astroviper.node_tasks.imaging.feather import feather
 from astroviper.processing_functions.imaging.config_check import param_check_feather
 
@@ -36,7 +36,7 @@ def _input_params(**changes):
 )
 def test_invalid_configuration_precedes_loading(monkeypatch, changes, error):
     monkeypatch.setattr(
-        node_task_io, "load_image", lambda *args: pytest.fail("loaded image")
+        load_data, "load_image", lambda *args: pytest.fail("loaded image")
     )
     with pytest.raises(error):
         feather(_input_params(**changes))
@@ -61,8 +61,8 @@ def test_checked_configuration_is_not_checked_again(monkeypatch):
 
     monkeypatch.setattr(param_check_feather, "check_feather_combination", checked_again)
     monkeypatch.setattr(param_check_feather, "check_feather_output", checked_again)
-    monkeypatch.setattr(node_task_io, "check_io_engine", checked_again)
-    monkeypatch.setattr(node_task_io, "load_image", lambda *args: image)
+    monkeypatch.setattr(load_data, "check_io_engine", checked_again)
+    monkeypatch.setattr(load_data, "load_image", lambda *args: image)
     monkeypatch.setattr(pf.imaging, "feather_core", feather_core)
     with pytest.raises(Called):
         feather(_input_params(sdfactor="1", input_checked=True))

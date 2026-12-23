@@ -160,7 +160,7 @@ def simulate_processing_set(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -169,7 +169,7 @@ def simulate_processing_set(
     beam_models : list
         Antenna beam models: analytic dicts, aperture (Zernike) coefficient
         datasets, beam polynomial datasets or Jones image datasets
-        (see ``astroviper.utils.beam_models``).
+        (see ``astroviper.processing_functions.antenna_beams.beam_models``).
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``beam_models`` for each antenna.
     beam_params : dict, optional
@@ -287,7 +287,9 @@ def simulate_processing_set(
     from astroviper.processing_functions.simulation.simulate_processing_set import (
         simulate_processing_set as simulate_processing_set_pf,
     )
-    from astroviper.utils.measurement_set_tools import write_visibility_chunk_to_disk
+    from astroviper.utils.io.measurement_set_v4 import (
+        write_visibility_chunk_to_disk,
+    )
 
     task_start = _time.time()
     time_chunk = np.asarray(task_coords["time"]["data"])
@@ -319,7 +321,7 @@ def simulate_processing_set(
         )
     model_image = None
     if sky_model_image is not None:
-        from astroviper.utils.node_task_io import load_image
+        from astroviper.node_tasks.load_data import load_image
 
         model_image = load_image(io_engine, sky_model_image).load()
     phase_center_chunk = _slice_time_axis(phase_center_ra_dec, 0, time_slice)
@@ -377,7 +379,7 @@ def simulate_processing_set(
     if (frequency_slice.start or 0) == 0:
         variables.append("UVW")
     if io_engine == "chunk":
-        from astroviper.utils import chunk_io
+        from astroviper.utils.io import chunk_io
 
         chunk_io.write_zarr(
             ms_path,

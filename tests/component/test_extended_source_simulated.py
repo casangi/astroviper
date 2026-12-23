@@ -63,7 +63,7 @@ the image, sigma, is 1.27e-4 Jy by the weights).
 Coral records its iteration history (``record_iteration_history``), Hogbom
 only without the mask, so that its summary figures are drawn both with and
 without it. With ``SAVE_PLOTS`` set (``1``, ``true``, ``yes`` or ``on``)
-every test writes its summary figure (:mod:`astroviper.utils.report_plots`)
+every test writes its summary figure (:mod:`astroviper.distributed_applications.reports.report_plots`)
 to ``PLOT_DIR`` (default ``plots``).
 
 Every upper limit is above, and every lower limit below, the values of nine
@@ -94,6 +94,16 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.distributed_applications.reports.report_plots import (
+    plot_plane_deconvolution_summary,
+    plot_signed_images,
+    plot_visibility_comparison,
+)
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+    symmetric_beam_response,
+)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     clean_beam_kernel_ft,
     convolve_with_clean_beam,
@@ -105,17 +115,9 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_STOP_DESCRIPTIONS,
     MODEL_UPDATE_THRESHOLD_PER_CYCLE,
 )
-from astroviper.processing_functions.simulation.antenna_beams import (
-    pack_beam_models,
-    symmetric_beam_response,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.report_plots import (
-    plot_plane_deconvolution_summary,
-    plot_signed_images,
-    plot_visibility_comparison,
-)
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])

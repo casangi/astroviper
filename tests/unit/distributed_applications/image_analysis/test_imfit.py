@@ -12,7 +12,7 @@ from astropy.coordinates import Angle
 
 from astroviper.distributed_applications.image_analysis.imfit import imfit
 from astroviper.distributed_applications.model.component_models import make_gauss2d
-from astroviper.utils._gaussian_math import FWHM2SIG
+from astroviper.processing_functions.image_analysis.gaussian_math import FWHM2SIG
 
 # ---------------------------------------------------------------------------
 # Synthetic xradio-style Dataset builder

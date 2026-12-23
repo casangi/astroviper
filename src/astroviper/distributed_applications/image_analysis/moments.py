@@ -8,12 +8,12 @@ set of moment maps.  It follows the same approach as
 1. create the empty output image on disk (coordinates with the moment axis
    collapsed to size 1, plus the per-moment data groups),
 2. pre-allocate the ``SKY_MOMENT_*`` data variables on disk with
-   :func:`astroviper.utils.io.create_empty_data_variables_on_disk`,
+   :func:`astroviper.utils.io.image_store.create_empty_data_variables_on_disk`,
 3. map the per-chunk node task
    :func:`astroviper.node_tasks.image_analysis.moments`, which loads only its
    own chunk of the sky (and optional mask) variables and writes its own
    slice of every moment map in parallel via
-   :func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.
+   :func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.
 
 The moment axis itself is never parallelized here (every moment needs the
 full axis), so the graph is chunked along another axis: ``frequency`` by
@@ -355,7 +355,7 @@ def moments(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -457,7 +457,7 @@ def moments(
         get_compute_resources,
         get_thread_info,
     )
-    from astroviper.utils.io import (
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )
@@ -849,8 +849,8 @@ def moments(
     if output_image_format == "fits":
         import shutil
 
-        from astroviper.utils.chunk_io import write_fits_image
-        from astroviper.utils.node_task_io import open_image
+        from astroviper.node_tasks.load_data import open_image
+        from astroviper.utils.io.chunk_io import write_fits_image
 
         if os.path.lexists(fits_store):
             shutil.rmtree(fits_store)
@@ -924,7 +924,7 @@ def moments(
         from astroviper.distributed_applications.image_analysis.moments_report import (
             moments_report,
         )
-        from astroviper.utils.report import make_report
+        from astroviper.distributed_applications.reports.report import make_report
 
         return_dict["report"] = make_report(moments_report, return_dict, report=report)
     return return_dict

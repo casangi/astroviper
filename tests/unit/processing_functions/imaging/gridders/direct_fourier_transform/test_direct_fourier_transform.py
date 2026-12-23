@@ -24,6 +24,10 @@ from xradio.image import make_empty_sky_image
 from xradio.measurement_set import load_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     LINEAR_CORR_TO_STOKES,
 )
@@ -57,13 +61,13 @@ from astroviper.processing_functions.imaging.residual_update.make_visibility_mod
     make_visibility_model_single_field,
 )
 from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid_size
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 DFT = "direct_fourier_transform"
 # the exponential of a semicircle of support 7 with linear lookup in a table of 300

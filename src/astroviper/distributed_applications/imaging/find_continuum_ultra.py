@@ -544,10 +544,12 @@ def find_continuum_ultra(
     if report is not None:
         # The module, not its make_report: that name would be local to this
         # whole function.
-        import astroviper.utils.report
+        import astroviper.distributed_applications.reports.report
 
-        return_dict["report"] = astroviper.utils.report.make_report(
-            make_report, return_dict, report=report
+        return_dict["report"] = (
+            astroviper.distributed_applications.reports.report.make_report(
+                make_report, return_dict, report=report
+            )
         )
     return return_dict
 
@@ -558,7 +560,7 @@ def make_report(return_dict: dict, report: str = "html") -> str | None:
     """Make the report of a ``find_continuum_ultra`` run from its return dict.
 
     A run given ``report`` makes its report with this function at its end,
-    through :func:`astroviper.utils.report.make_report`, which logs a
+    through :func:`astroviper.distributed_applications.reports.report.make_report`, which logs a
     failure and keeps the results. Called after the run, it makes the report
     of a run made without ``report``, again in another format, or after a
     report failed, also in another session from a return dict saved with

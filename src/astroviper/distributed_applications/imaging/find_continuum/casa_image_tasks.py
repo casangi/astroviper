@@ -40,7 +40,7 @@ from astroviper.processing_functions.imaging.find_continuum import (
     image_statistics,
     lattice_expression_names,
 )
-from astroviper.utils.chunk_io import read_array_region
+from astroviper.utils.io.chunk_io import read_array_region
 
 # The CASA version whose findContinuum behaviour is reproduced.
 casaVersion = "6.7.6"
@@ -81,7 +81,7 @@ def cube_session(cubes, reduce):
     ------
     _Session
         The session; its ``counters`` accumulate the counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`
         over the direct reads of the registered cubes.
     """
     global _session

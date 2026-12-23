@@ -10,9 +10,11 @@ from astropy.coordinates import SkyCoord
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
@@ -351,8 +353,8 @@ def _beam_store(tmp_path, output_image_format, psf_beams, restoring_beam):
     them; returns the store and its kept variables."""
     from xradio.image import make_empty_sky_image
 
-    from astroviper.utils.chunk_io import create_empty_fits_images, write_fits
-    from astroviper.utils.io import (
+    from astroviper.utils.io.chunk_io import create_empty_fits_images, write_fits
+    from astroviper.utils.io.image_store import (
         imaging_data_variables_and_dims_double_precision,
         write_zarr_image_store,
     )
@@ -412,7 +414,7 @@ def _restoring_beam_section(
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_restoring_beam,
     )
-    from astroviper.utils.report import Report
+    from astroviper.distributed_applications.reports.report import Report
 
     path = str(tmp_path / "section.html")
     with Report("restoring beam", "html", path) as document:
@@ -519,7 +521,7 @@ def test_restoring_beam_section_of_fits_output_without_the_kept_variables(tmp_pa
 def test_restoring_beam_section_of_fits_output_with_filled_rows(tmp_path):
     """Once the run has filled the BEAMS rows of a channel without a fit, the
     report knows the channel from the planes the fill returned."""
-    from astroviper.utils.chunk_io.fits_blocks import (
+    from astroviper.utils.io.chunk_io.fits_blocks import (
         fill_fits_beams_without_fit,
     )
 
@@ -655,7 +657,7 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(
     report."""
     import html
 
-    from astroviper.utils.report import captured
+    from astroviper.distributed_applications.reports.report import captured
 
     keep = ["sky_residual", "sky_model", "point_spread_function", "primary_beam"]
     image_params = {
@@ -783,7 +785,7 @@ def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
     """A known sky store: ``flux`` Jy in the centre pixel of an ``n x n`` grid."""
     from xradio.image import make_empty_sky_image
 
-    from astroviper.utils.io import write_zarr_image_store
+    from astroviper.utils.io.image_store import write_zarr_image_store
 
     known = make_empty_sky_image(
         phase_center=PC,
@@ -816,7 +818,7 @@ def _known_sky_section(
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_known_sky,
     )
-    from astroviper.utils.io import write_zarr_image_store
+    from astroviper.utils.io.image_store import write_zarr_image_store
 
     img_xds = make_empty_sky_image(
         phase_center=PC,

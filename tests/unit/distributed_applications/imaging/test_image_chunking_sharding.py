@@ -6,7 +6,7 @@ chunking is sized with."""
 
 import pytest
 
-from astroviper.utils.io import validate_image_chunking_and_sharding
+from astroviper.utils.io.image_store import validate_image_chunking_and_sharding
 
 SHAPE = {"time": 1, "frequency": 8, "polarization": 1, "l": 16, "m": 16}
 

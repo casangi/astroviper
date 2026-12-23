@@ -416,9 +416,12 @@ def test_bad_polarization_dimensions_fail_before_io(
         raise AssertionError("Invalid polarization dimensions must fail before I/O")
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_io)
-    monkeypatch.setattr("astroviper.utils.io.write_zarr_image_store", forbidden_io)
     monkeypatch.setattr(
-        "astroviper.utils.io.create_empty_data_variables_on_disk", forbidden_io
+        "astroviper.utils.io.image_store.write_zarr_image_store", forbidden_io
+    )
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.create_empty_data_variables_on_disk",
+        forbidden_io,
     )
     with pytest.raises(
         ValueError, match="polarization_coords DataArray must have dimensions"
@@ -522,9 +525,12 @@ def test_invalid_clean_boxes_fail_before_io(
         raise AssertionError("Invalid clean_box must fail before I/O")
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_io)
-    monkeypatch.setattr("astroviper.utils.io.write_zarr_image_store", forbidden_io)
     monkeypatch.setattr(
-        "astroviper.utils.io.create_empty_data_variables_on_disk", forbidden_io
+        "astroviper.utils.io.image_store.write_zarr_image_store", forbidden_io
+    )
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.create_empty_data_variables_on_disk",
+        forbidden_io,
     )
     with pytest.raises(ValueError, match="clean_box"):
         driver(str(tmp_path / "never-opened.ps.zarr"), str(output), **config)
@@ -569,9 +575,12 @@ def test_missing_briggs_robust_fails_before_io(
         raise AssertionError("Missing robust must fail before input reads or writes")
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_io)
-    monkeypatch.setattr("astroviper.utils.io.write_zarr_image_store", forbidden_io)
     monkeypatch.setattr(
-        "astroviper.utils.io.create_empty_data_variables_on_disk", forbidden_io
+        "astroviper.utils.io.image_store.write_zarr_image_store", forbidden_io
+    )
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.create_empty_data_variables_on_disk",
+        forbidden_io,
     )
     with pytest.raises(KeyError, match="robust"):
         driver(str(tmp_path / "never-opened.ps.zarr"), str(output), **config)

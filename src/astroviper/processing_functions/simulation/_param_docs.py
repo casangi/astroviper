@@ -100,7 +100,7 @@ SIMULATION_PARAM_DOCS = {
     "ms_v2_path": (
         "Additionally write the simulated MSv4 as a CASA Measurement Set v2 at\n"
         "this path via the optional `arcae <https://github.com/ska-sa/arcae>`_\n"
-        "backend (``utils.measurement_set_v2.write_measurement_set_v2``).\n"
+        "backend (``utils.io.measurement_set_v2.write_measurement_set_v2``).\n"
         "Default ``None`` (no MSv2 output)."
     ),
     "phase_center_ra_dec": (
@@ -109,7 +109,7 @@ SIMULATION_PARAM_DOCS = {
     "beam_models": (
         "Antenna beam models: analytic dicts, aperture (Zernike) coefficient\n"
         "datasets, beam polynomial datasets or Jones image datasets\n"
-        "(see ``astroviper.utils.beam_models``)."
+        "(see ``astroviper.processing_functions.antenna_beams.beam_models``)."
     ),
     "beam_model_map": "Index into ``beam_models`` for each antenna.",
     "beam_params": (

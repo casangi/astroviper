@@ -226,7 +226,7 @@ def primary_beam_radius(
     The beam is the one the imager makes for ``primary_beam_params``
     (:func:`~astroviper.processing_functions.imaging.primary_beam.make_primary_beam.resolve_primary_beam_params`
     and the power pattern of
-    :func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`,
+    :func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`,
     zero beyond ``max_rad_1GHz / (frequency / 1 GHz)``, if any), and the radius is the
     first crossing of the main lobe, found on a scan out to ``1.5 lambda / D``
     for an Airy disk (else to just past ``max_rad_1GHz / (frequency / 1 GHz)``)
@@ -242,7 +242,7 @@ def primary_beam_radius(
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
         ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
@@ -259,7 +259,7 @@ def primary_beam_radius(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
@@ -288,12 +288,12 @@ def primary_beam_radius(
     """
     from scipy.optimize import brentq
 
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        symmetric_beam_response,
+    )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
         pack_primary_beam_model,
         resolve_primary_beam_params,
-    )
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        symmetric_beam_response,
     )
 
     if not input_checked:
@@ -351,7 +351,7 @@ def field_of_view(
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
         ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
@@ -368,7 +368,7 @@ def field_of_view(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such

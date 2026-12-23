@@ -86,7 +86,7 @@ so a configuration or an input that a check refuses leaves no image behind.
    measurement sets that are read must name the same variables: the node tasks'
    chunk reader gets one data group for all of them (`get_data_group_of_tasks`).
 4. **Output creation**, the first write.
-   `astroviper.utils.io.write_zarr_image_store(...)` (XRADIO's
+   `astroviper.utils.io.image_store.write_zarr_image_store(...)` (XRADIO's
    `write_image(..., out_format="zarr")`: creates the image store with
    correct coords/dims and returns its path, which newer XRADIO versions give
    the `.img.zarr` extension; every later step uses that path), then
@@ -103,7 +103,7 @@ so a configuration or an input that a check refuses leaves no image behind.
 6. **Finish.** The beams of the planes without a fit, `release_data_tree`
    (the processing set), `zarr.consolidate_metadata`, the timing summaries,
    `return_dict["report_arguments"]` and, with `report`, the report
-   (`utils.report.make_report`).
+   (`distributed_applications.reports.report.make_report`).
 
 
 ### 12.2 Node task — `node_tasks/imaging/image_cube_single_field.py`
@@ -114,7 +114,7 @@ it checks its configuration (`check_config`) unless `input_checked`.
 1. Build the empty per-chunk `img_xds` (correlation pol labels derived from
    `instrument_polarization_basis`).
 2. Get data: use `input_data` if the loading layer pre-loaded it, else
-   `astroviper.utils.node_task_io.load_processing_set(io_engine, ...)` (eager)
+   `astroviper.node_tasks.load_data.load_processing_set(io_engine, ...)` (eager)
    for this chunk's `data_selection`: the chunk engine or XRADIO's loader
    reads a processing set, and `load_processing_set_msv2` reads the task's
    `lazy_input_data` of a Measurement Set v2.
@@ -128,9 +128,9 @@ it checks its configuration (`check_config`) unless `input_checked`.
    cubes (AGENTS.md §3 full-dimensionality rule).
 4. Write every finished on-disk frequency chunk (`image_chunking["frequency"]`
    channels; by default the whole task) as soon as its channels are imaged, via
-   `astroviper.utils.io.write_result_chunk(...)`
+   `astroviper.utils.io.image_store.write_result_chunk(...)`
    (`write_result_chunk_to_disk_using_zarr` for `io_engine="xradio"`, the
-   chunk, sharded or FITS writer of `utils/chunk_io` for `"chunk"`), taking
+   chunk, sharded or FITS writer of `utils/io/chunk_io` for `"chunk"`), taking
    its plane statistics first. At
    most one chunk is held next to the channel being imaged, and a one-channel
    chunk is written without any copy. `image_sharding` (a `{dimension: size}`
@@ -187,7 +187,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   residual image (the gridder's `uv_to_image`), in the correlation basis,
   and turn the image back to Stokes (`transform_polarization_basis`).
 - **Masks and checks**, in `imaging_cycle`: after the first residual update
-  `install_clean_mask` (`astroviper.utils.clean_mask`) puts `clean_mask` on
+  `install_clean_mask` (`astroviper.processing_functions.imaging.utils.clean_mask`) puts `clean_mask` on
   the residual; with `auto_mask_params` the imager's `auto_mask` makes the
   automatic mask; `check_model_products` checks the products the model
   update reads.
@@ -346,7 +346,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
     residual (FFT convolution, clean beam built from the residual group's
     `beam_fit_params_point_spread_function`).
 
-### 12.5 Imaging I/O conventions — `utils/io.py`
+### 12.5 Imaging I/O conventions — `utils/io/image_store.py`
 - `imaging_data_variables_and_dims_double_precision` /
   `..._single_precision` map each logical role → `{"dims", "dtype", "name"}`.
   This is the single source of truth for image variable names, dims, and dtypes.

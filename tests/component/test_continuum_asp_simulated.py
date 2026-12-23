@@ -41,12 +41,16 @@ from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_continuum_single_field
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    celestial_coord_to_sin_pixel,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_STOP_DESCRIPTIONS,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import celestial_coord_to_sin_pixel
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 POINT = SkyCoord(ra="19h59m50.51793355s", dec="+40d48m11.3694551s", frame="fk5")

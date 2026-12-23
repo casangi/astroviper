@@ -6,7 +6,7 @@ import xarray as xr
 from scipy.interpolate import interpn
 from scipy.ndimage import label
 
-from astroviper.utils._gaussian_math import SIG2FWHM
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,

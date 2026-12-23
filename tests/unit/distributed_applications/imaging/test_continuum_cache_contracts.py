@@ -14,7 +14,7 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
     _load_wideband_primary_beam_in_place,
     _write_wideband_primary_beam_in_place,
 )
-from astroviper.utils.continuum_cache import remove_cache_group
+from astroviper.utils.io.continuum_cache import remove_cache_group
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])

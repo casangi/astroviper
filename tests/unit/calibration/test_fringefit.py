@@ -25,8 +25,12 @@ def search(tmp_path_factory):
     from astroviper.distributed_applications.simulation import (
         simulate_processing_set,
     )
-    from astroviper.utils.beam_models import airy_disk_model
-    from astroviper.utils.telescope_layout import read_telescope_layout
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
 
     store = str(tmp_path_factory.mktemp("fringe") / "fringe.ps.zarr")
     phase_center = np.array([4.267, np.deg2rad(-23.0)])

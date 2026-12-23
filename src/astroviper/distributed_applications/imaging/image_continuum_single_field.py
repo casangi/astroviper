@@ -21,7 +21,7 @@ from astroviper.distributed_applications.imaging.continuum_timing import (
 from astroviper.node_tasks.imaging.image_continuum_single_field import (
     prepare_continuum_result_for_transfer,
 )
-from astroviper.utils.continuum_cache import (
+from astroviper.utils.io.continuum_cache import (
     CONTINUUM_WEIGHT_CACHE_GROUP,
     CONTINUUM_WEIGHT_CACHE_VARIABLE,
     WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
@@ -544,8 +544,8 @@ def _write_continuum_fits(
 
     import xarray as xr
 
-    from astroviper.utils.chunk_io import write_fits_image
-    from astroviper.utils.io import (
+    from astroviper.utils.io.chunk_io import write_fits_image
+    from astroviper.utils.io.image_store import (
         beam_params_dims,
         full_dims_lm,
         imaging_data_variables_and_dims_double_precision,
@@ -622,7 +622,9 @@ def _continuum_image_for_disk(img_xds, image_data_variables_keep):
     """
     import copy
 
-    from astroviper.utils.io import imaging_data_variables_and_dims_double_precision
+    from astroviper.utils.io.image_store import (
+        imaging_data_variables_and_dims_double_precision,
+    )
 
     registry = imaging_data_variables_and_dims_double_precision
     requested_names = {registry[key]["name"] for key in image_data_variables_keep}
@@ -2573,7 +2575,7 @@ def image_continuum_single_field(
     io_engine : {"chunk", "xradio"}
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -2920,7 +2922,7 @@ def image_continuum_single_field(
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
         the bool plane loaded from it
-        (:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
@@ -3208,7 +3210,7 @@ def image_continuum_single_field(
 
         check_config(locals(), mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
 
-    from astroviper.utils.io import check_image_output_destination
+    from astroviper.utils.io.image_store import check_image_output_destination
 
     check_image_output_destination(image_store, overwrite=overwrite)
     # With FITS output the run works in a Zarr store that the FITS files of
@@ -3229,6 +3231,7 @@ def image_continuum_single_field(
     from astroviper.distributed_applications.imaging.driver_steps import (
         check_task_inputs,
         get_data_group_of_tasks,
+        load_clean_mask,
         log_driver_timing,
         make_empty_image_xds,
         make_frequency_parallel_coords,
@@ -3245,10 +3248,9 @@ def image_continuum_single_field(
         correlation_selection,
         correlations_for_stokes,
     )
-    from astroviper.utils.clean_mask import load_clean_mask
     from astroviper.utils.data_partitioning import get_compute_resources
-    from astroviper.utils.io import write_zarr_image_store
-    from astroviper.utils.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.io.image_store import write_zarr_image_store
+    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
 
     if compressor is None:
         compressor = BloscCodec(cname="lz4", clevel=5)

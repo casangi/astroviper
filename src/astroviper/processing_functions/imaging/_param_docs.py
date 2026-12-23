@@ -798,7 +798,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "The primary beam of the imager, the power pattern that gives the clean\n"
         'mask and the primary beam correction: ``telescope`` (``"alma"``,\n'
         '``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the\n'
-        "diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no\n"
+        "diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no\n"
         'cut; ``"vla"``, the EVLA beam polynomial of CASA\'s ``PBMath1DEVLA``,\n'
         "with the coefficients CASA picks for each channel (of its two 10052 MHz\n"
         "rows, the first), at the exact radius and zero beyond 58 arcmin at\n"
@@ -815,7 +815,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square\n'
         "of the voltage pattern the simulator applies for the model, computed by\n"
         "the same function\n"
-        "(:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);\n"
+        "(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);\n"
         'an Airy disk (``func="airy"``) the imager interpolates from a radial\n'
         "table, within 1e-9 of it.\n"
         "The CASA variants, to compare with the ``.pb`` of ``tclean``, are such\n"
@@ -1158,14 +1158,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "io_engine": (
         'I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk\n'
         "blobs (and FITS data blocks) directly by byte offset\n"
-        '(:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO\'s\n'
+        '(:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO\'s\n'
         "loaders and xarray and writes with zarr-python. A Measurement Set v2\n"
         "and CASA or FITS images are read through XRADIO by both. Default\n"
         '``"chunk"``.'
     ),
     "open_metadata.io_engine": (
         "I/O engine of an on-disk image, passed to\n"
-        ":func:`~astroviper.utils.node_task_io.open_image`; not used for an\n"
+        ":func:`~astroviper.node_tasks.load_data.open_image`; not used for an\n"
         "in-memory ``image``."
     ),
     "processing_function_threads": (
@@ -1336,7 +1336,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:\n'
         "the path of a NumPy ``.npy`` file for the distributed applications and\n"
         "the bool plane loaded from it\n"
-        "(:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values\n"
+        "(:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values\n"
         "greater than 0.5) for the layers below. It selects the pixels of every\n"
         "residual plane that the model update cleans: in cube imaging in place\n"
         "of the primary-beam mask of ``primary_beam_limit``, in continuum\n"

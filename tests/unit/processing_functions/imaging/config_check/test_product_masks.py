@@ -15,7 +15,7 @@ from astroviper.processing_functions.imaging.model_update.model_update import (
     model_update_continuum_single_field,
     model_update_cube_single_field,
 )
-from astroviper.utils.clean_mask import install_clean_mask
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
 
 
 def image_with_mask(mode, value, dtype=np.float64):

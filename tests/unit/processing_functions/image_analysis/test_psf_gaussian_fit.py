@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
     _max_sidelobe_after_gaussian_subtraction,
     extract_main_lobe,
@@ -10,7 +11,6 @@ from astroviper.processing_functions.image_analysis.point_spread_function_gaussi
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
     point_spread_function_gaussian_fit as psf_gaussian_fit,
 )
-from astroviper.utils._gaussian_math import SIG2FWHM
 
 
 def create_test_xds(shape=(1, 1, 1, 51, 51), rm_coord=None):

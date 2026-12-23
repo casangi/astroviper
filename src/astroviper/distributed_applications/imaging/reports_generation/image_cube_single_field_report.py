@@ -78,12 +78,12 @@ def image_cube_single_field_report(
     """Make the report of an ``image_cube_single_field`` run.
 
     The run section gives the parameters of the call
-    (:func:`~astroviper.utils.report.add_parameters_section`, with the image
+    (:func:`~astroviper.distributed_applications.reports.report.add_parameters_section`, with the image
     grid, the imaging transform, the w term and the uv grid worked out from
     them) and the kernels that ran
-    (:func:`~astroviper.utils.report.add_kernels_section`). The processing
+    (:func:`~astroviper.distributed_applications.reports.report.add_kernels_section`). The processing
     section is the one of every distributed application
-    (:func:`~astroviper.utils.report.add_processing_section`), its node task
+    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`), its node task
     timing and phase times grouped by the phases of the imaging node task
     (``IMAGING_TIMING_PHASES``, its gridding steps named as the direct
     Fourier transform's for ``gridder="direct_fourier_transform"``). The
@@ -138,7 +138,7 @@ def image_cube_single_field_report(
         FITS output: which planes ``(frequency, polarization)`` of the file of
         each image variable had no beam fit before the run filled its
         ``BEAMS`` rows, as
-        :func:`~astroviper.utils.chunk_io.fill_fits_beams_without_fit`
+        :func:`~astroviper.utils.io.chunk_io.fill_fits_beams_without_fit`
         returns them. ``None`` (default) takes the rows as they are.
     parameters : dict, optional
         The arguments of the ``image_cube_single_field`` call; ``None``
@@ -147,7 +147,7 @@ def image_cube_single_field_report(
     kernels : str, dict or None, optional
         The ``kernels`` value the run's tasks were given (with the trace a
         run with a report adds, see
-        :func:`~astroviper.utils.report.report_kernels`); ``None`` (default)
+        :func:`~astroviper.distributed_applications.reports.report.report_kernels`); ``None`` (default)
         takes ``parameters["kernels"]``.
     parameter_defaults : dict, optional
         ``{name: default}`` of ``image_cube_single_field``'s signature: the
@@ -188,7 +188,7 @@ def image_cube_single_field_report(
     from astroviper.distributed_applications.imaging.image_cube_single_field import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
-    from astroviper.utils.report import (
+    from astroviper.distributed_applications.reports.report import (
         Report,
         add_kernels_section,
         add_parameters_section,
@@ -318,9 +318,9 @@ def _add_input(document, parameters):
     from astropy.coordinates import SkyCoord
     from xradio.measurement_set import open_processing_set
 
+    from astroviper.distributed_applications.reports.report import add_tree
     from astroviper.utils.data_tree import release_data_tree
-    from astroviper.utils.measurement_set_v2 import is_measurement_set_v2
-    from astroviper.utils.report import add_tree
+    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
 
     document.subsection("Input")
     if parameters is None:
@@ -478,7 +478,11 @@ def _add_output_image(document, image_store, output_image_format, available):
     import pandas as pd
     import xradio.image
 
-    from astroviper.utils.report import add_dataset_tables, add_schema_check, add_tree
+    from astroviper.distributed_applications.reports.report import (
+        add_dataset_tables,
+        add_schema_check,
+        add_tree,
+    )
 
     document.section("Output image dataset")
     document.text(
@@ -680,7 +684,9 @@ def _open_variable(image_store, output_image_format, key, planes_without_fit=Non
 def _add_point_spread_function(
     document, image_store, output_image_format, available, planes_without_fit=None
 ):
-    from astroviper.utils.report_plots import plot_point_spread_function_cross_sections
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_point_spread_function_cross_sections,
+    )
 
     document.subsection("Point spread function")
     if "point_spread_function" not in available:
@@ -817,7 +823,7 @@ def _open_beam_fit_params(
         return _open_variable(image_store, output_image_format, key)[key.upper()]
     from astropy.io import fits
 
-    from astroviper.utils.chunk_io.fits_blocks import (
+    from astroviper.utils.io.chunk_io.fits_blocks import (
         RESTORED_VARIABLES,
         beams_table_variable,
     )
@@ -858,11 +864,13 @@ def _add_restoring_beam(
 ):
     import pandas as pd
 
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_restoring_beam_axes,
+    )
     from astroviper.processing_functions.image_analysis.common_beam import (
         correcting_covariance,
         growth_factor,
     )
-    from astroviper.utils.report_plots import plot_restoring_beam_axes
 
     document.subsection("Restoring beam")
     restored_beam = _open_beam_fit_params(
@@ -976,7 +984,7 @@ def _moment_input(image_store, output_image_format, key):
     of ``moments`` for the image variable ``key``."""
     if output_image_format == "fits":
         return os.path.join(image_store, key.upper() + ".fits"), "base", "sky"
-    from astroviper.utils.io import imaging_data_variable_data_group_roles
+    from astroviper.utils.io.image_store import imaging_data_variable_data_group_roles
 
     group, role = imaging_data_variable_data_group_roles[key]
     return image_store, group, role
@@ -988,7 +996,9 @@ def _add_moment_maximum(
     import xarray as xr
 
     from astroviper.distributed_applications.image_analysis.moments import moments
-    from astroviper.utils.report_plots import plot_stokes_images
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_stokes_images,
+    )
 
     document.subsection("Maximum over frequency")
     variables = list(_MOMENT_MAXIMUM_VARIABLES)
@@ -1058,11 +1068,13 @@ def _add_known_sky(
     import pandas as pd
     import xarray as xr
 
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_stokes_images,
+    )
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         clean_beam_kernel_ft,
         convolve_with_clean_beam,
     )
-    from astroviper.utils.report_plots import plot_stokes_images
 
     missing = [key for key in ("sky_model", "sky_residual") if key not in available]
     if missing:
@@ -1293,7 +1305,9 @@ def _add_sources(
     import pandas as pd
     from scipy.ndimage import maximum_filter
 
-    from astroviper.utils.report_plots import plot_image_zooms
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_image_zooms,
+    )
 
     document.subsection("Sources")
     candidates = (
@@ -1442,7 +1456,9 @@ def _clean_mask_plane(
     """The clean mask of ``channel`` as a bool plane ``[n_l, n_m]``: the run's
     ``clean_mask`` file, else its kept ``MASK`` (first Stokes plane); with
     where it came from. ``(None, None)`` without one."""
-    from astroviper.utils.clean_mask import load_clean_mask
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        load_clean_mask,
+    )
 
     clean_mask = (parameters or {}).get("clean_mask")
     if clean_mask is not None:
@@ -1467,7 +1483,10 @@ def _add_mask(
     zooms on its regions."""
     from scipy.ndimage import find_objects, label
 
-    from astroviper.utils.report_plots import plot_image_zooms, plot_mask
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_image_zooms,
+        plot_mask,
+    )
 
     document.subsection("Clean mask")
     shown = next(
@@ -1679,7 +1698,9 @@ def _statistics_table(statistics, area=None, model=False):
 
 
 def _add_image_statistics(document, return_dict, beam_areas=None):
-    from astroviper.utils.report_plots import plot_image_statistics
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_image_statistics,
+    )
 
     document.subsection("Image statistics")
     image_statistics = return_dict.get("image_statistics") or {}
@@ -1801,7 +1822,9 @@ def _plane_threshold(threshold, row, stokes):
 def _add_convergence(document, record, threshold, stokes):
     """The peak residual, the thresholds, the iterations and the model flux of
     every imaging cycle of the deconvolved planes."""
-    from astroviper.utils.report_plots import plot_cycle_convergence
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_cycle_convergence,
+    )
 
     spread = len(_spread(record, MAX_CONVERGENCE_PLANES)) < len(record)
     record = _spread(record, MAX_CONVERGENCE_PLANES)
@@ -2033,7 +2056,7 @@ def _add_asp(document, parameters, record):
     controls = (parameters or {}).get("cycle_control_params") or {}
     options = {key: value for key, value in controls.items() if key.startswith("asp_")}
     if options:
-        from astroviper.utils.report import parameter_text
+        from astroviper.distributed_applications.reports.report import parameter_text
 
         document.table(
             pd.DataFrame(
@@ -2100,6 +2123,9 @@ def _add_asp(document, parameters, record):
 
 
 def _add_deconvolution(document, return_dict, parameters=None):
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_deconvolution_summary,
+    )
     from astroviper.processing_functions.imaging.utils import (
         deconvolution_per_channel,
     )
@@ -2107,7 +2133,6 @@ def _add_deconvolution(document, return_dict, parameters=None):
         IMAGING_STOP_DESCRIPTIONS,
         MODEL_UPDATE_STOP_DESCRIPTIONS,
     )
-    from astroviper.utils.report_plots import plot_deconvolution_summary
 
     document.subsection("Deconvolution")
     if (return_dict.get("image_statistics") or {}).get("sky_residual") is None:

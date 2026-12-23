@@ -149,6 +149,14 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+    symmetric_beam_response,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import (
     direct_fourier_transform_cpp,
 )
@@ -169,13 +177,9 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     THRESHOLD_TOLERANCE,
 )
-from astroviper.processing_functions.simulation.antenna_beams import (
-    pack_beam_models,
-    symmetric_beam_response,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 STOKES = ["I", "Q", "U", "V"]
 LAYOUT = "aca.cycle8"

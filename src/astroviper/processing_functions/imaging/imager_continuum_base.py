@@ -49,9 +49,9 @@ class ImagerContinuum(Imager):
         (except with Asp).
     caches : tuple of (str, str)
         The caches of the imager besides the imaging weights: the name of each
-        in :data:`~astroviper.utils.continuum_cache.CONTINUUM_CACHES` and the
+        in :data:`~astroviper.utils.io.continuum_cache.CONTINUUM_CACHES` and the
         memory-mode parameter that places it
-        (:func:`~astroviper.utils.continuum_cache.kept_caches`).
+        (:func:`~astroviper.utils.io.continuum_cache.kept_caches`).
     """
 
     imaging_kind = "continuum"

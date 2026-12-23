@@ -1176,7 +1176,7 @@ def test_planes_without_a_fit_take_the_tclean_beam():
     """With no fit in any plane the given beam, tclean's circle of 1e-6 arcsec
     at 0 degrees, else the beams as they are; the beams themselves when every
     plane has a fit."""
-    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    from astroviper.utils.io.planes_without_fit import (
         NO_FIT_BEAM,
         fill_planes_without_fit,
     )

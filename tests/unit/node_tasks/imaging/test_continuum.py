@@ -31,7 +31,7 @@ from astroviper.processing_functions.imaging.utils import (
     add_to_imaging_dict,
     taylor_planes,
 )
-from astroviper.utils.clean_mask import install_clean_mask
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
 from tests.unit.processing_functions.imaging.residual_update.test_residual_update import (
     CELL_SIZE,
     FREQUENCY,
@@ -2932,7 +2932,7 @@ def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
             coords={"frequency": full[1:2]},
         )
 
-    monkeypatch.setattr("astroviper.utils.node_task_io.load_processing_set", load)
+    monkeypatch.setattr("astroviper.node_tasks.load_data.load_processing_set", load)
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights.grid_imaging_weight_density_continuum",
         grid,
@@ -2986,7 +2986,7 @@ def test_weight_degrid_node_uses_loader_boundaries_without_stamping_image(monkey
         np.testing.assert_array_equal(ps["ms"].frequency.values, observed)
         calls.append("degrid")
 
-    monkeypatch.setattr("astroviper.utils.node_task_io.load_processing_set", load)
+    monkeypatch.setattr("astroviper.node_tasks.load_data.load_processing_set", load)
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights.degrid_imaging_weights_continuum",
         degrid,

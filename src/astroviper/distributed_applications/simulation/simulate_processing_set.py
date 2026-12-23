@@ -140,10 +140,10 @@ def simulate_processing_set(
         into one processing set.
     antenna_xds : xr.Dataset
         MSv4 antenna dataset describing the array, e.g. from
-        :func:`astroviper.utils.telescope_layout.read_telescope_layout`.  Its
+        :func:`astroviper.processing_functions.simulation.telescope_layout.read_telescope_layout`.  Its
         ``overall_telescope_name`` selects the array reference position (uvw,
         parallactic angles) via
-        :func:`astroviper.utils.telescope_layout.observatory_position`.  With
+        :func:`astroviper.processing_functions.simulation.telescope_layout.observatory_position`.  With
         ``noise_params`` its ``ANTENNA_DISH_DIAMETER`` is required and sets the
         collecting area.
     time_params : dict
@@ -181,7 +181,7 @@ def simulate_processing_set(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -235,7 +235,7 @@ def simulate_processing_set(
     ms_v2_path : str, optional
         Additionally write the simulated MSv4 as a CASA Measurement Set v2 at
         this path via the optional `arcae <https://github.com/ska-sa/arcae>`_
-        backend (``utils.measurement_set_v2.write_measurement_set_v2``).
+        backend (``utils.io.measurement_set_v2.write_measurement_set_v2``).
         Default ``None`` (no MSv2 output).
     sky_image_params : dict, optional
         Also write the simulated sky itself (every component, no primary
@@ -260,7 +260,7 @@ def simulate_processing_set(
     beam_models : list
         Antenna beam models: analytic dicts, aperture (Zernike) coefficient
         datasets, beam polynomial datasets or Jones image datasets
-        (see ``astroviper.utils.beam_models``).
+        (see ``astroviper.processing_functions.antenna_beams.beam_models``).
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``beam_models`` for each antenna.
     beam_params : dict, optional
@@ -447,12 +447,20 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        dish_diameters_of_beam_models,
+        resolve_beam_params,
+    )
     from astroviper.processing_functions.imaging.config_check.common import (
         check_kernels,
     )
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        dish_diameters_of_beam_models,
-        resolve_beam_params,
+    from astroviper.processing_functions.simulation.measurement_set_layout import (
+        make_empty_visibility_xds,
+        make_field_and_source_xds,
+        make_frequency_coordinate,
+        make_time_coordinate,
+        number_of_baselines,
+        resolve_fields,
     )
     from astroviper.processing_functions.simulation.sky_components import (
         as_correlation_flux,
@@ -460,22 +468,20 @@ def simulate_processing_set(
         normalize_sky_components,
         sky_components_from_arrays,
     )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        observatory_position,
+    )
     from astroviper.utils.data_partitioning import (
         calculate_data_chunking,
         get_compute_resources,
         get_thread_info,
     )
-    from astroviper.utils.measurement_set_tools import (
+    from astroviper.utils.io.measurement_set_v4 import (
         create_empty_measurement_set_v4_on_disk,
-        make_empty_visibility_xds,
-        make_field_and_source_xds,
-        make_frequency_coordinate,
-        make_time_coordinate,
-        normalize_polarization,
-        number_of_baselines,
-        resolve_fields,
     )
-    from astroviper.utils.telescope_layout import observatory_position
+    from astroviper.utils.polarization_labels import (
+        normalize_polarization,
+    )
     from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
     application_start = _time.time()
@@ -760,7 +766,7 @@ def simulate_processing_set(
         "kernels": kernels,
     }
     if report is not None:
-        from astroviper.utils.report import report_kernels
+        from astroviper.distributed_applications.reports.report import report_kernels
 
         # The report says which implementation ran each kernel call: a
         # selection is traced (see report_kernels; results unchanged).
@@ -826,7 +832,7 @@ def simulate_processing_set(
     timing_distributed_application["T_consolidate_metadata"] = _time.time() - start
 
     if ms_v2_path is not None:
-        from astroviper.utils.measurement_set_v2 import write_measurement_set_v2
+        from astroviper.utils.io.measurement_set_v2 import write_measurement_set_v2
 
         start = _time.time()
         write_measurement_set_v2(
@@ -870,13 +876,13 @@ def simulate_processing_set(
     if report is not None:
         from inspect import signature
 
+        from astroviper.distributed_applications.reports.report import make_report
         from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
             simulate_processing_set_report,
         )
         from astroviper.utils.data_partitioning import (
             processing_function_threads_resolved,
         )
-        from astroviper.utils.report import make_report
 
         # The defaults of the call and the selection, which the report shows.
         parameter_defaults = {
@@ -1148,7 +1154,7 @@ def _write_sky_image(sky_image, components, time_coord, frequency_coord, overwri
         stokes_sky_model_images,
     )
     from astroviper.utils.data_group_tools import modify_data_groups_xds
-    from astroviper.utils.io import write_zarr_image_store
+    from astroviper.utils.io.image_store import write_zarr_image_store
 
     time_index = sky_image["time_index"]
     unix_seconds = float(np.asarray(time_coord["data"], dtype=np.float64)[time_index])

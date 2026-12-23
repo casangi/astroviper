@@ -49,9 +49,13 @@ def node_task_inputs(tmp_path_factory):
     import astroviper.distributed_applications as distributed_applications
     import astroviper.node_tasks.imaging as node_tasks_imaging
     from astroviper.distributed_applications.imaging import image_cube_single_field
-    from astroviper.utils.beam_models import airy_disk_model
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
     from astroviper.utils.data_tree import release_data_tree
-    from astroviper.utils.telescope_layout import read_telescope_layout
 
     work_dir = tmp_path_factory.mktemp("node_task_science")
     ps_store = str(work_dir / "point.ps.zarr")

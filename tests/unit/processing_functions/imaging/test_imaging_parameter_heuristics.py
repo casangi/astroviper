@@ -4,13 +4,21 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.antenna_beams.airy_disk import (
+    airy_disk_response,
+    casa_airy_disk_response,
+)
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ,
+    airy_disk_model,
+    read_beam_polynomial_coefficients,
+)
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    polynomial_beam_response,
+)
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
     make_gridding_kernel,
-)
-from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
-    airy_disk_response,
-    casa_airy_disk_response,
 )
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
     next_fft_friendly_size,
@@ -38,14 +46,6 @@ from astroviper.processing_functions.imaging.utils.imaging_parameter_heuristics 
     primary_beam_telescope,
     refitted_minor_axis,
     stokes_for_correlations,
-)
-from astroviper.processing_functions.simulation.antenna_beams import (
-    polynomial_beam_response,
-)
-from astroviper.utils.beam_models import (
-    EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ,
-    airy_disk_model,
-    read_beam_polynomial_coefficients,
 )
 
 

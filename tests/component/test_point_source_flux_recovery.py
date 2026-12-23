@@ -101,6 +101,14 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+    symmetric_beam_response,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     elliptical_gaussian_kernel,
 )
@@ -116,13 +124,9 @@ from astroviper.processing_functions.imaging.utils.cycle_control_heuristics impo
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     imaging_dict_to_dataframe,
 )
-from astroviper.processing_functions.simulation.antenna_beams import (
-    pack_beam_models,
-    symmetric_beam_response,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 ARCSEC = np.pi / (180 * 3600)
 LAYOUT = "alma.cycle8.1"  # most compact 12 m configuration

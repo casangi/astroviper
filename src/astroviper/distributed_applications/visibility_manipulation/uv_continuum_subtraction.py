@@ -309,7 +309,7 @@ def uv_continuum_subtraction(
         get_compute_resources,
         get_thread_info,
     )
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
     from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
     application_start = _time.time()
@@ -566,10 +566,13 @@ def uv_continuum_subtraction(
         "report": None,
     }
     if report is not None:
+        from astroviper.distributed_applications.reports.report import (
+            make_report,
+            report_name,
+        )
         from astroviper.distributed_applications.visibility_manipulation.uv_continuum_subtraction_report import (
             uv_continuum_subtraction_report,
         )
-        from astroviper.utils.report import make_report, report_name
 
         result["report"] = make_report(
             uv_continuum_subtraction_report,

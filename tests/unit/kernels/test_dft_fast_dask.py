@@ -56,8 +56,8 @@ import astroviper.distributed_applications as distributed_applications
 from astroviper._kernels import impl
 from astroviper._kernels.fast.dft import _dft_fast_ext as fast_ext
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import direct_fourier_transform_cpp as shim
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import read_telescope_layout
 
 
 def predict(model, uvw, frequency, maps, l, m, kernels):

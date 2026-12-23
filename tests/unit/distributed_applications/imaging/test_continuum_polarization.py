@@ -19,8 +19,10 @@ from xradio.image import load_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
 CORRELATION_FLUX = np.array([1.2, 0.1 + 0.05j, 0.1 - 0.05j, 0.8])

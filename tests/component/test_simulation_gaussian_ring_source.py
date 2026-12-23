@@ -26,6 +26,9 @@ except (ImportError, OSError):
     )
 
 import astroviper.distributed_applications as distributed_applications  # noqa: E402
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_model,  # noqa: E402
+)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (  # noqa: E402
     elliptical_gaussian_kernel,
 )
@@ -33,8 +36,9 @@ from astroviper.processing_functions.simulation import (  # noqa: E402
     gaussian_ring_image,
     gaussian_ring_uv_response,
 )
-from astroviper.utils.beam_models import airy_disk_model  # noqa: E402
-from astroviper.utils.telescope_layout import read_telescope_layout  # noqa: E402
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,  # noqa: E402
+)
 
 ARC = np.pi / (180 * 3600)
 PHASE_CENTER = SkyCoord(ra="04h31m38.4s", dec="+18d13m57.7s", frame="icrs")

@@ -80,7 +80,7 @@ def test_public_api_rejects_invalid_mtmfs_taylor_orders(params, error, message):
 def test_public_api_rejects_msv2_before_creating_output(monkeypatch, tmp_path):
     """Continuum users get a conversion hint without an empty image store."""
     monkeypatch.setattr(
-        "astroviper.utils.measurement_set_v2.is_measurement_set_v2",
+        "astroviper.utils.io.measurement_set_v2.is_measurement_set_v2",
         lambda path: True,
     )
     output = tmp_path / "must_not_exist.zarr"

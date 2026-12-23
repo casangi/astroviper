@@ -4,14 +4,18 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.simulation.measurement_set_layout import (
+    make_field_and_source_xds,
+)
 from astroviper.processing_functions.simulation.simulate_processing_set import (
     simulate_processing_set,
+)
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
 from astroviper.processing_functions.visibility_manipulation import (
     phase_shift_visibilities,
 )
-from astroviper.utils.measurement_set_tools import make_field_and_source_xds
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 OLD_CENTER = np.array([1.2, 0.4])
 NEW_CENTER = np.array([1.2 + 4e-3, 0.4 - 3e-3])

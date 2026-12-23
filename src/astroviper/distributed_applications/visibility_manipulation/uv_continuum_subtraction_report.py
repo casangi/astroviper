@@ -10,11 +10,11 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
     """Make the report of a ``uv_continuum_subtraction`` run.
 
     The processing section is the one of every distributed application
-    (:func:`~astroviper.utils.report.add_processing_section`), with one node
+    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`), with one node
     task per block of times of an MSv4. The results section holds the fit, the
     continuum channels and the fit statistics of every MSv4, and the mean
     spectra before and after the subtraction
-    (:func:`~astroviper.utils.report_plots.plot_continuum_subtraction`).
+    (:func:`~astroviper.distributed_applications.reports.report_plots.plot_continuum_subtraction`).
 
     Parameters
     ----------
@@ -23,7 +23,7 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
     report_store : str
         The report is ``<name>_report.html`` (or ``.pdf``) next to
         ``report_store``, ``<name>`` being ``report_store`` without a store
-        suffix (:func:`~astroviper.utils.report.report_path`); the application
+        suffix (:func:`~astroviper.distributed_applications.reports.report.report_path`); the application
         passes the processing set without its suffix, followed by
         ``_<spectral_window_name>``.
     report : str, optional
@@ -42,13 +42,19 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
 
     import pandas as pd
 
+    from astroviper.distributed_applications.reports.report import (
+        Report,
+        add_processing_section,
+        report_path,
+    )
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_continuum_subtraction,
+    )
     from astroviper.distributed_applications.visibility_manipulation.uv_continuum_subtraction import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
         NODE_TASK_TIMING_PHASES,
         TASK_STREAM_COLUMNS,
     )
-    from astroviper.utils.report import Report, add_processing_section, report_path
-    from astroviper.utils.report_plots import plot_continuum_subtraction
 
     path = report_path(report_store, report)
     stamp = datetime.datetime.now().isoformat(timespec="seconds")

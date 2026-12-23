@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+from astroviper.processing_functions.antenna_beams.airy_disk import (
     CASA_AIRY_N_SAMPLE,
     CASA_AIRY_TWIDDLE,
     SPEED_OF_LIGHT,

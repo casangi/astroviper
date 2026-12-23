@@ -61,8 +61,12 @@ def simulated_store(tmp_path_factory):
     from astroviper.distributed_applications.simulation import (
         simulate_processing_set,
     )
-    from astroviper.utils.beam_models import airy_disk_model
-    from astroviper.utils.telescope_layout import read_telescope_layout
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
 
     store = str(tmp_path_factory.mktemp("uv_continuum") / "simulated.ps.zarr")
     for name, first_frequency in FIRST_FREQUENCY.items():
@@ -599,7 +603,7 @@ def test_a_failure_while_creating_the_outputs_leaves_consistent_metadata(
 ):
     _two_measurement_sets(store)
     _run(store, n_mapping_parallelism={"time": 2})
-    io = importlib.import_module("astroviper.utils.io")
+    io = importlib.import_module("astroviper.utils.io.image_store")
     create = io.create_empty_data_variables_on_disk
 
     def failing(zarr_store, *args, **kwargs):

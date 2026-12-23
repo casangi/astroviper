@@ -23,7 +23,7 @@ import xarray as xr
 from xarray.backends import BackendArray
 from xarray.core import indexing
 
-from astroviper.utils.measurement_set_v2_input import (
+from astroviper.utils.io.measurement_set_v2_input import (
     add_lazy_input_data,
     msv2_engine_available,
 )
@@ -335,7 +335,7 @@ def test_changed_msv2_aborts_the_task(imageable_msv2, tmp_path, monkeypatch):
     from astroviper.node_tasks.imaging.image_cube_single_field import (
         image_cube_single_field,
     )
-    from astroviper.utils.measurement_set_v2_input import open_processing_set_msv2
+    from astroviper.utils.io.measurement_set_v2_input import open_processing_set_msv2
 
     monkeypatch.delenv("XRADIO_MSV2_PARTITION_CACHE", raising=False)
     ms_path = str(tmp_path / os.path.basename(imageable_msv2))

@@ -22,20 +22,20 @@ import xarray as xr
 from astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit import (
     fit_multi_gaussian2d,
 )
-from astroviper.utils._gaussian_math import (
-    FWHM2SIG,
-    deconvolve_gaussian,
-    deconvolve_gaussian_with_errors,
-)
-from astroviper.utils.coordinate_axes import (
+from astroviper.processing_functions.coordinates.coordinate_axes import (
     representative_pixel_scale,
     world_value_to_pixel,
 )
-from astroviper.utils.sky_coordinates import (
+from astroviper.processing_functions.coordinates.sky_coordinates import (
     coerce_angle_to_radians,
     is_scalar_number,
     parse_sky_center_to_radians,
     skycoord_to_lm_from_wcs,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    FWHM2SIG,
+    deconvolve_gaussian,
+    deconvolve_gaussian_with_errors,
 )
 
 Number = int | float

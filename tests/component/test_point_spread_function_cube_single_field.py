@@ -19,12 +19,14 @@ from astroviper.distributed_applications.imaging import image_cube_single_field
 from astroviper.distributed_applications.imaging.point_spread_function_cube_single_field import (
     point_spread_function_cube_single_field,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 # RA = local sidereal time at ALMA, Dec at the zenith (as the flux recovery test)
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])

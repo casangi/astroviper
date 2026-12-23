@@ -19,14 +19,16 @@ import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging.image_cube_single_field import (
     image_cube_single_field,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     NOISY_N_SIGMA,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 delphi_module = importlib.import_module(
     "astroviper.distributed_applications.imaging.image_cube_single_field_delphi"

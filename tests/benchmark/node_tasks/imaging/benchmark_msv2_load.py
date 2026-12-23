@@ -209,7 +209,7 @@ def build_mapping(ps_xdt, stokes, basis, n_tasks, data_group_name):
         correlation_selection,
         correlations_for_stokes,
     )
-    from astroviper.utils.measurement_set_v2_input import add_lazy_input_data
+    from astroviper.utils.io.measurement_set_v2_input import add_lazy_input_data
 
     timings = {}
     frequencies = ps_xdt.xr_ps.get_freq_axis()
@@ -397,8 +397,8 @@ def main(argv=None):
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         map_visibility_frequencies_to_image,
     )
-    from astroviper.utils.chunk_io import load_processing_set
-    from astroviper.utils.measurement_set_v2_input import (
+    from astroviper.utils.io.chunk_io import load_processing_set
+    from astroviper.utils.io.measurement_set_v2_input import (
         load_processing_set_msv2,
         open_processing_set_msv2,
         require_msv2_engine,

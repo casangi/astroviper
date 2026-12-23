@@ -19,13 +19,17 @@ from xradio.measurement_set import open_processing_set
 import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
 from astroviper.distributed_applications.imaging import image_continuum_single_field
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    sin_pixel_to_celestial_coord,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_MAX_CYCLES,
     IMAGING_THRESHOLD,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import sin_pixel_to_celestial_coord
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARC = np.pi / (180 * 3600)
 IMAGE_SIZE = np.array([64, 64])

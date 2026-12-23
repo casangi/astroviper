@@ -22,8 +22,10 @@ from astroviper.distributed_applications.imaging.image_cube_single_field import 
     make_report,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from tests.utils.recording_imager import record_imager_method
 from tests.utils.reports import report_without_times
 

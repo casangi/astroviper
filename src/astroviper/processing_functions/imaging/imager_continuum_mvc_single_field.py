@@ -20,13 +20,13 @@ from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_e
 from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
     prepare_model_uv_mvc_single_field,
 )
-from astroviper.utils.continuum_cache import (
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
+from astroviper.utils.io.continuum_cache import (
     MVC_LOCAL_BEAM_ADDITIVE_VARIABLES,
     MVC_LOCAL_BEAM_STATIC_VARIABLES,
     MVC_OBSERVED_NORMALIZATION_CACHE,
     MVC_OBSERVED_VISIBILITY_CACHE,
 )
-from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
 
 def _model_update_approximation(imager_params):

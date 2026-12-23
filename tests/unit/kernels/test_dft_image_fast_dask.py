@@ -257,9 +257,15 @@ def simulate(work_dir):
     import numpy as np
 
     import astroviper.distributed_applications as distributed_applications
-    from astroviper.utils.beam_models import airy_disk_model
-    from astroviper.utils.coordinate_transforms import inverse_sin_project
-    from astroviper.utils.telescope_layout import read_telescope_layout
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        inverse_sin_project,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
 
     image = _empty_image(FREQUENCIES[:1])
     lm = np.array([image.l.values[SIZE // 2 + 13], image.m.values[SIZE // 2 - 9]])

@@ -11,21 +11,23 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 from xradio.schema.check import check_datatree
 
 from astroviper.node_tasks.simulation import simulate_processing_set as node_task
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.simulation import (
     simulate_processing_set as simulate_processing_set_pf,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.measurement_set_tools import (
-    create_empty_measurement_set_v4_on_disk,
+from astroviper.processing_functions.simulation.measurement_set_layout import (
     make_empty_visibility_xds,
     make_field_and_source_xds,
     make_frequency_coordinate,
     make_time_coordinate,
     resolve_fields,
 )
-from astroviper.utils.telescope_layout import (
+from astroviper.processing_functions.simulation.telescope_layout import (
     observatory_position,
     read_telescope_layout,
+)
+from astroviper.utils.io.measurement_set_v4 import (
+    create_empty_measurement_set_v4_on_disk,
 )
 
 

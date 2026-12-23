@@ -21,6 +21,9 @@ import zarr
 from xradio.image import write_image
 from xradio.measurement_set import open_processing_set
 
+from astroviper.distributed_applications.imaging.driver_steps import (
+    load_clean_mask,
+)
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     _continuum_image_for_disk,
     _create_continuum_weight_cache_store,
@@ -36,19 +39,20 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     prepare_continuum_imaging_weights_global,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
 from astroviper.processing_functions.imaging.imager_registry import imager_name
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.clean_mask import load_clean_mask
-from astroviper.utils.continuum_cache import (
-    MVC_LOCAL_BEAM_STATIC_VARIABLES,
-    mapping_with_task_caches,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
 from astroviper.utils.data_group_tools import (
     create_ps_xdt_data_groups_in_and_out,
     modify_data_groups_ps_xdt,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.utils.io.continuum_cache import (
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    mapping_with_task_caches,
+)
 from tests.utils.recording_imager import record_imager_method
 
 TW_HYDRA_STORE_NAME = "twhya_selfcal_lsrk_5chans.ps.zarr"

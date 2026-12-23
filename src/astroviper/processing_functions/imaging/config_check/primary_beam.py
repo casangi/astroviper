@@ -74,7 +74,10 @@ def check_cube_primary_beam(params):
     params : mapping or None
         ``primary_beam_params`` supplied to the cube workflow.
     """
-    from astroviper.utils.beam_models import AIRY_DISK_MODELS, airy_disk_model
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        AIRY_DISK_MODELS,
+        airy_disk_model,
+    )
 
     if params is None:
         return
@@ -149,7 +152,9 @@ def _check_explicit_beam_model(model):
     # --- Analytic model ---
     # Required fields and legacy aliases follow the existing beam normalizer.
     if isinstance(model, Mapping) and not isinstance(model, xr.Dataset):
-        from astroviper.utils.beam_models import normalize_beam_model_dict
+        from astroviper.processing_functions.antenna_beams.beam_models import (
+            normalize_beam_model_dict,
+        )
 
         values = normalize_beam_model_dict(model)
         if values["func"] not in ("airy", "casa_airy", "none"):
@@ -182,7 +187,9 @@ def _check_explicit_beam_model(model):
         raise ValueError(
             "beam_model must be an analytic mapping or beam-polynomial dataset."
         )
-    from astroviper.utils.beam_models import normalize_beam_model_xds
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        normalize_beam_model_xds,
+    )
 
     model = normalize_beam_model_xds(model)
     if model.BPC.dims != ("frequency", "polarization", "coefficient"):

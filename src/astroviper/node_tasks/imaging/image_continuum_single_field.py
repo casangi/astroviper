@@ -1,8 +1,9 @@
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     task_frequency_boundaries,
 )
-from astroviper.utils.clean_mask import install_clean_mask
-from astroviper.utils.continuum_cache import (
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
+from astroviper.utils.io.continuum_cache import (
     CONTINUUM_WEIGHT_CACHE_GROUP,
     CONTINUUM_WEIGHT_CACHE_VARIABLE,
     MFS_VISIBILITY_GRID_CACHE_GROUP,
@@ -15,7 +16,6 @@ from astroviper.utils.continuum_cache import (
     cache_array_dims,
     open_cache_group,
 )
-from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_logging import (
     write_task_kill_switch_log,
@@ -98,7 +98,7 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
 
     import numpy as np
 
-    from astroviper.utils.continuum_cache import (
+    from astroviper.utils.io.continuum_cache import (
         stored_coordinate_indexer,
         write_cache_region,
     )
@@ -181,7 +181,7 @@ def _load_continuum_weights_in_place(
     import numpy as np
     import xarray as xr
 
-    from astroviper.utils.continuum_cache import stored_coordinate_indexer
+    from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
 
     cache_root = open_cache_group(
         image_store,
@@ -291,7 +291,7 @@ def _write_wideband_primary_beam_in_place(primary_beam_xds, image_store, io_engi
 
     import numpy as np
 
-    from astroviper.utils.continuum_cache import (
+    from astroviper.utils.io.continuum_cache import (
         stored_coordinate_indexer,
         write_cache_region,
     )
@@ -337,7 +337,7 @@ def _load_wideband_primary_beam_in_place(img_xds, image_store):
     import numpy as np
     import xarray as xr
 
-    from astroviper.utils.continuum_cache import stored_coordinate_indexer
+    from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
 
     cache = open_cache_group(
         image_store,
@@ -398,7 +398,7 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
     )
 
     if io_engine == "chunk":
-        from astroviper.utils import chunk_io
+        from astroviper.utils.io import chunk_io
 
         chunk_io.write_zarr(
             os.path.join(image_store, MFS_VISIBILITY_GRID_CACHE_GROUP),
@@ -471,7 +471,7 @@ def _write_mvc_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
 
     import numpy as np
 
-    from astroviper.utils.continuum_cache import (
+    from astroviper.utils.io.continuum_cache import (
         stored_coordinate_indexer,
         write_cache_region,
     )
@@ -511,7 +511,7 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
     import numpy as np
     import xarray as xr
 
-    from astroviper.utils.continuum_cache import stored_coordinate_indexer
+    from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
 
     cache = open_cache_group(
         image_store,
@@ -1206,7 +1206,7 @@ def residual_update_continuum_single_field(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -1439,7 +1439,7 @@ def residual_update_continuum_single_field(
         ps_xdt = input_data
 
     else:
-        from astroviper.utils.node_task_io import load_processing_set
+        from astroviper.node_tasks.load_data import load_processing_set
 
         ps_xdt = load_processing_set(
             io_engine,
@@ -1506,7 +1506,7 @@ def residual_update_continuum_single_field(
         )
 
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-    from astroviper.utils.continuum_cache import kept_caches
+    from astroviper.utils.io.continuum_cache import kept_caches
 
     kept = kept_caches(
         IMAGERS[imager].caches,
@@ -1920,7 +1920,7 @@ def grid_imaging_weight_density_continuum_node(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -2021,7 +2021,7 @@ def grid_imaging_weight_density_continuum_node(
         ps_xdt = input_data
 
     else:
-        from astroviper.utils.node_task_io import load_processing_set
+        from astroviper.node_tasks.load_data import load_processing_set
 
         ps_xdt = load_processing_set(
             io_engine,
@@ -2291,7 +2291,7 @@ def degrid_imaging_weights_continuum_node(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -2388,7 +2388,7 @@ def degrid_imaging_weights_continuum_node(
         ps_xdt = input_data
 
     else:
-        from astroviper.utils.node_task_io import load_processing_set
+        from astroviper.node_tasks.load_data import load_processing_set
 
         ps_xdt = load_processing_set(
             io_engine,
@@ -3278,7 +3278,7 @@ def continuum_cycle_append_node(
 
     import time
 
-    from astroviper.utils.continuum_cache import single_leaf_cache_mapping
+    from astroviper.utils.io.continuum_cache import single_leaf_cache_mapping
 
     input_data = _unwrap_continuum_reduce_result(
         input_data,

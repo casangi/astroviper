@@ -12,6 +12,9 @@ import numpy as np
 import pytest
 from scipy.special import hyp1f1, j0, j1, jv
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
 from astroviper.processing_functions.simulation import (
     annulus_image,
     annulus_uv_response,
@@ -35,7 +38,6 @@ from astroviper.processing_functions.simulation.calculate_visibilities_cpp impor
     cpp_kernel_available,
 )
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
-from astroviper.utils.coordinate_transforms import inverse_sin_project
 
 # Baselines up to 100 wavelengths, w up to 3000 wavelengths; the components are
 # ~1 degree so that the Fresnel parameter pi w theta^2 is of order unity.

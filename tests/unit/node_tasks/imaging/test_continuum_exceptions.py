@@ -12,7 +12,7 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
 from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
     finalize_reference_primary_beam,
 )
-from astroviper.utils.clean_mask import install_clean_mask
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
 
 
 @pytest.mark.parametrize(

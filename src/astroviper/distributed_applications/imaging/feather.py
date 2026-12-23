@@ -7,11 +7,11 @@ as :func:`astroviper.distributed_applications.imaging.image_cube_single_field`:
 
 1. create the empty output image on disk (coordinates + the interferometer beam),
 2. pre-allocate the ``SKY`` data variable on disk with
-   :func:`astroviper.utils.io.create_empty_data_variables_on_disk`,
+   :func:`astroviper.utils.io.image_store.create_empty_data_variables_on_disk`,
 3. map the per-frequency-chunk node task
    :func:`astroviper.node_tasks.imaging.feather`, which writes its own ``SKY``
    slice in parallel via
-   :func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.
+   :func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.
 
 The previous implementation used XRADIO's low-level
 ``create_data_variable_meta_data`` / ``write_chunk`` helpers, which are not
@@ -126,7 +126,7 @@ def feather(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -175,7 +175,7 @@ def feather(
         processing_function_threads, "dask"
     )
 
-    from astroviper.utils.node_task_io import check_io_engine
+    from astroviper.node_tasks.load_data import check_io_engine
 
     check_io_engine(io_engine)
     from astroviper.processing_functions.imaging.config_check.param_check_feather import (
@@ -197,7 +197,7 @@ def feather(
         calculate_data_chunking,
         get_thread_info,
     )
-    from astroviper.utils.io import (
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )
@@ -296,8 +296,8 @@ def feather(
     # check above tests outim["name"]; XRADIO raises FileExistsError, before
     # writing anything, if the store written exists.
     if output_image_format == "fits":
-        from astroviper.utils.chunk_io import create_empty_fits_images
-        from astroviper.utils.io import (
+        from astroviper.utils.io.chunk_io import create_empty_fits_images
+        from astroviper.utils.io.image_store import (
             beam_params_dims,
             imaging_data_variables_and_dims_double_precision,
             imaging_data_variables_and_dims_single_precision,

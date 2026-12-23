@@ -212,7 +212,7 @@ def image_statistics(
             n_partitions=4,
         )
     """
-    from astroviper.utils.node_task_io import check_io_engine
+    from astroviper.node_tasks.load_data import check_io_engine
 
     check_io_engine(io_engine)
     if not isinstance(image, str | Path):

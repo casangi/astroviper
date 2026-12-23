@@ -576,7 +576,7 @@ def find_continuum(
         from astroviper.distributed_applications.imaging.find_continuum.find_continuum_report import (
             find_continuum_report,
         )
-        from astroviper.utils.report import make_report
+        from astroviper.distributed_applications.reports.report import make_report
 
         return_dict["report"] = make_report(
             find_continuum_report,

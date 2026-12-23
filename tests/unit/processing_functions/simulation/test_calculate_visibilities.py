@@ -3,11 +3,18 @@
 import numpy as np
 import pytest
 
-import astroviper.processing_functions.simulation.antenna_beams as antenna_beams
-from astroviper.processing_functions.simulation.antenna_beams import (
+import astroviper.processing_functions.antenna_beams.jones_beams as antenna_beams
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_model,
+    read_beam_polynomial_coefficients,
+)
+from astroviper.processing_functions.antenna_beams.jones_beams import (
     SPEED_OF_LIGHT,
     evaluate_beam_models,
     pack_beam_models,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    sin_project,
 )
 from astroviper.processing_functions.simulation.calculate_noise import (
     calculate_noise,
@@ -23,13 +30,12 @@ from astroviper.processing_functions.simulation.calculate_visibilities_cpp impor
 from astroviper.processing_functions.simulation.simulate_processing_set import (
     simulate_processing_set,
 )
-from astroviper.utils.beam_models import (
-    airy_disk_model,
-    read_beam_polynomial_coefficients,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.coordinate_transforms import sin_project
-from astroviper.utils.measurement_set_tools import polarization_index
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.utils.polarization_labels import (
+    polarization_index,
+)
 from tests.unit.processing_functions.simulation.legacy_fixtures import load_legacy
 
 IMPLEMENTATIONS = ["numpy"]
@@ -458,10 +464,12 @@ def test_cpp_kernel_phase_is_that_of_the_direct_fourier_transform(uvw_factor):
     the direct Fourier transform times the wrapper's 1 / (1 - lmn_rot[2]), value for
     value, with t = (u k0 + v k1 + w k2) * (frequency / c). The uvw times 2^50 take 65
     percent of the phases to 2^51 turns or more."""
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        calculate_uvw_rotation,
+    )
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
         cos_sin_turns,
     )
-    from astroviper.utils.coordinate_transforms import calculate_uvw_rotation
 
     f = load_legacy("vla_airy")
     pc = f["phase_center_ra_dec"][0]

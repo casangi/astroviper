@@ -15,12 +15,24 @@ import numpy as np
 import xarray as xr
 from scipy.optimize import curve_fit
 
-from astroviper.utils._gaussian_math import FWHM2SIG as _FWHM2SIG
-from astroviper.utils._gaussian_math import SIG2FWHM as _SIG2FWHM
-from astroviper.utils._gaussian_math import fwhm_from_sigma as _fwhm_from_sigma
-from astroviper.utils._gaussian_math import sigma_from_fwhm as _sigma_from_fwhm
-from astroviper.utils._gaussian_math import theta_math_to_pa as _theta_math_to_pa
-from astroviper.utils._gaussian_math import theta_pa_to_math as _theta_pa_to_math
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    FWHM2SIG as _FWHM2SIG,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    SIG2FWHM as _SIG2FWHM,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    fwhm_from_sigma as _fwhm_from_sigma,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    sigma_from_fwhm as _sigma_from_fwhm,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    theta_math_to_pa as _theta_math_to_pa,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    theta_pa_to_math as _theta_pa_to_math,
+)
 
 Number = int | float
 ArrayOrDA = np.ndarray | da.Array | xr.DataArray

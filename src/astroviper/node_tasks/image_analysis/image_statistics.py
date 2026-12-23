@@ -568,7 +568,7 @@ def open_metadata(image, data_variable, io_engine):
         image dimensions.
     io_engine : {"chunk", "xradio"}
         I/O engine of an on-disk image, passed to
-        :func:`~astroviper.utils.node_task_io.open_image`; not used for an
+        :func:`~astroviper.node_tasks.load_data.open_image`; not used for an
         in-memory ``image``.
 
     Returns
@@ -579,7 +579,7 @@ def open_metadata(image, data_variable, io_engine):
         Resolved image-variable name.
     """
     if isinstance(image, str | Path):
-        from astroviper.utils.node_task_io import open_image
+        from astroviper.node_tasks.load_data import open_image
 
         dataset = open_image(io_engine, str(image))
     else:
@@ -945,7 +945,7 @@ def image_statistics(
     required = _required_variables(metadata, variable, mask)
 
     if isinstance(image, str | Path):
-        from astroviper.utils.node_task_io import load_image
+        from astroviper.node_tasks.load_data import load_image
 
         lazy_selection = load_image(io_engine, str(image), selection.effective_indexers)
         missing = set(required) - set(lazy_selection.data_vars)

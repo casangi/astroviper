@@ -13,7 +13,7 @@ import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
 
-from astroviper.utils._gaussian_math import SIG2FWHM
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.utils.param_docs import shares_param_docs
 
 # casacore's C::arcsec and C::degree, the factors of its units "arcsec" and "deg". CASA keeps

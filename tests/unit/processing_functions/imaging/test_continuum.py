@@ -21,7 +21,6 @@ from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field i
 )
 from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-    NO_FIT_BEAM,
     _restored_spectral_products,
     divide_taylor_polynomials,
     restore_continuum_image,
@@ -72,7 +71,10 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
 from astroviper.processing_functions.imaging.weight_statistics import (
     mfs_channel_imaging_weight_sums,
 )
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.utils.io.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.utils.io.planes_without_fit import (
+    NO_FIT_BEAM,
+)
 from tests.utils.continuum_images import (
     convert_mvc_cubes_to_taylor_normal_equations,
     make_continuum_image,

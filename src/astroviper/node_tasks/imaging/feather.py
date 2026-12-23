@@ -6,7 +6,7 @@ the science function
 :func:`astroviper.processing_functions.imaging.feather.feather_core`, and writes
 the resulting ``SKY`` slice into the pre-allocated Zarr image store using the
 parallel chunk-writer
-:func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.  This mirrors
+:func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.  This mirrors
 the ``image_cube_single_field`` node task.
 """
 
@@ -42,7 +42,7 @@ def feather(input_params, graph_mode=True):
         configuration checks the driver made).
     graph_mode : bool, optional
         If ``True`` (default) the ``SKY`` slice is written into the pre-allocated
-        image store with :func:`~astroviper.utils.io.write_result_chunk`.  If
+        image store with :func:`~astroviper.utils.io.image_store.write_result_chunk`.  If
         ``False`` the whole chunk image is written with ``to_zarr``.
 
     Returns
@@ -58,7 +58,7 @@ def feather(input_params, graph_mode=True):
     from toolviper.utils.memory_management import free_memory, get_rss_gb
 
     import astroviper.processing_functions as pf
-    from astroviper.utils.node_task_io import load_image
+    from astroviper.node_tasks.load_data import load_image
 
     task_start = time.time()
     # No per-task allocator tuning (mirrors the image_cube node task): mallopt
@@ -72,11 +72,11 @@ def feather(input_params, graph_mode=True):
     output_image_format = input_params.get("output_image_format", "zarr")
     fft_backend = input_params.get("fft_backend", "scipy")
     if not input_params.get("input_checked", False):
+        from astroviper.node_tasks.load_data import check_io_engine
         from astroviper.processing_functions.imaging.config_check.param_check_feather import (
             check_feather_combination,
             check_feather_output,
         )
-        from astroviper.utils.node_task_io import check_io_engine
 
         check_io_engine(io_engine)
         check_feather_output(output_image_format, io_engine)
@@ -110,7 +110,7 @@ def feather(input_params, graph_mode=True):
 
     start = time.time()
     if graph_mode:
-        from astroviper.utils.io import write_result_chunk
+        from astroviper.utils.io.image_store import write_result_chunk
 
         if "beam_fit_params_sky" in input_params["image_data_variables_keep"]:
             # The FITS BEAMS rows of the task's channels: the feathered image

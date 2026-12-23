@@ -45,9 +45,9 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.settings impor
 from astroviper.processing_functions.imaging.utils.spectral_windows import (
     linear_channel_ranges,
 )
-from astroviper.utils.chunk_io import write_zarr_sharded
 from astroviper.utils.data_group_tools import modify_data_groups_xds
-from astroviper.utils.io import (
+from astroviper.utils.io.chunk_io import write_zarr_sharded
+from astroviper.utils.io.image_store import (
     create_empty_data_variables_on_disk,
     write_zarr_image_store,
 )
@@ -545,7 +545,7 @@ def test_task_priorities_run_the_shard_waves_one_window_at_a_time(
     a process holding one window that takes the tasks in priority order saves
     one slot per window, where the waves over the whole cube make it save one
     at every change of window."""
-    from astroviper.utils.chunk_io import compute_shard_task_priorities
+    from astroviper.utils.io.chunk_io import compute_shard_task_priorities
 
     monkeypatch.setattr(node_tasks, "FIRST_ROUND_WINDOWS_IN_MEMORY", 1)
     mapping = {

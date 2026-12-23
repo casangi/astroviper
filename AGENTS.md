@@ -167,7 +167,7 @@ does: it holds Python FFTs in the library that `fft_backend` names (`"numpy"`,
    them in the graph results and passes them to the node tasks of the next
    graphs, and `"recompute"` (not for the weights) nowhere;
    each continuum imager names the caches it keeps (`caches`), and
-   `utils/continuum_cache.py` holds the caches' names, the policy
+   `utils/io/continuum_cache.py` holds the caches' names, the policy
    `kept_caches` that says which a run keeps, the store functions of their
    groups and the routing functions of those held per task in memory.
 3. **`processing_functions/`** — Stateless science functions operating on
@@ -189,7 +189,7 @@ does: it holds Python FFTs in the library that `fft_backend` names (`"numpy"`,
    this layer.
 4. **`utils/`** — Cross-cutting helpers. Most important:
    `utils/data_group_tools.py` (data-group bookkeeping — read it before touching
-   data groups) and `utils/io.py` (Zarr variable definitions + chunk writers).
+   data groups) and `utils/io/image_store.py` (Zarr variable definitions + chunk writers).
    The io.py will eventually move to XRADIO.
 
 **Configuration-validation exception:**
@@ -223,13 +223,13 @@ distributed_applications.simulation.simulate_processing_set(...)
 
 ### Reports of the distributed applications
 A distributed application takes `report=None | "html" | "pdf" | "notebook"` and,
-once its output is written, makes a report through `utils.report.make_report`
+once its output is written, makes a report through `distributed_applications.reports.report.make_report`
 (a failing report is logged and never costs the run its results). Every report
-starts with the common processing section (`utils.report.add_processing_section`:
+starts with the common processing section (`distributed_applications.reports.report.add_processing_section`:
 performance measures, timing, task stream, task times, the resources of the cluster,
 of the worker slots and of the tasks); the application's results section lives
-in `<application>_report.py`, built with `utils.report.Report` and the
-pyplot-free figures of `utils/report_plots.py`: next to the application or, for
+in `<application>_report.py`, built with `distributed_applications.reports.report.Report` and the
+pyplot-free figures of `distributed_applications/reports/report_plots.py`: next to the application or, for
 the applications at the top of `distributed_applications/imaging/`, in its
 `reports_generation/` package. `image_cube_single_field` and
 `find_continuum_ultra` return, with or without `report`,
@@ -238,7 +238,7 @@ keyword arguments of their report function but `return_dict`, `report` and
 `thread_info`. Their module's `make_report(return_dict, report="html", ...)` passes
 them to the report function; it is validated by the `"make_report"` block of the
 module's schema and has no configuration validator, so no `input_checked`. The
-application hands it to `utils.report.make_report`; a user calls it to make the
+application hands it to `distributed_applications.reports.report.make_report`; a user calls it to make the
 report of a finished run later (a direct call raises). A new argument of such a
 report function goes into `report_arguments`. Import `make_report` with
 `from <module> import make_report`: the package `distributed_applications.imaging`
@@ -249,7 +249,7 @@ resource monitor, a node task records `start_unixtime` and its execution identit
 Right before its first compute the application records what its graphs run on
 (`utils.data_partitioning.get_compute_resources`, the driver step
 `T_get_compute_resources`) under `return_dict["compute_resources"]`, which the
-performance measures and the plots of `utils/resource_plots.py` read.
+performance measures and the plots of `distributed_applications/reports/resource_plots.py` read.
 
 ### The `simulation` subdomain (port of SIRIUS)
 `simulate_processing_set` is a **pure generator**: there is no input processing
@@ -262,10 +262,10 @@ The telescope-neutral metrics of `image_analysis` (pipeline mapping, departures,
 ### Imaging implementation notes
 The cube imager's primary beam (`ipower=2`, the CASA power-pattern definition) and
 the simulator's analytic and beam-polynomial antenna beams are evaluated by one
-function, `processing_functions/simulation/antenna_beams.py::symmetric_beam_response`
+function, `processing_functions/antenna_beams/jones_beams.py::symmetric_beam_response`
 (the C++ visibility kernel reproduces it; the cube imager interpolates the
 textbook Airy disk from a radial table, within 1e-9 of it): the obscured Airy disks of
-`processing_functions/imaging/primary_beam/airy_disk.py` (textbook by default,
+`processing_functions/antenna_beams/airy_disk.py` (textbook by default,
 CASA's `PBMath1DAiry` with `func="casa_airy"`) and the EVLA beam polynomial,
 zero beyond `max_rad_1GHz` when the model has one. The continuum imager evaluates
 its prescriptions in `processing_functions/imaging/primary_beam/continuum_primary_beam.py`:
@@ -358,7 +358,7 @@ and hence the same PSF.
 
 **Measurement Set v2 input.** `image_cube_single_field` also
 images a Measurement Set v2 directly, with either I/O engine
-(`utils/measurement_set_v2.py::is_measurement_set_v2` detects it; guards in
+(`utils/io/measurement_set_v2.py::is_measurement_set_v2` detects it; guards in
 the driver refuse a missing engine, the write-back flags,
 an empty `scan_intents` selection and an MSv4 without the data group (or one
 of its four roles; `check_data_group_msv2`) before anything is
@@ -372,7 +372,7 @@ gives every task, under the mapping key `lazy_input_data`, the lazily indexed
 data-group variables of its selection (baseline names as integer codes into a
 name table, to keep the graph payload small). The node task reads them with
 `load_processing_set_msv2`
-(`utils/measurement_set_v2_input.py`); an `MSv2ChangedError` aborts
+(`utils/io/measurement_set_v2_input.py`); an `MSv2ChangedError` aborts
 the run instead of skipping the chunk. Every value comes from the engine, so
 the images equal those of the MS converted with
 `convert_msv2_to_processing_set` (same `partition_scheme`). python-casacore
@@ -651,7 +651,7 @@ match them in any new kernel:
    which have no count, run one thread. Outside the count are the
    BLAS and OpenMP threads of NumPy and SciPy, and the I/O threads of the chunk
    reads, which read up to the count of arrays at once, each with its own pool of up
-   to `_READ_CONCURRENCY` threads (`utils/chunk_io/zarr_chunks.py`). Concurrent
+   to `_READ_CONCURRENCY` threads (`utils/io/chunk_io/zarr_chunks.py`). Concurrent
    writes to shared grid cells use lock-free `std::atomic_ref<double>` adds (C++20) —
    `complex<double>` is added as two `double` lanes.
 
@@ -876,7 +876,7 @@ per-variable nodes.
   the `make_report` of its module); the validators of
   `processing_functions/imaging/config_check/` can also run below it (next
   bullet), so an allowed-value list may be in both: change both together (the
-  report formats also in `utils.report.REPORT_FORMATS`).
+  report formats also in `distributed_applications.reports.report.REPORT_FORMATS`).
   - **Validate where the settings are used:** distributed applications and
     processing functions validate direct calls by default. The imagers are the
     entry to the stage packages (`imaging_setup/`, `residual_update/`,

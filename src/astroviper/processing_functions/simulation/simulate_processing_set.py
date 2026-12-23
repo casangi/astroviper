@@ -7,7 +7,7 @@ import time as _time
 import numpy as np
 import xarray as xr
 
-from astroviper.processing_functions.simulation.antenna_beams import (
+from astroviper.processing_functions.antenna_beams.jones_beams import (
     evaluate_beam_models,
     pack_beam_models,
     resolve_beam_params,
@@ -20,11 +20,11 @@ from astroviper.processing_functions.simulation.calculate_uvw import calculate_u
 from astroviper.processing_functions.simulation.calculate_visibilities import (
     calculate_visibilities,
 )
-from astroviper.utils.measurement_set_tools import (
+from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.polarization_labels import (
     normalize_polarization,
     polarization_index,
 )
-from astroviper.utils.param_docs import shares_param_docs
 
 
 def _sky_image_visibilities(
@@ -50,7 +50,7 @@ def _sky_image_visibilities(
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
-    from astroviper.processing_functions.simulation.antenna_beams import (
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         symmetric_beam_response,
     )
     from astroviper.processing_functions.simulation.sky_image_visibilities import (
@@ -212,7 +212,7 @@ def simulate_processing_set(
     beam_models : list
         Antenna beam models: analytic dicts, aperture (Zernike) coefficient
         datasets, beam polynomial datasets or Jones image datasets
-        (see ``astroviper.utils.beam_models``).
+        (see ``astroviper.processing_functions.antenna_beams.beam_models``).
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``beam_models`` for each antenna.
     beam_params : dict, optional

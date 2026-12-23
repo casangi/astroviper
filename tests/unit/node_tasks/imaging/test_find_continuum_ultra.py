@@ -68,8 +68,8 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.settings impor
 from astroviper.processing_functions.imaging.find_continuum_ultra.step_results import (
     FirstRoundRows,
 )
-from astroviper.utils.chunk_io import write_zarr_sharded
-from astroviper.utils.io import (
+from astroviper.utils.io.chunk_io import write_zarr_sharded
+from astroviper.utils.io.image_store import (
     create_empty_data_variables_on_disk,
     write_zarr_image_store,
 )
@@ -577,7 +577,7 @@ def test_the_reader_decodes_one_read_unit_at_a_time(cube, tmp_path, monkeypatch)
     import threading
     import time
 
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     read_inner_chunk = zarr_chunks._read_inner_chunk
     lock = threading.Lock()
@@ -865,7 +865,7 @@ def test_a_transient_error_of_a_slot_stat_is_retried(
     """A Lustre eviction fails the stat of a listed slot with EIO: the stat is
     repeated instead of taken for a missing slot, and the maps are those of a
     merge without it."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     partials_store, maps_store = _moment_stores(tmp_path)
     outputs = _frequency_tasks(
@@ -905,7 +905,7 @@ def test_transient_errors_of_metadata_reads_are_retried(
     again, and the first round is that of a pass without them."""
     import pathlib
 
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     store = str(tmp_path / "first_round.zarr")
     create_find_continuum_first_round_store(
@@ -968,7 +968,7 @@ def test_transient_errors_of_metadata_reads_are_retried(
 def test_a_transient_error_of_the_regions_store_is_retried(tmp_path, monkeypatch):
     """A Lustre eviction fails the creation of a regions store with EIO: the
     store is made again and holds the regions."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     store = str(tmp_path / "regions.zarr")
@@ -1163,7 +1163,7 @@ def test_a_transient_error_of_a_slot_write_is_retried(
 ):
     """A Lustre eviction fails one write of a slot with EIO: the write is
     repeated on a fresh open, and the maps are those of a pass without it."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     _, expected = _selection_pass(
         cube, first_round, selection, cube["store"], tmp_path / "expected", 5

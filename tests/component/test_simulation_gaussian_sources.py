@@ -26,11 +26,15 @@ except (ImportError, OSError):
     )
 
 import astroviper.distributed_applications as distributed_applications  # noqa: E402
-from astroviper.utils.beam_models import airy_disk_model  # noqa: E402
-from astroviper.utils.coordinate_transforms import (  # noqa: E402
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_model,  # noqa: E402
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (  # noqa: E402
     sin_pixel_to_celestial_coord,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout  # noqa: E402
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,  # noqa: E402
+)
 
 ARC = np.pi / (180 * 3600)
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="-40d44m01.5s", frame="icrs")

@@ -10,6 +10,7 @@ required) and check the contract of the produced ``PRIMARY_BEAM`` variable.
 import numpy as np
 import pytest
 
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.primary_beam.make_pb_symmetric import (
     airy_disk_rorder,
     airy_disk_rorder_v2,
@@ -18,7 +19,6 @@ from astroviper.processing_functions.imaging.primary_beam.make_primary_beam impo
     make_primary_beam_single_field,
     resolve_primary_beam_params,
 )
-from astroviper.utils.beam_models import airy_disk_model
 
 ARCSEC = np.pi / (180 * 3600)
 
@@ -162,10 +162,10 @@ def test_primary_beam_is_casa_power_pattern():
     """PRIMARY_BEAM follows the CASA definition: for the CASA variant, the
     shared CASA-compatible Airy voltage pattern squared (power), identical to
     the simulation code."""
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         casa_airy_disk_response,
     )
-    from astroviper.processing_functions.simulation.antenna_beams import (
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         casa_airy_disk_response as simulation_casa_airy_disk_response,
     )
 
@@ -199,7 +199,7 @@ def test_primary_beam_is_casa_power_pattern():
 def test_primary_beam_is_the_airy_disk_inside_max_rad_and_zero_beyond():
     """CASA's ALMA beam is its Airy power pattern, as before the cut, bit for bit
     inside max_rad_1GHz / (frequency / 1 GHz) and zero beyond it, as CASA's .pb."""
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         casa_airy_disk_response,
     )
 
@@ -235,7 +235,7 @@ def test_default_primary_beam_is_the_uncut_textbook_airy_disk(
 ):
     """The default beam of a telescope is the textbook Airy power pattern, to
     1e-9 (its radial table), with its first sidelobe beyond CASA's table radius."""
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         airy_disk_response,
     )
 
@@ -369,12 +369,12 @@ def test_primary_beam_params_vla_beam():
     picks (34052 MHz at the 33 GHz tie, 43948 MHz in Q band at 45 GHz) at the
     exact radius, and zero beyond 58 arcmin at 1 GHz; with n_sample, on CASA's
     lookup table."""
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        polynomial_beam_response,
-    )
-    from astroviper.utils.beam_models import (
+    from astroviper.processing_functions.antenna_beams.beam_models import (
         EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ,
         read_beam_polynomial_coefficients,
+    )
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        polynomial_beam_response,
     )
 
     assert EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ == pytest.approx(
@@ -467,7 +467,9 @@ def test_primary_beam_params_refused(primary_beam_params, match):
 
 
 def _beam_model(name, casa=False):
-    from astroviper.utils.beam_models import read_beam_polynomial_coefficients
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        read_beam_polynomial_coefficients,
+    )
 
     if name == "EVLA_":
         return read_beam_polynomial_coefficients(name, n_sample=10000 if casa else None)
@@ -488,7 +490,7 @@ def _beam_model(name, casa=False):
 def test_primary_beam_is_the_simulator_beam(name, frequency_coords, casa):
     """The primary beam of a beam model is |J_pp|**2 of the simulator's
     sample_jones for that model, inside and beyond CASA's max_rad_1GHz."""
-    from astroviper.processing_functions.simulation.antenna_beams import (
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         evaluate_beam_models,
         pack_beam_models,
         sample_jones,
@@ -549,13 +551,15 @@ def test_primary_beam_params_beam_model_is_normalized():
 
 
 def _zernike_model():
-    from astroviper.utils.beam_models import read_aperture_polynomial_coefficients
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        read_aperture_polynomial_coefficients,
+    )
 
     return read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
 
 
 def _jones_image_model():
-    from astroviper.processing_functions.simulation.antenna_beams import (
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         make_airy_jones_beam,
     )
 

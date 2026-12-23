@@ -26,6 +26,10 @@ from xradio.image import make_empty_sky_image
 from xradio.measurement_set import load_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     LINEAR_CORR_TO_STOKES,
 )
@@ -38,9 +42,9 @@ from astroviper.processing_functions.imaging.residual_update.prepare_continuum_m
 from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
     residual_update_continuum_single_field,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 DFT = "direct_fourier_transform"
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])

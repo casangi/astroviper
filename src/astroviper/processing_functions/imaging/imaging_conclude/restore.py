@@ -7,6 +7,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from astroviper.utils.io.planes_without_fit import NO_FIT_BEAM, fill_planes_without_fit
 from astroviper.utils.param_docs import shares_param_docs
 
 # FWHM = 2 * sqrt(2 * ln 2) * sigma. Matches the factor used by the PSF Gaussian
@@ -1068,46 +1069,6 @@ def restore_image_arrays(
         "primary_beam_corrected": corrected_seconds,
         "consumed_model": consume,
     }
-
-
-# tclean's beam for every plane when no plane has a fit: a circle of 1e-6
-# arcsec at 0 deg (SIImageStore::makeImageBeamSet).
-NO_FIT_BEAM = (np.radians(1e-6 / 3600.0), np.radians(1e-6 / 3600.0), 0.0)
-
-
-def fill_planes_without_fit(beams, no_fit_beam=None):
-    """Give every plane without a fit the beam ``tclean`` gives it.
-
-    A plane without a fit has a beam that is not finite or an axis that is not
-    positive. ``tclean`` (``SIImageStore::makeImageBeamSet``) gives it the first
-    beam of largest area of the planes with a fit, else ``no_fit_beam``.
-
-    Parameters
-    ----------
-    beams : numpy.ndarray
-        ``[major, minor, pa]`` along the last axis, the planes in C order.
-    no_fit_beam : sequence of float, optional
-        The beam of every plane when no plane has a fit, in the units of
-        ``beams`` (:data:`NO_FIT_BEAM` in radians). ``None`` (default) leaves
-        such beams as they are.
-
-    Returns
-    -------
-    numpy.ndarray
-        ``beams`` itself when there is nothing to fill, else a filled copy.
-    """
-    planes = np.reshape(beams, (-1, 3))
-    fitted = np.isfinite(planes).all(axis=1) & (planes[:, 0] > 0) & (planes[:, 1] > 0)
-    if fitted.all() or (not fitted.any() and no_fit_beam is None):
-        return beams
-    filled = planes.copy()
-    if fitted.any():
-        area = np.full(len(planes), -np.inf)
-        area[fitted] = planes[fitted, 0] * planes[fitted, 1]
-        filled[~fitted] = planes[np.argmax(area)]
-    else:
-        filled[:] = no_fit_beam
-    return filled.reshape(np.shape(beams))
 
 
 def _restored_beam_variable(beam_da, beams):

@@ -447,7 +447,7 @@ def _make_store(tmp_path, n_total, task_chunks, image_chunking):
     ``sky_residual`` for ``n_total`` channels, 4x4 pixels, Stokes I and Q."""
     import zarr
 
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
 
     store = str(tmp_path / "chunked.img.zarr")
     zarr.open_group(store, mode="w")
@@ -467,7 +467,7 @@ def _make_store(tmp_path, n_total, task_chunks, image_chunking):
 @pytest.fixture
 def write_spy(monkeypatch):
     """Record every chunk write's global frequency slice; optionally fail one."""
-    import astroviper.utils.io as io_module
+    import astroviper.utils.io.image_store as io_module
 
     original = io_module.write_result_chunk
     spy = {"slices": [], "fail_on_call": None}

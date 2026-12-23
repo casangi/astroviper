@@ -607,7 +607,7 @@ def test_hogbom_multi_term_rejection_precedes_every_write(
     """H5 rejects before writing input weights, creating output, or overwriting it."""
     from importlib import import_module
 
-    import astroviper.utils.io as image_io
+    import astroviper.utils.io.image_store as image_io
 
     store, params, _, _ = continuum_input
     params = {**params, "n_taylor_terms": n_taylor_terms}

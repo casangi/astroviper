@@ -53,7 +53,9 @@ def test_unsupported_configuration_fails_before_any_io(
             "Malformed configuration reached filesystem or input preflight"
         )
 
-    monkeypatch.setattr("astroviper.utils.io.check_image_output_destination", forbidden)
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.check_image_output_destination", forbidden
+    )
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden)
     monkeypatch.setattr(
         "astroviper.node_tasks.imaging.config_check.preflight_imaging_inputs", forbidden

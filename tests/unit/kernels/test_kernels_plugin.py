@@ -907,8 +907,8 @@ def test_a_driver_runs_the_selection_through_its_default(tmp_path):
     from xradio.image import make_empty_sky_image, write_image
 
     from astroviper.processing_functions.imaging.model_update.deconvolvers import hogbom
-    from astroviper.utils.beam_models import airy_disk_model
-    from astroviper.utils.telescope_layout import read_telescope_layout
+    from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+    from astroviper.processing_functions.simulation.telescope_layout import read_telescope_layout
     from tests.kernels_plugin import DRIVERS
 
     drivers = {name: getattr(import_module(module), name) for module, name in DRIVERS}

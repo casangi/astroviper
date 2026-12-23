@@ -5,7 +5,9 @@ import xarray as xr
 import xradio.measurement_set  # noqa: F401 -- registers the xr_ms accessor
 from scipy.constants import speed_of_light
 
-from astroviper.utils.coordinate_transforms import calculate_uvw_rotation
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    calculate_uvw_rotation,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,

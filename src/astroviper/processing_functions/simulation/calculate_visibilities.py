@@ -7,12 +7,12 @@ For every time ``t``, baseline ``b = (a1, a2)``, channel ``nu`` and point source
 
 where ``S`` is the 4-correlation flux of the source, ``J_a`` the antenna Jones
 vector sampled at the source direction relative to the antenna pointing
-(:func:`~astroviper.processing_functions.simulation.antenna_beams.sample_jones`),
+(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.sample_jones`),
 ``M`` the Mueller matrix restricted to ``mueller_selection``
-(:func:`~astroviper.processing_functions.simulation.antenna_beams.apply_mueller`),
+(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.apply_mueller`),
 ``k_s`` the rotated direction vector of the source with respect to the phase
 centre and ``n_s`` its ``n`` direction cosine
-(:func:`~astroviper.utils.coordinate_transforms.calculate_uvw_rotation`).
+(:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`).
 
 Extended sources (Gaussians, limb-darkened disks, Gaussian rings, m-rings,
 crescents, annuli, exponential disks, tapered power laws and shapelets -- the
@@ -40,12 +40,15 @@ from __future__ import annotations
 
 import numpy as np
 
-from astroviper.processing_functions.simulation.antenna_beams import (
+from astroviper.processing_functions.antenna_beams.jones_beams import (
     SPEED_OF_LIGHT,
     apply_mueller,
     sample_jones,
 )
-from astroviper.utils.coordinate_transforms import calculate_uvw_rotation, sin_project
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    calculate_uvw_rotation,
+    sin_project,
+)
 
 
 def _broadcast_index(n: int, size: int) -> int:
@@ -69,7 +72,7 @@ def rotation_vectors(phase_center, source_ra_dec, n_time):
     -------
     k : np.ndarray, [n_time, n_source, 3] float64
         Rotated direction vector of every source, ``uvw_rotation_matrix @ lmn_rot``
-        of :func:`~astroviper.utils.coordinate_transforms.calculate_uvw_rotation`.
+        of :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`.
     n : np.ndarray, [n_time, n_source] float64
         ``n`` direction cosine of every source, ``1 - lmn_rot[2]``.
     """
@@ -94,7 +97,7 @@ def source_frame_uvw(uvw, frequency, phase_center_ra_dec, source_ra_dec):
 
     The phase-centre ``uvw`` (``w`` towards the phase centre) are rotated so
     that ``w'`` points at the source: ``uvw' = uvw @ R`` with the rotation of
-    :func:`~astroviper.utils.coordinate_transforms.calculate_uvw_rotation`
+    :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`
     (the same rotation the point-source kernel uses for the phase, so the
     extended-source responses and the kernel are exactly consistent).  For a
     source at the phase centre the rotation is the identity.
@@ -177,7 +180,7 @@ def calculate_visibilities(
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``packed_beam_models`` for each antenna.
     packed_beam_models : list of dict
-        From :func:`~astroviper.processing_functions.simulation.antenna_beams.pack_beam_models`.
+        From :func:`~astroviper.processing_functions.antenna_beams.jones_beams.pack_beam_models`.
     parallactic_angle : np.ndarray, [n_time], radians
     mueller_selection : np.ndarray of int
     processing_function_threads : int

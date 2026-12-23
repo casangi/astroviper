@@ -13,6 +13,10 @@ rotation to the source frame).
 import numpy as np
 import pytest
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+    sin_project,
+)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     elliptical_gaussian_uv_taper,
 )
@@ -32,8 +36,9 @@ from astroviper.processing_functions.simulation.calculate_visibilities_cpp impor
     cpp_kernel_available,
 )
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
-from astroviper.utils.coordinate_transforms import inverse_sin_project, sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 

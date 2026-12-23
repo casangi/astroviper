@@ -196,7 +196,7 @@ def get_moments_data_variable_definitions(
     """Build the on-disk data-variable definitions for the requested moments.
 
     Used by the distributed application together with
-    :func:`astroviper.utils.io.create_empty_data_variables_on_disk` to
+    :func:`astroviper.utils.io.image_store.create_empty_data_variables_on_disk` to
     pre-allocate the output Zarr arrays.
 
     Parameters
@@ -215,7 +215,7 @@ def get_moments_data_variable_definitions(
     -------
     dict
         ``{variable_key: {"dims", "dtype", "name"}}`` in the style of
-        ``astroviper.utils.io.imaging_data_variables_and_dims_*``.
+        ``astroviper.utils.io.image_store.imaging_data_variables_and_dims_*``.
     """
     value_dtype = "<f4" if single_precision_image else "<f8"
     definitions = {}

@@ -451,7 +451,7 @@ def imaging_cycle(
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
         ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
@@ -468,7 +468,7 @@ def imaging_cycle(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
@@ -480,7 +480,7 @@ def imaging_cycle(
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
         the bool plane loaded from it
-        (:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
@@ -659,7 +659,9 @@ def imaging_cycle(
         resolve_auto_max_cycles,
         update_counts,
     )
-    from astroviper.utils.clean_mask import install_clean_mask
+    from astroviper.processing_functions.imaging.utils.clean_mask import (
+        install_clean_mask,
+    )
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []

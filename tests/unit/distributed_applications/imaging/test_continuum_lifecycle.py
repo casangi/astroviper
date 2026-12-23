@@ -9,7 +9,7 @@ import zarr
 
 from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
 from astroviper.processing_functions.imaging.imager_registry import imager_name
-from astroviper.utils.continuum_cache import remove_cache_group
+from astroviper.utils.io.continuum_cache import remove_cache_group
 from tests.utils.continuum_images import make_continuum_image
 from tests.utils.recording_imager import record_imager_method
 

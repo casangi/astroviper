@@ -1,7 +1,7 @@
 from astroviper.utils.param_docs import shares_param_docs
 
 # Image variables the node task writes when the distributed application gives
-# an image store (keys of the io registry, ``astroviper.utils.io``).
+# an image store (keys of the io registry, ``astroviper.utils.io.image_store``).
 POINT_SPREAD_FUNCTION_IMAGE_VARIABLES = [
     "point_spread_function",
     "beam_fit_params_point_spread_function",
@@ -167,7 +167,7 @@ def point_spread_function_cube_single_field(
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
         ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
@@ -184,7 +184,7 @@ def point_spread_function_cube_single_field(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
@@ -198,7 +198,7 @@ def point_spread_function_cube_single_field(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -345,7 +345,7 @@ def point_spread_function_cube_single_field(
     if input_data is not None:
         ps_xdt = input_data
     else:
-        from astroviper.utils.node_task_io import load_processing_set
+        from astroviper.node_tasks.load_data import load_processing_set
 
         ps_xdt = load_processing_set(
             io_engine,
@@ -465,7 +465,7 @@ def point_spread_function_cube_single_field(
 
     start = time.time()
     if image_store is not None:
-        from astroviper.utils.io import write_result_chunk
+        from astroviper.utils.io.image_store import write_result_chunk
 
         write_result_chunk(
             io_engine,

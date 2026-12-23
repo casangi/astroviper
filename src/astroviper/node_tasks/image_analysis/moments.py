@@ -8,7 +8,7 @@ into memory), calls the science function
 :func:`astroviper.processing_functions.image_analysis.moments`, and writes the
 resulting moment maps into the pre-allocated Zarr store using the parallel
 chunk-writer
-:func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.  This
+:func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.  This
 mirrors the ``feather`` / ``image_cube_single_field`` node tasks.
 """
 
@@ -298,7 +298,7 @@ def moments(
     graph_mode : bool, default True
         If ``True`` the moment maps are written into the pre-allocated Zarr
         store with
-        :func:`~astroviper.utils.io.write_result_chunk_to_disk_using_zarr`;
+        :func:`~astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`;
         if ``False`` the chunk dataset is returned instead of written (used
         for standalone testing).
     memory_budget_gb : float, default 1.0
@@ -319,7 +319,7 @@ def moments(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -372,7 +372,7 @@ def moments(
     )
 
     block_des = {**selection, **data_selection["img"]}
-    from astroviper.utils.node_task_io import open_image
+    from astroviper.node_tasks.load_data import open_image
 
     lazy_xds = open_image(io_engine, input_image_store)
     # dimension_flags are FULL-IMAGE flags (built once by the driver/caller);
@@ -472,7 +472,7 @@ def moments(
         moments_data_variables = [
             moment_data_variable_key(name) for name in normalize_moments(moments)
         ]
-    from astroviper.utils.io import write_result_chunk
+    from astroviper.utils.io.image_store import write_result_chunk
 
     write_result_chunk(
         io_engine,

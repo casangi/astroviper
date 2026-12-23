@@ -340,7 +340,7 @@ def deconvolution_per_channel(return_dict, time_index=0):
     statistics, at the row of its channel number for a plane without one,
     and takes the final residual entropy and RMS from those statistics. The
     result holds the array arguments of
-    :func:`~astroviper.utils.report_plots.plot_deconvolution_summary`.
+    :func:`~astroviper.distributed_applications.reports.report_plots.plot_deconvolution_summary`.
 
     Parameters
     ----------

@@ -104,6 +104,7 @@ def uv_continuum_subtraction(
     import toolviper.utils.logger as logger
     from xradio.measurement_set import load_processing_set
 
+    from astroviper.node_tasks.load_data import stored_data_group
     from astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction import (
         DEFAULT_MS_DATA_GROUP_OUT_MODIFIED,
         weighted_spectrum_sums,
@@ -111,8 +112,9 @@ def uv_continuum_subtraction(
     from astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction import (
         uv_continuum_subtraction as uv_continuum_subtraction_pf,
     )
-    from astroviper.utils.measurement_set_tools import write_visibility_chunk_to_disk
-    from astroviper.utils.node_task_io import stored_data_group
+    from astroviper.utils.io.measurement_set_v4 import (
+        write_visibility_chunk_to_disk,
+    )
 
     task_start = time.time()
     out_modified = dict(

@@ -6,10 +6,10 @@ import os
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+from astroviper.processing_functions.antenna_beams.airy_disk import (
     CASA_AIRY_N_SAMPLE,
 )
-from astroviper.utils.beam_models import (
+from astroviper.processing_functions.antenna_beams.beam_models import (
     DEG_TO_RAD,
     airy_disk_model,
     read_aperture_polynomial_coefficients,

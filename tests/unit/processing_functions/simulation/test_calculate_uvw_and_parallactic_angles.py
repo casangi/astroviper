@@ -7,7 +7,7 @@ import textwrap
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.simulation.calculate_parallactic_angles import (
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
     calculate_parallactic_angles,
     find_representative_angles,
 )

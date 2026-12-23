@@ -107,7 +107,7 @@ def test_graph_mode_writes_chunks_into_preallocated_store(input_image, tmp_path)
     from astroviper.processing_functions.image_analysis.moments import (
         collapsed_moment_axis_coords,
     )
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
 
     path, img_xds = input_image
     out_path = str(tmp_path / "moments.img.zarr")
@@ -172,7 +172,7 @@ def test_returns_timing_frame(input_image, tmp_path):
     from astroviper.processing_functions.image_analysis.moments import (
         collapsed_moment_axis_coords,
     )
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
 
     out_path = str(tmp_path / "timing.img.zarr")
     parallel_coords = {"m": make_parallel_coord(coord=img_xds.m, n_chunks=1)}
@@ -222,7 +222,7 @@ def test_read_block_covers_block_plus_decode_transient(tmp_path):
     import zarr
 
     node = importlib.import_module("astroviper.node_tasks.image_analysis.moments")
-    from astroviper.utils.node_task_io import open_image
+    from astroviper.node_tasks.load_data import open_image
 
     moment_axis_read_block = node.moment_axis_read_block
 
@@ -343,7 +343,7 @@ def test_timing_frame_records_strategy(input_image, tmp_path):
     out.drop_vars([key.upper() for key in keys]).to_zarr(store, mode="w")
     from graphviper.graph_tools.coordinate_utils import make_parallel_coord
 
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
 
     parallel_coords = {"m": make_parallel_coord(coord=img_xds["m"], n_chunks=2)}
     create_empty_data_variables_on_disk(

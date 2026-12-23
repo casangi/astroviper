@@ -59,8 +59,8 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
     FirstRoundRows,
     SpectrumRegions,
 )
-from astroviper.utils.chunk_io import write_zarr_sharded
-from astroviper.utils.io import (
+from astroviper.utils.io.chunk_io import write_zarr_sharded
+from astroviper.utils.io.image_store import (
     create_empty_data_variables_on_disk,
     write_zarr_image_store,
 )
@@ -983,7 +983,7 @@ def test_transient_errors_of_the_drivers_stores_are_retried(
     """A Lustre eviction fails with EIO the creation of the pass's partials
     store and the write of the first-round rows, once each: each is
     repeated, and the pass gives the results of one without them."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     store = _new_store(cube, layout, str(tmp_path / "first_round.zarr"))
     monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
@@ -1029,7 +1029,7 @@ def test_transient_errors_of_the_drivers_stores_are_retried(
 
 def test_stored_bytes_retries_a_transient_error(tmp_path, monkeypatch):
     """The sizes of a store's files are counted again after a transient EIO."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     store = tmp_path / "store.zarr"
     (store / "c").mkdir(parents=True)

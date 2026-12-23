@@ -471,7 +471,7 @@ def _select_chunk_writer(
 
         return write
 
-    from astroviper.utils.io import write_result_chunk
+    from astroviper.utils.io.image_store import write_result_chunk
 
     def write(chunk_xds, chunk_task_coords):
         write_result_chunk(
@@ -1184,7 +1184,7 @@ def image_cube_single_field(
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
         ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
@@ -1201,7 +1201,7 @@ def image_cube_single_field(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
@@ -1213,7 +1213,7 @@ def image_cube_single_field(
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
         the bool plane loaded from it
-        (:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
@@ -1280,7 +1280,7 @@ def image_cube_single_field(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -1299,9 +1299,9 @@ def image_cube_single_field(
         Measurement Set with XRADIO's ``xradio_msv2`` engine and gives every
         task, per MSv4 of its ``data_selection``, the data group's variables
         already restricted to that selection (lazily indexed arrays; see
-        :func:`~astroviper.utils.measurement_set_v2_input.add_lazy_input_data`).
+        :func:`~astroviper.utils.io.measurement_set_v2_input.add_lazy_input_data`).
         The task reads them with
-        :func:`~astroviper.utils.measurement_set_v2_input.load_processing_set_msv2`
+        :func:`~astroviper.utils.io.measurement_set_v2_input.load_processing_set_msv2`
         (used only when ``input_data`` is ``None``; ``io_engine`` and
         ``data_group`` are not consulted for the read). Any read error skips
         the chunk, as for the other inputs, except
@@ -1312,7 +1312,7 @@ def image_cube_single_field(
     graph_mode : bool, optional
         If ``True`` (default) each kept variable's slice is written into the
         pre-allocated Zarr store with
-        :func:`~astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.  If
+        :func:`~astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.  If
         ``False`` the whole chunk image is written with ``to_zarr``.
     image_chunking : dict, optional
         On-disk chunk shape of the image store as ``{dimension_name:
@@ -1326,15 +1326,15 @@ def image_cube_single_field(
         Shard shape of the (Zarr v3 sharded) image store as ``{dimension_name:
         shard_size}``; when set together with ``io_engine="chunk"`` the chunks are
         written with
-        :func:`~astroviper.utils.chunk_io.write_zarr_sharded`.
+        :func:`~astroviper.utils.io.chunk_io.write_zarr_sharded`.
         ``None`` (default) selects the unsharded writer.
     output_image_format : str, optional
         On-disk format of the image store this task writes into: ``"zarr"``
         (default) or ``"fits"``.  With ``"fits"`` the chunk is ``pwrite``-en
         directly into the pre-created XRADIO-conformant FITS files
-        (:func:`~astroviper.utils.chunk_io.write_fits`;
+        (:func:`~astroviper.utils.io.chunk_io.write_fits`;
         the driver created them with
-        :func:`~astroviper.utils.chunk_io.create_empty_fits_images`).
+        :func:`~astroviper.utils.io.chunk_io.create_empty_fits_images`).
     task_time_kill_switch_seconds : float, optional
         Watchdog: if a node task's total wall time exceeds this many seconds, it
         writes an error log with that task's full timing breakdown and then raises,
@@ -1544,7 +1544,7 @@ def image_cube_single_field(
         else:
             # A Measurement Set v2's lazily indexed selection (attached by the
             # distributed application) is read by XRADIO's xradio_msv2 engine.
-            from astroviper.utils.node_task_io import load_processing_set
+            from astroviper.node_tasks.load_data import load_processing_set
 
             ps_xdt = load_processing_set(
                 io_engine,
@@ -1565,7 +1565,7 @@ def image_cube_single_field(
         # A Measurement Set v2 that changed after the distributed application
         # opened it no longer matches the graph: every remaining task would be
         # inconsistent, which a skipped chunk would hide, so the run aborts.
-        from astroviper.utils.measurement_set_v2_input import is_fatal_load_error
+        from astroviper.utils.io.measurement_set_v2_input import is_fatal_load_error
 
         if is_fatal_load_error(exc):
             raise

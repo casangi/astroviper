@@ -214,7 +214,7 @@ def image_cube_single_field(
     ps_store : str
         Path of the input visibilities: a processing set (Zarr store) or a
         Measurement Set v2 (a casacore table directory, see
-        :func:`~astroviper.utils.measurement_set_v2.is_measurement_set_v2`).
+        :func:`~astroviper.utils.io.measurement_set_v2.is_measurement_set_v2`).
         A Measurement Set v2 is imaged without converting it: the driver opens
         it with XRADIO's ``xradio_msv2`` engine
         (:func:`xradio.measurement_set.open_msv2`, in the XRADIO releases that
@@ -703,7 +703,7 @@ def image_cube_single_field(
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
         ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
@@ -720,7 +720,7 @@ def image_cube_single_field(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
@@ -732,7 +732,7 @@ def image_cube_single_field(
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
         the bool plane loaded from it
-        (:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
@@ -797,7 +797,7 @@ def image_cube_single_field(
     io_engine : {"chunk", "xradio"}
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -1120,7 +1120,7 @@ def image_cube_single_field(
 
             check_find_continuum_first_round(image_params, output_image_format)
 
-    from astroviper.utils.io import check_image_output_destination
+    from astroviper.utils.io.image_store import check_image_output_destination
 
     check_image_output_destination(
         image_store, overwrite=overwrite, output_image_format=output_image_format
@@ -1138,6 +1138,7 @@ def image_cube_single_field(
     from astroviper.distributed_applications.imaging.driver_steps import (
         check_task_inputs,
         get_data_group_of_tasks,
+        load_clean_mask,
         log_driver_timing,
         make_empty_image_xds,
         make_frequency_parallel_coords,
@@ -1149,12 +1150,11 @@ def image_cube_single_field(
         correlation_selection,
         correlations_for_stokes,
     )
-    from astroviper.utils.clean_mask import load_clean_mask
-    from astroviper.utils.io import (
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )
-    from astroviper.utils.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
 
     if compressor is None:
         compressor = Blosc(cname="lz4", clevel=5)
@@ -1168,7 +1168,7 @@ def image_cube_single_field(
 
     check_input_storage(locals(), input_is_msv2=input_is_msv2)
     if input_is_msv2:
-        from astroviper.utils.measurement_set_v2_input import require_msv2_engine
+        from astroviper.utils.io.measurement_set_v2_input import require_msv2_engine
 
         require_msv2_engine()
 
@@ -1201,7 +1201,7 @@ def image_cube_single_field(
     # cannot read, an MSv4 without the data group or one of the roles the
     # imaging reads) leave no image behind. Lazy: only the metadata is read.
     if input_is_msv2:
-        from astroviper.utils.measurement_set_v2_input import (
+        from astroviper.utils.io.measurement_set_v2_input import (
             check_data_group_msv2,
             open_processing_set_msv2,
         )
@@ -1341,7 +1341,7 @@ def image_cube_single_field(
     # through XRADIO's engine. Nothing is read here.
     timing_distributed_application["T_add_lazy_input_data"] = 0.0
     if input_is_msv2:
-        from astroviper.utils.measurement_set_v2_input import add_lazy_input_data
+        from astroviper.utils.io.measurement_set_v2_input import add_lazy_input_data
 
         start = time.time()
         add_lazy_input_data(
@@ -1437,7 +1437,7 @@ def image_cube_single_field(
     # Preflight diagnostics belong to the output metadata and driver result;
     # cube nodes do not consume them.
     if report is not None:
-        from astroviper.utils.report import report_kernels
+        from astroviper.distributed_applications.reports.report import report_kernels
 
         # The report says which implementation ran each kernel call: a
         # selection is traced (see report_kernels; results unchanged).
@@ -1514,13 +1514,13 @@ def image_cube_single_field(
     # processes_with_mpi arms can end the process.
     planes_without_fit = None
     if output_image_format == "fits":
-        from astroviper.utils.chunk_io import fill_fits_beams_without_fit
+        from astroviper.utils.io.chunk_io import fill_fits_beams_without_fit
 
         planes_without_fit = fill_fits_beams_without_fit(
             image_store, image_data_variables_keep
         )
     elif "beam_fit_params_sky_restored" in image_data_variables_keep:
-        from astroviper.utils.io import fill_zarr_restored_beams_without_fit
+        from astroviper.utils.io.image_store import fill_zarr_restored_beams_without_fit
 
         fill_zarr_restored_beams_without_fit(image_store)
 
@@ -1643,10 +1643,12 @@ def image_cube_single_field(
     if report is not None:
         # The module, not its make_report: that name would be local to this
         # whole function.
-        import astroviper.utils.report
+        import astroviper.distributed_applications.reports.report
 
-        imaging_dict["report"] = astroviper.utils.report.make_report(
-            make_report, imaging_dict, report=report, thread_info=thread_info
+        imaging_dict["report"] = (
+            astroviper.distributed_applications.reports.report.make_report(
+                make_report, imaging_dict, report=report, thread_info=thread_info
+            )
         )
     return imaging_dict
 
@@ -1659,7 +1661,7 @@ def make_report(
     """Make the report of an ``image_cube_single_field`` run from its return dict.
 
     A run given ``report`` makes its report with this function once its
-    output is written, through :func:`astroviper.utils.report.make_report`,
+    output is written, through :func:`astroviper.distributed_applications.reports.report.make_report`,
     which logs a failure and keeps the results. Called after the run, it
     makes the report of a run made without ``report``, again in another
     format, or after a report failed, also in another session from a return
@@ -1881,8 +1883,8 @@ def _create_empty_fits_images(
     restoring_beam : list of float or None
         The restoring beam of a restore.
     """
-    from astroviper.utils.chunk_io import create_empty_fits_images
-    from astroviper.utils.io import (
+    from astroviper.utils.io.chunk_io import create_empty_fits_images
+    from astroviper.utils.io.image_store import (
         imaging_data_variables_and_dims_double_precision,
         imaging_data_variables_and_dims_single_precision,
     )
@@ -1930,7 +1932,7 @@ def _shard_task_priorities(
     dict or None
         The priority of each task ID, or ``None`` for unsharded variables.
     """
-    from astroviper.utils.chunk_io import compute_shard_task_priorities
+    from astroviper.utils.io.chunk_io import compute_shard_task_priorities
 
     task_priorities = compute_shard_task_priorities(
         image_store, image_data_variables_keep[0], node_task_data_mapping

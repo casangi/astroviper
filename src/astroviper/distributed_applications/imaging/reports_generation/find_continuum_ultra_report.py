@@ -28,12 +28,12 @@ def find_continuum_ultra_report(return_dict, report_store, report="html"):
     """Make the report of a ``find_continuum_ultra`` run.
 
     The processing section is the one of every distributed application
-    (:func:`~astroviper.utils.report.add_processing_section`): the task stream
+    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`): the task stream
     has the frequency and merge tasks of every pass over the image store, and
     the driver's work between the passes shows as the gaps between them. The
     results section holds the continuum ranges and flags, the spectrum of the
     last computed round with the continuum ranges
-    (:func:`~astroviper.utils.report_plots.plot_continuum_selection`), one row
+    (:func:`~astroviper.distributed_applications.reports.report_plots.plot_continuum_selection`), one row
     per round and one row per pass.
 
     Parameters
@@ -57,8 +57,14 @@ def find_continuum_ultra_report(return_dict, report_store, report="html"):
     from astroviper.distributed_applications.imaging.find_continuum_ultra import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
-    from astroviper.utils.report import Report, add_processing_section, report_path
-    from astroviper.utils.report_plots import plot_continuum_selection
+    from astroviper.distributed_applications.reports.report import (
+        Report,
+        add_processing_section,
+        report_path,
+    )
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_continuum_selection,
+    )
 
     tasks = return_dict["timing_node_tasks"]
     load, write = (

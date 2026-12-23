@@ -470,7 +470,9 @@ def sky_model_image(
         primary beam is applied.  Real, except for a cross-hand correlation
         of components with complex fluxes, which is complex.
     """
-    from astroviper.utils.coordinate_transforms import sin_project
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
 
     l_axis = np.asarray(l_axis, dtype=np.float64)
     m_axis = np.asarray(m_axis, dtype=np.float64)

@@ -28,7 +28,9 @@ def check_kept_variables(
     fits : bool
         Whether to require the fixed FITS writer's image/beam dimensions.
     """
-    from astroviper.utils.io import imaging_data_variables_and_dims_double_precision
+    from astroviper.utils.io.image_store import (
+        imaging_data_variables_and_dims_double_precision,
+    )
 
     # --- Registry keys ---
     # Reject a typo before the output code indexes its variable definitions.
@@ -185,7 +187,7 @@ def check_output_layout(config, *, parallel_coords=None, image_shape=None):
     """
     # --- Layout schema ---
     # A positive count and a known dimension are decidable before partitioning.
-    from astroviper.utils.io import validate_image_chunking_and_sharding
+    from astroviper.utils.io.image_store import validate_image_chunking_and_sharding
 
     # Before mapping, only image extents and explicit disk chunks are known.
     # Once task coordinates exist, the same validator checks write alignment.
@@ -264,7 +266,7 @@ def check_output_codec(config):
     if int(zarr.__version__.split(".")[0]) >= 3:
         from zarr.abc.codec import BytesBytesCodec
 
-        from astroviper.utils.io import to_zarr_v3_codec
+        from astroviper.utils.io.image_store import to_zarr_v3_codec
 
         if not isinstance(compressor, BytesBytesCodec) and not callable(
             getattr(compressor, "get_config", None)

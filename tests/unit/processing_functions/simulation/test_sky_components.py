@@ -5,6 +5,10 @@ import numpy as np
 import pytest
 from astropy.coordinates import SkyCoord
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+    sin_project,
+)
 from astroviper.processing_functions.simulation import (
     COMPONENT_KINDS,
     calculate_visibilities,
@@ -23,8 +27,9 @@ from astroviper.processing_functions.simulation.sky_components import (
     stokes_sky_model_images,
     total_stokes_flux,
 )
-from astroviper.utils.coordinate_transforms import inverse_sin_project, sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 PC = np.array([[5.2337, 0.7109]])

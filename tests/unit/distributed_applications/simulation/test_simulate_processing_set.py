@@ -13,21 +13,21 @@ import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.simulation.simulate_processing_set import (
     DISTRIBUTED_APPLICATION_TIMING_PHASES,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_model,
+    read_aperture_polynomial_coefficients,
+)
 from astroviper.processing_functions.simulation import (
     simulate_processing_set as simulate_processing_set_pf,
 )
 from astroviper.processing_functions.simulation.calculate_noise import (
     DEFAULT_NOISE_PARAMS,
 )
-from astroviper.utils.beam_models import (
-    airy_disk_model,
-    read_aperture_polynomial_coefficients,
-)
-from astroviper.utils.data_partitioning import check_compute_resources
-from astroviper.utils.telescope_layout import (
+from astroviper.processing_functions.simulation.telescope_layout import (
     observatory_position,
     read_telescope_layout,
 )
+from astroviper.utils.data_partitioning import check_compute_resources
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 SOURCE = SkyCoord(ra="19h59m50.51793355s", dec="+40d48m11.3694551s", frame="fk5")
@@ -417,7 +417,9 @@ def test_sky_image_output(tmp_path):
     """sky_image_params writes the simulated sky on the imager's grid as Stokes planes in Jy/pixel."""
     from xradio.image import load_image
 
-    from astroviper.utils.coordinate_transforms import celestial_coord_to_sin_pixel
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        celestial_coord_to_sin_pixel,
+    )
 
     arcsec = np.pi / (180 * 3600)
     image_size = [96, 96]
@@ -510,7 +512,9 @@ def test_sky_model_image_through_the_driver(tmp_path):
     its one non-zero pixel."""
     from xradio.image import make_empty_sky_image, write_image
 
-    from astroviper.utils.coordinate_transforms import inverse_sin_project
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        inverse_sin_project,
+    )
 
     arcsec = np.pi / (180 * 3600)
     image = make_empty_sky_image(

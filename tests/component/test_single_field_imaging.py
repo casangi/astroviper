@@ -55,6 +55,10 @@ from astroviper.distributed_applications.imaging.image_cube_single_field import 
     image_cube_single_field,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
 from astroviper.processing_functions.image_analysis import (
     common_beam,
     correcting_beam,
@@ -75,9 +79,9 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     CYCLE_TIMING_FIELDS,
     MODEL_FLUX_SIGN_FIELDS,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PS_STORE = "twhya_selfcal_lsrk_5chans.ps.zarr"
 

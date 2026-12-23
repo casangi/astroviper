@@ -33,7 +33,7 @@ def make_empty_image_xds(
     from xradio.image import make_empty_sky_image
 
     from astroviper.utils.data_group_tools import modify_data_groups_xds
-    from astroviper.utils.io import image_data_groups_for_kept_variables
+    from astroviper.utils.io.image_store import image_data_groups_for_kept_variables
 
     start = time.time()
     img_xds = make_empty_sky_image(
@@ -287,3 +287,46 @@ def log_driver_timing(timing, phases, total_key):
             total_label="TOTAL (driver wall time)",
         )
     )
+
+
+def load_clean_mask(clean_mask, image_size):
+    """Load and validate an optional two-dimensional CLEAN mask.
+
+    Parameters
+    ----------
+    clean_mask : str or os.PathLike or None
+        Path of a NumPy ``.npy`` file holding one image plane.
+    image_size : sequence of int
+        Expected ``(l, m)`` shape of the plane.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        C-contiguous bool plane, ``True`` where the file holds a value greater
+        than 0.5; ``None`` when ``clean_mask`` is ``None``.
+
+    Raises
+    ------
+    ValueError
+        If the plane does not have shape ``image_size``, holds non-finite values
+        or selects no pixel.
+    """
+    if clean_mask is None:
+        return None
+
+    import numpy as np
+
+    clean_mask_array = np.squeeze(np.asarray(np.load(clean_mask)))
+    expected_shape = tuple(int(value) for value in image_size)
+    if clean_mask_array.ndim != 2 or clean_mask_array.shape != expected_shape:
+        raise ValueError(
+            "clean_mask must contain one 2-D image plane with shape "
+            f"{expected_shape}; received {clean_mask_array.shape}."
+        )
+    if not np.all(np.isfinite(clean_mask_array)):
+        raise ValueError("clean_mask contains non-finite values.")
+
+    clean_mask_array = np.ascontiguousarray(clean_mask_array > 0.5)
+    if not np.any(clean_mask_array):
+        raise ValueError("clean_mask does not select any pixels.")
+    return clean_mask_array

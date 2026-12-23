@@ -8,8 +8,12 @@ import dask.array as da
 import numpy as np
 import xarray as xr
 
-from astroviper.utils._gaussian_math import normalize_angle as _normalize_theta
-from astroviper.utils._gaussian_math import sigma_from_fwhm as _sigma_from_fwhm
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    normalize_angle as _normalize_theta,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    sigma_from_fwhm as _sigma_from_fwhm,
+)
 
 ArrayLike2D = np.ndarray | da.Array
 OutputKind = Literal["match", "xarray", "numpy", "dask"]
