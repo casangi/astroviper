@@ -207,12 +207,15 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 # cannot on the GitHub Linux runner builds of Python 3.12 and 3.13): the steps
 # at the peaks are done in place.
 #
-#   load_processing_set          2.0 + 0.5   visibilities, weights, flags, uvw
-#   imaging_setup_single_field  10.0 + 0.5   PSF, primary beam and imaging
+#   load_processing_set          1.8 + 0.5   visibilities, weights, flags, uvw
+#                                            (macOS arm64)
+#   imaging_setup_single_field   9.0 + 0.5   PSF, primary beam (one plane for
+#                                            both correlations) and imaging
 #                                            weights of two correlations, with
 #                                            the padded complex grid and FFT of
 #                                            the PSF; peaks in the main lobe
-#                                            extraction of the PSF fit
+#                                            extraction of the PSF fit (macOS
+#                                            arm64)
 #   residual_update              7.8 + 0.5   degridding, gridding and FFTs
 #   model_update                 2.5 + 0.5   the model cube of two planes is
 #                                            created in the first call; later
@@ -225,25 +228,23 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #                                            the residual taken to it; 7.00
 #                                            measured on macOS arm64 only)
 #   calculate_plane_statistics   3.2 + 0.5   plane statistics temporaries
-#   write_result_chunk           2.0 + 0.5   the Blosc output buffer of one
-#                                            variable (its two planes are one
-#                                            on-disk chunk), allocated at the
-#                                            uncompressed size and shrunk in
-#                                            place; a copy of the cube exceeds
-#                                            it. numcodecs before 0.16 copies
-#                                            the compressed bytes out of that
-#                                            buffer instead (dest[:cbytes]),
-#                                            which adds the compressed size:
-#                                            3.8 planes here; CI installs
-#                                            numcodecs 0.16.5 and 0.17.0
+#   write_result_chunk           4.0 + 0.5   the primary beam: its two planes
+#                                            are one on-disk chunk, but one
+#                                            plane in memory, so the chunk is
+#                                            made for the write (2.0), and the
+#                                            Blosc output buffer, allocated at
+#                                            the uncompressed size and shrunk
+#                                            in place (2.0). The variables
+#                                            with their own planes need only
+#                                            the buffer (macOS arm64)
 PHASES = [
     # the node task's loader and writer (both I/O engines), imported at every
     # call, so the module attributes wrapped here are what it calls
-    ("astroviper.node_tasks.load_data", "load_processing_set", 2.5),
+    ("astroviper.node_tasks.load_data", "load_processing_set", 2.3),
     (
         "astroviper.processing_functions.imaging.imaging_setup.imaging_setup",
         "imaging_setup_single_field",
-        10.5,
+        9.5,
     ),
     (
         "astroviper.processing_functions.imaging.imager_cube_single_field",
@@ -265,15 +266,15 @@ PHASES = [
         "calculate_plane_statistics",
         3.7,
     ),
-    ("astroviper.utils.io.image_store", "write_result_chunk", 2.5),
+    ("astroviper.utils.io.image_store", "write_result_chunk", 4.5),
 ]
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
-# a phase + what the phase adds). Measured 17.83 to 17.84 planes, in the
-# restore (10.83 held + 7.00), with a restoring beam 17.83 (macOS arm64); the
-# third residual update (17.47), the statistics (12.26 + 3.22) and the write
-# (12.26 + 2.00) stay below it.
-TRACEMALLOC_BUDGET_PLANES = 18.0
+# a phase + what the phase adds). Measured 16.82 to 16.83 planes on macOS
+# arm64, in the restore (9.82 held + 7.00), the same with a restoring beam; the
+# third residual update (16.46), the statistics (11.25 + 3.26) and the write
+# (11.25 + 4.00) stay below it.
+TRACEMALLOC_BUDGET_PLANES = 17.0
 # --- release budgets ---------------------------------------------------------
 # Run 1, the whole call of the distributed application, garbage collector on
 # as in production: traced memory kept, without the modules it imports for
