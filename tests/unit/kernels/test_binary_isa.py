@@ -358,12 +358,17 @@ def test_avx2_units_define_no_weak_symbols_at_every_level(relative, level, tmp_p
     """The rule above on fresh compiles of the AVX2 units with the module's
     flags, at the optimisation levels of the build types (Release -O3,
     RelWithDebInfo -O2, MinSizeRel -Os, Debug -Og for these units) and -O1."""
-    module = Path(__file__).parents[3] / "src/astroviper" / relative.rpartition("/")[0]
+    package = Path(__file__).parents[3] / "src/astroviper"
+    module = package / relative.rpartition("/")[0]
     units = sorted(module.glob("src/*_avx2.cpp"))
     assert units, f"no AVX2 unit in {module}"
     flags = ["-std=c++23", "-fPIC", "-ffp-contract=off", "-mavx2", "-fno-lto", level]
-    common = module.parent / "common"  # on every fast module's include path
-    flags += ["-DAV_HAVE_AVX2=1", f"-I{module / 'include'}", f"-I{common}"]
+    flags += ["-DAV_HAVE_AVX2=1", f"-I{module / 'include'}"]
+    # The two directories on the include path of every fast module.
+    flags += [
+        f"-I{module.parent / 'common'}",
+        f"-I{package / 'processing_functions/include'}",
+    ]
     for unit in units:
         target = tmp_path / f"{unit.stem}.o"
         subprocess.run(
