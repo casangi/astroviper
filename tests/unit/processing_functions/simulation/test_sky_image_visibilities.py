@@ -274,7 +274,9 @@ def test_simulated_image_is_the_sum_of_its_pixels(polarization, beams, monkeypat
     )
     kwargs = {**_pf_kwargs(), "polarization": polarization}
     image, center = _wide_image(), CENTER
-    tolerance = 1e-11
+    # The right ascension of a pixel is rounded by 4e-16 rad: a phase of 3e-11 rad on the
+    # longest baseline (12600 wavelengths), for 7 Jy.
+    tolerance = 3e-10
     n_antenna = len(kwargs["antenna_position"])
     kwargs["antenna_receptor_angle"] = np.full(n_antenna, 0.4)
     selection = np.arange(16)

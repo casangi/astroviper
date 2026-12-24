@@ -52,6 +52,10 @@ CORRELATIONS = {
     "circular": ["RR", "RL", "LR", "LL"],
 }
 NO_BEAM = {"func": "none", "dish_diameter": 25.0, "max_rad_1GHz": 1.0}
+# Rounding in ``observation``, in Jy. The sines and cosines of a direction are rounded by
+# 1e-16, a phase of 4e-12 rad on the longest baseline (5400 wavelengths). The largest
+# phase is 450 rad: one rounding of it is 5e-14 rad.
+ROUNDING_OF_DIRECTIONS, ROUNDING_OF_PHASES = 1e-11, 5e-13
 
 
 # ----------------------------------------------------------------------------
@@ -133,7 +137,7 @@ def test_visibilities_are_those_of_the_exact_interferometer(
         calculate_visibilities(**arguments, implementation=implementation),
         terms.sum(axis=-1),
         rtol=0,
-        atol=2e-12,
+        atol=ROUNDING_OF_DIRECTIONS,
     )
 
 
@@ -149,7 +153,9 @@ def test_every_mueller_element_is_exact(observation, implementation):
         assert np.abs(expected).max() > 1e-3
         selection = {**arguments, "mueller_selection": np.array([element, element])}
         visibility = calculate_visibilities(**selection, implementation=implementation)
-        np.testing.assert_allclose(visibility, expected, rtol=0, atol=2e-12)
+        np.testing.assert_allclose(
+            visibility, expected, rtol=0, atol=ROUNDING_OF_DIRECTIONS
+        )
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
@@ -243,7 +249,7 @@ def test_cpp_kernel_is_the_numpy_reference_on_any_number_of_threads(observation)
     arguments, _ = observation
     numpy = calculate_visibilities(**arguments, implementation="numpy")
     one = calculate_visibilities(**arguments, implementation="cpp")
-    np.testing.assert_allclose(one, numpy, rtol=0, atol=2e-14)
+    np.testing.assert_allclose(one, numpy, rtol=0, atol=ROUNDING_OF_PHASES)
     for threads in (0, 7):  # below 1: one thread
         more = calculate_visibilities(
             **arguments, implementation="cpp", processing_function_threads=threads

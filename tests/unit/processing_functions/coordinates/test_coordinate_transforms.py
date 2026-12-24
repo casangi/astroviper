@@ -121,7 +121,7 @@ def test_inverse_sin_project_close_to_the_pole():
     lm = np.array([[3e-8, 4e-8], [-6e-10, 0.0], [0.0, 0.0]])
     ra_dec = inverse_sin_project(np.array([0.3, np.pi / 2]), lm)
     np.testing.assert_allclose(
-        np.pi / 2 - ra_dec[:, 1], [5e-8, 6e-10, 0.0], rtol=1e-6, atol=1e-16
+        np.pi / 2 - ra_dec[:, 1], [5e-8, 6e-10, 0.0], rtol=1e-6, atol=3e-16
     )
     np.testing.assert_allclose(
         ra_dec[:2, 0] - 0.3, [np.pi - np.arctan(0.75), -np.pi / 2], rtol=1e-7

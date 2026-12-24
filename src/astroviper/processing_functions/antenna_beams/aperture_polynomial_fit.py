@@ -283,7 +283,7 @@ def _centre_and_gains(
         return value, variance.real
 
     grid = np.stack(np.meshgrid(*[np.linspace(-1.0, 1.0, 21)] * 2), -1).reshape(-1, 2)
-    grid = grid[np.hypot(*grid.T) <= 1.0]
+    grid = grid[np.hypot(*grid.T) < 1.002]  # 1.0 is the radius of some points
     gains = np.zeros((n_frequency, n_receptor), dtype=np.complex128)
     for i in range(n_receptor):
         channels = np.array([i_chan for j, i_chan in fits if j == i])
