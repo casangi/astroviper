@@ -2,7 +2,7 @@
 
 ``gridder="direct_fourier_transform"`` replaces gridding and FFT by the exact
 transforms of :mod:`astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`,
-whose convention is the measurement equation of ``simulate_processing_set``. Point
+whose phase is that of ``simulate_processing_set``. Point
 sources simulated by ``simulate_processing_set`` (four correlations, polarized, the
 ALMA 12 m primary beam), with and without the w term, at an off-centre pixel of a small
 field (100 GHz) and of a wide one (100 MHz, where ``n - 1 = -1.9e-3`` at the source and

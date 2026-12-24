@@ -3,7 +3,7 @@
 ``gridder="direct_fourier_transform"`` makes the Taylor residuals, the Taylor
 PSFs and the model visibilities of a continuum map task by the exact transforms of
 :mod:`astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`, whose
-convention is the measurement equation of ``simulate_processing_set``. A polarized
+phase is that of ``simulate_processing_set``. A polarized
 point source simulated on an off-centre pixel (four correlations, the ALMA 12 m
 primary beam, one channel or two channels 4 percent apart), with and without the w
 term, must:

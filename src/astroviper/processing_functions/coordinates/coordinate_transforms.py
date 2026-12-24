@@ -202,8 +202,7 @@ def calculate_uvw_rotation(
     -------
     uvw_rotation_matrix : np.ndarray, [3, 3]
     lmn_rot : np.ndarray, [3]
-        ``(l, m, 1 - n)`` of the source in the rotated frame (``lmn_rot[2]`` is
-        ``1 - n``, so the ``1/n`` factor is ``1 / (1 - lmn_rot[2])``).
+        ``(l, m, 1 - n)`` of the source in the rotated frame.
     """
     ra_dec_center = np.asarray(ra_dec_center, dtype=np.float64)
     ra_dec = np.asarray(ra_dec, dtype=np.float64)

@@ -10,7 +10,7 @@ namespace direct_fourier_transform {
 /**
  * Exact direct Fourier transforms between visibilities and an image.
  *
- * Convention (the measurement equation of AstroVIPER's simulator,
+ * Convention (the phase is that of AstroVIPER's simulator,
  * processing_functions/simulation/visibility_kernel_cpp): a sample k of
  * baseline coordinates (u_k, v_k, w_k) in wavelengths (uvw in metres times
  * frequency / c) and a pixel of direction cosines (l, m), with
@@ -23,10 +23,10 @@ namespace direct_fourier_transform {
  *     prediction:  V_k = sum_pixels M(l, m) exp(+2 pi i phase_k(l, m)) / n
  *     imaging:     I(l, m) = n sum_k W_k V_k exp(-2 pi i phase_k(l, m))
  *
- * so that the prediction of a model holding a point source's apparent flux
- * in its pixel is the simulated visibility, and the image (divided by the
- * sum of the weights) of a simulated point source is its apparent flux at
- * its pixel. The w term is exact: no small field approximation is made.
+ * so that a point source of apparent flux density S, which the simulator
+ * gives the visibility S exp(+2 pi i phase_k), has the value n S in the image
+ * (divided by the sum of the weights) and in the model that predicts it.
+ * The w term is exact: no small field approximation is made.
  *
  * A phase is reduced to [-1/2, 1/2] turns exactly before its cosine and sine
  * are evaluated, so the transforms are accurate to the rounding of the phase
