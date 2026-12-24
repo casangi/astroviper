@@ -128,8 +128,9 @@ class ImagerContinuum(Imager):
             ``list_blockage_diameters`` are arrays in metres,
             ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
             ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-            (default 2, the power beam). These primary-beam keys override the inferred
-            beam prescription.
+            (default 2, the power beam). A diameter that is left out is that of the
+            antennas of the data
+            (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
         imaging_weights_params : dict
             Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
             ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -367,8 +368,9 @@ class ImagerContinuum(Imager):
             ``list_blockage_diameters`` are arrays in metres,
             ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
             ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-            (default 2, the power beam). These primary-beam keys override the inferred
-            beam prescription.
+            (default 2, the power beam). A diameter that is left out is that of the
+            antennas of the data
+            (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
         is_first_cycle : bool
             True for the first imaging cycle, in which no model prediction is required.
         processing_set_data_group_name : str, optional

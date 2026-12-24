@@ -267,6 +267,7 @@ def test_gridded_even_psf_passes_self_adjointness(
         processing_set_data_group_name="base",
         single_precision_image=single_precision,
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
     )
     psf = image.POINT_SPREAD_FUNCTION.values[0, 0, :1]
     before = psf.copy()

@@ -39,6 +39,7 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         "primary_beam_model": beam_model,
         "list_dish_diameters": [10.7],
         "list_blockage_diameters": [0.75],
+        "primary_beam_max_radius_1ghz": np.deg2rad(1.784),
     }
     values = np.random.default_rng(42).uniform(0.2, 3, (len(frequencies), 4))
     values *= np.logspace(-2, 2, len(frequencies))[:, None]

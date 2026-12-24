@@ -228,8 +228,9 @@ def make_undeconvolved_image_continuum_single_field(
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
     gcf_xds : xarray.Dataset
         The ``gcf_xds`` of the gridding kernel, from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,

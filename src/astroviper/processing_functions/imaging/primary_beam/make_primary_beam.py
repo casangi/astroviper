@@ -11,7 +11,7 @@ from astroviper.utils.param_docs import shares_param_docs
 @shares_param_docs
 def make_primary_beam_single_field(
     img_xds,
-    beam_model=None,
+    beam_model,
     image_data_group_in_name="residual",
     image_data_group_out_name="residual",
     ipower=2,
@@ -33,11 +33,9 @@ def make_primary_beam_single_field(
         Image dataset with ``time``, ``frequency``, ``polarization``, ``l`` and
         ``m`` coordinates. Changed in place: ``PRIMARY_BEAM`` is added, unless
         it already exists.
-    beam_model : dict or xarray.Dataset, optional
+    beam_model : dict or xarray.Dataset
         Analytic (dict) or beam-polynomial (dataset) antenna beam model
         (:mod:`astroviper.processing_functions.antenna_beams.beam_models`).
-        ``None`` (default) is ``airy_disk_model("alma")``, the textbook obscured
-        Airy disk of the ALMA 12 m antennas without a cut.
         ``airy_disk_model("alma", func="casa_airy")`` gives the ``.pb`` image of
         ``tclean`` to single precision.
     image_data_group_in_name : str, optional
@@ -73,9 +71,7 @@ def make_primary_beam_single_field(
         return pd.DataFrame({"T_primary_beam": [0.0]})
 
     start = time.time()
-    beam_model = resolve_primary_beam_model(
-        None if beam_model is None else {"beam_model": beam_model}
-    )
+    beam_model = resolve_primary_beam_model({"beam_model": beam_model})
     if not isinstance(beam_model, dict):
         method = "beam_polynomial"
     elif beam_model["func"] == "none":
@@ -166,23 +162,74 @@ def _evla_beam_polynomial_coefficients():
     return read_beam_polynomial_coefficients("EVLA_")
 
 
-def resolve_primary_beam_model(primary_beam_params=None):
+def complete_primary_beam_params(primary_beam_params, ps_xdt):
+    """``primary_beam_params`` with the diameters of the antennas of the data.
+
+    A diameter that the user does not give is looked up with
+    :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+    A driver calls this once, so that all tasks use the same beam.
+
+    Parameters
+    ----------
+    primary_beam_params : dict or None
+        As for :func:`resolve_primary_beam_model`, or without the diameters.
+    ps_xdt : xarray.DataTree
+        Processing set. Its antennas are read only if a diameter is necessary.
+
+    Returns
+    -------
+    dict
+        A new dictionary for :func:`resolve_primary_beam_model`.
+
+    Raises
+    ------
+    KeyError
+        If a diameter is necessary and a Measurement Set has no ``antenna_xds``,
+        or as ``airy_disk_diameters``.
+    ValueError
+        If the beam is invalid, or as ``airy_disk_diameters``.
+    """
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_diameters,
+    )
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
+        check_cube_primary_beam,
+    )
+
+    check_cube_primary_beam(primary_beam_params)
+    params = {} if primary_beam_params is None else dict(primary_beam_params)
+    names = ("effective_dish_diameter", "blockage_diameter")
+    if "telescope" in params or "beam_model" in params or set(names) <= set(params):
+        return params
+    if any("antenna_xds" not in ms_xdt.children for ms_xdt in ps_xdt.values()):
+        raise KeyError(
+            "The processing set has no antenna_xds to look up the primary beam from: "
+            "give effective_dish_diameter and blockage_diameter, a telescope or a "
+            "beam_model in primary_beam_params."
+        )
+    diameters = airy_disk_diameters(ps_xdt.xr_ps.get_combined_antenna_xds())
+    params = {**dict(zip(names, diameters, strict=True)), **params}
+    check_cube_primary_beam(params)
+    return params
+
+
+def resolve_primary_beam_model(primary_beam_params):
     """The antenna beam model that ``primary_beam_params`` names.
 
     Parameters
     ----------
-    primary_beam_params : dict, optional
+    primary_beam_params : dict
         ``beam_model`` (an analytic dict or a beam-polynomial dataset, as
-        ``beam_models`` of the simulator takes it; alone), or ``telescope``
-        (a key of :data:`astroviper.processing_functions.antenna_beams.beam_models.AIRY_DISK_MODELS`,
-        default ``"alma"``, which names ``airy_disk_model(telescope)``, the
-        textbook Airy disk without a cut; ``"vla"`` names
-        ``read_beam_polynomial_coefficients("EVLA_")``, the EVLA beam
-        polynomial at the exact radius) and the numbers
-        ``effective_dish_diameter``, ``blockage_diameter`` (metres; refused for
-        ``"vla"``) and ``max_rad_1GHz`` (radians, or ``None`` for no cut;
-        ``"vla"`` needs one), which override the telescope model's values.
-        ``None`` (default) is ``{"telescope": "alma"}``.
+        ``beam_models`` of the simulator takes it; alone), or the numbers
+        ``effective_dish_diameter`` and ``blockage_diameter`` (metres) of the
+        textbook Airy disk and ``max_rad_1GHz`` (radians, or ``None``, the
+        default, for no cut). ``telescope`` gives the numbers that are left out:
+        it is a key of :data:`astroviper.processing_functions.antenna_beams.beam_models.AIRY_DISK_MODELS`,
+        which names ``airy_disk_model(telescope)``, or ``"vla"``, which names
+        ``read_beam_polynomial_coefficients("EVLA_")``, the EVLA beam polynomial
+        at the exact radius. ``"vla"`` refuses the diameters and needs a cut.
+        :func:`complete_primary_beam_params` adds the diameters of the antennas
+        of the data.
 
     Returns
     -------
@@ -192,9 +239,10 @@ def resolve_primary_beam_model(primary_beam_params=None):
     Raises
     ------
     ValueError
-        For an unknown key or telescope, ``beam_model`` with another key, a
-        Zernike aperture or Jones image ``beam_model``, a dish or blockage
-        diameter or no cut given with ``"vla"``, or a beam that is not physical.
+        For a missing diameter, an unknown key or telescope, ``beam_model`` with
+        another key, a Zernike aperture or Jones image ``beam_model``, a dish or
+        blockage diameter or no cut given with ``"vla"``, or a beam that is not
+        physical.
     TypeError
         For a ``beam_model`` that is not a beam model.
     """
@@ -210,20 +258,24 @@ def resolve_primary_beam_model(primary_beam_params=None):
     params = {} if primary_beam_params is None else primary_beam_params
     if "beam_model" in params:
         return normalize_beam_model(params["beam_model"])
-    telescope = params.get("telescope", "alma")
-    if telescope.lower() == "vla":
+    telescope = params.get("telescope")
+    if telescope is not None and telescope.lower() == "vla":
         model = _evla_beam_polynomial_coefficients()
         max_rad = params.get("max_rad_1GHz", model.attrs["max_rad_1GHz"])
         return model.assign_attrs(max_rad_1GHz=float(max_rad))
-    model = airy_disk_model(telescope)
-    max_rad = params.get("max_rad_1GHz", model["max_rad_1GHz"])
+    model = {} if telescope is None else airy_disk_model(telescope)
+    dish = params.get("effective_dish_diameter", model.get("dish_diameter"))
+    blockage = params.get("blockage_diameter", model.get("blockage_diameter"))
+    if dish is None or blockage is None:
+        raise ValueError(
+            "primary_beam_params needs effective_dish_diameter and "
+            f"blockage_diameter, a telescope or a beam_model, not {dict(params)}; "
+            "complete_primary_beam_params adds the diameters of the antennas."
+        )
+    max_rad = params.get("max_rad_1GHz")
     return {
-        **model,
-        "dish_diameter": float(
-            params.get("effective_dish_diameter", model["dish_diameter"])
-        ),
-        "blockage_diameter": float(
-            params.get("blockage_diameter", model["blockage_diameter"])
-        ),
+        "func": "airy",
+        "dish_diameter": float(dish),
+        "blockage_diameter": float(blockage),
         "max_rad_1GHz": None if max_rad is None else float(max_rad),
     }

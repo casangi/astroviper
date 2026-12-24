@@ -228,15 +228,15 @@ def test_primary_beam_radius_vla_below_the_beam_at_its_cut():
     )
 
 
-def test_primary_beam_radius_alma_half_power_width_and_default():
+def test_primary_beam_radius_alma_half_power_width():
     """ALMA 12 m half power width at 100 GHz is about 1.13 lambda / 12 m (60 arcsec)."""
-    width = 2 * primary_beam_radius(100e9, 0.5) * 180 / np.pi * 3600
+    alma = {"telescope": "alma"}
+    width = 2 * primary_beam_radius(100e9, 0.5, alma) * 180 / np.pi * 3600
     assert width == pytest.approx(60.0, abs=1.0)
-    assert primary_beam_radius(100e9, 0.5) == primary_beam_radius(
-        100e9, 0.5, {"telescope": "alma"}
-    )
-    with pytest.raises(ValueError):
-        primary_beam_radius(100e9, 1.0)
+    with pytest.raises(ValueError, match="level"):
+        primary_beam_radius(100e9, 1.0, alma)
+    with pytest.raises(ValueError, match="effective_dish_diameter"):
+        primary_beam_radius(100e9, 0.5, None)
 
 
 def test_field_of_view():
@@ -472,7 +472,7 @@ def test_sampling_rejects_malformed_original_argument(value):
 @pytest.mark.parametrize("value", [0, 1, np.nan, np.inf, True, "0.2", [0.2]])
 def test_beam_boundary_rejects_malformed_original_argument(value):
     with pytest.raises((TypeError, ValueError), match="level"):
-        field_of_view(1e11, value)
+        field_of_view(1e11, value, {"telescope": "alma"})
 
 
 def test_checked_controls_skip_validation_but_measured_beam_checks_remain(monkeypatch):

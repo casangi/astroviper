@@ -17,14 +17,15 @@ import numpy as np
 from astroviper.processing_functions.antenna_beams.airy_disk import (
     casa_airy_beam_image_response,
 )
-from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_diameters,
+    airy_disk_model,
+    telescope_names_of_antennas,
+)
 from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     symmetric_beam_image,
 )
 from astroviper.utils.param_docs import shares_param_docs
-
-# Blockage diameter (m) of the VLA antennas in CASA's PBMath.
-_VLA_BLOCKAGE_DIAMETER = 2.36
 
 # Bands (GHz) for which CASA's PBMath::whichCommonPBtoUse has a VLA beam.
 _CASA_VLA_BANDS = (
@@ -43,12 +44,10 @@ _CASA_VLA_BANDS = (
 def resolve_continuum_primary_beam(image_params, antenna_xds):
     """Resolve a beam prescription without changing user parameters or metadata.
 
-    The dish and blockage diameters depend on the telescope and not on the beam
-    model, so that ``"airy"`` and ``"casa_airy"`` differ in their pattern only.
-    ALMA antennas have the effective diameters of
-    :data:`~astroviper.processing_functions.antenna_beams.beam_models.AIRY_DISK_MODELS`,
-    which cube imaging uses: the taper of the illumination makes their beam wider
-    than that of a uniform aperture of the physical dish.
+    A diameter that the user does not give is looked up with
+    :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`,
+    as in cube imaging. It depends on the antennas and not on the beam model, so
+    that ``"airy"`` and ``"casa_airy"`` differ in their pattern only.
 
     ``"casa_airy"`` has CASA's exception for the VLA: at a reference frequency
     outside CASA's bands the aperture is that of ``VLA_NVSS``. The band is
@@ -68,7 +67,7 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
         ``list_dish_diameters`` and ``list_blockage_diameters`` contain metres;
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz; and
         ``primary_beam_ipower`` is the voltage-pattern exponent (default 2, the
-        power beam). Explicit values take precedence over telescope inference.
+        power beam). A diameter that is left out is that of the antennas.
     antenna_xds : xarray.Dataset
         Antenna metadata with physical diameters and telescope identification.
 
@@ -76,22 +75,14 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
     -------
     dict
         Copied parameters with the beam model and the aperture diameters.
-        Explicit parameters are kept. Without them the diameters (dish,
-        blockage) in metres are 10.7 and 0.75 for the ALMA 12 m antennas, 6.25
-        and 0.75 for the 7 m antennas, the physical dish and 2.36 for the VLA
-        and the EVLA, and the physical dish and 0.75 for another telescope.
+        Explicit parameters are kept.
 
     Raises
     ------
     ValueError
-        If the beam model is invalid, or an ALMA antenna has a physical dish
-        diameter other than 12 m or 7 m.
+        If the beam is invalid, or as ``airy_disk_diameters``.
     KeyError
-        If antenna dish-diameter metadata is absent and no explicit effective
-        diameter is supplied.
-    NotImplementedError
-        If the antennas have more than one or a nonpositive physical dish
-        diameter and no explicit effective diameter is supplied.
+        As ``airy_disk_diameters``.
     """
     from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_continuum_primary_beam,
@@ -100,61 +91,31 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
     check_continuum_primary_beam(image_params)
     params = dict(image_params)
     casa = params.setdefault("primary_beam_model", "airy") == "casa_airy"
-    if "telescope_name" in antenna_xds:
-        names = {
-            str(name).strip().upper()
-            for name in antenna_xds.telescope_name.values.ravel()
-        }
-    else:
-        names = {
-            str(antenna_xds.attrs.get("overall_telescope_name", "")).strip().upper()
-        }
-    is_alma = bool(names) and names.issubset({"ALMA", "ACA", "ALMASD"})
-    is_vla = bool(names) and all(name.startswith(("VLA", "EVLA")) for name in names)
-    is_casa_vla = casa and is_vla and all(name.startswith("VLA") for name in names)
-    is_casa_nvss = is_casa_vla and not _in_casa_vla_band(params)
-
-    diameter_name = "ANTENNA_DISH_DIAMETER"
-    physical = None
-    if diameter_name in antenna_xds:
-        values = np.asarray(antenna_xds[diameter_name].values, dtype=float)
-        diameters = np.unique(values[np.isfinite(values)])
-        if diameters.size == 1:
-            physical = float(diameters[0])
-    if params.get("list_dish_diameters") is None:
-        if diameter_name not in antenna_xds:
-            raise KeyError(
-                f"Continuum primary-beam construction requires {diameter_name}."
-            )
-        if physical is None or physical <= 0:
-            raise NotImplementedError(
-                "Continuum primary beams require one common positive antenna dish diameter."
-            )
-        effective = physical
-        if is_alma:
-            if np.isclose(physical, 12.0):
-                effective = airy_disk_model("alma")["dish_diameter"]
-            elif np.isclose(physical, 7.0):
-                effective = airy_disk_model("aca")["dish_diameter"]
-            else:
-                raise ValueError(
-                    "ALMA primary beams require a 12-m or 7-m aperture, or an "
-                    f"explicit effective diameter; {diameter_name} is {physical} m."
-                )
-        if is_casa_vla:
-            effective = 24.5 if is_casa_nvss else 25.0
-        params["list_dish_diameters"] = [effective]
-    if params.get("list_blockage_diameters") is None:
-        blockage = _VLA_BLOCKAGE_DIAMETER if is_vla else 0.75
-        params["list_blockage_diameters"] = [0.0 if is_casa_nvss else blockage]
+    is_casa_vla = casa and set(telescope_names_of_antennas(antenna_xds)) == {"VLA"}
+    names = ("list_dish_diameters", "list_blockage_diameters")
+    if any(params.get(name) is None for name in names):
+        if is_casa_vla and not _in_casa_vla_band(params):
+            nvss = airy_disk_model("vla_nvss")
+            diameters = nvss["dish_diameter"], nvss["blockage_diameter"]
+        else:
+            diameters = airy_disk_diameters(antenna_xds)
+        for name, diameter in zip(names, diameters, strict=True):
+            if params.get(name) is None:
+                params[name] = [diameter]
     if casa:
         if is_casa_vla:
             table = "vla_nvss"
-        elif physical is not None and np.isclose(physical, 7.0):
+        elif "ANTENNA_DISH_DIAMETER" in antenna_xds and np.allclose(
+            antenna_xds.ANTENNA_DISH_DIAMETER, 7.0
+        ):
             table = "aca"
         else:
             table = "alma"
-        params.setdefault("primary_beam_max_radius_1ghz", _casa_table_radius(table))
+        params.setdefault(
+            "primary_beam_max_radius_1ghz",
+            airy_disk_model(table, func="casa_airy")["max_rad_1GHz"],
+        )
+    check_continuum_primary_beam(params)
     return params
 
 
@@ -184,10 +145,10 @@ def continuum_primary_beam_image(
     image_params : dict
         ``primary_beam_model``, ``"airy"`` (default) or ``"casa_airy"``;
         ``list_dish_diameters`` and ``list_blockage_diameters`` in metres, of which
-        the first is used (defaults 10.7 and 0.75, the ALMA 12 m antennas);
+        the first is used (:func:`resolve_continuum_primary_beam` adds them);
         ``primary_beam_ipower``, the exponent of the voltage pattern (default 2, the
         power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz`` in
-        radians (default that of the ALMA 12 m antennas).
+        radians.
     l, m : numpy.ndarray, [n_l] and [n_m], radians
         Image axes.
     frequency : array_like, [n_frequency], Hz
@@ -201,7 +162,8 @@ def continuum_primary_beam_image(
     Raises
     ------
     ValueError
-        If ``primary_beam_model`` is neither ``"airy"`` nor ``"casa_airy"``.
+        If ``primary_beam_model`` is neither ``"airy"`` nor ``"casa_airy"``, or
+        without a dish or blockage diameter.
     """
     dish_diameter, blockage_diameter = continuum_aperture(image_params)
     ipower = image_params.get("primary_beam_ipower", 2)
@@ -232,27 +194,23 @@ def continuum_primary_beam_image(
             channel_frequency,
             dish_diameter,
             blockage_diameter,
-            image_params.get(
-                "primary_beam_max_radius_1ghz", _casa_table_radius("alma")
-            ),
+            image_params["primary_beam_max_radius_1ghz"],
             ipower,
         )
     return image
 
 
-def _casa_table_radius(name):
-    """Radius (rad at 1 GHz) of CASA's beam table for an Airy disk model."""
-    return airy_disk_model(name, func="casa_airy")["max_rad_1GHz"]
-
-
 def continuum_aperture(image_params):
     """Dish and blockage diameter (m) of the one antenna response of a single field."""
-    dish_diameters = image_params.get("list_dish_diameters")
-    blockage_diameters = image_params.get("list_blockage_diameters")
-    return (
-        10.7 if dish_diameters is None else float(dish_diameters[0]),
-        0.75 if blockage_diameters is None else float(blockage_diameters[0]),
-    )
+    diameters = []
+    for name in ("list_dish_diameters", "list_blockage_diameters"):
+        if image_params.get(name) is None:
+            raise ValueError(
+                f"The primary beam needs image_params[{name!r}]: "
+                "resolve_continuum_primary_beam adds it from the antennas."
+            )
+        diameters.append(float(image_params[name][0]))
+    return tuple(diameters)
 
 
 def continuum_primary_beam_attrs(image_params):
@@ -288,11 +246,11 @@ def make_continuum_primary_beam_single_field(
     image_params : dict
         The beam: ``primary_beam_model``, ``"airy"`` (default) or ``"casa_airy"``;
         ``list_dish_diameters`` and ``list_blockage_diameters`` in metres, of which
-        the first is used (defaults 10.7 and 0.75, the ALMA 12 m antennas);
+        the first is used;
         ``primary_beam_ipower``, the exponent of the voltage pattern (default 2, the
         power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the
         support radius in radians at 1 GHz, which scales inversely with frequency.
-        The driver resolves these from the telescope metadata
+        The driver adds the values that are left out from the antennas
         (:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`).
     image_data_group_in_name : str, optional
         Image data group whose existing entries are carried into the output

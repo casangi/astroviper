@@ -1042,6 +1042,8 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         "fft_padding": 1.2,
         "n_taylor_terms": 1,
         "reference_frequency": FREQUENCY,
+        "list_dish_diameters": [10.7],
+        "list_blockage_diameters": [0.75],
     }
     keep = ["visibility", "uv_sampling"]
     img_xds = _empty_image(polarization)

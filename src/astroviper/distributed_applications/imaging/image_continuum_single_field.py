@@ -2398,8 +2398,9 @@ def image_continuum_single_field(
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -3108,8 +3109,8 @@ def image_continuum_single_field(
     frequency partitioning. ``image_params["primary_beam_model"]`` accepts
     ``"airy"`` (default), the obscured Airy disk that cube imaging uses, or
     ``"casa_airy"``, the beam of ``tclean``, for comparisons with CASA. The
-    dish and blockage diameters are the effective ones of the telescope
-    (:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`);
+    dish and blockage diameters are those of the antennas
+    (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`);
     explicit dish/blockage lists and ``primary_beam_max_radius_1ghz`` override
     them. EVLA polynomial beams are not implemented.
 
@@ -3267,11 +3268,11 @@ def image_continuum_single_field(
 
     # Infer and validate the beam once from the full metadata before output
     # creation. Reuse the resolved copy for every frequency task and cycle.
-    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
-        check_continuum_beam_metadata,
+    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
+        resolve_continuum_primary_beam,
     )
 
-    resolved_image_params = check_continuum_beam_metadata(
+    resolved_image_params = resolve_continuum_primary_beam(
         image_params,
         ps_xdt.xr_ps.get_combined_antenna_xds(),
     )

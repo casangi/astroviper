@@ -193,7 +193,7 @@ def antennas(telescope, diameter):
         ("ACA", 7, 6.25, 0.75, 3.568),
         ("VLA", 25, 25, 2.36, 0.8564),
         ("EVLA", 25, 25, 2.36, None),
-        ("OTHER", 12, 12, 0.75, None),
+        ("NGVLA", 18, 18, 0.0, None),
     ],
 )
 def test_the_aperture_depends_on_the_telescope_only(
@@ -259,8 +259,13 @@ def test_telescope_attribute_fallback():
 def test_mixed_apertures_require_explicit_selection():
     source = antennas("ALMA", 12)
     source.ANTENNA_DISH_DIAMETER.values[1] = 7
-    with pytest.raises(NotImplementedError, match="one common"):
+    with pytest.raises(ValueError, match="one kind of antenna"):
         resolve_continuum_primary_beam({}, source)
+    params = {"list_dish_diameters": [10.7], "list_blockage_diameters": [0.75]}
+    assert resolve_continuum_primary_beam(params, source) == {
+        **params,
+        "primary_beam_model": "airy",
+    }
 
 
 @pytest.mark.parametrize(
@@ -273,7 +278,14 @@ def test_mixed_apertures_require_explicit_selection():
             "primary_beam_model",
         ),
         ({}, xr.Dataset(), KeyError, "ANTENNA_DISH_DIAMETER"),
-        ({}, antennas("ALMA", 10), ValueError, "12-m or 7-m"),
+        ({}, antennas("ALMA", 10), ValueError, "10.0 m antennas of telescope 'ALMA'"),
+        ({}, antennas("OTHER", 12), ValueError, "telescope 'OTHER'"),
+        (
+            {"list_blockage_diameters": [12.0]},
+            antennas("ALMA", 12),
+            ValueError,
+            "0 <= blockage < dish",
+        ),
     ],
 )
 def test_invalid_primary_beam_prescriptions_raise(params, source, error, message):
@@ -283,10 +295,19 @@ def test_invalid_primary_beam_prescriptions_raise(params, source, error, message
 
 
 def test_evaluation_refuses_an_unknown_model():
+    params = resolve_continuum_primary_beam({}, antennas("ALMA", 12))
     with pytest.raises(ValueError, match="'airy' or 'casa_airy', not 'auto'"):
         continuum_primary_beam_image(
-            {"primary_beam_model": "auto"}, np.zeros(8), np.zeros(8), [100e9]
+            {**params, "primary_beam_model": "auto"}, np.zeros(8), np.zeros(8), [100e9]
         )
+
+
+@pytest.mark.parametrize("name", ["list_dish_diameters", "list_blockage_diameters"])
+def test_evaluation_refuses_a_missing_diameter(name):
+    params = resolve_continuum_primary_beam({}, antennas("ALMA", 12))
+    del params[name]
+    with pytest.raises(ValueError, match=name):
+        continuum_primary_beam_image(params, np.zeros(8), np.zeros(8), [100e9])
 
 
 def test_casa_reference_samples():

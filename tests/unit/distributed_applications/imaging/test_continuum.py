@@ -855,7 +855,7 @@ def test_beam_metadata_rejection_precedes_weight_scan_and_output(
     if existing_output:
         output.mkdir()
         (output / "marker").write_text("keep existing output")
-    with pytest.raises(ValueError, match="12-m or 7-m"):
+    with pytest.raises(ValueError, match="15.0 m antennas of telescope 'ALMA'"):
         _run_tw_hydra_continuum(
             tw_hydra_store,
             output,

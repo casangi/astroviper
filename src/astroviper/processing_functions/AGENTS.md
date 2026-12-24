@@ -32,7 +32,8 @@ Use these. Do not write a second version.
   memory of its input: use the array that it returns. No other module imports
   an FFT library (`tests/unit/test_fft_module_rule.py`). numpy runs one thread.
   The last bits of a scipy transform depend on the number of threads.
-- **Beams.** Start from a beam model of `antenna_beams/beam_models.py`.
+- **Beams.** Start from a beam model of `antenna_beams/beam_models.py`. Add the
+  diameters of a new telescope to its `AIRY_DISK_DIAMETERS`, and nowhere else.
   `symmetric_beam_image` evaluates an Airy disk or a beam polynomial on an
   image; `symmetric_beam_response` at given angles. The imagers and the
   simulator call the same functions.

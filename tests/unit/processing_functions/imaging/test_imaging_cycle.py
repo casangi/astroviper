@@ -79,6 +79,7 @@ def test_the_stages_run_through_the_imager_in_order(monkeypatch):
         dict(CONTROLS),
         processing_set_data_group_name="base",
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
         restore=True,
     )
     n_cycles = int(timing_df["n_cycles"].iloc[0])

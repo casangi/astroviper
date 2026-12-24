@@ -80,6 +80,7 @@ def _run(controls, single_precision_image=False, deconvolver="hogbom", **kwargs)
         deconvolver=deconvolver,
         single_precision_image=single_precision_image,
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
         image_data_variables_keep=["sky_residual", "sky_model"],
         **kwargs,
     )
@@ -140,6 +141,7 @@ def test_the_psf_of_twice_the_image_size(
         processing_set_data_group_name="base",
         single_precision_image=single_precision_image,
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
     )
     weights = ps_xdt["ms_0"]["WEIGHT_IMAGING"].values.copy()
     before = img_xds.copy(deep=True)
@@ -248,6 +250,7 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
         {"weighting": "natural"},
         processing_set_data_group_name="base",
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
     )
     weights = ps_xdt["ms_0"]["WEIGHT_IMAGING"].values
     if weights_changed == "flagged":
@@ -463,7 +466,11 @@ def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
         mpsf, "make_subtraction_point_spread_function_single_field", no_psf
     )
     n = IMAGE_PARAMS["image_size"][0]
-    options = {"processing_set_data_group_name": "base", "fft_backend": "scipy"}
+    options = {
+        "processing_set_data_group_name": "base",
+        "fft_backend": "scipy",
+        "primary_beam_params": {"telescope": "alma"},
+    }
     img_xds = _empty_image(n)
     timing, setup_deconvolve_params = ImagerCubeSingleField.imaging_setup(
         _processing_set(),

@@ -60,20 +60,21 @@ so a configuration or an input that a check refuses leaves no image behind.
    `_kept_image_variables` (adds the variables that the restore, the report
    and find_continuum's first round need to `image_data_variables_keep`) and
    `correlations_for_stokes` (the correlations the Stokes planes need).
-2. **Plan, in memory.** A Measurement Set v2 is opened
-   (`open_processing_set_msv2`, metadata only) and its data group checked
-   (`check_data_group_msv2`). `make_empty_image_xds` makes the empty image
-   (XRADIO's `make_empty_sky_image`, with the data groups of the kept
-   variables); `calculate_mapping_parallelism_for_cube_imaging` decides the
+2. **Plan, in memory.** The input is opened lazily: a processing set with
+   `open_processing_set`, a Measurement Set v2 with `open_processing_set_msv2`,
+   which also checks its data group (`check_data_group_msv2`). An empty
+   selection is refused. `complete_primary_beam_params` looks up the dish and
+   blockage diameters of the antennas, unless `primary_beam_params` gives a
+   beam, so all tasks use the same beam. `make_empty_image_xds` makes the
+   empty image (XRADIO's `make_empty_sky_image`, with the data groups of the
+   kept variables); `calculate_mapping_parallelism_for_cube_imaging` decides the
    number of frequency chunks (one node task each) from a per-channel memory
    estimate and the available threads; `make_frequency_parallel_coords` makes
    `parallel_coords` (imaging is **parallelized over frequency** for cubes);
    `check_output_layout` checks `image_chunking`/`image_sharding` against
-   the tasks. The node tasks' `input_params` carry `input_checked=True`. A
-   processing set is opened lazily (`open_processing_set`; an empty
-   selection is refused); `map_tasks_to_input`
-   (`interpolate_data_coords_onto_parallel_coords` plus each task's
-   frequency boundaries) gives `node_task_data_mapping`;
+   the tasks. The node tasks' `input_params` carry `input_checked=True`.
+   `map_tasks_to_input` (`interpolate_data_coords_onto_parallel_coords` plus
+   each task's frequency boundaries) gives `node_task_data_mapping`;
    `select_correlations` adds the needed correlations to every task's data
    selection; for a Measurement Set v2, `add_lazy_input_data` gives every
    task the lazily indexed variables of its selection.

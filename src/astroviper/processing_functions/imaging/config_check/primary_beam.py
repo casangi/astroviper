@@ -107,13 +107,13 @@ def check_cube_primary_beam(params):
 
     # --- Telescope and applicable overrides ---
     # VLA uses polynomial coefficients, so dish overrides would be ineffective.
-    telescope = params.get("telescope", "alma")
-    if not isinstance(telescope, str) or telescope.lower() not in (
-        *AIRY_DISK_MODELS,
-        "vla",
+    telescope = params.get("telescope")
+    if "telescope" in params and (
+        not isinstance(telescope, str)
+        or telescope.lower() not in (*AIRY_DISK_MODELS, "vla")
     ):
         raise ValueError("primary_beam_params has an unsupported telescope.")
-    if telescope.lower() == "vla":
+    if telescope is not None and telescope.lower() == "vla":
         if set(params) & {"effective_dish_diameter", "blockage_diameter"}:
             raise ValueError("VLA primary beams do not accept dish/blockage overrides.")
         if "max_rad_1GHz" in params:
@@ -125,13 +125,19 @@ def check_cube_primary_beam(params):
         return
 
     # --- Physical aperture ---
-    # Read defaults into local variables without filling or rewriting params.
-    defaults = airy_disk_model(telescope)
-    dish = params.get("effective_dish_diameter", defaults["dish_diameter"])
-    blockage = params.get("blockage_diameter", defaults["blockage_diameter"])
-    require_finite_real("effective_dish_diameter", dish, scalar=True)
-    require_finite_real("blockage_diameter", blockage, scalar=True)
-    _check_aperture(dish, blockage, name="primary_beam_params")
+    # A diameter that is left out is that of the telescope, or without a telescope
+    # that of the antennas, which are not known here.
+    model = {} if telescope is None else airy_disk_model(telescope)
+    dish = params.get("effective_dish_diameter", model.get("dish_diameter"))
+    blockage = params.get("blockage_diameter", model.get("blockage_diameter"))
+    if "effective_dish_diameter" in params:
+        require_finite_real("effective_dish_diameter", dish, positive=True, scalar=True)
+    if "blockage_diameter" in params:
+        require_finite_real("blockage_diameter", blockage, scalar=True)
+        if blockage < 0:
+            raise ValueError(f"blockage_diameter must not be negative, not {blockage}.")
+    if dish is not None and blockage is not None:
+        _check_aperture(dish, blockage, name="primary_beam_params")
     if params.get("max_rad_1GHz") is not None:
         require_finite_real(
             "max_rad_1GHz", params["max_rad_1GHz"], positive=True, scalar=True

@@ -807,50 +807,6 @@ def check_selected_samples(samples):
         )
 
 
-def check_continuum_beam_metadata(image_params, antenna_xds):
-    """Check and return inferred continuum apertures before output creation.
-
-    Parameters
-    ----------
-    image_params : mapping
-        Unchanged caller configuration, including optional explicit apertures.
-    antenna_xds : xarray.Dataset
-        Small combined antenna metadata dataset.
-
-    Returns
-    -------
-    dict
-        Validated copy with the resolved beam prescription. Reuse it throughout
-        the workflow so all tasks share the same metadata-derived apertures.
-        The caller's configuration and antenna metadata are unchanged.
-    """
-    from astroviper.processing_functions.imaging.config_check.primary_beam import (
-        check_continuum_primary_beam,
-    )
-    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        resolve_continuum_primary_beam,
-    )
-
-    # --- Physical antenna metadata ---
-    # A missing/mixed aperture cannot be inferred from a single common dish.
-    if (
-        image_params.get("list_dish_diameters") is None
-        and "ANTENNA_DISH_DIAMETER" in antenna_xds
-    ):
-        require_finite_real(
-            "ANTENNA_DISH_DIAMETER",
-            antenna_xds.ANTENNA_DISH_DIAMETER.values,
-            positive=True,
-        )
-
-    # --- Inferred prescription ---
-    # The resolver checks common diameters and ALMA aperture support.
-    # It returns a copy; validate that copy without changing the caller config.
-    resolved = resolve_continuum_primary_beam(image_params, antenna_xds)
-    check_continuum_primary_beam(resolved)
-    return resolved
-
-
 # ========================================================================
 # Spectral sampling and numerical diagnostics
 # ========================================================================

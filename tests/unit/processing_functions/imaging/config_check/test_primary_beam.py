@@ -1,4 +1,4 @@
-"""Explicit and inferred primary-beam metadata validation."""
+"""Validation of the primary beam parameters."""
 
 from types import MappingProxyType
 
@@ -10,9 +10,6 @@ from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     check_residual_update,
-)
-from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
-    check_continuum_beam_metadata,
 )
 
 
@@ -108,28 +105,6 @@ def test_read_only_beam_configuration_is_preserved():
         {"primary_beam_params": {"beam_model": analytic}}, mode=CUBE_SINGLE_FIELD
     )
     assert "blockage_diameter" not in analytic
-
-
-@pytest.mark.parametrize("diameters", [[12.0, 7.0], [0.0], [np.nan]])
-def test_inferred_beam_fails_before_psf(diameters):
-    antenna = xr.Dataset({"ANTENNA_DISH_DIAMETER": ("antenna_name", diameters)})
-    with pytest.raises((ValueError, NotImplementedError)):
-        check_continuum_beam_metadata({}, antenna)
-
-
-def test_inferred_alma_aperture_and_explicit_override():
-    antenna = xr.Dataset(
-        {"ANTENNA_DISH_DIAMETER": ("antenna_name", [15.0])},
-        attrs={"overall_telescope_name": "ALMA"},
-    )
-    with pytest.raises(ValueError, match="12-m or 7-m"):
-        check_continuum_beam_metadata({}, antenna)
-    params = {"list_dish_diameters": [10.7]}
-    resolved = check_continuum_beam_metadata(params, antenna)
-    assert resolved["list_dish_diameters"] == [10.7]
-    assert resolved["list_blockage_diameters"] == [0.75]
-    assert resolved["primary_beam_model"] == "airy"
-    assert params == {"list_dish_diameters": [10.7]}
 
 
 @pytest.mark.parametrize(

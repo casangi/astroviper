@@ -2249,7 +2249,11 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
 
     convert_primary_beam_to_reference_frequency(
         image,
-        image_params={"image_size": [1, 1]},
+        image_params={
+            "image_size": [1, 1],
+            "list_dish_diameters": [10.7],
+            "list_blockage_diameters": [0.75],
+        },
         reference_frequency=1.0e9,
         n_taylor_terms=2,
         float_dtype=np.float64,

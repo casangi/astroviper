@@ -9,9 +9,11 @@ required) and check the contract of the produced ``PRIMARY_BEAM`` variable.
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+    complete_primary_beam_params,
     make_primary_beam_single_field,
     resolve_primary_beam_model,
 )
@@ -55,6 +57,7 @@ def test_make_primary_beam_single_field_basic():
 
     return_df = make_primary_beam_single_field(
         img_xds,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -86,6 +89,7 @@ def test_make_primary_beam_single_field_dtype():
     img_xds = _make_empty_residual_image()
     make_primary_beam_single_field(
         img_xds,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
         float_dtype=np.float32,
@@ -98,6 +102,7 @@ def test_make_primary_beam_single_field_noop_when_present():
     img_xds = _make_empty_residual_image()
     make_primary_beam_single_field(
         img_xds,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -105,6 +110,7 @@ def test_make_primary_beam_single_field_noop_when_present():
 
     return_df = make_primary_beam_single_field(
         img_xds,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -119,6 +125,7 @@ def test_make_primary_beam_single_field_symmetry():
     )
     make_primary_beam_single_field(
         img_xds,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -137,6 +144,7 @@ def test_make_primary_beam_single_field_frequency_scaling():
     img_xds = _make_empty_residual_image(frequency_coords=(1.0e11, 1.2e11))
     make_primary_beam_single_field(
         img_xds,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -208,10 +216,10 @@ def test_primary_beam_is_the_airy_disk_inside_max_rad_and_zero_beyond():
         ("ngvla", (3.0e10, 9.3e10), 4.0),
     ],
 )
-def test_default_primary_beam_is_the_uncut_textbook_airy_disk(
+def test_primary_beam_of_a_telescope_is_the_uncut_textbook_airy_disk(
     telescope, frequency_coords, cell_arcsec
 ):
-    """The default beam of a telescope is the textbook Airy power pattern, to
+    """The beam of a telescope is the textbook Airy power pattern, to
     1e-9 (its radial table), with its first sidelobe beyond CASA's table radius."""
     from astroviper.processing_functions.antenna_beams.airy_disk import (
         airy_disk_response,
@@ -259,22 +267,77 @@ def _primary_beam(
     return img_xds
 
 
-def test_primary_beam_params_none_and_alma_are_the_default_beam():
-    """primary_beam_params None and {"telescope": "alma"} give today's beam bit for bit."""
-    img_xds = _make_empty_residual_image(
-        cell_arcsec=80.0, frequency_coords=(1.0e9, 1.5e9)
+def _processing_set(telescope, dish):
+    """A processing set of one Measurement Set that has antennas only."""
+    antenna_xds = xr.Dataset(
+        {"ANTENNA_DISH_DIAMETER": ("antenna_name", [dish, dish])},
+        coords={
+            "antenna_name": ["a", "b"],
+            "telescope_name": ("antenna_name", [telescope, telescope]),
+        },
+        attrs={"type": "antenna"},
     )
-    make_primary_beam_single_field(
-        img_xds,
-        image_data_group_in_name="residual",
-        image_data_group_out_name="residual",
+    ps_xdt = xr.DataTree.from_dict(
+        {"/ms_0": xr.Dataset(), "/ms_0/antenna_xds": antenna_xds}
     )
-    default = img_xds["PRIMARY_BEAM"].values
-    assert resolve_primary_beam_model(None) == airy_disk_model("alma")
-    for params in (None, {"telescope": "alma"}, {"telescope": "ALMA"}):
-        np.testing.assert_array_equal(
-            _primary_beam(params)["PRIMARY_BEAM"].values, default
-        )
+    ps_xdt.attrs["type"] = "processing_set"
+    ps_xdt["ms_0"].attrs["type"] = "visibility"
+    return ps_xdt
+
+
+@pytest.mark.parametrize("params", [None, {}])
+@pytest.mark.parametrize(
+    ("telescope", "dish", "model"), [("ALMA", 12.0, "alma"), ("ACA", 7.0, "aca")]
+)
+def test_the_default_diameters_are_those_of_the_antennas(
+    params, telescope, dish, model
+):
+    completed = complete_primary_beam_params(params, _processing_set(telescope, dish))
+    assert resolve_primary_beam_model(completed) == airy_disk_model(model)
+
+
+def test_given_numbers_replace_those_of_the_antennas():
+    ps_xdt = _processing_set("VLA", 25.0)
+    params = {"effective_dish_diameter": 24.0, "max_rad_1GHz": 0.02}
+    given = dict(params)
+    assert complete_primary_beam_params(params, ps_xdt) == {
+        "effective_dish_diameter": 24.0,
+        "blockage_diameter": 2.36,
+        "max_rad_1GHz": 0.02,
+    }
+    assert params == given
+    with pytest.raises(ValueError, match="matching diameters"):
+        complete_primary_beam_params({"effective_dish_diameter": 2.0}, ps_xdt)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"effective_dish_diameter": 24.0, "blockage_diameter": 2.0},
+        {"telescope": "vla"},
+        {"telescope": "alma", "blockage_diameter": 0.0},
+        {"beam_model": airy_disk_model("aca")},
+    ],
+)
+def test_a_complete_beam_does_not_need_antennas(params):
+    completed = complete_primary_beam_params(params, None)
+    assert completed == params
+    assert completed is not params
+
+
+def test_a_processing_set_without_antennas_is_refused():
+    ps_xdt = _processing_set("ALMA", 12.0)
+    del ps_xdt["ms_0"]["antenna_xds"]
+    with pytest.raises(KeyError, match="no antenna_xds.*effective_dish_diameter"):
+        complete_primary_beam_params(None, ps_xdt)
+
+
+@pytest.mark.parametrize(
+    "params", [None, {}, {"max_rad_1GHz": 0.02}, {"effective_dish_diameter": 25.0}]
+)
+def test_a_beam_without_diameters_is_refused(params):
+    with pytest.raises(ValueError, match="effective_dish_diameter and blockage"):
+        resolve_primary_beam_model(params)
 
 
 def test_primary_beam_params_vla_beam():
@@ -353,8 +416,12 @@ def test_primary_beam_params_numbers_equal_to_a_telescope_give_its_beam():
     [
         ({"telescope": "gbt"}, "telescope"),
         ({"dish_diameter": 12.0}, "Unknown primary_beam_params"),
-        ({"effective_dish_diameter": 0.0}, "dish diameter must be strictly positive"),
-        ({"blockage_diameter": 11.0}, "matching diameters"),
+        (
+            {"effective_dish_diameter": 0.0},
+            "effective_dish_diameter must be strictly positive",
+        ),
+        ({"blockage_diameter": -1.0}, "blockage_diameter must not be negative"),
+        ({"telescope": "alma", "blockage_diameter": 11.0}, "matching diameters"),
         ({"max_rad_1GHz": 0.0}, "max_rad_1GHz must be strictly positive"),
         (
             {"telescope": "vla", "effective_dish_diameter": 25.0},
