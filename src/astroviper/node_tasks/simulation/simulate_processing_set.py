@@ -11,18 +11,6 @@ from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import execution_identity
 
 
-def _slice_time_axis(array, axis: int, time_slice: slice):
-    """Slice ``axis`` of ``array`` with ``time_slice`` unless that axis is a singleton."""
-    if array is None:
-        return None
-    array = np.asarray(array)
-    if array.shape[axis] == 1:
-        return array
-    index = [slice(None)] * array.ndim
-    index[axis] = time_slice
-    return array[tuple(index)]
-
-
 @shares_param_docs
 def simulate_processing_set(
     ms_path: str,
@@ -72,11 +60,11 @@ def simulate_processing_set(
 
     The chunk is defined by ``task_coords`` (GraphVIPER): ``task_coords["time"]``
     and ``task_coords["frequency"]`` carry the coordinate values and the slices
-    into the full axes, which are used to cut the time/frequency dependent
-    inputs (the source fluxes and positions, ``phase_center_ra_dec``,
-    ``pointing_ra_dec``).  The simulated ``VISIBILITY``,
-    ``UVW``, ``WEIGHT`` and ``FLAG`` are region-written into the MSv4 created by the
-    distributed application.
+    into the full axes.  The time/frequency dependent inputs (the source fluxes
+    and positions, ``phase_center_ra_dec``, ``pointing_ra_dec``) are those of the
+    chunk, so that a graph does not hold the whole observation for every task.
+    The simulated ``VISIBILITY``, ``UVW``, ``WEIGHT`` and ``FLAG`` are
+    region-written into the MSv4 created by the distributed application.
 
     Parameters
     ----------
@@ -329,28 +317,6 @@ def simulate_processing_set(
     time_slice = task_coords["time"]["slice"]
     frequency_slice = task_coords["frequency"]["slice"]
 
-    flux_chunk = _slice_time_axis(point_source_flux, 1, time_slice)
-    flux_chunk = _slice_time_axis(flux_chunk, 2, frequency_slice)
-    source_chunk = _slice_time_axis(point_source_ra_dec, 0, time_slice)
-    gaussian_flux_chunk = _slice_time_axis(gaussian_source_flux, 1, time_slice)
-    gaussian_flux_chunk = _slice_time_axis(gaussian_flux_chunk, 2, frequency_slice)
-    gaussian_source_chunk = _slice_time_axis(gaussian_source_ra_dec, 0, time_slice)
-    disk_flux_chunk = _slice_time_axis(disk_source_flux, 1, time_slice)
-    disk_flux_chunk = _slice_time_axis(disk_flux_chunk, 2, frequency_slice)
-    disk_source_chunk = _slice_time_axis(disk_source_ra_dec, 0, time_slice)
-    ring_flux_chunk = _slice_time_axis(gaussian_ring_source_flux, 1, time_slice)
-    ring_flux_chunk = _slice_time_axis(ring_flux_chunk, 2, frequency_slice)
-    ring_source_chunk = _slice_time_axis(gaussian_ring_source_ra_dec, 0, time_slice)
-    components_chunk = None
-    if sky_components:
-        from astroviper.processing_functions.simulation.sky_components import (
-            normalize_sky_components,
-            slice_sky_components,
-        )
-
-        components_chunk = slice_sky_components(
-            normalize_sky_components(sky_components), time_slice, frequency_slice
-        )
     model_image = None
     if sky_model_image is not None:
         from astroviper.node_tasks.load_data import load_image
@@ -360,8 +326,6 @@ def simulate_processing_set(
         load_antenna_response_model(model) if isinstance(model, str) else model
         for model in beam_models
     ]
-    phase_center_chunk = _slice_time_axis(phase_center_ra_dec, 0, time_slice)
-    pointing_chunk = _slice_time_axis(pointing_ra_dec, 0, time_slice)
 
     logger.debug(
         f"simulate_processing_set task {task_id}: {len(time_chunk)} times x "
@@ -373,13 +337,13 @@ def simulate_processing_set(
         polarization,
         antenna_position,
         site_position,
-        flux_chunk,
-        source_chunk,
-        phase_center_chunk,
+        point_source_flux,
+        point_source_ra_dec,
+        phase_center_ra_dec,
         beam_models,
         beam_model_map,
         beam_params=beam_params,
-        pointing_ra_dec=pointing_chunk,
+        pointing_ra_dec=pointing_ra_dec,
         antenna_receptor_angle=antenna_receptor_angle,
         azimuth_axis_position=azimuth_axis_position,
         uvw_params=uvw_params,
@@ -392,17 +356,17 @@ def simulate_processing_set(
         implementation=implementation,
         time_index_offset=time_slice.start or 0,
         frequency_index_offset=frequency_slice.start or 0,
-        gaussian_source_flux=gaussian_flux_chunk,
-        gaussian_source_ra_dec=gaussian_source_chunk,
+        gaussian_source_flux=gaussian_source_flux,
+        gaussian_source_ra_dec=gaussian_source_ra_dec,
         gaussian_source_shape=gaussian_source_shape,
-        disk_source_flux=disk_flux_chunk,
-        disk_source_ra_dec=disk_source_chunk,
+        disk_source_flux=disk_source_flux,
+        disk_source_ra_dec=disk_source_ra_dec,
         disk_source_shape=disk_source_shape,
         disk_source_limb_darkening=disk_source_limb_darkening,
-        gaussian_ring_source_flux=ring_flux_chunk,
-        gaussian_ring_source_ra_dec=ring_source_chunk,
+        gaussian_ring_source_flux=gaussian_ring_source_flux,
+        gaussian_ring_source_ra_dec=gaussian_ring_source_ra_dec,
         gaussian_ring_source_shape=gaussian_ring_source_shape,
-        sky_components=components_chunk,
+        sky_components=sky_components,
         sky_model_image=model_image,
         sky_model_image_predict=sky_model_image_predict,
         fft_backend=fft_backend,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -260,15 +261,18 @@ def simulate_processing_set(
         Also write the simulated sky itself (every component, no primary
         beam) as an XRADIO image (Zarr) with the data variable ``SKY`` in
         Jy/pixel on the imager's grid, so that imaging results can be
-        compared with the truth pixel by pixel: ``{"image_store": path,
-        "image_size": [n_l, n_m], "cell_size": [dl, dm] (radians, the
+        compared with the truth pixel by pixel: ``{"image_store": path (not
+        inside ps_store), "image_size": [n_l, n_m], "cell_size": [dl, dm] (radians, the
         ``image_params`` convention of ``image_cube_single_field``),
         "phase_direction": [ra, dec] radians (default: the phase centre),
         "polarization_coords": Stokes labels (default all four when four
         correlations are simulated, else ``["I"]``), "time_index": which
         time sample of time-dependent fluxes and positions to draw
-        (default 0)}``.  Point sources are added to the pixel they fall in;
-        extended components are sampled at the pixel centres.  Stokes V
+        (default 0)}``.  Point sources are added to the pixel they fall in.
+        For an extended component the value of a pixel is the integral of the
+        brightness over it; the transform of the image is thus the visibility
+        for ``w = 0`` times ``sinc(u dl) sinc(v dm)``: simulate from the
+        components, not from this image.  Stokes V
         (linear feeds) or U (circular feeds) needs complex cross-hand
         fluxes and is zero otherwise.  Q and U refer to north at each pixel;
         those of an image made from the visibilities refer to north at the
@@ -365,7 +369,10 @@ def simulate_processing_set(
         ``Blosc(cname="lz4", clevel=5)``.
     overwrite : bool
         Replace an MSv4 of the same name in ``ps_store`` (its other MSv4s are
-        kept), or a ``ps_store`` that is not a processing set.
+        kept), or a ``ps_store`` that is not a processing set, and the outputs at
+        ``ms_v2_path`` and ``sky_image_params["image_store"]``.  Without it, a call
+        with an MSv4 of the same name or one of these two outputs is refused before
+        anything is written.
     compute_backend : {"dask", "mpi"}
         Execute the GraphVIPER graph with Dask (default) or with
         :func:`graphviper.graph_tools.processes_with_mpi`.
@@ -498,7 +505,7 @@ def simulate_processing_set(
         check_kernels,
     )
     from astroviper.processing_functions.simulation.calculate_noise import (
-        resolve_noise_params,
+        calculate_noise_sigma,
     )
     from astroviper.processing_functions.simulation.measurement_set_layout import (
         make_empty_visibility_xds,
@@ -514,6 +521,8 @@ def simulate_processing_set(
         describe_sky_components,
         normalize_sky_components,
         sky_components_from_arrays,
+        slice_axis,
+        slice_sky_components,
     )
     from astroviper.processing_functions.simulation.telescope_layout import (
         antenna_receptor_angles,
@@ -652,8 +661,9 @@ def simulate_processing_set(
         packed_beam_models,
         beam_model_map,
     )
+    channel_width = float(frequency_coord["attrs"]["channel_width"]["data"])
+    integration_time = float(time_params["time_delta"])
     antenna_dish_diameter = None
-    resolve_noise_params(noise_params)
     if noise_params is not None:
         if "ANTENNA_DISH_DIAMETER" not in antenna_xds:
             raise ValueError(
@@ -661,6 +671,10 @@ def simulate_processing_set(
             )
         antenna_dish_diameter = np.asarray(
             antenna_xds.ANTENNA_DISH_DIAMETER.values, dtype=np.float64
+        )
+        # Only for its checks: the tasks calculate the noise.
+        calculate_noise_sigma(
+            antenna_dish_diameter, 0, 0, channel_width, integration_time, noise_params
         )
 
     all_components = []
@@ -717,8 +731,14 @@ def simulate_processing_set(
     sky_image = _resolve_sky_image_params(
         sky_image_params, phase_center_ra_dec, polarization, n_time
     )
-    if sky_image and sky_model_image:
-        _check_image_store(sky_image["image_store"], sky_model_image)
+    if sky_image:
+        _check_image_store(sky_image["image_store"], ps_store, sky_model_image)
+    if ms_v2_path is not None:
+        others = [ps_store]
+        if sky_image:
+            others.append(os.path.expanduser(sky_image["image_store"]))
+        if os.path.realpath(ms_v2_path) in [os.path.realpath(p) for p in others]:
+            raise ValueError(f"ms_v2_path {ms_v2_path} is the path of another output.")
 
     field_name_per_time, unique_field_names, unique_phase_centers = resolve_fields(
         phase_center_ra_dec, field_name, n_time
@@ -751,6 +771,12 @@ def simulate_processing_set(
         ms_name = f"{telescope_name}_{frequency_coord['attrs']['spectral_window_name']}".replace(
             " ", "_"
         )
+    if not overwrite:
+        for path in (os.path.join(ps_store, ms_name), ms_v2_path):
+            if path is not None and os.path.exists(path):
+                raise FileExistsError(
+                    f"{path} exists; pass overwrite=True to replace it."
+                )
     timing_distributed_application["T_make_coordinates"] = _time.time() - start
 
     # --- chunking ---------------------------------------------------------------
@@ -760,7 +786,8 @@ def simulate_processing_set(
             thread_info = get_thread_info()
         # memory of a (1 time, 1 channel) chunk: vis + weight + flag + uvw plus the
         # NumPy kernel temporaries (Mueller-scaled flux, fringes), the matrices of
-        # the antennas for one source and the coefficients of the aperture models
+        # the antennas for one source, the coefficients of the aperture models and
+        # the fluxes of the sources (complex in the kernel)
         bytes_singleton = n_baseline * n_polarization * (16 + 8 + 1) + n_baseline * 24
         bytes_singleton += (
             6 * n_baseline * 16 * 4
@@ -770,6 +797,9 @@ def simulate_processing_set(
             model["coefficients"].nbytes / 2  # packed at two channels
             for model in packed_beam_models
             if model["kind"] == "aperture"
+        )
+        bytes_singleton += sum(16 * c["flux"].size for c in normalized_components) / (
+            n_time * n_frequency
         )
         memory_singleton_chunk = bytes_singleton * 1.5 / 1024**3
         suggested = calculate_data_chunking(
@@ -838,8 +868,6 @@ def simulate_processing_set(
     )
     timing_distributed_application["T_interpolate_data_coords"] = _time.time() - start
 
-    channel_width = float(frequency_coord["attrs"]["channel_width"]["data"])
-    integration_time = float(time_params["time_delta"])
     input_params = {
         "ms_path": ms_path,
         "polarization": polarization,
@@ -881,6 +909,20 @@ def simulate_processing_set(
         "fft_backend": fft_backend,
         "kernels": kernels,
     }
+    # The graph copies its parameters for every task: each gets only its own times and
+    # channels of the inputs that depend on them.
+    for task in node_task_data_mapping.values():
+        times, channels = (
+            task["task_coords"][dim]["slice"] for dim in ("time", "frequency")
+        )
+        task["sky_components"] = slice_sky_components(sky_components, times, channels)
+        for kind in ("point", "gaussian", "disk", "gaussian_ring"):
+            flux, ra_dec = f"{kind}_source_flux", f"{kind}_source_ra_dec"
+            flux_of_times = slice_axis(input_params[flux], 1, times)
+            task[flux] = slice_axis(flux_of_times, 2, channels)
+            task[ra_dec] = slice_axis(input_params[ra_dec], 0, times)
+        for name in ("phase_center_ra_dec", "pointing_ra_dec"):
+            task[name] = slice_axis(input_params[name], 0, times)
     if report is not None:
         from astroviper.distributed_applications.reports.report import report_kernels
 
@@ -1218,9 +1260,16 @@ def _check_elevations(
             )
 
 
-def _check_image_store(image_store, sky_model_image):
-    """Refuse an image store that would replace the sky model image."""
+def _check_image_store(image_store, ps_store, sky_model_image):
+    """Refuse an image store inside the processing set or in place of the sky model image."""
     path = os.path.expanduser(image_store).rstrip("/")
+    if Path(os.path.realpath(path)).is_relative_to(os.path.realpath(ps_store)):
+        raise ValueError(
+            f"sky_image_params['image_store'] {image_store} is inside the processing "
+            f"set {ps_store}."
+        )
+    if sky_model_image is None:
+        return
     names = [path]
     if not path.lower().endswith(".img.zarr"):
         # XRADIO versions that give a store this extension put it in place of .zarr.
@@ -1451,7 +1500,7 @@ def _write_sky_image(
     from xradio.image import make_empty_sky_image
 
     from astroviper.processing_functions.simulation.sky_components import (
-        stokes_sky_model_images,
+        stokes_sky_model_cube,
     )
     from astroviper.utils.data_group_tools import modify_data_groups_xds
     from astroviper.utils.io.image_store import write_zarr_image_store
@@ -1471,30 +1520,20 @@ def _write_sky_image(
         do_sky_coords=False,
     )
     l_axis, m_axis = img_xds.l.values, img_xds.m.values
-    n_frequency = img_xds.sizes["frequency"]
-    sky = np.zeros(
-        (
-            1,
-            n_frequency,
-            len(sky_image["polarization_coords"]),
-            l_axis.size,
-            m_axis.size,
-        ),
-        dtype=np.float64,
-    )
-    for channel in range(n_frequency):
-        sky[0, channel] = stokes_sky_model_images(
-            components,
-            l_axis,
-            m_axis,
-            sky_image["phase_direction"],
-            sky_image["polarization_basis"],
-            sky_image["polarization_coords"],
-            time_index=time_index,
-            frequency_index=channel,
-        )
+    sky = stokes_sky_model_cube(
+        components,
+        l_axis,
+        m_axis,
+        sky_image["phase_direction"],
+        sky_image["polarization_basis"],
+        sky_image["polarization_coords"],
+        n_frequency=img_xds.sizes["frequency"],
+        time_index=time_index,
+    )[None]
     img_xds["SKY"] = xr.DataArray(
-        sky, dims=("time", "frequency", "polarization", "l", "m")
+        sky,
+        dims=("time", "frequency", "polarization", "l", "m"),
+        attrs={"units": "Jy/pixel"},
     )
     img_xds.attrs.get("data_groups", {}).pop("base", None)
     modify_data_groups_xds(

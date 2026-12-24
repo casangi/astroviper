@@ -91,7 +91,7 @@ def simulate_processing_set_report(
     - a table of the sky components (Stokes I flux at the centre channel,
       position and offset from the phase centre), the image of their sum at
       the centre channel and their total flux per channel, per Stokes plane
-      (no imaging).
+      (no imaging), all at the ``time_index`` of ``sky_image_params``.
 
     It ends with the time the report took.
 
@@ -117,7 +117,8 @@ def simulate_processing_set_report(
     sky_image_params : dict, optional
         The ``sky_image_params`` of the simulation: their ``image_size``,
         ``cell_size`` and ``phase_direction`` give the grid of the point spread
-        function and of the image of the components.
+        function and of the image of the components, and their ``time_index`` the
+        time of the components (default: the first).
     processing_function_threads : int, optional
         Passed to ``point_spread_function_cube_single_field``.
     compute_backend : str, optional
@@ -241,6 +242,7 @@ def simulate_processing_set_report(
             stokes or ["I"],
             sky_components,
             return_dict.get("sky_image_store"),
+            (sky_image_params or {}).get("time_index", 0),
         )
         sky_model_image = (parameters or {}).get("sky_model_image")
         if sky_model_image is not None:
@@ -867,10 +869,12 @@ def _model_grid(observation, grid, components):
 
 
 def _add_sky_components(
-    document, observation, grid, stokes, sky_components, sky_image_store
+    document, observation, grid, stokes, sky_components, sky_image_store, time_index
 ):
+    """The table, the image and the total flux of the sky components at one time."""
     import pandas as pd
     import xarray as xr
+    from astropy.time import Time
     from xradio.image import make_empty_sky_image
 
     from astroviper.distributed_applications.reports.report_plots import (
@@ -878,8 +882,10 @@ def _add_sky_components(
         plot_stokes_images,
     )
     from astroviper.processing_functions.simulation.sky_components import (
+        component_flux,
         normalize_sky_components,
         polarization_basis_of,
+        slice_sky_components,
         stokes_sky_model_images,
         total_stokes_flux,
     )
@@ -889,18 +895,26 @@ def _add_sky_components(
         document.note("No sky components were simulated (or given to the report).")
         return
     components = normalize_sky_components(sky_components)
+    at_time = ""
+    if any(len(c["flux"]) > 1 or len(c["ra_dec"]) > 1 for c in components):
+        time = Time(observation["time"][time_index], format="unix", scale="utc")
+        at_time = f" at {time.isot} UTC"
+    components = slice_sky_components(
+        components, slice(time_index, time_index + 1), slice(None)
+    )
     basis = polarization_basis_of(observation["polarization"])
     frequency = observation["frequency"]
     centre = len(frequency) // 2
     if sky_image_store is not None:
-        sky = xr.open_zarr(sky_image_store)["SKY"].isel(time=0, frequency=centre)
+        image = xr.open_zarr(sky_image_store)
+        sky = image["SKY"].isel(time=0, frequency=centre)
+        system = image.attrs["coordinate_system_info"]
+        image_centre = np.asarray(system["reference_direction"]["data"])
         source = f"the sky image of the simulation ({sky_image_store})"
     else:
-        image_size, cell_size, phase_direction = _model_grid(
-            observation, grid, components
-        )
+        image_size, cell_size, image_centre = _model_grid(observation, grid, components)
         img_xds = make_empty_sky_image(
-            phase_center=phase_direction,
+            phase_center=image_centre,
             image_size=image_size,
             cell_size=cell_size,
             frequency_coords=[float(frequency[centre])],
@@ -913,7 +927,7 @@ def _add_sky_components(
                 components,
                 img_xds["l"].values,
                 img_xds["m"].values,
-                phase_direction,
+                image_centre,
                 basis,
                 stokes,
                 frequency_index=centre,
@@ -927,7 +941,9 @@ def _add_sky_components(
         )
         source = "the components rasterised on the grid of the point spread function"
     try:
-        _add_component_table(document, components, observation, centre, sky)
+        _add_component_table(
+            document, components, observation, centre, sky, image_centre, at_time
+        )
     except Exception as error:  # the figures below are still drawn
         document.note(f"The table of the sky components could not be made: {error!r}")
     document.figure(
@@ -937,20 +953,30 @@ def _add_sky_components(
             colorbar_label="Jy/pixel",
             stretch="asinh",
         ),
-        caption=f"The sky the visibilities were simulated from, without the "
+        caption=f"The sky the visibilities were simulated from{at_time}, without the "
         f"primary beam: {source}. Point sources fill one pixel; an image of more "
         "pixels than the panel is drawn in blocks, each its value of largest "
         "magnitude; the color scale is linear up to a hundredth of the peak and "
         "logarithmic above.",
     )
     total = total_stokes_flux(components, basis, stokes, len(frequency))
+    if "I" in sky["polarization"].values:
+        inside = float(sky.sel(polarization="I").sum())
+        whole = total[centre, stokes.index("I")]
+        if abs(inside - whole) > 1e-3 * sum(
+            abs(component_flux(component, 0, centre)) for component in components
+        ):
+            document.note(
+                f"The image holds {inside:.6g} Jy of the {whole:.6g} Jy of the components "
+                "(Stokes I): the rest is outside of it."
+            )
     if len(frequency) == 1:
         document.table(
             pd.DataFrame(
                 {"total flux (Jy)": np.asarray(total, dtype=np.float64).ravel()},
                 index=pd.Index([f"Stokes {label}" for label in stokes], name=""),
             ),
-            caption=f"The sum of the component fluxes per Stokes parameter at "
+            caption=f"The sum of the component fluxes{at_time} per Stokes parameter at "
             f"{frequency[0] / 1e9:.6g} GHz, without the primary beam.",
         )
         return
@@ -962,15 +988,17 @@ def _add_sky_components(
             "Jy",
             title="Total flux of the sky components",
         ),
-        caption="The sum of the component fluxes per channel and Stokes "
+        caption=f"The sum of the component fluxes{at_time} per channel and Stokes "
         "parameter, without the primary beam.",
     )
 
 
-def _add_component_table(document, components, observation, channel, sky):
-    """One row per sky component: its name and kind, its Stokes I flux at
-    ``channel``, its position, its offset from the phase centre and the pixel
-    of the image ``sky`` nearest to it."""
+def _add_component_table(
+    document, components, observation, channel, sky, image_centre, at_time
+):
+    """One row per sky component of one time: its name and kind, its Stokes I
+    flux at ``channel``, its position, its offset from the phase centre and the
+    nearest pixel of the image ``sky`` about ``image_centre``."""
     import pandas as pd
     from astropy.coordinates import SkyCoord
 
@@ -984,10 +1012,10 @@ def _add_component_table(document, components, observation, channel, sky):
     rows = []
     l_axis = np.asarray(sky["l"].values, dtype=np.float64)
     m_axis = np.asarray(sky["m"].values, dtype=np.float64)
-    phase_direction = observation["phase_direction"]
     for number, component in enumerate(components[:MAX_COMPONENT_ROWS]):
-        ra_dec = np.asarray(component["ra_dec"], dtype=np.float64).reshape(-1, 2)[0]
-        offset = np.asarray(sin_project(phase_direction, ra_dec), dtype=np.float64)
+        ra_dec = component["ra_dec"][0]
+        offset = sin_project(observation["phase_direction"], ra_dec)
+        on_image = sin_project(image_centre, ra_dec)
         rows.append(
             {
                 "name": component.get("name") or str(number),
@@ -998,20 +1026,20 @@ def _add_component_table(document, components, observation, channel, sky):
                 ),
                 "l offset (arcsec)": offset[0] * _ARCSEC,
                 "m offset (arcsec)": offset[1] * _ARCSEC,
-                "pixel (l, m)": f"({int(np.argmin(np.abs(l_axis - offset[0])))}, {int(np.argmin(np.abs(m_axis - offset[1])))})",
+                "pixel (l, m)": f"({np.argmin(np.abs(l_axis - on_image[0]))}, {np.argmin(np.abs(m_axis - on_image[1]))})",
             }
         )
     document.table(
         pd.DataFrame(rows).set_index("name"),
-        caption=f"The sky components at channel {channel}"
+        caption=f"The sky components at channel {channel}{at_time}"
         + (
             f" (the first {MAX_COMPONENT_ROWS} of {len(components)})"
             if len(components) > MAX_COMPONENT_ROWS
             else ""
         )
-        + ": the Stokes I flux without the primary beam, the position (at the "
-        "first time, in the frame of the simulation), the offset from the phase "
-        "centre (direction cosines) and the nearest pixel of the image below.",
+        + ": the Stokes I flux without the primary beam, the position (in the "
+        "frame of the simulation), the offset from the phase centre (direction "
+        "cosines) and the nearest pixel of the image below.",
         float_format="{:.6g}",
     )
 
