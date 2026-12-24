@@ -290,9 +290,10 @@ def test_visibilities_with_stored_models_are_exact(
     )
     if mueller_selection is not None:
         terms[..., ~np.isin(np.arange(16).reshape(4, 4), mueller_selection)] = 0.0
-    # The reference has directions to 1e-16 rad, and the baselines 1.9e5 wavelengths.
+    # The directions are rounded by 1 to 3e-16 rad, a phase of up to 4e-10 rad on the
+    # longest baseline (1.9e5 wavelengths), for 1.7 Jy.
     np.testing.assert_allclose(
-        ms.VISIBILITY.values, terms.sum(axis=-1), rtol=0, atol=2e-10
+        ms.VISIBILITY.values, terms.sum(axis=-1), rtol=0, atol=1e-9
     )
     # the metadata of the antennas are in the data
     assert str(check_datatree(open_processing_set(result["ps_store"]))) == (
