@@ -12,11 +12,8 @@ form, but ``exp(-r / r_s)`` is a *scale mixture of Gaussians*,
 
     exp(-r / r_s) / (2 pi r_s^2) = int_0^inf (2 / sqrt(pi)) s^(1/2) e^(-s) N(r; 2 r_s^2 s) ds,
 
-so the response is the same mixture of the closed-form elliptical-Gaussian
-responses (complex widths ``g_j = 1 / (1 + 2 pi i w_j sigma^2)`` with the
-anisotropic ``w_1 = w``, ``w_2 = q^2 w`` of the face-on frame), integrated
-by generalised Gauss-Laguerre quadrature
-(:func:`~astroviper.processing_functions.simulation.component_series.exponential_disk_series`).
+so the response is the same mixture of the closed-form Gaussian responses
+(:func:`~astroviper.processing_functions.simulation.component_series.gaussian_mixture_response`).
 """
 
 from __future__ import annotations
@@ -26,19 +23,37 @@ import numpy as np
 from astroviper.processing_functions.simulation.component_series import (
     deprojected_baseline,
     deprojected_sky,
-    exponential_disk_series,
+    evaluate_in_blocks,
+    gaussian_mixture_response,
 )
 
 
 def _check_exponential(scale_radius, inclination):
-    if scale_radius <= 0:
+    if not 0.0 < scale_radius < np.inf:
         raise ValueError(
-            f"exponential disk scale_radius must be positive; got {scale_radius}."
+            f"exponential disk scale_radius must be finite and positive; got {scale_radius}."
         )
     if not (0.0 <= inclination < np.pi / 2):
         raise ValueError(
             f"exponential disk inclination must be in [0, pi/2) radians; got {inclination}."
         )
+
+
+def _gaussian_mixture(scale_radius):
+    """Variances and logarithmic fluxes of the Gaussians that add up to the exponential disk.
+
+    The trapezoidal rule in ``x = ln(s)`` for the integral of the module
+    docstring, with the step ``h = 1/4``.  For ``|Im x| < a < pi/2`` a Gaussian
+    response is at most ``1 / cos(a)`` for every baseline, ``w`` and
+    inclination, so the error is below ``2 cos(a)^(-5/2) exp(-2 pi a / h)``:
+    ``6e-14`` at the best ``a``.  The parts beyond ``s = exp(-20)`` and
+    ``s = 37`` are below ``1e-13``.
+    """
+    step = 0.25
+    x = np.arange(-20.0, np.log(37.0) + step, step)
+    log_flux = 1.5 * x - np.exp(x)
+    log_flux -= np.log(np.sum(np.exp(log_flux)))  # unit flux
+    return 2.0 * scale_radius**2 * np.exp(x), log_flux
 
 
 def exponential_disk_uv_response(
@@ -68,11 +83,16 @@ def exponential_disk_uv_response(
     inclination = float(inclination)
     _check_exponential(scale_radius, inclination)
     q = float(np.cos(inclination))
-    w = np.asarray(w, dtype=np.float64)
-    k1, k2 = deprojected_baseline(u, v, pa, q)
-    if not np.any(w):
-        return (1.0 + 4.0 * np.pi**2 * scale_radius**2 * (k1**2 + k2**2)) ** -1.5
-    return exponential_disk_series(k1, k2, w, q * q * w, scale_radius)
+    tangent_plane = not np.any(w)
+    mixture = _gaussian_mixture(scale_radius)
+
+    def response(u, v, w):
+        k1, k2 = deprojected_baseline(u, v, pa, q)
+        if tangent_plane:
+            return (1.0 + 4.0 * np.pi**2 * scale_radius**2 * (k1**2 + k2**2)) ** -1.5
+        return gaussian_mixture_response(k1, k2, w, q * q * w, *mixture)
+
+    return evaluate_in_blocks(response, u, v, w, float if tangent_plane else complex)
 
 
 def exponential_disk_image(l, m, scale_radius, inclination=0.0, pa=0.0) -> np.ndarray:  # noqa: E741

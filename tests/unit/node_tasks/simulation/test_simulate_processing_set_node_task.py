@@ -1,4 +1,4 @@
-"""Node task: chunk slicing, graph_mode=False, and region writes."""
+"""Node task: graph_mode=False, and region writes."""
 
 import numpy as np
 import pytest
@@ -42,7 +42,7 @@ def setup(tmp_path):
     )
     pc = np.array([[5.2, 0.7]])
     src = np.array([[[5.2 + 1e-3, 0.7 + 5e-4], [5.2 - 2e-3, 0.7]]])
-    # time- and frequency-dependent flux so that the slicing is exercised
+    # time- and frequency-dependent flux, so that the chunks differ
     flux = (
         np.ones((2, 6, 4, 4)) * np.arange(1, 7)[None, :, None, None]
         + np.arange(4)[None, None, :, None] * 0.1
@@ -71,12 +71,10 @@ def setup(tmp_path):
         polarization=["RR", "LL"],
         antenna_position=ant.ANTENNA_POSITION.values,
         site_position=observatory_position("VLA"),
-        point_source_flux=flux,
         point_source_ra_dec=src,
         phase_center_ra_dec=pc,
         beam_models=[airy_disk_model("vla_nvss")],
         beam_model_map=np.zeros(6, int),
-        pointing_ra_dec=pointing,
         antenna_receptor_angle=np.linspace(0.0, 1.0, 6),
         uvw_params={"auto_correlations": False},
         noise_params={"t_receiver": 50.0, "random_seed": 11},
@@ -84,19 +82,26 @@ def setup(tmp_path):
         integration_time=600.0,
         antenna_dish_diameter=ant.ANTENNA_DISH_DIAMETER.values,
     )
-    return ps_store, ms_path, tc, fc, mapping, params
+    tasks = []
+    for task_id, task in mapping.items():
+        t_sl, f_sl = (
+            task["task_coords"][dim]["slice"] for dim in ("time", "frequency")
+        )
+        tasks.append(
+            {
+                "task_id": task_id,
+                "task_coords": task["task_coords"],
+                "point_source_flux": flux[:, t_sl, f_sl],
+                "pointing_ra_dec": pointing[t_sl],
+            }
+        )
+    return ps_store, tc, fc, flux, pointing, tasks, params
 
 
 def test_graph_mode_false_matches_processing_function(setup):
-    ps_store, ms_path, tc, fc, mapping, params = setup
-    task = mapping[3]  # second time chunk, second frequency chunk
-    xds = node_task(
-        **params,
-        task_coords=task["task_coords"],
-        data_selection={},
-        task_id=3,
-        graph_mode=False,
-    )
+    _, tc, fc, _, _, tasks, params = setup
+    task = tasks[3]  # second time chunk, second frequency chunk
+    xds = node_task(**params, **task, graph_mode=False)
     t_sl = task["task_coords"]["time"]["slice"]
     f_sl = task["task_coords"]["frequency"]["slice"]
     ref, _ = simulate_processing_set_pf(
@@ -105,12 +110,12 @@ def test_graph_mode_false_matches_processing_function(setup):
         ["RR", "LL"],
         params["antenna_position"],
         params["site_position"],
-        params["point_source_flux"][:, t_sl, f_sl],
+        task["point_source_flux"],
         params["point_source_ra_dec"],
         params["phase_center_ra_dec"],
         params["beam_models"],
         params["beam_model_map"],
-        pointing_ra_dec=params["pointing_ra_dec"][t_sl],
+        pointing_ra_dec=task["pointing_ra_dec"],
         antenna_receptor_angle=params["antenna_receptor_angle"],
         noise_params={"t_receiver": 50.0, "random_seed": 11},
         channel_width=1e8,
@@ -132,16 +137,8 @@ def test_graph_mode_false_matches_processing_function(setup):
 
 
 def test_tasks_write_disjoint_regions_and_timing(setup):
-    ps_store, ms_path, tc, fc, mapping, params = setup
-    frames = [
-        node_task(
-            **params,
-            task_coords=task["task_coords"],
-            data_selection={},
-            task_id=task_id,
-        )["timing_node_tasks"]
-        for task_id, task in mapping.items()
-    ]
+    ps_store, tc, fc, flux, pointing, tasks, params = setup
+    frames = [node_task(**params, **task)["timing_node_tasks"] for task in tasks]
     for df in frames:
         assert {
             "task_id",
@@ -168,19 +165,14 @@ def test_tasks_write_disjoint_regions_and_timing(setup):
     # full reference computed in one go: compare UVW and the noise-free part
     # through a second noiseless run
     params_no_noise = {**params, "noise_params": None}
-    for task_id, task in mapping.items():
-        node_task(
-            **params_no_noise,
-            task_coords=task["task_coords"],
-            data_selection={},
-            task_id=task_id,
-        )
+    for task in tasks:
+        node_task(**params_no_noise, **task)
     ms = load_processing_set(ps_store)["vla"].dataset
     ref, _ = simulate_processing_set_pf(
         np.asarray(tc["data"]), np.asarray(fc["data"]), ["RR", "LL"],
-        params["antenna_position"], params["site_position"], params["point_source_flux"],
+        params["antenna_position"], params["site_position"], flux,
         params["point_source_ra_dec"], params["phase_center_ra_dec"], params["beam_models"], params["beam_model_map"],
-        pointing_ra_dec=params["pointing_ra_dec"], antenna_receptor_angle=params["antenna_receptor_angle"],
+        pointing_ra_dec=pointing, antenna_receptor_angle=params["antenna_receptor_angle"],
     )  # fmt: skip
     np.testing.assert_allclose(ms.VISIBILITY.values, ref.VISIBILITY.values, atol=1e-12)
     np.testing.assert_allclose(ms.UVW.values, ref.UVW.values, atol=1e-9)

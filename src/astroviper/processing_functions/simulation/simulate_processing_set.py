@@ -39,7 +39,10 @@ from astroviper.processing_functions.simulation.sky_image_visibilities import (
     sky_image_visibilities,
 )
 from astroviper.utils.param_docs import shares_param_docs
-from astroviper.utils.polarization_labels import normalize_polarization
+from astroviper.utils.polarization_labels import (
+    normalize_polarization,
+    polarization_index,
+)
 
 
 def _sky_image_visibilities(
@@ -554,6 +557,7 @@ def simulate_processing_set(
             random_seed=seed,
             time_index_offset=time_index_offset,
             frequency_index_offset=frequency_index_offset,
+            polarization_index=polarization_index(polarization),
         )
         visibility = visibility + noise_values
     else:

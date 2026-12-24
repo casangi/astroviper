@@ -45,42 +45,42 @@ phase ``exp(-i pi w (l^2 + m^2))`` (``exp(+2 pi i)`` sign convention of
 ``calculate_visibilities``, ``w (n - 1) ~ -w r^2 / 2``).  In the face-on
 coordinates of an inclined disk that phase is anisotropic,
 ``exp(-i pi (w_1 x^2 + w_2 y^2))`` with ``w_1 = w`` and ``w_2 = q^2 w``
-(``q`` the axis ratio), and the response is the Sonine / Jacobi-Anger series
-of :func:`~astroviper.processing_functions.simulation.component_series.uniform_disk_series`
-(simulation memo, version 2).  An optional Gaussian blur ``fwhm`` (circular in
-the face-on frame; the blurred image is stretched with the disk) is applied
-exactly through
-:func:`~astroviper.processing_functions.simulation.component_series.blur_transform`.
+(``q`` the axis ratio).  The response is calculated by
+:func:`~astroviper.processing_functions.simulation.component_series.disk_response`,
+with an optional Gaussian blur ``fwhm`` (circular in the face-on frame; the
+blurred image is stretched with the disk).
 """
 
 from __future__ import annotations
 
 import numpy as np
 
+from astroviper.processing_functions.simulation.component_pixel_flux import (
+    blurred_disk_brightness,
+)
 from astroviper.processing_functions.simulation.component_series import (
-    SERIES_X_MAX,
-    blur_quadrature_nodes,
-    blur_transform,
-    blurred_radial_profile_image,
     deprojected_baseline,
     deprojected_sky,
-    uniform_disk_series,
+    disk_response,
+    evaluate_in_blocks,
 )
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
 
 
 def _check_disk_shape(major, minor, limb_darkening, minimum_limb_darkening, fwhm=0.0):
-    if major < 0 or minor < 0:
+    finite = 0.0 <= major < np.inf and 0.0 <= minor < np.inf
+    if not finite or (major == 0.0 and minor > 0.0):
         raise ValueError(
-            f"disk diameters must be non-negative; got major={major}, minor={minor}."
+            "disk diameters must be finite and non-negative, and major positive if "
+            f"minor is; got major={major}, minor={minor}."
         )
     if not np.isfinite(limb_darkening) or limb_darkening < minimum_limb_darkening:
         raise ValueError(
             "limb_darkening (the exponent alpha of I ~ mu**alpha) must be a finite "
             f"number >= {minimum_limb_darkening}; got {limb_darkening}."
         )
-    if fwhm < 0:
-        raise ValueError(f"disk fwhm must be non-negative; got {fwhm}.")
+    if not 0.0 <= fwhm < np.inf:
+        raise ValueError(f"disk fwhm must be finite and non-negative; got {fwhm}.")
 
 
 def limb_darkened_disk_uv_response(
@@ -91,7 +91,6 @@ def limb_darkened_disk_uv_response(
     pa,
     limb_darkening: float = 0.0,
     w=0.0,
-    tolerance: float = 1e-14,
     fwhm: float = 0.0,
 ) -> np.ndarray:
     """Normalised visibility of a unit-flux limb-darkened elliptical disk.
@@ -99,7 +98,7 @@ def limb_darkened_disk_uv_response(
     Multiplying the visibilities of a point source by this response turns the
     point source into a limb-darkened disk of the same integrated flux centred
     on the same position (the response is ``1`` at ``(u, v, w) = (0, 0, 0)`` and
-    for a zero-diameter disk).
+    for a zero-diameter disk without a blur).
 
     Parameters
     ----------
@@ -111,15 +110,13 @@ def limb_darkened_disk_uv_response(
     major, minor : float, radians
         Outer angular diameters of the disk along its major and minor axes
         (an inclined circular disk of diameter ``D`` and inclination ``i`` has
-        ``major = D`` and ``minor = D cos i``).
+        ``major = D`` and ``minor = D cos i``; ``minor = 0`` is edge-on).
     pa : float, radians
         Position angle of the major axis, measured from the ``+m`` axis towards
         the ``+l`` axis (the clean-beam / Gaussian-source convention).
     limb_darkening : float, optional
         Power-law limb-darkening exponent ``alpha`` (``I ~ mu**alpha``), ``>= -2``.
         ``0`` (default) is a uniform disk, ``-2`` the infinitely thin ring.
-    tolerance : float, optional
-        Truncation tolerance of the w-term series (module docstring).
     fwhm : float, radians, optional
         FWHM of a circular Gaussian (in the face-on frame) the disk is
         convolved with; ``0`` (default) is the sharp-edged disk.
@@ -128,8 +125,16 @@ def limb_darkened_disk_uv_response(
     -------
     numpy.ndarray
         Broadcast shape of ``u``, ``v`` and ``w``.  Real, in ``[-1, 1]``, when
-        ``w`` is identically zero and ``fwhm = 0`` (it oscillates through zero
-        beyond the first null, unlike a Gaussian taper); complex otherwise.
+        ``w`` is identically zero (it oscillates through zero beyond the first
+        null, unlike a Gaussian taper); complex otherwise.
+
+    Raises
+    ------
+    ValueError
+        If a baseline needs more nodes than
+        :func:`~astroviper.processing_functions.simulation.component_series.disk_response`
+        permits.  Its phase, ``pi R (|k| + R |w|)`` with ``R = major / 2``, is
+        then above 2e5, and rounding errors approach 1e-9.
 
     See Also
     --------
@@ -137,8 +142,6 @@ def limb_darkened_disk_uv_response(
     astroviper.processing_functions.imaging.imaging_conclude.restore.elliptical_gaussian_uv_taper :
         the Gaussian analogue sharing the ``[major, minor, pa]`` convention.
     """
-    from scipy.special import gamma, jv
-
     major = float(major)
     minor = float(minor)
     limb_darkening = float(limb_darkening)
@@ -146,38 +149,17 @@ def limb_darkened_disk_uv_response(
     _check_disk_shape(
         major, minor, limb_darkening, minimum_limb_darkening=-2.0, fwhm=fwhm
     )
-    u = np.asarray(u, dtype=np.float64)
-    v = np.asarray(v, dtype=np.float64)
-    w = np.asarray(w, dtype=np.float64)
+    axis_ratio = minor / major if major > 0.0 else 1.0
+    radius = major / 2.0
     nu = limb_darkening / 2.0 + 1.0
+    sigma2 = (fwhm * FWHM_TO_SIGMA) ** 2
 
-    if np.any(w) or fwhm > 0.0:
-        if major == 0.0 or minor == 0.0:  # a point: no extent, no phase
-            return np.ones(np.broadcast(u, v, w).shape, dtype=np.complex128)
-        q = minor / major
-        k1, k2 = deprojected_baseline(u, v, pa, q)
-        sigma2 = (fwhm * FWHM_TO_SIGMA) ** 2
-        k1, k2, w1, w2, prefactor = blur_transform(k1, k2, w, q * q * w, sigma2)
-        return prefactor * uniform_disk_series(
-            k1, k2, w1, w2, major / 2.0, nu, tolerance
-        )
+    def response(u, v, w):
+        k1, k2 = deprojected_baseline(u, v, pa, axis_ratio)
+        return disk_response(k1, k2, w, axis_ratio, radius, nu, sigma2)
 
-    sin_pa = float(np.sin(pa))
-    cos_pa = float(np.cos(pa))
-    x = np.pi * np.sqrt(
-        (major * (u * sin_pa + v * cos_pa)) ** 2
-        + (minor * (u * cos_pa - v * sin_pa)) ** 2
-    )
-    x = np.atleast_1d(x)
-    response = np.empty_like(x)
-    small = x < SERIES_X_MAX
-    # leading terms of Gamma(nu + 1) (2/x)^nu J_nu(x) = 1 - (x/2)^2 / (nu + 1) + ...
-    response[small] = 1.0 - x[small] ** 2 / (4.0 * (nu + 1.0))
-    large = ~small
-    if large.any():
-        x_large = x[large]
-        response[large] = gamma(nu + 1.0) * (2.0 / x_large) ** nu * jv(nu, x_large)
-    return response.reshape(np.broadcast(u, v).shape)
+    result = evaluate_in_blocks(response, u, v, w)
+    return result if np.any(w) else result.real
 
 
 def limb_darkened_disk_image(
@@ -186,7 +168,8 @@ def limb_darkened_disk_image(
     """Unit-total-flux surface brightness of a limb-darkened elliptical disk.
 
     Evaluates ``I(l, m)`` (per steradian) at sky offsets ``(l, m)`` from the disk
-    centre; ``flux * I * pixel_area`` is the disk in Jy/pixel on an image grid.
+    centre (its integral over a pixel is the image of
+    :func:`~astroviper.processing_functions.simulation.sky_components.sky_model_image`).
     The image-plane counterpart of :func:`limb_darkened_disk_uv_response`::
 
         I = (alpha + 2) / (2 pi a b) * (1 - rho^2)^(alpha / 2)    for rho < 1
@@ -194,7 +177,8 @@ def limb_darkened_disk_image(
 
     with the semi-axes ``a = major / 2`` and ``b = minor / 2``.  With
     ``fwhm > 0`` the profile is convolved with the circular Gaussian in the
-    face-on frame (a 1-D quadrature over the radial profile).
+    face-on frame
+    (:func:`~astroviper.processing_functions.simulation.component_pixel_flux.blurred_disk_brightness`).
 
     Parameters
     ----------
@@ -235,27 +219,13 @@ def limb_darkened_disk_image(
     q = b / a
     x, y = deprojected_sky(l, m, pa, q)  # face-on frame (circular disk of radius a)
     r = np.sqrt(x**2 + y**2)
-    nu = limb_darkening / 2.0 + 1.0
-    if fwhm == 0.0:
-        rho2 = np.atleast_1d((r / a) ** 2)
-        image = np.zeros_like(rho2)
-        inside = rho2 < 1.0
-        image[inside] = ((limb_darkening + 2.0) / (2.0 * np.pi * a * b)) * (
-            1.0 - rho2[inside]
-        ) ** (limb_darkening / 2.0)
-        return image.reshape(np.broadcast(l, m).shape)  # fmt: skip
-    # blurred: int_0^a b(r') kernel(r, r') dr' with b(r') = nu / (pi a^2) (1 - r'^2/a^2)^(nu - 1);
-    # Gauss-Jacobi in x = r'/a absorbs the (1 - x)^(nu - 1) rim singularity of limb-brightened disks
-    from scipy.special import roots_jacobi
-
-    sigma2 = (fwhm * FWHM_TO_SIGMA) ** 2
-    with np.errstate(invalid="ignore", divide="ignore"):
-        nodes, weights = roots_jacobi(
-            blur_quadrature_nodes(a, sigma2), nu - 1.0, 0.0
-        )  # (1 - t)^(nu-1) on [-1, 1]
-    x_nodes = (nodes + 1.0) / 2.0  # r'/a in [0, 1]
-    # (1 - t)^(nu-1) dt = 2^nu (1 - x)^(nu-1) dx; remaining smooth factor (1 + x)^(nu-1)
-    profile_values = (
-        nu / (np.pi * a**2) * (1.0 + x_nodes) ** (nu - 1.0) * weights / 2.0**nu * a
-    )
-    return blurred_radial_profile_image(r, x_nodes * a, profile_values, sigma2) / q
+    if fwhm > 0.0:
+        nu = limb_darkening / 2.0 + 1.0
+        return blurred_disk_brightness(r, a, 0.0, nu, fwhm * FWHM_TO_SIGMA) / q
+    rho2 = np.atleast_1d((r / a) ** 2)
+    image = np.zeros_like(rho2)
+    inside = rho2 < 1.0
+    image[inside] = ((limb_darkening + 2.0) / (2.0 * np.pi * a * b)) * (
+        1.0 - rho2[inside]
+    ) ** (limb_darkening / 2.0)
+    return image.reshape(np.broadcast(l, m).shape)
