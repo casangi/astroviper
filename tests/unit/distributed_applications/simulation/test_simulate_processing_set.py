@@ -1227,6 +1227,24 @@ def test_report_of_a_spectral_window_added_to_a_processing_set(tmp_path):
     assert "ps_xdt.xr_ps.summary(), 2 MSv4s (this run wrote VLA_SBand)" in text
 
 
+def test_report_of_an_array_with_two_dish_diameters(tmp_path):
+    """No single primary beam describes the array, and the report needs none."""
+    layout = read_telescope_layout("alma.all")
+    dish = layout.ANTENNA_DISH_DIAMETER.values
+    antennas = np.r_[np.flatnonzero(dish == 7.0)[:3], np.flatnonzero(dish == 12.0)[:3]]
+    result, _ = run(
+        tmp_path,
+        antenna_xds=layout.isel(antenna_name=antennas),
+        polarization=["XX", "YY"],
+        beam_models=[airy_disk_model("aca"), airy_disk_model("alma")],
+        beam_model_map=np.array([0, 0, 0, 1, 1, 1]),
+        report="html",
+    )
+    text = _report_text(result["report"])
+    assert ">Point spread function</h" in text
+    assert "could not be made" not in text
+
+
 def test_unknown_report_format_is_refused(tmp_path):
     with pytest.raises(AssertionError):  # the param.json schema
         run(tmp_path, report="docx")

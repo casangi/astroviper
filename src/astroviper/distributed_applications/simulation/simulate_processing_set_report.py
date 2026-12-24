@@ -697,6 +697,13 @@ def _add_point_spread_function(
                 "fft_padding": 1.2,
             },
             imaging_weights_params={"weighting": "natural"},
+            # Any beam: this report shows no quantity that depends on it. Without
+            # one, the application looks it up from the antennas, which is not
+            # possible for all arrays (dishes of several diameters).
+            primary_beam_params={
+                "effective_dish_diameter": 1.0,
+                "blockage_diameter": 0.0,
+            },
             image_store=image_store,
             instrument_polarization_basis=basis,
             scan_intents=None,
