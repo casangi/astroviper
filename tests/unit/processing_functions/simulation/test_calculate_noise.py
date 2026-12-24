@@ -84,7 +84,10 @@ def test_noise_has_the_statistics_of_a_correlator():
     truth = correlator(8000)
     noise, weight, sigma = noise_of((40, 3, 200, 4), auto_correlations=True)
     np.testing.assert_allclose(noise.real.std((0, 2)), truth.real.std(0), rtol=0.05)
-    np.testing.assert_allclose(noise.imag.std((0, 2)), truth.imag.std(0), rtol=0.05)
+    # v conj(v) is real up to rounding: a fused multiply-add rounds one of its two products
+    np.testing.assert_allclose(
+        noise.imag.std((0, 2)), truth.imag.std(0), rtol=0.05, atol=1e-12
+    )
     np.testing.assert_allclose(sigma[0, :, 0], truth.real.std(0), rtol=0.03)
     np.testing.assert_array_equal(weight, 1 / sigma**2)
     # the two cross hands of an autocorrelation are products of the same voltages
