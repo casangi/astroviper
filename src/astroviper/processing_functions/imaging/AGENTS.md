@@ -92,11 +92,20 @@ beam and the restore use the PSF of the image size.
 
 ## Primary beams
 
-- The cube imager evaluates the beam model of the telescope with
-  `antenna_beams.symmetric_beam_image`, as the power beam (`ipower=2`).
-- The continuum imager has two Airy beams (`primary_beam/continuum_primary_beam.py`):
-  the exact disk, and CASA's `PBMath1DAiry` with the precision of CASA's image.
-  The second one is for comparisons with CASA.
+- Cube and continuum imaging use the exact Airy disk of the antenna by default,
+  as the power beam (`ipower=2`). The two are the same beam.
+- `casa_airy` is the beam of CASA, which is wrong. It is only for comparisons
+  with CASA, and a user must ask for it.
+- The diameters of the dish and the blockage that a user does not give come from
+  one lookup, `antenna_beams/beam_models.py::airy_disk_diameters`, by telescope
+  and physical dish. A driver adds them once, for all tasks
+  (`complete_primary_beam_params`, `resolve_continuum_primary_beam`). An antenna
+  that is not in the table, or an array with more than one kind, is an error.
+- The corrected image is `(M / P) * B + R / P`: divide the model `M` and the
+  residual `R` by the primary beam `P`, then convolve the model with the clean
+  beam `B`. For Taylor terms the division is that of polynomials. CASA divides
+  after the convolution, which is wrong beside each source
+  (`test_primary_beam_corrected_restore.py`).
 
 ## Configuration checks
 

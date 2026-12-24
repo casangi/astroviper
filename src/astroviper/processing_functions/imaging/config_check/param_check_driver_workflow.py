@@ -4,7 +4,7 @@ import numpy as np
 
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check.common import (
-    configured_imager,
+    makes_channel_images,
     require_boolean,
     require_integer,
     require_mapping,
@@ -430,7 +430,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         significance = controls.get("asp_scale_significance", True)
         require_boolean("asp_scale_significance", significance)
         if (
-            configured_imager(config, mode=mode).images_channels
+            makes_channel_images(config, mode=mode)
             and significance
             and config.get("clean_mask") is None
             and config.get("auto_mask_params") is None

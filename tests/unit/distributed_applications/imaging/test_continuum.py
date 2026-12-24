@@ -855,7 +855,7 @@ def test_beam_metadata_rejection_precedes_weight_scan_and_output(
     if existing_output:
         output.mkdir()
         (output / "marker").write_text("keep existing output")
-    with pytest.raises(ValueError, match="12-m or 7-m"):
+    with pytest.raises(ValueError, match="15.0 m antennas of telescope 'ALMA'"):
         _run_tw_hydra_continuum(
             tw_hydra_store,
             output,
@@ -2446,12 +2446,12 @@ def test_the_restore_takes_the_application_fft_backend(
         ),
     ],
 )
-def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
+def test_wideband_uniform_and_briggs_weights_default_to_the_local_density(
     tmp_path, wideband_store, continuum_mode, weighting, widening
 ):
     """Uniform and Briggs weights of a continuum image default to the weight
-    density of all channels (``weighting_scope="global"``); the density of each
-    channel (``"local"``) can still be requested. With the local density the
+    density of each channel (``weighting_scope="local"``); the density of all
+    channels (``"global"``) can be requested. With the local density the
     weights of a uv cell add up over the channels that sample it, which favours
     the inner uv plane, where the tracks of most channels overlap, so the PSF
     is wider (measured: major axis 1.32 times for uniform, 1.03 times for
@@ -2464,7 +2464,7 @@ def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
         ("default", "global", "local"),
     )
 
-    xr.testing.assert_equal(images["default"], images["global"])
+    xr.testing.assert_equal(images["default"], images["local"])
     major = {
         scope: float(
             images[scope].BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.isel(
@@ -2489,9 +2489,8 @@ def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
 def test_wideband_natural_and_absolute_briggs_weights_default_to_the_local_density(
     tmp_path, wideband_store, weighting
 ):
-    """Natural weights use no density and keep the local scope. Absolute Briggs
-    weights keep the density of each channel, the only scope that computes
-    them: the global scope refuses them."""
+    """Natural weights use no density. Absolute Briggs weights need the density
+    of each channel: the global scope refuses them."""
     images = _run_wideband_scopes(
         tmp_path, wideband_store, "mfs", weighting, ("default", "local")
     )

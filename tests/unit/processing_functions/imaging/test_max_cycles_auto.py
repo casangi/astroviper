@@ -621,6 +621,7 @@ def _image(
         image_data_variables_keep=["sky_residual", "sky_model"],
         restore=restore,
         gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params={"telescope": "alma"},
         auto_mask_params=auto_mask_params,
     )
     return img_xds, timing_df, imaging_dict

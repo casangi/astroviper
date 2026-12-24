@@ -183,7 +183,12 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
 
     img_xds = _empty_image()
     imaging_setup_single_field(
-        ps_xdt, img_xds, image_params, {"weighting": "natural"}, **common
+        ps_xdt,
+        img_xds,
+        image_params,
+        {"weighting": "natural"},
+        primary_beam_params={"telescope": "alma"},
+        **common,
     )
     ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
@@ -242,6 +247,7 @@ def test_a_kept_uv_grid_is_not_added_to(polarization, stokes):
             img_xds,
             image_params,
             {"weighting": "natural"},
+            primary_beam_params={"telescope": "alma"},
             **common,
         )
         residuals[keep] = []
@@ -313,6 +319,7 @@ def test_kept_normalizations_stay_in_the_correlation_basis(
         img_xds,
         image_params,
         {"weighting": "natural"},
+        primary_beam_params={"telescope": "alma"},
         image_data_variables_keep=["uv_sampling"],
         **common,
     )
@@ -375,6 +382,7 @@ def test_residual_update_leaves_the_model_unchanged(
         img_xds,
         image_params,
         {"weighting": "natural"},
+        primary_beam_params={"telescope": "alma"},
         **common,
     )
     common["instrument_polarization_basis"] = basis
@@ -423,14 +431,14 @@ def test_imaging_setup_uses_the_primary_beam_params():
         fft_backend="scipy",
     )
     beams = {}
-    for name, params in (("default", None), ("vla", {"telescope": "vla"})):
+    for name in ("alma", "vla"):
         img_xds = _empty_image()
         imaging_setup_single_field(
             _point_source_processing_set("base"),
             img_xds,
             image_params,
             {"weighting": "natural"},
-            primary_beam_params=params,
+            primary_beam_params={"telescope": name},
             **common,
         )
         beams[name] = img_xds["PRIMARY_BEAM"].values[0, 0]
@@ -445,7 +453,7 @@ def test_imaging_setup_uses_the_primary_beam_params():
     )
     for plane in beams["vla"]:  # I and Q
         np.testing.assert_array_equal(plane, expected)
-    assert not np.allclose(beams["vla"], beams["default"])
+    assert not np.allclose(beams["vla"], beams["alma"])
 
     img_xds = _empty_image()
     image_cube_single_field(
@@ -605,7 +613,12 @@ def test_residual_of_the_true_model_is_the_degrid_error(gridding_kernel_params, 
         gridding_kernel_params=gridding_kernel_params,
     )
     imaging_setup_single_field(
-        ps_xdt, img_xds, image_params, {"weighting": "natural"}, **common
+        ps_xdt,
+        img_xds,
+        image_params,
+        {"weighting": "natural"},
+        primary_beam_params={"telescope": "alma"},
+        **common,
     )
     ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common

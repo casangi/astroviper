@@ -1362,7 +1362,7 @@ def combine_continuum_chunks(input_data, input_params):
         )
         from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-        imager = input_params.get("imager", "continuum_single_field")
+        imager = input_params.get("imager", "continuum_mvc_single_field")
         check_imager(imager, imaging_kind="continuum")
         static_variables = IMAGERS[imager].static_variables
 
@@ -2209,7 +2209,7 @@ def image_continuum_single_field(
     gridder: str = "anti_alias",
     deconvolver: str = "hogbom",
     primary_beam_limit: float = 0.2,
-    continuum_mode: str = "mfs",
+    continuum_mode: str = "mvc",
     mvc_model_update_approximation: str = "local_beam_moments",
     instrument_polarization_basis: str = "linear",
     scan_intents: list[str] = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - param.json requires list/str (not nullable); never mutated
@@ -2285,12 +2285,10 @@ def image_continuum_single_field(
 
     ``imaging_weights_params`` also accepts ``weighting_scope``, the uv
     weight density that uniform and Briggs weights are made from:
-    ``"global"`` grids one density from all channels, the density of the
-    continuum image, and is the default for ``"uniform"`` and ``"briggs"``;
-    ``"local"`` grids the density of each channel on its own, as cube
-    imaging does, and is the default for ``"briggs_abs"``, which only the
-    local scope computes (``"global"`` refuses it). Natural weights use no
-    density, so the scope does not change them.
+    ``"local"`` (default) grids the density of each channel on its own, as
+    cube imaging does; ``"global"`` grids one density from all channels, the
+    density of the continuum image, and refuses ``"briggs_abs"``. Natural
+    weights use no density, so the scope does not change them.
 
     When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
     ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
@@ -2304,18 +2302,17 @@ def image_continuum_single_field(
     or at once when its peak exceeds ``(1 + gain)`` times its peak at the
     start of the model update.
 
-    With ``gridder="direct_fourier_transform"`` MFS makes its Taylor
-    residuals, its Taylor PSFs and its model visibilities by the exact
-    direct Fourier transform, w term included, over the unpadded image
+    With ``gridder="direct_fourier_transform"`` the residuals, the PSFs and
+    the model visibilities are made by the exact direct Fourier transform, w
+    term included, over the unpadded image
     (:mod:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`):
-    the map tasks return the sums of the Taylor images, which are reduced and
-    divided by the sum of the imaging weights, and the model is predicted
-    from its Taylor images without an FFT. Every residual Taylor term, PSF
-    order and model Taylor term costs one transform of the map task's
-    samples. ``continuum_mode="mvc"``,
-    ``visibility_memory_mode="in_memory"`` or ``"in_place"`` and a kept
-    ``visibility`` or ``uv_sampling`` grid are refused with it, before
-    anything is written, as they are made of uv grids.
+    the map tasks return sums of images, which are reduced and divided by the
+    sum of the imaging weights, and the model is predicted from its images
+    without an FFT. Each image costs one transform of its samples: one per
+    channel with MVC, and one per residual Taylor term, PSF order and model
+    Taylor term with MFS. ``visibility_memory_mode="in_memory"`` or
+    ``"in_place"`` and a kept ``visibility`` or ``uv_sampling`` grid are
+    refused with it, before anything is written, as they are made of uv grids.
 
     Continuum imaging has no ``exact_psf_subtraction`` (it makes no PSF of
     twice the image size): ``exact_psf_subtraction=True`` raises
@@ -2397,22 +2394,24 @@ def image_continuum_single_field(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
     continuum_mode : {"mfs", "mvc"}
         Top-level workflow selection; do not place it inside ``image_params``.
+        The default is ``"mvc"``.
         ``"mfs"`` grids Taylor-weighted
         visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
         the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
@@ -3108,16 +3107,12 @@ def image_continuum_single_field(
 
     Continuum primary beams are selected once from antenna metadata before
     frequency partitioning. ``image_params["primary_beam_model"]`` accepts
-    ``"auto"`` (default), ``"airy"`` (physical aperture), or ``"casa_airy"``.
-    Auto selects the CASA ALMA/ACA effective aperture and legacy VLA/NVSS
-    prescriptions. EVLA polynomial beams are not implemented; EVLA and other
-    telescopes retain the physical Airy fallback. Explicit dish/blockage lists
-    and ``primary_beam_max_radius_1ghz`` override the inferred values. MFS and
-    MVC select the VLA band at the Taylor reference frequency and retain that
-    selection across all partitions, making the beam independent of channel
-    order. CASA ``makePBImage`` instead selects the MVC beam from the first
-    image channel. These choices affect only continuum imaging; cube imaging
-    keeps its existing beam path.
+    ``"airy"`` (default), the obscured Airy disk that cube imaging uses, or
+    ``"casa_airy"``, the beam of ``tclean``, for comparisons with CASA. The
+    dish and blockage diameters are those of the antennas
+    (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`);
+    explicit dish/blockage lists and ``primary_beam_max_radius_1ghz`` override
+    them. EVLA polynomial beams are not implemented.
 
     Returns
     -------
@@ -3221,9 +3216,7 @@ def image_continuum_single_field(
     weighting = imaging_weights_params.get("weighting", "natural")
     # Resolve execution separately from the supplied configuration: natural
     # weighting always takes the local path and never builds density graphs.
-    weighting_scope = imaging_weighting_scope(
-        imaging_weights_params, mode=CONTINUUM_SINGLE_FIELD
-    )
+    weighting_scope = imaging_weighting_scope(imaging_weights_params)
 
     image_data_variables_keep = _kept_continuum_image_variables(
         image_data_variables_keep,
@@ -3275,11 +3268,11 @@ def image_continuum_single_field(
 
     # Infer and validate the beam once from the full metadata before output
     # creation. Reuse the resolved copy for every frequency task and cycle.
-    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
-        check_continuum_beam_metadata,
+    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
+        resolve_continuum_primary_beam,
     )
 
-    resolved_image_params = check_continuum_beam_metadata(
+    resolved_image_params = resolve_continuum_primary_beam(
         image_params,
         ps_xdt.xr_ps.get_combined_antenna_xds(),
     )

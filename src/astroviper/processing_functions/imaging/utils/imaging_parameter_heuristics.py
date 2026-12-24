@@ -219,7 +219,7 @@ def stokes_for_correlations(correlations):
 
 @shares_param_docs
 def primary_beam_radius(
-    frequency, level, primary_beam_params=None, n_scan=4096, *, input_checked=False
+    frequency, level, primary_beam_params, n_scan=4096, *, input_checked=False
 ):
     """Radius at which the imager's primary beam (power) falls to ``level``.
 
@@ -239,21 +239,20 @@ def primary_beam_radius(
     level : float
         Primary beam power level, in ``(0, 1)``.
     primary_beam_params : dict, optional
-        The primary beam of the imager, the power pattern that gives the clean
-        mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
-        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        The primary beam of the imager. There are no antennas here to look it up
+        from: give ``effective_dish_diameter`` and ``blockage_diameter`` (metres),
+        ``telescope`` or ``beam_model``. ``max_rad_1GHz`` (radians at 1 GHz, scaled
+        as 1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
-        1 GHz, past the 5 percent power level its polynomials were fitted
-        to), ``effective_dish_diameter`` and
-        ``blockage_diameter`` (metres; refused for ``"vla"``) and
-        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
-        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
-        given with a telescope override that telescope's values;
-        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
-        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
         or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
         ``beam_models`` (``"vla"`` is
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
@@ -335,9 +334,7 @@ def primary_beam_radius(
 
 
 @shares_param_docs
-def field_of_view(
-    frequency_min, level, primary_beam_params=None, *, input_checked=False
-):
+def field_of_view(frequency_min, level, primary_beam_params, *, input_checked=False):
     """``FIELD_OF_VIEW_MARGIN`` times the diameter where the primary beam falls to ``level``.
 
     Parameters
@@ -347,21 +344,20 @@ def field_of_view(
     level : float
         Primary beam power level, in ``(0, 1)``.
     primary_beam_params : dict, optional
-        The primary beam of the imager, the power pattern that gives the clean
-        mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
-        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        The primary beam of the imager. There are no antennas here to look it up
+        from: give ``effective_dish_diameter`` and ``blockage_diameter`` (metres),
+        ``telescope`` or ``beam_model``. ``max_rad_1GHz`` (radians at 1 GHz, scaled
+        as 1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
-        1 GHz, past the 5 percent power level its polynomials were fitted
-        to), ``effective_dish_diameter`` and
-        ``blockage_diameter`` (metres; refused for ``"vla"``) and
-        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
-        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
-        given with a telescope override that telescope's values;
-        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
-        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
         or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
         ``beam_models`` (``"vla"`` is
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square

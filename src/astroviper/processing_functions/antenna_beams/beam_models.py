@@ -7,6 +7,9 @@ Three kinds of **antenna (voltage) beam models** are understood by the simulator
    "dish_diameter": m, "blockage_diameter": m, "max_rad_1GHz": rad}``.
    ``max_rad_1GHz`` is the radius (at 1 GHz) beyond which the beam is zero;
    ``None`` is no cut (only for ``"airy"``; ``"casa_airy"`` needs its table radius).
+   ``func`` is ``"airy"`` and ``blockage_diameter`` is 0 when they are not given.
+   :func:`airy_disk_diameters` looks up the diameters for the antennas of a
+   Measurement Set in :data:`AIRY_DISK_DIAMETERS`.
    :data:`AIRY_DISK_MODELS` are textbook obscured Airy disks without a cut;
    :func:`airy_disk_model` with ``func="casa_airy"`` gives CASA's
    ``PBMath1DAiry`` with the ``PBMath`` table radius.
@@ -35,32 +38,42 @@ import xarray as xr
 
 DEG_TO_RAD = np.pi / 180.0
 
-# Effective dish and blockage diameters (metres) of the textbook Airy disk; no cut.
+# The taper of the illumination makes the beam of an ALMA antenna wider than that of
+# a uniform disk of the dish, so the disk is smaller than the dish.
+_ALMA_DISKS = {12.0: (10.7, 0.75), 7.0: (6.25, 0.75)}
+# The blockage of a VLA antenna is its subreflector.
+_VLA_DISKS = {25.0: (25.0, 2.36)}
+
+# Dish and blockage diameters (metres) of the Airy disk of an antenna, by the name of
+# the telescope and the physical dish diameter (metres). The optics of the ngVLA
+# antennas are offset: they have no blockage.
+AIRY_DISK_DIAMETERS: dict[str, dict[float, tuple[float, float]]] = {
+    "ALMA": _ALMA_DISKS,
+    "ACA": _ALMA_DISKS,
+    "ALMASD": _ALMA_DISKS,
+    "VLA": _VLA_DISKS,
+    "EVLA": _VLA_DISKS,
+    "NGVLA": {18.0: (18.0, 0.0), 6.0: (6.0, 0.0)},
+}
+
+
+def _airy_disk(diameters):
+    """The textbook Airy disk of a dish and a blockage diameter, without a cut."""
+    dish_diameter, blockage_diameter = diameters
+    return {
+        "func": "airy",
+        "dish_diameter": dish_diameter,
+        "blockage_diameter": blockage_diameter,
+        "max_rad_1GHz": None,
+    }
+
+
+# Textbook Airy disks by the names that CASA's PBMath gives to its beams.
 AIRY_DISK_MODELS: dict[str, dict] = {
-    "vla_nvss": {
-        "func": "airy",
-        "dish_diameter": 24.5,
-        "blockage_diameter": 0.0,
-        "max_rad_1GHz": None,
-    },
-    "aca": {
-        "func": "airy",
-        "dish_diameter": 6.25,
-        "blockage_diameter": 0.75,
-        "max_rad_1GHz": None,
-    },
-    "alma": {
-        "func": "airy",
-        "dish_diameter": 10.7,
-        "blockage_diameter": 0.75,
-        "max_rad_1GHz": None,
-    },
-    "ngvla": {
-        "func": "airy",
-        "dish_diameter": 18.0,
-        "blockage_diameter": 0.0,
-        "max_rad_1GHz": None,
-    },
+    "vla_nvss": _airy_disk((24.5, 0.0)),
+    "aca": _airy_disk(AIRY_DISK_DIAMETERS["ALMA"][7.0]),
+    "alma": _airy_disk(AIRY_DISK_DIAMETERS["ALMA"][12.0]),
+    "ngvla": _airy_disk(AIRY_DISK_DIAMETERS["NGVLA"][18.0]),
 }
 
 # CASA PBMath.cc max radii (degrees at 1 GHz) converted to radians.
@@ -113,10 +126,91 @@ def airy_disk_model(name: str, func: str | None = None) -> dict:
     return model
 
 
+def telescope_names_of_antennas(antenna_xds) -> np.ndarray:
+    """Upper-case name of the telescope of each antenna.
+
+    Parameters
+    ----------
+    antenna_xds : xarray.Dataset
+        Antennas of a Measurement Set. The names are its ``telescope_name``
+        coordinate, or its attribute ``overall_telescope_name`` for all antennas.
+
+    Returns
+    -------
+    numpy.ndarray of str, [n_antenna]
+    """
+    if "telescope_name" in antenna_xds:
+        names = antenna_xds.telescope_name.values.ravel()
+    else:
+        names = [antenna_xds.attrs.get("overall_telescope_name", "")]
+    names = np.array([str(name).strip().upper() for name in names])
+    return np.broadcast_to(names, antenna_xds.sizes.get("antenna_name", names.size))
+
+
+def airy_disk_diameters(antenna_xds) -> tuple[float, float]:
+    """Dish and blockage diameter of the Airy disk of the antennas of an array.
+
+    Cube and continuum imaging take the diameters of their primary beam from here
+    when the user gives none. The diameters are those of
+    :data:`AIRY_DISK_DIAMETERS` for the telescope and the physical dish diameter of
+    the antennas.
+
+    Parameters
+    ----------
+    antenna_xds : xarray.Dataset
+        Antennas of a Measurement Set, with ``ANTENNA_DISH_DIAMETER`` in metres and
+        the name of the telescope (:func:`telescope_names_of_antennas`).
+
+    Returns
+    -------
+    dish_diameter, blockage_diameter : float
+        Metres.
+
+    Raises
+    ------
+    KeyError
+        If ``antenna_xds`` has no ``ANTENNA_DISH_DIAMETER``.
+    ValueError
+        If there are no antennas, if an antenna is not in the table, or if the
+        antennas have more than one Airy disk.
+    """
+    if "ANTENNA_DISH_DIAMETER" not in antenna_xds:
+        raise KeyError(
+            "The primary beam needs the ANTENNA_DISH_DIAMETER of the antennas, or "
+            "its dish and blockage diameters as parameters."
+        )
+    dishes = np.asarray(antenna_xds.ANTENNA_DISH_DIAMETER.values, dtype=float).ravel()
+    antennas = sorted(
+        set(zip(telescope_names_of_antennas(antenna_xds), dishes, strict=True))
+    )
+    disks = set()
+    for telescope, dish in antennas:
+        disk = [
+            diameters
+            for physical, diameters in AIRY_DISK_DIAMETERS.get(telescope, {}).items()
+            if np.isclose(physical, dish)
+        ]
+        if not disk:
+            raise ValueError(
+                f"There are no Airy disk diameters for the {dish} m antennas of "
+                f"telescope {str(telescope)!r}: give the dish and blockage diameters "
+                "of the primary beam."
+            )
+        disks.update(disk)
+    if len(disks) != 1:
+        raise ValueError(
+            "One primary beam needs one kind of antenna, not "
+            f"{[(str(telescope), float(dish)) for telescope, dish in antennas]} "
+            "(telescope, dish diameter in m): give the dish and blockage diameters "
+            "of the primary beam."
+        )
+    return disks.pop()
+
+
 def normalize_beam_model_dict(model: dict) -> dict:
     """Return a copy of an analytic beam model with its defaults filled in."""
     out = dict(model)
-    out.setdefault("func", "casa_airy")
+    out.setdefault("func", "airy")
     out.setdefault("blockage_diameter", 0.0)
     for required in ("dish_diameter", "max_rad_1GHz"):
         if required not in out:

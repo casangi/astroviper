@@ -226,6 +226,7 @@ def test_finalization_hands_the_target_to_the_continuum_restore(
         lambda image, **kwargs: pd.DataFrame({"T_restore": [0.0]}),
     )
     params = {
+        "imager": "continuum_single_field",
         "prepared_continuum_image": True,
         "static_xds": xr.Dataset(),
         "model_xds": model,

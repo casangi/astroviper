@@ -79,7 +79,7 @@ def test_airy_disk_models(name, dish, blockage, max_rad):
 def test_defaults_of_an_analytic_beam_model():
     given = {"dish_diameter": 25.0, "max_rad_1GHz": 0.01}
     assert normalize_beam_model_dict(given) == {
-        "func": "casa_airy",
+        "func": "airy",
         "dish_diameter": 25.0,
         "blockage_diameter": 0.0,
         "max_rad_1GHz": 0.01,

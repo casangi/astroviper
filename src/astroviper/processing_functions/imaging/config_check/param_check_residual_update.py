@@ -4,8 +4,8 @@ import numpy as np
 
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check.common import (
-    configured_imager,
     imaging_weighting_scope,
+    makes_channel_images,
     require_boolean,
     require_mapping,
 )
@@ -184,12 +184,14 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Imager and gridder ---
     # The imager declares whether it forms channel images or grids all channels
-    # together.
+    # together (MVC or MFS).
     from astroviper.processing_functions.imaging.config_check.gridding import (
         check_gridder,
     )
 
-    imager_class = configured_imager(config, mode=mode)
+    is_mvc = mode.imaging_kind == "continuum" and makes_channel_images(
+        config, mode=mode
+    )
     check_gridder(config.get("gridder", "anti_alias"))
 
     # --- Cube weighting scope ---
@@ -280,11 +282,7 @@ def check_residual_update(config, *, mode, require_complete=False):
             raise ValueError(
                 "Single-field imaging requires exactly one image time plane."
             )
-        if (
-            mode.imaging_kind == "continuum"
-            and imager_class.images_channels
-            and time_coords.size != 1
-        ):
+        if is_mvc and time_coords.size != 1:
             raise ValueError("Single-field MVC requires exactly one image time plane.")
 
     # ========================================================================
@@ -350,7 +348,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         correlations = correlations_for_stokes(
             image_params["polarization_coords"], config["instrument_polarization_basis"]
         )
-        if mode.imaging_kind == "continuum" and imager_class.images_channels:
+        if is_mvc:
             from astroviper.processing_functions.imaging.utils.imaging_polarization import (
                 is_four_correlation_basis,
             )
@@ -420,7 +418,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     ):
         raise ValueError("weighting_scope must be 'local' or 'global'.")
     # Absolute Briggs uses per-channel density; continuum Briggs may use global.
-    scope = imaging_weighting_scope(weights, mode=mode)
+    scope = imaging_weighting_scope(weights)
     if weighting == "briggs_abs" and scope == "global":
         raise ValueError("briggs_abs requires weighting_scope='local'.")
 
@@ -541,10 +539,7 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     # --- Channel assignment ---
     # Use the production nearest-channel rule, preserving averaging/shifted axes.
     image = config.get("image_params", {})
-    if (
-        "frequency_coords" in image
-        and configured_imager(config, mode=mode).images_channels
-    ):
+    if "frequency_coords" in image and makes_channel_images(config, mode=mode):
         from astroviper.processing_functions.imaging.config_check.common import (
             selected_frequency_mask,
         )
@@ -810,50 +805,6 @@ def check_selected_samples(samples):
         raise ValueError(
             "Spectral-design preflight: no source channels match the requested frequency selection."
         )
-
-
-def check_continuum_beam_metadata(image_params, antenna_xds):
-    """Check and return inferred continuum apertures before output creation.
-
-    Parameters
-    ----------
-    image_params : mapping
-        Unchanged caller configuration, including optional explicit apertures.
-    antenna_xds : xarray.Dataset
-        Small combined antenna metadata dataset.
-
-    Returns
-    -------
-    dict
-        Validated copy with the resolved beam prescription. Reuse it throughout
-        the workflow so all tasks share the same metadata-derived apertures.
-        The caller's configuration and antenna metadata are unchanged.
-    """
-    from astroviper.processing_functions.imaging.config_check.primary_beam import (
-        check_continuum_primary_beam,
-    )
-    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        resolve_continuum_primary_beam,
-    )
-
-    # --- Physical antenna metadata ---
-    # A missing/mixed aperture cannot be inferred from a single common dish.
-    if (
-        image_params.get("list_dish_diameters") is None
-        and "ANTENNA_DISH_DIAMETER" in antenna_xds
-    ):
-        require_finite_real(
-            "ANTENNA_DISH_DIAMETER",
-            antenna_xds.ANTENNA_DISH_DIAMETER.values,
-            positive=True,
-        )
-
-    # --- Inferred prescription ---
-    # The resolver checks common diameters and ALMA aperture support.
-    # It returns a copy; validate that copy without changing the caller config.
-    resolved = resolve_continuum_primary_beam(image_params, antenna_xds)
-    check_continuum_primary_beam(resolved)
-    return resolved
 
 
 # ========================================================================

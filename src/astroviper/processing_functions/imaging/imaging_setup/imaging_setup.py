@@ -141,11 +141,11 @@ def convert_primary_beam_to_reference_frequency(
     image_params : dict
         The beam: ``primary_beam_model``, ``"airy"`` (default) or ``"casa_airy"``;
         ``list_dish_diameters`` and ``list_blockage_diameters`` in metres, of which
-        the first is used (defaults 10.7 and 0.75, the ALMA 12 m antennas);
+        the first is used;
         ``primary_beam_ipower``, the exponent of the voltage pattern (default 2, the
         power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the
         support radius in radians at 1 GHz, which scales inversely with frequency.
-        The driver resolves these from the telescope metadata
+        The driver adds the values that are left out from the antennas
         (:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`).
     reference_frequency : float
         Taylor reference frequency in Hz: the reference beam is evaluated
@@ -400,7 +400,7 @@ def prepare_continuum_setup(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -695,7 +695,7 @@ def imaging_setup_single_field(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -776,20 +776,23 @@ def imaging_setup_single_field(
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
-        mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`, no
-        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        mask and the primary beam correction. ``None`` is the textbook obscured
+        Airy disk of the antennas of the data, without a cut: their dish and
+        blockage diameters are looked up with
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+        ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+        these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+        1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
-        1 GHz, past the 5 percent power level its polynomials were fitted
-        to), ``effective_dish_diameter`` and
-        ``blockage_diameter`` (metres; refused for ``"vla"``) and
-        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
-        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
-        given with a telescope override that telescope's values;
-        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
-        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
         or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
         ``beam_models`` (``"vla"`` is
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
@@ -888,6 +891,7 @@ def imaging_setup_single_field(
         make_point_spread_function_single_field,
     )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+        complete_primary_beam_params,
         make_primary_beam_single_field,
         resolve_primary_beam_model,
     )
@@ -952,7 +956,9 @@ def imaging_setup_single_field(
     # basis.
     primary_beam_return_df = make_primary_beam_single_field(
         img_xds,
-        resolve_primary_beam_model(primary_beam_params),
+        resolve_primary_beam_model(
+            complete_primary_beam_params(primary_beam_params, ps_xdt)
+        ),
         image_data_group_in_name=image_data_group_out_name,
         image_data_group_out_name=image_data_group_out_name,
         float_dtype=float_dtype,

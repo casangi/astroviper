@@ -124,17 +124,18 @@ class ImagerContinuum(Imager):
             ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
             ``spectral_reference``
             sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-            selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+            selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
             ``list_blockage_diameters`` are arrays in metres,
             ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
             ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-            (default 2, the power beam). These primary-beam keys override the inferred
-            beam prescription.
+            (default 2, the power beam). A diameter that is left out is that of the
+            antennas of the data
+            (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
         imaging_weights_params : dict
             Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
             ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
             explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-            ``weighting_scope`` is ``"local"`` for a density per
+            ``weighting_scope`` is ``"local"`` (default) for a density per
             frequency channel or ``"global"`` for one density across all selected
             channels in distributed continuum imaging. Natural weighting is
             independent of this scope.
@@ -306,14 +307,15 @@ class ImagerContinuum(Imager):
         MVC produces frequency-resolved UV planes. FFT and normalization occur
         in the calling workflow.
 
-        With ``gridder="direct_fourier_transform"`` (MFS with
+        With ``gridder="direct_fourier_transform"`` (with
         ``visibility_memory_mode="recompute"`` only) the model visibilities are
-        predicted from the correlation-basis Taylor model images that
-        ``model_uv_xds`` then holds, and the residual Taylor terms are imaged, by
-        the exact direct Fourier transforms over the unpadded image
+        predicted from the correlation-basis model images that ``model_uv_xds``
+        then holds, the Taylor terms with MFS and the channels with MVC, and the
+        residual images are made, by the exact direct Fourier transforms over the
+        unpadded image
         (:mod:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`):
-        the products are the unnormalised Taylor images, which the calling
-        workflow normalises instead of transforming them.
+        the products are the unnormalised images, which the calling workflow
+        normalises instead of transforming them.
 
         :func:`~astroviper.processing_functions.imaging.residual_update_continuum_single_field.residual_update_continuum_single_field`
         calls it in every imaging cycle. The shared steps are
@@ -362,12 +364,13 @@ class ImagerContinuum(Imager):
             ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
             ``spectral_reference``
             sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-            selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+            selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
             ``list_blockage_diameters`` are arrays in metres,
             ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
             ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-            (default 2, the power beam). These primary-beam keys override the inferred
-            beam prescription.
+            (default 2, the power beam). A diameter that is left out is that of the
+            antennas of the data
+            (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
         is_first_cycle : bool
             True for the first imaging cycle, in which no model prediction is required.
         processing_set_data_group_name : str, optional

@@ -75,6 +75,7 @@ def test_channel_properties_and_whole_chunk_fallback():
         single_precision_image=False,
         fft_backend="scipy",
         task_id=5,
+        primary_beam_params={"telescope": "alma"},
         input_data=_processing_set(),
     )
     properties = result["point_spread_function_properties"]
@@ -142,6 +143,7 @@ def test_every_channel_runs_the_cube_imager_setup_without_cycle_controls(
         input_data_store="unused.ps.zarr",
         processing_set_data_group_name="base",
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
         input_data=_processing_set(),
     )
     assert reached == [None, None]

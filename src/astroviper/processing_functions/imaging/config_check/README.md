@@ -25,8 +25,11 @@ module, inserts defaults, or modifies supplied configuration or arrays.
 | `continuum` | `mosaic` | Raises `NotImplementedError` |
 
 Every validator takes `ImagingMode(imaging_kind, field_layout)`. Continuum
-`mfs`/`mvc` specifies how continuum products are formed, independently of these
-axes. Future mosaic requirements belong in each of the three validators.
+`mvc`/`mfs` specifies how continuum products are formed, independently of these
+axes. The default of the continuum entry points is `mvc`. The checks have no
+default: a configuration without `continuum_mode` and `imager`, as that of a
+function that both modes use, gets no check of a mode. Future mosaic requirements
+belong in each of the three validators.
 
 ## Configuration boundaries
 
@@ -149,6 +152,10 @@ real number in `[-2, 2]`. An omitted value raises `KeyError`; no robustness valu
 is inferred or inserted into the caller's mapping. Absolute-Briggs noise must
 be positive. `uniform` remains an
 unchanged public weighting value and uses its production kernel recipe.
+
+The density scope of `uniform` and `briggs` weights is `local` by default: each
+image channel has its own density. `global` shares one density between all
+channels of a continuum image.
 
 Natural weighting is independent of density scope and always uses the local
 execution path. The scope resolver returns `local` for natural weighting even
@@ -443,9 +450,10 @@ application, the node task and `feather_core` run the combination check unless
 
 Output layout is checked from supplied coordinates at entry and again with the
 constructed image dimensions and task boundaries when these become available.
-Both stages use the same layout validator. Continuum beam metadata validation
-returns a resolved copy for reuse across tasks and cycles; resolving a beam on
-a direct helper call still applies its own applicable checks.
+Both stages use the same layout validator. The functions that add the diameters
+of the antennas to the beam parameters (`complete_primary_beam_params`,
+`resolve_continuum_primary_beam`) check their result and return a copy, which
+all tasks and cycles use.
 
 ## find_continuum
 

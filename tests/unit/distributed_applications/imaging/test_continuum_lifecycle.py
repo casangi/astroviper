@@ -55,6 +55,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     result = node.continuum_finalize_node(
         {"image": image},
         {
+            "imager": "continuum_single_field",
             "static_xds": xr.Dataset(),
             "model_xds": model,
             "prepared_continuum_image": prepared,

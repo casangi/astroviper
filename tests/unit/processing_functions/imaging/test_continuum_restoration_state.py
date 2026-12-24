@@ -32,6 +32,9 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         "n_taylor_terms": nterms,
         "reference_frequency": 1e9,
         "primary_beam_model": beam_model,
+        "list_dish_diameters": [10.7],
+        "list_blockage_diameters": [0.75],
+        "primary_beam_max_radius_1ghz": np.deg2rad(1.784),
     }
     values = np.random.default_rng(42).uniform(0.2, 5, (len(frequency), 2))
     partitions = ([0, 2, 4], [1, 3, 5, 6])
