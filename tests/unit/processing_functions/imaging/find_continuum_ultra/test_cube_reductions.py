@@ -38,7 +38,7 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
     AnnulusLevels,
 )
 from tests.unit.processing_functions.imaging.find_continuum_test_utils import (
-    graphviper_tree,
+    graphviper_tree_in_place,
 )
 
 LIMIT = 0.2
@@ -143,9 +143,8 @@ def _port(sky, beam, requests, images=None, chunks=(slice(None),)):
         )
         for chunk in chunks
     ]
-    return finalize_find_continuum_reductions(
-        graphviper_tree(partials, merge_find_continuum_reductions), requests
-    )
+    graphviper_tree_in_place(partials, merge_find_continuum_reductions)
+    return finalize_find_continuum_reductions(partials[0], requests)
 
 
 def _plane(array, time, polarization):
@@ -561,10 +560,9 @@ def test_tree_order_differs_from_a_left_fold():
             partials.append(partial)
         copies = [{key: value.copy() for key, value in p.items()} for p in partials]
         tree = merge_moment_partials_in_tree_order(partials)
-        fold = None
-        for partial in copies:
-            fold = merge_moment_partials(fold, partial)
-        differs += not np.array_equal(tree["integrated"], fold["integrated"])
+        for partial in copies[1:]:
+            merge_moment_partials(copies[0], partial)
+        differs += not np.array_equal(tree["integrated"], copies[0]["integrated"])
     assert differs > 0
 
 
@@ -573,9 +571,10 @@ def test_moment_partials_without_channels():
     partials = new_moment_partials(map_shape, np.float32)
     assert partials["integrated"].dtype == np.float64
     assert partials["maximum"].dtype == np.float32
-    assert merge_moment_partials(None, None) is None
-    assert merge_moment_partials(partials, None) is partials
-    assert merge_moment_partials(None, partials) is partials
+    expected = {key: value.copy() for key, value in partials.items()}
+    merge_moment_partials(partials, None)
+    for key, value in expected.items():
+        np.testing.assert_array_equal(partials[key], value)
     assert merge_moment_partials_in_tree_order([]) is None
     assert merge_moment_partials_in_tree_order([None, None, None]) is None
     integral, maximum = finalize_moments(None, map_shape, np.float32)

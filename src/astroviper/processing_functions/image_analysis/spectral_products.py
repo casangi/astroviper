@@ -35,7 +35,7 @@ def spectral_products(
         members. Invalid pixels are NaN. ALPHA_ERROR is a residual-based
         diagnostic, not a statistically calibrated one-sigma uncertainty.
     """
-    from astroviper.processing_functions.imaging.restore import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         resolve_restoration_product,
     )
 

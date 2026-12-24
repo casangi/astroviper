@@ -53,7 +53,9 @@ def test_unsupported_configuration_fails_before_any_io(
             "Malformed configuration reached filesystem or input preflight"
         )
 
-    monkeypatch.setattr("astroviper.utils.io.check_image_output_destination", forbidden)
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.check_image_output_destination", forbidden
+    )
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden)
     monkeypatch.setattr(
         "astroviper.node_tasks.imaging.config_check.preflight_imaging_inputs", forbidden
@@ -174,11 +176,13 @@ def test_automatic_limits_resolve_and_are_partition_invariant(
             threshold=threshold,
             chunks=chunks,
         )
-        controller = result["controller"]
-        assert isinstance(controller.max_cycles, int)
-        assert controller.max_cycles > 0
-        assert any(limit is not None for limit in controller.max_cycles_auto.values())
-        limits.append(controller.max_cycles_auto)
+        controller = result["cycle_control_state"]
+        assert isinstance(controller["max_cycles"], int)
+        assert controller["max_cycles"] > 0
+        assert any(
+            limit is not None for limit in controller["max_cycles_auto"].values()
+        )
+        limits.append(controller["max_cycles_auto"])
         assert np.isfinite(image.SKY_RESIDUAL).all()
     assert limits[0] == limits[1]
     assert len(calls) == (3 if threshold == 0 else 0)

@@ -1,7 +1,7 @@
 // The shifts and the normalisation of the uv <-> lm transforms on the GPU, for astroviper._kernels.gpu.fft: CuPy raw
 // kernels, shipped as package data and compiled by NVRTC at the first call. cuFFT transforms the planes in between.
 //
-// The reference (fft_normalize_anti_alias_gridder.py: ifft_uv_to_lm, fft_lm_to_uv) computes, per plane of n0 x n1,
+// The reference (normalization/fourier_transform.py: ifft_uv_to_lm, fft_lm_to_uv) computes, per plane of n0 x n1,
 // fftshift(F(ifftshift(x))) for the transform F (the inverse one divided by n0 n1). When both axes are even it folds
 // each shift into a sign flip of the other domain, cb_centred * F(cb * x) with cb = (-1)^(i + j) and cb_centred =
 // (-1)^(i - n0/2 + j - n1/2), +1 at the centre pixel (n0/2, n1/2): checkerboard() does that here, with parity 0 before

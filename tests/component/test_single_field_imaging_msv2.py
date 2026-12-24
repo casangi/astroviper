@@ -35,7 +35,7 @@ import shutil
 import numpy as np
 import pytest
 
-from astroviper.utils.measurement_set_v2_input import msv2_engine_available
+from astroviper.utils.io.measurement_set_v2_input import msv2_engine_available
 
 _ENGINE_AVAILABLE, _ENGINE_REASON = msv2_engine_available()
 pytestmark = pytest.mark.skipif(

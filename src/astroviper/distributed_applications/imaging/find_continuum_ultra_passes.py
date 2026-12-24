@@ -38,7 +38,6 @@ from astroviper.node_tasks.imaging.find_continuum_ultra import (
     merge_find_continuum_moment_partials,
     read_moment_maps,
     reduce_find_continuum_channel_rows,
-    with_resource_usage,
     write_region_masks,
 )
 from astroviper.processing_functions.imaging.find_continuum_ultra.numerics import (
@@ -50,6 +49,7 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
     SpectrumRegions,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import with_resource_usage
 
 #: Frequency tasks per thread of the cluster in the default layout.
 FREQUENCY_TASKS_PER_THREAD = 4
@@ -369,7 +369,7 @@ def run_first_round_pass(
     window_xds : xarray.Dataset
         The spectral window, opened lazily.
     layout : FindContinuumUltraLayout
-        Layout of the window (:func:`plan_find_continuum_ultra_layout`).
+        Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`).
     settings : FindContinuumSettings
         Settings of the window; its ``moment_channel_weights`` are read.
     first_round_store : str
@@ -530,7 +530,7 @@ def run_spectrum_pass(
     window_xds : xarray.Dataset
         The spectral window, opened lazily.
     layout : FindContinuumUltraLayout
-        Layout of the window (:func:`plan_find_continuum_ultra_layout`).
+        Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`).
     first_round_store : str
         Path of the window's complete first-round store, whose primary-beam
         masks the tasks read.
@@ -661,7 +661,7 @@ def run_selection_moments_pass(
     window_xds : xarray.Dataset
         The spectral window, opened lazily.
     layout : FindContinuumUltraLayout
-        Layout of the window (:func:`plan_find_continuum_ultra_layout`).
+        Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`).
     settings : FindContinuumSettings
         Settings of the window; its ``moment_channel_weights`` are read.
     first_round_store : str
@@ -819,12 +819,12 @@ def _run_graphs(
     import dask
     from graphviper.graph_tools import generate_dask_workflow, map, reduce
 
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
     graph_start = time.time()
     if moments:
         # A transient I/O error makes the stores again.
-        partials_store, maps_store = _retry_transient_io(
+        partials_store, maps_store = retry_transient_io(
             f"stores of {pass_directory}",
             lambda: _moment_stores(
                 pass_directory, layout, (window_xds.sizes["l"], window_xds.sizes["m"])
@@ -1075,8 +1075,9 @@ def _moment_stores(pass_directory, layout, map_shape):
 
 def _with_usage(output):
     """A task's timing rows with its resource series folded in."""
-    frame, usage = output["timing_node_tasks"], output.get("resource_usage")
-    return frame if usage is None else with_resource_usage(frame, usage)
+    return with_resource_usage(
+        output["timing_node_tasks"], output.get("resource_usage")
+    )
 
 
 def _rss_peak(frame):
@@ -1094,9 +1095,9 @@ def _rss_peak(frame):
 def _stored_bytes(store):
     """Bytes of the chunk and shard files of a Zarr store, counted again after
     a transient I/O error."""
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
-    return _retry_transient_io(
+    return retry_transient_io(
         f"sizes of {store}",
         lambda: sum(
             os.path.getsize(os.path.join(root, name))

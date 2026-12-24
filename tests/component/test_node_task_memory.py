@@ -133,14 +133,19 @@ import dask
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
+from zarr.core.sync import cleanup_resources
 
 import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging as node_tasks_imaging
 from astroviper.distributed_applications.imaging import image_cube_single_field
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.image_analysis import correcting_beam
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from astroviper.utils.data_tree import release_data_tree
-from astroviper.utils.telescope_layout import read_telescope_layout
 from tests.unit.node_tasks.imaging.cycle_test_utils import cyclic_garbage
 
 ARCSEC = np.pi / (180 * 3600)
@@ -191,7 +196,8 @@ CYCLE_CONTROL_PARAMS = {
 RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 
 # --- the phases and their budgets --------------------------------------------
-# Every entry names a function the node task calls (module, attribute) and
+# Every entry names a function the node task calls (module, attribute, or
+# module, imager.method) and
 # the memory, in image planes, the phase may add at its own peak above the
 # traced memory at its start. Measured on Linux x86-64 with the versions CI
 # installs (Python 3.11, 3.12 and 3.13; NumPy 2, scipy FFT backend; zarr
@@ -203,12 +209,15 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 # cannot on the GitHub Linux runner builds of Python 3.12 and 3.13): the steps
 # at the peaks are done in place.
 #
-#   load_processing_set          2.0 + 0.5   visibilities, weights, flags, uvw
-#   imaging_setup_single_field  10.0 + 0.5   PSF, primary beam and imaging
+#   load_processing_set          1.8 + 0.5   visibilities, weights, flags, uvw
+#                                            (macOS arm64)
+#   imaging_setup_single_field   9.0 + 0.5   PSF, primary beam (one plane for
+#                                            both correlations) and imaging
 #                                            weights of two correlations, with
 #                                            the padded complex grid and FFT of
 #                                            the PSF; peaks in the main lobe
-#                                            extraction of the PSF fit
+#                                            extraction of the PSF fit (macOS
+#                                            arm64)
 #   residual_update              7.8 + 0.5   degridding, gridding and FFTs
 #   model_update                 2.5 + 0.5   the model cube of two planes is
 #                                            created in the first call; later
@@ -228,38 +237,41 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #                                            on-disk chunk), allocated at the
 #                                            uncompressed size and shrunk in
 #                                            place; a copy of the cube exceeds
-#                                            it. numcodecs before 0.16 copies
-#                                            the compressed bytes out of that
-#                                            buffer instead (dest[:cbytes]),
-#                                            which adds the compressed size:
-#                                            3.8 planes here; CI installs
-#                                            numcodecs 0.16.5 and 0.17.0
+#                                            it
+#   ... of a repeated plane      4.0 + 0.5   the primary beam is one plane in
+#                                            memory for both correlations, so
+#                                            its chunk is made for the write
+#                                            (2.0), next to the output buffer
+#                                            (2.0). It has its own budget: in
+#                                            the budget of all variables it
+#                                            would hide a copy of another cube
+#                                            (macOS arm64)
 PHASES = [
-    # the node task's loader and writer (both I/O engines), imported at every
-    # call, so the module attributes wrapped here are what it calls
-    ("astroviper.utils.node_task_io", "load_processing_set", 2.5),
+    # the node task's loader (both I/O engines), imported at every call, so the
+    # module attribute wrapped here is what it calls
+    ("astroviper.node_tasks.load_data", "load_processing_set", 2.3),
     (
-        "astroviper.processing_functions.imaging.residual_update",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_setup",
         "imaging_setup_single_field",
-        10.5,
+        9.5,
     ),
     (
-        "astroviper.processing_functions.imaging.residual_update",
-        "residual_update_cube_single_field",
+        "astroviper.processing_functions.imaging.imager_cube_single_field",
+        "ImagerCubeSingleField.residual_update",
         8.3,
     ),
     (
-        "astroviper.processing_functions.imaging.model_update",
+        "astroviper.processing_functions.imaging.model_update.model_update",
         "model_update_cube_single_field",
         3.0,
     ),
     (
-        "astroviper.processing_functions.imaging.finalize_image",
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
         "finalize_image_products",
         7.25,
     ),
     (
-        "astroviper.processing_functions.imaging.finalize_image",
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
         "restore_finalized_image",
         7.5,
     ),
@@ -268,8 +280,15 @@ PHASES = [
         "calculate_plane_statistics",
         3.7,
     ),
-    ("astroviper.utils.io", "write_result_chunk", 2.5),
 ]
+# The write, measured for each variable (see ``MemoryMonitor.watch_writes``).
+WRITE_PHASE = "write_result_chunk"
+REPEATED_PLANE_WRITE_PHASE = "write_result_chunk of a repeated plane"
+PHASE_BUDGETS = {
+    **{attribute: budget for _, attribute, budget in PHASES},
+    WRITE_PHASE: 2.5,
+    REPEATED_PLANE_WRITE_PHASE: 4.5,
+}
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
 # a phase + what the phase adds). Historical baseline: 17.83 to 17.84 planes, in the
@@ -656,13 +675,9 @@ def deferred_result(task_id):
     imaging dict, no statistics), which the reduce is built to take."""
     import pandas as pd
 
-    from astroviper.processing_functions.imaging.utils.imaging_dict import (
-        ImagingDict,
-    )
-
     return {
         "timing_node_tasks": pd.DataFrame({"task_id": [task_id]}),
-        "deconvolution": ImagingDict(),
+        "deconvolution": {},
         "image_statistics": {},
     }
 
@@ -843,74 +858,114 @@ class MemoryMonitor:
         monkeypatch.setattr(node_tasks_imaging, "image_cube_single_field", watched)
         return original
 
+    def measure(self, phase_name, function, *args, **kwargs):
+        """Call ``function`` as the phase ``phase_name`` of the current run.
+        The peak is measured from a reset at the start of the call, so the
+        phases must not nest."""
+        run = self.current
+        self.fold_peak()
+        rss_before, anon_before = self.resident()
+        before, in_use_before = traced_and_in_use()
+        tracemalloc.reset_peak()
+        first_sample = self.n_samples
+        faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+        start = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            seconds = time.perf_counter() - start
+            faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - faults
+            peak = self.fold_peak()
+            tracemalloc.reset_peak()
+            rss_end, anon_end = self.resident()
+            traced_end, in_use_end = traced_and_in_use()
+            window = self.samples[first_sample : self.n_samples]
+            rss_peak = max(float(window[:, 0].max(initial=0)), rss_end)
+            anon_peak = max(float(window[:, 1].max(initial=0)), anon_end)
+            # untraced malloc memory: a value counts only if it holds in two
+            # consecutive samples, since NumPy 2.4 reports a calloc'd array
+            # to tracemalloc only after taking the GIL back, which the
+            # sampler may hold in between; nan where the malloc bytes in use
+            # could not be read
+            untraced_malloc = window[:, 3] - window[:, 2]
+            untraced_malloc = float(
+                np.fmax.reduce(
+                    np.minimum(untraced_malloc[:-1], untraced_malloc[1:]),
+                    initial=-np.inf,
+                )
+            )
+            untraced_malloc = max(untraced_malloc, in_use_end - traced_end)
+            if run is not None:
+                held = before - run["start"]["traced"]
+                added = peak - before
+                phase = run["phases"].setdefault(
+                    phase_name, {"calls": 0, "minor_faults": 0, "wall_seconds": 0}
+                )
+                phase["calls"] += 1
+                phase["minor_faults"] += faults
+                phase["wall_seconds"] += seconds
+                if phase["calls"] == 1 or held + added > phase["peak"]:
+                    phase["peak"], phase["held"] = held + added, held
+                for key, value in (
+                    ("added", added),
+                    ("rss_added", rss_peak - rss_before),
+                    ("untraced", anon_peak - anon_before - added),
+                    (
+                        "gross_untraced",
+                        untraced_malloc - (in_use_before - before),
+                    ),
+                ):
+                    if math.isnan(value):
+                        continue
+                    phase[key] = max(phase.get(key, value), value)
+
     def watch_phase(self, monkeypatch, module_name, attribute):
-        """Wrap one function the node task looks up in ``module_name`` when it
-        runs. The peak is measured from a reset at the start of the call, so
-        the phases must not nest."""
+        """Measure one function the node task looks up in ``module_name`` when
+        it runs, or one method of an imager, which it looks up in ``IMAGERS``."""
         module = importlib.import_module(module_name)
-        original = getattr(module, attribute)
-        monitor = self
+        owner, _, name = attribute.rpartition(".")
+        imager = getattr(module, owner) if owner else None
+        original = getattr(imager or module, name)
 
         @functools.wraps(original)
         def watched(*args, **kwargs):
-            run = monitor.current
-            monitor.fold_peak()
-            rss_before, anon_before = monitor.resident()
-            before, in_use_before = traced_and_in_use()
-            tracemalloc.reset_peak()
-            first_sample = monitor.n_samples
-            faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
-            start = time.perf_counter()
-            try:
-                return original(*args, **kwargs)
-            finally:
-                seconds = time.perf_counter() - start
-                faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - faults
-                peak = monitor.fold_peak()
-                tracemalloc.reset_peak()
-                rss_end, anon_end = monitor.resident()
-                traced_end, in_use_end = traced_and_in_use()
-                window = monitor.samples[first_sample : monitor.n_samples]
-                rss_peak = max(float(window[:, 0].max(initial=0)), rss_end)
-                anon_peak = max(float(window[:, 1].max(initial=0)), anon_end)
-                # untraced malloc memory: a value counts only if it holds in two
-                # consecutive samples, since NumPy 2.4 reports a calloc'd array
-                # to tracemalloc only after taking the GIL back, which the
-                # sampler may hold in between; nan where the malloc bytes in use
-                # could not be read
-                untraced_malloc = window[:, 3] - window[:, 2]
-                untraced_malloc = float(
-                    np.fmax.reduce(
-                        np.minimum(untraced_malloc[:-1], untraced_malloc[1:]),
-                        initial=-np.inf,
-                    )
-                )
-                untraced_malloc = max(untraced_malloc, in_use_end - traced_end)
-                if run is not None:
-                    held = before - run["start"]["traced"]
-                    added = peak - before
-                    phase = run["phases"].setdefault(
-                        attribute, {"calls": 0, "minor_faults": 0, "wall_seconds": 0}
-                    )
-                    phase["calls"] += 1
-                    phase["minor_faults"] += faults
-                    phase["wall_seconds"] += seconds
-                    if phase["calls"] == 1 or held + added > phase["peak"]:
-                        phase["peak"], phase["held"] = held + added, held
-                    for key, value in (
-                        ("added", added),
-                        ("rss_added", rss_peak - rss_before),
-                        ("untraced", anon_peak - anon_before - added),
-                        (
-                            "gross_untraced",
-                            untraced_malloc - (in_use_before - before),
-                        ),
-                    ):
-                        if math.isnan(value):
-                            continue
-                        phase[key] = max(phase.get(key, value), value)
+            return self.measure(attribute, original, *args, **kwargs)
 
-        monkeypatch.setattr(module, attribute, watched)
+        if imager is None:
+            monkeypatch.setattr(module, attribute, watched)
+        else:
+            watched_imager = type(imager)(
+                owner, (imager,), {name: staticmethod(watched)}
+            )
+            monkeypatch.setitem(IMAGERS, imager.name, watched_imager)
+
+    def watch_writes(self, monkeypatch):
+        """Measure ``write_result_chunk`` for each variable on its own: the
+        writer takes them in turn too, and the primary beam, whose chunk is
+        made for the write, then hides no copy of another variable."""
+        image_store = importlib.import_module("astroviper.utils.io.image_store")
+        original = image_store.write_result_chunk
+
+        @functools.wraps(original)
+        def watched(io_engine, store, variables, task_coords, img_xds, **kwargs):
+            assert kwargs["processing_function_threads"] == 1
+            for variable in variables:
+                values = img_xds[variable.upper()].values
+                low, high = np.lib.array_utils.byte_bounds(values)
+                self.measure(
+                    WRITE_PHASE
+                    if high - low >= values.nbytes
+                    else REPEATED_PLANE_WRITE_PHASE,
+                    original,
+                    io_engine,
+                    store,
+                    [variable],
+                    task_coords,
+                    img_xds,
+                    **kwargs,
+                )
+
+        monkeypatch.setattr(image_store, "write_result_chunk", watched)
 
 
 class ImportMemory:
@@ -1091,10 +1146,25 @@ def image(work_dir, ps_store, image_params, io_engine, restoring_beam):
     return image_store
 
 
+@pytest.fixture
+def one_zarr_thread():
+    """zarr-python with one thread, so that every run decodes in the same one.
+
+    glibc keeps a freed block of less than 32 MiB in the heap of the thread that
+    used it. The flags of a task are such a block (6.7 MB), and with several
+    threads each run that decodes them in another one keeps another block, until
+    all threads have one: up to 28 on a computer with 24 cores."""
+    cleanup_resources()
+    with zarr.config.set({"threading.max_workers": 1}):
+        yield
+        cleanup_resources()
+
+
 @pytest.mark.parametrize(
     "restoring_beam", [None, RESTORING_BEAM], ids=["psf_beam", "restoring_beam"]
 )
 @pytest.mark.parametrize("io_engine", ["chunk", "xradio"])
+@pytest.mark.usefixtures("one_zarr_thread")
 def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
     pytest.importorskip("psutil")
     work_dir = str(tmp_path)
@@ -1108,6 +1178,7 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
     node_task = monitor.watch_node_task(monkeypatch, captured)
     for module_name, attribute, _ in PHASES:
         monitor.watch_phase(monkeypatch, module_name, attribute)
+    monitor.watch_writes(monkeypatch)
     imports = ImportMemory()
     gc_was_enabled = gc.isenabled()
     collector = CollectorOff()
@@ -1140,7 +1211,7 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
                 label = f"run {index + 2}"
                 with collector.watching(label):
                     result = monitor.run(label, node_task, **kwargs)
-                imaged[label] = bool(result["deconvolution"].data)
+                imaged[label] = bool(result["deconvolution"])
                 del result
                 monitor.left_behind(monitor.runs[-1])
                 monitor.after_collection(monitor.runs[-1])
@@ -1236,7 +1307,7 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
         )
         check_untraced = CHECK_RESIDENT_SET and run["label"] in warmed_labels
         check_gross = check_untraced and MALLOC_IN_USE is not None
-        for _module_name, attribute, budget in PHASES:
+        for attribute, budget in PHASE_BUDGETS.items():
             phase = run["phases"].get(attribute)
             if phase is None:
                 failures.append(f"{label}: {attribute} was not called")
@@ -1560,8 +1631,8 @@ def find_continuum_cube(directory):
     import zarr
     from xradio.image import make_empty_sky_image
 
-    from astroviper.utils.chunk_io import write_zarr_sharded
-    from astroviper.utils.io import (
+    from astroviper.utils.io.chunk_io import write_zarr_sharded
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )

@@ -21,34 +21,42 @@ import zarr
 from xradio.image import write_image
 from xradio.measurement_set import open_processing_set
 
+from astroviper.distributed_applications.imaging.driver_steps import (
+    load_clean_mask,
+)
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
-    _accumulate_graph_timings,
-    _combine_graph_timing_frames,
     _continuum_image_for_disk,
     _create_continuum_weight_cache_store,
-    _graph_timing_record,
-    _mapping_with_task_primary_beams,
-    _mapping_with_task_weights,
+    accumulate_graph_timings,
     calculate_number_of_chunks_for_continuum_imaging,
     combine_continuum_chunks,
     combine_continuum_imaging_weight_chunks,
     combine_continuum_weight_density_chunks,
+    combine_graph_timing_frames,
     compute_continuum_imaging_weight_degrid_graph,
+    graph_timing_record,
     image_continuum_single_field,
     prepare_continuum_imaging_weights_global,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import (
+from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
     read_beam_polynomial_coefficients,
 )
-from astroviper.utils.clean_mask import load_clean_mask
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.imager_registry import imager_name
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from astroviper.utils.data_group_tools import (
     create_ps_xdt_data_groups_in_and_out,
     modify_data_groups_ps_xdt,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.utils.io.continuum_cache import (
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    mapping_with_task_caches,
+)
+from tests.utils.recording_imager import record_imager_method
 
 TW_HYDRA_STORE_NAME = "twhya_selfcal_lsrk_5chans.ps.zarr"
 TW_HYDRA_RELATIVE_TOLERANCE = 1.0e-6
@@ -65,7 +73,7 @@ def test_mapping_with_task_weights_attaches_only_each_task_partition():
         1: {"ms": xr.Dataset({"WEIGHT_IMAGING": ("frequency", [2.0])})},
     }
 
-    actual = _mapping_with_task_weights(mappings, weights)
+    actual = mapping_with_task_caches(mappings, weights, "imaging_weights")
 
     assert actual[0]["weight_datasets"] is weights[0]
     assert actual[1]["weight_datasets"] is weights[1]
@@ -77,7 +85,7 @@ def test_mapping_with_task_weights_requires_every_task_once():
     """A partial or foreign task cache is rejected before graph construction."""
     mappings = {0: {}, 1: {}}
     with pytest.raises(ValueError, match="does not match"):
-        _mapping_with_task_weights(mappings, {0: {}})
+        mapping_with_task_caches(mappings, {0: {}}, "imaging_weights")
 
 
 def test_load_clean_mask_returns_contiguous_boolean_plane(tmp_path):
@@ -334,7 +342,7 @@ def test_automatic_sensitivity_reduction_is_associative_and_requires_every_parti
             {"sum_weight_imaging": ("correlation", [1.0 + index, 2.0 + index])},
             coords={"correlation": ["XX", "YY"]},
         )
-    params = {"continuum_mode": "mfs", "additive_variables": ()}
+    params = {"imager": "continuum_single_field", "additive_variables": ()}
     flat = combine_continuum_chunks(leaves, params)
     partial = combine_continuum_chunks(leaves[:2], params)
     tree = combine_continuum_chunks([partial, leaves[2]], params)
@@ -351,7 +359,7 @@ def test_mfs_reducer_retains_one_identical_static_primary_beam():
     """MFS keeps a static PB once and validates duplicate copies."""
     result = combine_continuum_chunks(
         [_mfs_map_result(1, value=3.0), _mfs_map_result(2, value=3.0)],
-        {"continuum_mode": "mfs", "additive_variables": ()},
+        {"imager": "continuum_single_field", "additive_variables": ()},
     )
     np.testing.assert_allclose(result["image"]["PRIMARY_BEAM_REFERENCE"], 3.0)
 
@@ -361,7 +369,7 @@ def test_mfs_reducer_rejects_inconsistent_static_primary_beams():
     with pytest.raises(ValueError, match="Static variable.*differs"):
         combine_continuum_chunks(
             [_mfs_map_result(1, value=1.0), _mfs_map_result(2, value=2.0)],
-            {"continuum_mode": "mfs", "additive_variables": ()},
+            {"imager": "continuum_single_field", "additive_variables": ()},
         )
 
 
@@ -518,7 +526,7 @@ def test_graph_timing_record_normalizes_weight_task_phases():
             }
         )
     }
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "global weight density",
         result,
         {
@@ -541,7 +549,7 @@ def test_graph_timing_record_retains_model_update_timing():
     model_timing = pd.DataFrame(
         {"T_model_update_node_task": [3.0], "T_model_update": [2.0]}
     )
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "imaging cycle 1",
         {
             "timing_node_tasks": pd.DataFrame({"T_image_cube_task": [4.0]}),
@@ -558,7 +566,7 @@ def test_graph_timing_record_retains_model_update_timing():
 def test_graph_timing_record_keeps_finalization_out_of_map_tasks():
     """The final node remains plottable without becoming a map-task row."""
     finalization = pd.DataFrame({"T_image_cube_task": [4.0]})
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "restoration",
         {"timing_finalization": finalization},
         {"T_compute_dask_graph": 5.0},
@@ -582,20 +590,20 @@ def test_combine_graph_timing_frames_includes_every_graph():
         {"timing_finalization": pd.DataFrame({"T_image_cube_task": [5.0]})},
     ]
 
-    node_timing = _combine_graph_timing_frames(records, "timing_node_tasks")
-    model_timing = _combine_graph_timing_frames(records, "timing_model_update")
-    final_timing = _combine_graph_timing_frames(records, "timing_finalization")
+    node_timing = combine_graph_timing_frames(records, "timing_node_tasks")
+    model_timing = combine_graph_timing_frames(records, "timing_model_update")
+    final_timing = combine_graph_timing_frames(records, "timing_finalization")
 
     assert node_timing.stage_value.tolist() == [1.0, 2.0, 3.0]
     assert model_timing.T_model_update.tolist() == [4.0]
     assert final_timing.T_image_cube_task.tolist() == [5.0]
-    assert _combine_graph_timing_frames([], "timing_node_tasks") is None
+    assert combine_graph_timing_frames([], "timing_node_tasks") is None
 
 
 def test_graph_timing_accumulation_excludes_absolute_anchors():
     """Per-graph wall-clock anchors are not summed into driver durations."""
     destination = {"T_compute_dask_graph": 2.0}
-    _accumulate_graph_timings(
+    accumulate_graph_timings(
         destination,
         {
             "T_compute_dask_graph": 3.0,
@@ -658,11 +666,7 @@ def test_global_weight_preparation_builds_factors_and_returns_all_tasks(monkeypa
     )
     monkeypatch.setattr("dask.compute", lambda graph: (graph_result,))
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights.normalize_imaging_weight_params",
-        lambda params: {"weighting": "briggs", "robust": 0.5},
-    )
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.imaging_weighting.briggs_weighting.calculate_briggs_params",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting.calculate_briggs_params",
         lambda density, weights, params: np.ones((2, 1, 1)),
     )
     degrid_calls = []
@@ -679,7 +683,7 @@ def test_global_weight_preparation_builds_factors_and_returns_all_tasks(monkeypa
     result, timings = prepare_continuum_imaging_weights_global(
         ps_xdt={},
         node_task_data_mapping=[{}, {}],
-        input_params={"imaging_weights_params": {"weighting": "briggs"}},
+        input_params={"imaging_weights_params": {"weighting": "briggs", "robust": 0.5}},
         disk_chunk_sizes={},
         processing_set_data_group_name="base",
         monitor_resources_seconds=1,
@@ -749,6 +753,7 @@ def _run_tw_hydra_continuum(
     clear_cache=True,
     scheduler="synchronous",
     processing_set_data_group_name="base",
+    fft_backend="pyfftw",
     image_data_variables_keep=(
         "sky_model",
         "sky_residual",
@@ -800,6 +805,7 @@ def _run_tw_hydra_continuum(
             processing_set_data_group_name=processing_set_data_group_name,
             single_precision_image=single_precision_image,
             processing_function_threads=1,
+            fft_backend=fft_backend,
             n_mapping_parallelism={"frequency": n_chunks},
             overwrite=True,
             memory_mode="in_memory",
@@ -831,11 +837,26 @@ def _run_tw_hydra_continuum(
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("existing_output", [False, True])
+@pytest.mark.parametrize("invalid_beam", ["vla_override", "unknown_aperture"])
 def test_beam_configuration_rejection_precedes_weight_scan_and_output(
-    tmp_path, wideband_store, monkeypatch, continuum_mode, existing_output
+    tmp_path, wideband_store, monkeypatch, continuum_mode, existing_output, invalid_beam
 ):
     """Reject a cube-incompatible beam configuration before imaging preflight."""
     processing_set = open_processing_set(str(wideband_store))
+
+    if invalid_beam == "vla_override":
+        params = {"telescope": "vla", "effective_dish_diameter": 25.0}
+        message = "do not accept dish/blockage overrides"
+    else:
+        params = None
+        antenna = xr.Dataset(
+            {"ANTENNA_DISH_DIAMETER": ("antenna_name", [15.0])},
+            attrs={"overall_telescope_name": "ALMA"},
+        )
+        monkeypatch.setattr(
+            type(processing_set.xr_ps), "get_combined_antenna_xds", lambda self: antenna
+        )
+        message = "15.0 m antennas of telescope 'ALMA'"
 
     def unexpected_weight_scan(*args, **kwargs):
         raise AssertionError("Weight preflight ran before the beam metadata check")
@@ -848,7 +869,7 @@ def test_beam_configuration_rejection_precedes_weight_scan_and_output(
     if existing_output:
         output.mkdir()
         (output / "marker").write_text("keep existing output")
-    with pytest.raises(ValueError, match="do not accept dish/blockage overrides"):
+    with pytest.raises(ValueError, match=message):
         _run_tw_hydra_continuum(
             wideband_store,
             output,
@@ -856,7 +877,7 @@ def test_beam_configuration_rejection_precedes_weight_scan_and_output(
             1,
             continuum_mode,
             {"weighting": "natural"},
-            primary_beam_params={"telescope": "vla", "effective_dish_diameter": 25.0},
+            primary_beam_params=params,
         )
     if existing_output:
         assert list(output.iterdir()) == [output / "marker"]
@@ -1022,7 +1043,7 @@ def test_task_primary_beam_mapping_contains_only_each_local_dataset():
         1: xr.Dataset({"PRIMARY_BEAM": ("frequency", [20.0])}),
     }
 
-    actual = _mapping_with_task_primary_beams(mapping, beams)
+    actual = mapping_with_task_caches(mapping, beams, "wideband_primary_beam")
 
     assert actual[0]["primary_beam_xds"] is beams[0]
     assert actual[1]["primary_beam_xds"] is beams[1]
@@ -1033,7 +1054,9 @@ def test_task_primary_beam_mapping_contains_only_each_local_dataset():
 def test_task_primary_beam_mapping_rejects_incomplete_cache():
     """A missing task PB fails before constructing an invalid distributed graph."""
     with pytest.raises(ValueError, match="does not match the continuum tasks"):
-        _mapping_with_task_primary_beams({0: {}, 1: {}}, {0: xr.Dataset()})
+        mapping_with_task_caches(
+            {0: {}, 1: {}}, {0: xr.Dataset()}, "wideband_primary_beam"
+        )
 
 
 @pytest.mark.parametrize("wideband_primary_beam_memory_mode", ["in_place", "in_memory"])
@@ -1850,13 +1873,13 @@ def test_tw_hydra_native_mtmfs_matches_reduction_and_visibility_cache_modes(
         (cached_result, cached),
     ):
         assert result["n_cycles"] == 2
-        assert result["controller"].cycles_done == 2
-        assert result["controller"].total_iter_done > 0
-        assert result["deconvolution"].data
+        assert result["cycle_control_state"]["cycles_done"] == 2
+        assert result["cycle_control_state"]["total_iter_done"] > 0
+        assert result["deconvolution"]
         assert image.SKY_MODEL.sizes["frequency_polynomial"] == 2
         assert np.nanmax(np.abs(image.SKY_MODEL.isel(frequency_polynomial=0))) > 0.0
         assert np.nanmax(np.abs(image.SKY_MODEL.isel(frequency_polynomial=1))) > 0.0
-        for fields in result["deconvolution"].data.values():
+        for fields in result["deconvolution"].values():
             assert np.isfinite(fields["hessian_condition_number"]).all()
             np.testing.assert_array_equal(fields["scales"], [0.0])
 
@@ -2347,7 +2370,7 @@ def wideband_store(tmp_path_factory):
     to 2 GHz. Over this octave the uv tracks of the channels overlap only in
     part."""
     store = tmp_path_factory.mktemp("wideband") / "wideband.ps.zarr"
-    antenna_xds = read_telescope_layout("vla.d")
+    antenna_xds = read_telescope_layout("vla.d", polarization_type=["X", "Y"])
     phase_center = np.array([5.233686, 0.71094])
     with dask.config.set(scheduler="synchronous"):
         simulate_processing_set(
@@ -2405,6 +2428,34 @@ def _run_wideband_scopes(tmp_path, store, continuum_mode, weighting, scopes):
     return images
 
 
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+def test_the_restore_takes_the_application_fft_backend(
+    tmp_path, wideband_store, monkeypatch, fft_backend
+):
+    """The continuum application hands its fft_backend to the final restore."""
+    received = []
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda *args, **kwargs: received.append(kwargs["fft_backend"]),
+    )
+    _run_tw_hydra_continuum(
+        wideband_store,
+        tmp_path / "restored.img.zarr",
+        open_processing_set(str(wideband_store)),
+        1,
+        "mfs",
+        {"weighting": "natural"},
+        restore=True,
+        fft_backend=fft_backend,
+        image_param_overrides={
+            "cell_size": np.array([-8.0, 8.0]) * np.pi / (180 * 3600)
+        },
+    )
+    assert received == [fft_backend]
+
+
 @pytest.mark.parametrize(
     ("continuum_mode", "weighting", "widening"),
     [
@@ -2415,12 +2466,12 @@ def _run_wideband_scopes(tmp_path, store, continuum_mode, weighting, scopes):
         ),
     ],
 )
-def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
+def test_wideband_uniform_and_briggs_weights_default_to_the_local_density(
     tmp_path, wideband_store, continuum_mode, weighting, widening
 ):
     """Uniform and Briggs weights of a continuum image default to the weight
-    density of all channels (``weighting_scope="global"``); the density of each
-    channel (``"local"``) can still be requested. With the local density the
+    density of each channel (``weighting_scope="local"``); the density of all
+    channels (``"global"``) can be requested. With the local density the
     weights of a uv cell add up over the channels that sample it, which favours
     the inner uv plane, where the tracks of most channels overlap, so the PSF
     is wider (measured: major axis 1.32 times for uniform, 1.03 times for
@@ -2433,7 +2484,7 @@ def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
         ("default", "global", "local"),
     )
 
-    xr.testing.assert_equal(images["default"], images["global"])
+    xr.testing.assert_equal(images["default"], images["local"])
     major = {
         scope: float(
             images[scope].BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.isel(
@@ -2458,9 +2509,8 @@ def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
 def test_wideband_natural_and_absolute_briggs_weights_default_to_the_local_density(
     tmp_path, wideband_store, weighting
 ):
-    """Natural weights use no density and keep the local scope. Absolute Briggs
-    weights keep the density of each channel, the only scope that computes
-    them: the global scope refuses them."""
+    """Natural weights use no density. Absolute Briggs weights need the density
+    of each channel: the global scope refuses them."""
     images = _run_wideband_scopes(
         tmp_path, wideband_store, "mfs", weighting, ("default", "local")
     )
@@ -2800,15 +2850,13 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     expected_updates,
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
-    import astroviper.processing_functions.imaging.finalize_image as finalization
-    import astroviper.processing_functions.imaging.image_continuum_single_field as processing
+    from astroviper.processing_functions.imaging.model_update import model_update
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,
         IMAGING_MAX_ITER,
     )
 
-    original_update = processing.model_update_mtmfs_single_field
-    original_restore = finalization.restore_finalized_image
+    original_update = model_update.model_update_continuum_single_field
     events = []
 
     def optimistic_update(*args, **kwargs):
@@ -2816,21 +2864,22 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         events.append("update")
         # Emulate an approximate model-update residual below threshold, while
         # keeping the actual model and visibility-based residual untouched.
-        for fields in result.data.values():
+        for fields in result.values():
             if isinstance(fields["peakres"], list):
                 fields["peakres"][-1] = 0.0
             else:
                 fields["peakres"] = 0.0
         return result, timings
 
-    def counted_restore(*args, **kwargs):
-        events.append("restore")
-        return original_restore(*args, **kwargs)
-
     monkeypatch.setattr(
-        processing, "model_update_mtmfs_single_field", optimistic_update
+        model_update, "model_update_continuum_single_field", optimistic_update
     )
-    monkeypatch.setattr(finalization, "restore_finalized_image", counted_restore)
+    record_imager_method(
+        monkeypatch,
+        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
+        "imaging_conclude",
+        lambda *args, **kwargs: events.append("restore"),
+    )
     processing_set = open_processing_set(str(tw_hydra_store))
     result, image = _run_tw_hydra_continuum(
         tw_hydra_store,
@@ -2859,11 +2908,15 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     assert result["stopcode"].imaging == (
         IMAGING_MAX_CYCLES if max_iter == 100 else IMAGING_MAX_ITER
     )
-    assert result["controller"].cycles_done == result["n_cycles"] == expected_updates
+    assert (
+        result["cycle_control_state"]["cycles_done"]
+        == result["n_cycles"]
+        == expected_updates
+    )
     assert len(result["timing_graphs"]) == expected_updates + 2
-    assert result["controller"].total_iter_done > 0
+    assert result["cycle_control_state"]["total_iter_done"] > 0
     assert np.nanmax(np.abs(image.SKY_RESIDUAL.values)) > 1e-8
-    assert result["residual_statistics"].data
+    assert result["residual_statistics"]
 
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
@@ -3072,7 +3125,10 @@ def test_broad_image_channels_are_independent_of_task_partition(
                 "sky_residual",
                 "point_spread_function",
                 "sky_model",
+                "primary_beam",
             ]
+            beam_limit = 0.2
+            params["cycle_control_params"]["primary_beam_limit"] = beam_limit
             image_cube_single_field(**params)
         else:
             params["image_params"].update(reference_frequency=4.6e9, n_taylor_terms=2)
@@ -3095,7 +3151,18 @@ def test_broad_image_channels_are_independent_of_task_partition(
                 else ("SKY_RESIDUAL", "POINT_SPREAD_FUNCTION", "SKY_MODEL")
             )
         }
-        assert all(np.isfinite(values).all() for values in arrays.values())
+        if mode in ("cube", "cube_exact_psf"):
+            beam = image.PRIMARY_BEAM.transpose(*image.SKY_RESIDUAL.dims).values
+            supported = np.isfinite(beam) & (beam >= beam_limit)
+            assert supported.any()
+            residual = arrays["SKY_RESIDUAL"]
+            assert np.isfinite(residual[supported]).all()
+            assert np.isnan(residual[~supported]).all()
+            assert (arrays["SKY_MODEL"][~supported] == 0).all()
+            assert np.isfinite(arrays["SKY_MODEL"]).all()
+            assert np.isfinite(arrays["POINT_SPREAD_FUNCTION"]).all()
+        else:
+            assert all(np.isfinite(values).all() for values in arrays.values())
         if mode != "psf_cube":
             assert np.max(np.abs(arrays["SKY_MODEL"])) > 0
         products.append(arrays)

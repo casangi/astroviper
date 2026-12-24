@@ -19,9 +19,9 @@ against ``grid_cases.classify``), and gives, for each entry:
   an accepted one the bits of the reference at one thread (NaN-aware), on
   aligned copies of a misaligned call's arrays.
 
-User decision U3 makes a complex64 ``vis_data`` of ``anti_alias_grid`` a
-positive row; a float64, ``>c16``, ``>c8``, non-contiguous complex64 or list
-``vis_data`` still declines. Every entry has positive controls on each dtype
+The gridders take ``vis_data`` and ``weight`` in single or double precision
+with any strides (positive rows); a float64, ``>c16``, ``>c8`` or list
+``vis_data`` declines. Every entry has positive controls on each dtype
 pair it takes, the subset rule of the shared corpus (fast takes => the
 reference runs the call as given) holds on every row, and the ``int`` range
 predicate is tested through ``_exceeds_int`` on shapes only (such arrays are
@@ -58,7 +58,7 @@ ext = pytest.importorskip(
 )
 
 from astroviper._kernels import resolve  # noqa: E402
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (  # noqa: E402
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (  # noqa: E402
     _anti_alias_grid_ext as reference,
 )
 
@@ -135,17 +135,17 @@ CORPUS_EXPECTED = {
     "normalization_misaligned": MISALIGNED_OUTPUT,
     "normalization_short": SHAPES,
     "normalization_in_grid": OVERLAP,
-    "vis_complex64": FAST,  # U3 for anti_alias_grid
+    "vis_complex64": FAST,
     "vis_float64": VIS_TYPE,
-    "vis_strided": {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
+    "vis_strided": {GRID: FAST, DEGRID: CONTIGUITY},
     "vis_list": VIS_TYPE,
     "vis_big_endian": VIS_TYPE,
     "vis_readonly": {GRID: FAST, DEGRID: READ_ONLY},
     "vis_misaligned": FAST,
     "vis_short": SHAPES,
     "vis_in_grid": OVERLAP,
-    "weight_float32": ARRAY_TYPE,
-    "weight_strided": ARRAY_TYPE,
+    "weight_float32": FAST,
+    "weight_strided": FAST,
     "weight_misaligned": FAST,
     "weight_short": SHAPES,
     "uvw_float32": ARRAY_TYPE,
@@ -235,6 +235,19 @@ def _strided_complex64(vis, call):
     return np.repeat(vis.astype(C64), 2, axis=-1)[..., ::2]
 
 
+def _strided_float32(weight, call):
+    return np.repeat(weight.astype(np.float32), 2, axis=-1)[..., ::2]
+
+
+def _after_strided_weights(normalization, call):
+    """The normalization in the last bytes of the memory that strided weights
+    span."""
+    parent = np.repeat(call.values["weight"], 2, axis=-1)
+    call.values["weight"] = parent[..., ::2]
+    view = parent.reshape(-1)[-normalization.size - 1 : -1]
+    return view.reshape(normalization.shape)
+
+
 def _integer_uvw(uvw, call):
     """Whole metres: every offset is 0 (1 and 2 cells per metre), so a
     support-1 linear lookup reads the table values 0 and 1 only."""
@@ -290,7 +303,7 @@ LANE_ROWS = [
     (
         gc.Row(
             "vis_complex64_big_endian",
-            {GRID: gc.CONVERTS, DEGRID: gc.RAISES},
+            {GRID: gc.RAISES, DEGRID: gc.RAISES},
             _changed(vis_data=lambda vis, call: vis.astype(">c8")),
         ),
         VIS_TYPE,
@@ -298,10 +311,28 @@ LANE_ROWS = [
     (
         gc.Row(
             "vis_complex64_strided",
-            {GRID: gc.CONVERTS, DEGRID: gc.RAISES},
+            {GRID: gc.RUNS, DEGRID: gc.RAISES},
             _changed(vis_data=_strided_complex64),
         ),
-        {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
+        {GRID: FAST, DEGRID: CONTIGUITY},
+    ),
+    (
+        gc.Row(
+            "samples_single_precision_strided",
+            dict.fromkeys(gc.GRID_ENTRIES, gc.RUNS),
+            _changed(vis_data=_strided_complex64, weight=_strided_float32),
+            "one channel of a chunk of float32 weights, as imaging gives it",
+        ),
+        FAST,
+    ),
+    (
+        gc.Row(
+            "normalization_between_weights",
+            dict.fromkeys(gc.GRID_ENTRIES, gc.ALIASED),
+            _changed(normalization=_after_strided_weights),
+            "past the first weight.nbytes bytes of the weights' memory",
+        ),
+        OVERLAP,
     ),
     (
         gc.Row(
@@ -558,7 +589,7 @@ DTYPE_PAIRS = [
     ids=[f"{e}-{np.dtype(g).name}-vis_{np.dtype(v).name}" for e, g, v in DTYPE_PAIRS],
 )
 def test_positive_controls(entry, grid_dtype, vis_dtype, switched):
-    """The base call of each entry on each dtype pair it takes (U3: a
+    """The base call of each entry on each dtype pair it takes (a
     complex64 ``vis_data`` of ``anti_alias_grid``) runs fast, through the
     switch, with the reference's bits at one thread."""
     traced, error, arrays = switched(gc.base_call(entry, grid_dtype, vis_dtype, 6))
@@ -793,7 +824,7 @@ sys.path.insert(0, sys.argv[1])
 from tests.unit.kernels import grid_cases as gc
 from astroviper._kernels.fast import grid as fast
 from astroviper._kernels.fast.grid import _grid_fast_ext as ext
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as reference,
 )
 

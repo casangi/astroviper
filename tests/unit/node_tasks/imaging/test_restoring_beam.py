@@ -11,7 +11,8 @@ import pytest
 import xarray as xr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
-import astroviper.processing_functions.imaging.finalize_image as finalization
+import astroviper.processing_functions.imaging.imaging_conclude.finalize_image as finalization
+from astroviper.processing_functions.imaging import imager_continuum_single_field
 from tests.unit.node_tasks.imaging.test_channel_loop import (
     _fake_processing_set,
     _FakeScience,
@@ -28,8 +29,8 @@ CELL = 1e-5
 FWHM = 2.0 * np.sqrt(2.0 * np.log(2.0))
 PSF_SIGMA_PIXELS = (2.0, 1.5)
 PSF_PARAMS = {
-    "continuum_mode": "mfs",
-    "gridding_kernel_params": {"type": "dft"},
+    "imager": "continuum_single_field",
+    "gridder": "direct_fourier_transform",
     "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
 }
 
@@ -139,7 +140,9 @@ def stop_after_the_psf_checks(monkeypatch):
     def reached(*args, **kwargs):
         raise _Reached
 
-    monkeypatch.setattr(continuum_node, "_finalize_reference_primary_beam", reached)
+    monkeypatch.setattr(
+        imager_continuum_single_field, "finalize_reference_primary_beam", reached
+    )
 
 
 def test_continuum_preparation_checks_the_fitted_beam_of_the_first_polarization(
@@ -200,7 +203,7 @@ def test_continuum_preparation_refuses_a_target_that_does_not_contain_the_psf_be
         _prepare([2.0 * psf_major, 2.0 * psf_major, 0.0])
 
 
-@pytest.mark.parametrize("restoring_beam", [None, [3e-5, 2e-5, 0.25]])
+@pytest.mark.parametrize("restoring_beam", [None, [4e-5, 3e-5, 0.25]])
 def test_finalization_hands_the_target_to_the_continuum_restore(
     monkeypatch, restoring_beam
 ):
@@ -216,6 +219,7 @@ def test_finalization_hands_the_target_to_the_continuum_restore(
 
     monkeypatch.setattr(finalization, "restore_finalized_image", fake_restore)
     params = {
+        "imager": "continuum_single_field",
         "prepared_continuum_image": True,
         "static_xds": xr.Dataset(),
         "model_xds": model,

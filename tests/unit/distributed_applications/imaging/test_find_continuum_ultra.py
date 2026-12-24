@@ -10,6 +10,7 @@ run with forced decisions.
 
 import importlib
 import os
+import pickle
 import sys
 import uuid
 
@@ -54,6 +55,7 @@ from tests.unit.processing_functions.imaging.find_continuum_test_utils import (
     make_find_continuum_image_xds,
     window_cube,
 )
+from tests.utils.reports import report_without_times
 
 # The modules, not the functions the packages export under their names.
 driver = importlib.import_module(
@@ -112,6 +114,7 @@ PROFILING_KEYS = {
     "timing_distributed_application",
     "first_round",
     "memory_plan",
+    "report_arguments",
     "report",
 }
 DIAGNOSTICS_KEYS = {
@@ -677,7 +680,8 @@ def test_cubes_whose_names_share_a_prefix_have_their_own_run_directories(
 @pytest.mark.parametrize("monitor", [None, 0.05])
 def test_return_dictionary(two_windows, tmp_path, monitor):
     """Every key and column of design section 12, with and without the
-    resource monitor, and the report."""
+    resource monitor, and the report, which make_report makes again from the
+    return dict alone, here through pickle as in another session."""
     pytest.importorskip("psutil")
     result = _run(
         two_windows["single"][0],
@@ -747,6 +751,8 @@ def test_return_dictionary(two_windows, tmp_path, monitor):
     assert result["memory_plan"]["n_merge_tiles"] == len(
         set(tasks.loc[tasks["family"] == "merge", "task_id"])
     )
+    run_directory = os.path.dirname(result["joint_mask"])
+    assert result["report_arguments"] == {"report_store": run_directory}
     if monitor is None:
         assert result["report"] is None
     else:
@@ -754,12 +760,16 @@ def test_return_dictionary(two_windows, tmp_path, monitor):
         assert {"cpu_percent", "memory_rss_bytes"} <= set(
             timing["driver_resource_usage"]
         )
-        assert result["report"] == (
-            os.path.dirname(result["joint_mask"]) + "_report.html"
-        )
-        with open(result["report"]) as report:
-            text = report.read()
-        assert "find_continuum_ultra report" in text and "Results" in text
+        assert result["report"] == run_directory + "_report.html"
+        made = report_without_times(result["report"])
+    copied = pickle.loads(pickle.dumps(result))
+    later = driver.make_report(copied)
+    assert copied.keys() == result.keys() and copied["report"] == result["report"]
+    assert later == run_directory + "_report.html"
+    text = report_without_times(later)
+    assert "find_continuum_ultra report" in text and "Results" in text
+    if monitor is not None:
+        assert text == made  # the run records everything its report reads
 
 
 def test_a_constant_cube(tmp_path):
@@ -776,6 +786,9 @@ def test_a_constant_cube(tmp_path):
     assert result["n_passes"] == 1
     assert result["cube_reads"] == {"SKY_RESIDUAL": 1, "PRIMARY_BEAM": 1}
     assert os.path.isfile(result["report"])
+    assert result["report"] == (
+        result["report_arguments"]["report_store"] + "_report.html"
+    )
     imager = _run(
         store,
         tmp_path / "imager",
@@ -785,6 +798,8 @@ def test_a_constant_cube(tmp_path):
     assert imager["constant_cube"] and imager["n_passes"] == 0
     assert imager["cube_reads"] == {"SKY_RESIDUAL": 0, "PRIMARY_BEAM": 0}
     assert imager["timing_distributed_application"]["compute_start_unixtime"] is None
+    # No joint mask: the run's directory is recorded for its report.
+    assert os.path.isdir(imager["report_arguments"]["report_store"])
 
 
 @pytest.fixture

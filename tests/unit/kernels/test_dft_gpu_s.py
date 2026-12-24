@@ -193,13 +193,13 @@ device); of step 5's follow-up D2, 41 runs on it, 42 needs none.
     share's ``decide`` and ``dft_predict``; no ``_analyse``, test 42), at
     both values in process, with dft=fast's bytes.
 39. D-M28: the CPU-rate model holds to the physical cores and the factors
-    are keyed by the kind and the threads: at threads 0 (24 logical CPUs, 12
+    are keyed by the kind and the threads: at 24 threads (24 logical CPUs, 12
     cores) one GPU wall at D2's warm factor 0.485 leaves the call shared
     (linear: CPU alone); a CPU-alone state is that of its threads only (a
     6-thread call of the kind shares).
 40. B2: gpu_s's fill bound counts the call's threads at most the
-    physical cores (threads 0 on 24 logical CPUs of 12 cores: 12 threads'
-    bound).
+    physical cores (24 threads on 24 logical CPUs of 12 cores: 12 threads'
+    bound); a count below 1 is one thread.
 41. ``_fail_plane`` on gpu_s: the k-th plane begun fails at its first
     launch (shared and unshared): gpu_s's error, ``samples_written``, the
     samples written dft=fast's bytes, the rest untouched; past the planes,
@@ -3295,7 +3295,7 @@ def _cpu_alone(call, planes):
 
 @pytest.mark.parametrize("cores", (12, 24), ids=("cores_12", "cores_24"))
 def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, cores):
-    """D-M28 for gpu_s (fix round 1's open point 1): at threads 0 on 24
+    """D-M28 for gpu_s (fix round 1's open point 1): at 24 threads on 24
     logical CPUs the CPU-rate model was linear (f_cpu 0.82 uncalibrated), so
     that one GPU wall at D2's warm factor 0.485 (kept as 0.5: one wall moves
     a factor by at most 2) put f_cpu above 0.9: every later "auto" call of
@@ -3309,20 +3309,20 @@ def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, 
     monkeypatch.setattr(os, "cpu_count", lambda: 24)
     monkeypatch.setattr(gpu, "_physical_cores", lambda: cores)
     monkeypatch.setattr(gpu, "_capability", lambda device: "86")
-    call_0, _, planes = _plan(*_s_make("invariance", threads=0)())
+    call_24, _, planes = _plan(*_s_make("invariance", threads=24)())
     call_6 = _plan(*_s_make("invariance", threads=6)())[0]
-    r_gpu, r_cpu = _dft_s._rates(_Device(), 0)
+    r_gpu, r_cpu = _dft_s._rates(_Device(), 24)
     assert r_cpu == _dft_s._CPU_MAC_RATE * cores
-    assert not _cpu_alone(call_0, planes)  # fresh: f_cpu 0.70 (0.82 linear)
-    _measure_gpu(call_0, planes, D2_GPU_FACTOR, 0)
-    key_0 = _key(planes, 0)
+    assert not _cpu_alone(call_24, planes)  # fresh: f_cpu 0.70 (0.82 linear)
+    _measure_gpu(call_24, planes, D2_GPU_FACTOR, 24)
+    key_24 = _key(planes, 24)
     factor = gpu._stepped(None, D2_GPU_FACTOR)
-    assert factor == 0.5 and calibration.get(key_0) == (factor, 1.0)
+    assert factor == 0.5 and calibration.get(key_24) == (factor, 1.0)
     f_cpu = r_cpu / (r_cpu + factor * r_gpu)
-    assert _cpu_alone(call_0, planes) is (f_cpu > 0.9) is (cores == 24)
+    assert _cpu_alone(call_24, planes) is (f_cpu > 0.9) is (cores == 24)
     if cores == 12:
-        _measure_gpu(call_0, planes, D2_GPU_FACTOR / 2, 0)  # a second slow wall
-        assert _cpu_alone(call_0, planes)
+        _measure_gpu(call_24, planes, D2_GPU_FACTOR / 2, 24)  # a second slow wall
+        assert _cpu_alone(call_24, planes)
     assert calibration.get(_key(planes, 6)) == (1.0, 1.0)
     assert not _cpu_alone(call_6, planes)  # 6 threads: its own estimates
 
@@ -3331,13 +3331,16 @@ def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, 
 def test_the_fill_rule_counts_the_physical_cores(monkeypatch):
     """B2 (``impl/l4b/b2/``, M): gpu_s's fill bound is :data:`_dft_s._MIN_SECONDS`
     of ``_CPU_MAC_RATE`` times the call's threads at most the physical cores,
-    so that at threads 0 on 24 logical CPUs of 12 cores a call above 12
+    so that at 24 threads on 24 logical CPUs of 12 cores a call above 12
     threads' bound runs on the GPU (the sweep's calls of 1.1e11 and 1.6e11
     multiply-adds: 5 % and 23 % faster there than at 24 threads on the CPU),
-    and one below it runs on the CPU (``"fill"``)."""
+    and one below it runs on the CPU (``"fill"``). A count below 1 is one
+    thread, as in the reference kernels."""
     monkeypatch.setattr(os, "cpu_count", lambda: 24)
     monkeypatch.setattr(gpu, "_physical_cores", lambda: 12)
-    args, kwargs = _s_make("invariance", threads=0)()
+    assert [_dft_s._threads(t) for t in (-1, 0, 1, 30)] == [1, 1, 1, 24]
+    assert _plan(*_s_make("invariance", threads=0)())[1].threads == 1
+    args, kwargs = _s_make("invariance", threads=24)()
     call, plan, planes = _plan(args, kwargs)
     assert plan.threads == 24
     mac = sum(q.mac for q in planes)

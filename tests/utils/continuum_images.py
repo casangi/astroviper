@@ -3,11 +3,15 @@
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
+)
+
 
 def make_continuum_image(
     psf_axis="psf_taylor_order",
     beam_axis=None,
-    legacy=False,
     image_shape=(8, 8),
     continuum_mode="mfs",
 ):
@@ -19,8 +23,6 @@ def make_continuum_image(
         Optional Taylor-like dimension added to the point-spread function.
     beam_axis : str or None, optional
         Optional Taylor-like dimension added to the fitted beam parameters.
-    legacy : bool, optional
-        Omit PSF and beam-fit roles from the residual data group when true.
     image_shape : tuple of int, optional
         Spatial ``(l, m)`` image shape.
     continuum_mode : {"mfs", "mvc"}, optional
@@ -83,12 +85,11 @@ def make_continuum_image(
         "sky": "SKY_RESIDUAL",
         "primary_beam": "PRIMARY_BEAM",
         "primary_beam_taylor": "PRIMARY_BEAM_TAYLOR",
+        "point_spread_function": "POINT_SPREAD_FUNCTION",
+        "beam_fit_params_point_spread_function": (
+            "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+        ),
     }
-    if not legacy:
-        residual.update(
-            point_spread_function="POINT_SPREAD_FUNCTION",
-            beam_fit_params_point_spread_function="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-        )
     image = image.assign_coords(frequency=[100.0])
     image.attrs = {
         "reference_frequency": 100.0,
@@ -269,7 +270,7 @@ def make_single_term_faint_source_image(white_noise_outside_mask=False):
     """One-Taylor-term continuum image of a faint broad source, with a clean mask.
 
     The scene of the faint source in the Asp kernel tests
-    (``tests/unit/processing_functions/imaging/test_aspclean.py``): on 128 x 128
+    (``tests/unit/processing_functions/imaging/model_update/deconvolvers/test_aspclean.py``): on 128 x 128
     pixels, a PSF of 80 % filled uv coverage (unit peak at pixel (64, 64)), a
     Gaussian of width 12 pixels at the centre scaled so that its dirty peak is
     2, and noise convolved with the PSF with a standard deviation of 1. The
@@ -361,12 +362,14 @@ def restore_continuum_for_numerics(image, **kwargs):
     defaults, metadata, and output selection are tested without this view in
     test_public_image_conventions and config_check/test_continuum_restoration_output.
     """
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         restore_continuum_image,
     )
 
     kwargs.setdefault("restoration_output", "both")
-    out, timing = restore_continuum_image(image, **kwargs)
+    # Preserve the internal coefficients for comparisons with the restored sky.
+    out = image.copy(deep=True)
+    timing = restore_continuum_image(out, **kwargs)
     return out.rename(
         {
             axis: private
@@ -382,7 +385,7 @@ def restore_continuum_for_numerics(image, **kwargs):
 def analyze_restored_for_numerics(image):
     """Explicitly request diagnostics, returning fixture-axis views for algebra."""
     from astroviper.processing_functions.image_analysis import spectral_products
-    from astroviper.processing_functions.imaging.finalize_image import (
+    from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
         public_continuum_layout,
     )
 
@@ -422,3 +425,70 @@ def apparent_model_and_residual_for_numerics(image):
         if name in image:
             out[name] = image[name] * beam
     return out
+
+
+def convert_mvc_cubes_to_taylor_normal_equations(
+    residual_cube,
+    psf_cube,
+    primary_beam_cube,
+    residual_normalization,
+    psf_normalization,
+    *,
+    n_taylor_terms,
+    reference_frequency,
+    primary_beam_limit=0.2,
+    mvc_model_update_approximation="local_beam_moments",
+):
+    """The MVC Taylor normal equations of complete channel cubes.
+
+    The contributions of the map tasks and their finalization in one call. The
+    continuum application runs the two apart, so that no channel cube enters
+    its reduce graph.
+
+    Parameters
+    ----------
+    residual_cube : xarray.DataArray
+        Frequency-resolved residual image cube.
+    psf_cube : xarray.DataArray
+        Frequency-resolved PSF image cube.
+    primary_beam_cube : xarray.DataArray
+        Frequency-resolved primary-beam cube.
+    residual_normalization : xarray.DataArray
+        Per-channel residual normalization weights.
+    psf_normalization : xarray.DataArray
+        Per-channel PSF normalization weights.
+    n_taylor_terms : int
+        Number of sky-model Taylor coefficients.
+    reference_frequency : float
+        Taylor-expansion reference frequency in Hz.
+    primary_beam_limit : float, optional
+        Minimum common primary-beam response used by the Taylor solution.
+    mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
+        MVC approximation used to construct the Taylor residuals and PSFs.
+
+    Returns
+    -------
+    residual_taylor : xarray.DataArray
+        Normalized MVC Taylor residual planes.
+    psf_taylor : xarray.DataArray or None
+        Normalized Taylor PSF/Hessian planes.
+    effective_primary_beam : xarray.DataArray
+        Imaging-weighted common primary beam.
+    """
+    if residual_cube.sizes.get("frequency", 0) < int(n_taylor_terms):
+        raise ValueError(
+            f"MVC requires at least n_taylor_terms={int(n_taylor_terms)} channels; received "
+            f"{residual_cube.sizes.get('frequency', 0)}."
+        )
+    contributions = make_mvc_taylor_normal_equation_contributions(
+        residual_cube,
+        psf_cube,
+        primary_beam_cube,
+        residual_normalization,
+        psf_normalization,
+        n_taylor_terms=n_taylor_terms,
+        reference_frequency=reference_frequency,
+        primary_beam_limit=primary_beam_limit,
+        mvc_model_update_approximation=mvc_model_update_approximation,
+    )
+    return finalize_mvc_taylor_normal_equations(contributions)

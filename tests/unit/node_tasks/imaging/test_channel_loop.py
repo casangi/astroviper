@@ -17,19 +17,19 @@ import xarray as xr
 
 from astroviper.node_tasks.imaging.image_cube_single_field import (
     _channel_cycle_control_params,
-    _chunk_task_coords,
     _combine_channel_timing_frames,
     _image_channel_start,
     _ImageChunkAccumulator,
     _remap_imaging_dict_to_global_channels,
-    _select_processing_set_channel,
     _shift_imaging_dict_channels,
-    _visibility_to_image_frequency_maps,
     _with_image_spectral_reference,
+    chunk_task_coords,
+    select_processing_set_channel,
+    visibility_to_image_frequency_maps,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
-    ImagingDict,
     Key,
+    add_to_imaging_dict,
 )
 
 VIS_FREQUENCIES = np.array([1.0e9, 1.1e9, 1.2e9])
@@ -112,8 +112,9 @@ def _task_inputs(tmp_path, n_chan=3, data_selection=None, **overrides):
 
 
 class _FakeScience:
-    """Stand-in for the science function: records what it is handed and
-    returns a filled one-channel image, a timing row and an imaging dict."""
+    """Stand-in for the science function: records what it is handed, fills
+    the one-channel image in place and returns a timing row and an imaging
+    dict."""
 
     def __init__(self, cycles_per_channel):
         self.cycles_per_channel = cycles_per_channel
@@ -150,7 +151,7 @@ class _FakeScience:
         chan = len(self.calls) - 1
         # the science function returns the Stokes planes of the two parallel hands
         shape = (img_xds.sizes["time"], 1, 2, 4, 4)
-        img_xds = img_xds.assign_coords(polarization=["I", "Q"])
+        img_xds.coords["polarization"] = ["I", "Q"]
         img_xds["SKY_RESIDUAL"] = (
             ("time", "frequency", "polarization", "l", "m"),
             np.full(shape, float(chan), dtype=np.float32),
@@ -170,11 +171,15 @@ class _FakeScience:
                 "n_cycles": [n_cycles],
             }
         )
-        imaging_dict = ImagingDict()
-        imaging_dict.add(
-            {"iter_done": 5 * (chan + 1), "peakres": 0.1}, time=0, pol=0, chan=0
+        imaging_dict = {}
+        add_to_imaging_dict(
+            imaging_dict,
+            {"iter_done": 5 * (chan + 1), "peakres": 0.1},
+            time=0,
+            pol=0,
+            chan=0,
         )
-        return img_xds, timing, imaging_dict
+        return timing, imaging_dict
 
 
 @pytest.fixture
@@ -248,12 +253,35 @@ def test_node_task_images_one_channel_at_a_time(tmp_path, fake_science):
 
     # Imaging dict: one entry per channel, on chunk-local (here global) channels.
     deconv = result["deconvolution"]
-    assert sorted(deconv.data) == [Key(time=0, pol=0, chan=c) for c in range(3)]
-    assert deconv.data[Key(0, 0, 1)]["iter_done"] == [10]
+    assert sorted(deconv) == [Key(time=0, pol=0, chan=c) for c in range(3)]
+    assert deconv[Key(0, 0, 1)]["iter_done"] == [10]
 
     # Per-plane image statistics cover the whole chunk.
     stats = result["image_statistics"]["sky_residual"]
     assert stats.sizes["frequency"] == 3
+
+
+def test_the_gridder_reaches_the_science_function(tmp_path, fake_science):
+    """GraphVIPER hands a node task only the keys of input_params it declares:
+    every channel is imaged with the gridder of input_params (a node task
+    without it would image with the anti-alias gridder)."""
+    import importlib
+
+    from astroviper.node_tasks.imaging.image_cube_single_field import (
+        image_cube_single_field,
+    )
+
+    graph_map = importlib.import_module("graphviper.graph_tools.map")
+    graph_map.make_graph_node_task(image_cube_single_field)(
+        {
+            **_task_inputs(tmp_path),
+            "gridder": "direct_fourier_transform",
+            "input_data": _fake_processing_set({"ms_a": VIS_FREQUENCIES}),
+        }
+    )
+    assert [call["kwargs"]["gridder"] for call in fake_science.calls] == [
+        "direct_fourier_transform"
+    ] * 3
 
 
 @pytest.mark.parametrize(
@@ -272,10 +300,10 @@ def test_no_model_statistics_when_no_model_update_can_run(
         image_cube_single_field,
     )
 
-    def science_with_model(*args, **kwargs):
-        img_xds, timing, imaging_dict = fake_science(*args, **kwargs)
+    def science_with_model(ps_xdt, img_xds, *args, **kwargs):
+        timing, imaging_dict = fake_science(ps_xdt, img_xds, *args, **kwargs)
         img_xds["SKY_MODEL"] = xr.zeros_like(img_xds["SKY_RESIDUAL"])
-        return img_xds, timing, imaging_dict
+        return timing, imaging_dict
 
     monkeypatch.setattr(pf_imaging, "image_cube_single_field", science_with_model)
     result = image_cube_single_field(
@@ -296,7 +324,7 @@ def test_imaging_dict_channels_shift_onto_global_numbers(tmp_path, fake_science)
         **_task_inputs(tmp_path, data_selection={"ms_a": {"frequency": slice(5, 8)}}),
         input_data=ps_xdt,
     )
-    assert sorted(key.chan for key in result["deconvolution"].data) == [5, 6, 7]
+    assert sorted(key.chan for key in result["deconvolution"]) == [5, 6, 7]
 
 
 @pytest.mark.parametrize("image_chunking", [{"frequency": 1}, None])
@@ -419,7 +447,7 @@ def _make_store(tmp_path, n_total, task_chunks, image_chunking):
     ``sky_residual`` for ``n_total`` channels, 4x4 pixels, Stokes I and Q."""
     import zarr
 
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
 
     store = str(tmp_path / "chunked.img.zarr")
     zarr.open_group(store, mode="w")
@@ -439,7 +467,7 @@ def _make_store(tmp_path, n_total, task_chunks, image_chunking):
 @pytest.fixture
 def write_spy(monkeypatch):
     """Record every chunk write's global frequency slice; optionally fail one."""
-    import astroviper.utils.io as io_module
+    import astroviper.utils.io.image_store as io_module
 
     original = io_module.write_result_chunk
     spy = {"slices": [], "fail_on_call": None}
@@ -558,7 +586,7 @@ def test_chunks_land_at_the_task_global_channels(tmp_path, fake_science, write_s
     for local, chan in enumerate(range(5, 8)):
         assert (img["SKY_RESIDUAL"].isel(frequency=chan).values == local).all()
     assert np.isnan(img["SKY_RESIDUAL"].isel(frequency=slice(0, 5)).values).all()
-    assert sorted(key.chan for key in result["deconvolution"].data) == [5, 6, 7]
+    assert sorted(key.chan for key in result["deconvolution"]) == [5, 6, 7]
 
 
 def test_chunk_task_coords():
@@ -566,13 +594,13 @@ def test_chunk_task_coords():
         "frequency": {"data": np.array([1.0, 2.0, 3.0, 4.0]), "slice": slice(10, 14)},
         "other": {"data": [0]},
     }
-    chunk = _chunk_task_coords(task_coords, None, 1, 3)
+    chunk = chunk_task_coords(task_coords, None, 1, 3)
     assert chunk["frequency"]["slice"] == slice(11, 13)
     np.testing.assert_array_equal(chunk["frequency"]["data"], [2.0, 3.0])
     assert chunk["other"] is task_coords["other"]
     assert task_coords["frequency"]["slice"] == slice(10, 14)  # input untouched
     # Without a task slice the data_selection offset places the chunk.
-    chunk = _chunk_task_coords(
+    chunk = chunk_task_coords(
         {"frequency": {"data": np.array([1.0, 2.0])}},
         {"ms": {"frequency": slice(7, 9)}},
         0,
@@ -595,11 +623,11 @@ def test_select_processing_set_channel_maps_visibility_channels():
         }
     )
     img_xds = xr.Dataset(coords={"frequency": image_frequencies})
-    frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     np.testing.assert_array_equal(frequency_maps["ms_a"], [0, 0, 1, 1, 2, 2])
     np.testing.assert_array_equal(frequency_maps["ms_b"], [0, 1])
 
-    chan1 = _select_processing_set_channel(ps_xdt, frequency_maps, 1)
+    chan1 = select_processing_set_channel(ps_xdt, frequency_maps, 1)
     assert sorted(chan1) == ["ms_a", "ms_b"]
     np.testing.assert_array_equal(chan1["ms_a"].frequency.values, [1.08e9, 1.12e9])
     np.testing.assert_array_equal(chan1["ms_b"].frequency.values, [1.1e9])
@@ -611,12 +639,12 @@ def test_select_processing_set_channel_maps_visibility_channels():
     chan1["ms_a"].attrs["data_groups"]["residual"] = {}
     assert "residual" not in ps_xdt["ms_a"].attrs["data_groups"]
 
-    chan2 = _select_processing_set_channel(ps_xdt, frequency_maps, 2)
+    chan2 = select_processing_set_channel(ps_xdt, frequency_maps, 2)
     assert sorted(chan2) == ["ms_a"]
     # An image channel no measurement set maps onto selects nothing.
     ps_b_only = _fake_processing_set({"ms_b": np.array([1.0e9, 1.1e9])})
-    maps_b_only = _visibility_to_image_frequency_maps(ps_b_only, img_xds)
-    assert _select_processing_set_channel(ps_b_only, maps_b_only, 2) is None
+    maps_b_only = visibility_to_image_frequency_maps(ps_b_only, img_xds)
+    assert select_processing_set_channel(ps_b_only, maps_b_only, 2) is None
 
 
 def _channel_result(chunk, chan, value=None):
@@ -735,20 +763,20 @@ def test_combine_channel_timing_frames():
 
 
 def test_shift_imaging_dict_channels():
-    imaging_dict = ImagingDict()
-    imaging_dict.add({"iter_done": 3}, time=0, pol=1, chan=0)
+    imaging_dict = {}
+    add_to_imaging_dict(imaging_dict, {"iter_done": 3}, time=0, pol=1, chan=0)
     assert _shift_imaging_dict_channels(imaging_dict, 0) is imaging_dict
     shifted = _shift_imaging_dict_channels(imaging_dict, 4)
-    assert list(shifted.data) == [Key(time=0, pol=1, chan=4)]
-    assert shifted.data[Key(0, 1, 4)]["iter_done"] == [3]
+    assert list(shifted) == [Key(time=0, pol=1, chan=4)]
+    assert shifted[Key(0, 1, 4)]["iter_done"] == [3]
 
 
 def test_imaging_dict_channels_across_spectral_windows():
     """Each spectral window's MSv4 numbers its own channels from 0, so the
     record is placed by the task's image channels, not the data selection."""
-    imaging_dict = ImagingDict()
-    imaging_dict.add({"iter_done": 1}, time=0, pol=0, chan=0)
-    imaging_dict.add({"iter_done": 2}, time=0, pol=0, chan=1)
+    imaging_dict = {}
+    add_to_imaging_dict(imaging_dict, {"iter_done": 1}, time=0, pol=0, chan=0)
+    add_to_imaging_dict(imaging_dict, {"iter_done": 2}, time=0, pol=0, chan=1)
     second_window = {
         "frequency": {"data": [2.0e11, 2.1e11], "slice": slice(3840, 3842)}
     }
@@ -757,7 +785,7 @@ def test_imaging_dict_channels_across_spectral_windows():
     remapped = _remap_imaging_dict_to_global_channels(
         imaging_dict, second_window, data_selection
     )
-    assert [key.chan for key in remapped.data] == [3840, 3841]
+    assert [key.chan for key in remapped] == [3840, 3841]
     # a task without an image slice falls back to the data selection
     no_slice = {"frequency": {"data": [2.0e11, 2.1e11]}}
     assert _image_channel_start(no_slice, {"ms": {"frequency": slice(5, 7)}}) == 5
@@ -823,7 +851,6 @@ def test_single_channel_task_keeps_precomputed_boundaries_for_science(
     fake = _FakeScience([1])
 
     def science(ps_xdt, image, *args, **kwargs):
-        assert "full_image_frequencies" not in image.frequency.attrs
         assert len(image.frequency.attrs["frequency_boundaries"]) == 1
         np.testing.assert_array_equal(
             map_visibility_frequencies_to_image(
@@ -907,7 +934,6 @@ def test_finished_cube_statistics_and_store_omit_mapping_metadata(
     )
 
     internal = {
-        "full_image_frequencies",
         "frequency_boundaries",
         "image_frequency_boundaries",
         "observation_frequency_boundaries",
@@ -917,7 +943,7 @@ def test_finished_cube_statistics_and_store_omit_mapping_metadata(
 
     def science(ps, image, *args, **kwargs):
         assert "frequency_boundaries" in image.frequency.attrs
-        # Simulate legacy and observation-specific context on a science product.
+        # the intervals of the image and of the observations on a science product
         image.frequency.attrs = {
             **image.frequency.attrs,
             **{name: {} for name in internal},

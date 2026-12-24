@@ -3,8 +3,9 @@
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
+    anti_alias_kernel_arguments,
     make_gridding_kernel,
 )
 from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid_size
@@ -21,13 +22,14 @@ FREQUENCY = np.array([1.0e9, 1.1e9])
 N_UV = tuple(int(n) for n in padded_grid_size([24, 24], 1.2))
 
 
-def _gridded(uvw, frequency, kernel):
+def _gridded(uvw, frequency, gcf_xds):
     """Whether the reference uv-sampling gridder grids each sample: its
     normalization when it grids that sample alone."""
-    from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+    from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
         anti_alias_grid_uv_sampling,
     )
 
+    table, support, oversampling, interpolation = anti_alias_kernel_arguments(gcf_xds)
     kept = []
     for sample in uvw:
         grid = np.zeros((1, 1, 1, *N_UV), dtype=np.complex128)
@@ -41,12 +43,12 @@ def _gridded(uvw, frequency, kernel):
             np.zeros(1, dtype=int),
             np.zeros(1, dtype=int),
             np.ones((1, 1, 1, 1)),
-            kernel.table,
+            table,
             np.array(N_UV),
             np.array(CELL),
-            support=kernel.support,
-            oversampling=kernel.oversampling,
-            interpolation=kernel.interpolation_code,
+            support=support,
+            oversampling=oversampling,
+            interpolation=interpolation,
             processing_function_threads=1,
         )
         kept.append(normalization[0, 0, 0] != 0.0)
@@ -73,11 +75,12 @@ def _edge_samples(frequency, support):
 def test_the_coverage_is_the_reference_gridders():
     """Every sample the counts leave out is one the reference gridder skips,
     on random samples and on both sides of the edges of the grid."""
-    kernel = make_gridding_kernel(DEFAULT_GRIDDING_KERNEL_PARAMS, 1.2)
+    gcf_xds = make_gridding_kernel(DEFAULT_GRIDDING_KERNEL_PARAMS, 1.2)
+    support = anti_alias_kernel_arguments(gcf_xds)[1]
     rng = np.random.default_rng(5)
-    limit = uv_grid_limit(CELL, N_UV, kernel.support)[0] * SPEED_OF_LIGHT / FREQUENCY[0]
+    limit = uv_grid_limit(CELL, N_UV, support)[0] * SPEED_OF_LIGHT / FREQUENCY[0]
     uvw = rng.uniform(-1.4 * limit, 1.4 * limit, size=(60, 3))
-    edges = _edge_samples(FREQUENCY[0], kernel.support)
+    edges = _edge_samples(FREQUENCY[0], support)
     uvw = np.concatenate(
         [
             uvw,
@@ -86,7 +89,7 @@ def test_the_coverage_is_the_reference_gridders():
         ]
     )
     for frequency in FREQUENCY:
-        kept = _gridded(uvw, frequency, kernel)
+        kept = _gridded(uvw, frequency, gcf_xds)
         assert 0 < kept.sum() < len(kept)
         counts = uv_grid_coverage(
             uvw[:, None, :],
@@ -94,7 +97,7 @@ def test_the_coverage_is_the_reference_gridders():
             np.full((len(uvw), 1, 1, 2), 0.5),
             CELL,
             N_UV,
-            kernel.support,
+            support,
         )
         assert counts == {
             "n_samples": len(uvw),

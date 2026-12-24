@@ -2,7 +2,7 @@
 // copy: the second prelude, which astroviper._kernels.gpu._runtime.Device.module(..., prelude=("exact_fp.cuh",
 // "dft_phasor.cuh")) puts after cuda/exact_fp.cuh and before a kernel source (CuPy's cache is keyed by the whole text).
 //
-// The reference (gridders/direct_fourier_transform_cpp/src/direct_fourier_transform.cpp, built with -ffp-contract=off,
+// The reference (processing_functions/include/cos_sin_of_turns.hpp, built with -ffp-contract=off,
 // no fast-math, SSE2 only) rounds each of its operations once. Here each operation is one __dmul_rn, __dadd_rn or
 // __dsub_rn, never contracted (_runtime.OPTIONS adds --fmad=false); the bits of a number move only through the
 // prelude's bits_of and of_bits, and |x| is its abs_t, so that the PTX has no abs.f64 or neg.f64 and nothing that

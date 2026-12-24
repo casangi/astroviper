@@ -1,0 +1,56 @@
+"""Conversion of sky directions to the direction cosines ``(l, m)`` of an image."""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Sequence
+
+import numpy as np
+
+
+def skycoord_to_lm_from_wcs(
+    lon_rad: float,
+    lat_rad: float,
+    phase_center: Sequence[float],
+    projection: str,
+) -> tuple[float, float]:
+    """Convert sky longitude/latitude into native direction-cosine coordinates.
+
+    Parameters
+    ----------
+    lon_rad : float
+        Sky longitude in radians.
+    lat_rad : float
+        Sky latitude in radians.
+    phase_center : sequence[float]
+        Reference ``[lon0, lat0]`` in radians.
+    projection : str
+        WCS projection code. Currently only ``"SIN"`` is modeled explicitly;
+        other values warn and reuse the SIN small-field relation.
+
+    Returns
+    -------
+    tuple[float, float]
+        Native ``(l, m)`` coordinates in radians.
+
+    Notes
+    -----
+    The returned coordinates are the standard direction cosines used by radio
+    imaging, relative to the supplied phase center. The current implementation
+    explicitly models the SIN projection and reuses that relation as a fallback
+    for unsupported projection labels while emitting a warning. This keeps the
+    function useful for small-field workflows without silently pretending that an
+    arbitrary projection has exact support.
+    """
+    if projection != "SIN":
+        warnings.warn(
+            f"Projection {projection!r} not directly supported for sky -> "
+            f"l,m conversion; falling back to SIN projection.",
+            stacklevel=2,
+        )
+    lon0, lat0 = float(phase_center[0]), float(phase_center[1])
+    dlon = float(lon_rad) - lon0
+    lat = float(lat_rad)
+    l_val = np.cos(lat) * np.sin(dlon)
+    m_val = np.sin(lat) * np.cos(lat0) - np.cos(lat) * np.sin(lat0) * np.cos(dlon)
+    return float(l_val), float(m_val)

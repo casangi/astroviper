@@ -28,10 +28,10 @@ class FindContinuumSettings(NamedTuple):
     moment_channel_weights: np.ndarray
     n_l: int
     n_m: int
-    cell_l_arcsec: float  # signed (fC 7410-7417)
-    cell_m_arcsec: float
-    beam_major_arcsec: float  # median over channels (fC 7398-7399)
-    beam_minor_arcsec: float
+    cell_l: float  # rad, signed (fC 7410-7417)
+    cell_m: float
+    beam_major: float  # rad, median over channels (fC 7398-7399)
+    beam_minor: float
     max_baseline: float  # m (fC 7430-7433)
     is_time_division_mode: bool  # ALMA rule, for the spectrum and selection steps
     # Telescope rule, for the number of rounds only (fC 1071).
@@ -59,12 +59,13 @@ class FirstRoundRows(NamedTuple):
 
 
 class BeamGeometry(NamedTuple):
-    """The beam, the pixel cells and the longest baseline of a spectral window."""
+    """The beam (rad), the signed pixel cells (rad) and the longest baseline (m) of a
+    spectral window."""
 
-    beam_major_arcsec: float
-    beam_minor_arcsec: float
-    cell_l_arcsec: float
-    cell_m_arcsec: float
+    beam_major: float
+    beam_minor: float
+    cell_l: float
+    cell_m: float
     max_baseline: float
 
 

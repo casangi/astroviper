@@ -1,9 +1,11 @@
 """Unit tests for astroviper.processing_functions.image_analysis.make_auto_mask."""
 
+import importlib
 import math
 
 import numpy as np
 import pytest
+import scipy.fft
 import scipy.signal
 import xarray as xr
 
@@ -13,12 +15,12 @@ from astroviper.processing_functions.image_analysis.make_auto_mask import (
     _grow,
     _location_and_noise,
     _plane_thresholds,
-    _prune,
     _smooth_and_cut,
     make_auto_mask,
+    prune,
 )
-from astroviper.processing_functions.imaging.restore import (
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    elliptical_gaussian_kernel,
 )
 
 PIXEL = 1e-6
@@ -175,10 +177,10 @@ def test_prune_counts_four_connected_pixels():
     mask[5, 5] = mask[6, 6] = True  # 2 regions of 1 pixel, touching at a corner
     expected = np.zeros_like(mask)
     expected[1:3, 1:3] = True
-    np.testing.assert_array_equal(_prune(mask, 2), expected)
-    np.testing.assert_array_equal(_prune(mask, 4), expected)
-    np.testing.assert_array_equal(_prune(mask, 5), np.zeros_like(mask))
-    np.testing.assert_array_equal(_prune(mask, 1), mask)
+    np.testing.assert_array_equal(prune(mask, 2), expected)
+    np.testing.assert_array_equal(prune(mask, 4), expected)
+    np.testing.assert_array_equal(prune(mask, 5), np.zeros_like(mask))
+    np.testing.assert_array_equal(prune(mask, 1), mask)
 
 
 def test_bounding_box():
@@ -202,7 +204,7 @@ def test_smoothing_the_box_of_the_mask_is_smoothing_the_plane(rows, columns):
     mask = np.zeros((N, N), dtype=bool)
     mask[rows, columns] = True
     mask[(rows.start + rows.stop) // 2, columns.start] = False
-    kernel = _elliptical_gaussian_kernel(37, 37, 6.0, 3.0, 0.5, np.float64)
+    kernel = elliptical_gaussian_kernel(37, 37, 6.0, 3.0, 0.5, np.float64)
     plane = scipy.signal.fftconvolve(mask.astype(np.float64), kernel, mode="same")
     np.testing.assert_array_equal(
         _smooth_and_cut(mask, kernel, 0.2), plane > 0.2 * plane.max()
@@ -226,7 +228,7 @@ def test_prune_removes_only_the_pixels_of_a_region():
     mask[3:12, 1] = True  # 9 pixels, the tip (3, 1) inside that box
     expected = np.zeros_like(mask)
     expected[3:12, 1] = True
-    np.testing.assert_array_equal(_prune(mask, 6), expected)
+    np.testing.assert_array_equal(prune(mask, 6), expected)
 
 
 class TestMaskOfOnePlane:
@@ -268,7 +270,7 @@ class TestMaskOfOnePlane:
         plane[48, 48] = 100.0
         xds = image(plane, beam=beam, sidelobe=0.0)
         make_auto_mask(xds, {"min_beam_fraction": 0.0, "cut_threshold": 0.2})
-        kernel = _elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
+        kernel = elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
         np.testing.assert_array_equal(plane_mask(xds), kernel > 0.2)
 
     def test_smooth_factor_scales_the_kernel(self):
@@ -279,7 +281,7 @@ class TestMaskOfOnePlane:
         make_auto_mask(
             xds, {"min_beam_fraction": 0.0, "cut_threshold": 0.2, "smooth_factor": 0.5}
         )
-        kernel = _elliptical_gaussian_kernel(N, N, 6.0, 2.0, 0.6, np.float64)
+        kernel = elliptical_gaussian_kernel(N, N, 6.0, 2.0, 0.6, np.float64)
         np.testing.assert_array_equal(plane_mask(xds), kernel > 0.2)
 
     def test_nothing_above_the_threshold_gives_an_empty_mask(self):
@@ -356,7 +358,7 @@ class TestMaskOfOnePlane:
         plane[48, 48] = -100.0
         xds = image(plane, beam=(12 * PIXEL, 4 * PIXEL, 0.6), sidelobe=0.0)
         make_auto_mask(xds, {"negative_threshold": 4.0, "cut_threshold": 0.2})
-        kernel = _elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
+        kernel = elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
         np.testing.assert_array_equal(plane_mask(xds), kernel > 0.2)
 
     def test_negative_features(self):
@@ -663,3 +665,77 @@ def test_the_beam_may_come_in_any_dimension_order():
     transposed["BEAM"] = transposed.BEAM.transpose("beam_param", "polarization", ...)
     make_auto_mask(transposed, {})
     np.testing.assert_array_equal(transposed.MASK.values, xds.MASK.values)
+
+
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+@pytest.mark.parametrize("size", [64, 182])
+def test_mask_convolution_with_three_workers_stays_within_rounding(size, fft_backend):
+    """The smoothing convolution under scipy.fft.set_workers(3) gives the bits of
+    one worker under "pyfftw" (measured at these sizes) and "numpy" (one thread),
+    and stays within 8 eps of the peak of one worker under "scipy", whose bits may
+    depend on the workers at the padded size of the box of 182 (they do on arm64
+    with scipy 1.18.1)."""
+    module = importlib.import_module(
+        "astroviper.processing_functions.image_analysis.make_auto_mask"
+    )
+    rng = np.random.default_rng(2)
+    kernel = rng.random((37, 37))
+    box = rng.random((size, size)) > 0.7
+    results = []
+    for workers in (1, 3):
+        with scipy.fft.set_workers(workers):
+            results.append(module._convolve(box, kernel, fft_backend))
+    one, three = results
+    if fft_backend != "scipy":
+        np.testing.assert_array_equal(three, one)
+        return
+    bound = 8 * np.finfo(one.dtype).eps * np.abs(one).max()
+    assert np.abs(three - one).max() <= bound
+
+
+def _fft_backends_seen(monkeypatch):
+    """(function, fft_backend) of every call of the FFT module's restore and mask
+    forms, in call order."""
+    from astroviper.processing_functions import fft
+
+    seen = []
+    for name in ("rfft2", "irfft2", "ifft", "irfft", "set_workers"):
+        real = getattr(fft, name)
+
+        def spy(*args, _real=real, _name=name, **kwargs):
+            seen.append((_name, kwargs["fft_backend"]))
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(fft, name, spy)
+    return seen
+
+
+@pytest.mark.parametrize("fft_backend", ["numpy", "pyfftw"])
+def test_the_mask_runs_every_transform_in_its_fft_backend(fft_backend, monkeypatch):
+    """An update with a previous mask and a negative threshold smooths the new, the
+    grown and the negative masks, each in its fft_backend."""
+    plane = noise_plane() + gaussian((40, 60), 50.0) - gaussian((70, 20), 30.0)
+    previous = gaussian((40, 60), 1.0) > 0.5
+    seen = _fft_backends_seen(monkeypatch)
+    make_auto_mask(
+        image(plane, mask=previous),
+        {"negative_threshold": 4.0},
+        fft_backend=fft_backend,
+    )
+    assert [name for name, _ in seen].count("irfft2") == 3
+    assert {name for name, _ in seen} == {"set_workers", "rfft2", "irfft2"}
+    assert {value for _, value in seen} == {fft_backend}
+
+
+@pytest.mark.parametrize("fft_backend", ["SciPy", "pyFFTW"])
+def test_an_unknown_fft_backend_is_refused(fft_backend, monkeypatch):
+    """The check block refuses it before any call of the FFT module; a checked
+    call at the module's first call."""
+    plane = noise_plane() + gaussian((40, 60), 50.0)
+    seen = _fft_backends_seen(monkeypatch)
+    with pytest.raises(ValueError, match="fft_backend"):
+        make_auto_mask(image(plane), {}, fft_backend=fft_backend)
+    assert seen == []
+    with pytest.raises(ValueError, match="fft_backend"):
+        make_auto_mask(image(plane), {}, fft_backend=fft_backend, input_checked=True)
+    assert seen == [("set_workers", fft_backend)]

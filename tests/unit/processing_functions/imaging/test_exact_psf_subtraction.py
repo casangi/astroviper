@@ -8,7 +8,8 @@ uv grid for imaging weights equal in every correlation) and on the 48 x 48
 imaging cycle loop of ``test_max_cycles_auto``: the default is
 unchanged, the option gives to the bit what the image-sized kernel gives on a
 2n image holding the residual, with a 2n PSF made independently, and the 2n
-PSF is freed before the restore.
+PSF is freed before the restore. The cube imager's setup without cycle
+controls makes no 2n PSF.
 """
 
 import importlib
@@ -28,7 +29,7 @@ from tests.unit.processing_functions.imaging.test_max_cycles_auto import (
 )
 
 try:
-    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import hogbom
 
     HOGBOM_AVAILABLE = True
 except ImportError:  # pragma: no cover
@@ -68,9 +69,10 @@ def _run(controls, single_precision_image=False, deconvolver="hogbom", **kwargs)
         image_cube_single_field,
     )
 
-    return image_cube_single_field(
+    img_xds = _empty_image(IMAGE_PARAMS["image_size"][0])
+    timing_df, imaging_dict = image_cube_single_field(
         _processing_set(),
-        _empty_image(IMAGE_PARAMS["image_size"][0]),
+        img_xds,
         IMAGE_PARAMS,
         {"weighting": "natural"},
         {**CONTROLS, **controls},
@@ -78,16 +80,18 @@ def _run(controls, single_precision_image=False, deconvolver="hogbom", **kwargs)
         deconvolver=deconvolver,
         single_precision_image=single_precision_image,
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
         image_data_variables_keep=["sky_residual", "sky_model"],
         **kwargs,
     )
+    return img_xds, timing_df, imaging_dict
 
 
 def _untimed(record):
     """The record without the wall times of its cycles."""
     return {
         key: {f: v for f, v in fields.items() if f not in CYCLE_TIMING_FIELDS}
-        for key, fields in record.data.items()
+        for key, fields in record.items()
     }
 
 
@@ -118,24 +122,26 @@ def _same(a, b, extra=()):
 def test_the_psf_of_twice_the_image_size(
     monkeypatch, n, single_precision_image, imaging_weights_params
 ):
-    import astroviper.processing_functions.imaging.make_point_spread_function as mpsf
-    from astroviper.processing_functions.imaging.calculate_imaging_weights import (
-        calculate_imaging_weights,
-    )
-    from astroviper.processing_functions.imaging.residual_update import (
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
+        calculate_imaging_weights,
     )
 
     image_params = {**IMAGE_PARAMS, "image_size": [n, n]}
     ps_xdt = _processing_set()
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(n)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(n),
+        img_xds,
         image_params,
         imaging_weights_params,
         processing_set_data_group_name="base",
         single_precision_image=single_precision_image,
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
     )
     weights = ps_xdt["ms_0"]["WEIGHT_IMAGING"].values.copy()
     before = img_xds.copy(deep=True)
@@ -170,11 +176,11 @@ def test_the_psf_of_twice_the_image_size(
     # the PSF maker on a 2n image of the correlation basis gives the same bits
     reference = _empty_image(2 * n)
     reference.attrs["type"] = "image_dataset"
-    reference = reference.xr_img.add_data_group(
+    reference.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
-    reference, _ = original(
+    original(
         ps_xdt,
         reference,
         {**image_params, "image_size": [2 * n, 2 * n]},
@@ -229,20 +235,22 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
     included, give one uv grid, whose PSF is copied to the other correlation;
     unequal weights a grid per correlation. Both give the bits of the PSF
     maker on a 2n image of both correlations."""
-    import astroviper.processing_functions.imaging.make_point_spread_function as mpsf
-    from astroviper.processing_functions.imaging.residual_update import (
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
     )
 
     n = IMAGE_PARAMS["image_size"][0]
     ps_xdt = _processing_set()
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(n)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(n),
+        img_xds,
         IMAGE_PARAMS,
         {"weighting": "natural"},
         processing_set_data_group_name="base",
         fft_backend="scipy",
+        primary_beam_params={"telescope": "alma"},
     )
     weights = ps_xdt["ms_0"]["WEIGHT_IMAGING"].values
     if weights_changed == "flagged":
@@ -273,11 +281,11 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
     assert psf.flags.c_contiguous
     reference = _empty_image(2 * n)
     reference.attrs["type"] = "image_dataset"
-    reference = reference.xr_img.add_data_group(
+    reference.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
-    reference, _ = mpsf.make_point_spread_function_single_field(
+    mpsf.make_point_spread_function_single_field(
         ps_xdt,
         reference,
         {**IMAGE_PARAMS, "image_size": [2 * n, 2 * n]},
@@ -318,7 +326,7 @@ def test_equals_the_image_sized_kernel_on_an_embedded_image(
         deconvolver=deconvolver,
     )
 
-    import astroviper.processing_functions.imaging.make_point_spread_function as mpsf
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
 
     made = []
     original_psf = mpsf.make_point_spread_function_single_field
@@ -339,13 +347,11 @@ def test_equals_the_image_sized_kernel_on_an_embedded_image(
             do_sky_coords=False,
         )
         psf_xds.attrs["type"] = "image_dataset"
-        psf_xds = psf_xds.xr_img.add_data_group(
+        psf_xds.xr_img.add_data_group(
             new_data_group_name="residual",
             new_data_group={"description": "test", "date": "2026"},
         )
-        psf_xds, _ = original_psf(
-            ps_xdt, psf_xds, {**image_params, "image_size": size}, **kwargs
-        )
+        original_psf(ps_xdt, psf_xds, {**image_params, "image_size": size}, **kwargs)
         made.append(psf_xds["POINT_SPREAD_FUNCTION"].values)
         return out
 
@@ -402,13 +408,13 @@ def test_equals_the_image_sized_kernel_on_an_embedded_image(
 
 def test_asp_is_refused_before_any_imaging(monkeypatch):
     pf = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_cube_single_field"
+        "astroviper.processing_functions.imaging.imaging_cycle"
     )
 
     def no_imaging(*args, **kwargs):
         raise AssertionError("imaging started")
 
-    monkeypatch.setattr(pf, "imaging_preparation_single_field", no_imaging)
+    monkeypatch.setattr(pf, "imaging_cycle", no_imaging)
     with pytest.raises(ValueError, match="exact_psf_subtraction is supported"):
         _run({"exact_psf_subtraction": True}, deconvolver="asp")
     with pytest.raises(TypeError, match="exact_psf_subtraction must be a bool"):
@@ -421,7 +427,7 @@ def test_asp_is_refused_before_any_imaging(monkeypatch):
 def test_the_psf_is_made_once_when_a_model_update_can_use_it(
     monkeypatch, option, max_iter, made
 ):
-    import astroviper.processing_functions.imaging.make_point_spread_function as mpsf
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
 
     calls = []
     original = mpsf.make_subtraction_point_spread_function_single_field
@@ -442,12 +448,58 @@ def test_the_psf_is_made_once_when_a_model_update_can_use_it(
     assert (img_xds.sizes["l"], img_xds.sizes["m"]) == (n, n)
 
 
+def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
+    """With ``cycle_control_params`` ``None`` (the PSF node task's setup) the
+    cube imager's setup is ``imaging_setup_single_field`` alone."""
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        imaging_setup_single_field,
+    )
+
+    def no_psf(*args, **kwargs):
+        raise AssertionError("the PSF of twice the image size was made")
+
+    monkeypatch.setattr(
+        mpsf, "make_subtraction_point_spread_function_single_field", no_psf
+    )
+    n = IMAGE_PARAMS["image_size"][0]
+    options = {
+        "processing_set_data_group_name": "base",
+        "fft_backend": "scipy",
+        "primary_beam_params": {"telescope": "alma"},
+    }
+    img_xds = _empty_image(n)
+    timing, setup_deconvolve_params = ImagerCubeSingleField.imaging_setup(
+        _processing_set(),
+        img_xds,
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        None,
+        **options,
+    )
+    expected = _empty_image(n)
+    expected_timing = imaging_setup_single_field(
+        _processing_set(),
+        expected,
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        **options,
+    )
+    assert setup_deconvolve_params == {}
+    assert list(timing.columns) == list(expected_timing.columns)
+    # equals, not identical: the data groups' dates are the times of the calls
+    assert img_xds.equals(expected)
+
+
 def test_the_psf_is_freed_before_the_restore(monkeypatch):
     import gc
     import weakref
 
-    import astroviper.processing_functions.imaging.finalize_image as finalization
-    import astroviper.processing_functions.imaging.make_point_spread_function as mpsf
+    import astroviper.processing_functions.imaging.imaging_conclude.finalize_image as finalization
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
 
     made, alive = [], []
     original_make = mpsf.make_subtraction_point_spread_function_single_field

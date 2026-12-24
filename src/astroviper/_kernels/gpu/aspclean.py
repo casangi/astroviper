@@ -2,7 +2,7 @@
 GPU Asp (Coral) model update, ``kernels="asp=gpu"``: the Hogbom-mode
 iterations of the fast Asp model update (``asp=fast``) and, by its placement
 table, FFT passes of the model update (stage 2, below) run on the GPU, bit
-for bit the reference (``deconvolvers.aspclean``).
+for bit the reference (``model_update.deconvolvers.aspclean``).
 
 The contract. ``clean`` and ``clean_cube`` take the reference's arguments,
 with its defaults, checks and exceptions (type and message), and give its

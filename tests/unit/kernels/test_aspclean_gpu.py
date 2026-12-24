@@ -145,9 +145,10 @@ TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.p
 #: L6b, which brought the params rework's and main's changes to them; then the
 #: package's import of its extension by module path, so that a build without
 #: it skips its tests; then #499's AArch64 floating-point state, b5084819;
-#: then #499's macOS and packaging changes to the build files, 1500efaf).
+#: then #499's macOS and packaging changes to the build files, 1500efaf;
+#: then the cube driver's workers on run_threads, e627a735).
 #: Its device-only files (the tool's DEVICE_ONLY) are listed, not compared.
-BASE = "1500efaf"
+BASE = "e627a735"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
@@ -1698,7 +1699,7 @@ def _scene(n, mask, max_iter, seed=0, dtype=np.float64, threshold=1e-7):
     return inputs, 2.0 * _peak(dirty, m)
 
 
-#: Production's options (deconvolution.asp_clean: residual components, scale
+#: Production's options (deconvolve.asp_clean: residual components, scale
 #: significance, positive only, significance gain 0.3, divergence (1, 1.3,
 #: inf)) with the components and residual fits returned.
 PRODUCTION = fast_suite.CORAL | {"record_components": True}

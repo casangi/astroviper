@@ -55,7 +55,7 @@ def test_existing_destination_precedes_input_io(
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_work)
     monkeypatch.setattr(
-        "astroviper.utils.measurement_set_v2.is_measurement_set_v2", forbidden_work
+        "astroviper.utils.io.measurement_set_v2.is_measurement_set_v2", forbidden_work
     )
     monkeypatch.setattr(
         "astroviper.node_tasks.imaging.config_check.preflight_imaging_inputs",
@@ -86,7 +86,7 @@ def test_overwrite_allows_input_stage_without_early_deletion(
         raise ReachedInput
 
     monkeypatch.setattr(
-        "astroviper.utils.measurement_set_v2.is_measurement_set_v2", stop_at_input
+        "astroviper.utils.io.measurement_set_v2.is_measurement_set_v2", stop_at_input
     )
     with pytest.raises(ReachedInput):
         driver(str(tmp_path / "input.ps.zarr"), str(path), overwrite=True, **config)

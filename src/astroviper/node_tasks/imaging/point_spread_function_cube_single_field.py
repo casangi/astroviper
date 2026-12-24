@@ -1,7 +1,11 @@
+from astroviper.node_tasks.imaging.task_input import (
+    load_task_visibilities,
+    make_task_image,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # Image variables the node task writes when the distributed application gives
-# an image store (keys of the io registry, ``astroviper.utils.io``).
+# an image store (keys of the io registry, ``astroviper.utils.io.image_store``).
 POINT_SPREAD_FUNCTION_IMAGE_VARIABLES = [
     "point_spread_function",
     "beam_fit_params_point_spread_function",
@@ -20,7 +24,7 @@ def point_spread_function_cube_single_field(
     instrument_polarization_basis="linear",
     single_precision_image=True,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     psf_fitting_method="astroviper",
     gridding_kernel_params=None,
     primary_beam_params=None,
@@ -33,16 +37,18 @@ def point_spread_function_cube_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked=False,
+    gridder="anti_alias",
 ):
     """Make the point spread function of one frequency chunk of a single-field
     cube, with its beam fit and the weight statistics of every channel.
 
     Thin node task: loads this chunk's weights, flags and uvw (``VISIBILITY``
     is never read when ``load_correlated_data`` is false), then, **once
-    per frequency channel**, runs
-    :func:`~astroviper.processing_functions.imaging.residual_update.imaging_setup_single_field`
-    (imaging weights, point spread function, primary beam, Stokes basis and
-    Gaussian beam fit, exactly as the imager's setup) followed by
+    per frequency channel**, runs the cube imager's setup,
+    :meth:`~astroviper.processing_functions.imaging.imager_cube_single_field.ImagerCubeSingleField.imaging_setup`,
+    with ``cycle_control_params`` ``None`` (imaging weights, point spread
+    function, primary beam, Stokes basis and Gaussian beam fit, exactly as the
+    imager's setup, without the PSF of twice the image size) followed by
     :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`
     on the same weights. Each call receives the visibility channels that map
     onto that image channel, as in
@@ -70,7 +76,7 @@ def point_spread_function_cube_single_field(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -103,10 +109,23 @@ def point_spread_function_cube_single_field(
         precision. If ``False`` the image-domain arrays are double precision.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     psf_fitting_method : str, optional
         Beam-fit algorithm for the PSF: ``"astroviper"`` (default) or
         ``"casa"``, the C++ port of CASA's ``StokesImageUtil::FitGaussianPSF``
@@ -146,56 +165,47 @@ def point_spread_function_cube_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
-        mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
-        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        mask and the primary beam correction. ``None`` is the textbook obscured
+        Airy disk of the antennas of the data, without a cut: their dish and
+        blockage diameters are looked up with
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+        ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+        these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+        1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
-        1 GHz, past the 5 percent power level its polynomials were fitted
-        to), ``effective_dish_diameter`` and
-        ``blockage_diameter`` (metres; refused for ``"vla"``) and
-        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
-        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
-        given with a telescope override that telescope's values;
-        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
-        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
         or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
         ``beam_models`` (``"vla"`` is
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
-        Zernike aperture models and Jones images are not supported: they are
-        not azimuthally symmetric and depend on the parallactic angle.
+        Aperture (Zernike) models are not supported: they are not azimuthally
+        symmetric and turn on the sky with the parallactic angle.
     load_correlated_data : bool, optional
         If false, the data group's correlated data are not read. Default
         ``True``.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -240,6 +250,26 @@ def point_spread_function_cube_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
@@ -256,32 +286,33 @@ def point_spread_function_cube_single_field(
           :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`.
     """
     if not input_checked:
+        # The node checks its workflow and I/O settings; the imaging settings
+        # are checked by the imager's imaging_setup, which it hands
+        # input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
-            check_config,
+            check_driver_workflow,
         )
 
-        check_config(locals(), mode=CUBE_SINGLE_FIELD)
+        check_driver_workflow(locals(), mode=CUBE_SINGLE_FIELD)
 
     import time
 
     import pandas as pd
     import toolviper.utils.logger as logger
     import xarray as xr
-    from xradio.image import make_empty_sky_image
 
     from astroviper.node_tasks.imaging.image_cube_single_field import (
-        _chunk_task_coords,
-        _select_image_channel,
-        _select_processing_set_channel,
-        _visibility_to_image_frequency_maps,
-        _whole_processing_set_channel,
+        chunk_task_coords,
+        select_image_channel,
+        select_processing_set_channel,
+        visibility_to_image_frequency_maps,
+        whole_processing_set_channel,
     )
-    from astroviper.processing_functions.imaging.residual_update import (
-        imaging_setup_single_field,
-    )
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
+    from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
     from astroviper.processing_functions.imaging.weight_statistics import (
         calculate_weight_statistics_single_field,
@@ -290,87 +321,57 @@ def point_spread_function_cube_single_field(
 
     task_start = time.time()
 
-    # The empty per-chunk image is in the correlation (instrument) basis the
-    # gridder works in; the setup transforms it to the Stokes planes requested.
+    # The image is in the correlation (instrument) basis the gridder works in; the
+    # setup transforms it to the Stokes planes requested.
     start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlations_for_stokes(
-            image_params["polarization_coords"], instrument_polarization_basis
-        ),
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        task_frequency_boundaries,
-    )
-
-    img_xds.frequency.attrs["frequency_boundaries"] = task_frequency_boundaries(
-        task_coords, image_params
-    )
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     T_make_empty_image = time.time() - start
 
     start = time.time()
-    if input_data is not None:
-        ps_xdt = input_data
-    else:
-        from astroviper.utils.node_task_io import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=img_xds.frequency.attrs["frequency_boundaries"],
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=load_correlated_data,
-            processing_function_threads=processing_function_threads,
-        )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    ps_xdt = attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=load_correlated_data,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
 
     n_chan = img_xds.sizes["frequency"]
-    frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     psf_channels = []
     statistics_channels = []
     timing_frames = []
     T_weight_statistics = 0.0
+    imager = IMAGERS[imager_name(CUBE_SINGLE_FIELD)]
     for chan_index in range(n_chan):
-        ps_chan = _select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
+        ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
         use_whole_chunk = ps_chan is None
         if use_whole_chunk:
             logger.debug(
                 f"Image channel {chan_index} of task {task_id} has no visibility "
                 "channels; making its point spread function from the full chunk."
             )
-            ps_chan = _whole_processing_set_channel(ps_xdt)
-        img_chan = _select_image_channel(img_xds, chan_index)
+            ps_chan = whole_processing_set_channel(ps_xdt)
+        img_chan = select_image_channel(img_xds, chan_index)
         if use_whole_chunk:
             # Match cube imaging's existing empty-channel fallback: it grids
             # the whole chunk, including channels owned by other image planes.
             img_chan.frequency.attrs = dict(img_chan.frequency.attrs)
-            img_chan.frequency.attrs.pop("full_image_frequencies", None)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
 
-        img_chan, timing_chan = imaging_setup_single_field(
+        timing_chan, _ = imager.imaging_setup(
             ps_chan,
             img_chan,
             image_params,
             imaging_weights_params,
+            cycle_control_params=None,
             processing_set_data_group_name=processing_set_data_group_name,
             single_precision_image=single_precision_image,
             processing_function_threads=processing_function_threads,
@@ -380,7 +381,8 @@ def point_spread_function_cube_single_field(
             gridding_kernel_params=gridding_kernel_params,
             primary_beam_params=primary_beam_params,
             kernels=kernels,
-            input_checked=True,
+            input_checked=input_checked or chan_index > 0,
+            gridder=gridder,
         )
         timing_frames.append(timing_chan)
 
@@ -435,13 +437,13 @@ def point_spread_function_cube_single_field(
 
     start = time.time()
     if image_store is not None:
-        from astroviper.utils.io import write_result_chunk
+        from astroviper.utils.io.image_store import write_result_chunk
 
         write_result_chunk(
             io_engine,
             image_store,
             POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
-            _chunk_task_coords(task_coords, data_selection, 0, n_chan),
+            chunk_task_coords(task_coords, data_selection, 0, n_chan),
             psf_xds,
             output_image_format=output_image_format,
         )

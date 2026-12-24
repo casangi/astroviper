@@ -166,7 +166,6 @@ def _reference_merge(partials, other):
                 mine[key] += theirs[key]
             mine["min"] = min(mine["min"], theirs["min"])
             mine["max"] = max(mine["max"], theirs["max"])
-    return partials
 
 
 @pytest.fixture
@@ -448,13 +447,14 @@ class TestFindContinuumMoments:
         parts = [range(0, 7), range(7, 7), range(7, 24)]
         mine = [self._moments(moments, cube, masks, part) for part in parts]
         reference = [self._reference(moments, cube, masks, part) for part in parts]
-        merged = mine[0].merge(None).merge(mine[1]).merge(mine[2])
-        assert merged is mine[0]
-        reference[0].merge(reference[1]).merge(reference[2])
-        self._assert_equal(moments, merged, reference[0])
+        for other in (None, mine[1], mine[2]):
+            mine[0].merge(other)
+        reference[0].merge(reference[1])
+        reference[0].merge(reference[2])
+        self._assert_equal(moments, mine[0], reference[0])
         late = self._moments(moments, cube, masks, parts[2])
         empty = FindContinuumMoments(moments, np.ones(24), cube.shape[1:])
-        assert empty.merge(late) is empty
+        empty.merge(late)
         expected = self._reference(moments, cube, masks, parts[2])
         self._assert_equal(moments, empty, expected)
 
@@ -495,11 +495,10 @@ class TestCubeReductions:
                 images,
                 np.arange(N_CHANNELS)[chunk],
             )
-            partials = (
-                part
-                if partials is None
-                else merge_find_continuum_reductions(partials, part)
-            )
+            if partials is None:
+                partials = part
+            else:
+                merge_find_continuum_reductions(partials, part)
         return finalize_find_continuum_reductions(partials, requests)
 
     def test_chunks_merge_to_the_whole_cube(self, requests_all_kinds, small_image):

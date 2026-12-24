@@ -2,38 +2,35 @@
 
 
 def drop_auto_correlations(ms_xdt):
-    """Drop auto-correlation baselines from a measurement set in place.
+    """Drop the auto-correlation baselines from a measurement set.
 
-    ``where(mask, drop=True)`` indexes ``baseline_id`` with an integer array,
-    which leaves the (numpy-backed) data variables as transposed,
-    non-C-contiguous views.  Downstream C++ kernels (e.g. the degridder in
-    :func:`~astroviper.processing_functions.imaging.get_visibility_grid.get_visibility_grid_single_field`,
-    reused across imaging cycles) require C-contiguous input, so C-order is
-    restored before storing the dataset back.
-
-    Idempotent: re-running on already-masked data keeps every baseline and is a
-    TRUE no-op -- it returns before touching the dataset. This matters for
-    memory, not just speed: ``where(..., drop=True)`` fancy-indexes EVERY data
-    variable into a fresh array, so on a multi-cycle run (which calls this once
-    per residual update) the old spelling copied the entire measurement set --
-    observed + model + residual visibilities, weights, uvw -- every cycle,
-    transiently doubling the measurement set's residency (part of the
-    2026-08-16 multi-cycle OOM).
+    The kept samples of each variable are copied once, into a C-contiguous array
+    of the same dtype. A measurement set without auto-correlations is not
+    touched, as the residual update calls this function in every imaging cycle.
 
     Parameters
     ----------
     ms_xdt : xarray.DataTree
-        Measurement-set node whose ``.dataset`` is filtered in place.
+        Measurement set. Changed in place: its dataset is replaced by one without
+        the auto-correlations.
     """
     import numpy as np
+    import xarray as xr
 
-    # Keep only cross-correlations (antenna1 != antenna2).
-    mask = ms_xdt["baseline_antenna1_name"] != ms_xdt["baseline_antenna2_name"]
-    if bool(mask.values.all()):
-        return  # nothing to drop (already masked, or no auto-correlations)
-    masked_ds = ms_xdt.dataset.where(mask, drop=True)
-    for var_name, var in masked_ds.data_vars.items():
-        data = var.data
-        if isinstance(data, np.ndarray) and not data.flags["C_CONTIGUOUS"]:
-            masked_ds[var_name].data = np.ascontiguousarray(data)
-    ms_xdt.dataset = masked_ds
+    cross = (
+        ms_xdt["baseline_antenna1_name"].values
+        != ms_xdt["baseline_antenna2_name"].values
+    )
+    if cross.all():
+        return  # already dropped, or no auto-correlations
+    kept = np.flatnonzero(cross)
+    dataset = ms_xdt.dataset
+    selected = dataset.drop_vars(dataset.data_vars).isel(baseline_id=kept)
+    for name, variable in dataset.data_vars.items():
+        if "baseline_id" in variable.dims:
+            # C-contiguous, which indexing along an inner axis does not give
+            axis = variable.get_axis_num("baseline_id")
+            values = np.take(variable.values, kept, axis=axis)
+            variable = xr.Variable(variable.dims, values, variable.attrs)
+        selected[name] = variable
+    ms_xdt.dataset = selected

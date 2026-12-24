@@ -4,15 +4,23 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    _convert_mvc_cubes_to_taylor_normal_equations,
-    accumulate_continuum_model,
-    finalize_mvc_taylor_normal_equations,
-    form_residual_grid_from_cache,
-    make_mvc_taylor_normal_equation_contributions,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
 )
-from tests.utils.continuum_images import make_continuum_image
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
+)
+from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+    form_residual_grid_from_cache,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
+)
+from tests.utils.continuum_images import (
+    convert_mvc_cubes_to_taylor_normal_equations,
+    make_continuum_image,
+)
 
 
 def test_processing_imaging_exports_only_bound_public_names():
@@ -54,7 +62,7 @@ def test_mvc_moments_preserve_independent_time_and_polarization_planes(
     dtype, n_taylor_terms
 ):
     inputs = _mvc_inputs(dtype)
-    residual, psf, beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    residual, psf, beam = convert_mvc_cubes_to_taylor_normal_equations(
         *inputs, n_taylor_terms=n_taylor_terms, reference_frequency=100.0
     )
     # Independent scalar sums, deliberately avoiding xarray's reduction/alignment.
@@ -100,10 +108,10 @@ def test_mvc_ignores_invalid_channel_weights_but_rejects_empty_planes(bad_weight
     inputs = list(_mvc_inputs())
     for weights in inputs[3:]:
         weights.values[:, 0, :] = bad_weight
-    actual = _convert_mvc_cubes_to_taylor_normal_equations(
+    actual = convert_mvc_cubes_to_taylor_normal_equations(
         *inputs, n_taylor_terms=2, reference_frequency=100.0
     )
-    expected = _convert_mvc_cubes_to_taylor_normal_equations(
+    expected = convert_mvc_cubes_to_taylor_normal_equations(
         *(array.isel(frequency=slice(1, None)) for array in inputs),
         n_taylor_terms=2,
         reference_frequency=100.0,
@@ -112,7 +120,7 @@ def test_mvc_ignores_invalid_channel_weights_but_rejects_empty_planes(bad_weight
         xr.testing.assert_allclose(left, right)
     inputs[3].values[1, :, 1] = bad_weight
     with pytest.raises(ValueError, match="residual normalization.*empty"):
-        _convert_mvc_cubes_to_taylor_normal_equations(
+        convert_mvc_cubes_to_taylor_normal_equations(
             *inputs, n_taylor_terms=2, reference_frequency=100.0
         )
 
@@ -121,7 +129,7 @@ def test_mvc_rejects_empty_psf_plane_independently_of_residual_weights():
     inputs = list(_mvc_inputs())
     inputs[4].values[0, :, 1] = 0
     with pytest.raises(ValueError, match="PSF normalization.*empty"):
-        _convert_mvc_cubes_to_taylor_normal_equations(
+        convert_mvc_cubes_to_taylor_normal_equations(
             *inputs, n_taylor_terms=2, reference_frequency=100.0
         )
 
@@ -155,9 +163,22 @@ def test_mvc_rejects_misaligned_channel_coordinates(index):
         )
 
 
+@pytest.mark.parametrize("approximation", ["local_beam_moments", "channel_psf"])
+def test_mvc_taylor_images_have_the_axis_order_of_an_image(approximation):
+    """``l`` and ``m`` last: the functions that follow work on lines of pixels."""
+    residual, psf, _ = convert_mvc_cubes_to_taylor_normal_equations(
+        *_mvc_inputs(),
+        n_taylor_terms=2,
+        reference_frequency=100.0,
+        mvc_model_update_approximation=approximation,
+    )
+    assert residual.dims == ("time", "taylor_term", "polarization", "l", "m")
+    assert psf.dims == ("time", "psf_taylor_order", "polarization", "l", "m")
+
+
 def test_mvc_later_residual_update_reuses_effective_beam_without_psf():
     inputs = _mvc_inputs()
-    expected, _, beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    expected, _, beam = convert_mvc_cubes_to_taylor_normal_equations(
         *inputs, n_taylor_terms=2, reference_frequency=100.0
     )
     contribution = make_mvc_taylor_normal_equation_contributions(
@@ -196,15 +217,14 @@ def _grid(axis, value):
 @pytest.mark.parametrize("axis", ["frequency", "taylor_term"])
 def test_cached_residual_owns_arrays_and_nested_metadata(axis):
     observed, model = _grid(axis, 4 + 3j), _grid(axis, 1 + 2j)
-    residual = form_residual_grid_from_cache(observed, model)
-    np.testing.assert_array_equal(residual.GRID, 3 + 1j)
-    residual.GRID.values[:] = 100
-    residual.SUM.values[:] = 100
-    residual.attrs["data_groups"]["residual"]["visibility"] = "OTHER"
+    assert form_residual_grid_from_cache(observed, model) is None
+    np.testing.assert_array_equal(model.GRID, 3 + 1j)
+    model.GRID.values[:] = 100
+    model.SUM.values[:] = 100
+    model.attrs["data_groups"]["residual"]["visibility"] = "OTHER"
     np.testing.assert_array_equal(observed.GRID, 4 + 3j)
-    np.testing.assert_array_equal(model.GRID, 1 + 2j)
     np.testing.assert_array_equal(observed.SUM, [2, 3])
-    assert model.attrs["data_groups"]["residual"]["visibility"] == "GRID"
+    assert observed.attrs["data_groups"]["residual"]["visibility"] == "GRID"
 
 
 @pytest.mark.parametrize("axis", ["frequency", "taylor_term"])
@@ -232,9 +252,8 @@ def test_cached_residual_rejects_incompatible_cache(axis, fault):
         form_residual_grid_from_cache(observed, model)
 
 
-@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("fault", ["missing_model", "dimensions", "shape"])
-def test_model_accumulation_rejects_incompatible_state(continuum_mode, fault):
+def test_model_accumulation_rejects_incompatible_state(fault):
     previous = xr.Dataset({"SKY_MODEL": (("taylor_term", "l"), np.ones((2, 2)))})
     increment = previous.copy(deep=True)
     if fault == "missing_model":
@@ -244,7 +263,7 @@ def test_model_accumulation_rejects_incompatible_state(continuum_mode, fault):
     else:
         increment = increment.isel(l=slice(0, 1))
     with pytest.raises(KeyError if fault == "missing_model" else ValueError):
-        accumulate_continuum_model(increment, previous, continuum_mode=continuum_mode)
+        accumulate_continuum_model(increment, previous)
 
 
 @pytest.mark.parametrize(
@@ -285,16 +304,19 @@ def test_pb_correction_rejects_invalid_final_products(fault):
 
 def test_restoration_accepts_inclusive_primary_beam_limit():
     image = make_continuum_image(continuum_mode="mvc")
-    result, _ = restore_continuum_image(
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in image
+    restore_continuum_image(
         image, restoration_output="both", primary_beam_limit=1.0, continuum_mode="mvc"
     )
-    assert result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.dims == result.SKY_MODEL.dims
-    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in image
+    assert image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.dims == image.SKY_MODEL.dims
+    # The fixture's beam is 0.5 everywhere, below the requested cutoff.
+    assert image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isnull().all()
+    assert np.isfinite(image.SKY_RESTORED).all()
 
 
 @pytest.mark.parametrize("deconvolver", ["MTMFS", "unknown", None])
 def test_restoration_rejects_algorithm_before_accessing_products(deconvolver):
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         restore_continuum_image,
     )
 

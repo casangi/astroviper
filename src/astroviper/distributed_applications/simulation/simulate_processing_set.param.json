@@ -29,6 +29,7 @@
         "beam_params": { "type": ["dict"], "nullable": true },
         "field_name": { "type": ["list", "str", "ndarray"], "nullable": true },
         "pointing_ra_dec": { "type": ["ndarray", "list"], "nullable": true },
+        "parallactic_angle_site": { "type": ["str"], "allowed": ["antenna", "array"], "nullable": true },
         "uvw_params": { "type": ["dict"], "nullable": true },
         "noise_params": { "type": ["dict"], "nullable": true },
         "direction_frame": { "type": ["str"], "allowed": ["icrs", "fk5"] },
@@ -45,6 +46,7 @@
         "thread_info": { "type": ["dict"], "nullable": true },
         "check_schema": { "type": "boolean" },
         "monitor_resources_seconds": { "type": ["int", "float"], "nullable": true, "min": 0 },
-        "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] }
+        "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
+        "fft_backend": { "type": ["str"], "allowed": ["numpy", "pyfftw", "scipy"] }
     }
 }

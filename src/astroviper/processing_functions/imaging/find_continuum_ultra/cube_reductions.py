@@ -237,28 +237,26 @@ def accumulate_moments(
             np.maximum(target, values, out=target, where=selected)
 
 
-def merge_moment_partials(left: dict | None, right: dict | None) -> dict | None:
+def merge_moment_partials(left: dict, right: dict | None) -> None:
     """Merge the moment partials of disjoint channels: ``left += right`` and
     the maximum of both, in ``left``.
 
     Parameters
     ----------
-    left, right : dict or None
-        Moment partials; ``None`` (no channel) is the identity.
+    left : dict
+        Moment partials; changed in place: they become the merged partials.
+    right : dict or None
+        Moment partials of the other channels; ``None`` (no channel) is the
+        identity.
 
     Returns
     -------
-    dict or None
-        ``left`` holding the merged partials, or the other one if either is
-        ``None``.
+    None
     """
-    if left is None:
-        return right
     if right is None:
-        return left
+        return
     np.add(left["integrated"], right["integrated"], out=left["integrated"])
     np.maximum(left["maximum"], right["maximum"], out=left["maximum"])
-    return left
 
 
 def merge_moment_partials_in_tree_order(partials: Iterable) -> dict | None:
@@ -285,7 +283,11 @@ def merge_moment_partials_in_tree_order(partials: Iterable) -> dict | None:
 
     def merge_top():
         size, right = stack.pop()
-        stack[-1] = [stack[-1][0] + size, merge_moment_partials(stack[-1][1], right)]
+        stack[-1][0] += size
+        if stack[-1][1] is None:
+            stack[-1][1] = right
+        else:
+            merge_moment_partials(stack[-1][1], right)
 
     for partial in partials:
         stack.append([1, partial])

@@ -60,14 +60,15 @@ from tests.unit.kernels.conftest import OPTIONS
 
 #: The reference extension modules, relative to the ``astroviper`` package.
 REFERENCE_MODULES = [
+    "processing_functions/antenna_beams/beam_model_cpp/_beam_model_ext",
     "processing_functions/image_analysis/psf_gaussian_fit_cpp/_psf_gaussian_fit_ext",
-    "processing_functions/imaging/deconvolvers/aspclean/_aspclean_ext",
-    "processing_functions/imaging/deconvolvers/hogbom/_hogbom_ext",
-    "processing_functions/imaging/deconvolvers/mtmfs/_mtmfs_ext",
-    "processing_functions/imaging/gridders/anti_alias_grid_cpp/_anti_alias_grid_ext",
-    "processing_functions/imaging/gridders/direct_fourier_transform_cpp/"
+    "processing_functions/imaging/model_update/deconvolvers/aspclean/_aspclean_ext",
+    "processing_functions/imaging/model_update/deconvolvers/hogbom/_hogbom_ext",
+    "processing_functions/imaging/model_update/deconvolvers/mtmfs/_mtmfs_ext",
+    "processing_functions/imaging/gridders/anti_alias/anti_alias_grid_cpp/_anti_alias_grid_ext",
+    "processing_functions/imaging/gridders/direct_fourier_transform/direct_fourier_transform_cpp/"
     "_direct_fourier_transform_ext",
-    "processing_functions/imaging/imaging_weighting/grid_imaging_weights_cpp/"
+    "processing_functions/imaging/imaging_setup/imaging_weighting/grid_imaging_weights_cpp/"
     "_grid_imaging_weights_ext",
     "processing_functions/simulation/visibility_kernel_cpp/_visibility_kernel_ext",
 ]
@@ -358,12 +359,17 @@ def test_avx2_units_define_no_weak_symbols_at_every_level(relative, level, tmp_p
     """The rule above on fresh compiles of the AVX2 units with the module's
     flags, at the optimisation levels of the build types (Release -O3,
     RelWithDebInfo -O2, MinSizeRel -Os, Debug -Og for these units) and -O1."""
-    module = Path(__file__).parents[3] / "src/astroviper" / relative.rpartition("/")[0]
+    package = Path(__file__).parents[3] / "src/astroviper"
+    module = package / relative.rpartition("/")[0]
     units = sorted(module.glob("src/*_avx2.cpp"))
     assert units, f"no AVX2 unit in {module}"
     flags = ["-std=c++23", "-fPIC", "-ffp-contract=off", "-mavx2", "-fno-lto", level]
-    common = module.parent / "common"  # on every fast module's include path
-    flags += ["-DAV_HAVE_AVX2=1", f"-I{module / 'include'}", f"-I{common}"]
+    flags += ["-DAV_HAVE_AVX2=1", f"-I{module / 'include'}"]
+    # The two directories on the include path of every fast module.
+    flags += [
+        f"-I{module.parent / 'common'}",
+        f"-I{package / 'processing_functions/include'}",
+    ]
     for unit in units:
         target = tmp_path / f"{unit.stem}.o"
         subprocess.run(

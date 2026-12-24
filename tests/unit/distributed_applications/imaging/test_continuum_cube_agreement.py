@@ -23,8 +23,10 @@ from xradio.image import load_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = np.array([5.2336866, 0.7109449])
 ARCSEC = np.pi / (180 * 3600)
@@ -152,7 +154,7 @@ def _model_updates(result):
     every model update (the cube's record also holds the stop test that
     ended its loop)."""
     records = {}
-    for key, fields in result["deconvolution"].data.items():
+    for key, fields in result["deconvolution"].items():
         n = len(fields["model_update_stop_code"])
         records[key.time, key.pol] = {
             name: list(fields[name][:n])

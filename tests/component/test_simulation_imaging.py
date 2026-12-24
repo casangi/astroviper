@@ -13,15 +13,15 @@ from xradio.schema.check import check_datatree
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.processing_functions.simulation.antenna_beams import (
-    airy_disk_response,
-)
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import (
+from astroviper.processing_functions.antenna_beams.airy_disk import airy_disk_response
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
     celestial_coord_to_sin_pixel,
     sin_project,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
@@ -29,6 +29,7 @@ SOURCE = SkyCoord(ra="19h59m50.51793355s", dec="+40d48m11.3694551s", frame="fk5"
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
 SRC = np.array([SOURCE.ra.rad, SOURCE.dec.rad])
 IMAGE_SIZE = [200, 200]
+PRIMARY_BEAM_LIMIT = 0.2
 CELL_SIZE = np.array([-8.0, 8.0]) * np.pi / (180 * 3600)
 
 
@@ -97,6 +98,7 @@ def image(tmp_path, ps_store, name):
             "max_iter": 0,
             "max_cycles": 0,
             "threshold": 0.0,
+            "primary_beam_limit": PRIMARY_BEAM_LIMIT,
             "gain": 0.1,
             "psf_sidelobe_factor": 1.5,
             "max_iter_per_cycle": -1,
@@ -117,8 +119,19 @@ def image(tmp_path, ps_store, name):
         n_mapping_parallelism={"frequency": 2},
         overwrite=True,
     )
-    # Both the simulated dirty peak and the thermal-noise oracle are apparent-sky quantities.
-    return apparent_model_and_residual_for_numerics(load_image(image_store))
+    return load_image(image_store)
+
+
+def apparent_residual(img):
+    """Select the published beam support before measuring apparent flux or noise."""
+    beam = img.PRIMARY_BEAM.values[0]
+    assert img.attrs["public_image_convention"] == "flat_sky"
+    support = beam >= PRIMARY_BEAM_LIMIT
+    public = img.SKY_RESIDUAL.values[0]
+    np.testing.assert_array_equal(np.isfinite(public), support)
+    assert np.isnan(public[~support]).all()
+    apparent = apparent_model_and_residual_for_numerics(img).SKY_RESIDUAL.values[0]
+    return np.ma.array(apparent, mask=~support)
 
 
 def test_point_source_lands_on_expected_pixel(tmp_path):
@@ -135,7 +148,7 @@ def test_point_source_lands_on_expected_pixel(tmp_path):
         },
     )
     img = image(tmp_path, result["ps_store"], "point")
-    sky = img.SKY_RESIDUAL.values[0]  # [frequency, polarization, l, m]
+    sky = apparent_residual(img)  # [frequency, polarization, l, m]
     assert list(img.polarization.values) == ["I", "V"]
     # the source is unpolarised (RR = LL): Stokes V holds nothing
     assert np.abs(sky[:, 1]).max() < 1e-12 * np.abs(sky[:, 0]).max()
@@ -177,16 +190,21 @@ def test_noise_level_matches_theory(tmp_path):
         1.0 / weight_sum_per_pol.sum()
     )  # both hands combine into Stokes I
     img = image(tmp_path, result["ps_store"], "noise")
-    sky = img.SKY_RESIDUAL.values[0, :, 0]
+    residual = apparent_residual(img)
+    sky = residual[:, 0]
     measured = sky.std(axis=(1, 2))
     # Stokes V = (RR - LL) / 2 has the same noise as Stokes I = (RR + LL) / 2,
     # and the two are independent
-    stokes_v = img.SKY_RESIDUAL.values[0, :, 1]
+    stokes_v = residual[:, 1]
     np.testing.assert_allclose(stokes_v.std(axis=(1, 2)), measured, rtol=0.2)
-    correlation = np.corrcoef(sky.ravel(), stokes_v.ravel())[0, 1]
+    common = ~(sky.mask | stokes_v.mask)
+    correlation = np.corrcoef(sky.data[common], stokes_v.data[common])[0, 1]
     assert abs(correlation) < 0.2
     # per-channel images use only that channel's visibilities
     n_chan = sky.shape[0]
     expected_per_chan = expected_rms * np.sqrt(n_chan)
     np.testing.assert_allclose(measured, expected_per_chan, rtol=0.35)
-    assert np.abs(sky.mean()) < 3 * expected_per_chan.mean() / np.sqrt(sky[0].size) * 10
+    assert (
+        np.abs(sky.mean())
+        < 3 * expected_per_chan.mean() / np.sqrt(sky.count(axis=(1, 2)).mean()) * 10
+    )

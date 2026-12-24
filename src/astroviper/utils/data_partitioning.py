@@ -1,3 +1,6 @@
+import contextlib
+import contextvars
+
 import toolviper.utils.logger as logger
 
 bytes_in_dtype = {
@@ -43,7 +46,6 @@ def get_thread_info(client=None):
 
             cpu_cores = psutil.cpu_count()
             total_memory = psutil.virtual_memory().total / (1024**3)
-            # print(cpu_cores,total_memory)
             thread_info = {
                 "n_threads": cpu_cores,
                 "memory_per_thread": total_memory / cpu_cores,
@@ -104,16 +106,19 @@ COMPUTE_RESOURCES_SCHEDULERS = (
 
 
 def _host_compute_resources():
-    """The hostname, logical CPUs and memory of the host this runs on."""
+    """The hostname, logical CPUs and memory of the host this runs on, and
+    ``dask.system.cpu_count()`` as ``n_available_cpus``."""
     import os
     import socket
 
     import psutil
+    from dask.system import cpu_count
 
     return {
         "hostname": socket.gethostname(),
         "n_logical_cpus": os.cpu_count(),
         "memory_total_bytes": int(psutil.virtual_memory().total),
+        "n_available_cpus": cpu_count(),
     }
 
 
@@ -133,9 +138,10 @@ def get_compute_resources(compute_backend, processing_function_threads):
     compute_backend : str
         ``"dask"`` or ``"mpi"``, the engine that computes the graphs.
     processing_function_threads : int or None
-        The threads of each node task's processing functions, as passed to
-        the application (``<= 0`` means the hardware concurrency); ``None``
-        for an application without that argument.
+        The threads of each node task's processing functions, as the
+        application resolved them with
+        :func:`resolve_processing_function_threads`; ``None`` for an
+        application without that argument.
 
     Returns
     -------
@@ -212,6 +218,38 @@ def get_compute_resources(compute_backend, processing_function_threads):
         raise ValueError(
             f"Unknown compute_backend {compute_backend!r}; expected 'dask' or 'mpi'."
         )
+    scheduler, hosts = _dask_hosts()
+    if hosts:
+        hosts = {
+            hostname: {key: host[key] for key in COMPUTE_RESOURCES_HOST_KEYS}
+            for hostname, host in hosts.items()
+        }
+    values = list(hosts.values()) if hosts else []
+    return {
+        "compute_backend": "dask",
+        "scheduler": scheduler,
+        "processing_function_threads": processing_function_threads,
+        "mpi_world_size": None,
+        "n_hosts": len(hosts) if hosts else None,
+        **{key: _total(h[key] for h in values) for key in COMPUTE_RESOURCES_HOST_KEYS},
+        "hosts": hosts,
+    }
+
+
+def _dask_hosts():
+    """The Dask scheduler and its hosts, from one query of the workers.
+
+    Returns
+    -------
+    scheduler : str or None
+        As in :func:`get_compute_resources`.
+    hosts : dict or None
+        As in :func:`get_compute_resources`, each host with one key more:
+        ``n_available_cpus``, the CPUs that CPU affinity and cgroup quotas
+        allow its tasks: the smallest ``dask.system.cpu_count()`` of the
+        distributed workers of the host, ``dask.system.CPU_COUNT`` for the
+        local schedulers.
+    """
     import threading
 
     import dask
@@ -247,6 +285,7 @@ def get_compute_resources(compute_backend, processing_function_threads):
                 ),
                 "n_logical_cpus": records[0][1]["n_logical_cpus"],
                 "memory_total_bytes": records[0][1]["memory_total_bytes"],
+                "n_available_cpus": min(h["n_available_cpus"] for _, h in records),
             }
             for hostname, records in by_host.items()
         } or None
@@ -278,18 +317,119 @@ def get_compute_resources(compute_backend, processing_function_threads):
                     "n_worker_slots": n_worker_slots,
                     "worker_memory_limit_bytes": None,
                     **host,
+                    "n_available_cpus": CPU_COUNT,
                 }
             }
-    values = list(hosts.values()) if hosts else []
-    return {
-        "compute_backend": "dask",
-        "scheduler": scheduler,
-        "processing_function_threads": processing_function_threads,
-        "mpi_world_size": None,
-        "n_hosts": len(hosts) if hosts else None,
-        **{key: _total(h[key] for h in values) for key in COMPUTE_RESOURCES_HOST_KEYS},
-        "hosts": hosts,
+    return scheduler, hosts
+
+
+#: The count of the innermost processing_function_threads_resolved block.
+_RESOLVED_THREADS = contextvars.ContextVar("resolved_threads", default=None)
+
+
+@contextlib.contextmanager
+def processing_function_threads_resolved(processing_function_threads):
+    """Hand the count an application resolved to the applications it calls.
+
+    Inside the block, :func:`resolve_processing_function_threads` returns this
+    count unchanged, without querying the workers or warning again, when an
+    application is given it; any other count is resolved as usual. A
+    distributed application that calls other distributed applications (Delphi,
+    the simulator's report) enters it with the count that
+    :func:`resolve_processing_function_threads` returned to it.
+
+    Parameters
+    ----------
+    processing_function_threads : int
+        The count the calling application resolved.
+    """
+    token = _RESOLVED_THREADS.set(processing_function_threads)
+    try:
+        yield
+    finally:
+        _RESOLVED_THREADS.reset(token)
+
+
+def resolve_processing_function_threads(processing_function_threads, compute_backend):
+    """The ``processing_function_threads`` that a distributed application passes down.
+
+    A distributed application calls this first, before it checks its
+    configuration, and passes the count it returns to its node tasks.
+
+    Parameters
+    ----------
+    processing_function_threads : int
+        The count passed to the application; ``0`` asks for auto. Any other
+        value, and a value that is not an integer, is returned unchanged.
+    compute_backend : str
+        ``"dask"`` or ``"mpi"``, the engine that computes the graphs.
+
+    Returns
+    -------
+    int
+        For ``0``: over the hosts of :func:`get_compute_resources`, the
+        smallest number of CPUs per worker thread (a host's CPUs divided by
+        its ``n_worker_slots``, rounded down), at least 1. A host's CPUs are
+        ``dask.system.cpu_count()`` where its tasks run, which counts only
+        the CPUs that CPU affinity and cgroup quotas allow: run on the
+        workers of a distributed client (the smallest count of a host's
+        workers), else ``dask.system.CPU_COUNT``. 1 when there is no host or
+        the CPUs or worker threads of a host are not known: MPI, a scheduler
+        not recognised, a pool of unknown size, a client without workers.
+
+    Notes
+    -----
+    Logs the count it resolves for ``0``, and one warning that lists every
+    host whose worker threads times the returned count exceed its CPUs; it
+    never refuses a count. With a distributed client it reads
+    ``Client.scheduler_info`` and runs one function on every worker, once.
+    Inside :func:`processing_function_threads_resolved` it returns the count
+    of the block, when given it, and does neither.
+    """
+    import numbers
+
+    if isinstance(processing_function_threads, bool) or not isinstance(
+        processing_function_threads, numbers.Integral
+    ):
+        return processing_function_threads
+    if (
+        processing_function_threads != 0
+        and processing_function_threads == _RESOLVED_THREADS.get()
+    ):
+        return processing_function_threads
+    hosts = (_dask_hosts()[1] or {}) if compute_backend == "dask" else {}
+    known = {
+        hostname: (host["n_worker_slots"], host["n_available_cpus"])
+        for hostname, host in hosts.items()
+        if host["n_worker_slots"] is not None
     }
+    count = processing_function_threads
+    if count == 0:
+        if known and len(known) == len(hosts):
+            count = max(1, min(n_cpus // n_slots for n_slots, n_cpus in known.values()))
+            logger.info(
+                f"processing_function_threads=0 resolved to {count}, the CPUs per "
+                "Dask worker thread of the host with the fewest."
+            )
+        else:
+            count = 1
+            logger.info(
+                "processing_function_threads=0 resolved to 1: the CPUs per Dask "
+                "worker thread are not known."
+            )
+    oversubscribed = [
+        f"{hostname} ({n_slots} worker threads, {n_cpus} CPUs)"
+        for hostname, (n_slots, n_cpus) in known.items()
+        if n_slots * count > n_cpus
+    ]
+    if oversubscribed:
+        logger.warning(
+            f"processing_function_threads={count} times the Dask worker threads "
+            f"exceeds the CPUs of {len(oversubscribed)} "
+            f"host{'s' if len(oversubscribed) > 1 else ''}: "
+            f"{', '.join(oversubscribed)}."
+        )
+    return count
 
 
 def check_compute_resources(compute_resources):

@@ -2,14 +2,16 @@
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.config_check.common import (
+    makes_channel_images,
     require_boolean,
-    require_finite_real,
     require_integer,
     require_mapping,
     selected_frequency_mask,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.value_checks import require_finite_real
 
 # ========================================================================
 # Configuration checks
@@ -37,16 +39,17 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     TypeError
         If the primary-beam limit is not a real scalar.
     ValueError
-        If memory mode, backend, output policy or restoring beam is invalid.
+        If memory mode, backend, output policy, FFT library or restoring beam is
+        invalid.
     NotImplementedError
-        If multifield imaging is requested.
+        If mosaic imaging is requested.
     """
     # ========================================================================
     # 1. Supported workflows and restoration
     # ========================================================================
 
     # --- Supported imaging mode ---
-    # Reject multifield requests before creating outputs or constructing a graph.
+    # Reject mosaic requests before creating outputs or constructing a graph.
     mode.require_supported()
     require_mapping("config", config)
 
@@ -72,16 +75,21 @@ def check_driver_workflow(config, *, mode, require_complete=False):
             "Use restoration_output; primary_beam_correction is not accepted."
         )
     if "restoration_output" in config:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoration_output,
         )
 
         check_restoration_output(config["restoration_output"])
 
+    # --- FFT library of the restore ---
+    # Refuse an unknown or missing library before any product is restored.
+    if "fft_backend" in config:
+        fft.check_fft_backend(config["fft_backend"])
+
     # --- Primary-beam cutoff ---
     # The fractional cutoff must be one finite value in the interval [0, 1].
     if "primary_beam_limit" in config:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
         )
 
@@ -92,7 +100,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # the image is arcseconds or degrees given as radians, or a common beam
     # inflated by a failed PSF fit.
     if config.get("restoring_beam") is not None:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam,
             check_restoring_beam_within_image,
         )
@@ -115,7 +123,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     if config.get("restoring_beam") is not None and config.get(
         "restoration_output", "primary_beam_corrected"
     ) in ("primary_beam_corrected", "both"):
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam_primary_beam_limit,
         )
 
@@ -197,28 +205,39 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         check_momentum_coefficient(config["momentum_coefficient"])
 
     # --- Direct Fourier-transform workflow ---
-    # DFT makes images directly, so it cannot supply or cache uv-grid products.
+    # DFT makes images directly, so it cannot supply or cache uv-grid products;
+    # the role constants of the gridder say which uv grids it makes.
     kernel = config.get("gridding_kernel_params")
     if kernel is not None:
         require_mapping("gridding_kernel_params", kernel)
-        if kernel.get("type") == "dft":
-            if mode.imaging_kind == "continuum":
-                if config.get("continuum_mode", "mfs") != "mfs":
-                    raise ValueError(
-                        "DFT continuum imaging requires continuum_mode='mfs'."
-                    )
-                if config.get("visibility_memory_mode", "recompute") != "recompute":
-                    raise ValueError(
-                        "DFT continuum imaging requires visibility_memory_mode='recompute'."
-                    )
-            kept = config.get("image_data_variables_keep")
-            kept_grids = {"visibility", "uv_sampling"} & set(
-                () if kept is None else kept
+    from astroviper.processing_functions.imaging.config_check.gridding import (
+        check_gridder,
+    )
+
+    gridder = config.get("gridder", "anti_alias")
+    gridder_class = check_gridder(gridder)
+    if (
+        mode.imaging_kind == "continuum"
+        and "visibility" not in gridder_class.grid_roles
+        and config.get("visibility_memory_mode", "recompute") != "recompute"
+    ):
+        raise ValueError(
+            f"gridder={gridder!r} makes no visibility grid to keep: continuum "
+            "imaging requires visibility_memory_mode='recompute'."
+        )
+    absent_grids = {
+        role
+        for role in ("visibility", "uv_sampling")
+        if role not in gridder_class.grid_roles
+        and role not in gridder_class.grid_uv_sampling_roles
+    }
+    if absent_grids:
+        kept = config.get("image_data_variables_keep")
+        kept_grids = absent_grids & set(() if kept is None else kept)
+        if kept_grids:
+            raise ValueError(
+                f"DFT does not produce the requested uv grids: {sorted(kept_grids)}."
             )
-            if kept_grids:
-                raise ValueError(
-                    f"DFT does not produce the requested uv grids: {sorted(kept_grids)}."
-                )
 
     # --- Field-name interface ---
     # Delphi uses the name for its phase centre. Other drivers retain the
@@ -300,12 +319,12 @@ def check_driver_workflow(config, *, mode, require_complete=False):
 
     # --- Output representation ---
     # Check known coordinates, variable roles and codecs before creating files.
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
         check_output_codec,
         check_output_layout,
     )
-    from astroviper.utils.chunk_io.fits_blocks import check_fits_coordinates
+    from astroviper.utils.io.chunk_io.fits_blocks import check_fits_coordinates
 
     image_params = require_mapping("image_params", config.get("image_params", {}))
     if mode.imaging_kind == "continuum" and "continuum_mode" in image_params:
@@ -391,16 +410,24 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # reference.
     # This is a diagnostic, not a prohibition of MVC Asp. Type-check the flag
     # before using it, including when this checker is called independently.
-    if mode.imaging_kind == "continuum" and config.get("deconvolver") == "asp":
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    deconvolver = DECONVOLVERS.get(config.get("deconvolver"))
+    if (
+        mode.imaging_kind == "continuum"
+        and deconvolver is not None
+        and "asp_scale_significance" in deconvolver.own_controls
+    ):
         controls = config.get(
             "cycle_control_params", config.get("deconvolve_params", {})
         )
         require_mapping("cycle/deconvolution controls", controls)
         significance = controls.get("asp_scale_significance", True)
         require_boolean("asp_scale_significance", significance)
-        continuum_mode = config.get("continuum_mode", "mfs")
         if (
-            continuum_mode == "mvc"
+            makes_channel_images(config, mode=mode)
             and significance
             and config.get("clean_mask") is None
             and config.get("auto_mask_params") is None
@@ -518,7 +545,7 @@ def check_configuration_consistency(reference, candidate, *, names=None):
             "cycle_control_params",
             "deconvolver",
             "single_precision_image",
-            "continuum_mode",
+            "imager",
         )
     for name in names:
         if (name in reference) != (name in candidate):

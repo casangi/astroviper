@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import socket
 import time
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import execution_identity
 
 
 @shares_param_docs
@@ -98,12 +98,12 @@ def uv_continuum_subtraction(
         ``sum_weighted_visibility_out``, ``(frequency, polarization)``, see
         :func:`~astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction.weighted_spectrum_sums`).
     """
-    import threading
 
     import pandas as pd
     import toolviper.utils.logger as logger
     from xradio.measurement_set import load_processing_set
 
+    from astroviper.node_tasks.load_data import stored_data_group
     from astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction import (
         DEFAULT_MS_DATA_GROUP_OUT_MODIFIED,
         weighted_spectrum_sums,
@@ -111,8 +111,9 @@ def uv_continuum_subtraction(
     from astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction import (
         uv_continuum_subtraction as uv_continuum_subtraction_pf,
     )
-    from astroviper.utils.measurement_set_tools import write_visibility_chunk_to_disk
-    from astroviper.utils.node_task_io import _stored_data_group
+    from astroviper.utils.io.measurement_set_v4 import (
+        write_visibility_chunk_to_disk,
+    )
 
     task_start = time.time()
     out_modified = dict(
@@ -121,7 +122,7 @@ def uv_continuum_subtraction(
     time_slice = task_coords["time"]["slice"]
     # Only the variables the fit reads: the output variables are in no data
     # group until the run ends, so the data group selection would keep them.
-    stored_group = _stored_data_group(ps_store, ms_name, ms_data_group_in_name)
+    stored_group = stored_data_group(ps_store, ms_name, ms_data_group_in_name)
     ms_xdt = load_processing_set(
         ps_store,
         sel_parms={ms_name: data_selection[ms_name]},
@@ -178,23 +179,13 @@ def uv_continuum_subtraction(
     timing["T_write"] = time.time() - start
     timing["T_uv_continuum_subtraction_task"] = time.time() - task_start
 
-    # The Dask worker this task ran on (None outside a Dask worker, e.g. MPI).
-    try:
-        from distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
     row = {
         "task_id": task_id,
         "ms_name": ms_name,
         "n_time": int(ms_xdt.sizes["time"]),
         **timing,
         "start_unixtime": task_start,
-        "hostname": socket.gethostname(),
-        "process_pid": os.getpid(),
-        "thread_native_id": threading.get_native_id(),
-        "worker_name": worker_name,
+        **execution_identity(),
     }
     fit_statistics = pd.DataFrame(result["fit_statistics"])
     fit_statistics.insert(0, "task_id", task_id)

@@ -5,6 +5,7 @@ beam before any model update."""
 
 import functools
 import importlib
+import pickle
 
 import dask
 import numpy as np
@@ -17,9 +18,16 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    make_report,
+)
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from tests.utils.recording_imager import record_imager_method
+from tests.utils.reports import report_without_times
 
 ARCSEC = np.pi / (180 * 3600)
 PHASE_CENTER = np.array([5.233686, 0.71094])
@@ -45,7 +53,9 @@ def processing_set(tmp_path_factory):
         simulate_processing_set(
             ps_store=str(store),
             antenna_xds=read_telescope_layout(
-                "vla.d", antenna_selection=list(range(N_ANTENNA))
+                "vla.d",
+                antenna_selection=list(range(N_ANTENNA)),
+                polarization_type=["X", "Y"],
             ),
             time_params={
                 "time_start": "2019-10-03T19:00:00.000",
@@ -249,7 +259,7 @@ def test_fits_rows_without_a_fit_hold_the_tclean_beam(flagged_processing_set, tm
 
 def _record_at_report(monkeypatch, read):
     """What ``read()`` returns when the driver starts its report."""
-    import astroviper.distributed_applications.imaging.image_cube_single_field_report as report_module
+    import astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report as report_module
 
     recorded = []
     report_function = report_module.image_cube_single_field_report
@@ -303,6 +313,54 @@ def test_zarr_restored_beams_are_filled_before_the_report(
     assert "No restoring beam: every plane was restored with the PSF fit" in text
 
 
+def test_fits_rows_are_filled_before_the_report(
+    flagged_processing_set, tmp_path, monkeypatch
+):
+    """With a restoring beam: the report starts once the rows of the flagged
+    channel are filled, and names that channel as without a PSF fit in the
+    section of the point spread function (its centre channel) and in that of
+    the restoring beam. make_report makes the same report later from the
+    return dict, which records those planes and the kept variables."""
+    import html
+
+    from astropy.io import fits
+
+    image_store = tmp_path / "target_fits"
+
+    def read_rows():
+        with fits.open(image_store / "SKY_RESIDUAL.fits") as hdulist:
+            beams = hdulist["BEAMS"].data
+            return np.stack([beams[column] for column in ("BMAJ", "BMIN")], -1)
+
+    recorded = _record_at_report(monkeypatch, read_rows)
+    with dask.config.set(scheduler="synchronous"):
+        result = image_cube_single_field(
+            ps_store=flagged_processing_set,
+            image_store=str(image_store),
+            image_params=_image_params(flagged_processing_set),
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params=CYCLE_CONTROL_PARAMS,
+            image_data_variables_keep=["sky_residual", "point_spread_function"],
+            processing_set_data_group_name="base",
+            n_mapping_parallelism={"frequency": 2},
+            restore=True,
+            restoring_beam=[300 * ARCSEC, 300 * ARCSEC, 0.0],
+            io_engine="chunk",
+            output_image_format="fits",
+            report="html",
+        )
+    assert len(recorded) == 1 and np.all(recorded[0] > 0)
+    with open(result["report"], encoding="utf-8") as file:
+        text = html.unescape(file.read())
+    assert "The beam fit of the centre channel failed" in text
+    assert text.count("<td>no fit</td>") == 1
+    made = report_without_times(result["report"])
+    with dask.config.set(scheduler="synchronous"):
+        later = make_report(pickle.loads(pickle.dumps(result)))
+    assert later == result["report"]
+    assert report_without_times(later) == made
+
+
 def test_target_with_missing_fit_on_usable_data_raises_before_model_update(
     processing_set, tmp_path, monkeypatch
 ):
@@ -312,21 +370,21 @@ def test_target_with_missing_fit_on_usable_data_raises_before_model_update(
     )
     fit = module.point_spread_function_gaussian_fit
 
-    def failed_fit(*args, **kwargs):
-        image = fit(*args, **kwargs)
+    def failed_fit(image, **kwargs):
+        fit(image, **kwargs)
         assert (image.UV_SAMPLING_NORMALIZATION.sel(polarization="I") > 0).all()
         image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = np.nan
-        return image
 
     def unexpected(*args, **kwargs):
         pytest.fail("A failed fit with usable data must stop at PSF setup")
 
     monkeypatch.setattr(module, "point_spread_function_gaussian_fit", failed_fit)
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update.residual_update_cube_single_field",
-        unexpected,
+    record_imager_method(
+        monkeypatch, "cube_single_field", "residual_update", unexpected
     )
-    monkeypatch.setattr("astroviper.utils.report.make_report", unexpected)
+    monkeypatch.setattr(
+        "astroviper.distributed_applications.reports.report.make_report", unexpected
+    )
     with (
         dask.config.set(scheduler="synchronous"),
         pytest.raises(ValueError, match="Without a PSF fit"),
@@ -348,8 +406,12 @@ def test_target_with_missing_fit_on_usable_data_raises_before_model_update(
         )
 
 
+@pytest.mark.parametrize(
+    ("continuum_mode", "imager"),
+    [("mvc", "continuum_mvc_single_field"), ("mfs", "continuum_single_field")],
+)
 def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
-    processing_set, tmp_path, monkeypatch
+    processing_set, tmp_path, monkeypatch, continuum_mode, imager
 ):
     """The restored Taylor stacks equal those without a target; the beam
     variables are kept although the caller's list (left unchanged) has
@@ -357,7 +419,10 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target the restored beam, kept although the default list does not have
     it, is the PSF beam of Stokes I, which the restore applies to Stokes Q
     too."""
-    reference = _image_continuum(processing_set, tmp_path / "none.img.zarr")
+
+    reference = _image_continuum(
+        processing_set, tmp_path / "none.img.zarr", continuum_mode=continuum_mode
+    )
     psf_beam = reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values
     np.testing.assert_array_equal(
         reference.BEAM_FIT_PARAMS_SKY_RESTORED.values,
@@ -370,22 +435,17 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target = psf_beam.reshape(-1, 3)[0]
 
     received = []
-    import importlib
-
-    finalizer = importlib.import_module(
-        "astroviper.processing_functions.imaging.finalize_image"
+    record_imager_method(
+        monkeypatch,
+        imager,
+        "imaging_conclude",
+        lambda *args, **kwargs: received.append(kwargs["restoring_beam"]),
     )
-    restore = finalizer.restore_finalized_image
-
-    def recording_restore(*args, **kwargs):
-        received.append(kwargs["restoring_beam"])
-        return restore(*args, **kwargs)
-
-    monkeypatch.setattr(finalizer, "restore_finalized_image", recording_restore)
     keep = ["sky_residual"]
     image = _image_continuum(
         processing_set,
         tmp_path / "target.img.zarr",
+        continuum_mode=continuum_mode,
         image_data_variables_keep=keep,
         restoring_beam=target,
     )
@@ -459,10 +519,10 @@ def entirely_flagged_processing_set(processing_set, tmp_path_factory):
 def test_entirely_empty_cube_gets_artificial_beam_only_after_assembly(
     entirely_flagged_processing_set, tmp_path, monkeypatch, output_format, n_tasks
 ):
-    from astroviper.processing_functions.imaging.restore import NO_FIT_BEAM
+    from astroviper.utils.io.planes_without_fit import NO_FIT_BEAM
 
     finalizer = importlib.import_module(
-        "astroviper.processing_functions.imaging.finalize_image"
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
     )
     restore = finalizer.restore_finalized_image
     per_channel_beams = []
@@ -485,7 +545,11 @@ def test_entirely_empty_cube_gets_artificial_beam_only_after_assembly(
                 "max_iter": 0,
                 "max_cycles": 0,
             },
-            image_data_variables_keep=["beam_fit_params_point_spread_function"],
+            image_data_variables_keep=[
+                "sky_model",
+                "sky_residual",
+                "beam_fit_params_point_spread_function",
+            ],
             processing_set_data_group_name="base",
             n_mapping_parallelism={"frequency": n_tasks},
             restore=True,

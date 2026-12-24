@@ -11,7 +11,7 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
     check_model_update,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_auto_mask_params,
 )
 

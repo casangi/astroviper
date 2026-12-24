@@ -14,14 +14,14 @@ exactly: once without noise and once with thermal noise (seed 5; the noise of
 the image, sigma, is 1.27e-4 Jy by the weights).
 
 * ``test_simulated_visibilities``: 300 seeded visibilities without noise are
-  ``sum M exp(+2 pi i (u l + v m)) / n`` of the sky times the beam ``M`` to
+  ``sum M exp(+2 pi i (u l + v m))`` of the sky times the beam ``M`` to
   1e-12 of its flux (measured 6e-15; the opposite sign of the phase is off by
-  0.34, a missing ``1 / n`` by 3.5e-7), ``RR`` equals ``LL`` and w is 0. The
+  0.34, a factor ``1 / n`` by 3.5e-7), ``RR`` equals ``LL`` and w is 0. The
   noise of ``(RR - LL) / 2`` matches the weights to 3 percent (measured 0.998;
   0.991 to 1.010 over eight other seeds), with a mean within four standard
   errors of 0.
 * ``test_gridding_kernel_floor``: without noise, the dirty image against that
-  of the exact transform (``gridding_kernel_params={"type": "dft"}``) and the
+  of the exact transform (``gridder="direct_fourier_transform"``) and the
   residual of the true model (the model update leaves the truth, so one
   residual update measures the kernel alone), over the peak of the exact
   dirty image, and the PSF against the exact one (its peak is 1), in both
@@ -63,7 +63,7 @@ the image, sigma, is 1.27e-4 Jy by the weights).
 Coral records its iteration history (``record_iteration_history``), Hogbom
 only without the mask, so that its summary figures are drawn both with and
 without it. With ``SAVE_PLOTS`` set (``1``, ``true``, ``yes`` or ``on``)
-every test writes its summary figure (:mod:`astroviper.utils.report_plots`)
+every test writes its summary figure (:mod:`astroviper.distributed_applications.reports.report_plots`)
 to ``PLOT_DIR`` (default ``plots``).
 
 Every upper limit is above, and every lower limit below, the values of nine
@@ -94,28 +94,32 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
-from astroviper.processing_functions.imaging import model_update
-from astroviper.processing_functions.imaging.restore import (
-    _clean_beam_kernel_ft,
-    _convolve_with_clean_beam,
+from astroviper.distributed_applications.reports.report_plots import (
+    plot_plane_deconvolution_summary,
+    plot_signed_images,
+    plot_visibility_comparison,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    symmetric_beam_response,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    clean_beam_kernel_ft,
+    convolve_with_clean_beam,
+)
+from astroviper.processing_functions.imaging.model_update import deconvolve
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
     MODEL_UPDATE_MAX_ITER_PER_CYCLE,
     MODEL_UPDATE_STOP_DESCRIPTIONS,
     MODEL_UPDATE_THRESHOLD_PER_CYCLE,
 )
-from astroviper.processing_functions.simulation.antenna_beams import (
-    pack_beam_models,
-    symmetric_beam_response,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.report_plots import (
-    plot_plane_deconvolution_summary,
-    plot_signed_images,
-    plot_visibility_comparison,
-)
-from astroviper.utils.telescope_layout import read_telescope_layout
 from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
@@ -285,6 +289,7 @@ def simulate_input(directory, noise_params):
         frequency_coords=[FREQUENCY],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky_image["SKY"] = (
         ("time", "frequency", "polarization", "l", "m"),
@@ -320,9 +325,8 @@ def simulate_input(directory, noise_params):
             overwrite=True,
         )
     l, m = np.meshgrid(sky_image.l.values, sky_image.m.values, indexing="ij")
-    beam = symmetric_beam_response(
-        pack_beam_models([BEAM_MODEL])[0], l, m, np.float64(FREQUENCY), ipower=2
-    )
+    (model,) = pack_beam_models([BEAM_MODEL], FREQUENCY)
+    beam = symmetric_beam_response(model, l, m, np.float64(FREQUENCY), ipower=2)
     (ms_xdt,) = load_processing_set(result["ps_store"]).values()
     return {
         "ps_store": result["ps_store"],
@@ -378,6 +382,7 @@ def run_image(
     controls,
     kernel=None,
     restore=False,
+    gridder="anti_alias",
 ):
     """Image a copy of ``ps_store`` with the cube or the continuum imager: the
     convergence record, imaging stop code and final residual entropy of
@@ -417,6 +422,7 @@ def run_image(
         # are compared bit for bit
         "processing_function_threads": 1,
         "gridding_kernel_params": kernel,
+        "gridder": gridder,
         "restore": restore,
         "restoration_output": "apparent",
         "overwrite": True,
@@ -460,36 +466,27 @@ def run_image(
     # a continuum run that makes the dirty image only has no record
     run = {
         "record": next(
-            (
-                fields
-                for key, fields in result["deconvolution"].data.items()
-                if key.pol == 0
-            ),
+            (fields for key, fields in result["deconvolution"].items() if key.pol == 0),
             None,
         ),
         "stop_code": next(
             (
                 int(fields["stop_code"].imaging)
-                for key, fields in stops.data.items()
+                for key, fields in stops.items()
                 if key.pol == 0
             ),
             None,
         ),
         "final entropy": next(
-            (
-                fields["entropy"][-1]
-                for key, fields in stops.data.items()
-                if key.pol == 0
-            ),
+            (fields["entropy"][-1] for key, fields in stops.items() if key.pol == 0),
             None,
         ),
         "beam": beam.isel({dim: 0 for dim in beam.dims if dim != label}).values,
     }
-    restored_name = "SKY_RESTORED" if imager == "cube" else "SKY_RESTORED"
     for name, variable in (
         ("model", "SKY_MODEL"),
         ("residual", "SKY_RESIDUAL"),
-        ("restored", restored_name),
+        ("restored", "SKY_RESTORED"),
         ("psf", "POINT_SPREAD_FUNCTION"),
     ):
         if variable in image:
@@ -499,19 +496,19 @@ def run_image(
 
 
 def leave_the_truth(true_model):
-    """A ``model_update_cube_single_field`` whose model is ``true_model``."""
-    real = model_update.model_update_cube_single_field
+    """A ``deconvolve`` whose model is ``true_model``."""
+    real = deconvolve.deconvolve
 
-    def model_update_with_the_true_model(img_xds, *args, **kwargs):
+    def deconvolve_to_the_true_model(img_xds, *args, **kwargs):
         result = real(img_xds, *args, **kwargs)
         group = kwargs.get("image_data_group_out_name", "model")
         name = img_xds.attrs["data_groups"][group]["sky"]
         model = np.zeros(img_xds[name].shape, dtype=img_xds[name].dtype)
         model[:, :, 0] = true_model  # Stokes I; V is 0
-        img_xds[name] = img_xds[name].copy(data=model)
+        img_xds[name].values[...] = model
         return result
 
-    return model_update_with_the_true_model
+    return deconvolve_to_the_true_model
 
 
 def rms(values):
@@ -556,7 +553,7 @@ def kernel_floors(noise_free, clean_mask, tmp_path_factory):
                 "hogbom",
                 mask_file,
                 DIRTY_CONTROLS,
-                {"type": "dft"},
+                gridder="direct_fourier_transform",
             )
         dirty = run_image(
             noise_free["ps_store"],
@@ -568,8 +565,8 @@ def kernel_floors(noise_free, clean_mask, tmp_path_factory):
             KERNELS[kernel],
         )
         with mock.patch.object(
-            model_update,
-            "model_update_cube_single_field",
+            deconvolve,
+            "deconvolve",
             leave_the_truth(noise_free["apparent"]),
         ):
             oracle = run_image(
@@ -633,10 +630,10 @@ def deconvolution(simulated, clean_mask, tmp_path_factory):
 def truth_at_the_clean_beam(run, apparent):
     """The truth at the clean beam (Jy/beam), the model error there over its
     peak, and where that truth is above 1e-3 of its peak."""
-    kernel_ft = _clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    smoothed = _convolve_with_clean_beam(apparent, kernel_ft, 1)
+    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
+    smoothed = convolve_with_clean_beam(apparent, kernel_ft, 1)
     peak = smoothed.max()
-    error = _convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
+    error = convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
     return smoothed, error, smoothed > 1e-3 * peak
 
 
@@ -702,8 +699,8 @@ def check_stops(run):
 
 def check_restored(run):
     """The restored image is the model at the clean beam plus the residual."""
-    kernel_ft = _clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    restored = _convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
+    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
+    restored = convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
     assert np.abs(run["restored"] - restored).max() <= 1e-12 * run["restored"].max()
 
 
@@ -750,7 +747,7 @@ def test_simulated_visibilities(noise_free, simulated, request):
     u, v = uvw[time, baseline, :2].T * clean.frequency.values[0] / speed_of_light
     l, m, flux = (noise_free[name].ravel() for name in ("l", "m", "apparent"))
     phase = 2 * np.pi * (np.outer(u, l) + np.outer(v, m))
-    expected = np.exp(1j * phase) @ (flux / np.sqrt(1 - l**2 - m**2))
+    expected = np.exp(1j * phase) @ flux
     error = np.abs(visibility[time, baseline, 0, 0] - expected).max()
 
     (ms_xdt,) = load_processing_set(simulated["ps_store"]).values()

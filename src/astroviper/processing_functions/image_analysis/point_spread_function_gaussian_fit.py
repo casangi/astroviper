@@ -1,4 +1,3 @@
-import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -7,7 +6,7 @@ import xarray as xr
 from scipy.interpolate import interpn
 from scipy.ndimage import label
 
-from astroviper.utils._gaussian_math import SIG2FWHM
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -44,6 +43,9 @@ def point_spread_function_gaussian_fit(
     ----------
     img_xds : xarray.Dataset
         The input data cube.
+        Changed in place: the beam-fit parameters and the maximum sidelobe are
+        added (named according to ``image_data_group_out_modified``), with the
+        ``beam_params_label`` coordinate.
     image_data_group_in_name : str
         The name of the image data group to fit. Default is 'image'.
     image_data_group_out_name : str
@@ -70,7 +72,7 @@ def point_spread_function_gaussian_fit(
     processing_function_threads : int, default 1
         Number of worker threads used to fit individual (time, frequency,
         polarization) PSF slices concurrently via a ``ThreadPoolExecutor``.
-        Values ``<= 0`` fall back to ``os.cpu_count()``.  Each slice writes to
+        A count below 1 runs one thread.  Each slice writes to
         its own output entry, so the threaded result is identical to the
         serial one.
 
@@ -87,19 +89,7 @@ def point_spread_function_gaussian_fit(
 
     Returns
     -------
-    xds : xarray.Dataset
-        The input image with two data variables added (named according to
-        ``image_data_group_out_modified``):
-
-        - ``BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION`` with dims
-          ``(time, frequency, polarization, beam_params)`` holding the fitted
-          ``[major, minor, pa]`` for each slice.
-        - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` with dims
-          ``(time, frequency, polarization)`` holding the maximum sidelobe
-          magnitude after subtracting the fitted main beam for each slice.
-
-        The l and m coordinates of the input data are assumed to be in radians.
-        The units of beam size (major and minor) and position angle are in radians.
+    None
 
     Notes:
     -----
@@ -136,8 +126,6 @@ def point_spread_function_gaussian_fit(
         data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
     )
-    # print(img_xds.attrs["data_groups"])
-    # print("image_data_group_in ", image_data_group_in)
     psf_name = image_data_group_in["point_spread_function"]
 
     sampling = np.array(sampling)
@@ -150,20 +138,7 @@ def point_spread_function_gaussian_fit(
             img_xds[psf_name]["m"][1] - img_xds[psf_name]["m"][0],
         ]
     )
-    # To make fitting result expressed in arcsecond uncomment the below
-    #    * 3600
-    #    * 180
-    #    / np.pi
 
-    # px, py, amp, psf2d = locate_peak_psf(img_xds[psf_name].values)
-    # print(" locate_peak_psf: px, py, amp=", px, py, amp)
-    # if amp < 1e-7:
-    #    raise ValueError("PSF peak amplitude is zero")
-
-    # npoints, blc, trc, x, y, sigma = find_n_points(
-    #    npix_window, cutoff, px, py, psf2d, delta
-    # )
-    # print(" after find_n_points blc, trc=", blc, trc)
     # Only the per-slice boxes and sidelobe levels are needed here; the main-lobe
     # cube extract_main_lobe also returns (one PSF-sized array) is dropped at once
     # instead of being held through the fit and the sidelobe measurement.
@@ -175,7 +150,6 @@ def point_spread_function_gaussian_fit(
     # Expand each slice's fitting window and clamp it to the image bounds.
     blc = blc - expand_pixel
     trc = trc + expand_pixel
-    # print(" blc, trc after expanding=", blc, trc)
     blc = np.maximum(blc, 0)
     trc[..., 0] = np.minimum(trc[..., 0], psf_shape[3] - 1)
     trc[..., 1] = np.minimum(trc[..., 1], psf_shape[4] - 1)
@@ -210,15 +184,7 @@ def point_spread_function_gaussian_fit(
         fallback=max_sidelobe,
     )
 
-    # Uncomment line below to change beam_param units to arcsec and deg
-    # psf_gaussian_fit_core returns bmaj and bmin in  and pa in deg.
-    # Converting to radian for storing to the xradio image
-    # ellipse_params[..., :2] = np.deg2rad(ellipse_params[..., :2] / 3600.0)
-    # ellipse_params[..., 2] = np.deg2rad(ellipse_params[..., 2])
-
-    img_xds = img_xds.assign_coords(
-        beam_params_label=["major", "minor", "pa"],
-    )
+    img_xds.coords["beam_params_label"] = ["major", "minor", "pa"]
 
     img_xds[image_data_group_out["beam_fit_params_point_spread_function"]] = (
         xr.DataArray(
@@ -240,8 +206,6 @@ def point_spread_function_gaussian_fit(
         image_data_group_out,
         description="Added UV sampling grid to img_xds with add_uv_sampling_grid_single_field.",
     )
-
-    return img_xds
 
 
 def _max_sidelobe_after_gaussian_subtraction(
@@ -535,8 +499,8 @@ def psf_gaussian_fit_core(
         The pixel size in radians.
     processing_function_threads : int, default 1
         Number of worker threads used to fit (time, chan, pol) slices
-        concurrently via a ``ThreadPoolExecutor``. Values ``<= 0`` fall
-        back to ``os.cpu_count()``. Each slice writes to its own entry in
+        concurrently via a ``ThreadPoolExecutor``. A count below 1 runs
+        one thread. Each slice writes to its own entry in
         the output, so results are independent of the thread count.
     input_checked : bool, optional
         Skip fitting-grid checks already performed by the calling layer.
@@ -659,11 +623,7 @@ def psf_gaussian_fit_core(
         for pol in range(n_pol)
     ]
 
-    if processing_function_threads <= 0:
-        resolved_threads = os.cpu_count() or 1
-    else:
-        resolved_threads = processing_function_threads
-    resolved_threads = max(1, min(resolved_threads, len(tasks)))
+    resolved_threads = max(1, min(processing_function_threads, len(tasks)))
 
     if resolved_threads == 1 or len(tasks) <= 1:
         for t, c, p in tasks:

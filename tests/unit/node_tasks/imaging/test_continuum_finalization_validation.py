@@ -7,13 +7,16 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging import config_check
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.imager_registry import imager_name
 from tests.utils.continuum_images import make_continuum_image
+from tests.utils.recording_imager import record_imager_method
 
 node = importlib.import_module(
     "astroviper.node_tasks.imaging.image_continuum_single_field"
 )
 processing = importlib.import_module(
-    "astroviper.processing_functions.imaging.image_continuum_single_field"
+    "astroviper.processing_functions.imaging.imaging_conclude.restore"
 )
 
 
@@ -23,10 +26,10 @@ processing = importlib.import_module(
 @pytest.mark.parametrize(
     "invalid,match",
     [
-        ({"deconvolver": "bogus"}, "deconvolver"),
         ({"primary_beam_limit": 1.1}, "primary_beam_limit"),
         ({"restoration_output": "bogus"}, "restoration_output"),
         ({"prepared_continuum_image": "False"}, "prepared_continuum_image"),
+        ({"fft_backend": "bogus"}, "fft_backend"),
     ],
 )
 def test_unchecked_finalization_rejects_configuration_before_runtime(
@@ -34,7 +37,7 @@ def test_unchecked_finalization_rejects_configuration_before_runtime(
 ):
     image = make_continuum_image(continuum_mode=mode)
     params = {
-        "continuum_mode": mode,
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
         "prepared_continuum_image": prepared,
         "restore": restore,
@@ -50,13 +53,52 @@ def test_unchecked_finalization_rejects_configuration_before_runtime(
 
     monkeypatch.setattr(node, "_prepare_continuum_image", forbidden)
     monkeypatch.setattr(node, "_prepare_cached_mfs_residual_grid", forbidden)
-    monkeypatch.setattr(processing, "restore_continuum_image", forbidden)
+    record_imager_method(
+        monkeypatch,
+        imager_name(CONTINUUM_SINGLE_FIELD, mode),
+        "imaging_conclude",
+        forbidden,
+    )
     error = TypeError if "prepared_continuum_image" in invalid else ValueError
     with pytest.raises(error, match=match):
         node.continuum_finalize_node({"image": image}, params)
     xr.testing.assert_identical(image, snapshot)
     xr.testing.assert_identical(params["model_xds"], model_snapshot)
     assert "input_checked" not in params
+
+
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("checked", [False, True])
+def test_finalization_leaves_the_restore_settings_to_imaging_conclude(
+    monkeypatch, mode, checked
+):
+    """The node checks its workflow and I/O settings; the restore's own, such as
+    the deconvolver, are checked by the imager's imaging_conclude, which the
+    node hands its input_checked."""
+    image = make_continuum_image(continuum_mode=mode)
+    received = {}
+    record_imager_method(
+        monkeypatch,
+        imager_name(CONTINUUM_SINGLE_FIELD, mode),
+        "imaging_conclude",
+        lambda image, **kwargs: received.update(kwargs),
+    )
+    params = {
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
+        "deconvolver": "bogus",
+        "prepared_continuum_image": True,
+        "restore": True,
+        "static_xds": xr.Dataset(),
+        "model_xds": image[["SKY_MODEL"]].copy(deep=True),
+    }
+    if checked:
+        with pytest.raises(KeyError, match="bogus"):
+            node.continuum_finalize_node({"image": image}, params, input_checked=True)
+    else:
+        with pytest.raises(ValueError, match="deconvolver"):
+            node.continuum_finalize_node({"image": image}, params)
+    assert received["input_checked"] is checked
+    assert received["deconvolver"] == "bogus"
 
 
 class RuntimeReached(Exception):
@@ -78,8 +120,10 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
     ):
         checks[name] = Mock(wraps=getattr(config_check, name))
         monkeypatch.setattr(config_check, name, checks[name])
+    # The node leaves the model-update settings to the imager methods it calls.
+    model_update_check = checks.pop("check_model_update")
     params = {
-        "continuum_mode": mode,
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
         "input_checked": dictionary,
         "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
@@ -88,14 +132,14 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
         "restore": False,
     }
     if mode == "mfs":
-        params["gridding_kernel_params"] = {"type": "dft"}
-        runtime_name = "astroviper.processing_functions.imaging.direct_fourier_transform.normalize_dft_image"
+        params["gridder"] = "direct_fourier_transform"
+        runtime_name = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform.normalize_dft_image"
     else:
         params["static_xds"]["PRIMARY_BEAM"] = params[
             "static_xds"
         ].PRIMARY_BEAM.expand_dims(frequency=[100.0])
-        params["mvc_model_update_approximation"] = "channel_psf"
-        runtime_name = "astroviper.processing_functions.imaging.image_continuum_single_field.finalize_mvc_taylor_normal_equations"
+        params["imager_params"] = {"mvc_model_update_approximation": "channel_psf"}
+        runtime_name = "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field.finalize_mvc_taylor_normal_equations"
     before = dict(params)
     runtime = Mock(side_effect=RuntimeReached)
     monkeypatch.setattr(runtime_name, runtime)
@@ -105,6 +149,7 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
         )
     for check in checks.values():
         assert check.call_count == int(not (keyword or dictionary))
+    model_update_check.assert_not_called()
     runtime.assert_called_once()
     assert params.keys() == before.keys()
     for name in params:
@@ -145,7 +190,7 @@ def test_checked_restoration_still_checks_actual_products(mode, dictionary, miss
     model = image[["SKY_MODEL"]].copy(deep=True)
     snapshot = model.copy(deep=True)
     params = {
-        "continuum_mode": mode,
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
         "prepared_continuum_image": True,
         "restore": True,

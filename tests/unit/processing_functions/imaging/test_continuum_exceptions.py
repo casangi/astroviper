@@ -4,16 +4,33 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    accumulate_continuum_model,
-    apply_mvc_primary_beam_convention,
-    make_mvc_taylor_normal_equation_contributions,
-    model_update_mtmfs_single_field,
-    point_spread_function_gaussian_fit_continuum,
+from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+    as_gridding_kernel,
+)
+from astroviper.processing_functions.imaging.imager_registry import imager_name
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
 )
-from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
+from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
+    point_spread_function_gaussian_fit_continuum,
+)
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
+)
+from astroviper.processing_functions.imaging.model_update.model_update import (
+    model_update_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
+    apply_mvc_primary_beam_convention,
 )
 from tests.utils.continuum_images import make_continuum_image
 
@@ -48,14 +65,15 @@ def _image():
 def test_restore_requires_or_infers_consistent_continuum_mode():
     """Restoration infers one mode and rejects absent or contradictory metadata."""
     image = make_continuum_image()
-    assert restore_continuum_image(image)[0].attrs["data_groups"]["restored"]
+    restore_continuum_image(image)
+    assert image.attrs["data_groups"]["restored"]
 
     mvc_image = make_continuum_image(continuum_mode="mvc")
-    restored_mvc, _ = restore_continuum_image(
+    restore_continuum_image(
         mvc_image,
         restoration_output="both",
     )
-    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in restored_mvc
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in mvc_image
 
     image = make_continuum_image()
     image["SKY_RESIDUAL"].attrs.pop("continuum_mode")
@@ -109,9 +127,9 @@ def test_restore_rejects_invalid_model_or_residual(group, fault, message):
 def test_mode_and_deconvolver_names_are_exact():
     image = _image()
     with pytest.raises(ValueError, match="continuum_mode"):
-        accumulate_continuum_model(image, continuum_mode="MFS")
+        imager_name(CONTINUUM_SINGLE_FIELD, "MFS")
     with pytest.raises(ValueError, match="deconvolver"):
-        model_update_mtmfs_single_field(image, "MTMFS", {})
+        model_update_continuum_single_field(image, "MTMFS", {})
     with pytest.raises(ValueError, match="deconvolver"):
         restore_continuum_image(image, deconvolver="MTMFS")
 
@@ -124,13 +142,11 @@ def test_mode_and_deconvolver_names_are_exact():
     ],
 )
 @pytest.mark.parametrize("registered", [False, True])
-def test_restore_rejects_missing_registered_or_fallback_products(
-    role, variable, registered
-):
+def test_restore_rejects_missing_products(role, variable, registered):
     image = _image().drop_vars(variable)
     if not registered:
         del image.attrs["data_groups"]["residual"][role]
-    with pytest.raises(KeyError, match="absent|missing"):
+    with pytest.raises(KeyError, match="missing|does not define"):
         restore_continuum_image(image)
 
 
@@ -188,7 +204,7 @@ def test_model_update_rejects_incomplete_images_and_controls(fault, error, messa
         )
     snapshot = image.copy(deep=True)
     with pytest.raises(error, match=message):
-        model_update_mtmfs_single_field(image, deconvolver, controls)
+        model_update_continuum_single_field(image, deconvolver, controls)
     xr.testing.assert_identical(image, snapshot)
 
 
@@ -230,11 +246,11 @@ def test_psf_fitter_rejects_incomplete_products(fault, error, message):
         ("reference", ValueError, "reference_frequency"),
         ("group", KeyError, "data group"),
         ("role", KeyError, "visibility"),
-        ("variable", KeyError, "not present"),
-        ("dimension", ValueError, "taylor_term"),
+        ("variable", KeyError, "visibility"),
+        ("dimension", ValueError, "Taylor terms"),
         ("terms", ValueError, "Taylor terms"),
         ("frequency", KeyError, "frequency"),
-        ("nonfinite", ValueError, "non-finite"),
+        ("nonfinite", ValueError, "finite"),
         ("frequency_dimension", ValueError, "one-dimensional"),
     ],
 )
@@ -272,7 +288,11 @@ def test_prediction_rejects_incomplete_models_and_frequencies(fault, error, mess
         child = xr.Dataset({"frequency": (("a", "b"), [[100.0, 110.0]])})
     with pytest.raises(error, match=message):
         make_visibility_model_continuum_single_field(
-            {"child": child}, model, np.ones(8), n_taylor_terms, reference
+            {"child": child},
+            model,
+            as_gridding_kernel(np.ones(8)),
+            n_taylor_terms,
+            reference,
         )
 
 
@@ -333,7 +353,6 @@ def test_pb_prediction_rejects_coordinate_misalignment(index, coordinate):
     "fault,error,message",
     [
         ("increment_type", TypeError, "model_increment_xds"),
-        ("mode", ValueError, "continuum_mode"),
         ("initial_pb", KeyError, "PRIMARY_BEAM"),
         ("previous_type", TypeError, "previous_model_xds"),
         ("previous_model", KeyError, "SKY_MODEL"),
@@ -342,19 +361,17 @@ def test_pb_prediction_rejects_coordinate_misalignment(index, coordinate):
 def test_accumulation_rejects_invalid_initial_or_previous_state(fault, error, message):
     increment = _image()
     previous = None
-    mode = "mfs"
+    variables = ("SKY_MODEL",)
     if fault == "increment_type":
         increment = None
-    elif fault == "mode":
-        mode = "unknown"
     elif fault == "initial_pb":
-        mode = "mvc"
+        variables = ("SKY_MODEL", "PRIMARY_BEAM")
     elif fault == "previous_type":
         previous = []
     else:
         previous = xr.Dataset()
     with pytest.raises(error, match=message):
-        accumulate_continuum_model(increment, previous, continuum_mode=mode)
+        accumulate_continuum_model(increment, previous, model_state_variables=variables)
 
 
 @pytest.mark.parametrize(

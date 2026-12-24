@@ -6,7 +6,7 @@ cluster per process).
 The driver makes the calls of one random case (2,000 samples of 2
 polarizations on 64 x 64 planes, support 7, NaN, infinite and zero data
 included): ``anti_alias_grid`` on complex128 and complex64 grids with
-complex128 and complex64 visibilities (user decision U3),
+complex128 and complex64 visibilities,
 ``anti_alias_grid_uv_sampling`` on both grids and ``anti_alias_degrid`` on
 three grid x visibility dtype pairs, each with
 ``processing_function_threads=2`` (which the thread cap by work makes one

@@ -35,6 +35,11 @@ import numpy as np
 import xarray as xr
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import (
+    execution_identity,
+    gather_timing,
+    reduce_record,
+)
 
 _IMAGE_DIMS = ["time", "frequency", "polarization", "l", "m"]
 _COUNTERS = ("bytes", "index_bytes", "units_read", "units_skipped", "shard_opens")
@@ -367,7 +372,7 @@ def find_continuum_spectrum_task(
     first_round_store : str
         Path of the first-round store whose primary-beam masks are read.
     regions_store : str
-        Path of the pass's regions store (:func:`write_region_masks`) with
+        Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with
         ``MEAN_REGION`` and, with ``scaled_mad``, ``SCALED_MAD_REGION``.
     use_spectrum_mask : bool
         Take the mean only where the stored spectrum mask holds.
@@ -568,7 +573,7 @@ def find_continuum_selection_moments_task(
         float64 moment-0 weight (km/s) of every channel of the window, the
         weight of cube channel ``c`` at ``c - start``.
     regions_store : str or None
-        Path of the pass's regions store (:func:`write_region_masks`) with
+        Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with
         ``NOISE_REGION`` (needed with ``noise``).
     noise : bool
         Make the median and median absolute deviation of every selected
@@ -741,9 +746,9 @@ def reduce_find_continuum_channel_rows(input_data: list, input_params: dict) -> 
         key: np.concatenate([item["rows"][key] for item in input_data])
         for key in input_data[0]["rows"]
     }
-    combined, records = _gather_timing(input_data)
+    combined, records = gather_timing(input_data)
     records.append(
-        dict(_reduce_record(start_unixtime, input_data, combined), family="frequency")
+        dict(reduce_record(start_unixtime, input_data, combined), family="frequency")
     )
     return {
         "rows": rows,
@@ -807,16 +812,15 @@ def merge_find_continuum_moment_partials(
     import pandas as pd
 
     from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        _execution_identity,
-        _write_array_region,
+        write_array_region,
     )
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         finalize_moments,
         merge_moment_partials_in_tree_order,
     )
-    from astroviper.utils.chunk_io.zarr_chunks import (
-        _retry_transient_io,
+    from astroviper.utils.io.chunk_io.zarr_chunks import (
         read_array_region,
+        retry_transient_io,
     )
 
     start_unixtime, cpu_start = time.time(), time.process_time()
@@ -849,7 +853,7 @@ def merge_find_continuum_moment_partials(
                 # A transient error of the stat is retried, not taken for absence.
                 shard = os.path.join(path, key)
                 try:
-                    _retry_transient_io(
+                    retry_transient_io(
                         f"stat of {shard}", lambda shard=shard: os.stat(shard)
                     )
                 except FileNotFoundError:
@@ -871,7 +875,7 @@ def merge_find_continuum_moment_partials(
     seconds["T_merge"] = time.perf_counter() - start - seconds["T_read_partials"]
     start = time.perf_counter()
     bytes_written = sum(
-        _write_array_region(
+        write_array_region(
             os.path.join(maps_store, name), (rows, columns), values[0, 0, 0]
         )
         for name, values in zip(_MOMENT_ARRAYS.values(), maps, strict=True)
@@ -883,7 +887,7 @@ def merge_find_continuum_moment_partials(
         "task_id": task_id,
         "start_unixtime": start_unixtime,
         "end_unixtime": end_unixtime,
-        **_execution_identity(),
+        **execution_identity(),
         "n_chunks_read": counters["units_read"],
         "n_chunks_skipped": counters["units_skipped"],
         "n_shard_opens": counters["shard_opens"],
@@ -928,12 +932,12 @@ def read_primary_beam_plane(
         (:func:`~astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions.primary_beam_masks`).
     counters : dict
         The read counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`.
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`.
     """
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         primary_beam_masks,
     )
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     counters = {}
     plane = read_array_region(
@@ -982,12 +986,12 @@ def read_primary_beam_edge_lines(
         Their boolean limit masks.
     counters : dict
         The read counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`.
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`.
     """
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         primary_beam_masks,
     )
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     path = os.path.join(input_image_store, primary_beam_variable)
     plane = {
@@ -1025,9 +1029,9 @@ def read_moment_maps(maps_store: str) -> tuple[np.ndarray, np.ndarray, dict]:
         channel contributed.
     counters : dict
         The read counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`.
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`.
     """
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     counters = {}
     integral, maximum = (
@@ -1069,13 +1073,13 @@ def write_region_masks(
     import zarr
 
     from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        _write_array_region,
+        write_array_region,
     )
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         pack_plane_masks,
         tile_occupancy,
     )
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
     def write():
         group = zarr.open_group(regions_store, mode="w", zarr_format=3)
@@ -1097,7 +1101,7 @@ def write_region_masks(
                     compressors=zarr.codecs.ZstdCodec(level=1),
                     dimension_names=dims,
                 )
-                written += _write_array_region(
+                written += write_array_region(
                     os.path.join(regions_store, array_name),
                     tuple(slice(0, size) for size in values.shape),
                     values,
@@ -1105,7 +1109,7 @@ def write_region_masks(
         return tiles, written
 
     # A transient I/O error makes the store again.
-    tiles, written = _retry_transient_io(f"write of {regions_store}", write)
+    tiles, written = retry_transient_io(f"write of {regions_store}", write)
     return tiles, {"bytes": written}
 
 
@@ -1125,9 +1129,9 @@ def write_joint_mask_store(path: str, joint_mask: xr.Dataset) -> dict:
     dict
         ``bytes``: the bytes stored in the chunks.
     """
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
-    _retry_transient_io(
+    retry_transient_io(
         f"write of {path}",
         lambda: joint_mask.to_zarr(path, mode="w", zarr_format=3, consolidated=False),
     )
@@ -1248,16 +1252,6 @@ def find_continuum_ultra_merge_task_bytes(tile_pixels: int, n_slots: int) -> int
     return int(_TASK_BASELINE_BYTES + (16 * partials + 17) * tile_pixels)
 
 
-def with_resource_usage(timing, usage):
-    """A copy of a node task's one-row ``timing`` frame with the resource
-    monitor's ``usage`` series as columns (a list becomes one cell; scalars
-    broadcast)."""
-    timing = timing.copy()
-    for key, value in usage.items():
-        timing[key] = [value] if isinstance(value, list) else value
-    return timing
-
-
 def _stream_batches(
     paths,
     polarization_index,
@@ -1302,7 +1296,7 @@ def _stream_batches(
     import itertools
     from concurrent.futures import ThreadPoolExecutor
 
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     arrays = {role: _open_array(paths[role]) for role in role_tiles}
     cube = arrays["sky"]
@@ -1434,9 +1428,9 @@ def _open_array(path):
     read is retried."""
     import zarr
 
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
 
-    return _retry_transient_io(
+    return retry_transient_io(
         f"metadata of {path}", lambda: zarr.open_array(path, mode="r")
     )
 
@@ -1470,7 +1464,7 @@ def _read_region(regions_store, name, n_m, counters):
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
         unpack_plane_masks,
     )
-    from astroviper.utils.chunk_io import read_array_region
+    from astroviper.utils.io.chunk_io import read_array_region
 
     packed = read_array_region(
         os.path.join(regions_store, name), {}, counters=counters
@@ -1482,12 +1476,12 @@ def _write_slot(partials_store, slot, moment_partials):
     """Write moment partials ``(1, 1, 1, l, m)`` to a slot of a partials
     store, every chunk even if empty; returns the bytes stored."""
     from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        _write_array_region,
+        write_array_region,
     )
 
     n_l, n_m = moment_partials["integrated"].shape[-2:]
     return sum(
-        _write_array_region(
+        write_array_region(
             os.path.join(partials_store, name),
             (slice(slot, slot + 1), slice(0, n_l), slice(0, n_m)),
             moment_partials[field][0, 0, 0][None],
@@ -1512,10 +1506,6 @@ def _frequency_row(
     """The one-row timing frame of a frequency task."""
     import pandas as pd
 
-    from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        _execution_identity,
-    )
-
     cube = (counters["sky"], counters["primary_beam"])
     end_unixtime = time.time()
     row = {
@@ -1528,7 +1518,7 @@ def _frequency_row(
         "n_channels": int(processed.size),
         "start_unixtime": start_unixtime,
         "end_unixtime": end_unixtime,
-        **_execution_identity(),
+        **execution_identity(),
         "n_planes_read": sum(read["planes"] for read in cube),
         "n_chunks_read": sum(read["units_read"] for read in cube),
         "n_chunks_skipped": sum(read["units_skipped"] for read in cube),
@@ -1543,34 +1533,3 @@ def _frequency_row(
         "T_find_continuum_task": end_unixtime - start_unixtime,
     }
     return pd.DataFrame([row])
-
-
-def _gather_timing(input_data):
-    """The timing rows of the inputs of a reduce node (with the series of
-    GraphVIPER's resource monitor folded in) and their reduce records."""
-    import pandas as pd
-
-    timing, records = [], []
-    for item in input_data:
-        usage = item.get("resource_usage")
-        frame = item["timing_node_tasks"]
-        timing.append(frame if usage is None else with_resource_usage(frame, usage))
-        records.extend(item.get("timing_reduce_nodes", []))
-    return pd.concat(timing, ignore_index=True), records
-
-
-def _reduce_record(start_unixtime, input_data, combined):
-    """The timing record of a reduce node."""
-    from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        _execution_identity,
-    )
-
-    end_unixtime = time.time()
-    return {
-        "start_unixtime": start_unixtime,
-        "end_unixtime": end_unixtime,
-        "T_reduce_node": end_unixtime - start_unixtime,
-        **_execution_identity(),
-        "n_inputs": len(input_data),
-        "n_rows_out": int(len(combined)),
-    }

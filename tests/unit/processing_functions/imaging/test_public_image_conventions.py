@@ -4,12 +4,17 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.finalize_image import (
+from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
     finalize_image_products,
     multiply_taylor_polynomials,
+    prepare_cube_sky,
+    prepare_mfs_sky,
+    prepare_mvc_sky,
     public_continuum_layout,
     restore_finalized_image,
 )
+
+PREPARE_SKY = {None: prepare_cube_sky, "mfs": prepare_mfs_sky, "mvc": prepare_mvc_sky}
 
 
 def image_case(mode, *, n_taylor_terms=2):
@@ -95,35 +100,35 @@ def test_finalization_exposes_flat_sky_model_and_principal_residual(mode):
     image, intrinsic, rho = image_case(mode)
     original = image.copy(deep=True)
     out = finalize_image_products(
-        image, continuum_mode=mode, deconvolver="mtmfs" if mode else "hogbom"
+        image, prepare_sky=PREPARE_SKY[mode], deconvolver="mtmfs" if mode else "hogbom"
     )
     np.testing.assert_allclose(out.SKY_MODEL, intrinsic, atol=1.0e-15)
     np.testing.assert_allclose(out.SKY_RESIDUAL, rho, atol=1.0e-15)
     xr.testing.assert_identical(image, original)
-    assert finalize_image_products(out, continuum_mode=mode) is out
+    assert finalize_image_products(out, prepare_sky=PREPARE_SKY[mode]) is out
     assert not any(name in out for name in ("ALPHA", "ALPHA_ERROR", "BETA"))
 
 
 @pytest.mark.parametrize("mode", [None, "mfs", "mvc"])
 @pytest.mark.parametrize("target", [None, [6.0e-5, 5.0e-5, 0.0]])
 def test_restored_flat_sky_identity_uses_the_reported_residual(mode, target):
-    from astroviper.processing_functions.imaging.restore import (
-        _clean_beam_kernel_ft,
-        _convolve_with_clean_beam,
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_kernel_ft,
+        convolve_with_clean_beam,
     )
 
     image, _, _ = image_case(mode)
     out = finalize_image_products(
-        image, continuum_mode=mode, deconvolver="mtmfs" if mode else "hogbom"
+        image, prepare_sky=PREPARE_SKY[mode], deconvolver="mtmfs" if mode else "hogbom"
     )
     out, _ = restore_finalized_image(
         out, restoration_output="both", restoring_beam=target
     )
     beam = target or [3.0e-5, 2.0e-5, 0.0]
-    kernel = _clean_beam_kernel_ft(beam, 16, 16, 1.0e-5, np.float64, 1)
+    kernel = clean_beam_kernel_ft(beam, 16, 16, 1.0e-5, np.float64, 1)
     for index in np.ndindex(out.SKY_MODEL.shape[:3]):
         expected = (
-            _convolve_with_clean_beam(out.SKY_MODEL.values[index], kernel, 1)
+            convolve_with_clean_beam(out.SKY_MODEL.values[index], kernel, 1)
             + out.SKY_RESIDUAL.values[index]
         )
         np.testing.assert_allclose(
@@ -187,7 +192,7 @@ def test_owned_cube_buffers_preserve_restored_products(dtype, target, output):
 def test_mvc_flat_noise_restoration_is_apparent_not_common_beam():
     image, _, _ = image_case("mvc")
     finalized = finalize_image_products(
-        image, continuum_mode="mvc", deconvolver="mtmfs"
+        image, prepare_sky=prepare_mvc_sky, deconvolver="mtmfs"
     )
     out, _ = restore_finalized_image(finalized, restoration_output="both")
     np.testing.assert_allclose(
@@ -265,7 +270,9 @@ def test_public_polynomial_schema_zarr_roundtrip(tmp_path, mode, n_taylor_terms)
     template.attrs["continuum_bandwidth"] = 4e8
     result = public_continuum_layout(
         restore_finalized_image(
-            finalize_image_products(template, continuum_mode=mode, deconvolver="mtmfs"),
+            finalize_image_products(
+                template, prepare_sky=PREPARE_SKY[mode], deconvolver="mtmfs"
+            ),
             restoration_output="both",
         )[0]
     )
@@ -321,7 +328,7 @@ def test_finalized_images_are_not_corrected_by_the_primary_beam_again(mode):
 
     image, _, _ = image_case(mode)
     finalized = finalize_image_products(
-        image, continuum_mode=mode, deconvolver="mtmfs" if mode else "hogbom"
+        image, prepare_sky=PREPARE_SKY[mode], deconvolver="mtmfs" if mode else "hogbom"
     )
     original = finalized.copy(deep=True)
     with pytest.raises(ValueError, match="already flat sky"):
@@ -336,8 +343,9 @@ def test_public_cube_restoration_honors_beam_selection_and_overwrite():
     alternate = [4e-5, 3e-5, 0.1]
     image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0, 0, 1] = alternate
     finalized = finalize_image_products(image)
-    restored, _ = restore_image(
-        finalized,
+    restored = finalized
+    restore_image(
+        restored,
         restoration_output="primary_beam_corrected",
         beam_polarization_index=1,
     )
@@ -355,7 +363,9 @@ def test_flat_noise_uses_unmasked_inputs_and_releases_them(mode, output, target)
     """The PB cutoff must not discard finite apparent sky before convolution."""
     import weakref
 
-    from astroviper.processing_functions.imaging.restore import _restore_image_arrays
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_image_arrays,
+    )
 
     image, intrinsic, rho = image_case(mode)
     # Put a component below the cutoff, close enough to illuminate supported
@@ -391,7 +401,7 @@ def test_flat_noise_uses_unmasked_inputs_and_releases_them(mode, output, target)
     apparent_inputs = {}
     finalized = finalize_image_products(
         image,
-        continuum_mode=mode,
+        prepare_sky=PREPARE_SKY[mode],
         deconvolver="mtmfs" if mode else "hogbom",
         apparent_inputs=apparent_inputs,
     )
@@ -406,7 +416,7 @@ def test_flat_noise_uses_unmasked_inputs_and_releases_them(mode, output, target)
         restoring_beam=target,
         apparent_inputs=apparent_inputs,
     )
-    expected, _ = _restore_image_arrays(
+    expected, _ = restore_image_arrays(
         expected_residual.values,
         expected_model.values,
         np.tile([3e-5, 2e-5, 0.0], (1, expected_model.shape[1], 2, 1)),
@@ -431,11 +441,11 @@ def test_continuum_restoration_collects_inputs_only_for_flat_noise(
     import importlib
 
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imaging_conclude.restore"
     )
     image, _, _ = image_case(mode)
     finalizer = importlib.import_module(
-        "astroviper.processing_functions.imaging.finalize_image"
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
     )
     finalize = finalizer.finalize_image_products
     captured = []
@@ -465,17 +475,19 @@ def test_invalid_target_preserves_public_products_and_temporary_inputs(
 ):
     import importlib
 
-    backend = importlib.import_module("astroviper.processing_functions.imaging.restore")
+    backend = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_conclude.restore"
+    )
 
     def unexpected_restore(*args, **kwargs):
         pytest.fail("Target containment must be checked before convolution")
 
-    monkeypatch.setattr(backend, "_restore_image_arrays", unexpected_restore)
+    monkeypatch.setattr(backend, "restore_image_arrays", unexpected_restore)
     image, _, _ = image_case(mode)
     apparent_inputs = {} if output in ("apparent", "both") else None
     finalized = finalize_image_products(
         image,
-        continuum_mode=mode,
+        prepare_sky=PREPARE_SKY[mode],
         deconvolver="mtmfs" if mode else "hogbom",
         apparent_inputs=apparent_inputs,
     )
@@ -498,7 +510,7 @@ def test_invalid_target_preserves_public_products_and_temporary_inputs(
 def test_deferred_fallback_preserves_missing_beams_without_changing_pixels(
     missing, has_valid_fit
 ):
-    from astroviper.processing_functions.imaging.restore import NO_FIT_BEAM
+    from astroviper.utils.io.planes_without_fit import NO_FIT_BEAM
 
     image, _, _ = image_case(None)
     image = xr.concat([image, image.assign_coords(frequency=[1.1e9])], dim="frequency")
@@ -525,3 +537,92 @@ def test_deferred_fallback_preserves_missing_beams_without_changing_pixels(
     for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
         xr.testing.assert_identical(deferred[name], standalone[name])
     xr.testing.assert_identical(finalized, original)
+
+
+@pytest.mark.parametrize(
+    "mode,imager_name",
+    [
+        (None, "cube_single_field"),
+        ("mfs", "continuum_single_field"),
+        ("mvc", "continuum_mvc_single_field"),
+    ],
+)
+def test_registered_imager_finalizes_without_restoring(mode, imager_name):
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    image, intrinsic, residual = image_case(mode)
+    imager = IMAGERS[imager_name]
+    if mode is None:
+        timing = imager.imaging_conclude(
+            image,
+            {"primary_beam_limit": 0.2},
+            True,
+            False,
+            "both",
+            None,
+            None,
+            1,
+            "numpy",
+        )
+    else:
+        timing = imager.imaging_conclude(image, deconvolver="mtmfs", restore=False)
+        intrinsic = intrinsic.rename(taylor_term="frequency_polynomial")
+        residual = residual.rename(taylor_term="frequency_polynomial")
+    assert timing is None
+    assert image.SKY_MODEL.dims == intrinsic.dims
+    np.testing.assert_allclose(image.SKY_MODEL, intrinsic, atol=1e-15)
+    np.testing.assert_allclose(image.SKY_RESIDUAL, residual, atol=1e-15)
+    assert image.attrs["public_image_convention"] == "flat_sky"
+    assert "restored" not in image.attrs["data_groups"]
+    assert not any("RESTORED" in name for name in image.data_vars)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_mfs_reduces_beam_fit_sums_only_in_first_cycle(restore):
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    variables = IMAGERS["continuum_single_field"].additive_variables
+    beam_sums = {"MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR", "MFS_PRIMARY_BEAM_FIT_MOMENTS"}
+    assert beam_sums <= set(variables("anti_alias", True, restore, {}))
+    assert beam_sums.isdisjoint(variables("anti_alias", False, restore, {}))
+
+
+@pytest.mark.parametrize("storage", ["overlap", "read_only"])
+def test_restore_uses_a_separate_output_when_the_model_cannot_be_consumed(storage):
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_image_arrays,
+    )
+
+    image, _, _ = image_case(None)
+    residual = image.SKY_RESIDUAL.values.copy()
+    model = residual.view() if storage == "overlap" else image.SKY_MODEL.values.copy()
+    if storage == "read_only":
+        model.setflags(write=False)
+    saved = residual.copy()
+    args = residual, model, image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values, 1e-5
+    expected, _ = restore_image_arrays(*args, consume_model=False)
+    actual, timing = restore_image_arrays(*args, consume_model=True)
+    assert not timing["consumed_model"]
+    np.testing.assert_array_equal(actual["apparent"], expected["apparent"])
+    np.testing.assert_array_equal(residual, saved)
+
+
+@pytest.mark.parametrize("mode", ["mvc", "mfs"])
+def test_continuum_rejects_impossible_target_before_finalizing_pixels(
+    monkeypatch, mode
+):
+    from astroviper.processing_functions.imaging.imaging_conclude import finalize_image
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_continuum_image,
+    )
+
+    image, _, _ = image_case(mode)
+    original = image.copy(deep=True)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An impossible target reached pixel finalization")
+
+    monkeypatch.setattr(finalize_image, "finalize_image_products", unexpected)
+    with pytest.raises(ValueError, match="cannot be achieved"):
+        restore_continuum_image(image, restoring_beam=[5e-5, 1.5e-5, 0.0])
+    xr.testing.assert_identical(image, original)

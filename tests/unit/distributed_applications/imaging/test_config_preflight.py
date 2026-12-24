@@ -6,6 +6,9 @@ from xradio.measurement_set import open_processing_set
 from tests.unit.distributed_applications.imaging import (
     test_continuum as continuum_tests,
 )
+from tests.unit.distributed_applications.imaging.test_point_spread_function_cube_single_field import (
+    two_measurement_sets,
+)
 
 
 @pytest.fixture(scope="module")
@@ -50,9 +53,15 @@ def test_generated_continuum_image_records_coordinate_and_actual_product_checks(
         == "all_half_fourier_modes"
     )
     assert result["input_validation"] == validation
+    # The returned record is independent of the returned image's.
+    returned = deepcopy(result["input_validation"])
+    image_record = result["image"].attrs["input_validation"]
+    image_record["spectral_design"]["spectral_design_rank"] = 0
+    image_record["model_products"]["effective_scales"] = [1.0]
+    assert result["input_validation"] == returned
 
 
-def _run_cube(store, output, image_params, *, single_precision_image):
+def _run_cube(store, output, image_params, *, single_precision_image, overwrite=False):
     """Run the cube entry point with a fixed zero-iteration configuration."""
     import dask
     import xarray as xr
@@ -80,8 +89,65 @@ def _run_cube(store, output, image_params, *, single_precision_image):
             n_mapping_parallelism={"frequency": 2},
             single_precision_image=single_precision_image,
             processing_function_threads=1,
+            overwrite=overwrite,
         )
     return result, xr.open_zarr(output)
+
+
+def _image(imager, store, output, processing_set):
+    """The image of a cube or MFS run of the chunk engine, replacing ``output``."""
+    image_params = continuum_tests._tw_hydra_image_params(processing_set)
+    if imager == "cube":
+        image_params["n_taylor_terms"] = 1
+        return _run_cube(
+            store, output, image_params, single_precision_image=True, overwrite=True
+        )[1]
+    return continuum_tests._run_tw_hydra_continuum(
+        store,
+        output,
+        processing_set,
+        2,
+        "mfs",
+        {"weighting": "natural"},
+        image_params=image_params,
+        io_engine="chunk",
+    )[1]
+
+
+@pytest.mark.parametrize("imager", ["cube", "mfs"])
+def test_measurement_sets_that_name_other_variables(tmp_path, generated_store, imager):
+    """The chunk reader takes the variables of every measurement set from one
+    data group. Sets that are read and name others are refused before the
+    existing output is replaced; the names of a set that is not read, here the
+    first, do not matter."""
+    import numpy as np
+
+    processing_set = open_processing_set(str(generated_store))
+    output = tmp_path / "existing.img.zarr"
+    output.mkdir()
+    (output / "marker").write_bytes(b"existing output")
+    refused = two_measurement_sets(
+        generated_store, tmp_path / "refused.ps.zarr", second={"uvw": "UVW_2"}
+    )
+    with pytest.raises(ValueError, match="ms_1.*'UVW_2' as 'uvw'.*ms_0"):
+        _image(imager, refused, output, processing_set)
+    assert [path.name for path in output.iterdir()] == ["marker"]
+    assert (output / "marker").read_bytes() == b"existing output"
+
+    first_not_read = two_measurement_sets(
+        generated_store,
+        tmp_path / "first_not_read.ps.zarr",
+        first={"uvw": "UVW_2"},
+        offsets=(5e9, 0),
+    )
+    image = _image(imager, first_not_read, output, processing_set)
+    reference = _image(
+        imager, generated_store, tmp_path / "one.img.zarr", processing_set
+    )
+    np.testing.assert_array_equal(
+        image.POINT_SPREAD_FUNCTION, reference.POINT_SPREAD_FUNCTION
+    )
+    assert np.all(np.isfinite(image.POINT_SPREAD_FUNCTION))
 
 
 def test_generated_cube_records_channel_preflight(tmp_path, generated_store):
@@ -97,7 +163,6 @@ def test_generated_cube_records_channel_preflight(tmp_path, generated_store):
     assert len(image.attrs["input_validation"]["cube_channel_sampling"]) == 4
     assert result["input_validation"] == image.attrs["input_validation"]
     internal = {
-        "full_image_frequencies",
         "frequency_boundaries",
         "image_frequency_boundaries",
         "observation_frequency_boundaries",
@@ -137,7 +202,6 @@ def test_cube_graph_omits_driver_only_arrays_without_changing_images(
             assert "frequency_coords" not in task["image_params"]
             assert "spectral_diagnostics" not in task
             assert task["task_coords"]["frequency"]["data"].size > 0
-            assert "full_image_frequencies" not in task["image_frequency_attrs"]
             coordinate = task["task_coords"]["frequency"]
             assert len(coordinate["frequency_boundaries"]) == len(coordinate["data"])
             assert set(coordinate["frequency_boundaries"]) == {
@@ -329,9 +393,12 @@ def test_bad_polarization_dimensions_fail_before_io(
         raise AssertionError("Invalid polarization dimensions must fail before I/O")
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_io)
-    monkeypatch.setattr("astroviper.utils.io.write_zarr_image_store", forbidden_io)
     monkeypatch.setattr(
-        "astroviper.utils.io.create_empty_data_variables_on_disk", forbidden_io
+        "astroviper.utils.io.image_store.write_zarr_image_store", forbidden_io
+    )
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.create_empty_data_variables_on_disk",
+        forbidden_io,
     )
     with pytest.raises(
         ValueError, match="polarization_coords DataArray must have dimensions"
@@ -435,9 +502,12 @@ def test_invalid_clean_boxes_fail_before_io(
         raise AssertionError("Invalid clean_box must fail before I/O")
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_io)
-    monkeypatch.setattr("astroviper.utils.io.write_zarr_image_store", forbidden_io)
     monkeypatch.setattr(
-        "astroviper.utils.io.create_empty_data_variables_on_disk", forbidden_io
+        "astroviper.utils.io.image_store.write_zarr_image_store", forbidden_io
+    )
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.create_empty_data_variables_on_disk",
+        forbidden_io,
     )
     with pytest.raises(ValueError, match="clean_box"):
         driver(str(tmp_path / "never-opened.ps.zarr"), str(output), **config)
@@ -482,9 +552,12 @@ def test_missing_briggs_robust_fails_before_io(
         raise AssertionError("Missing robust must fail before input reads or writes")
 
     monkeypatch.setattr("xradio.measurement_set.open_processing_set", forbidden_io)
-    monkeypatch.setattr("astroviper.utils.io.write_zarr_image_store", forbidden_io)
     monkeypatch.setattr(
-        "astroviper.utils.io.create_empty_data_variables_on_disk", forbidden_io
+        "astroviper.utils.io.image_store.write_zarr_image_store", forbidden_io
+    )
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.create_empty_data_variables_on_disk",
+        forbidden_io,
     )
     with pytest.raises(KeyError, match="robust"):
         driver(str(tmp_path / "never-opened.ps.zarr"), str(output), **config)
@@ -494,3 +567,42 @@ def test_missing_briggs_robust_fails_before_io(
         assert list(output.iterdir()) == [output / "sentinel"]
     else:
         assert not output.exists()
+
+
+@pytest.mark.parametrize("workflow", ["cube", "mfs"])
+@pytest.mark.parametrize("fft_backend", ["numpy", "SciPy", "fftw", "NumPy"])
+def test_the_imagers_take_numpy_and_refuse_misspelt_fft_backends(
+    monkeypatch, tmp_path, workflow, fft_backend
+):
+    """Both imagers' schemas allow "numpy": the run passes every check and reaches
+    the processing set. A misspelt library is refused before any I/O."""
+    from astroviper.distributed_applications.imaging import (
+        image_continuum_single_field,
+        image_cube_single_field,
+    )
+    from tests.unit.processing_functions.imaging.config_check.test_full_validation import (
+        configuration,
+    )
+
+    config = configuration()
+    config["fft_backend"] = fft_backend
+    if workflow == "cube":
+        config["image_params"]["n_taylor_terms"] = 1
+        config["deconvolver"] = "hogbom"
+        driver = image_cube_single_field
+    else:
+        config["continuum_mode"] = workflow
+        driver = image_continuum_single_field
+
+    def opened(*args, **kwargs):
+        raise RuntimeError("the processing set is opened")
+
+    monkeypatch.setattr("xradio.measurement_set.open_processing_set", opened)
+    output = tmp_path / "never-created.img.zarr"
+    if fft_backend == "numpy":
+        expected = pytest.raises(RuntimeError, match="the processing set is opened")
+    else:
+        expected = pytest.raises(AssertionError, match="fft_backend")  # the schema
+    with expected:
+        driver(str(tmp_path / "never-opened.ps.zarr"), str(output), **config)
+    assert not output.exists()

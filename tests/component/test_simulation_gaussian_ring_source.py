@@ -26,15 +26,19 @@ except (ImportError, OSError):
     )
 
 import astroviper.distributed_applications as distributed_applications  # noqa: E402
-from astroviper.processing_functions.imaging.restore import (  # noqa: E402
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_model,  # noqa: E402
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (  # noqa: E402
+    elliptical_gaussian_kernel,
 )
 from astroviper.processing_functions.simulation import (  # noqa: E402
     gaussian_ring_image,
     gaussian_ring_uv_response,
 )
-from astroviper.utils.beam_models import airy_disk_model  # noqa: E402
-from astroviper.utils.telescope_layout import read_telescope_layout  # noqa: E402
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,  # noqa: E402
+)
 
 ARC = np.pi / (180 * 3600)
 PHASE_CENTER = SkyCoord(ra="04h31m38.4s", dec="+18d13m57.7s", frame="icrs")
@@ -177,7 +181,7 @@ def test_gaussian_disk_is_simulated_and_recovered(tmp_path):
     for flux, ring in zip(RING_FLUX, shape, strict=True):
         sky += flux * gaussian_ring_image(l_grid, m_grid, *ring) * pixel_area
     sky[tuple(IMAGE_SIZE // 2)] += FLUX_STAR
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         *IMAGE_SIZE, beam[0] / (CELL_ARCSEC * ARC), beam[1] / (CELL_ARCSEC * ARC), beam[2], np.float64
     )  # fmt: skip
     expected_restored = scipy.fft.irfft2(

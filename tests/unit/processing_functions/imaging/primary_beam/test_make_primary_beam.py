@@ -9,16 +9,14 @@ required) and check the contract of the produced ``PRIMARY_BEAM`` variable.
 
 import numpy as np
 import pytest
+import xarray as xr
 
-from astroviper.processing_functions.imaging.primary_beam.make_pb_symmetric import (
-    airy_disk_rorder,
-    airy_disk_rorder_v2,
-)
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+    complete_primary_beam_params,
     make_primary_beam_single_field,
-    resolve_primary_beam_params,
+    resolve_primary_beam_model,
 )
-from astroviper.utils.beam_models import airy_disk_model
 
 ARCSEC = np.pi / (180 * 3600)
 
@@ -46,21 +44,20 @@ def _make_empty_residual_image(
         do_sky_coords=False,
     )
     img_xds.attrs["type"] = "image_dataset"
-    img_xds = img_xds.xr_img.add_data_group(
+    img_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
-    image_params = {"image_size": list(image_size), "cell_size": cell}
-    return img_xds, image_params
+    return img_xds
 
 
 def test_make_primary_beam_single_field_basic():
     """PRIMARY_BEAM is created with the right shape, dims, attrs and data group."""
-    img_xds, image_params = _make_empty_residual_image()
+    img_xds = _make_empty_residual_image()
 
-    img_xds, return_df = make_primary_beam_single_field(
+    return_df = make_primary_beam_single_field(
         img_xds,
-        image_params,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -89,10 +86,10 @@ def test_make_primary_beam_single_field_basic():
 
 def test_make_primary_beam_single_field_dtype():
     """float_dtype controls the output precision."""
-    img_xds, image_params = _make_empty_residual_image()
-    img_xds, _ = make_primary_beam_single_field(
+    img_xds = _make_empty_residual_image()
+    make_primary_beam_single_field(
         img_xds,
-        image_params,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
         float_dtype=np.float32,
@@ -102,18 +99,18 @@ def test_make_primary_beam_single_field_dtype():
 
 def test_make_primary_beam_single_field_noop_when_present():
     """A second call is a no-op when the data group already has a primary beam."""
-    img_xds, image_params = _make_empty_residual_image()
-    img_xds, _ = make_primary_beam_single_field(
+    img_xds = _make_empty_residual_image()
+    make_primary_beam_single_field(
         img_xds,
-        image_params,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
     first = img_xds["PRIMARY_BEAM"].values.copy()
 
-    img_xds, return_df = make_primary_beam_single_field(
+    return_df = make_primary_beam_single_field(
         img_xds,
-        image_params,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -123,12 +120,12 @@ def test_make_primary_beam_single_field_noop_when_present():
 
 def test_make_primary_beam_single_field_symmetry():
     """The beam is symmetric about the image centre."""
-    img_xds, image_params = _make_empty_residual_image(
+    img_xds = _make_empty_residual_image(
         image_size=(65, 65), frequency_coords=(1.0e11,)
     )
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
-        image_params,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -144,12 +141,10 @@ def test_make_primary_beam_single_field_symmetry():
 
 def test_make_primary_beam_single_field_frequency_scaling():
     """Lower frequency gives a wider beam (higher value away from centre)."""
-    img_xds, image_params = _make_empty_residual_image(
-        frequency_coords=(1.0e11, 1.2e11)
-    )
-    img_xds, _ = make_primary_beam_single_field(
+    img_xds = _make_empty_residual_image(frequency_coords=(1.0e11, 1.2e11))
+    make_primary_beam_single_field(
         img_xds,
-        image_params,
+        airy_disk_model("alma"),
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
     )
@@ -160,21 +155,14 @@ def test_make_primary_beam_single_field_frequency_scaling():
 
 def test_primary_beam_is_casa_power_pattern():
     """PRIMARY_BEAM follows the CASA definition: for the CASA variant, the
-    shared CASA-compatible Airy voltage pattern squared (power), identical to
-    the simulation code."""
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    CASA-compatible Airy voltage pattern of the simulator squared."""
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         casa_airy_disk_response,
     )
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        casa_airy_disk_response as simulation_casa_airy_disk_response,
-    )
 
-    assert simulation_casa_airy_disk_response is casa_airy_disk_response
-
-    img_xds, image_params = _make_empty_residual_image()
-    img_xds, _ = make_primary_beam_single_field(
+    img_xds = _make_empty_residual_image()
+    make_primary_beam_single_field(
         img_xds,
-        image_params,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
         beam_model=airy_disk_model("alma", func="casa_airy"),
@@ -199,16 +187,14 @@ def test_primary_beam_is_casa_power_pattern():
 def test_primary_beam_is_the_airy_disk_inside_max_rad_and_zero_beyond():
     """CASA's ALMA beam is its Airy power pattern, as before the cut, bit for bit
     inside max_rad_1GHz / (frequency / 1 GHz) and zero beyond it, as CASA's .pb."""
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         casa_airy_disk_response,
     )
 
     casa = airy_disk_model("alma", func="casa_airy")
     max_rad = casa["max_rad_1GHz"]
-    img_xds, image_params = _make_empty_residual_image(
-        frequency_coords=(1.0e11, 2.3e11, 9.5e11)
-    )
-    img_xds, _ = make_primary_beam_single_field(img_xds, image_params, beam_model=casa)
+    img_xds = _make_empty_residual_image(frequency_coords=(1.0e11, 2.3e11, 9.5e11))
+    make_primary_beam_single_field(img_xds, beam_model=casa)
     l_axis = img_xds.l.values[None, :, None]
     m_axis = img_xds.m.values[None, None, :]
     frequency = img_xds.frequency.values[:, None, None]
@@ -230,12 +216,12 @@ def test_primary_beam_is_the_airy_disk_inside_max_rad_and_zero_beyond():
         ("ngvla", (3.0e10, 9.3e10), 4.0),
     ],
 )
-def test_default_primary_beam_is_the_uncut_textbook_airy_disk(
+def test_primary_beam_of_a_telescope_is_the_uncut_textbook_airy_disk(
     telescope, frequency_coords, cell_arcsec
 ):
-    """The default beam of a telescope is the textbook Airy power pattern, to
+    """The beam of a telescope is the textbook Airy power pattern, to
     1e-9 (its radial table), with its first sidelobe beyond CASA's table radius."""
-    from astroviper.processing_functions.imaging.primary_beam.airy_disk import (
+    from astroviper.processing_functions.antenna_beams.airy_disk import (
         airy_disk_response,
     )
 
@@ -266,102 +252,92 @@ def test_default_primary_beam_is_the_uncut_textbook_airy_disk(
     assert (pb[np.broadcast_to(beyond, pb.shape)] > 1e-3).any()
 
 
-def test_airy_disk_rorder_versions_agree():
-    """The reference and fast Airy-disk implementations produce the same beam."""
-    freq_chan = np.array([1.0e11, 1.1e11])
-    pol = ["I"]
-    pb_params = {
-        "list_dish_diameters": np.array([10.7]),
-        "list_blockage_diameters": np.array([0.75]),
-        "ipower": 1,
-    }
-    grid_params = {
-        "cell_size": np.array([-2.0, 2.0]) * ARCSEC,
-        "image_size": (64, 64),
-        "image_center": (32, 32),
-    }
-    pb_v1 = airy_disk_rorder(freq_chan, pol, pb_params, grid_params)
-    pb_v2 = airy_disk_rorder_v2(freq_chan, pol, pb_params, grid_params)
-    assert pb_v1.shape == pb_v2.shape
-    np.testing.assert_allclose(pb_v1, pb_v2, atol=1e-4)
-
-
-@pytest.mark.parametrize("lookup_frequency_max", [[1.1e11], np.nan, np.inf])
-def test_airy_disk_rejects_non_scalar_or_non_finite_lookup_bound(
-    lookup_frequency_max,
-):
-    """A malformed public lookup bound must not reach interpolation."""
-    with pytest.raises(ValueError, match="must be a finite scalar"):
-        airy_disk_rorder_v2(
-            np.array([1.0e11, 1.1e11]),
-            ["I"],
-            {
-                "list_dish_diameters": np.array([10.7]),
-                "list_blockage_diameters": np.array([0.75]),
-                "ipower": 1,
-            },
-            {
-                "cell_size": np.array([-2.0, 2.0]) * ARCSEC,
-                "image_size": (8, 8),
-                "image_center": (4, 4),
-            },
-            lookup_frequency_max=lookup_frequency_max,
-        )
-
-
-def test_airy_disk_rejects_lookup_bound_below_requested_channel():
-    """A short lookup table must fail rather than clamp the physical beam."""
-    with pytest.raises(ValueError, match="at least the maximum requested"):
-        airy_disk_rorder_v2(
-            np.array([1.0e11, 1.1e11]),
-            ["I"],
-            {
-                "list_dish_diameters": np.array([10.7]),
-                "list_blockage_diameters": np.array([0.75]),
-                "ipower": 1,
-            },
-            {
-                "cell_size": np.array([-2.0, 2.0]) * ARCSEC,
-                "image_size": (8, 8),
-                "image_center": (4, 4),
-            },
-            lookup_frequency_max=1.05e11,
-        )
-
-
 def _primary_beam(
     primary_beam_params, frequency_coords=(1.0e9, 1.5e9), cell_arcsec=80.0
 ):
-    img_xds, image_params = _make_empty_residual_image(
+    img_xds = _make_empty_residual_image(
         cell_arcsec=cell_arcsec, frequency_coords=frequency_coords
     )
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
-        image_params,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
-        **resolve_primary_beam_params(primary_beam_params),
+        beam_model=resolve_primary_beam_model(primary_beam_params),
     )
     return img_xds
 
 
-def test_primary_beam_params_none_and_alma_are_the_default_beam():
-    """primary_beam_params None and {"telescope": "alma"} give today's beam bit for bit."""
-    img_xds, image_params = _make_empty_residual_image(
-        cell_arcsec=80.0, frequency_coords=(1.0e9, 1.5e9)
+def _processing_set(telescope, dish):
+    """A processing set of one Measurement Set that has antennas only."""
+    antenna_xds = xr.Dataset(
+        {"ANTENNA_DISH_DIAMETER": ("antenna_name", [dish, dish])},
+        coords={
+            "antenna_name": ["a", "b"],
+            "telescope_name": ("antenna_name", [telescope, telescope]),
+        },
+        attrs={"type": "antenna"},
     )
-    img_xds, _ = make_primary_beam_single_field(
-        img_xds,
-        image_params,
-        image_data_group_in_name="residual",
-        image_data_group_out_name="residual",
+    ps_xdt = xr.DataTree.from_dict(
+        {"/ms_0": xr.Dataset(), "/ms_0/antenna_xds": antenna_xds}
     )
-    default = img_xds["PRIMARY_BEAM"].values
-    assert resolve_primary_beam_params(None) == {}
-    for params in (None, {"telescope": "alma"}, {"telescope": "ALMA"}):
-        np.testing.assert_array_equal(
-            _primary_beam(params)["PRIMARY_BEAM"].values, default
-        )
+    ps_xdt.attrs["type"] = "processing_set"
+    ps_xdt["ms_0"].attrs["type"] = "visibility"
+    return ps_xdt
+
+
+@pytest.mark.parametrize("params", [None, {}])
+@pytest.mark.parametrize(
+    ("telescope", "dish", "model"), [("ALMA", 12.0, "alma"), ("ACA", 7.0, "aca")]
+)
+def test_the_default_diameters_are_those_of_the_antennas(
+    params, telescope, dish, model
+):
+    completed = complete_primary_beam_params(params, _processing_set(telescope, dish))
+    assert resolve_primary_beam_model(completed) == airy_disk_model(model)
+
+
+def test_given_numbers_replace_those_of_the_antennas():
+    ps_xdt = _processing_set("VLA", 25.0)
+    params = {"effective_dish_diameter": 24.0, "max_rad_1GHz": 0.02}
+    given = dict(params)
+    assert complete_primary_beam_params(params, ps_xdt) == {
+        "effective_dish_diameter": 24.0,
+        "blockage_diameter": 2.36,
+        "max_rad_1GHz": 0.02,
+    }
+    assert params == given
+    with pytest.raises(ValueError, match="matching diameters"):
+        complete_primary_beam_params({"effective_dish_diameter": 2.0}, ps_xdt)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"effective_dish_diameter": 24.0, "blockage_diameter": 2.0},
+        {"telescope": "vla"},
+        {"telescope": "alma", "blockage_diameter": 0.0},
+        {"beam_model": airy_disk_model("aca")},
+    ],
+)
+def test_a_complete_beam_does_not_need_antennas(params):
+    completed = complete_primary_beam_params(params, None)
+    assert completed == params
+    assert completed is not params
+
+
+def test_a_processing_set_without_antennas_is_refused():
+    ps_xdt = _processing_set("ALMA", 12.0)
+    del ps_xdt["ms_0"]["antenna_xds"]
+    with pytest.raises(KeyError, match="no antenna_xds.*effective_dish_diameter"):
+        complete_primary_beam_params(None, ps_xdt)
+
+
+@pytest.mark.parametrize(
+    "params", [None, {}, {"max_rad_1GHz": 0.02}, {"effective_dish_diameter": 25.0}]
+)
+def test_a_beam_without_diameters_is_refused(params):
+    with pytest.raises(ValueError, match="effective_dish_diameter and blockage"):
+        resolve_primary_beam_model(params)
 
 
 def test_primary_beam_params_vla_beam():
@@ -369,12 +345,12 @@ def test_primary_beam_params_vla_beam():
     picks (34052 MHz at the 33 GHz tie, 43948 MHz in Q band at 45 GHz) at the
     exact radius, and zero beyond 58 arcmin at 1 GHz; with n_sample, on CASA's
     lookup table."""
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        polynomial_beam_response,
-    )
-    from astroviper.utils.beam_models import (
+    from astroviper.processing_functions.antenna_beams.beam_models import (
         EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ,
         read_beam_polynomial_coefficients,
+    )
+    from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+        polynomial_beam_response,
     )
 
     assert EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ == pytest.approx(
@@ -409,8 +385,8 @@ def test_primary_beam_params_vla_beam():
             np.testing.assert_array_equal(
                 pb.values[0, f, 0], np.where(outside, 0.0, expected)
             )
-    resolved = resolve_primary_beam_params({"telescope": "vla", "max_rad_1GHz": 0.02})
-    assert resolved["beam_model"].attrs["max_rad_1GHz"] == 0.02
+    resolved = resolve_primary_beam_model({"telescope": "vla", "max_rad_1GHz": 0.02})
+    assert resolved.attrs["max_rad_1GHz"] == 0.02
 
 
 def test_primary_beam_params_numbers_equal_to_a_telescope_give_its_beam():
@@ -440,8 +416,12 @@ def test_primary_beam_params_numbers_equal_to_a_telescope_give_its_beam():
     [
         ({"telescope": "gbt"}, "telescope"),
         ({"dish_diameter": 12.0}, "Unknown primary_beam_params"),
-        ({"effective_dish_diameter": 0.0}, "dish diameter must be strictly positive"),
-        ({"blockage_diameter": 11.0}, "matching diameters"),
+        (
+            {"effective_dish_diameter": 0.0},
+            "effective_dish_diameter must be strictly positive",
+        ),
+        ({"blockage_diameter": -1.0}, "blockage_diameter must not be negative"),
+        ({"telescope": "alma", "blockage_diameter": 11.0}, "matching diameters"),
         ({"max_rad_1GHz": 0.0}, "max_rad_1GHz must be strictly positive"),
         (
             {"telescope": "vla", "effective_dish_diameter": 25.0},
@@ -463,11 +443,13 @@ def test_primary_beam_params_numbers_equal_to_a_telescope_give_its_beam():
 )
 def test_primary_beam_params_refused(primary_beam_params, match):
     with pytest.raises(ValueError, match=match):
-        resolve_primary_beam_params(primary_beam_params)
+        resolve_primary_beam_model(primary_beam_params)
 
 
 def _beam_model(name, casa=False):
-    from astroviper.utils.beam_models import read_beam_polynomial_coefficients
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        read_beam_polynomial_coefficients,
+    )
 
     if name == "EVLA_":
         return read_beam_polynomial_coefficients(name, n_sample=10000 if casa else None)
@@ -488,8 +470,7 @@ def _beam_model(name, casa=False):
 def test_primary_beam_is_the_simulator_beam(name, frequency_coords, casa):
     """The primary beam of a beam model is |J_pp|**2 of the simulator's
     sample_jones for that model, inside and beyond CASA's max_rad_1GHz."""
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        evaluate_beam_models,
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         pack_beam_models,
         sample_jones,
     )
@@ -509,14 +490,11 @@ def test_primary_beam_is_the_simulator_beam(name, frequency_coords, casa):
     l_grid, m_grid = np.meshgrid(img_xds.l.values, img_xds.m.values, indexing="ij")
     outside = np.hypot(l_grid, m_grid) >= max_rad / (frequency[:, None, None] / 1e9)
     assert outside.any(axis=(1, 2)).all() and not outside.all(axis=(1, 2)).any()
-    evaluated, parallactic_angle = evaluate_beam_models(
-        [model], np.array([0.0]), frequency, np.zeros((1, 2)), np.zeros(3)
-    )
     jones = sample_jones(
-        pack_beam_models(evaluated)[0],
+        pack_beam_models([model], frequency)[0],
         np.stack([l_grid.ravel(), m_grid.ravel()], axis=-1),
         frequency,
-        parallactic_angle[0],
+        0.0,
     )
     simulated = (np.abs(jones[:, :, 0]) ** 2).T.reshape(outside.shape)
     # 1e-9: the imager's "airy" beam is a radial table (AIRY_TABLE_STEP)
@@ -539,27 +517,22 @@ def test_primary_beam_params_beam_model_is_the_telescope_beam(telescope):
 
 
 def test_primary_beam_params_beam_model_is_normalized():
-    legacy = {"dish_diam": 10.7, "blockage_diam": 0.75, "max_rad_1GHz": 0.0311}
-    assert resolve_primary_beam_params({"beam_model": legacy})["beam_model"] == {
-        "func": "casa_airy",
+    model = {"dish_diameter": 10.7, "max_rad_1GHz": 0.0311}
+    assert resolve_primary_beam_model({"beam_model": model}) == {
+        "func": "airy",
         "dish_diameter": 10.7,
-        "blockage_diameter": 0.75,
+        "blockage_diameter": 0.0,
         "max_rad_1GHz": 0.0311,
     }
 
 
 def _zernike_model():
-    from astroviper.utils.beam_models import read_aperture_polynomial_coefficients
-
-    return read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-
-
-def _jones_image_model():
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        make_airy_jones_beam,
+    from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+        aperture_model,
+        as_dataset,
     )
 
-    return make_airy_jones_beam(airy_disk_model("alma"), [1e11], {"image_size": [8, 8]})
+    return as_dataset(aperture_model(0), ["XX", "XY", "YX", "YY"])
 
 
 @pytest.mark.parametrize(
@@ -577,11 +550,6 @@ def _jones_image_model():
         ),
         (
             lambda: {"beam_model": _zernike_model()},
-            ValueError,
-            "analytic mapping or beam-polynomial dataset",
-        ),
-        (
-            lambda: {"beam_model": _jones_image_model()},
             ValueError,
             "analytic mapping or beam-polynomial dataset",
         ),
@@ -617,15 +585,13 @@ def _jones_image_model():
 )
 def test_primary_beam_params_beam_model_refused(primary_beam_params, error, match):
     with pytest.raises(error, match=match):
-        resolve_primary_beam_params(primary_beam_params())
+        resolve_primary_beam_model(primary_beam_params())
 
 
 def test_primary_beam_of_a_zernike_model_refused():
-    img_xds, image_params = _make_empty_residual_image()
+    img_xds = _make_empty_residual_image()
     with pytest.raises(ValueError, match="analytic mapping or beam-polynomial dataset"):
-        make_primary_beam_single_field(
-            img_xds, image_params, beam_model=_zernike_model()
-        )
+        make_primary_beam_single_field(img_xds, beam_model=_zernike_model())
 
 
 def test_primary_beam_of_func_none_is_uniform():

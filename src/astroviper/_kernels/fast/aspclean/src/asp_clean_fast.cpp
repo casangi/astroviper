@@ -51,7 +51,6 @@
 #include <new>
 #include <numeric>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -59,6 +58,7 @@
 #include "asp_fft.hpp"
 #include "asp_fft2.hpp"
 #include "asp_lbfgs.hpp"
+#include "parallel_for.hpp"
 #include "scalar_buffer.hpp"
 #include "strict_fp.hpp"
 #include "asp_certified.hpp"
@@ -3198,14 +3198,7 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };
-    if (nthreads == 1) {
-        worker();
-    } else {
-        std::vector<std::thread> pool;
-        pool.reserve(nthreads);
-        for (int i = 0; i < nthreads; ++i) pool.emplace_back(worker);
-        for (auto& t : pool) t.join();
-    }
+    astroviper::run_threads(nthreads, [&](int) { worker(); });
 }
 
 #if ASP_DEVICE

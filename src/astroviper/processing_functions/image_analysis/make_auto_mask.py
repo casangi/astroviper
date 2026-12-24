@@ -7,10 +7,10 @@ before every model update.
 import math
 
 import numpy as np
-import scipy.fft
 import scipy.ndimage
 import toolviper.utils.logger as logger
 
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     chauvenet_sample,
 )
@@ -120,8 +120,22 @@ def _plane_thresholds(peak, sidelobe, location, noise, params):
     )
 
 
-def _prune(mask, min_pixels):
-    """``mask`` without its 4-connected regions of fewer than ``min_pixels``."""
+def prune(mask, min_pixels):
+    """``mask`` without its 4-connected regions of fewer than ``min_pixels``.
+
+    Parameters
+    ----------
+    mask : numpy.ndarray
+        2-D bool.
+    min_pixels : float
+        Regions of fewer pixels are removed.
+
+    Returns
+    -------
+    numpy.ndarray
+        Bool, shaped as ``mask``; ``mask`` itself, not a copy, when no pixel is
+        set.
+    """
     if not mask.any():
         return mask
     box = _bounding_box(mask)
@@ -133,18 +147,17 @@ def _prune(mask, min_pixels):
     return pruned
 
 
-def _convolve(box, kernel):
+def _convolve(box, kernel, fft_backend="scipy"):
     """Convolution of a bool ``box``, padded to the FFT size, two spectra at most."""
     shape = [
-        scipy.fft.next_fast_len(size + kernel.shape[0] - 1, real=True)
-        for size in box.shape
+        fft.next_fast_len(size + kernel.shape[0] - 1, real=True) for size in box.shape
     ]
-    spectrum = scipy.fft.rfft2(box.astype(np.float64), shape)
-    spectrum *= scipy.fft.rfft2(kernel, shape)
-    return scipy.fft.irfft2(spectrum, shape)
+    spectrum = fft.rfft2(box.astype(np.float64), shape, fft_backend=fft_backend)
+    spectrum *= fft.rfft2(kernel, shape, fft_backend=fft_backend)
+    return fft.irfft2(spectrum, shape, fft_backend=fft_backend)
 
 
-def _smooth_and_cut(mask, kernel, cut_threshold):
+def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="scipy"):
     """``mask`` smoothed with ``kernel`` and cut at a fraction of its peak."""
     if not mask.any():
         return mask
@@ -153,7 +166,7 @@ def _smooth_and_cut(mask, kernel, cut_threshold):
     half_width = kernel.shape[0] // 2
     box = _bounding_box(mask)
     reach = _bounding_box(mask, half_width)
-    smoothed = _convolve(mask[box], kernel)[
+    smoothed = _convolve(mask[box], kernel, fft_backend)[
         tuple(
             slice(
                 wide.start - narrow.start + half_width,
@@ -180,7 +193,15 @@ def _grow(mask, constraint, iterations):
 
 
 def _update_plane_mask(
-    plane, support, previous_mask, sidelobe, beam, delta, threshold_reached, params
+    plane,
+    support,
+    previous_mask,
+    sidelobe,
+    beam,
+    delta,
+    threshold_reached,
+    params,
+    fft_backend="scipy",
 ):
     """The mask of one plane after one residual update.
 
@@ -203,6 +224,8 @@ def _update_plane_mask(
         ``threshold``; only then does ``min_percent_change`` stop its mask.
     params : dict
         Complete ``auto_mask_params``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library of the smoothing.
 
     Returns
     -------
@@ -211,8 +234,8 @@ def _update_plane_mask(
     stop : bool
         Do not update the mask of this plane again.
     """
-    from astroviper.processing_functions.imaging.restore import (
-        _elliptical_gaussian_kernel,
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        elliptical_gaussian_kernel,
     )
 
     major, minor, position_angle = (float(value) for value in beam)
@@ -241,7 +264,7 @@ def _update_plane_mask(
 
     major_pixels = params["smooth_factor"] * major / delta
     kernel_size = 2 * math.ceil(KERNEL_HALF_WIDTH * major_pixels) + 1
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         kernel_size,
         kernel_size,
         major_pixels,
@@ -259,19 +282,19 @@ def _update_plane_mask(
 
     mask = plane > mask_threshold
     if params["min_beam_fraction"] > 0:
-        mask = _prune(mask & support, prune_pixels)
-    mask = _smooth_and_cut(mask, kernel, params["cut_threshold"])
+        mask = prune(mask & support, prune_pixels)
+    mask = _smooth_and_cut(mask, kernel, params["cut_threshold"], fft_backend)
     mask |= previous_mask
 
     if params["grow_iterations"] > 0 and previous_mask.any():
         grown = _grow(previous_mask, plane > grow_threshold, params["grow_iterations"])
         if params["min_beam_fraction"] > 0 and params["grow_prune"]:
-            grown = _prune(grown, prune_pixels)
-        mask |= _smooth_and_cut(grown, kernel, params["cut_threshold"])
+            grown = prune(grown, prune_pixels)
+        mask |= _smooth_and_cut(grown, kernel, params["cut_threshold"], fft_backend)
 
     if params["negative_threshold"] > 0:
         mask |= _smooth_and_cut(
-            plane < negative_threshold, kernel, params["cut_threshold"]
+            plane < negative_threshold, kernel, params["cut_threshold"], fft_backend
         )
 
     mask &= support
@@ -301,6 +324,7 @@ def make_auto_mask(
     image_data_group_in_name="residual",
     image_data_group_out_name="residual",
     image_data_group_out_modified=None,
+    fft_backend="scipy",
     *,
     input_checked: bool = False,
 ):
@@ -325,7 +349,7 @@ def make_auto_mask(
         residual update. The mask is written to it as the ``mask`` of the
         output group.
     auto_mask_params : dict
-        Keys of :data:`AUTO_MASK_DEFAULTS`; those left out take these defaults.
+        Keys of :data:`~astroviper.processing_functions.image_analysis.make_auto_mask.AUTO_MASK_DEFAULTS`; those left out take these defaults.
     primary_beam_limit : float, optional
         Fraction of the peak primary beam: the pixels below it and where the
         primary beam is 0 stay outside the statistics and the mask.
@@ -339,7 +363,19 @@ def make_auto_mask(
         ``min_percent_change`` stop a mask.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     image_data_group_in_name : str, optional
         Data group of the residual. Default ``"residual"``.
     image_data_group_out_name : str, optional
@@ -347,6 +383,10 @@ def make_auto_mask(
     image_data_group_out_modified : dict, optional
         Role to data-variable name of the output group. Default
         ``{"mask": "MASK"}``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -362,13 +402,14 @@ def make_auto_mask(
         did not change or changed by less than that percentage.
     """
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_auto_mask_params,
             check_primary_beam_limit,
         )
 
         check_auto_mask_params(auto_mask_params)
         check_primary_beam_limit(primary_beam_limit)
+        fft.check_fft_backend(fft_backend)
 
     params = {**AUTO_MASK_DEFAULTS, **auto_mask_params}
     if image_data_group_out_modified is None:
@@ -415,7 +456,7 @@ def make_auto_mask(
     if threshold_reached is None:
         threshold_reached = np.zeros(planes_shape, dtype=bool)
 
-    with scipy.fft.set_workers(processing_function_threads):
+    with fft.set_workers(processing_function_threads, fft_backend=fft_backend):
         for index in np.ndindex(planes_shape):
             if planes_stopped[index]:
                 continue
@@ -432,6 +473,7 @@ def make_auto_mask(
                 delta,
                 bool(threshold_reached[index]),
                 params,
+                fft_backend,
             )
 
     img_xds[image_data_group_out["mask"]] = (

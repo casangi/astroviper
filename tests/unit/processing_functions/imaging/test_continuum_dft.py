@@ -1,18 +1,19 @@
 """Unit tests for the direct Fourier transform option of continuum (MFS) imaging.
 
-``gridding_kernel_params={"type": "dft"}`` makes the Taylor residuals, the Taylor
+``gridder="direct_fourier_transform"`` makes the Taylor residuals, the Taylor
 PSFs and the model visibilities of a continuum map task by the exact transforms of
-:mod:`astroviper.processing_functions.imaging.direct_fourier_transform`, whose
-convention is the measurement equation of ``simulate_processing_set``. A polarized
+:mod:`astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`, whose
+phase is that of ``simulate_processing_set``. A polarized
 point source simulated on an off-centre pixel (four correlations, the ALMA 12 m
 primary beam, one channel or two channels 4 percent apart), with and without the w
 term, must:
 
-* image to its apparent flux at its pixel: Taylor term ``t`` there is the
-  weighted mean of ``x**t`` times the apparent flux of each channel, and order
-  ``k`` of the PSF at the phase centre the weighted mean of ``x**k``;
+* image to its value at its pixel, ``n`` times the apparent flux density: Taylor
+  term ``t`` there is the weighted mean of ``x**t`` times the value of each
+  channel, and order ``k`` of the PSF at the phase centre the weighted mean of
+  ``x**k``;
 * leave a residual at rounding for the true Taylor model (with two channels the
-  two Taylor terms that pass through the two apparent fluxes);
+  two Taylor terms that pass through the two values);
 * give the same products in repeated runs and for every thread count, bit for bit.
 
 All data are small and simulated (no downloads).
@@ -26,26 +27,32 @@ from xradio.image import make_empty_sky_image
 from xradio.measurement_set import load_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     LINEAR_CORR_TO_STOKES,
 )
-from astroviper.processing_functions.imaging.direct_fourier_transform import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
     normalize_dft_image,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
     prepare_model_uv_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
     residual_update_continuum_single_field,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from tests.unit.processing_functions.imaging.dft_test_sources import (
+    source_of_image_values,
+)
 
-DFT = {"type": "dft"}
+DFT = "direct_fourier_transform"
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
 CELL = 0.7 * np.pi / (180 * 3600)
 SIZE = 64
 PIXEL = (SIZE // 2 + 13, SIZE // 2 - 9)
-STOKES = np.array([1.0, 0.2, -0.1, 0.05])  # I, Q, U, V of the source, Jy
+STOKES = np.array([1.0, 0.2, -0.1, 0.05])  # I, Q, U, V of the source's pixel, Jy
 # linear feeds: XX = I + Q, XY = U + iV, YX = U - iV, YY = I - Q
 CORRELATION_FLUX = np.array(
     [
@@ -96,13 +103,7 @@ def _simulate(root, w_term, n_channels):
                 "channel_width": 2e6,
             },
             polarization=CORRELATIONS,
-            sky_components=[
-                {
-                    "kind": "point",
-                    "flux": CORRELATION_FLUX,
-                    "ra_dec": inverse_sin_project(PHASE_CENTER, lm),
-                }
-            ],
+            sky_components=[source_of_image_values(STOKES, PHASE_CENTER, lm)],
             phase_center_ra_dec=PHASE_CENTER[None, :],
             beam_models=[airy_disk_model("alma")],
             beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
@@ -139,6 +140,8 @@ def _image_params(frequencies):
         "frequency_coords": frequencies,
         "n_taylor_terms": len(frequencies),
         "reference_frequency": float(np.mean(frequencies)),
+        "list_dish_diameters": [10.7],
+        "list_blockage_diameters": [0.75],
     }
 
 
@@ -146,19 +149,20 @@ def _residual_update(
     ps_xdt, image_params, threads, model_uv_xds=None, single_precision=False
 ):
     """One map task's residual update, normalised as the append node does."""
-    img_xds, _ = residual_update_continuum_single_field(
+    img_xds = _empty_image(image_params["frequency_coords"])
+    residual_update_continuum_single_field(
         ps_xdt,
-        _empty_image(image_params["frequency_coords"]),
+        img_xds,
         image_params,
         {"weighting": "natural"},
-        continuum_mode="mfs",
+        imager="continuum_single_field",
         processing_set_data_group_name="base",
         single_precision_image=single_precision,
         processing_function_threads=threads,
         fft_backend="scipy",
         is_first_cycle=model_uv_xds is None,
         model_uv_xds=model_uv_xds,
-        gridding_kernel_params=DFT,
+        gridder=DFT,
     )
     normalize_dft_image(img_xds, "residual", uv_sampling=False)
     if model_uv_xds is None:
@@ -167,10 +171,10 @@ def _residual_update(
 
 
 def _apparent_fluxes(ms_xdt):
-    """The correlation fluxes of the source per channel, from the visibilities.
+    """The correlations of the source's pixel per channel, from the visibilities.
 
-    At the source's pixel ``V exp(-i phase) n`` is the apparent flux of every
-    sample; returns its mean over the samples and their largest deviation from it.
+    ``V exp(-i phase) n`` is the value of the pixel from each sample; returns its
+    mean over the samples and their largest deviation from it.
     """
     img_xds = _empty_image([FREQUENCY])
     l, m = img_xds.l.values[PIXEL[0]], img_xds.m.values[PIXEL[1]]  # noqa: E741
@@ -232,7 +236,7 @@ def _image(store, threads=1, true_model=False, single_precision=False):
             ),
             image_params,
             single_precision_image=single_precision,
-            gridding_kernel_params=DFT,
+            gridder=DFT,
         )
         img_xds = _residual_update(
             ps_xdt, image_params, threads, model_uv_xds, single_precision
@@ -364,7 +368,7 @@ def test_the_model_for_the_dft_is_its_taylor_images_in_the_correlation_basis():
         _image_params(np.array([FREQUENCY])),
         single_precision_image=False,
         image_data_group_out_name="model_dft",
-        gridding_kernel_params=DFT,
+        gridder=DFT,
     )
     assert "VISIBILITY_MODEL" not in model_uv_xds
     for group in ("model", "model_dft"):

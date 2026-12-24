@@ -28,7 +28,7 @@ from astroviper.node_tasks.imaging.find_continuum import (
     small_image_attributes,
     write_small_image,
 )
-from astroviper.processing_functions.image_analysis.make_auto_mask import _prune
+from astroviper.processing_functions.image_analysis.make_auto_mask import prune
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     chauvenet_sample,
 )
@@ -40,7 +40,7 @@ from astroviper.processing_functions.imaging.find_continuum import (
     image_statistics,
     lattice_expression_names,
 )
-from astroviper.utils.chunk_io import read_array_region
+from astroviper.utils.io.chunk_io import read_array_region
 
 # The CASA version whose findContinuum behaviour is reproduced.
 casaVersion = "6.7.6"
@@ -81,7 +81,7 @@ def cube_session(cubes, reduce):
     ------
     _Session
         The session; its ``counters`` accumulate the counters of
-        :func:`~astroviper.utils.chunk_io.read_array_region`
+        :func:`~astroviper.utils.io.chunk_io.read_array_region`
         over the direct reads of the registered cubes.
     """
     global _session
@@ -147,6 +147,8 @@ _small_images = collections.OrderedDict()
 
 
 def _remember(write_id, values, mask):
+    """Keep the arrays of a small image under ``write_id``; ``values`` and
+    ``mask`` are changed in place: they become read-only."""
     values.flags.writeable = False
     mask.flags.writeable = False
     _small_images[write_id] = values, mask
@@ -155,7 +157,6 @@ def _remember(write_id, values, mask):
         v.nbytes + m.nbytes for v, m in _small_images.values()
     ):
         _small_images.popitem(last=False)
-    return values, mask
 
 
 def _read(path):
@@ -167,7 +168,8 @@ def _read(path):
         _small_images.move_to_end(write_id)
         values, mask = _small_images[write_id]
     else:
-        values, mask = _remember(write_id, *read_small_image(path)[:2])
+        values, mask = read_small_image(path)[:2]
+        _remember(write_id, values, mask)
     return values, mask, attributes["casa_metadata"]
 
 
@@ -248,8 +250,23 @@ def _expression_arrays(expression, extra=None):
     return arrays
 
 
-def _mask_references(expression):
-    """Small images and cubes a reduction mask refers to."""
+def mask_references(expression):
+    """Small images and cubes a reduction mask refers to.
+
+    Parameters
+    ----------
+    expression : str
+        CASA lattice expression of the mask (``""``: no mask).
+
+    Returns
+    -------
+    small_images : list of str
+        The image names ``expression`` quotes that are not cubes registered
+        with :func:`cube_session`, in order of first appearance.
+    cubes : list of str
+        The image names ``expression`` quotes that are registered cubes, in
+        order of first appearance.
+    """
     if not expression:
         return [], []
     names = lattice_expression_names(expression)
@@ -812,7 +829,7 @@ class synthesismaskhandler:
 
         for index in np.ndindex(mask.shape[2:]):
             plane = mask[(slice(None), slice(None), *index)]
-            kept = _prune(plane, prunesize)
+            kept = prune(plane, prunesize)
             pruned[(slice(None), slice(None), *index)] = kept
             n_regions.append(scipy.ndimage.label(plane)[1])
             n_pruned.append(n_regions[-1] - scipy.ndimage.label(kept)[1])

@@ -307,3 +307,14 @@ def graphviper_tree(leaves, merge):
             for i in range(0, len(level), 2)
         ]
     return level[0]
+
+
+def graphviper_tree_in_place(leaves, merge):
+    """:func:`graphviper_tree` with a ``merge(left, right)`` that adds
+    ``right`` into ``left`` in place and returns None: the first leaf is
+    changed in place and holds the result."""
+    level = list(leaves)
+    while len(level) > 1:
+        for i in range(0, len(level) - 1, 2):
+            merge(level[i], level[i + 1])
+        level = level[::2]

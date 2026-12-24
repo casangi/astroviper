@@ -24,27 +24,16 @@ def test_imagers_redirect_spectral_products_to_the_analysis_tool(mode, key):
         )
 
 
-@pytest.mark.parametrize(
-    "mode,keys",
-    [
-        (CUBE_SINGLE_FIELD, ["sky_restored", "sky_primary_beam_corrected_restored"]),
-        (
-            CONTINUUM_SINGLE_FIELD,
-            [
-                "sky_restored",
-                "sky_primary_beam_corrected_restored",
-            ],
-        ),
-    ],
-)
-def test_restoration_products_require_restoration(mode, keys):
-    for key in keys:
-        with pytest.raises(ValueError, match="require restore=True"):
-            check_driver_workflow(
-                {"image_data_variables_keep": [key], "restore": False}, mode=mode
-            )
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+@pytest.mark.parametrize("key", ["sky_restored", "sky_primary_beam_corrected_restored"])
+def test_restoration_products_require_restoration(mode, key):
+    with pytest.raises(ValueError, match="require restore=True"):
+        check_driver_workflow(
+            {"image_data_variables_keep": [key], "restore": False}, mode=mode
+        )
 
 
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
 @pytest.mark.parametrize(
     "key",
     [
@@ -53,17 +42,17 @@ def test_restoration_products_require_restoration(mode, keys):
         "sky_restored_primary_beam_corrected",
     ],
 )
-def test_continuum_legacy_keys_report_replacements(key):
+def test_rejects_unknown_restored_product_names(mode, key):
     with pytest.raises(ValueError, match="unknown imaging variable"):
         check_driver_workflow(
             {"image_data_variables_keep": [key], "restore": True},
-            mode=CONTINUUM_SINGLE_FIELD,
+            mode=mode,
         )
 
 
 @pytest.mark.parametrize("key", ["alpha", "alpha_error", "beta"])
 def test_direct_output_validation_redirects_spectral_products(key):
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
     )
 
@@ -83,30 +72,22 @@ def test_cube_corrected_output_requires_correction():
         )
 
 
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
 @pytest.mark.parametrize(
-    "mode,kept,nterms,correct",
+    "output,kept",
     [
-        (CUBE_SINGLE_FIELD, ["sky_residual"], 1, False),
-        (CUBE_SINGLE_FIELD, ["sky_restored"], 1, False),
-        (CUBE_SINGLE_FIELD, ["sky_primary_beam_corrected_restored"], 1, True),
-        (
-            CONTINUUM_SINGLE_FIELD,
-            ["sky_restored", "sky_primary_beam_corrected_restored"],
-            1,
-            False,
-        ),
+        ("apparent", ["sky_residual"]),
+        ("apparent", ["sky_restored"]),
+        ("primary_beam_corrected", ["sky_primary_beam_corrected_restored"]),
+        ("both", ["sky_restored", "sky_primary_beam_corrected_restored"]),
     ],
 )
-def test_available_products_preserve_configuration(mode, kept, nterms, correct):
+def test_available_products_preserve_configuration(mode, output, kept):
     config = {
         "image_data_variables_keep": kept,
-        "image_params": {"n_taylor_terms": nterms},
+        "image_params": {"n_taylor_terms": 1},
         "restore": True,
-        **(
-            {"restoration_output": "both" if correct else "apparent"}
-            if mode.imaging_kind == "cube"
-            else {"restoration_output": "both"}
-        ),
+        "restoration_output": output,
     }
     before = deepcopy(config)
     check_driver_workflow(config, mode=mode)
@@ -144,11 +125,12 @@ def test_public_drivers_reject_unavailable_outputs_before_opening_input(
     config["deconvolver"] = "hogbom" if kind == "cube" else "mtmfs"
     driver = image_cube_single_field if kind == "cube" else image_continuum_single_field
     output = tmp_path / "unavailable.img.zarr"
-    message = (
-        "separate spectral_products"
-        if key in {"alpha", "alpha_error", "beta"}
-        else None
-    )
+    if key in {"alpha", "alpha_error", "beta"}:
+        message = "separate spectral_products"
+    elif not restore:
+        message = "require restore=True"
+    else:
+        message = "unavailable with restoration_output"
     with pytest.raises(ValueError, match=message):
         driver(
             ps_store="unopened.ps.zarr",
@@ -161,8 +143,8 @@ def test_public_drivers_reject_unavailable_outputs_before_opening_input(
 
 
 @pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
-def test_distributed_fits_keeps_model_and_residual_with_empty_optional_list(mode):
-    from astroviper.processing_functions.imaging.config_check._output import (
+def test_distributed_fits_accepts_empty_optional_list_without_mutation(mode):
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
     )
 

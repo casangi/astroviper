@@ -14,6 +14,50 @@ from astroviper.processing_functions.imaging.config_check import (
 
 
 @pytest.mark.parametrize(
+    "key,value",
+    [
+        ("primary_beam_model", "auto"),
+        ("list_dish_diameters", [12.0]),
+        ("list_blockage_diameters", [0.75]),
+        ("primary_beam_max_radius_1ghz", 0.01),
+    ],
+)
+def test_continuum_rejects_obsolete_image_beam_keys(key, value):
+    with pytest.raises(
+        ValueError, match=rf"Unknown continuum image_params keys:.*{key}"
+    ):
+        check_residual_update(
+            {"image_params": {key: value}}, mode=CONTINUUM_SINGLE_FIELD
+        )
+
+
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+@pytest.mark.parametrize(
+    "params",
+    [
+        None,
+        {"telescope": "alma"},
+        {"telescope": "aca"},
+        {"telescope": "ngvla"},
+        {"telescope": "vla_nvss"},
+        {"telescope": "vla"},
+        {"effective_dish_diameter": 12.0, "blockage_diameter": 0.75},
+        {"beam_model": {"dish_diameter": 12.0, "max_rad_1GHz": None}},
+        {
+            "beam_model": {
+                "func": "casa_airy",
+                "dish_diameter": 12.0,
+                "max_rad_1GHz": 0.01,
+            }
+        },
+        {"beam_model": {"func": "none", "dish_diameter": 12.0, "max_rad_1GHz": 0.01}},
+    ],
+)
+def test_shared_primary_beam_prescriptions_accepted(params, mode):
+    check_residual_update({"primary_beam_params": params}, mode=mode)
+
+
+@pytest.mark.parametrize(
     "params",
     [
         [],
@@ -25,7 +69,13 @@ from astroviper.processing_functions.imaging.config_check import (
         {"telescope": "vla", "effective_dish_diameter": 25.0},
         {"telescope": "vla", "max_rad_1GHz": None},
         {"beam_model": {}, "telescope": "alma"},
-        {"beam_model": {"dish_diameter": 12.0, "max_rad_1GHz": None}},
+        {
+            "beam_model": {
+                "func": "casa_airy",
+                "dish_diameter": 12.0,
+                "max_rad_1GHz": None,
+            }
+        },
         {"beam_model": {"func": "bad", "dish_diameter": 12.0, "max_rad_1GHz": 1.0}},
         {
             "beam_model": {
@@ -68,18 +118,17 @@ def test_polynomial_beam_metadata_rejected(field, value):
         )
 
 
-def test_read_only_beam_configuration_is_preserved():
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+def test_read_only_beam_configuration_is_preserved(mode):
     model = polynomial_model()
     snapshot = model.copy(deep=True)
     params = MappingProxyType({"beam_model": model})
-    check_residual_update({"primary_beam_params": params}, mode=CUBE_SINGLE_FIELD)
+    check_residual_update({"primary_beam_params": params}, mode=mode)
     xr.testing.assert_identical(model, snapshot)
     analytic = MappingProxyType(
         {"func": "airy", "dish_diameter": 12.0, "max_rad_1GHz": None}
     )
-    check_residual_update(
-        {"primary_beam_params": {"beam_model": analytic}}, mode=CUBE_SINGLE_FIELD
-    )
+    check_residual_update({"primary_beam_params": {"beam_model": analytic}}, mode=mode)
     assert "blockage_diameter" not in analytic
 
 
@@ -96,7 +145,7 @@ def test_read_only_beam_configuration_is_preserved():
 def test_polynomial_model_structure_is_validated_without_evaluating_pixels(
     fault, message
 ):
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         _check_explicit_beam_model,
     )
 

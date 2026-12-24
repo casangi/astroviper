@@ -10,11 +10,11 @@ from astroviper.processing_functions.imaging.config_check import (
     check_model_update,
     check_residual_update,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
-    check_annulus_limits,
-)
 from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
     check_delphi_parameters,
+)
+from astroviper.processing_functions.imaging.config_check.predicates import (
+    check_annulus_limits,
 )
 
 

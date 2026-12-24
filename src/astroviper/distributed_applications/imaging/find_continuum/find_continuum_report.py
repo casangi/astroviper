@@ -14,7 +14,7 @@ def find_continuum_report(return_dict, report_store, report="html"):
     """Make the report of a ``find_continuum`` run.
 
     The processing section is the one of every distributed application
-    (:func:`~astroviper.utils.report.add_processing_section`); the task stream
+    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`); the task stream
     has the node tasks of every pass over the image store, and the driver's
     work between the passes shows as the gaps between them. The results
     section holds the channel selection and findContinuum's other results, its
@@ -44,7 +44,11 @@ def find_continuum_report(return_dict, report_store, report="html"):
     from astroviper.distributed_applications.imaging.find_continuum.find_continuum import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
-    from astroviper.utils.report import Report, add_processing_section, report_path
+    from astroviper.distributed_applications.reports.report import (
+        Report,
+        add_processing_section,
+        report_path,
+    )
 
     path = report_path(report_store, report)
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
