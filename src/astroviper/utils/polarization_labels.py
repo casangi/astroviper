@@ -35,7 +35,7 @@ def normalize_polarization(polarization: Sequence[str] | Sequence[int]) -> list[
 
     Accepts either MSv4 strings (``["RR", "LL"]``) or casacore Stokes codes
     (``[5, 8]``).  The result must be a subset of one instrumental basis
-    (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``).
+    (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``), with each label once.
     """
     names = []
     for p in polarization:
@@ -54,6 +54,8 @@ def normalize_polarization(polarization: Sequence[str] | Sequence[int]) -> list[
             f"polarization {names} must be a subset of {CIRCULAR_POLARIZATIONS} or "
             f"{LINEAR_POLARIZATIONS}."
         )
+    if len(set(names)) < len(names):
+        raise ValueError(f"polarization {names} has a label more than once.")
     return names
 
 

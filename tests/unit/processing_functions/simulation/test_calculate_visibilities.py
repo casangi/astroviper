@@ -275,6 +275,7 @@ def test_cpp_kernel_adds_the_sources_of_all_its_blocks(observation, threads):
         "implementation": "cpp",
     }
     flux = rng.standard_normal((40, 2, 1, 4))
+    flux[..., 2] = flux[..., 1]  # real cross hands are equal
     ra_dec = arguments["phase_center_ra_dec"][:1] + rng.uniform(-0.02, 0.02, (2, 40, 2))
     together = calculate_visibilities(
         **{**arguments, "point_source_flux": flux, "point_source_ra_dec": ra_dec}
@@ -473,6 +474,7 @@ def test_noise_model_matches_legacy_weights():
         {},
         auto_correlations=True,
         random_seed=0,
+        polarization_index=[0],
     )
     np.testing.assert_array_equal(auto[:, [0, 2]].imag, 0.0)
     assert np.all(auto[:, 1].imag != 0.0)
