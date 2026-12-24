@@ -8,8 +8,13 @@ fills its part of `time` and `frequency`.
   (`simulate_processing_set.py`).
 - **Sky:** a list of components (`sky_components.py`) or an image
   (`sky_image_visibilities.py`). A component kind has a visibility function and
-  an image function in one module; add a new kind to the table in
-  `sky_components.py`.
+  a brightness function in one module, and a flux profile in
+  `component_pixel_flux.py`; add a new kind to the table in `sky_components.py`.
+- **Image of the components** (`sky_model_image`): a pixel is the integral of the
+  brightness over it, in the projection of the visibilities. A test compares the
+  Fourier transform of the image of each kind with its visibility. The images
+  come from the flux profiles; the brightness functions (`*_image`) are for
+  comparisons and plots.
 - **Visibilities:** the C++ kernel `visibility_kernel_cpp` and the NumPy version
   in `calculate_visibilities.py` give the same result. The NumPy version is the
   reference of the tests. Change both together.
