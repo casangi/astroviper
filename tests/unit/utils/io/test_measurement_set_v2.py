@@ -103,7 +103,10 @@ def simulated_ms(tmp_path_factory):
     ms_path = str(tmp_path / "sim.ms")
     pc = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="icrs")
     pc_rad = np.array([pc.ra.rad, pc.dec.rad])[None, :]
-    ant = read_telescope_layout("vla.d").isel(antenna_name=slice(0, 6))
+    ant = read_telescope_layout(
+        "vla.d", polarization_type=["X", "Y"], antenna_receptor_angle=0.7
+    )
+    ant = ant.isel(antenna_name=slice(0, 6))
     distributed_applications.simulation.simulate_processing_set(
         ps_store=ps_store,
         antenna_xds=ant,
@@ -118,10 +121,11 @@ def simulated_ms(tmp_path_factory):
             "n_channels": 2,
             "channel_width": 1e7,
         },
-        polarization=["RR", "LL"],
+        polarization=["XX", "YY"],
         point_source_flux=np.array([[[[1.0, 0, 0, 1.0]]]]),
         point_source_ra_dec=pc_rad[:, None, :],
         phase_center_ra_dec=pc_rad,
+        pointing_ra_dec=pc_rad + 1e-5 * np.arange(36.0).reshape(3, 6, 2),
         beam_models=[airy_disk_model("vla_nvss")],
         beam_model_map=np.zeros(6, int),
         n_time_chunks=1,
@@ -173,11 +177,41 @@ def test_subtables(simulated_ms):
     assert spectral_window.getcol("NUM_CHAN")[0] == 2
     spectral_window.close()
     polarization = Table.from_filename(f"{ms_path}::POLARIZATION")
-    assert list(polarization.getcol("CORR_TYPE")[0]) == [5, 8]  # RR, LL
+    assert list(polarization.getcol("CORR_TYPE")[0]) == [9, 12]  # XX, YY
     polarization.close()
     field = Table.from_filename(f"{ms_path}::FIELD")
     assert field.nrow() == 1
     field.close()
+
+
+@requires_arcae
+def test_receptor_angles_and_pointing(simulated_ms):
+    from arcae.lib.arrow_tables import Table
+    from xradio.measurement_set import load_processing_set
+
+    ps_store, ms_path = simulated_ms
+    ms = next(iter(load_processing_set(ps_store).children.values()))
+    feed = Table.from_filename(f"{ms_path}::FEED")
+    np.testing.assert_array_equal(feed.getcol("POLARIZATION_TYPE"), [["X", "Y"]] * 6)
+    np.testing.assert_array_equal(
+        feed.getcol("RECEPTOR_ANGLE"), [[0.7, 0.7 + np.pi / 2]] * 6
+    )
+    feed.close()
+    pointing = Table.from_filename(f"{ms_path}::POINTING")
+    antenna, time = pointing.getcol("ANTENNA_ID"), pointing.getcol("TIME")
+    direction = pointing.getcol("DIRECTION")
+    np.testing.assert_array_equal(pointing.getcol("INTERVAL"), 60.0)
+    pointing.close()
+    assert direction.shape == (18, 1, 2)
+    for t, unix_time in enumerate(ms.time.values):
+        for a in range(6):
+            (row,) = np.flatnonzero(
+                (antenna == a)
+                & (np.abs(time - MJD_UNIX_OFFSET_SECONDS - unix_time) < 1e-3)
+            )
+            np.testing.assert_array_equal(
+                direction[row, 0], ms["pointing_xds"].POINTING_BEAM.values[t, a]
+            )
 
 
 @requires_arcae

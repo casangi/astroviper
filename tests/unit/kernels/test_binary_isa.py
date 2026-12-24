@@ -60,6 +60,7 @@ from tests.unit.kernels.conftest import OPTIONS
 
 #: The reference extension modules, relative to the ``astroviper`` package.
 REFERENCE_MODULES = [
+    "processing_functions/antenna_beams/beam_model_cpp/_beam_model_ext",
     "processing_functions/image_analysis/psf_gaussian_fit_cpp/_psf_gaussian_fit_ext",
     "processing_functions/imaging/model_update/deconvolvers/aspclean/_aspclean_ext",
     "processing_functions/imaging/model_update/deconvolvers/hogbom/_hogbom_ext",

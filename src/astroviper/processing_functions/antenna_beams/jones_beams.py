@@ -1,65 +1,49 @@
-"""Antenna (voltage) beam models: evaluation, Jones images and sampling.
+"""Jones matrices of the antenna beam models, on the sky and for the visibility kernels.
 
-Beam models are described in :mod:`astroviper.processing_functions.antenna_beams.beam_models`.  This module
-turns them into what the visibility kernel needs:
+Beam models are described in
+:mod:`astroviper.processing_functions.antenna_beams.beam_models`.
 
-* the response of an analytic or beam-polynomial model
-  (:mod:`astroviper.processing_functions.antenna_beams.symmetric_beams`), which
-  the primary beams of the imagers use too;
-* Zernike aperture coefficients → Jones beam images
-  ``JONES[parallactic_angle, frequency, polarization, l, m]`` via an inverse FFT
-  of the aperture illumination (:func:`make_zernike_jones_beam`);
-* :func:`evaluate_beam_models`, which computes
-  parallactic angles and converts every Zernike model in a list to Jones images
-  on a reduced set of parallactic angles;
-* :func:`pack_beam_models` / :func:`sample_jones` — the flat representation and
-  the per-direction Jones sampler (analytic / polynomial / bilinear on images)
-  used by the NumPy visibility kernel, and :func:`apply_mueller` which scales
-  the 4-correlation flux by the Mueller matrix of two sampled Jones vectors.
+* :func:`pack_beam_models` flattens a list of models into the plain arrays that
+  the visibility kernels take, resolved to the channels of the data;
+* :func:`sample_jones` gives the Jones matrix of a packed model in the basis of
+  the receptors, at directions in the frame of the antenna;
+* :func:`receptor_rotation` turns the polarization of the sky into the basis of
+  the receptors, and :func:`apply_mueller` applies the selected elements of the
+  Mueller matrix of two antennas to a flux;
+* :func:`make_jones_beam` and :func:`make_mueller_matrix` make images of both,
+  for one or several parallactic angles.
 
-Jones vectors are the row-major flattened 2x2 matrix ``[J_pp, J_pq, J_qp, J_qq]``
-with ``(p, q) = (R, L)`` or ``(X, Y)``; the 16 Mueller elements are numbered
-row-wise, ``M[f // 4, f % 4] = J1[a] conj(J2[b])`` with
-``(a, b) = MAP_MUELLER_TO_JONES[f]``.
+A Jones matrix is stored as the row-major vector ``[J_pp, J_pq, J_qp, J_qq]``
+with ``(p, q) = (R, L)`` or ``(X, Y)``: ``J_pq`` is the response of receptor
+``p`` to polarization ``q``. The 16 Mueller elements are numbered row-wise,
+``M[f // 4, f % 4] = J1[a] conj(J2[b])`` with ``(a, b) = MAP_MUELLER_TO_JONES[f]``.
 """
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
-from scipy.constants import speed_of_light as SPEED_OF_LIGHT
-from scipy.special import jn_zeros
 
-from astroviper.processing_functions import fft
-from astroviper.processing_functions.antenna_beams.beam_models import (
-    beam_model_kind,
-    normalize_beam_model,
-    normalize_beam_model_dict,
+from astroviper.processing_functions.antenna_beams.aperture_models import (
+    FREQUENCY_INTERPOLATIONS,
+    aperture_model_response,
+    pack_aperture_model,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import beam_model_kind
 from astroviper.processing_functions.antenna_beams.symmetric_beams import (
-    beam_polynomial_of_channels,
-    nearest_frequency_index,
     outside_beam_cut,
     pack_symmetric_beam_model,
-    packed_max_rad,
-    symmetric_beam_image,
     symmetric_beam_response,
 )
-from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
-    zernike_surface,
-)
-from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
-    calculate_parallactic_angles,
-    find_representative_angles,
-)
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    make_rotated_grid,
-    rotate_coordinates,
-    wrapped_angle_difference,
+    antenna_frame_coordinates,
 )
 from astroviper.utils.polarization_labels import (
+    normalize_polarization,
+    polarization_basis,
     polarization_index,
 )
 
@@ -72,529 +56,133 @@ MAP_MUELLER_TO_JONES = np.array(
     ]
 )  # fmt: skip
 
+# The Jones matrices that make_jones_beam holds before they go into the image.
+_IMAGE_BLOCK_BYTES = 8 << 20
+
 DEFAULT_BEAM_PARAMS = {
-    "mueller_selection": [0, 5, 10, 15],
-    "pa_radius": 0.2,
-    "image_size": [1000, 1000],
-    "fov_scaling": 4.0,
-    "zernike_freq_interp": "nearest",
+    "mueller_selection": list(range(16)),
+    "frequency_interpolation": "linear",
 }
 
 
+def mueller_elements(mueller_selection: Sequence[int]) -> np.ndarray:
+    """The numbers of elements of the Mueller matrix, as they are given.
+
+    Parameters
+    ----------
+    mueller_selection : sequence of int
+
+    Returns
+    -------
+    np.ndarray, [n_element] int64
+
+    Raises
+    ------
+    ValueError
+        For anything but one or more integers from 0 to 15.
+    """
+    elements = np.ravel(mueller_selection)
+    if (
+        elements.dtype.kind not in "iu"
+        or elements.size == 0
+        or elements.min() < 0
+        or elements.max() > 15
+    ):
+        raise ValueError(
+            "mueller_selection must hold the numbers (0 to 15) of elements of the 4x4 "
+            f"Mueller matrix, got {mueller_selection!r}."
+        )
+    return elements.astype(np.int64)
+
+
 def resolve_beam_params(beam_params: dict | None) -> dict:
-    """Fill missing beam parameters with :data:`DEFAULT_BEAM_PARAMS` (returns a new dict)."""
-    params = dict(DEFAULT_BEAM_PARAMS)
-    if beam_params:
-        params.update(beam_params)
-    params["mueller_selection"] = np.asarray(
-        params["mueller_selection"], dtype=np.int64
+    """Beam parameters with the defaults of :data:`DEFAULT_BEAM_PARAMS` filled in.
+
+    Parameters
+    ----------
+    beam_params : dict, optional
+        ``mueller_selection`` and ``frequency_interpolation``.
+
+    Returns
+    -------
+    dict
+        A new dict; ``mueller_selection`` holds each selected element once, in
+        increasing order.
+
+    Raises
+    ------
+    ValueError
+        For an unknown key or value.
+    """
+    unknown = sorted(set(beam_params or {}) - set(DEFAULT_BEAM_PARAMS))
+    if unknown:
+        raise ValueError(
+            f"beam_params: unknown keys {unknown}; expected {list(DEFAULT_BEAM_PARAMS)}."
+        )
+    params = {**DEFAULT_BEAM_PARAMS, **(beam_params or {})}
+    params["mueller_selection"] = np.unique(
+        mueller_elements(params["mueller_selection"])
     )
-    params["image_size"] = np.asarray(params["image_size"], dtype=np.int64)
-    if not (0 in params["mueller_selection"] or 15 in params["mueller_selection"]):
-        raise ValueError("mueller_selection must contain element 0 or 15.")
+    if params["frequency_interpolation"] not in FREQUENCY_INTERPOLATIONS:
+        raise ValueError(
+            "beam_params: frequency_interpolation must be one of "
+            f"{FREQUENCY_INTERPOLATIONS}, got {params['frequency_interpolation']!r}."
+        )
     return params
 
 
-# ----------------------------------------------------------------------------
-# Analytic responses
-# ----------------------------------------------------------------------------
-
-
-# ----------------------------------------------------------------------------
-# Jones beam images
-# ----------------------------------------------------------------------------
-def beam_image_cell_size(
-    max_rad_1GHz: float, frequency: np.ndarray, beam_params: dict
-) -> np.ndarray:
-    """Cell size ``[dl, dm]`` (radians; ``dl < 0``) of a beam image.
-
-    ``delta = (max_rad_1GHz / min(frequency / 1 GHz)) / image_size * fov_scaling``,
-    i.e. the image spans ``fov_scaling`` times the beam cut radius at the lowest
-    frequency.
-    """
-    image_size = np.asarray(beam_params["image_size"], dtype=np.float64)
-    delta = (max_rad_1GHz / np.min(np.asarray(frequency) / 1e9)) / image_size
-    return np.array([-delta[0], delta[1]]) * beam_params["fov_scaling"]
-
-
-def beam_image_coordinates(
-    image_size: np.ndarray, cell_size: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """``l`` and ``m`` coordinate arrays of a beam image (centre pixel ``image_size // 2``)."""
-    image_size = np.asarray(image_size)
-    center = image_size // 2
-    l = np.arange(-center[0], image_size[0] - center[0]) * cell_size[0]  # noqa: E741
-    m = np.arange(-center[1], image_size[1] - center[1]) * cell_size[1]
-    return l, m
-
-
-def _jones_image_xds(jones, parallactic_angle, frequency, polarization, l, m, attrs):  # noqa: E741
-    xds = xr.Dataset(
-        {
-            "JONES": (
-                ("parallactic_angle", "frequency", "polarization", "l", "m"),
-                jones,
-            )
-        },
-        coords={
-            "parallactic_angle": np.asarray(parallactic_angle, dtype=np.float64),
-            "frequency": np.asarray(frequency, dtype=np.float64),
-            "polarization": np.asarray(polarization, dtype=str),
-            "l": l,
-            "m": m,
-        },
-        attrs=dict(attrs),
-    )
-    xds.attrs["model_type"] = "jones_image"
-    xds.parallactic_angle.attrs.update({"units": "rad"})
-    xds.frequency.attrs.update({"units": "Hz", "type": "spectral_coord"})
-    xds.l.attrs.update({"units": "rad"})
-    xds.m.attrs.update({"units": "rad"})
-    return xds
-
-
-def make_airy_jones_beam(
-    model: dict,
-    frequency: np.ndarray,
-    beam_params: dict | None = None,
-    polarization: Sequence[str] = ("RR", "LL"),
-) -> xr.Dataset:
-    """Jones beam image of an analytic (Airy) model, for inspection/plotting.
-
-    The diagonal is the voltage pattern of :func:`symmetric_beam_response`,
-    the beam the simulator samples, zero beyond the model's cut.
-
-    Parameters
-    ----------
-    model : dict
-        Analytic beam model (see :mod:`astroviper.processing_functions.antenna_beams.beam_models`); without
-        a cut, the image is sized on the first null of the unblocked Airy disk
-        of its dish instead, and its ``max_rad_1GHz`` attr is the circle
-        inscribed in it at the lowest frequency, the cut samplers apply when
-        the image is a beam model, as they clamp to the edge of the image
-        beyond; ``JONES`` itself is not zeroed there.
-    frequency : np.ndarray, [n_frequency], Hz
-    beam_params : dict, optional
-    polarization : sequence of str
-        Labels of the (identical, unpolarised) diagonal Jones elements.
-
-    Returns
-    -------
-    xr.Dataset
-        ``JONES[parallactic_angle=1, frequency, polarization, l, m]``.
-    """
-    model = normalize_beam_model_dict(model)
-    params = resolve_beam_params(beam_params)
-    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
-    max_rad = model["max_rad_1GHz"]
-    if max_rad is None:
-        max_rad = (
-            jn_zeros(1, 1)[0] * SPEED_OF_LIGHT / (np.pi * 1e9 * model["dish_diameter"])
-        )
-    cell_size = beam_image_cell_size(max_rad, frequency, params)
-    l, m = beam_image_coordinates(params["image_size"], cell_size)  # noqa: E741
-    resp = symmetric_beam_response(
-        pack_symmetric_beam_model(model, frequency),
-        l[None, :, None],
-        m[None, None, :],
-        frequency[:, None, None],
-    )  # [n_freq, n_l, n_m]
-    jones = np.repeat(resp[None, :, None, :, :], len(polarization), axis=2).astype(
-        np.complex128
-    )
-    if model["max_rad_1GHz"] is None:
-        model["max_rad_1GHz"] = (
-            min(np.abs(l[[0, -1]]).min(), np.abs(m[[0, -1]]).min())
-            * frequency.min()
-            / 1e9
-        )
-    return _jones_image_xds(jones, [0.0], frequency, polarization, l, m, model)
-
-
-def make_polynomial_jones_beam(
-    bpc_xds: xr.Dataset,
-    frequency: np.ndarray,
-    beam_params: dict | None = None,
-    polarization: Sequence[str] = ("RR", "LL"),
-) -> xr.Dataset:
-    """Jones beam image of a beam-polynomial model (the rows CASA picks)."""
-    params = resolve_beam_params(beam_params)
-    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
-    max_rad = float(bpc_xds.attrs["max_rad_1GHz"])
-    cell_size = beam_image_cell_size(max_rad, frequency, params)
-    l, m = beam_image_coordinates(params["image_size"], cell_size)  # noqa: E741
-    resp = symmetric_beam_image(bpc_xds, l, m, frequency)
-    jones = np.repeat(resp[None, :, None, :, :], len(polarization), axis=2).astype(
-        np.complex128
-    )
-    return _jones_image_xds(jones, [0.0], frequency, polarization, l, m, bpc_xds.attrs)
-
-
-def _interpolate_coefficients(
-    zpc_xds: xr.Dataset, frequency: float, method: str
-) -> xr.Dataset:
-    """Coefficients at ``frequency``; out-of-range frequencies use the nearest tabulated entry."""
-    table = zpc_xds.frequency.values
-    if method == "nearest" or frequency <= table.min() or frequency >= table.max():
-        return zpc_xds.sel(frequency=frequency, method="nearest")
-    return zpc_xds.interp(frequency=frequency, method=method)
-
-
-def make_zernike_jones_beam(
-    zpc_xds: xr.Dataset,
-    parallactic_angle: np.ndarray,
-    frequency: np.ndarray,
-    beam_params: dict | None = None,
-    fft_backend: str = "scipy",
-) -> xr.Dataset:
-    """Jones beam images from Zernike aperture coefficients.
-
-    For every (parallactic angle, frequency) the aperture illumination is built
-    from the Zernike surface of each needed polarization on a grid rotated by the
-    parallactic angle, masked to the dish radius, zero-padded into an
-    ``image_size`` uv grid whose cell matches the image cell, and inverse-FFTed.
-    The Jones planes are normalised so that the mean of the diagonal peak
-    amplitudes is one.
-
-    Parameters
-    ----------
-    zpc_xds : xr.Dataset
-        Aperture-coefficient model (``ZPC``, ``ETA``; attrs ``dish_diameter``,
-        ``max_rad_1GHz``).
-    parallactic_angle : np.ndarray, [n_pa], radians
-    frequency : np.ndarray, [n_frequency], Hz
-    beam_params : dict, optional
-        ``mueller_selection`` (decides which Jones elements are needed),
-        ``image_size``, ``fov_scaling``, ``zernike_freq_interp``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
-        FFT library of the inverse transform of the aperture.
-
-    Returns
-    -------
-    xr.Dataset
-        ``JONES[parallactic_angle, frequency, polarization, l, m]`` (complex128).
-    """
-    params = resolve_beam_params(beam_params)
-    parallactic_angle = np.atleast_1d(np.asarray(parallactic_angle, dtype=np.float64))
-    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
-    image_size = params["image_size"]
-    max_rad = float(zpc_xds.attrs["max_rad_1GHz"])
-    dish_diameter = float(zpc_xds.attrs["dish_diameter"])
-    cell_size = beam_image_cell_size(max_rad, frequency, params)
-    needed_pol = np.unique(np.ravel(MAP_MUELLER_TO_JONES[params["mueller_selection"]]))
-    pol_labels = np.asarray(zpc_xds.polarization.values, dtype=str)
-    pol_index_of_model = polarization_index(pol_labels)
-    model_index = np.array(
-        [int(np.where(pol_index_of_model == p)[0][0]) for p in needed_pol]
-    )
-
-    jones = np.zeros(
-        (
-            len(parallactic_angle),
-            len(frequency),
-            len(needed_pol),
-            image_size[0],
-            image_size[1],
-        ),
-        dtype=np.complex128,
-    )
-    center = image_size // 2
-    uv_cell_size = 1.0 / (cell_size * image_size)
-    for i_chan, freq in enumerate(frequency):
-        interp = _interpolate_coefficients(zpc_xds, freq, params["zernike_freq_interp"])
-        eta = float(
-            interp.ETA.values[0, 0]
-        )  # assumed independent of pol and coefficient
-        wavelength = SPEED_OF_LIGHT / freq
-        zernike_cell = (2.0 * uv_cell_size * wavelength) / (dish_diameter * eta)
-        zernike_size = np.ceil(np.abs(2.0 / zernike_cell)).astype(int)
-        zernike_center = zernike_size // 2
-        include_last = (zernike_size % 2).astype(int)
-        sl_l = slice(
-            center[0] - zernike_center[0],
-            center[0] + zernike_center[0] + include_last[0],
-        )
-        sl_m = slice(
-            center[1] - zernike_center[1],
-            center[1] + zernike_center[1] + include_last[1],
-        )
-        for i_pa, pa in enumerate(parallactic_angle):
-            x_grid, y_grid = make_rotated_grid(zernike_size, zernike_cell, pa)
-            outside = (x_grid**2 + y_grid**2) > 1.0
-            for i_pol, i_model in enumerate(model_index):
-                aperture = zernike_surface(
-                    interp.ZPC.values[i_model, :],
-                    x_grid,
-                    y_grid,
-                    interp.coefficient.values,
-                )
-                aperture[outside] = 0.0
-                plane = np.zeros((image_size[0], image_size[1]), dtype=np.complex128)
-                plane[sl_l, sl_m] = aperture
-                jones[i_pa, i_chan, i_pol] = fft.fftshift(
-                    fft.ifft2(
-                        fft.ifftshift(plane),
-                        processing_function_threads=1,
-                        fft_backend=fft_backend,
-                    )
-                ) / (image_size[0] * image_size[1])
-            abs_max = np.abs(jones[i_pa, i_chan]).max(axis=(1, 2))
-            has_p = 0 in needed_pol
-            has_q = 3 in needed_pol
-            p_max = abs_max[np.where(needed_pol == 0)[0][0]] if has_p else None
-            q_max = abs_max[np.where(needed_pol == 3)[0][0]] if has_q else None
-            if p_max is None:
-                p_max = q_max
-            if q_max is None:
-                q_max = p_max
-            jones[i_pa, i_chan] *= 2.0 / (p_max + q_max)
-
-    l, m = beam_image_coordinates(image_size, cell_size)  # noqa: E741
-    attrs = dict(zpc_xds.attrs)
-    return _jones_image_xds(
-        jones, parallactic_angle, frequency, pol_labels[model_index], l, m, attrs
-    )
-
-
-def make_mueller_matrix(
-    jones_xds_1: xr.Dataset, jones_xds_2: xr.Dataset, mueller_selection: Sequence[int]
-) -> xr.Dataset:
-    """Mueller-matrix images ``M = J1 (x) conj(J2)`` for the selected elements.
-
-    Parameters
-    ----------
-    jones_xds_1, jones_xds_2 : xr.Dataset
-        Jones beam images on identical ``parallactic_angle``/``frequency``/``l``/``m`` grids.
-    mueller_selection : sequence of int
-        Row-wise flattened 4x4 element indices.
-
-    Returns
-    -------
-    xr.Dataset
-        ``MUELLER[parallactic_angle, frequency, mueller_element, l, m]`` with
-        ``polarization_1``/``polarization_2`` coordinates on ``mueller_element``.
-    """
-    j1x = jones_xds_1
-    j2x = jones_xds_2
-    idx1 = polarization_index(j1x.polarization.values)
-    idx2 = polarization_index(j2x.polarization.values)
-    sel = np.asarray(mueller_selection, dtype=np.int64)
-    shape = j1x.JONES.shape
-    mueller = np.zeros(
-        (shape[0], shape[1], len(sel), shape[3], shape[4]), dtype=np.complex128
-    )
-    pol1, pol2 = [], []
-    for i, f in enumerate(sel):
-        a, b = MAP_MUELLER_TO_JONES[f]
-        ia = int(np.where(idx1 == a)[0][0])
-        ib = int(np.where(idx2 == b)[0][0])
-        mueller[:, :, i] = j1x.JONES.values[:, :, ia] * np.conj(
-            j2x.JONES.values[:, :, ib]
-        )
-        pol1.append(str(j1x.polarization.values[ia]))
-        pol2.append(str(j2x.polarization.values[ib]))
-    return xr.Dataset(
-        {
-            "MUELLER": (
-                ("parallactic_angle", "frequency", "mueller_element", "l", "m"),
-                mueller,
-            )
-        },
-        coords={
-            "parallactic_angle": j1x.parallactic_angle.values,
-            "frequency": j1x.frequency.values,
-            "mueller_element": sel,
-            "polarization_1": ("mueller_element", np.array(pol1)),
-            "polarization_2": ("mueller_element", np.array(pol2)),
-            "l": j1x.l.values,
-            "m": j1x.m.values,
-        },
-    )
-
-
-# ----------------------------------------------------------------------------
-# Model lists
-# ----------------------------------------------------------------------------
-
-
-def evaluate_beam_models(
+def pack_beam_models(
     beam_models: Sequence,
-    time: np.ndarray,
     frequency: np.ndarray,
-    phase_center_ra_dec: np.ndarray,
-    site_position: np.ndarray,
-    beam_params: dict | None = None,
-    direction_frame: str = "icrs",
-    fft_backend: str = "scipy",
-) -> tuple[list, np.ndarray]:
-    """Prepare beam models for a chunk: parallactic angles and Zernike → Jones images.
-
-    Parallactic angles are computed only when a Zernike (aperture coefficient)
-    model is present; otherwise they are zero.  Zernike models are evaluated on
-    the representative subset of parallactic angles returned by
-    :func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.find_representative_angles`
-    with ``beam_params["pa_radius"]``.  Beam-polynomial models are reduced to
-    one row per channel, the row of
-    :func:`~astroviper.processing_functions.antenna_beams.beam_models.beam_polynomial_coefficient_index`,
-    with the channel frequencies as coordinate, so the samplers pick it exactly
-    (the C++ kernel searches the row of every channel once per call, in
-    O(n_channel**2); the NumPy sampler, given these frequencies, takes the first
-    row of each without a search).
+    frequency_interpolation: str = "linear",
+) -> list[dict]:
+    """The plain values of beam models at the channels of the data, for the visibility kernels.
 
     Parameters
     ----------
-    beam_models : sequence
-        Analytic dicts, aperture/beam polynomial datasets or Jones image datasets.
-    time : np.ndarray, [n_time]
-        UTC times (ISO strings or unix seconds).
+    beam_models : sequence of dict or xr.Dataset
+        Analytic models, aperture models and beam polynomials
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`).
     frequency : np.ndarray, [n_frequency], Hz
-    phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
-    site_position : np.ndarray, [3], metres (ITRF)
-    beam_params : dict, optional
-    direction_frame : str
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
-        FFT library of :func:`make_zernike_jones_beam`.
-
-    Returns
-    -------
-    evaluated_beam_models : list
-        Same order as ``beam_models``; Zernike models replaced by Jones images
-        and beam polynomials resolved to ``frequency``.
-    parallactic_angle : np.ndarray, [n_time], radians
-    """
-    params = resolve_beam_params(beam_params)
-    models = [normalize_beam_model(m) for m in beam_models]
-    kinds = [beam_model_kind(m) for m in models]
-    time = np.asarray(time)
-    if "aperture_polynomial_coefficients" in kinds:
-        parallactic_angle = calculate_parallactic_angles(
-            time, site_position, phase_center_ra_dec, direction_frame
-        )
-        pa_subset, _, _ = find_representative_angles(
-            parallactic_angle, params["pa_radius"]
-        )
-    else:
-        parallactic_angle = np.zeros(time.shape[0], dtype=np.float64)
-        pa_subset = np.array([0.0])
-    evaluated = []
-    for model, kind in zip(models, kinds, strict=True):
-        if kind == "aperture_polynomial_coefficients":
-            evaluated.append(
-                make_zernike_jones_beam(
-                    model, pa_subset, frequency, params, fft_backend
-                )
-            )
-        elif kind == "beam_polynomial_coefficients":
-            evaluated.append(beam_polynomial_of_channels(model, frequency))
-        else:
-            evaluated.append(model)
-    return evaluated, parallactic_angle
-
-
-def pack_beam_models(evaluated_beam_models: Sequence) -> list[dict]:
-    """Flatten evaluated beam models into plain dicts/arrays for the visibility kernels.
+    frequency_interpolation : {"linear", "nearest"}
+        For the aperture models
+        (:func:`~astroviper.processing_functions.antenna_beams.aperture_models.pack_aperture_model`).
 
     Returns
     -------
     list of dict
-        Each with ``kind`` plus, depending on the kind: ``func``,
-        ``dish_diameter``, ``blockage_diameter``, ``max_rad_1GHz`` (analytic;
-        ``inf`` for no cut); ``frequency``,
-        ``coefficients[n_frequency, n_coefficients]``, ``n_sample`` (polynomial);
-        ``jones[n_pa, n_frequency, n_pol, n_l, n_m]``, ``parallactic_angle``,
-        ``frequency``, ``polarization_index``, ``cell_size_l``, ``cell_size_m``
-        (Jones image).
+        From :func:`~astroviper.processing_functions.antenna_beams.aperture_models.pack_aperture_model`
+        or :func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.pack_symmetric_beam_model`,
+        in the order of ``beam_models``. Row ``i`` of each array over the
+        frequency belongs to channel ``i``.
     """
-    packed = []
-    for model in evaluated_beam_models:
-        model = normalize_beam_model(model)
-        kind = beam_model_kind(model)
-        if kind in ("analytic", "beam_polynomial_coefficients"):
-            packed.append(pack_symmetric_beam_model(model))
-        elif kind == "jones_image":
-            l = model.l.values  # noqa: E741
-            m = model.m.values
-            packed.append(
-                {
-                    "kind": "jones_image",
-                    "jones": np.ascontiguousarray(
-                        model.JONES.values, dtype=np.complex128
-                    ),
-                    "parallactic_angle": np.asarray(
-                        model.parallactic_angle.values, dtype=np.float64
-                    ),
-                    "frequency": np.asarray(model.frequency.values, dtype=np.float64),
-                    "polarization_index": polarization_index(model.polarization.values),
-                    "cell_size_l": float(l[1] - l[0]),
-                    "cell_size_m": float(m[1] - m[0]),
-                    "dish_diameter": float(model.attrs["dish_diameter"]),
-                    "max_rad_1GHz": packed_max_rad(model.attrs["max_rad_1GHz"]),
-                }
-            )
-        else:
-            raise ValueError(
-                "Zernike aperture models must be converted to Jones images with "
-                "evaluate_beam_models() before packing."
-            )
-    return packed
-
-
-# ----------------------------------------------------------------------------
-# Sampling
-# ----------------------------------------------------------------------------
-
-
-def bilinear_interpolate(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Bilinear interpolation of ``image[..., n_x, n_y]`` at fractional pixel positions.
-
-    Indices are clamped to the image edges (out-of-range positions take edge values).
-
-    Parameters
-    ----------
-    image : np.ndarray, [..., n_x, n_y]
-    x, y : np.ndarray, [n]
-        Fractional pixel coordinates along the last-but-one and last axes.
-
-    Returns
-    -------
-    np.ndarray, [..., n]
-    """
-    n_x, n_y = image.shape[-2], image.shape[-1]
-    x = np.clip(np.asarray(x, dtype=np.float64), 0, n_x - 1)
-    y = np.clip(np.asarray(y, dtype=np.float64), 0, n_y - 1)
-    x0 = np.floor(x).astype(np.int64)
-    y0 = np.floor(y).astype(np.int64)
-    x1 = np.minimum(x0 + 1, n_x - 1)
-    y1 = np.minimum(y0 + 1, n_y - 1)
-    fx = x - x0
-    fy = y - y0
-    return (
-        (1 - fx) * (1 - fy) * image[..., x0, y0]
-        + (1 - fx) * fy * image[..., x0, y1]
-        + fx * (1 - fy) * image[..., x1, y0]
-        + fx * fy * image[..., x1, y1]
-    )
+    return [
+        pack_aperture_model(model, frequency, frequency_interpolation)
+        if beam_model_kind(model) == "zernike_polynomial_coefficients"
+        else pack_symmetric_beam_model(model, frequency)
+        for model in beam_models
+    ]
 
 
 def sample_jones(
-    packed_model: dict,
-    lm: np.ndarray,
-    frequency: np.ndarray,
-    parallactic_angle: float,
+    packed_model: dict, lm: np.ndarray, frequency: np.ndarray, elevation: np.ndarray
 ) -> np.ndarray:
-    """Jones vector of a packed beam model at directions ``lm`` for each frequency.
+    """Jones matrix of a packed beam model in the basis of the receptors.
 
-    Analytic and polynomial models put the voltage pattern of
-    :func:`symmetric_beam_response` on the diagonal.
+    Analytic models and beam polynomials have the voltage pattern of
+    :func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`
+    on the diagonal.
 
     Parameters
     ----------
     packed_model : dict
-        One element of :func:`pack_beam_models`.
+        One element of :func:`pack_beam_models`, for the same ``frequency``.
     lm : np.ndarray, [n, 2]
-        Direction cosines of the sources relative to the antenna pointing.
+        Direction cosines from the direction in which the antenna points,
+        towards increasing azimuth and increasing elevation.
     frequency : np.ndarray, [n_frequency], Hz
-    parallactic_angle : float, radians
+    elevation : np.ndarray, [n] or a scalar, rad
+        Elevation of the antenna, for an aperture model that depends on it.
 
     Returns
     -------
@@ -603,45 +191,50 @@ def sample_jones(
     """
     lm = np.atleast_2d(np.asarray(lm, dtype=np.float64))
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
-    n, n_chan = lm.shape[0], frequency.shape[0]
-    jones = np.zeros((n, n_chan, 4), dtype=np.complex128)
-    l = lm[:, 0][:, None]  # noqa: E741
-    m = lm[:, 1][:, None]
-    freq = frequency[None, :]
-    kind = packed_model["kind"]
-    if kind in ("analytic", "polynomial"):
-        resp = symmetric_beam_response(packed_model, l, m, freq)
-        jones[:, :, 0] = resp
-        jones[:, :, 3] = resp
-    elif kind == "jones_image":
-        i_pa = int(
-            np.argmin(
-                wrapped_angle_difference(
-                    packed_model["parallactic_angle"], parallactic_angle
-                )
-            )
-        )
-        i_chan = nearest_frequency_index(frequency, packed_model["frequency"])
-        scale = frequency / packed_model["frequency"][i_chan]  # [n_chan]
-        delta_pa = parallactic_angle - packed_model["parallactic_angle"][i_pa]
-        l_rot, m_rot = rotate_coordinates(
-            l * scale[None, :], m * scale[None, :], delta_pa
-        )  # [n, n_chan]
-        image = packed_model["jones"][i_pa]  # [n_chan_model, n_pol, n_l, n_m]
-        n_l, n_m = image.shape[-2], image.shape[-1]
-        x = l_rot / packed_model["cell_size_l"] + n_l // 2
-        y = m_rot / packed_model["cell_size_m"] + n_m // 2
-        pol_index = packed_model["polarization_index"]
-        for c in range(n_chan):
-            sampled = bilinear_interpolate(
-                image[i_chan[c]], x[:, c], y[:, c]
-            )  # [n_pol, n]
-            for i_p, p in enumerate(pol_index):
-                jones[:, c, p] = sampled[i_p]
-        jones[outside_beam_cut(packed_model, l, m, freq)] = 0.0  # [n, n_chan]
+    l, m = lm[:, 0, None], lm[:, 1, None]  # noqa: E741
+    if packed_model["kind"] == "aperture":
+        jones = aperture_model_response(packed_model, lm, frequency, elevation)
     else:
-        raise ValueError(f"Unknown packed beam model kind {kind!r}.")
+        jones = np.zeros((lm.shape[0], frequency.size, 4), dtype=np.complex128)
+        jones[..., 0] = symmetric_beam_response(packed_model, l, m, frequency)
+        jones[..., 3] = jones[..., 0]
+    jones[outside_beam_cut(packed_model, l, m, frequency)] = 0.0
     return jones
+
+
+def receptor_rotation(
+    angle: np.ndarray, polarization_basis: tuple[str, str]
+) -> np.ndarray:
+    """Jones matrix of receptors that are turned on the sky.
+
+    Parameters
+    ----------
+    angle : np.ndarray, rad
+        Position angle, from north through east, of receptor X, or of the
+        reference direction of the receptors R and L.
+    polarization_basis : {("R", "L"), ("X", "Y")}
+
+    Returns
+    -------
+    np.ndarray, [*angle.shape, 2, 2] complex128
+        From the polarization in the basis of receptors at angle 0 to that of
+        the receptors at ``angle``.
+    """
+    angle = np.asarray(angle, dtype=np.float64)
+    matrix = np.zeros(angle.shape + (2, 2), dtype=np.complex128)
+    if polarization_basis == ("X", "Y"):
+        matrix[..., 0, 0] = matrix[..., 1, 1] = np.cos(angle)
+        matrix[..., 0, 1] = np.sin(angle)
+        matrix[..., 1, 0] = -matrix[..., 0, 1]
+    elif polarization_basis == ("R", "L"):
+        matrix[..., 0, 0] = np.exp(-1j * angle)
+        matrix[..., 1, 1] = np.exp(1j * angle)
+    else:
+        raise ValueError(
+            "polarization_basis must be ('R', 'L') or ('X', 'Y'), got "
+            f"{polarization_basis!r}."
+        )
+    return matrix
 
 
 def apply_mueller(
@@ -650,16 +243,17 @@ def apply_mueller(
     flux: np.ndarray,
     mueller_selection: np.ndarray,
 ) -> np.ndarray:
-    """Scale 4-correlation fluxes by the Mueller matrix of two sampled Jones vectors.
+    """Apply the Mueller matrix of two Jones matrices to fluxes in four correlations.
 
     Parameters
     ----------
     jones_1, jones_2 : np.ndarray, [..., 4] complex
-        Jones vectors of the two antennas of a baseline (broadcastable).
+        Jones matrices of the two antennas of a baseline (broadcastable).
     flux : np.ndarray, [..., 4]
         Flux in the instrumental correlations (broadcastable).
     mueller_selection : np.ndarray of int
-        Mueller elements to apply; the others are zero.
+        Mueller elements to apply; the others are zero. All 16 give
+        ``J1 F J2^H`` with ``F`` the flux as a 2x2 matrix.
 
     Returns
     -------
@@ -676,3 +270,254 @@ def apply_mueller(
         row, col = divmod(int(f), 4)
         out[..., row] += jones_1[..., a] * np.conj(jones_2[..., b]) * flux[..., col]
     return out
+
+
+def make_jones_beam(
+    beam_model: dict | xr.Dataset,
+    frequency: np.ndarray,
+    l: np.ndarray,  # noqa: E741
+    m: np.ndarray,
+    polarization: Sequence[str],
+    parallactic_angle: np.ndarray = 0.0,
+    antenna_receptor_angle: float = 0.0,
+    elevation: float | None = None,
+    frequency_interpolation: str = "linear",
+    processing_function_threads: int = 1,
+    implementation: str = "cpp",
+) -> xr.Dataset:
+    """Image of the Jones matrix of an antenna with an altitude azimuth mount.
+
+    The matrix is the one that
+    :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`
+    applies for an antenna that points at the centre of the image: from the
+    polarization of the sky to data that are corrected for the parallactic angle.
+    The polarization axes of the sky are north and east at the centre of the
+    image, carried along great circles; those of the simulator are north and
+    east at the source, which differ by
+    :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.meridian_convergence`.
+
+    Parameters
+    ----------
+    beam_model : dict or xr.Dataset
+        See :mod:`~astroviper.processing_functions.antenna_beams.beam_models`.
+    frequency : np.ndarray, [n_frequency], Hz
+    l, m : np.ndarray, [n_l] and [n_m]
+        Direction cosines of the pixels, towards east and north.
+    polarization : sequence of str
+        Elements of the matrix in the result, from ``RR, RL, LR, LL`` or
+        ``XX, XY, YX, YY``.
+    parallactic_angle : np.ndarray, [n_parallactic_angle] or a scalar, rad
+    antenna_receptor_angle : float, rad
+        As ``antenna_receptor_angle`` of the simulator.
+    elevation : float, rad, optional
+        Needed for an aperture model that depends on the elevation.
+    frequency_interpolation : {"linear", "nearest"}
+        For an aperture model.
+    processing_function_threads : int
+        Threads of the C++ kernel (the NumPy implementation does not use it).
+    implementation : {"cpp", "numpy"}
+        The kernel of the simulator or :func:`sample_jones`, with the same
+        result to rounding.
+
+    Returns
+    -------
+    xr.Dataset
+        ``JONES[parallactic_angle, frequency, polarization, l, m]`` (complex128),
+        zero beyond the valid radius of the model.
+    """
+    polarization = normalize_polarization(polarization)
+    basis = polarization_basis(polarization)
+    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
+    angles = np.atleast_1d(np.asarray(parallactic_angle, dtype=np.float64))
+    l = np.asarray(l, dtype=np.float64)  # noqa: E741
+    m = np.asarray(m, dtype=np.float64)
+    packed_model = pack_beam_models([beam_model], frequency, frequency_interpolation)[0]
+    check_receptors(packed_model, basis)
+    if elevation is None:
+        if packed_model["kind"] == "aperture" and packed_model["elevation"].size > 1:
+            raise ValueError("The aperture model depends on the elevation: give it.")
+        elevation = np.pi / 2
+    if not np.isfinite(elevation):
+        raise ValueError(f"elevation must be finite, got {elevation}.")
+    n_block = 1 + 64 * frequency.size * l.size * m.size // _IMAGE_BLOCK_BYTES
+    if implementation == "cpp":
+        from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
+            sample_jones_cpp,
+        )
+
+        sample = functools.partial(
+            sample_jones_cpp, processing_function_threads=processing_function_threads
+        )
+    elif implementation == "numpy":
+        sample, n_block = sample_jones, l.size
+    else:
+        raise ValueError(
+            f"implementation must be 'numpy' or 'cpp', got {implementation!r}."
+        )
+
+    planes = polarization_index(polarization)
+    jones = np.empty(
+        (angles.size, frequency.size, len(planes), l.size, m.size), dtype=np.complex128
+    )
+    for i_angle, angle in enumerate(angles):
+        rotation = receptor_rotation(angle + antenna_receptor_angle, basis)
+        # takes [J_pp, J_pq, J_qp, J_qq] to the elements of rotation^H J rotation
+        turn = np.kron(rotation.conj(), rotation)[:, planes]
+        for rows in np.array_split(np.arange(l.size), n_block):
+            lm = np.stack(antenna_frame_coordinates(l[rows, None], m, angle), axis=-1)
+            block = sample(packed_model, lm.reshape(-1, 2), frequency, elevation)
+            block = np.einsum("...i,ij->...j", block, turn)
+            jones[i_angle, :, :, rows] = block.reshape(
+                rows.size, m.size, frequency.size, len(planes)
+            ).transpose(0, 2, 3, 1)
+    xds = xr.Dataset(
+        {
+            "JONES": (
+                ("parallactic_angle", "frequency", "polarization", "l", "m"),
+                jones,
+            )
+        },
+        coords={
+            "parallactic_angle": angles,
+            "frequency": frequency,
+            "polarization": np.asarray(polarization, dtype=str),
+            "l": l,
+            "m": m,
+        },
+        attrs={
+            "antenna_receptor_angle": float(antenna_receptor_angle),
+            "elevation": float(elevation),
+        },
+    )
+    xds.parallactic_angle.attrs.update({"units": "rad"})
+    xds.frequency.attrs.update({"units": "Hz", "type": "spectral_coord"})
+    return xds
+
+
+def check_receptors(packed_model: dict, polarization_basis: tuple[str, str]) -> None:
+    """Refuse an aperture model with other receptors than the correlations of the data.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+    polarization_basis : {("R", "L"), ("X", "Y")}
+
+    Raises
+    ------
+    ValueError
+    """
+    receptors = packed_model.get("polarization_basis", polarization_basis)
+    if receptors != polarization_basis:
+        raise ValueError(
+            f"The aperture model has the receptors {receptors}, and the correlations "
+            f"are those of {polarization_basis}."
+        )
+
+
+def check_beam_model_map(
+    beam_model_map: Sequence[int], n_beam_models: int, n_antenna: int
+) -> np.ndarray:
+    """The index of the beam model of every antenna, ``int64``.
+
+    Raises
+    ------
+    ValueError
+        If ``beam_model_map`` does not have an index ``0 .. n_beam_models - 1`` for
+        each of the ``n_antenna`` antennas.
+    """
+    index = np.asarray(beam_model_map)
+    if (
+        index.shape != (n_antenna,)
+        or not np.isin(index, np.arange(n_beam_models)).all()
+    ):
+        raise ValueError(
+            f"beam_model_map must have an index 0 .. {n_beam_models - 1} of a beam model "
+            f"for each of the {n_antenna} antennas, got {beam_model_map}."
+        )
+    return index.astype(np.int64)
+
+
+def make_mueller_matrix(
+    jones_xds_1: xr.Dataset, jones_xds_2: xr.Dataset, mueller_selection: Sequence[int]
+) -> xr.Dataset:
+    """Images of the selected elements of the Mueller matrix ``J1 (x) conj(J2)``.
+
+    Parameters
+    ----------
+    jones_xds_1, jones_xds_2 : xr.Dataset
+        From :func:`make_jones_beam`, with the elements that the selection
+        needs, on the same ``frequency``, ``l`` and ``m`` and with the
+        parallactic angles of the two antennas in the same order.
+    mueller_selection : sequence of int
+        Row-wise flattened 4x4 element indices.
+
+    Returns
+    -------
+    xr.Dataset
+        ``MUELLER[parallactic_angle, frequency, mueller_element, l, m]``, with
+        the elements of the Jones matrices ``polarization_1`` and
+        ``polarization_2`` and the angles ``parallactic_angle_1`` and
+        ``parallactic_angle_2`` as coordinates.
+
+    Raises
+    ------
+    ValueError
+        If the images do not hold the elements or are not on the same axes.
+    """
+    for axis in ("frequency", "l", "m"):
+        if not np.array_equal(jones_xds_1[axis].values, jones_xds_2[axis].values):
+            raise ValueError(f"The two Jones images differ in {axis!r}.")
+    if jones_xds_1.sizes["parallactic_angle"] != jones_xds_2.sizes["parallactic_angle"]:
+        raise ValueError("The two Jones images differ in the number of angles.")
+    selection = mueller_elements(mueller_selection)
+    element_1, element_2 = MAP_MUELLER_TO_JONES[selection].T
+
+    def planes(jones_xds, elements):
+        available = polarization_index(jones_xds.polarization.values).tolist()
+        missing = sorted(set(elements.tolist()) - set(available))
+        if missing:
+            raise ValueError(
+                f"Mueller elements {selection.tolist()} need the elements {missing} of "
+                f"the Jones matrix, and the images hold {available}."
+            )
+        return [available.index(e) for e in elements]
+
+    planes_1 = planes(jones_xds_1, element_1)
+    planes_2 = planes(jones_xds_2, element_2)
+    jones_1, jones_2 = jones_xds_1.JONES.values, jones_xds_2.JONES.values
+    n_angle, n_frequency, _, n_l, n_m = jones_1.shape
+    mueller = np.empty((n_angle, n_frequency, selection.size, n_l, n_m), np.complex128)
+    for i, (plane_1, plane_2) in enumerate(zip(planes_1, planes_2, strict=True)):
+        np.conj(jones_2[:, :, plane_2], out=mueller[:, :, i])
+        mueller[:, :, i] *= jones_1[:, :, plane_1]
+    return xr.Dataset(
+        {
+            "MUELLER": (
+                ("parallactic_angle", "frequency", "mueller_element", "l", "m"),
+                mueller,
+            )
+        },
+        coords={
+            "parallactic_angle_1": (
+                "parallactic_angle",
+                jones_xds_1.parallactic_angle.values,
+            ),
+            "parallactic_angle_2": (
+                "parallactic_angle",
+                jones_xds_2.parallactic_angle.values,
+            ),
+            "frequency": jones_xds_1.frequency.values,
+            "mueller_element": selection,
+            "polarization_1": (
+                "mueller_element",
+                jones_xds_1.polarization.values[planes_1],
+            ),
+            "polarization_2": (
+                "mueller_element",
+                jones_xds_2.polarization.values[planes_2],
+            ),
+            "l": jones_xds_1.l.values,
+            "m": jones_xds_1.m.values,
+        },
+    )

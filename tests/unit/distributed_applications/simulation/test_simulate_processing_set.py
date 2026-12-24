@@ -1,33 +1,50 @@
 """Full-stack tests of the simulate_processing_set distributed application."""
 
+import contextlib
+import functools
 import sys
 
 import numpy as np
 import pandas as pd
 import pytest
+import toolviper.utils.logger
+import xarray as xr
 from astropy.coordinates import SkyCoord
 from xradio.measurement_set import load_processing_set, open_processing_set
 from xradio.schema.check import check_datatree
 
 import astroviper.distributed_applications as distributed_applications
+import astroviper.node_tasks as node_tasks
 from astroviper.distributed_applications.simulation.simulate_processing_set import (
+    _KERNEL_BLOCK_BYTES,
     DISTRIBUTED_APPLICATION_TIMING_PHASES,
 )
-from astroviper.processing_functions.antenna_beams.beam_models import (
-    airy_disk_model,
-    read_aperture_polynomial_coefficients,
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    calculate_zenith_directions,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
 )
 from astroviper.processing_functions.simulation import (
     simulate_processing_set as simulate_processing_set_pf,
 )
+from astroviper.processing_functions.simulation import visibility_kernel_cpp
 from astroviper.processing_functions.simulation.calculate_noise import (
     DEFAULT_NOISE_PARAMS,
 )
 from astroviper.processing_functions.simulation.telescope_layout import (
+    make_antenna_xds,
     observatory_position,
     read_telescope_layout,
 )
 from astroviper.utils.data_partitioning import check_compute_resources
+from astroviper.utils.polarization_labels import polarization_basis
+from tests.unit.processing_functions.simulation import exact_interferometer as exact
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 SOURCE = SkyCoord(ra="19h59m50.51793355s", dec="+40d48m11.3694551s", frame="fk5")
@@ -48,13 +65,18 @@ FREQ_PARAMS = {
 
 
 def run(tmp_path, **overrides):
-    ant = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
+    polarization = overrides.get("polarization", ["RR", "LL"])
+    ant = read_telescope_layout(
+        "vla.d",
+        antenna_selection=list(range(8)),
+        polarization_type=polarization_basis(polarization),
+    )
     kwargs = dict(
         ps_store=str(tmp_path / "vla_sim.ps.zarr"),
         antenna_xds=ant,
         time_params=TIME_PARAMS,
         frequency_params=FREQ_PARAMS,
-        polarization=["RR", "LL"],
+        polarization=polarization,
         point_source_flux=np.array([1.0, 0, 0, 1.0])[None, None, None, :],
         point_source_ra_dec=SRC,
         phase_center_ra_dec=PC,
@@ -120,27 +142,27 @@ def test_full_stack_matches_processing_function(tmp_path):
     assert ps_xdt["VLA_SBand"]["antenna_xds"].dataset.sizes["antenna_name"] == 8
 
 
-def test_mosaic_fields_noise_and_zernike(tmp_path):
+def test_mosaic_fields_and_noise(tmp_path):
     pc2 = PC + np.array([[0.0, 2e-4]])
     phase_centers = np.concatenate([PC, PC, pc2, pc2])
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    result, kwargs = run(
-        tmp_path,
-        phase_center_ra_dec=phase_centers,
-        field_name=["A", "A", "B", "B"],
-        polarization=["RR", "RL", "LR", "LL"],
-        beam_models=[zpc, airy_disk_model("vla_nvss")],
-        beam_model_map=np.array([0, 0, 0, 0, 1, 1, 1, 1]),
-        beam_params={"image_size": [128, 128], "mueller_selection": np.arange(16)},
-        noise_params={"t_receiver": 50.0, "random_seed": 3},
-        n_time_chunks=2,
-        n_frequency_chunks=1,
-        ms_name="mosaic",
-    )
-    ps_xdt = open_processing_set(result["ps_store"])
+    datasets = []
+    for name in ("first", "again"):
+        result, _ = run(
+            tmp_path,
+            ps_store=str(tmp_path / f"{name}.ps.zarr"),
+            phase_center_ra_dec=phase_centers,
+            field_name=["A", "A", "B", "B"],
+            polarization=["RR", "RL", "LR", "LL"],
+            noise_params={"t_receiver": 50.0, "random_seed": 3},
+            n_time_chunks=2,
+            n_frequency_chunks=1,
+            ms_name="mosaic",
+        )
+        ps_xdt = open_processing_set(result["ps_store"])
+        datasets.append(load_processing_set(result["ps_store"])["mosaic"].dataset)
     issues = check_datatree(ps_xdt)  # XRADIO MSv4 schema checker
     assert str(issues) == "No schema issues found", str(issues)
-    ms = load_processing_set(result["ps_store"])["mosaic"].dataset
+    ms, again = datasets
     assert list(ms.field_name.values) == ["A", "A", "B", "B"]
     field = ps_xdt["mosaic"]["field_and_source_base_xds"].dataset
     assert list(field.field_name.values) == ["A", "B"]
@@ -151,22 +173,251 @@ def test_mosaic_fields_noise_and_zernike(tmp_path):
     assert np.all(ms.WEIGHT.values > 0) and np.all(ms.WEIGHT.values < 1e6)
     assert not np.isnan(ms.VISIBILITY.values).any()
     # noise is reproducible for a fixed seed
-    result2, _ = run(
-        tmp_path,
-        ps_store=str(tmp_path / "again.ps.zarr"),
-        phase_center_ra_dec=phase_centers,
-        field_name=["A", "A", "B", "B"],
-        polarization=["RR", "RL", "LR", "LL"],
-        beam_models=[zpc, airy_disk_model("vla_nvss")],
-        beam_model_map=np.array([0, 0, 0, 0, 1, 1, 1, 1]),
-        beam_params={"image_size": [128, 128], "mueller_selection": np.arange(16)},
-        noise_params={"t_receiver": 50.0, "random_seed": 3},
-        n_time_chunks=2,
-        n_frequency_chunks=1,
-        ms_name="mosaic",
+    np.testing.assert_array_equal(ms.VISIBILITY.values, again.VISIBILITY.values)
+
+
+# ----------------------------------------------------------------------------
+# aperture models of a store
+# ----------------------------------------------------------------------------
+APERTURE_MODELS = {
+    "every_elevation": aperture_model(1),
+    "three_elevations": aperture_model(2, elevation=(0.5, 0.9, 1.3)),
+}
+
+
+def write_model_store(tmp_path, polarization):
+    """An ``.arm.zarr`` store of the aperture models; the default is ``three_elevations``."""
+    path = str(tmp_path / "synthetic.arm.zarr")
+    models = {
+        name: as_dataset(model, polarization) for name, model in APERTURE_MODELS.items()
+    }
+    root = xr.Dataset(attrs={"default_node": "three_elevations"})
+    xr.DataTree.from_dict({"/": root, **models}).to_zarr(path, mode="w")
+    return path
+
+
+@pytest.mark.parametrize(
+    "basis, parallactic_angle_site, direction_frame, mueller_selection",
+    [
+        ("linear", "antenna", "icrs", None),
+        ("circular", None, "fk5", [0, 2, 5, 7, 8, 11, 14, 15]),
+    ],
+)
+def test_visibilities_with_stored_models_are_exact(
+    tmp_path, basis, parallactic_angle_site, direction_frame, mueller_selection
+):
+    """Two models of a store and an Airy disc on antennas over 36 km, each with a
+    receptor angle of its own and a pointing that is new at every time, two fields,
+    and polarized sources: the data equal the sum over the exact antennas, one
+    channel in a task or all of them, for all elements of the Mueller matrix or a
+    selection. The mounts of the VLA are parallel, unless each antenna is put on its
+    own horizon. The antenna with the Airy disc turns about the axis of the Earth."""
+    circular = basis == "circular"
+    polarization = ["RR", "RL", "LR", "LL"] if circular else ["XX", "XY", "YX", "YY"]
+    store = write_model_store(tmp_path, polarization)
+    layout = read_telescope_layout("vla.a", antenna_selection=[8, 17, 26, 0])
+    receptor_angle = np.array([0.3, -1.2, 2.0, 0.0])
+    antenna_xds = make_antenna_xds(
+        layout.antenna_name.values,
+        layout.ANTENNA_POSITION.values,
+        25.0,
+        "VLA",
+        mount=["ALT-AZ", "ALT-AZ", "EQUATORIAL", "ALT-AZ"],
+        polarization_type=["R", "L"] if circular else ["X", "Y"],
+        antenna_receptor_angle=receptor_angle,
     )
-    ms2 = load_processing_set(result2["ps_store"])["mosaic"].dataset
-    np.testing.assert_array_equal(ms.VISIBILITY.values, ms2.VISIBILITY.values)
+    phase_centers = np.repeat(np.concatenate([PC, PC + [[2e-3, -3e-3]]]), 2, axis=0)
+    rng = np.random.default_rng(7)
+    pointing = phase_centers[:, None] + rng.uniform(-4e-3, 4e-3, (4, 4, 2))
+    source = PC[0] + np.array([[0.006, -0.004], [-0.009, 0.011]])
+    i, q, u, v = np.array([[1.0, 0.3, -0.2, 0.1], [0.7, -0.1, 0.25, -0.05]]).T
+    flux = [i + v, q + 1j * u, q - 1j * u, i - v]
+    if not circular:
+        flux = [i + q, u + 1j * v, u - 1j * v, i - q]
+    flux = np.stack(flux, axis=-1)
+    data = []
+    for n_time_chunks, n_frequency_chunks in [(1, 1), (2, 3)]:
+        result, _ = run(
+            tmp_path,
+            antenna_xds=antenna_xds,
+            frequency_params={
+                "freq_start": 0.95e9,
+                "freq_delta": 0.3e9,
+                "n_channels": 3,
+                "channel_width": 1e6,
+            },
+            polarization=polarization,
+            point_source_flux=flux[:, None, None],
+            point_source_ra_dec=source[None],
+            phase_center_ra_dec=phase_centers,
+            pointing_ra_dec=pointing,
+            parallactic_angle_site=parallactic_angle_site,
+            direction_frame=direction_frame,
+            beam_models=[
+                store + "/every_elevation",
+                store,
+                {"func": "airy", "dish_diameter": 12.0, "blockage_diameter": 3.0,
+                 "max_rad_1GHz": 0.2},
+            ],
+            beam_model_map=np.array([0, 1, 2, 1]),
+            beam_params=mueller_selection and {"mueller_selection": mueller_selection},
+            n_time_chunks=n_time_chunks,
+            n_frequency_chunks=n_frequency_chunks,
+        )  # fmt: skip
+        tree = load_processing_set(result["ps_store"])[result["ms_name"]]
+        data.append(tree.dataset)
+    ms = data[0]
+    np.testing.assert_allclose(
+        data[1].VISIBILITY.values, ms.VISIBILITY.values, rtol=0, atol=1e-14
+    )
+    names = list(antenna_xds.antenna_name.values)
+    vertical_at = antenna_xds.ANTENNA_POSITION.values
+    if parallactic_angle_site is None:
+        vertical_at = np.tile(observatory_position("VLA"), (4, 1))
+    vertical_at[2] = [0.0, 0.0, 6356752.3]  # the north pole
+    terms = exact.mueller_terms(
+        ms.UVW.values,
+        [names.index(name) for name in ms.baseline_antenna1_name.values],
+        [names.index(name) for name in ms.baseline_antenna2_name.values],
+        ms.frequency.values,
+        circular,
+        flux,
+        source,
+        phase_centers,
+        pointing,
+        calculate_zenith_directions(ms.time.values, vertical_at, direction_frame),
+        receptor_angle,
+        [
+            *APERTURE_MODELS.values(),
+            {"dish_diameter": 12.0, "blockage_diameter": 3.0, "max_radius_1ghz": 0.2},
+        ],
+        np.array([0, 1, 2, 1]),
+    )
+    if mueller_selection is not None:
+        terms[..., ~np.isin(np.arange(16).reshape(4, 4), mueller_selection)] = 0.0
+    # The directions are rounded by 1 to 3e-16 rad, a phase of up to 4e-10 rad on the
+    # longest baseline (1.9e5 wavelengths), for 1.7 Jy.
+    np.testing.assert_allclose(
+        ms.VISIBILITY.values, terms.sum(axis=-1), rtol=0, atol=1e-9
+    )
+    # the metadata of the antennas are in the data
+    assert str(check_datatree(open_processing_set(result["ps_store"]))) == (
+        "No schema issues found"
+    )
+    pointing_xds = tree["pointing_xds"].dataset
+    np.testing.assert_array_equal(pointing_xds.POINTING_BEAM.values, pointing)
+    assert pointing_xds.POINTING_BEAM.attrs["frame"] == direction_frame
+    np.testing.assert_array_equal(
+        tree["antenna_xds"].dataset.ANTENNA_RECEPTOR_ANGLE.values[:, 0], receptor_angle
+    )
+
+
+def test_unusable_beam_models_are_refused_before_anything_is_written(tmp_path):
+    store = write_model_store(tmp_path, ["RR", "RL", "LR", "LL"])
+    antennas = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
+    equatorial, x_y = antennas.copy(deep=True), antennas.copy(deep=True)
+    equatorial.mount.values[2] = "EQUATORIAL"
+    x_y.mount.values[2] = "X-Y"
+    linear = read_telescope_layout(
+        "vla.d", antenna_selection=list(range(8)), polarization_type=["X", "Y"]
+    )
+    for error, match, overrides in [
+        (FileNotFoundError, "no_such", {"beam_models": ["no_such.arm.zarr"]}),
+        (FileNotFoundError, "no_model", {"beam_models": [store + "/no_model"]}),
+        (ValueError, "mount", {"beam_models": [store], "antenna_xds": equatorial}),
+        (ValueError, "mount", {"pointing_ra_dec": PC[None], "antenna_xds": x_y}),
+        (ValueError, "need antennas with the receptors", {"antenna_xds": linear}),
+        (
+            ValueError,
+            "receptors",
+            {
+                "beam_models": [store],
+                "antenna_xds": linear,
+                "polarization": ["XX", "YY"],
+            },
+        ),
+        (ValueError, "image_size", {"beam_params": {"image_size": [64, 64]}}),
+    ]:
+        with pytest.raises(error, match=match):
+            run(tmp_path, **overrides)
+        assert not (tmp_path / "vla_sim.ps.zarr").exists()
+    # an analytic beam at the phase centre is the same for every mount
+    run(tmp_path, antenna_xds=x_y)
+
+
+def test_antennas_of_a_model_are_reported(tmp_path, monkeypatch):
+    """The default model of a store may describe only one type of antenna."""
+    messages = []
+    monkeypatch.setattr(toolviper.utils.logger, "info", messages.append)
+    store = write_model_store(tmp_path, ["RR", "RL", "LR", "LL"])
+    of_one_type = xr.load_dataset(
+        store + "/three_elevations", engine="zarr", consolidated=False
+    ).assign_attrs(telescope_name="ALMA", antenna_type="DA")
+    antennas = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
+    names = [str(name) for name in antennas.antenna_name.values]
+    run(
+        tmp_path,
+        beam_models=[airy_disk_model("vla_nvss"), of_one_type],
+        beam_model_map=np.array([0] * 6 + [1] * 2),
+    )
+    assert [message for message in messages if "describes" in message] == [
+        "simulate_processing_set: beam model 1 describes the antennas ALMA DA; it is "
+        f"used for {names[6]}, {names[7]}."
+    ]
+
+
+def test_channels_and_elevations_outside_of_a_model_are_reported(tmp_path, monkeypatch):
+    """Once, by the application, for all tasks. The phase centre culminates at 83
+    degrees about 2:30 UTC and sets about 11 UTC. Seven antennas have the model of
+    the store, and the last one a disc. An antenna that points to the declination
+    -23 degrees between 23 and 24 UTC has an elevation of 14 to 23 degrees."""
+    messages = []
+    monkeypatch.setattr(toolviper.utils.logger, "warning", messages.append)
+    store = write_model_store(tmp_path, ["RR", "RL", "LR", "LL"])
+    in_range = {**FREQ_PARAMS, "freq_start": 1.0e9, "freq_delta": 0.25e9}
+    below = {**FREQ_PARAMS, "freq_start": 0.8e9}
+    of_frequency = "Beam model 0 is for 1 to 1.5 GHz and the channels span"
+    of_elevation = "Beam model 0 is for elevations of 28.6 to 74.5 deg"
+    pointing = np.tile(PC, (1001, 8, 1))
+    of_the_store, of_the_disc, at_the_end = (pointing.copy() for _ in range(3))
+    of_the_store[:, 0, 1] = of_the_disc[:, 7, 1] = at_the_end[-1, 0, 1] = -0.4
+    for start, frequency_params, pointing_ra_dec, expected in [
+        ("2019-10-03T23:00:00.000", in_range, None, []),
+        ("2019-10-04T02:00:00.000", in_range, None, [of_elevation]),
+        (
+            "2019-10-04T10:30:00.000",
+            in_range,
+            None,
+            ["below the horizon", of_elevation],
+        ),
+        (
+            "2019-10-03T23:00:00.000",
+            FREQ_PARAMS,
+            None,
+            [of_frequency + " 3 to 3.4 GHz"],
+        ),
+        ("2019-10-03T23:00:00.000", below, None, [of_frequency + " 0.8 to 1.2 GHz"]),
+        ("2019-10-03T23:00:00.000", in_range, of_the_store[:4], [of_elevation]),
+        ("2019-10-03T23:00:00.000", in_range, of_the_disc[:4], []),
+        ("2019-10-03T23:00:00.000", in_range, at_the_end, [of_elevation]),
+    ]:
+        messages.clear()
+        n_time = 4 if pointing_ra_dec is None else len(pointing_ra_dec)
+        run(
+            tmp_path,
+            time_params={
+                "time_start": start,
+                "time_delta": 3600.0 / n_time,
+                "n_samples": n_time,
+            },
+            frequency_params=frequency_params,
+            pointing_ra_dec=pointing_ra_dec,
+            beam_models=[store, airy_disk_model("vla_nvss")],
+            beam_model_map=np.array([0] * 7 + [1]),
+        )
+        assert len(messages) == len(expected), messages
+        for message, text in zip(messages, expected, strict=True):
+            assert text in message
 
 
 def test_noise_collecting_area_is_the_antenna_dish_diameter(tmp_path):
@@ -231,6 +482,24 @@ def simulated_noise(tmp_path, name, **overrides):
     return ms.VISIBILITY.values
 
 
+def test_noise_of_autocorrelations_knows_the_correlations(tmp_path):
+    """A receiver with itself has real noise of twice the variance (``calculate_noise``)."""
+    result, _ = run(
+        tmp_path,
+        polarization=["YY", "XX", "XY"],
+        uvw_params={"auto_correlations": True},
+        noise_params={"random_seed": 2},
+    )
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
+    is_auto = ms.baseline_antenna1_name.values == ms.baseline_antenna2_name.values
+    assert is_auto.sum() == 8
+    imaginary = np.abs(ms.VISIBILITY.values.imag[:, is_auto])
+    assert imaginary[..., :2].max() < 1e-12 < imaginary[..., 2].min()
+    weight = ms.WEIGHT.values / ms.WEIGHT.values[..., 2:]
+    np.testing.assert_allclose(weight[:, is_auto, :, :2], 0.5)
+    np.testing.assert_allclose(weight[:, ~is_auto, :, :2], 1.0)
+
+
 def test_noise_does_not_depend_on_the_chunking(tmp_path):
     """One seed gives the same noise for any chunking (which, when not given,
     follows the CPU count)."""
@@ -279,14 +548,122 @@ def test_automatic_chunking_and_validation_errors(tmp_path):
     assert len(result["timing_node_tasks"]) >= 1
     with pytest.raises(ValueError):
         run(tmp_path, beam_model_map=np.zeros(3, int))
+    for index in (0.9, -1, 1, np.nan):
+        with pytest.raises(ValueError, match="must have an index 0 .. 0 of a beam"):
+            run(tmp_path, beam_model_map=np.full(8, index))
     with pytest.raises(ValueError):
         run(tmp_path, point_source_flux=np.ones((1, 2, 1, 4)))  # time axis 2 != 1 or 4
     with pytest.raises(ValueError):
         run(tmp_path, polarization=["RR", "XX"])
+    for name, shape in [
+        ("phase_center_ra_dec", (1, 2)),
+        ("pointing_ra_dec", (1, 1, 2)),
+        ("point_source_ra_dec", (1, 1, 2)),
+    ]:
+        with pytest.raises(ValueError, match=f"{name} has values that are not finite"):
+            run(tmp_path, **{name: np.full(shape, np.nan)})
+        with pytest.raises(ValueError, match=f"{name} has declinations beyond"):
+            run(tmp_path, **{name: np.full(shape, 2.0)})
+    antenna_xds = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
+    antenna_xds.ANTENNA_POSITION[2, 1] = np.nan
+    with pytest.raises(ValueError, match="ANTENNA_POSITION has values that are not"):
+        run(tmp_path, antenna_xds=antenna_xds)
     with pytest.raises(FileExistsError):
         run(tmp_path, overwrite=False)
     with pytest.raises(AssertionError):  # toolviper schema: unknown implementation
         run(tmp_path, implementation="fortran")
+
+
+def test_memory_of_a_task_holds_the_blocks_of_the_kernel_and_of_the_pixels(tmp_path):
+    """16 MiB for the matrices of the antennas, and 32 MiB for the pixels of a sky
+    image as point sources, which a pointing outside its centre needs."""
+    assert _KERNEL_BLOCK_BYTES == visibility_kernel_cpp.BLOCK_BYTES == 16 << 20
+    image = {
+        "sky_model_image": _gridded_sky_model_image(tmp_path),
+        "pointing_ra_dec": PC[None] + 1e-5,
+    }
+    for memory_per_thread, sky, enough in [
+        (0.015, {}, False),
+        (0.03, {}, True),
+        (0.045, image, False),
+        (0.06, image, True),
+    ]:
+        outcome = (
+            contextlib.nullcontext()
+            if enough
+            else pytest.raises(AssertionError, match="Not enough cluster memory")
+        )
+        with outcome:
+            run(
+                tmp_path,
+                n_time_chunks=None,
+                n_frequency_chunks=None,
+                thread_info={"n_threads": 1, "memory_per_thread": memory_per_thread},
+                **sky,
+            )
+
+
+def test_a_task_gets_only_the_fluxes_of_its_times_and_channels(tmp_path, monkeypatch):
+    """The graph holds the fluxes once, and the memory of a task includes them."""
+    node_task = node_tasks.simulation.simulate_processing_set
+    tasks = []
+
+    @functools.wraps(node_task)
+    def recorded(**inputs):
+        tasks.append(inputs)
+        return node_task(**inputs)
+
+    monkeypatch.setattr(node_tasks.simulation, "simulate_processing_set", recorded)
+    n_tasks = {}
+    for of_time_and_frequency in [(1, 1), (4, 3)]:
+        tasks.clear()
+        flux = np.ones((1000, *of_time_and_frequency, 4))
+        run(
+            tmp_path,
+            point_source_flux=flux,
+            point_source_ra_dec=np.repeat(SRC, 1000, axis=1),
+            sky_components=[{"kind": "point", "flux": flux[0], "ra_dec": PC[0]}],
+            n_time_chunks=None,
+            n_frequency_chunks=None,
+            thread_info={
+                "n_threads": 1,
+                "memory_per_thread": (_KERNEL_BLOCK_BYTES + 5e5) / 1024**3,
+            },
+        )
+        n_tasks[of_time_and_frequency] = len(tasks)
+    # 64 bytes for a flux, times 1.5: 12 times and channels of 1000 sources need 1.2 MB
+    assert n_tasks[1, 1] == 2 and n_tasks[4, 3] > 2
+    assert sum(task["point_source_flux"].nbytes for task in tasks) == flux.nbytes
+    of_component = [task["sky_components"][0]["flux"] for task in tasks]
+    assert sum(part.nbytes for part in of_component) == flux[0].nbytes
+
+
+def test_bulk_sources_do_not_depend_on_the_chunking(tmp_path):
+    """Each task gets the fluxes and the positions of its own times and channels."""
+    rng = np.random.default_rng(5)
+    sources = {}
+    for kind, shape in [
+        ("point", None),
+        ("gaussian", [1e-4, 5e-5, 0.3]),
+        ("disk", [1e-4, 5e-5, 0.3]),
+        ("gaussian_ring", [1e-4, 5e-5, 0.3, 0.3]),
+    ]:
+        flux = rng.uniform(1.0, 2.0, (1, 4, 3, 1)) * [1.0, 0.0, 0.0, 1.0]
+        sources[f"{kind}_source_flux"] = flux
+        sources[f"{kind}_source_ra_dec"] = SRC + rng.normal(0.0, 1e-4, (4, 1, 2))
+        if shape is not None:
+            sources[f"{kind}_source_shape"] = [shape]
+    visibility = []
+    for n_time_chunks, n_frequency_chunks in [(1, 1), (2, 3)]:
+        result, _ = run(
+            tmp_path,
+            n_time_chunks=n_time_chunks,
+            n_frequency_chunks=n_frequency_chunks,
+            **sources,
+        )
+        ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
+        visibility.append(ms.VISIBILITY.values)
+    np.testing.assert_allclose(visibility[1], visibility[0], rtol=1e-12)
 
 
 def test_spectral_windows_share_a_processing_set(tmp_path):
@@ -452,6 +829,7 @@ def test_sky_image_output(tmp_path):
     )
     img = load_image(store)
     assert img.SKY.dims == ("time", "frequency", "polarization", "l", "m")
+    assert img.SKY.attrs["units"] == "Jy/pixel"
     assert list(img.polarization.values) == ["I", "Q", "U", "V"]
     assert img.sizes["frequency"] == FREQ_PARAMS["n_channels"]
     assert (img.sizes["l"], img.sizes["m"]) == tuple(image_size)
@@ -482,6 +860,48 @@ def test_sky_image_output(tmp_path):
         run(tmp_path, sky_image_params={**sky_image_params, "time_index": 99})
 
 
+def test_sky_image_and_report_of_a_moving_source(tmp_path):
+    """Both show the time of ``time_index``, about a centre beside the phase centre."""
+    from xradio.image import load_image
+
+    centre, cell = PC[0] + [0.01, -0.004], 1e-5
+    pixels = np.array([[5, 5], [20, 9], [7, 15], [10, 3]])  # of the four times
+    stokes_i = 1.0 + np.arange(4)[:, None] + 10 * np.arange(3)  # [time, channel]
+    moving = {
+        "kind": "point",
+        "flux": stokes_i[..., None] * [1.0, 0.0, 0.0, 1.0],
+        "ra_dec": inverse_sin_project(centre, (pixels - [16, 12]) * [-cell, cell]),
+    }
+    outside_of_the_image = {"kind": "point", "flux": 3.0, "ra_dec": PC[0]}
+    result, _ = run(
+        tmp_path,
+        point_source_flux=None,
+        point_source_ra_dec=None,
+        sky_components=[moving, outside_of_the_image],
+        sky_image_params={
+            "image_store": str(tmp_path / "sky.img.zarr"),
+            "image_size": [32, 24],
+            "cell_size": [-cell, cell],
+            "phase_direction": centre,
+            "time_index": 1,
+        },
+        report="html",
+    )
+    truth = np.zeros((3, 32, 24))
+    truth[:, 20, 9] = [2.0, 12.0, 22.0]
+    sky = load_image(result["sky_image_store"]).SKY
+    np.testing.assert_allclose(sky.values[0, :, 0], truth, atol=1e-12)
+    text = _report_text(result["report"])
+    assert "<td>12</td>" in text and "<td>(20, 9)</td>" in text
+    for caption in (
+        "The sky components at channel 1",
+        "The sky the visibilities were simulated from",
+        "The sum of the component fluxes",
+    ):
+        assert f"{caption} at 2019-10-03T19:45:00.000 UTC" in text
+    assert "The image holds 12 Jy of the 15 Jy" in text
+
+
 def test_sky_image_store_is_the_store_written(tmp_path):
     """A ``.zarr`` sky image name is written as given by earlier XRADIO versions
     and as ``.img.zarr`` by later ones; ``sky_image_store`` names that store."""
@@ -508,13 +928,9 @@ def test_sky_image_store_is_the_store_written(tmp_path):
 
 
 def test_sky_model_image_through_the_driver(tmp_path):
-    """A sky image store simulates through the node tasks as a point source at
-    its one non-zero pixel."""
+    """A sky image, a Zarr store or a FITS file, simulates through the node tasks
+    as a point source at its one non-zero pixel."""
     from xradio.image import make_empty_sky_image, write_image
-
-    from astroviper.processing_functions.coordinates.coordinate_transforms import (
-        inverse_sin_project,
-    )
 
     arcsec = np.pi / (180 * 3600)
     image = make_empty_sky_image(
@@ -524,10 +940,12 @@ def test_sky_model_image_through_the_driver(tmp_path):
         frequency_coords=[3.2e9],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky = np.zeros((1, 1, 1, 64, 64))
     sky[0, 0, 0, 40, 20] = 2.0
     image["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
+    image.attrs["data_groups"] = {"base": {"sky": "SKY"}}
     store = str(tmp_path / "model.img.zarr")
     write_image(image, store, out_format="zarr", overwrite=True)
     lm = np.array([[image.l.values[40], image.m.values[20]]])
@@ -550,6 +968,18 @@ def test_sky_model_image_through_the_driver(tmp_path):
     np.testing.assert_allclose(
         pixel_ms.VISIBILITY.values, point_ms.VISIBILITY.values, rtol=0, atol=1e-9
     )
+    write_image(image, str(tmp_path / "sky.fits"), out_format="fits")
+    fits, _ = run(
+        tmp_path,
+        point_source_flux=None,
+        point_source_ra_dec=None,
+        sky_model_image=str(tmp_path / "sky.fits"),
+        noise_params=None,
+    )
+    fits_ms = load_processing_set(fits["ps_store"])["VLA_SBand"].dataset
+    np.testing.assert_allclose(
+        fits_ms.VISIBILITY.values, point_ms.VISIBILITY.values, rtol=0, atol=1e-9
+    )
     assert pixel_ms.attrs["data_groups"]["base"]["description"].startswith(
         "Simulated visibilities of a sky image with"
     )
@@ -559,6 +989,102 @@ def test_sky_model_image_through_the_driver(tmp_path):
             sky_model_image=store,
             sky_model_image_predict={"predict": "gridded"},
         )
+
+
+def test_unusable_input_leaves_the_old_output(tmp_path, monkeypatch):
+    from xradio.image import load_image, write_image
+
+    result, _ = run(tmp_path)
+    before = load_processing_set(result["ps_store"])["VLA_SBand"].VISIBILITY.values
+    image = load_image(_gridded_sky_model_image(tmp_path))
+    of_the_sphere = image.assign(SKY=image.SKY + 1.0).assign_coords(
+        l=image.l * 600.0, m=image.m * 600.0
+    )
+    blank = image.copy(deep=True)
+    blank["SKY"][..., 3, 5] = np.nan
+    # Only samples of the last time, which the driver has in a block of its own, are
+    # beyond the uv grid.
+    coarse = image.assign_coords(l=image.l * 5.0, m=image.m * 5.0)
+    application = distributed_applications.simulation.simulate_processing_set
+    monkeypatch.setattr(sys.modules[application.__module__], "_UVW_BLOCK_ROWS", 1)
+
+    def gridded(**options):
+        return {
+            "sky_model_image_predict": {"predict": "gridded", **options},
+            "uvw_params": {"w_term": False},
+        }
+
+    # Here every sample is on the uv grid with the default kernel, but not with this one.
+    less_coarse = image.assign_coords(l=image.l * 4.0, m=image.m * 4.0)
+    wide_kernel = gridded(gridding_kernel_params={"support": 21})
+    casa_kernel = {"type": "prolate_spheroidal_casa"}
+    monkeypatch.setenv("HOME", str(tmp_path))
+    replaced = {"image_store": "~/same.ZARR", "image_size": [8, 8]}
+    replaced["cell_size"] = [-1e-5, 1e-5]
+    for name, unusable, kwargs, match in [
+        ("blank", blank, {}, "not finite"),
+        ("sphere", of_the_sphere, {}, "outside the sky"),
+        ("coarse", coarse, gridded(), "beyond the uv grid"),
+        ("kernel", less_coarse, wide_kernel, "beyond the uv grid"),
+        ("padding", image, gridded(fft_padding=1.0), "requires fft_padding >= 1.05"),
+        (
+            "casa padding",
+            image,
+            gridded(fft_padding=0.9, gridding_kernel_params=casa_kernel),
+            "requires fft_padding >= 1.05",
+        ),
+        ("noise", image, {"noise_params": {"mode": "simplenoise"}}, "tsys-manual"),
+        ("w term", image, {"uvw_params": {"wterm": False}}, "unknown keys"),
+        ("no w term", image, {"uvw_params": {"w_term": "no"}}, "must be a bool"),
+        ("same", image, {"sky_image_params": replaced}, "would replace"),
+    ]:
+        store = str(tmp_path / f"{name}.img.zarr")
+        write_image(unusable, store, out_format="zarr", overwrite=True)
+        with pytest.raises((TypeError, ValueError), match=match):
+            run(tmp_path, sky_model_image=store, **kwargs)
+        load_image(store)
+    after = load_processing_set(result["ps_store"])["VLA_SBand"].VISIBILITY.values
+    np.testing.assert_array_equal(after, before)
+
+
+def test_a_refused_call_writes_nothing(tmp_path):
+    ant = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
+    no_dish = ant.assign(ANTENNA_DISH_DIAMETER=0.0 * ant.ANTENNA_DISH_DIAMETER)
+    image = {"image_size": [8, 6], "cell_size": [-1e-5, 1e-5]}
+    new_ps, new_image = tmp_path / "vla_sim.ps.zarr", tmp_path / "sky.img.zarr"
+    old_ps, old_ms_v2 = tmp_path / "old.ps.zarr", tmp_path / "old.ms"
+    (old_ps / "VLA_SBand").mkdir(parents=True)
+    old_ms_v2.mkdir()
+    before = set(tmp_path.rglob("*"))
+    for kwargs, error, match in [
+        ({"antenna_xds": no_dish}, ValueError, "dish_diameter"),
+        ({"frequency_params": {**FREQ_PARAMS, "channel_width": np.nan}}, ValueError,
+         "channel_width"),
+        ({"time_params": {**TIME_PARAMS, "time_delta": 0.0}}, ValueError,
+         "integration_time"),
+        ({"noise_params": {"spill_efficiency": 85.0}}, ValueError, "above 1: 85.0"),
+        ({"polarization": ["RR", "LL", "RR"]}, ValueError, "more than once"),
+        ({"ps_store": str(old_ps)}, FileExistsError, "VLA_SBand exists"),
+        ({"ms_v2_path": str(old_ms_v2)}, FileExistsError, "old.ms exists"),
+        ({"sky_image_params": {"image_store": str(new_ps / "sky.img.zarr"), **image},
+          "overwrite": True}, ValueError, "inside the processing set"),
+        ({"ms_v2_path": str(new_ps), "overwrite": True}, ValueError, "another output"),
+        ({"ms_v2_path": str(new_image), "overwrite": True}, ValueError, "another output"),
+    ]:  # fmt: skip
+        with pytest.raises(error, match=match):
+            run(
+                tmp_path,
+                **{
+                    "noise_params": {},
+                    "sky_image_params": {
+                        "image_store": str(new_image),
+                        **image,
+                    },
+                    "overwrite": False,
+                    **kwargs,
+                },
+            )
+        assert set(tmp_path.rglob("*")) == before
 
 
 def _report_text(path):
@@ -701,6 +1227,24 @@ def test_report_of_a_spectral_window_added_to_a_processing_set(tmp_path):
     assert "ps_xdt.xr_ps.summary(), 2 MSv4s (this run wrote VLA_SBand)" in text
 
 
+def test_report_of_an_array_with_two_dish_diameters(tmp_path):
+    """No single primary beam describes the array, and the report needs none."""
+    layout = read_telescope_layout("alma.all")
+    dish = layout.ANTENNA_DISH_DIAMETER.values
+    antennas = np.r_[np.flatnonzero(dish == 7.0)[:3], np.flatnonzero(dish == 12.0)[:3]]
+    result, _ = run(
+        tmp_path,
+        antenna_xds=layout.isel(antenna_name=antennas),
+        polarization=["XX", "YY"],
+        beam_models=[airy_disk_model("aca"), airy_disk_model("alma")],
+        beam_model_map=np.array([0, 0, 0, 1, 1, 1]),
+        report="html",
+    )
+    text = _report_text(result["report"])
+    assert ">Point spread function</h" in text
+    assert "could not be made" not in text
+
+
 def test_unknown_report_format_is_refused(tmp_path):
     with pytest.raises(AssertionError):  # the param.json schema
         run(tmp_path, report="docx")
@@ -720,6 +1264,7 @@ def test_io_engines_write_the_same_visibilities(tmp_path):
         frequency_coords=[3.2e9],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky = np.zeros((1, 1, 1, 32, 32))
     sky[0, 0, 0, 20, 10] = 0.5
@@ -753,6 +1298,7 @@ def _gridded_sky_model_image(tmp_path):
         frequency_coords=[3.2e9],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky = np.zeros((1, 1, 1, 64, 64))
     sky[0, 0, 0, 40, 20] = 2.0
@@ -760,6 +1306,27 @@ def _gridded_sky_model_image(tmp_path):
     store = str(tmp_path / "model.img.zarr")
     write_image(image, store, out_format="zarr", overwrite=True)
     return store
+
+
+@pytest.mark.parametrize("predict", ["dft", "gridded"])
+def test_autocorrelations_of_one_antenna_see_the_sky_image(tmp_path, predict):
+    kwargs = {
+        "antenna_xds": read_telescope_layout("vla.d", antenna_selection=[3]),
+        "beam_model_map": [0],
+        "beam_models": [{"func": "airy", "dish_diameter": 0.1, "max_rad_1GHz": None}],
+        "point_source_flux": None,
+        "point_source_ra_dec": None,
+        "sky_model_image": _gridded_sky_model_image(tmp_path),
+        "sky_model_image_predict": {"predict": predict},
+        "noise_params": None,
+    }
+    result, _ = run(
+        tmp_path, uvw_params={"w_term": False, "auto_correlations": True}, **kwargs
+    )
+    with pytest.raises(ValueError, match="One antenna has no baseline"):
+        run(tmp_path, uvw_params={"w_term": False}, **kwargs)
+    vis = load_processing_set(result["ps_store"])["VLA_SBand"].VISIBILITY.values
+    np.testing.assert_allclose(vis, 2.0, atol=1e-4)
 
 
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
@@ -796,37 +1363,6 @@ def test_the_fft_backend_reaches_the_gridded_prediction_and_the_report(
     assert {value for _, value in seen} == {fft_backend}
 
 
-@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
-def test_zernike_beams_take_the_simulator_fft_backend(
-    tmp_path, monkeypatch, fft_backend
-):
-    """In a run with point sources and aperture-coefficient (Zernike) beams,
-    every ifft2 call of the FFT module comes from make_zernike_jones_beam, in
-    the simulator's fft_backend, on one thread."""
-    from astroviper.processing_functions import fft
-
-    calls = []
-    real = fft.ifft2
-
-    def spy(*args, **kwargs):
-        caller = sys._getframe(1).f_code.co_name
-        calls.append(
-            (caller, kwargs["fft_backend"], kwargs["processing_function_threads"])
-        )
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(fft, "ifft2", spy)
-    run(
-        tmp_path,
-        beam_models=[
-            read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-        ],
-        beam_params={"image_size": [64, 64]},
-        fft_backend=fft_backend,
-    )
-    assert calls and set(calls) == {("make_zernike_jones_beam", fft_backend, 1)}
-
-
 @pytest.mark.parametrize("fft_backend", ["SciPy", "fftw", "NumPy"])
 def test_unknown_fft_backend_is_refused(tmp_path, fft_backend):
     with pytest.raises(AssertionError, match="fft_backend"):  # the param.json schema
@@ -835,15 +1371,21 @@ def test_unknown_fft_backend_is_refused(tmp_path, fft_backend):
 
 
 def test_report_parts_of_the_observation():
-    """The channels text, the w term and the truncation note of the point
-    spread function of the simulation report."""
+    """The channels text, the text of a beam model, the w term and the
+    truncation note of the point spread function of the simulation report."""
     from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
         _add_psf_uv_grid_coverage,
+        _beam_model_text,
         _channels_text,
     )
 
     assert _channels_text([8e9], 5e7) == "1 of 50 MHz at 8 GHz"
     assert _channels_text([8e9, 8.05e9], 5e7) == "2 of 50 MHz, 8 to 8.05 GHz"
+    assert _beam_model_text("evla.arm.zarr/ray_traced") == "evla.arm.zarr/ray_traced"
+    assert "'func': 'airy'" in _beam_model_text(airy_disk_model("vla_nvss"))
+    model = as_dataset(aperture_model(1), ["RR", "RL", "LR", "LL"])
+    model.attrs["telescope_name"] = "EVLA"
+    assert _beam_model_text(model) == "zernike_polynomial_coefficients model of EVLA"
 
     class Document:
         def __init__(self):
@@ -871,6 +1413,27 @@ def test_report_parts_of_the_observation():
     (note,) = document.notes
     assert note.startswith("This point spread function is truncated: ")
     assert "of every 2nd time" in note and "keeps them all" in note
+
+
+@pytest.mark.parametrize("name", ["model.img", "model.zarr", "model.fits"])
+def test_an_image_next_to_the_sky_model_image(tmp_path, name):
+    """The image store "model" becomes "model.img.zarr", which is none of these."""
+    from astroviper.distributed_applications.simulation import (
+        simulate_processing_set as application,
+    )
+
+    module = sys.modules[application.__module__]
+    (tmp_path / name).touch()
+    (tmp_path / "model.img.zarr").mkdir()
+    ps_store = str(tmp_path / "model.ps.zarr")
+    for image_store in ("model", "model.img.zarr"):
+        module._check_image_store(
+            str(tmp_path / image_store), ps_store, str(tmp_path / name)
+        )
+    with pytest.raises(ValueError, match="would replace"):
+        module._check_image_store(
+            str(tmp_path / "model"), ps_store, str(tmp_path / "." / "model.img.zarr")
+        )
 
 
 def test_report_of_a_sky_model_image_run(tmp_path):

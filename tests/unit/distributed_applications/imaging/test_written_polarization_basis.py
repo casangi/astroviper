@@ -22,6 +22,7 @@ from astroviper.processing_functions.imaging.gridders.gridder_registry import GR
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from astroviper.utils.polarization_labels import polarization_basis
 
 PHASE_CENTER = np.array([5.233686, 0.710940])
 STOKES = (1.0, 0.2, 0.1, 0.05)  # I, Q, U, V (Jy)
@@ -54,9 +55,13 @@ def processing_sets(tmp_path_factory):
         "linear": [i + q, u + 1j * v, u - 1j * v, i - q],
         "circular": [i + v, q + 1j * u, q - 1j * u, i - v],
     }
-    antenna_xds = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
     stores = {}
     for basis, correlations, _ in CASES:
+        antenna_xds = read_telescope_layout(
+            "vla.d",
+            antenna_selection=list(range(8)),
+            polarization_type=polarization_basis(correlations),
+        )
         stores[basis] = distributed_applications.simulation.simulate_processing_set(
             ps_store=str(tmp_path_factory.mktemp(basis) / "point.ps.zarr"),
             antenna_xds=antenna_xds,

@@ -357,8 +357,37 @@ def write_measurement_set_v2(ps_store, ms_path, ms_name=None, overwrite=False):
         "POL_RESPONSE", np.tile(np.eye(2, dtype=np.complex64), (n_antenna, 1, 1))
     )
     feed.putcol("POSITION", np.zeros((n_antenna, 3)))
-    feed.putcol("RECEPTOR_ANGLE", np.zeros((n_antenna, 2)))
+    receptor_angle = np.zeros((n_antenna, 2))
+    if "ANTENNA_RECEPTOR_ANGLE" in antenna_xds:
+        angle = antenna_xds.ANTENNA_RECEPTOR_ANGLE.transpose("antenna_name", ...).values
+        label = antenna_xds.polarization_type.transpose("antenna_name", ...).values
+        for i_receptor, receptor in enumerate(receptors):
+            receptor_angle[:, i_receptor] = angle[label == receptor]
+    feed.putcol("RECEPTOR_ANGLE", receptor_angle)
     feed.close()
+
+    # ---------------- POINTING ----------------
+    if "pointing_xds" in ms_tree.children:
+        direction = ms_tree["pointing_xds"].POINTING_BEAM.transpose(
+            "time", "antenna_name", "local_sky_dir_label"
+        )
+        n_pointing = n_time * n_antenna
+        direction = np.asarray(direction.values, dtype=np.float64)
+        direction = direction.reshape(n_pointing, 1, 2)
+        pointing = Table.ms_from_descriptor(ms_path, "POINTING")
+        pointing.addrows(n_pointing)
+        pointing.putcol(
+            "ANTENNA_ID", np.tile(np.arange(n_antenna, dtype=np.int32), n_time)
+        )
+        pointing.putcol("TIME", np.repeat(time_mjd, n_antenna))
+        pointing.putcol("TIME_ORIGIN", np.repeat(time_mjd, n_antenna))
+        pointing.putcol("INTERVAL", np.full(n_pointing, integration_time))
+        pointing.putcol("NAME", np.array([""] * n_pointing))
+        pointing.putcol("NUM_POLY", np.zeros(n_pointing, dtype=np.int32))
+        for column in ("DIRECTION", "TARGET"):
+            pointing.putcol(column, direction)
+        pointing.putcol("TRACKING", np.ones(n_pointing, dtype=bool))
+        pointing.close()
 
     # STATE and PROCESSOR: one default row each, as CASA-simulated sets carry.
     for subtable in ("STATE", "PROCESSOR"):

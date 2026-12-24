@@ -1,11 +1,9 @@
-"""Antenna beam models: analytic responses, Jones images, sampling, Mueller matrices."""
-
-from math import factorial
+"""Antenna beam models: analytic responses, sampling, Jones and Mueller matrices."""
 
 import numpy as np
 import pytest
-from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.processing_functions.antenna_beams import jones_beams
 from astroviper.processing_functions.antenna_beams.airy_disk import (
     airy_disk_response,
     casa_airy_disk_response,
@@ -15,23 +13,18 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
     beam_model_kind,
     beam_polynomial_coefficient_index,
-    dish_diameters_of_beam_models,
-    list_aperture_polynomial_coefficient_models,
     list_beam_polynomial_coefficient_models,
     normalize_beam_model_dict,
-    read_aperture_polynomial_coefficients,
     read_beam_polynomial_coefficients,
 )
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     MAP_MUELLER_TO_JONES,
     apply_mueller,
-    bilinear_interpolate,
-    evaluate_beam_models,
-    make_airy_jones_beam,
+    check_receptors,
+    make_jones_beam,
     make_mueller_matrix,
-    make_polynomial_jones_beam,
-    make_zernike_jones_beam,
     pack_beam_models,
+    receptor_rotation,
     resolve_beam_params,
     sample_jones,
 )
@@ -39,15 +32,21 @@ from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     polynomial_beam_response,
     symmetric_beam_response,
 )
-from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
-    N_ZERNIKE_TERMS,
-    zernike_basis,
-    zernike_surface,
-)
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     directional_cosines,
 )
-from tests.unit.processing_functions.simulation.legacy_fixtures import load_legacy
+from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
+    cpp_kernel_available,
+)
+from tests.unit.processing_functions.simulation import exact_interferometer as exact
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
+
+LINEAR = ["XX", "XY", "YX", "YY"]
+CIRCULAR = ["RR", "RL", "LR", "LL"]
+IMPLEMENTATIONS = ["numpy", "cpp"] if cpp_kernel_available() else ["numpy"]
 
 
 # ----------------------------------------------------------------------------
@@ -95,24 +94,8 @@ def test_defaults_of_an_analytic_beam_model():
             )
 
 
-def test_read_shipped_coefficient_models():
-    assert (
-        "EVLA_avg_zcoeffs_SBand_lookup" in list_aperture_polynomial_coefficient_models()
-    )
+def test_read_shipped_beam_polynomials():
     assert "EVLA_" in list_beam_polynomial_coefficient_models()
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    assert zpc.ZPC.dims == ("frequency", "polarization", "coefficient")
-    assert zpc.sizes == {"frequency": 16, "polarization": 4, "coefficient": 66}
-    assert list(zpc.polarization.values) == ["RR", "RL", "LR", "LL"]
-    assert zpc.attrs["dish_diameter"] == 25.0 and zpc.attrs["telescope_name"] == "EVLA"
-    # legacy zarr value (SIRIUS EVLA_avg_zcoeffs_SBand_lookup.apc.zarr): first coefficient, 2052 MHz, RR
-    assert np.isclose(zpc.ZPC.values[0, 0, 0], 308.13023030 - 0.06968780j)
-    assert np.isclose(zpc.ETA.values[0, 0, 0], 1.11)
-    meerkat = read_aperture_polynomial_coefficients("MeerKAT_avg_zcoeffs_LBand_lookup")
-    assert (
-        meerkat.attrs["dish_diameter"] == 13.5
-        and list(meerkat.polarization.values)[0] == "XX"
-    )
     bpc = read_beam_polynomial_coefficients("EVLA_")
     assert bpc.BPC.dims == ("frequency", "polarization", "coefficient")
     assert bpc.sizes["frequency"] == 235 and bpc.sizes["coefficient"] == 5
@@ -134,15 +117,25 @@ def test_read_shipped_coefficient_models():
         with pytest.raises(ValueError, match="n_sample"):
             read_beam_polynomial_coefficients("EVLA_", n_sample=n_sample)
         with pytest.raises(ValueError, match="n_sample"):
-            pack_beam_models([casa_lookup.assign_attrs(n_sample=n_sample)])
+            pack_beam_models([casa_lookup.assign_attrs(n_sample=n_sample)], [3e9])
     with pytest.raises(FileNotFoundError):
         read_beam_polynomial_coefficients("nope")
-    assert beam_model_kind(zpc) == "aperture_polynomial_coefficients"
-    assert beam_model_kind(bpc) == "beam_polynomial_coefficients"
-    np.testing.assert_allclose(
-        dish_diameters_of_beam_models([zpc, bpc, airy_disk_model("aca")]),
-        [25.0, 25.0, 6.25],
-    )
+
+
+def test_beam_model_kind():
+    models = [
+        airy_disk_model("aca"),
+        as_dataset(aperture_model(0), LINEAR),
+        read_beam_polynomial_coefficients("EVLA_"),
+    ]
+    assert [beam_model_kind(model) for model in models] == [
+        "analytic",
+        "zernike_polynomial_coefficients",
+        "beam_polynomial_coefficients",
+    ]
+    for other in (models[1].assign_attrs(type="other"), "evla_s.arm.zarr"):
+        with pytest.raises(TypeError, match="Unsupported beam model"):
+            beam_model_kind(other)
 
 
 @pytest.mark.parametrize(
@@ -166,14 +159,10 @@ def test_beam_polynomial_coefficient_index_is_casa_pick(frequency, table_frequen
 
 
 def test_beam_polynomial_default_radius_is_that_of_casa_evla():
-    """The EVLA beam polynomial has CASA's 58 arcmin table at 1 GHz
-    (PBMath1DEVLA); the EVLA Zernike models keep 0.8564 deg."""
+    """CASA's 58 arcmin table at 1 GHz (PBMath1DEVLA)."""
     assert read_beam_polynomial_coefficients("EVLA_").attrs[
         "max_rad_1GHz"
     ] == pytest.approx(np.radians(58.0 / 60.0), rel=1e-15)
-    assert read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup").attrs[
-        "max_rad_1GHz"
-    ] == pytest.approx(np.radians(0.8564), rel=1e-15)
 
 
 def test_beam_polynomial_coefficient_index_of_the_table():
@@ -223,280 +212,38 @@ def test_polynomial_beam_response():
     assert np.all(np.diff(v) < 0)
 
 
-def test_zernike_basis_and_surface():
-    x, y = np.meshgrid(np.linspace(-1, 1, 5), np.linspace(-1, 1, 4), indexing="ij")
-    basis = zernike_basis(x, y)
-    assert basis.shape == (N_ZERNIKE_TERMS, 5, 4)
-    np.testing.assert_array_equal(basis[0], 1.0)
-    np.testing.assert_allclose(basis[1], x)
-    np.testing.assert_allclose(basis[2], y)
-    np.testing.assert_allclose(basis[4], 2 * x**2 + 2 * y**2 - 1)
-    c = np.zeros(66)
-    c[4] = 2.0
-    np.testing.assert_allclose(zernike_surface(c, x, y), 2 * basis[4])
-    short = zernike_surface(np.array([1.0, 0.5]), x, y)
-    np.testing.assert_allclose(short, 1.0 + 0.5 * x)
-    cplx = zernike_surface(np.array([1j, 0.0]), x, y)
-    assert cplx.dtype == np.complex128
-    sparse = zernike_surface(np.array([2.0, 0.5]), x, y, indices=[4, 1])
-    np.testing.assert_allclose(sparse, 2 * basis[4] + 0.5 * x)
-    with pytest.raises(ValueError):
-        zernike_surface(np.zeros(67), x, y)
-    with pytest.raises(ValueError):
-        zernike_surface(np.ones(2), x, y, indices=[4, 66])
-
-
-def test_zernike_basis_is_textbook():
-    """R_n^|m| cos(m t) (m >= 0) or R_n^|m| sin(|m| t) (m < 0) in OSA order, x = rho sin t, y = rho cos t (#362)."""
-    rng = np.random.default_rng(362)
-    rho, t = np.sqrt(rng.uniform(0, 1, 1000)), rng.uniform(0, 2 * np.pi, 1000)
-    basis = zernike_basis(rho * np.sin(t), rho * np.cos(t))
-    nm = [(n, m) for n in range(11) for m in range(-n, n + 1, 2)]
-    for j, (n, m) in enumerate(nm):
-        a = abs(m)
-        radial = sum(
-            (-1) ** k
-            * factorial(n - k)
-            / (factorial(k) * factorial((n + a) // 2 - k) * factorial((n - a) // 2 - k))
-            * rho ** (n - 2 * k)
-            for k in range((n - a) // 2 + 1)
-        )
-        angular = np.cos(m * t) if m >= 0 else np.sin(a * t)
-        np.testing.assert_allclose(basis[j], radial * angular, atol=1e-12)
-
-
 # ----------------------------------------------------------------------------
-# Jones images
+# packing / sampling
 # ----------------------------------------------------------------------------
-def test_zernike_jones_beam_matches_legacy():
-    f = load_legacy("evla_zernike_beam")
-    zpc = f["beam_models"][0]
-    jones = make_zernike_jones_beam(
-        zpc, f["beam_pa"], f["beam_frequency"], f["beam_params"]
-    )
-    assert jones.JONES.dims == (
-        "parallactic_angle",
-        "frequency",
-        "polarization",
-        "l",
-        "m",
-    )
-    assert list(jones.polarization.values) == ["RR", "RL", "LR", "LL"]
-    np.testing.assert_allclose(jones.l.values, f["beam_l"])
-    np.testing.assert_allclose(jones.m.values, f["beam_m"])
-    np.testing.assert_allclose(
-        jones.JONES.values[:, :, :, ::25, ::25], f["beam_jones_subsampled"], atol=1e-12
-    )
-    np.testing.assert_allclose(
-        np.abs(jones.JONES.values).max(axis=(3, 4)), f["beam_jones_abs_max"], atol=1e-12
-    )
-    n = jones.sizes["l"] // 2
-    np.testing.assert_allclose(
-        jones.JONES.values[:, :, :, n, n], f["beam_jones_center"], atol=1e-12
-    )
-    # normalisation: mean of the diagonal peak amplitudes is one
-    amax = np.abs(jones.JONES.values).max(axis=(3, 4))
-    np.testing.assert_allclose((amax[:, :, 0] + amax[:, :, 3]) / 2, 1.0)
-    assert (
-        jones.attrs["model_type"] == "jones_image"
-        and jones.attrs["dish_diameter"] == 25.0
-    )
-
-
-def test_zernike_jones_beam_diagonal_only():
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    jones = make_zernike_jones_beam(
-        zpc, [0.0, 0.3], [3e9], {"image_size": [64, 64], "mueller_selection": [0, 15]}
-    )
-    assert jones.JONES.shape == (2, 1, 2, 64, 64)
-    assert list(jones.polarization.values) == ["RR", "LL"]
-    only_p = make_zernike_jones_beam(
-        zpc, [0.0], [3e9], {"image_size": [64, 64], "mueller_selection": [0]}
-    )
-    assert list(only_p.polarization.values) == ["RR"]
-    np.testing.assert_allclose(np.abs(only_p.JONES.values).max(), 1.0)
-    with pytest.raises(ValueError):
-        resolve_beam_params({"mueller_selection": [5]})
-
-
-def test_zernike_jones_beam_sparse_coefficients():
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    keep = [0, 3, 4, 10, 11, 12, 24]
-    dense = zpc.copy(deep=True)
-    dense["ZPC"] = dense.ZPC.where(dense.coefficient.isin(keep), 0.0)
-    params = {"image_size": [64, 64], "mueller_selection": [0, 15]}
-    expected = make_zernike_jones_beam(dense, [0.3], [3e9], params)
-    sparse = make_zernike_jones_beam(zpc.sel(coefficient=keep), [0.3], [3e9], params)
-    np.testing.assert_allclose(sparse.JONES.values, expected.JONES.values, atol=1e-12)
-
-
-def test_airy_and_polynomial_jones_images():
-    j_airy = make_airy_jones_beam(
-        airy_disk_model("vla_nvss"), [3e9, 3.4e9], {"image_size": [32, 32]}
-    )
-    assert j_airy.JONES.shape == (1, 2, 2, 32, 32)
-    assert list(j_airy.polarization.values) == ["RR", "LL"]
-    np.testing.assert_allclose(j_airy.JONES.values[0, :, 0, 16, 16], 1.0)
-    assert j_airy.l.values[0] > j_airy.l.values[-1]  # l decreases with pixel index
-    bpc = read_beam_polynomial_coefficients("EVLA_")
-    j_poly = make_polynomial_jones_beam(
-        bpc, [3e9], {"image_size": [32, 32]}, polarization=("XX", "YY")
-    )
-    assert j_poly.JONES.shape == (1, 1, 2, 32, 32)
-    assert list(j_poly.polarization.values) == ["XX", "YY"]
-    np.testing.assert_allclose(j_poly.JONES.values[0, 0, 0, 16, 16], 1.0)
-    assert np.all(np.abs(j_poly.JONES.values) <= 1.0 + 1e-12)
-
-
-def test_polynomial_jones_image_uses_the_casa_coefficients():
-    """At 33 GHz, a tie of 31948 and 34052 MHz, the image uses 34052 MHz."""
-    bpc = read_beam_polynomial_coefficients("EVLA_")
-    j_poly = make_polynomial_jones_beam(bpc, [33e9], {"image_size": [32, 32]})
-    l, m = j_poly.l.values[20], j_poly.m.values[16]  # noqa: E741
-
-    def voltage(table_frequency, n_sample=None):
-        coefficients = bpc.BPC.sel(frequency=table_frequency).values[0]
-        return polynomial_beam_response(
-            l, m, 33e9, coefficients, bpc.attrs["max_rad_1GHz"], 1, n_sample=n_sample
-        )
-
-    sampled = j_poly.JONES.values[0, 0, 0, 20, 16]
-    np.testing.assert_allclose(sampled, voltage(34052e6), rtol=1e-12)
-    assert not np.isclose(sampled, voltage(31948e6), rtol=1e-6)
-    # with an n_sample attr, on CASA's lookup table as the samplers
-    j_lookup = make_polynomial_jones_beam(
-        read_beam_polynomial_coefficients("EVLA_", n_sample=10000),
-        [33e9],
-        {"image_size": [32, 32]},
-    )
-    sampled = j_lookup.JONES.values[0, 0, 0, 20, 16]
-    np.testing.assert_allclose(sampled, voltage(34052e6, 10000), rtol=1e-12)
-    assert not np.isclose(sampled, voltage(34052e6), rtol=1e-9)
-
-
-def test_make_mueller_matrix():
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    jones = make_zernike_jones_beam(
-        zpc, [0.0], [3e9], {"image_size": [32, 32], "mueller_selection": np.arange(16)}
-    )
-    mueller = make_mueller_matrix(jones, jones, [0, 5, 10, 15, 1])
-    assert mueller.MUELLER.dims == (
-        "parallactic_angle",
-        "frequency",
-        "mueller_element",
-        "l",
-        "m",
-    )
-    assert list(mueller.mueller_element.values) == [0, 5, 10, 15, 1]
-    # element f -> (a, b) = MAP_MUELLER_TO_JONES[f]: 0->(0,0), 5->(0,3), 10->(3,0), 15->(3,3), 1->(0,1)
-    assert list(mueller.polarization_1.values) == ["RR", "RR", "LL", "LL", "RR"]
-    assert list(mueller.polarization_2.values) == ["RR", "LL", "RR", "LL", "RL"]
-    j = jones.JONES.values[0, 0]
-    np.testing.assert_allclose(mueller.MUELLER.values[0, 0, 0], j[0] * np.conj(j[0]))
-    np.testing.assert_allclose(mueller.MUELLER.values[0, 0, 4], j[0] * np.conj(j[1]))
-
-
-# ----------------------------------------------------------------------------
-# evaluation / packing / sampling
-# ----------------------------------------------------------------------------
-def test_evaluate_beam_models_without_zernike_has_zero_parallactic_angle():
-    f = load_legacy("vla_airy")
-    models, pa = evaluate_beam_models(
-        [airy_disk_model("vla_nvss")],
-        f["time"],
-        f["frequency"],
-        f["phase_center_ra_dec"],
-        f["site_position"],
-    )
-    np.testing.assert_array_equal(pa, 0.0)
-    assert models[0]["func"] == "airy"
-    packed = pack_beam_models(models)
-    assert packed[0]["kind"] == "analytic"
-
-
-def test_evaluate_beam_models_resolves_beam_polynomials_to_the_channels():
-    f = load_legacy("vla_airy")
+def test_pack_beam_models_resolves_beam_polynomials_to_the_channels():
     bpc = read_beam_polynomial_coefficients("EVLA_")
     frequency = np.array([33e9, 2.01e9, 3e9])
-    models, _ = evaluate_beam_models(
-        [bpc], f["time"], frequency, f["phase_center_ra_dec"], f["site_position"]
-    )
-    np.testing.assert_array_equal(models[0].frequency.values, frequency)
+    packed = pack_beam_models([airy_disk_model("vla_nvss"), bpc], frequency)
+    assert [model["kind"] for model in packed] == ["analytic", "polynomial"]
+    np.testing.assert_array_equal(packed[1]["frequency"], frequency)
     np.testing.assert_array_equal(
-        models[0].BPC.values,
-        bpc.BPC.sel(frequency=[34052e6, 2052e6, 3052e6]).values,
+        packed[1]["coefficients"],
+        bpc.BPC.sel(frequency=[34052e6, 2052e6, 3052e6]).values[:, 0],
     )
-    assert models[0].attrs == bpc.attrs
-    packed = pack_beam_models(models)[0]
-    np.testing.assert_array_equal(packed["frequency"], frequency)
-
-
-def test_evaluate_beam_models_with_zernike():
-    f = load_legacy("evla_mixed_beams")
-    models, pa = evaluate_beam_models(
-        f["beam_models"], f["time"], f["frequency"], f["phase_center_ra_dec"], f["site_position"],
-        f["beam_params"], direction_frame="fk5",
-    )  # fmt: skip
-    np.testing.assert_allclose(pa, f["parallactic_angle"], atol=1e-12)
-    assert (
-        beam_model_kind(models[0]) == "jones_image" and models[1]["func"] == "casa_airy"
-    )
-    packed = pack_beam_models(models)
-    assert packed[0]["kind"] == "jones_image" and packed[0]["jones"].ndim == 5
-    assert packed[0]["cell_size_l"] < 0 < packed[0]["cell_size_m"]
-    with pytest.raises(ValueError):
-        pack_beam_models(f["beam_models"])  # unevaluated Zernike model
-
-
-def test_bilinear_interpolate_vectorised():
-    """The legacy gather was only valid for one sample; the port must be exact for many."""
-    image = np.arange(20.0).reshape(4, 5)
-    x = np.array([0.0, 1.5, 2.0, 3.0, -2.0, 10.0])
-    y = np.array([0.0, 2.5, 4.0, 0.25, 0.0, 4.0])
-    out = bilinear_interpolate(image, x, y)
-    np.testing.assert_allclose(out[0], image[0, 0])
-    np.testing.assert_allclose(
-        out[1], 0.25 * (image[1, 2] + image[1, 3] + image[2, 2] + image[2, 3])
-    )
-    np.testing.assert_allclose(out[2], image[2, 4])
-    np.testing.assert_allclose(out[3], 0.75 * image[3, 0] + 0.25 * image[3, 1])
-    np.testing.assert_allclose(out[4], image[0, 0])  # clamped
-    np.testing.assert_allclose(out[5], image[3, 4])  # clamped
-    stacked = bilinear_interpolate(np.stack([image, 2 * image]), x, y)
-    np.testing.assert_allclose(stacked[1], 2 * out)
-
-
-def test_sample_jones_image_reproduces_grid_values():
-    """Sampling a Jones image at its own pixel centres returns the pixel values (correct l/m axes)."""
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    jones = make_zernike_jones_beam(
-        zpc, [0.4], [3e9], {"image_size": [64, 64], "mueller_selection": np.arange(16)}
-    )
-    packed = pack_beam_models([jones])[0]
-    il, im = 20, 40
-    lm = np.array([[jones.l.values[il], jones.m.values[im]]])
-    sampled = sample_jones(packed, lm, np.array([3e9]), 0.4)[0, 0]
-    np.testing.assert_allclose(sampled, jones.JONES.values[0, 0, :, il, im], atol=1e-12)
-    # beyond the cut radius the Jones vector is zero
-    far = sample_jones(packed, np.array([[0.05, 0.0]]), np.array([3e9]), 0.4)
-    np.testing.assert_array_equal(far, 0.0)
 
 
 def test_sample_jones_analytic_and_polynomial():
+    frequency = np.array([3e9, 3.4e9])
     packed = pack_beam_models(
         [
             airy_disk_model("vla_nvss", func="casa_airy"),
             read_beam_polynomial_coefficients("EVLA_"),
-        ]
+        ],
+        frequency,
     )
     lm = np.array([[0.0, 0.0], [1e-3, 0.0], [0.02, 0.0]])
-    j = sample_jones(packed[0], lm, np.array([3e9, 3.4e9]), 0.0)
+    j = sample_jones(packed[0], lm, frequency, 0.0)
     assert j.shape == (3, 2, 4)
     np.testing.assert_allclose(j[0, :, [0, 3]], 1.0)
     np.testing.assert_array_equal(j[:, :, [1, 2]], 0.0)
     assert np.all(np.abs(j[1, :, 0]) < 1.0)
     np.testing.assert_array_equal(j[2], 0.0)  # outside max_rad at 3 GHz
-    jp = sample_jones(packed[1], lm, np.array([3e9]), 0.0)
+    jp = sample_jones(packed[1], lm, frequency, 0.0)
     np.testing.assert_allclose(jp[0, 0, [0, 3]], 1.0)
     assert 0 < np.abs(jp[1, 0, 0]) < 1.0
     with pytest.raises(ValueError):
@@ -504,14 +251,15 @@ def test_sample_jones_analytic_and_polynomial():
 
 
 def test_symmetric_beam_response_is_the_sampled_voltage_pattern():
+    frequency = np.array([3e9, 3.4e9])
     packed = pack_beam_models(
         [
             airy_disk_model("vla_nvss", func="casa_airy"),
             read_beam_polynomial_coefficients("EVLA_"),
-        ]
+        ],
+        frequency,
     )
     lm = np.array([[0.0, 0.0], [1e-3, 0.0], [0.02, 0.0]])
-    frequency = np.array([3e9, 3.4e9])
     for model in packed:
         voltage = symmetric_beam_response(model, lm[:, :1], lm[:, 1:], frequency)
         np.testing.assert_array_equal(
@@ -521,14 +269,14 @@ def test_symmetric_beam_response_is_the_sampled_voltage_pattern():
         np.testing.assert_allclose(power, voltage**2, rtol=0, atol=1e-15)
         np.testing.assert_array_equal(power[2], 0.0)  # beyond max_rad at 3 GHz
     with pytest.raises(ValueError, match="not azimuthally symmetric"):
-        symmetric_beam_response({"kind": "jones_image"}, 0.0, 0.0, 3e9)
+        symmetric_beam_response({"kind": "aperture"}, 0.0, 0.0, 3e9)
 
 
 def test_symmetric_beam_cut_is_at_sqrt_of_l2_plus_m2():
     """The beam is zero where sqrt(l * l + m * m), the radius the C++ kernel
     computes, reaches the cut, and not one ulp inside it."""
-    packed = pack_beam_models([airy_disk_model("alma", func="casa_airy")])[0]
     frequency = 100e9
+    packed = pack_beam_models([airy_disk_model("alma", func="casa_airy")], frequency)[0]
     cut = packed["max_rad_1GHz"] / (frequency / 1e9)
     angle = np.linspace(0.0, 2.0 * np.pi, 1000)
     # sqrt(fl(x * x)) == |x| in binary64, so the last two points lie on and
@@ -552,9 +300,9 @@ def test_default_airy_disk_has_no_cut(name):
     """The textbook Airy disk is sampled exactly, also its sidelobes beyond
     CASA's table radius."""
     model = airy_disk_model(name)
-    packed = pack_beam_models([model])[0]
-    assert packed["func"] == "airy" and packed["max_rad_1GHz"] == np.inf
     frequency = np.array([3e9, 100e9])
+    packed = pack_beam_models([model], frequency)[0]
+    assert packed["func"] == "airy" and packed["max_rad_1GHz"] == np.inf
     cut = airy_disk_model(name, func="casa_airy")["max_rad_1GHz"] / (
         frequency.min() / 1e9
     )
@@ -584,11 +332,7 @@ def test_beam_polynomial_is_exact_unless_it_has_n_sample():
     l, m = lm[:, :1], lm[:, 1:]  # noqa: E741
     for n_sample in (None, 10000):
         bpc = read_beam_polynomial_coefficients("EVLA_", n_sample=n_sample)
-        packed = pack_beam_models(
-            evaluate_beam_models(
-                [bpc], np.zeros(1), frequency, np.zeros((1, 2)), np.zeros(3)
-            )[0]
-        )[0]
+        packed = pack_beam_models([bpc], frequency)[0]
         assert packed["n_sample"] == n_sample
         expected = polynomial_beam_response(
             l,
@@ -621,121 +365,223 @@ def test_beam_polynomial_is_exact_unless_it_has_n_sample():
     ).any()
 
 
-def test_uncut_airy_jones_image_is_sized_on_the_unblocked_first_null():
-    model = airy_disk_model("alma")
-    jones = make_airy_jones_beam(model, [100e9], {"image_size": [32, 32]})
-    first_null = 3.8317059702075125 / (
-        np.pi * 100e9 / SPEED_OF_LIGHT * model["dish_diameter"]
-    )
-    np.testing.assert_allclose(np.diff(jones.m.values), first_null / 32 * 4.0)
+def test_sample_jones_of_an_aperture_model_ends_at_its_radius():
+    """Zero at and beyond max_radius_1ghz at 1 GHz, scaled with the wavelength."""
+    model = aperture_model(1)
+    frequency = np.array([1.1e9, 1.4e9])
+    packed = pack_beam_models([as_dataset(model, LINEAR)], frequency)[0]
+    radius = model["max_radius_1ghz"] / (frequency / 1e9)
+    lm = np.array([[0.0, 0.99 * radius[1]], [0.0, radius[1]], [-radius[0], 0.0]])
+    jones = sample_jones(packed, lm, frequency, 0.0)
     np.testing.assert_array_equal(
-        jones.JONES.values[0, 0, 0],
-        airy_disk_response(
-            jones.l.values[:, None], jones.m.values[None, :], 100e9, 10.7, 0.75
-        ),
+        np.any(jones != 0.0, axis=-1), [[True, True], [True, False], [False, False]]
     )
-    # zero, not the edge of the image, beyond the circle inscribed in it
-    edge = jones.m.values[-1]
-    np.testing.assert_allclose(jones.attrs["max_rad_1GHz"], edge * 100.0, rtol=1e-15)
-    packed = pack_beam_models([jones])[0]
-    lm = np.array([[0.0, 0.9 * edge], [0.0, 1.01 * edge], [-20 * edge, 0.0]])
-    voltage = sample_jones(packed, lm, np.array([100e9, 110e9]), 0.0)[:, :, 0]
-    assert np.all(voltage[0] != 0.0) and np.all(voltage[1:] == 0.0)
 
 
-@pytest.mark.parametrize("casa", [False, True])
-@pytest.mark.parametrize(
-    "name, frequency",
-    [
-        ("alma", (90e9, 230e9)),
-        ("aca", (90e9, 230e9)),
-        ("ngvla", (30e9, 93e9)),
-        ("vla_nvss", (1.5e9, 3e9)),
-        ("EVLA_", (2.01e9, 3e9)),
-    ],
-)
-def test_jones_image_is_the_simulated_beam(name, frequency, casa):
-    """The Jones image of a named model, or of its CASA variant, is
-    symmetric_beam_response at its pixel coordinates, zero beyond the cut."""
-    frequency = np.array(frequency)
-    if name == "EVLA_":
-        model = read_beam_polynomial_coefficients(
-            name, n_sample=10000 if casa else None
-        )
-        jones = make_polynomial_jones_beam(model, frequency, {"image_size": [64, 64]})
-    else:
-        model = airy_disk_model(name, func="casa_airy" if casa else None)
-        jones = make_airy_jones_beam(model, frequency, {"image_size": [64, 64]})
+# ----------------------------------------------------------------------------
+# polarization
+# ----------------------------------------------------------------------------
+def test_receptor_rotation():
+    """Receptor X takes all of a field along its own position angle, and circular
+    receptors have the phase of the linear ones they are made of."""
+    angle = np.array([0.0, 0.3, -2.1])
+    linear = receptor_rotation(angle, ("X", "Y"))
+    field = np.stack([np.cos(angle), np.sin(angle)], axis=-1)  # towards north, east
+    np.testing.assert_allclose(linear @ field[:, :, None], [[[1], [0]]] * 3, atol=1e-15)
+    to_circular = exact.LINEAR_TO_CIRCULAR
+    np.testing.assert_allclose(
+        receptor_rotation(angle, ("R", "L")),
+        to_circular @ linear @ to_circular.conj().T,
+        atol=1e-15,
+    )
+    with pytest.raises(ValueError, match="polarization_basis must be"):
+        receptor_rotation(angle, ("L", "R"))
+
+
+def test_apply_mueller_is_the_product_of_the_jones_matrices():
+    rng = np.random.default_rng(3)
+    j1, j2, flux = rng.normal(size=(3, 5, 4)) + 1j * rng.normal(size=(3, 5, 4))
+    matrices = [x.reshape(5, 2, 2) for x in (j1, flux, j2)]
+    expected = matrices[0] @ matrices[1] @ matrices[2].conj().swapaxes(1, 2)
+    np.testing.assert_allclose(
+        apply_mueller(j1, j2, flux, np.arange(16)), expected.reshape(5, 4), rtol=1e-13
+    )
+
+
+@pytest.mark.parametrize("element", range(16))
+def test_apply_one_mueller_element(element):
+    """Element ``f`` takes the flux ``f % 4`` to the correlation ``f // 4``."""
+    rng = np.random.default_rng(4)
+    j1, j2, flux = rng.normal(size=(3, 4)) + 1j * rng.normal(size=(3, 4))
+    mueller = np.kron(j1.reshape(2, 2), j2.reshape(2, 2).conj())
+    row, column = divmod(element, 4)
+    expected = np.zeros(4, complex)
+    expected[row] = mueller[row, column] * flux[column]
+    np.testing.assert_allclose(apply_mueller(j1, j2, flux, [element]), expected)
+    a, b = MAP_MUELLER_TO_JONES[element]
+    np.testing.assert_allclose(j1[a] * np.conj(j2[b]), mueller[row, column])
+
+
+def test_resolve_beam_params():
+    np.testing.assert_array_equal(
+        resolve_beam_params(None)["mueller_selection"], np.arange(16)
+    )
+    params = resolve_beam_params({"mueller_selection": [15, 0, 0]})
+    np.testing.assert_array_equal(params["mueller_selection"], [0, 15])
+    assert params["frequency_interpolation"] == "linear"
+    for bad, message in [
+        ({"mueller_selection": []}, "0 to 15"),
+        ({"mueller_selection": [16]}, "0 to 15"),
+        ({"mueller_selection": [0.0, 5.5]}, "0 to 15"),
+        ({"mueller_selection": [-1]}, "0 to 15"),
+        ({"mueller_selection": np.eye(4, dtype=bool).ravel()}, "0 to 15"),
+        ({"frequency_interpolation": "cubic"}, "frequency_interpolation must be one"),
+        ({"image_size": [500, 500]}, "unknown keys"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            resolve_beam_params(bad)
+
+
+def test_check_receptors():
     packed = pack_beam_models(
-        evaluate_beam_models(
-            [model], np.zeros(1), frequency, np.zeros((1, 2)), np.zeros(3)
-        )[0]
-    )[0]
-    for i, f in enumerate(frequency):
-        expected = symmetric_beam_response(
-            packed, jones.l.values[:, None], jones.m.values[None, :], f
-        )
-        assert (expected == 0.0).any() == (casa or name == "EVLA_")
-        for p in range(jones.sizes["polarization"]):
-            np.testing.assert_array_equal(jones.JONES.values[0, i, p], expected)
-
-
-def test_apply_mueller():
-    j1 = np.array([1.0, 0.1j, 0.0, 0.5])
-    j2 = np.array([0.8, 0.0, 0.2, 1.0])
-    flux = np.array([1.0, 0.3, 0.3, 2.0])
-    full = apply_mueller(j1, j2, flux, np.arange(16))
-    mueller = np.zeros((4, 4), complex)
-    for f in range(16):
-        a, b = MAP_MUELLER_TO_JONES[f]
-        mueller[f // 4, f % 4] = j1[a] * np.conj(j2[b])
-    np.testing.assert_allclose(full, mueller @ flux)
-    diag = apply_mueller(j1, j2, flux, [0, 5, 10, 15])
-    np.testing.assert_allclose(diag, np.diag(np.diag(mueller)) @ flux)
-    # broadcasting over leading axes
-    many = apply_mueller(np.tile(j1, (3, 2, 1)), j2, flux, [0, 15])
-    assert many.shape == (3, 2, 4)
-
-
-def _zernike_ifft2_backends(monkeypatch):
-    from astroviper.processing_functions import fft
-
-    seen = []
-    real = fft.ifft2
-
-    def spy(*args, **kwargs):
-        seen.append((kwargs["fft_backend"], kwargs["processing_function_threads"]))
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(fft, "ifft2", spy)
-    return seen
-
-
-@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
-def test_zernike_jones_beam_in_each_fft_backend(fft_backend, monkeypatch):
-    """The aperture's inverse transforms run in the library of fft_backend, on one
-    thread; the Jones images stay within 8 eps of the peak of numpy's."""
-    zpc = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-    params = {"image_size": [64, 64], "mueller_selection": [0, 15]}
-    expected = make_zernike_jones_beam(zpc, [0.0, 0.3], [3e9], params)
-    seen = _zernike_ifft2_backends(monkeypatch)
-    got = make_zernike_jones_beam(
-        zpc, [0.0, 0.3], [3e9], params, fft_backend=fft_backend
+        [as_dataset(aperture_model(0), LINEAR), airy_disk_model("alma")], [1.1e9]
     )
-    assert seen and set(seen) == {(fft_backend, 1)}
-    assert got.JONES.dtype == expected.JONES.dtype
-    bound = 8 * np.finfo(np.float64).eps * np.abs(expected.JONES.values).max()
-    assert np.abs(got.JONES.values - expected.JONES.values).max() <= bound
+    check_receptors(packed[0], ("X", "Y"))
+    check_receptors(packed[1], ("R", "L"))  # a symmetric beam has no receptors
+    with pytest.raises(ValueError, match="receptors \\('X', 'Y'\\)"):
+        check_receptors(packed[0], ("R", "L"))
 
 
-@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
-def test_evaluate_beam_models_hands_its_fft_backend_to_the_zernike_beams(
-    fft_backend, monkeypatch
-):
-    f = load_legacy("evla_mixed_beams")
-    seen = _zernike_ifft2_backends(monkeypatch)
-    evaluate_beam_models(
-        f["beam_models"], f["time"], f["frequency"], f["phase_center_ra_dec"], f["site_position"],
-        f["beam_params"], direction_frame="fk5", fft_backend=fft_backend,
+# ----------------------------------------------------------------------------
+# images
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("polarization", [LINEAR, CIRCULAR], ids=["linear", "circular"])
+def test_jones_image_is_that_of_an_antenna_on_the_sky(polarization, implementation):
+    """An antenna that points at the centre of the image, for two directions of its
+    zenith: the pattern at each pixel, between the turns to and from the receptors."""
+    model = aperture_model(6, (0.5, 1.2))
+    circular = polarization is CIRCULAR
+    receptor_angle, frequency = 0.7, 1.1e9
+    pointing = exact.unit_vector([1.2, -0.4])
+    north, east = exact.north_and_east(pointing)
+    elevation = 0.8
+    angles = np.array([0.4, -2.5])
+    l, m = np.array([0.02, 0.0, -0.013]), np.array([-0.017, 0.011])  # noqa: E741
+    beam = make_jones_beam(
+        as_dataset(model, polarization), frequency, l, m, polarization, angles,
+        receptor_angle, elevation, implementation=implementation,
     )  # fmt: skip
-    assert seen and set(seen) == {(fft_backend, 1)}
+    assert beam.JONES.dims == (
+        "parallactic_angle",
+        "frequency",
+        "polarization",
+        "l",
+        "m",
+    )
+    for i_angle, angle in enumerate(angles):
+        # the zenith at this position angle and elevation
+        towards_zenith = np.cos(angle) * north + np.sin(angle) * east
+        zenith = np.sin(elevation) * pointing + np.cos(elevation) * towards_zenith
+        axes = exact.azimuth_and_elevation(pointing, zenith)
+        turn = (
+            exact.field_to_receptors(
+                exact.receptor_vectors(pointing, zenith, receptor_angle),
+                pointing,
+                circular,
+            )
+            @ (exact.LINEAR_TO_CIRCULAR if circular else np.eye(2)).conj().T
+        )
+        for i_l, l_pixel in enumerate(l):
+            for i_m, m_pixel in enumerate(m):
+                offset = l_pixel * east + m_pixel * north
+                pattern = exact.jones_matrix(
+                    model, offset @ axes[0], offset @ axes[1], frequency, elevation
+                )
+                np.testing.assert_allclose(
+                    beam.JONES.values[i_angle, 0, :, i_l, i_m],
+                    (np.linalg.inv(turn) @ pattern @ turn).ravel(),
+                    rtol=0,
+                    atol=1e-12,
+                )
+
+
+def test_jones_image_is_the_same_for_other_blocks_and_threads(monkeypatch):
+    model = as_dataset(aperture_model(8), LINEAR)
+    frequency = np.array([1.0e9, 1.2e9, 1.4e9])
+    l, m = np.linspace(-0.03, 0.02, 11), np.linspace(-0.01, 0.04, 7)  # noqa: E741
+    arguments = (model, frequency, l, m, ["YY", "XY"], [0.3, 2.0], 0.1)
+    expected = make_jones_beam(*arguments, implementation="numpy").JONES.values
+    images = []
+    for block_bytes, threads in [(8 << 20, 1), (5000, 1), (5000, 3)]:
+        monkeypatch.setattr(jones_beams, "_IMAGE_BLOCK_BYTES", block_bytes)
+        images.append(
+            make_jones_beam(*arguments, processing_function_threads=threads).JONES
+        )
+        np.testing.assert_allclose(images[-1], expected, rtol=0, atol=1e-14)
+        np.testing.assert_array_equal(images[-1], images[0])
+    with pytest.raises(ValueError, match="implementation must be 'numpy' or 'cpp'"):
+        make_jones_beam(*arguments, implementation="fortran")
+
+
+def test_jones_image_of_a_symmetric_beam():
+    """The voltage pattern in both parallel hands at every angle, no cross hands."""
+    model = airy_disk_model("vla_nvss", func="casa_airy")
+    frequency = np.array([1.5e9, 3e9])
+    l = m = np.linspace(-0.012, 0.012, 9)  # noqa: E741
+    beam = make_jones_beam(model, frequency, l, m, ["LL", "RL"], [0.0, 1.0], 0.5)
+    voltage = symmetric_beam_response(
+        pack_beam_models([model], frequency)[0],
+        l[:, None],
+        m,
+        frequency[:, None, None],
+    )
+    assert (voltage == 0.0).any()
+    for image in beam.JONES.values:
+        np.testing.assert_allclose(image[:, 0], voltage, rtol=1e-14)
+        np.testing.assert_array_equal(image[:, 1], 0.0)
+
+
+def test_jones_image_needs_the_elevation_and_the_receptors_of_the_model():
+    model = as_dataset(aperture_model(7, (0.5, 1.2)), LINEAR)
+    with pytest.raises(ValueError, match="depends on the elevation"):
+        make_jones_beam(model, 1.1e9, [0.0], [0.0], LINEAR)
+    with pytest.raises(ValueError, match="elevation must be finite"):
+        make_jones_beam(model, 1.1e9, [0.0], [0.0], LINEAR, elevation=np.nan)
+    with pytest.raises(ValueError, match="receptors"):
+        make_jones_beam(model, 1.1e9, [0.0], [0.0], CIRCULAR, elevation=1.0)
+
+
+def test_make_mueller_matrix():
+    l, m = np.array([0.01, 0.0]), np.array([-0.012])  # noqa: E741
+    beams = [
+        make_jones_beam(as_dataset(aperture_model(i), LINEAR), 1.1e9, l, m, LINEAR, i)
+        for i in (0, 1)
+    ]
+    mueller = make_mueller_matrix(*beams, range(16))
+    for i_l in range(2):
+        j1, j2 = (beam.JONES.values[0, 0, :, i_l, 0].reshape(2, 2) for beam in beams)
+        np.testing.assert_allclose(
+            mueller.MUELLER.values[0, 0, :, i_l, 0], np.kron(j1, j2.conj()).ravel()
+        )
+    # element 7 holds J_xy of antenna 1 and J_yy of antenna 2
+    assert mueller.polarization_1.values[7] == "XY"
+    assert mueller.polarization_2.values[7] == "YY"
+    assert mueller.parallactic_angle_1 == 0.0 and mueller.parallactic_angle_2 == 1.0
+    parallel_hands = [beam.sel(polarization=["XX", "YY"]) for beam in beams]
+    diagonal = make_mueller_matrix(*parallel_hands, [0, 15])
+    np.testing.assert_array_equal(
+        diagonal.MUELLER.values, mueller.MUELLER.values[:, :, [0, 15]]
+    )
+    with pytest.raises(ValueError, match="need the elements \\[1\\]"):
+        make_mueller_matrix(*parallel_hands, [1])
+    with pytest.raises(ValueError, match="0 to 15"):
+        make_mueller_matrix(*beams, [-1])
+    for other, message in [
+        (beams[1].assign_coords(l=-l), "differ in 'l'"),
+        (beams[1].assign_coords(m=-m), "differ in 'm'"),
+        (beams[1].assign_coords(frequency=[1.2e9]), "differ in 'frequency'"),
+        (beams[1].isel(parallactic_angle=[0, 0]), "number of angles"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            make_mueller_matrix(beams[0], other, [0])

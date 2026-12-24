@@ -18,13 +18,17 @@ equation of :func:`~astroviper.distributed_applications.simulation.simulate_proc
 (and its C++ visibility kernel), and
 
 * prediction: ``V = sum over the pixels of M exp(+i phase) / n``, with ``M``
-  the model in Jy per pixel (apparent flux, the primary beam included), the
-  simulator's sum over point sources of flux ``M`` at the pixels: the
-  residual of the true model is zero to rounding;
+  the model of a pixel, its brightness (the primary beam included) times
+  ``dl dm``;
 * imaging: ``I = n sum over the samples of W V exp(-i phase) / sum of W``,
-  with ``W`` the imaging weights: the image of a point source is its
-  apparent flux at its pixel, and the point spread function (the image of
+  with ``W`` the imaging weights: the point spread function (the image of
   unit visibilities) is 1 at the phase centre.
+
+A point source of apparent flux density ``S`` has the visibility
+``S exp(+i phase)`` in the simulator, so its value in the image and in the
+model is ``n S``, and the residual of this model is zero to rounding. Q and U of
+the image have the axes of the phase centre, carried to the source; those of
+the simulator refer to north at the source.
 
 The w term is exact (no small field or w projection approximation); with
 ``w = 0`` and ``n = 1`` these are the two dimensional transforms the gridder

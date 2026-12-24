@@ -47,6 +47,7 @@ from astroviper.processing_functions.simulation.sky_components import (
     polarization_basis_of,
     sky_components_from_arrays,
     sky_model_image,
+    stokes_sky_model_cube,
     stokes_sky_model_images,
 )
 from astroviper.processing_functions.simulation.tapered_power_law import (
@@ -68,6 +69,7 @@ __all__ = [
     "polarization_basis_of",
     "sky_model_image",
     "stokes_sky_model_images",
+    "stokes_sky_model_cube",
     "elliptical_gaussian_uv_response",
     "elliptical_gaussian_image",
     "limb_darkened_disk_uv_response",

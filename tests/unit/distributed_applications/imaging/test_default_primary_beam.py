@@ -63,7 +63,9 @@ def telescope(request, tmp_path_factory):
     """A processing set of a telescope with the diameters of its beam."""
     layout, dish, blockage = TELESCOPES[request.param]
     store = str(tmp_path_factory.mktemp(request.param) / "input.ps.zarr")
-    antenna_xds = read_telescope_layout(layout, antenna_selection=range(8))
+    antenna_xds = read_telescope_layout(
+        layout, antenna_selection=range(8), polarization_type=["X", "Y"]
+    )
     cell = _cell_size(dish)
     source = _direction(-SOURCE[0] * cell, SOURCE[1] * cell)
     with dask.config.set(scheduler="synchronous"):

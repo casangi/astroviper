@@ -2,7 +2,7 @@
 
 try:
     from astroviper.processing_functions.simulation.visibility_kernel_cpp._visibility_kernel_ext import (
-        bessel_j1,
+        BLOCK_BYTES,
         calculate_visibilities,
     )
 except ImportError as e:  # pragma: no cover - only when the extension was not built
@@ -11,4 +11,4 @@ except ImportError as e:  # pragma: no cover - only when the extension was not b
         "Make sure it is compiled and available (pip install -e . --no-build-isolation)."
     ) from e
 
-__all__ = ["calculate_visibilities", "bessel_j1"]
+__all__ = ["BLOCK_BYTES", "calculate_visibilities"]

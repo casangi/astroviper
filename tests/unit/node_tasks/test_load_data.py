@@ -32,6 +32,24 @@ def test_load_image_engines_agree(image_store):
     xr.testing.assert_identical(chunk.load(), xradio.load())
 
 
+def test_load_image_reads_fits(tmp_path):
+    from xradio.image import write_image
+
+    from tests.unit.processing_functions.image_analysis.moments_test_utils import (
+        make_test_image_xds,
+    )
+
+    image = make_test_image_xds(n_l=12, n_m=10, with_mask=False)
+    path = str(tmp_path / "image.fits")
+    write_image(image, path, out_format="fits")
+    for i_channel in (2, np.int64(2)):
+        selection = {"frequency": i_channel, "m": slice(1, 4)}
+        channel = load_data.load_image("chunk", path, selection)
+        np.testing.assert_allclose(
+            channel.SKY.values, image.SKY.isel(frequency=[2], m=slice(1, 4)).values
+        )
+
+
 def test_refuses_unknown_engine(image_store):
     with pytest.raises(ValueError, match="io_engine must be"):
         load_data.open_image("zarr", image_store)

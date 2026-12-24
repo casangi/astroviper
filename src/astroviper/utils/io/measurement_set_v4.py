@@ -16,13 +16,14 @@ def create_empty_measurement_set_v4_on_disk(
     compressor=None,
     double_precision: bool = True,
     overwrite: bool = False,
+    pointing_xds: xr.Dataset | None = None,
 ) -> str:
     """Write an empty MSv4 ready for chunk-wise writes into a new or existing processing set.
 
     Creates ``<ps_store>/`` (root group with ``type="processing_set"``) unless
     it is already a processing set, whose other MSv4s are kept,
     ``<ps_store>/<ms_name>`` with the coordinates/attrs of ``ms_xds`` and the
-    ``antenna_xds`` / ``field_and_source_base_xds`` children, then pre-allocates
+    ``antenna_xds`` / ``field_and_source_base_xds`` / ``pointing_xds`` children, then pre-allocates
     ``VISIBILITY``, ``UVW``, ``WEIGHT`` and ``FLAG`` (chunked along the
     ``parallel_coords`` dimensions) without touching the data.
 
@@ -44,6 +45,8 @@ def create_empty_measurement_set_v4_on_disk(
         Replace an MSv4 named ``ms_name`` in ``ps_store``, or a ``ps_store``
         that is not a processing set. Without it either raises
         ``FileExistsError``.
+    pointing_xds : xr.Dataset, optional
+        Directions of the antennas; ``None`` writes none.
 
     Returns
     -------
@@ -89,6 +92,8 @@ def create_empty_measurement_set_v4_on_disk(
     ms_xdt = xr.DataTree(ms_xds)
     ms_xdt["antenna_xds"] = xr.DataTree(antenna_xds)
     ms_xdt["field_and_source_base_xds"] = xr.DataTree(field_and_source_xds)
+    if pointing_xds is not None:
+        ms_xdt["pointing_xds"] = xr.DataTree(pointing_xds)
     ms_xdt.to_zarr(store=ms_path, mode="w", zarr_format=ZARR_FORMAT)
 
     definitions = (

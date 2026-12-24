@@ -150,8 +150,12 @@ def test_full_stack_matches_processing_function(store):
     in_memory = load_processing_set(store, data_group_name="base")["ALMA_spw_0"]
     uv_continuum_subtraction_pf(in_memory, _continuum_ranges(), "lsrk", 1)
     written = ms_xdt.VISIBILITY_CONTINUUM_SUBTRACTED.values
-    np.testing.assert_array_equal(
-        written, in_memory.VISIBILITY_CONTINUUM_SUBTRACTED.values
+    # A task has fewer times, and a matrix product can round differently in a smaller block.
+    np.testing.assert_allclose(
+        written,
+        in_memory.VISIBILITY_CONTINUUM_SUBTRACTED.values,
+        rtol=0,
+        atol=1e-14,
     )
     np.testing.assert_allclose(
         written,

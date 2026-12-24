@@ -3,7 +3,8 @@
 The fixtures in this directory (``legacy_*.npz``) were produced by the original
 SIRIUS code (https://github.com/casangi/sirius, commit 42ecf56) and are the oracle
 for the AstroVIPER ``simulation`` port: the ported processing functions must
-reproduce SIRIUS' visibilities, uvw, parallactic angles and beam images.
+reproduce SIRIUS' visibilities and uvw. The aperture models of SIRIUS are not among
+them: it sampled an image of the beam with l and m swapped.
 
 SIRIUS predates numpy 2 / python 3.13, so it is *not* a test dependency.  To
 regenerate the fixtures, build a throw-away environment::
@@ -56,10 +57,6 @@ _legacy_calc_vis._beam_models_to_tuple = _writeable_beam_models_to_tuple
 DATA = os.path.join(SIRIUS_SRC, "sirius_data")
 TEL_VLA_D = os.path.join(DATA, "telescope_layout/data/vla.d.tel.zarr")
 TEL_ALMA = os.path.join(DATA, "telescope_layout/data/alma.all.tel.zarr")
-APC_SBAND = os.path.join(
-    DATA,
-    "aperture_polynomial_coefficient_models/data/EVLA_avg_zcoeffs_SBand_lookup.apc.zarr",
-)
 BPC_EVLA = os.path.join(DATA, "beam_polynomial_coefficient_models/data/EVLA_.bpc.zarr")
 
 DEFAULT_BEAM_PARMS = {
@@ -92,10 +89,8 @@ def run_scenario(
     beam_models,
     beam_model_map,
     beam_parms,
-    pointing_ra_dec=None,
     noise_parms=None,
     auto_corr=False,
-    save_beam=False,
 ):
     pol = np.array(pol)
     uvw_parms = {"calc_method": "astropy", "auto_corr": auto_corr}
@@ -131,7 +126,7 @@ def run_scenario(
         vis_shape,
         point_source_flux,
         point_source_ra_dec,
-        pointing_ra_dec,
+        None,
         phase_center_ra_dec,
         antenna1,
         antenna2,
@@ -150,9 +145,6 @@ def run_scenario(
         "point_source_flux": point_source_flux,
         "point_source_ra_dec": point_source_ra_dec,
         "phase_center_ra_dec": phase_center_ra_dec,
-        "pointing_ra_dec": (
-            pointing_ra_dec if pointing_ra_dec is not None else np.zeros(0)
-        ),
         "antenna_position": tel_xds.ANT_POS.values,
         "antenna_name": tel_xds.ant_name.values,
         "dish_diameter": tel_xds.DISH_DIAMETER.values,
@@ -182,19 +174,6 @@ def run_scenario(
         out["noise_weight"] = weight
         out["noise_sigma"] = sigma
         out["noise_std"] = np.array([noise.real.std(), noise.imag.std()])
-    if save_beam:
-        J_xds = eval_beam_models[0]
-        out["beam_pa"] = J_xds.pa.values
-        out["beam_frequency"] = J_xds.chan.values
-        out["beam_polarization"] = J_xds.pol.values
-        out["beam_l"] = J_xds.l.values
-        out["beam_m"] = J_xds.m.values
-        # subsample the (pa, chan, pol, l, m) Jones image to keep the fixture small
-        out["beam_jones_subsampled"] = J_xds.J.values[:, :, :, ::25, ::25]
-        out["beam_jones_abs_max"] = np.abs(J_xds.J.values).max(axis=(3, 4))
-        out["beam_jones_center"] = J_xds.J.values[
-            :, :, :, J_xds.sizes["l"] // 2, J_xds.sizes["m"] // 2
-        ]
     path = os.path.join(OUT_DIR, f"legacy_{name}.npz")
     np.savez_compressed(path, **out)
     print(name, "->", path, "vis", vis.shape, "|vis| max", np.abs(vis).max())
@@ -213,7 +192,6 @@ def main():
     chans2 = np.array([3.0e9, 3.4e9])
     pc = ra_dec("19h59m28.5s", "+40d44m01.5s")
     src = ra_dec("19h59m50.51793355s", "+40d48m11.3694551s")
-    src2 = ra_dec("19h59m10.0s", "+40d40m00.0s")
 
     # 1. VLA-D, single Airy model, RR/LL, one offset source
     run_scenario(
@@ -230,29 +208,7 @@ def main():
         DEFAULT_BEAM_PARMS,
     )
 
-    # 2. VLA-D, Airy, two sources with time/chan dependent flux, full 4 pol,
-    #    per-antenna pointing offsets
-    rng = np.random.default_rng(1)
-    flux = np.zeros((2, 3, 2, 4))
-    flux[0] = np.array([1.0, 0.1, 0.1, 0.9]) * np.linspace(1, 1.2, 3)[:, None, None]
-    flux[1] = np.array([0.5, 0.0, 0.0, 0.5]) * np.array([1.0, 0.8])[None, :, None]
-    pointing = np.tile(pc, (1, n_ant_vla, 1)) + rng.normal(0, 0.5e-3, (1, n_ant_vla, 2))
-    run_scenario(
-        "vla_airy_pointing",
-        vla_d,
-        times3,
-        chans2,
-        [5, 6, 7, 8],
-        flux,
-        np.stack([src, src2])[None, :, :],
-        pc[None, :],
-        [vla],
-        np.zeros(n_ant_vla, int),
-        {**DEFAULT_BEAM_PARMS, "mueller_selection": np.arange(16)},
-        pointing_ra_dec=pointing,
-    )
-
-    # 3. ALMA heterogeneous array (4 x 7 m + 8 x 12 m), XX/YY, 2 fields, noise
+    # 2. ALMA heterogeneous array (4 x 7 m + 8 x 12 m), XX/YY, 2 fields, noise
     alma_all = load_tel(TEL_ALMA)
     sel = np.concatenate(
         [
@@ -305,7 +261,7 @@ def main():
         },
     )
 
-    # 4. EVLA polynomial (BPC) beam model
+    # 3. EVLA polynomial (BPC) beam model
     bpc_xds = xr.open_zarr(BPC_EVLA, consolidated=False).load()
     run_scenario(
         "evla_polynomial_beam",
@@ -319,58 +275,6 @@ def main():
         [bpc_xds],
         np.zeros(n_ant_vla, int),
         DEFAULT_BEAM_PARMS,
-    )
-
-    # 5. EVLA Zernike (APC) beam model, all 16 Mueller terms, 4 pol, small beam image
-    zpc_xds = xr.open_zarr(APC_SBAND, consolidated=False).load()
-    # numba needs homogeneous (writeable) tuple members when models are mixed
-    zpc_xds = zpc_xds.copy(
-        data={k: np.array(v.values) for k, v in zpc_xds.data_vars.items()}
-    )
-    zpc_parms = {
-        **DEFAULT_BEAM_PARMS,
-        "mueller_selection": np.arange(16),
-        "image_size": np.array([500, 500]),
-    }
-    # wide time span so that several parallactic-angle groups are used
-    times_pa = np.array(
-        [
-            "2019-10-03T16:00:00.000",
-            "2019-10-03T18:00:00.000",
-            "2019-10-03T20:00:00.000",
-            "2019-10-03T22:00:00.000",
-        ]
-    )
-    run_scenario(
-        "evla_zernike_beam",
-        vla_d,
-        times_pa,
-        np.array([3.0e9]),
-        [5, 6, 7, 8],
-        np.array([[1.0, 0, 0, 1.0], [0.5, 0, 0, 0.5]])[:, None, None, :],
-        np.stack([src, src2])[None, :, :],
-        pc[None, :],
-        [zpc_xds],
-        np.zeros(n_ant_vla, int),
-        zpc_parms,
-        save_beam=True,
-    )
-
-    # 6. mixed models: Zernike for antenna 0..9, Airy for the rest (Mueller path vs product path)
-    bmm_mixed = np.zeros(n_ant_vla, int)
-    bmm_mixed[10:] = 1
-    run_scenario(
-        "evla_mixed_beams",
-        vla_d,
-        times3,
-        np.array([3.0e9]),
-        [5, 8],
-        np.array([1.0, 0, 0, 1.0])[None, None, None, :],
-        src[None, None, :],
-        pc[None, :],
-        [zpc_xds, vla],
-        bmm_mixed,
-        zpc_parms,
     )
 
 

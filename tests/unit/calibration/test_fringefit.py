@@ -34,7 +34,11 @@ def search(tmp_path_factory):
 
     store = str(tmp_path_factory.mktemp("fringe") / "fringe.ps.zarr")
     phase_center = np.array([4.267, np.deg2rad(-23.0)])
-    antennas = read_telescope_layout("alma.cycle8.1", antenna_selection=list(range(6)))
+    antennas = read_telescope_layout(
+        "alma.cycle8.1",
+        antenna_selection=list(range(6)),
+        polarization_type=["R", "L"],
+    )
     with dask.config.set(scheduler="synchronous"):
         simulate_processing_set(
             ps_store=store,

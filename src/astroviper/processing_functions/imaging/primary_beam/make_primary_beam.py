@@ -240,9 +240,8 @@ def resolve_primary_beam_model(primary_beam_params):
     ------
     ValueError
         For a missing diameter, an unknown key or telescope, ``beam_model`` with
-        another key, a Zernike aperture or Jones image ``beam_model``, a dish or
-        blockage diameter or no cut given with ``"vla"``, or a beam that is not
-        physical.
+        another key, an aperture (Zernike) ``beam_model``, a dish or blockage
+        diameter or no cut given with ``"vla"``, or a beam that is not physical.
     TypeError
         For a ``beam_model`` that is not a beam model.
     """

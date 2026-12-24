@@ -53,7 +53,9 @@ def processing_set(tmp_path_factory):
         simulate_processing_set(
             ps_store=str(store),
             antenna_xds=read_telescope_layout(
-                "vla.d", antenna_selection=list(range(N_ANTENNA))
+                "vla.d",
+                antenna_selection=list(range(N_ANTENNA)),
+                polarization_type=["X", "Y"],
             ),
             time_params={
                 "time_start": "2019-10-03T19:00:00.000",

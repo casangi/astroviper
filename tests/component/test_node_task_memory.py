@@ -133,6 +133,8 @@ import dask
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
+from zarr.core.sync import cleanup_resources
 
 import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging as node_tasks_imaging
@@ -1136,10 +1138,25 @@ def image(work_dir, ps_store, image_params, io_engine, restoring_beam):
     return image_store
 
 
+@pytest.fixture
+def one_zarr_thread():
+    """zarr-python with one thread, so that every run decodes in the same one.
+
+    glibc keeps a freed block of less than 32 MiB in the heap of the thread that
+    used it. The flags of a task are such a block (6.7 MB), and with several
+    threads each run that decodes them in another one keeps another block, until
+    all threads have one: up to 28 on a computer with 24 cores."""
+    cleanup_resources()
+    with zarr.config.set({"threading.max_workers": 1}):
+        yield
+        cleanup_resources()
+
+
 @pytest.mark.parametrize(
     "restoring_beam", [None, RESTORING_BEAM], ids=["psf_beam", "restoring_beam"]
 )
 @pytest.mark.parametrize("io_engine", ["chunk", "xradio"])
+@pytest.mark.usefixtures("one_zarr_thread")
 def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
     pytest.importorskip("psutil")
     work_dir = str(tmp_path)

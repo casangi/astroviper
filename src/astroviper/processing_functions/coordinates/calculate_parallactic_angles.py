@@ -1,116 +1,222 @@
-"""Parallactic angles of a simulated observation (astropy)."""
+"""Orientation of the antennas: direction to the zenith, parallactic angle and elevation."""
 
 from __future__ import annotations
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    wrapped_angle_difference,
-)
+EARTH_ROTATION_RATE = 7.292115e-5  # rad/s
+NORTH_POLE = (0.0, 0.0, 6356752.3142)  # ITRF, on the WGS84 ellipsoid (m)
 
 
-def calculate_parallactic_angles(
-    time: np.ndarray,
+def azimuth_axis_positions(
+    antenna_position: np.ndarray,
     site_position: np.ndarray,
-    direction_ra_dec: np.ndarray,
+    parallactic_angle_site: str,
+    mount: str | np.ndarray = "ALT-AZ",
+) -> np.ndarray:
+    """Position whose vertical is the azimuth axis of each antenna.
+
+    The hour axis of an equatorial mount is parallel to the axis of the Earth, so
+    this mount is an altitude azimuth mount at the north pole.
+
+    Parameters
+    ----------
+    antenna_position : np.ndarray, [n_antenna, 3], m
+        ITRF geocentric antenna positions.
+    site_position : np.ndarray, [3], m
+        ITRF geocentric reference position of the array.
+    parallactic_angle_site : {"antenna", "array"}
+        ``"antenna"``: each antenna stands on its own horizon. ``"array"``: the
+        mounts are parallel, on foundations that follow the horizon at
+        ``site_position``, so that all antennas have one parallactic angle.
+    mount : str or np.ndarray of str, [n_antenna]
+        MSv4 name of the mount of each antenna. ``"EQUATORIAL"`` gives the north
+        pole; every other mount stands on the horizon.
+
+    Returns
+    -------
+    np.ndarray, [n_antenna, 3], m
+        The positions for :func:`calculate_zenith_directions`.
+
+    Raises
+    ------
+    ValueError
+        If ``parallactic_angle_site`` is not one of the two.
+    """
+    antenna_position = np.asarray(antenna_position, dtype=np.float64)
+    if parallactic_angle_site not in ("antenna", "array"):
+        raise ValueError(
+            "parallactic_angle_site must be 'antenna' or 'array', got "
+            f"{parallactic_angle_site!r}."
+        )
+    position = (
+        antenna_position if parallactic_angle_site == "antenna" else site_position
+    )
+    equatorial = np.broadcast_to(mount, antenna_position.shape[:1]) == "EQUATORIAL"
+    return np.where(equatorial[:, None], NORTH_POLE, position)
+
+
+def calculate_zenith_directions(
+    time: np.ndarray,
+    antenna_position: np.ndarray,
     direction_frame: str = "icrs",
 ) -> np.ndarray:
-    """Parallactic angle of a sky direction seen from the array reference position.
+    """Direction to the zenith of every antenna in the frame of the sky directions.
 
-    The direction and the celestial pole are transformed to a topocentric
-    altitude-azimuth frame at ``site_position`` for each time; the parallactic
-    angle is the position angle of the pole as seen from the direction.
+    The zenith is the direction of the azimuth axis: the normal of the WGS84
+    ellipsoid at the antenna, or at the place that
+    :func:`azimuth_axis_positions` gives for parallel and equatorial mounts. The
+    direction in ``direction_frame`` is that of a source that appears there:
+    precession, nutation, Earth rotation, polar motion and the aberration of
+    light are included, refraction is not.
 
     Parameters
     ----------
     time : np.ndarray, [n_time]
         UTC times (ISO strings ``YYYY-MM-DDTHH:MM:SS.SSS`` or unix seconds).
-    site_position : np.ndarray, [3], metres
-        ITRF geocentric observing location.
-    direction_ra_dec : np.ndarray, [n_time | 1, 2], radians
-        Pointing / phase-centre direction per time (or a single direction).
+    antenna_position : np.ndarray, [n_antenna, 3], m
+        ITRF geocentric antenna positions, or :func:`azimuth_axis_positions`.
     direction_frame : str
-        Astropy frame of ``direction_ra_dec`` (``"icrs"`` or ``"fk5"``); the pole
-        of the same frame is used as the reference.
+        Astropy frame of the result (``"icrs"`` or ``"fk5"``).
 
     Returns
     -------
-    np.ndarray, [n_time], radians
+    np.ndarray, [n_time, n_antenna, 3]
+        Unit vectors: x to right ascension 0 and declination 0, z to the pole.
+
+    Notes
+    -----
+    The nutation series is evaluated once for each time. Astropy's own
+    transformation from the horizontal frame evaluates it for each time and
+    antenna. It gives the same directions to 1e-7 rad when the zenith is more than
+    25 degrees from the Sun, whose deflection of light (up to 1e-5 rad) is left
+    out here.
     """
     import astropy.coordinates as coord
     import astropy.units as u
     from astropy.time import Time
 
     time = np.asarray(time)
-    n_time = time.shape[0]
     if np.issubdtype(time.dtype, np.number):
         obstime = Time(time.astype(np.float64), format="unix", scale="utc")
     else:
         obstime = Time(time.astype(str), scale="utc")
+    antenna_position = np.asarray(antenna_position, dtype=np.float64)
+    location = coord.EarthLocation.from_geocentric(*(antenna_position.T * u.m))
+    vertical = _unit_vector(location.lon.rad, location.lat.rad)  # ITRF
 
-    direction = np.broadcast_to(
-        np.asarray(direction_ra_dec, dtype=np.float64).reshape(-1, 2), (n_time, 2)
+    # The rotation from ITRF to GCRS at each time, from the images of the axes.
+    axes = coord.ITRS(
+        coord.CartesianRepresentation(np.eye(3)[:, None, :]), obstime=obstime[:, None]
     )
-    location = coord.EarthLocation.from_geocentric(
-        x=site_position[0] * u.m, y=site_position[1] * u.m, z=site_position[2] * u.m
+    rotation = axes.transform_to(coord.GCRS(obstime=obstime[:, None])).cartesian.xyz
+    rotation = np.moveaxis(rotation.value, 0, 1)  # [n_time, 3 GCRS, 3 ITRF]
+    apparent = np.einsum("tij,aj->tai", rotation, vertical)
+
+    # The velocity of each antenna: of the Earth, and of its rotation.
+    _, earth = coord.get_body_barycentric_posvel("earth", obstime)
+    earth = np.moveaxis(earth.xyz.to_value(u.m / u.s), 0, -1)
+    rotational = EARTH_ROTATION_RATE * np.stack(
+        [
+            -antenna_position[:, 1],
+            antenna_position[:, 0],
+            np.zeros(antenna_position.shape[0]),
+        ],
+        axis=-1,
     )
-    sky = coord.SkyCoord(
-        ra=direction[:, 0] * u.rad, dec=direction[:, 1] * u.rad, frame=direction_frame
-    )
-    pole = coord.SkyCoord(0, np.pi / 2, unit=u.rad, frame=direction_frame)
-    altaz_frame = coord.AltAz(location=location, obstime=obstime)
-    pole_altaz = pole.transform_to(altaz_frame)
-    direction_altaz = sky.transform_to(altaz_frame)
-    return np.asarray(
-        direction_altaz.position_angle(pole_altaz).to_value(u.rad), dtype=np.float64
+    velocity = (
+        earth[:, None] + np.einsum("tij,aj->tai", rotation, rotational)
+    ) / SPEED_OF_LIGHT
+    zenith = _remove_aberration(apparent, velocity)
+
+    if direction_frame != "icrs":
+        zenith = coord.SkyCoord(
+            coord.CartesianRepresentation(np.moveaxis(zenith, -1, 0)), frame="icrs"
+        ).transform_to(direction_frame)
+        zenith = np.moveaxis(zenith.cartesian.xyz.value, 0, -1)
+    return zenith
+
+
+def _unit_vector(longitude, latitude):
+    """``[..., 3]`` unit vector of a direction on the sphere."""
+    return np.stack(
+        [
+            np.cos(latitude) * np.cos(longitude),
+            np.cos(latitude) * np.sin(longitude),
+            np.sin(latitude),
+        ],
+        axis=-1,
     )
 
 
-def find_representative_angles(
-    angles: np.ndarray, max_difference: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Greedy subset of angles so every input lies within ``max_difference`` of one member.
+def _remove_aberration(apparent, velocity):
+    """Direction at rest of a source that an observer with ``velocity`` (in units
+    of the speed of light) sees in the direction ``apparent``."""
+    inverse_gamma = np.sqrt(1.0 - np.sum(velocity**2, axis=-1, keepdims=True))
+    projection = np.sum(apparent * velocity, axis=-1, keepdims=True)
+    return (
+        inverse_gamma * apparent - (1.0 - projection / (1.0 + inverse_gamma)) * velocity
+    ) / (1.0 - projection)
 
-    Angles are compared with wrap-around (``2 pi`` periodic).  The angle with
-    most neighbours within ``max_difference`` is chosen as a representative, its neighbourhood is removed,
-    and the procedure repeats.
+
+def calculate_parallactic_angles(
+    zenith_direction: np.ndarray, direction_ra_dec: np.ndarray
+) -> np.ndarray:
+    """Parallactic angle of each antenna at the direction in which it points.
+
+    The position angle, from north through east at ``direction_ra_dec``, of the
+    great circle to the zenith of the antenna. North is the pole of the frame
+    of the directions. A structure that is fixed to an antenna with an altitude
+    azimuth mount turns by this angle on the sky. For an equatorial mount
+    (:func:`azimuth_axis_positions`) it is the small angle from that pole to the
+    pole of date.
 
     Parameters
     ----------
-    angles : np.ndarray, [n], radians
-    max_difference : float, radians
+    zenith_direction : np.ndarray, [n_time, n_antenna, 3]
+        From :func:`calculate_zenith_directions`.
+    direction_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], rad
+        Right ascension and declination, in the frame of ``zenith_direction``.
 
     Returns
     -------
-    representative_angles : np.ndarray, [n_subset], radians
-    nearest_difference : np.ndarray, [n], radians
-        Wrapped distance of each input angle to its nearest representative.
-    nearest_index : np.ndarray, [n] int
-        Index into ``representative_angles`` of the nearest representative.
+    np.ndarray, [n_time, n_antenna], rad
+        In ``[-pi, pi]``.
+
+    Notes
+    -----
+    The great circle joins the directions at rest. The antenna sees them
+    displaced by the aberration of light, which turns its vertical by less than
+    1e-4 rad above the horizon. The parallactic angles of casacore
+    (``mscal.pa1`` in TaQL, CASA's A-projection) differ by more: they are for the
+    geocentric vertical, up to 0.2 degrees from the azimuth axis, and relative to
+    the pole of date.
     """
-    angles = np.atleast_1d(np.asarray(angles, dtype=np.float64))
-    n = angles.shape[0]
-    neighbours = (
-        wrapped_angle_difference(angles[:, None], angles[None, :]) <= max_difference
-    )
-    np.fill_diagonal(neighbours, True)
-    representatives = []
-    while True:
-        rank = neighbours.sum(axis=1)
-        best = int(np.argmax(rank))
-        if rank[best] == 0:
-            break
-        members = np.where(neighbours[best])[0]
-        representatives.append(angles[best])
-        neighbours[members, :] = False
-        neighbours[:, members] = False
-    representatives = np.array(representatives, dtype=np.float64)
-    if n == 0:
-        return representatives, np.zeros(0), np.zeros(0, dtype=np.int64)
-    difference = wrapped_angle_difference(angles[:, None], representatives[None, :])
-    nearest_index = np.argmin(difference, axis=1)
-    return (
-        representatives,
-        difference[np.arange(n), nearest_index],
-        nearest_index.astype(np.int64),
-    )
+    ra, dec = np.moveaxis(np.asarray(direction_ra_dec, dtype=np.float64), -1, 0)
+    x, y, z = np.moveaxis(np.asarray(zenith_direction, dtype=np.float64), -1, 0)
+    east = -np.sin(ra) * x + np.cos(ra) * y
+    north = np.cos(dec) * z - np.sin(dec) * (np.cos(ra) * x + np.sin(ra) * y)
+    return np.arctan2(east, north)
+
+
+def calculate_elevations(
+    zenith_direction: np.ndarray, direction_ra_dec: np.ndarray
+) -> np.ndarray:
+    """Elevation of each antenna at the direction in which it points.
+
+    Parameters
+    ----------
+    zenith_direction, direction_ra_dec : np.ndarray
+        As for :func:`calculate_parallactic_angles`.
+
+    Returns
+    -------
+    np.ndarray, [n_time, n_antenna], rad
+        Without refraction, negative below the horizon, and within 1.5e-4 rad
+        of the apparent elevation: the aberration of light is not the same at
+        the zenith.
+    """
+    ra, dec = np.moveaxis(np.asarray(direction_ra_dec, dtype=np.float64), -1, 0)
+    cosine = np.sum(np.asarray(zenith_direction) * _unit_vector(ra, dec), axis=-1)
+    return np.arcsin(np.clip(cosine, -1.0, 1.0))

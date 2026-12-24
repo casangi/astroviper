@@ -319,7 +319,7 @@ def make_point_spread_function_single_field(
         ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
         model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
         and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. It uses no
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
         kernel and no ``fft_padding``. Its cost is proportional to the samples
         times the image pixels (30 to 40 s per residual update of 451,500
         samples, four correlations and 160 x 160 pixels on one core), so give
@@ -662,7 +662,7 @@ def make_subtraction_point_spread_function_single_field(
         ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
         model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
         and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. It uses no
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
         kernel and no ``fft_padding``. Its cost is proportional to the samples
         times the image pixels (30 to 40 s per residual update of 451,500
         samples, four correlations and 160 x 160 pixels on one core), so give
@@ -1099,7 +1099,7 @@ def make_point_spread_function_continuum_single_field(
         ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
         model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
         and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. It uses no
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
         kernel and no ``fft_padding``. Its cost is proportional to the samples
         times the image pixels (30 to 40 s per residual update of 451,500
         samples, four correlations and 160 x 160 pixels on one core), so give

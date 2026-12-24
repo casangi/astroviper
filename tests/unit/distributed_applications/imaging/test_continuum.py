@@ -2350,7 +2350,7 @@ def wideband_store(tmp_path_factory):
     to 2 GHz. Over this octave the uv tracks of the channels overlap only in
     part."""
     store = tmp_path_factory.mktemp("wideband") / "wideband.ps.zarr"
-    antenna_xds = read_telescope_layout("vla.d")
+    antenna_xds = read_telescope_layout("vla.d", polarization_type=["X", "Y"])
     phase_center = np.array([5.233686, 0.71094])
     with dask.config.set(scheduler="synchronous"):
         simulate_processing_set(

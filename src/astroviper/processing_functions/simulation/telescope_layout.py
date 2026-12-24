@@ -15,7 +15,8 @@ to the observatory; converted with the same WGS84 formula as CASA's
 ``XYZ`` first (the shipped ``alma.out0*.cfg`` have been converted).
 
 Observatory reference positions are the ITRF values of CASA's ``Observatories``
-table, so that uvw and parallactic angles agree with CASA.
+table, so that uvw agree with CASA. The vertical there is the direction of the
+azimuth axes of all antennas of the VLA and of the ATCA.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
+
+from astroviper.utils.polarization_labels import polarization_basis
 
 # ITRF geocentric (x, y, z) in metres of the array reference position, as given
 # by CASA's ``me.observatory(name)`` measure converted to ITRF.  ``None`` means
@@ -54,8 +57,16 @@ _DEFAULT_POLARIZATION_TYPE: dict[str, tuple[str, str]] = {
     "VLBA": ("R", "L"),
 }
 
+# Telescopes that do not have altitude azimuth mounts.
+_MOUNTS: dict[str, str] = {"WSRT": "EQUATORIAL"}
+
 # CASA ``.cfg`` names use ``observatory=VLA`` for the EVLA and for the
 # VLA before its upgrade; the telescope name recorded in the dataset is kept as written.
+
+# Arrays on foundations that are parallel to the horizon at the reference
+# position, so that the azimuth axes of all antennas are parallel (VLA: EVLA
+# Memo 113, p. 4; ATCA: ATNF technical memo AT/39.3/015, p. 8).
+_TELESCOPES_WITH_PARALLEL_MOUNTS = ("ATCA", "EVLA", "VLA")
 
 _WGS84_A = 6378137.0
 _WGS84_B = 6356752.3142
@@ -104,6 +115,26 @@ def observatory_position(
             "to compute a centroid."
         )
     return np.mean(np.asarray(antenna_position, dtype=np.float64), axis=0)
+
+
+def default_parallactic_angle_site(telescope_name: str) -> str:
+    """The ``parallactic_angle_site`` of a telescope, as it is built.
+
+    Parameters
+    ----------
+    telescope_name : str
+        Observatory name (case-insensitive).
+
+    Returns
+    -------
+    {"antenna", "array"}
+        ``"array"`` for the VLA and the ATCA, whose mounts are all parallel to
+        the vertical at the reference position (:func:`observatory_position`);
+        ``"antenna"``, the vertical at each antenna, for all others.
+    """
+    if telescope_name.upper() in _TELESCOPES_WITH_PARALLEL_MOUNTS:
+        return "array"
+    return "antenna"
 
 
 def local_tangent_plane_to_itrf(
@@ -191,10 +222,11 @@ def make_antenna_xds(
     dish_diameter: np.ndarray | float,
     telescope_name: str,
     station_name: Sequence[str] | None = None,
-    mount: str | Sequence[str] = "ALT-AZ",
+    mount: str | Sequence[str] | None = None,
     polarization_type: Sequence[str] | None = None,
     blockage_diameter: np.ndarray | float | None = None,
     relocatable_antennas: bool = False,
+    antenna_receptor_angle: np.ndarray | float = 0.0,
 ) -> xr.Dataset:
     """Build an MSv4 ``antenna_xds`` from arrays.
 
@@ -209,14 +241,22 @@ def make_antenna_xds(
         as ``overall_telescope_name``.
     station_name : sequence of str, optional
         Defaults to ``antenna_name``.
-    mount : str or sequence of str
-        Mount type(s); default ``"ALT-AZ"``.
+    mount : str or sequence of str, optional
+        MSv4 name(s) of the mounts. Defaults to ``"EQUATORIAL"`` for the WSRT and
+        ``"ALT-AZ"`` otherwise.
     polarization_type : sequence of two str, optional
         Receptor polarization basis, e.g. ``("R", "L")`` or ``("X", "Y")``.
         Defaults to ``("R", "L")`` for the VLA family and ``("X", "Y")`` otherwise.
     blockage_diameter : np.ndarray [n_antenna] or float, metres, optional
         Stored as ``ANTENNA_BLOCKAGE`` when given.
     relocatable_antennas : bool
+    antenna_receptor_angle : np.ndarray [n_antenna] or float, radians
+        Angle of receptor X, or of the reference direction of the receptors R
+        and L, on each antenna: from the direction of increasing elevation
+        towards decreasing azimuth, the sense of the position angle on the sky.
+        It is stored as ``ANTENNA_RECEPTOR_ANGLE``, with the angle of receptor Y
+        a right angle further. An aperture model belongs to receptors at a
+        certain angle.
 
     Returns
     -------
@@ -234,6 +274,8 @@ def make_antenna_xds(
     if station_name is None:
         station_name = antenna_name
     station_name = np.asarray(station_name, dtype=str)
+    if mount is None:
+        mount = _MOUNTS.get(telescope_name.upper(), "ALT-AZ")
     mount_arr = np.broadcast_to(np.asarray(mount, dtype=str), (n_antenna,))
     if polarization_type is None:
         polarization_type = _DEFAULT_POLARIZATION_TYPE.get(
@@ -275,6 +317,14 @@ def make_antenna_xds(
         dims=("antenna_name",),
         attrs={"type": "quantity", "units": "m"},
     )
+    of_receptors = [np.pi / 2 if p == "Y" else 0.0 for p in polarization_type]
+    xds["ANTENNA_RECEPTOR_ANGLE"] = xr.DataArray(
+        np.add.outer(
+            np.broadcast_to(antenna_receptor_angle, (n_antenna,)), of_receptors
+        ),
+        dims=("antenna_name", "receptor_label"),
+        attrs={"type": "quantity", "units": "rad"},
+    )
     if blockage_diameter is not None:
         xds["ANTENNA_BLOCKAGE"] = xr.DataArray(
             np.array(
@@ -293,6 +343,57 @@ def make_antenna_xds(
         }
     )
     return xds
+
+
+def antenna_receptor_angles(
+    antenna_xds: xr.Dataset, polarization: Sequence[str]
+) -> np.ndarray:
+    """Angle of the receptors on each antenna for the correlations of the data.
+
+    Parameters
+    ----------
+    antenna_xds : xr.Dataset
+        MSv4 antenna dataset; without ``ANTENNA_RECEPTOR_ANGLE`` the angles are 0.
+    polarization : sequence of str
+        Correlations of the data, from ``RR, RL, LR, LL`` or ``XX, XY, YX, YY``.
+
+    Returns
+    -------
+    np.ndarray, [n_antenna], radians
+        Angle of receptor X, or of the reference direction of the receptors R
+        and L (see :func:`make_antenna_xds`).
+
+    Raises
+    ------
+    ValueError
+        If an antenna does not have the receptors of the correlations, if its
+        receptor Y is not a right angle further than X, or if R and L do not
+        have the same angle.
+    """
+    basis = polarization_basis(polarization)
+    receptors = antenna_xds["polarization_type"].transpose("antenna_name", ...).values
+    first, second = (receptors == receptor for receptor in basis)
+    if not np.all((first.sum(axis=1) == 1) & (second.sum(axis=1) == 1)):
+        raise ValueError(
+            f"The correlations {list(polarization)} need antennas with the receptors "
+            f"{basis}; antenna_xds.polarization_type has "
+            f"{np.unique(receptors, axis=0).tolist()}."
+        )
+    if "ANTENNA_RECEPTOR_ANGLE" not in antenna_xds:
+        return np.zeros(receptors.shape[0])
+    angle = np.asarray(
+        antenna_xds.ANTENNA_RECEPTOR_ANGLE.transpose("antenna_name", ...).values,
+        dtype=np.float64,
+    )
+    expected = np.pi / 2 if basis == ("X", "Y") else 0.0
+    error = np.exp(1j * (angle[second] - angle[first] - expected)) - 1.0
+    if not np.all(np.abs(error) <= 1e-6):
+        raise ValueError(
+            f"antenna_xds.ANTENNA_RECEPTOR_ANGLE: receptor {basis[1]} must be "
+            f"{expected:.6g} rad further than receptor {basis[0]}, got the angles "
+            f"{np.unique(angle, axis=0).tolist()}."
+        )
+    return angle[first]
 
 
 def _parse_cfg(path: str) -> tuple[dict[str, str], np.ndarray, np.ndarray, np.ndarray]:
@@ -330,6 +431,7 @@ def read_telescope_layout(
     telescope_name: str | None = None,
     polarization_type: Sequence[str] | None = None,
     antenna_selection: Sequence[str] | Sequence[int] | None = None,
+    antenna_receptor_angle: float = 0.0,
 ) -> xr.Dataset:
     """Read a CASA ``.cfg`` telescope layout into an MSv4 ``antenna_xds``.
 
@@ -346,6 +448,8 @@ def read_telescope_layout(
         Receptor polarization basis; see :func:`make_antenna_xds`.
     antenna_selection : sequence of str or int, optional
         Keep only these antennas (names or indices), in the given order.
+    antenna_receptor_angle : float, radians
+        Angle of the receptors on every antenna; see :func:`make_antenna_xds`.
 
     Returns
     -------
@@ -393,6 +497,7 @@ def read_telescope_layout(
         diam,
         telescope_name,
         polarization_type=polarization_type,
+        antenna_receptor_angle=antenna_receptor_angle,
     )
     if antenna_selection is not None:
         sel = list(antenna_selection)

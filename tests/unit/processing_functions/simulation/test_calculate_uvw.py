@@ -1,4 +1,4 @@
-"""uvw and parallactic-angle processing functions vs the legacy SIRIUS fixtures."""
+"""uvw processing functions vs the legacy SIRIUS fixtures."""
 
 import subprocess
 import sys
@@ -7,10 +7,6 @@ import textwrap
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
-    calculate_parallactic_angles,
-    find_representative_angles,
-)
 from astroviper.processing_functions.simulation.calculate_uvw import (
     calculate_antenna_uvw,
     calculate_uvw,
@@ -18,9 +14,7 @@ from astroviper.processing_functions.simulation.calculate_uvw import (
 from tests.unit.processing_functions.simulation.legacy_fixtures import load_legacy
 
 
-@pytest.mark.parametrize(
-    "name", ["vla_airy", "alma_het_mosaic_noise", "evla_zernike_beam"]
-)
+@pytest.mark.parametrize("name", ["vla_airy", "alma_het_mosaic_noise"])
 def test_uvw_matches_legacy(name):
     f = load_legacy(name)
     uvw, a1, a2 = calculate_uvw(
@@ -144,46 +138,3 @@ def test_threads_computing_the_first_uvw_at_once_get_the_serial_uvw():
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
         )
         assert result.returncode == 0, result.stderr
-
-
-def test_parallactic_angles_match_legacy():
-    f = load_legacy("evla_zernike_beam")
-    pa = calculate_parallactic_angles(
-        f["time"], f["site_position"], f["phase_center_ra_dec"], direction_frame="fk5"
-    )
-    np.testing.assert_allclose(pa, f["parallactic_angle"], atol=1e-12)
-    pa_icrs = calculate_parallactic_angles(
-        f["time"], f["site_position"], f["phase_center_ra_dec"]
-    )
-    np.testing.assert_allclose(pa_icrs, f["parallactic_angle"], atol=1e-6)
-    # monotonic over a few hours for a northern source at the VLA and within [0, 2pi)
-    assert np.all(np.diff(pa) < 0)
-
-
-def test_parallactic_angle_time_varying_direction():
-    f = load_legacy("alma_het_mosaic_noise")
-    pa = calculate_parallactic_angles(
-        f["time"], f["site_position"], f["phase_center_ra_dec"]
-    )
-    assert pa.shape == (4,)
-    pa_single = calculate_parallactic_angles(
-        f["time"][:2], f["site_position"], f["phase_center_ra_dec"][:1]
-    )
-    np.testing.assert_allclose(pa[:2], pa_single)
-
-
-def test_find_representative_angles():
-    angles = np.array([0.0, 0.05, 0.1, 1.0, 1.02, 2 * np.pi - 0.03])
-    reps, diff, idx = find_representative_angles(angles, 0.2)
-    # 0.0 (with 0.05, 0.1 and the wrapped 2pi-0.03) and 1.0/1.02 are grouped
-    assert len(reps) == 2
-    assert np.all(diff <= 0.2)
-    assert set(idx.tolist()) == {0, 1}
-    np.testing.assert_allclose(reps[idx], np.where(diff == 0, angles, reps[idx]))
-    reps1, diff1, idx1 = find_representative_angles(np.array([0.3]), 0.2)
-    np.testing.assert_array_equal(reps1, [0.3])
-    np.testing.assert_array_equal(idx1, [0])
-    # legacy fixture: four times, 0.2 rad radius -> four representatives (every time is its own group)
-    f = load_legacy("evla_zernike_beam")
-    reps, _, _ = find_representative_angles(f["parallactic_angle"], 0.2)
-    np.testing.assert_allclose(np.sort(reps), np.sort(f["beam_pa"]))

@@ -4,13 +4,16 @@ Every response ``T(u, v, w)`` is pinned to brute-force integration of its
 image-plane twin with the paraxial quadratic phase (a 2-D grid oracle, or a
 polar quadrature for the smooth circular profiles), to its tangent-plane
 closed form at ``w = 0``, and to the neighbouring components in their common
-limits.  A dense point-source grid pushed through the simulator checks the
-wiring (rotation into the source frame plus the w term) for an m-ring.
+limits.  Large ``w`` and long baselines are compared with a sum over the points
+of the component.  A dense point-source grid pushed through the simulator checks
+the wiring (rotation into the source frame plus the w term) for an m-ring.
 """
+
+import tracemalloc
 
 import numpy as np
 import pytest
-from scipy.special import hyp1f1, j0, j1, jv
+from scipy.special import erf, gamma, hyp1f1, j0, j1, jv
 
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     inverse_sin_project,
@@ -19,6 +22,7 @@ from astroviper.processing_functions.simulation import (
     annulus_image,
     annulus_uv_response,
     calculate_visibilities,
+    component_series,
     crescent_image,
     crescent_uv_response,
     elliptical_gaussian_uv_response,
@@ -38,6 +42,10 @@ from astroviper.processing_functions.simulation.calculate_visibilities_cpp impor
     cpp_kernel_available,
 )
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
+from astroviper.processing_functions.simulation.sky_components import (
+    component_uv_response,
+    normalize_sky_component,
+)
 
 # Baselines up to 100 wavelengths, w up to 3000 wavelengths; the components are
 # ~1 degree so that the Fresnel parameter pi w theta^2 is of order unity.
@@ -63,7 +71,7 @@ def grid_oracle(image, extent, n, u, v, w):
     )  # fmt: skip
 
 
-def polar_oracle(radial, r_max, k1, k2, w1, w2, n_r=4000, n_phi=512, power=2.0):
+def polar_oracle(radial, r_max, k1, k2, w1, w2, n_r=1000, n_phi=512, power=2.0):
     """The same integral for a circular profile in its face-on frame, with the anisotropic phase."""
     t_nodes, t_weights = np.polynomial.legendre.leggauss(n_r)
     t_max = r_max ** (1.0 / power)
@@ -100,10 +108,10 @@ class TestMRing:
         response = m_ring_uv_response(U, V, radius, beta, fwhm, inclination, pa, w=W)
         oracle = grid_oracle(
             lambda l_grid, m_grid: m_ring_image(l_grid, m_grid, radius, beta, fwhm, inclination, pa),
-            0.08, 1024, U, V, W,
+            0.08, 256, U, V, W,
         )  # fmt: skip
         np.testing.assert_allclose(response, oracle, atol=1e-11)
-        assert response[0] == 1.0
+        assert abs(response[0] - 1.0) < 1e-14
         assert (
             np.abs(
                 response - m_ring_uv_response(U, V, radius, beta, fwhm, inclination, pa)
@@ -167,7 +175,7 @@ class TestCrescent:
         )
         oracle = grid_oracle(
             lambda l_grid, m_grid: crescent_image(l_grid, m_grid, radius, inner, offset, pa, floor, fwhm),
-            0.08, 1024, U, V, W,
+            0.08, 256, U, V, W,
         )  # fmt: skip
         np.testing.assert_allclose(response, oracle, atol=1e-8)
         assert response[0] == 1.0
@@ -179,8 +187,13 @@ class TestCrescent:
             > 0.05
         )
 
-    def test_sharp_crescent_closed_form_and_limits(self):
-        radius, inner, offset, pa, floor = 0.02, 0.012, 0.006, 0.4, 0.2
+    @pytest.mark.parametrize(
+        ("radius", "inner", "offset"),
+        # the second hole touches the rim: in double precision 0.025 + 0.005 is a little above 0.03
+        [(0.02, 0.012, 0.006), (0.03, 0.025, 0.005)],
+    )
+    def test_sharp_crescent_closed_form_and_limits(self, radius, inner, offset):
+        pa, floor = 0.4, 0.2
         response = crescent_uv_response(U, V, radius, inner, offset, pa, floor)
         # two Airy patterns; the hole is displaced away from the bright side
         rho = np.hypot(U, V)
@@ -202,7 +215,7 @@ class TestCrescent:
         # oracle of the sharp image (rim-limited accuracy)
         oracle = grid_oracle(
             lambda l_grid, m_grid: crescent_image(l_grid, m_grid, radius, inner, offset, pa, floor),
-            0.08, 2048, U, V, np.zeros_like(W),
+            0.08, 1024, U, V, np.zeros_like(W),
         )  # fmt: skip
         np.testing.assert_allclose(response, oracle, atol=2e-3)
         # floor = 1 is the uniform disk; offset = 0 and floor = 0 the annulus
@@ -217,19 +230,16 @@ class TestCrescent:
             atol=1e-13,
         )
         # the bright side is where the crescent is thick; opposite to it, inside the
-        # displaced hole (which reaches offset + inner = 0.018 from the centre), only the floor is left
-        bright = crescent_image(
-            np.sin(pa) * 0.0175, np.cos(pa) * 0.0175, radius, inner, offset, pa, floor
-        )
-        dark = crescent_image(
-            -np.sin(pa) * 0.0175, -np.cos(pa) * 0.0175, radius, inner, offset, pa, floor
+        # displaced hole, only the floor is left
+        r = 0.85 * radius * np.array([1, -1])
+        bright, dark = crescent_image(
+            r * np.sin(pa), r * np.cos(pa), radius, inner, offset, pa, floor
         )
         assert bright > 0
         np.testing.assert_allclose(dark, floor * bright)
-        with pytest.raises(ValueError):
-            crescent_uv_response(
-                U, V, radius, inner, radius, pa
-            )  # hole outside the disk
+        with pytest.raises(ValueError, match="radius=.*inner_radius=.*offset="):
+            # the hole passes the rim
+            crescent_uv_response(U, V, radius, inner, 1.001 * (radius - inner), pa)
 
 
 class TestAnnulus:
@@ -238,7 +248,7 @@ class TestAnnulus:
         response = annulus_uv_response(U, V, radius, inner, inclination, pa, fwhm, w=W)
         oracle = grid_oracle(
             lambda l_grid, m_grid: annulus_image(l_grid, m_grid, radius, inner, inclination, pa, fwhm),
-            0.08, 1024, U, V, W,
+            0.08, 256, U, V, W,
         )  # fmt: skip
         np.testing.assert_allclose(response, oracle, atol=1e-8)
         assert response[0] == 1.0
@@ -330,8 +340,6 @@ class TestTaperedPowerLaw:
         ("index", "inclination_deg"), [(0.5, 0.0), (1.0, 55.0), (1.5, 30.0)]
     )
     def test_matches_polar_oracle_and_kummer(self, index, inclination_deg):
-        from scipy.special import gamma
-
         cutoff, inclination, pa = 0.008, np.deg2rad(inclination_deg), 0.4
         q = np.cos(inclination)
         k1, k2 = deproject(U, V, pa, q)
@@ -359,6 +367,20 @@ class TestTaperedPowerLaw:
             abs(response[0] - 1.0) < 1e-14 and np.abs(response - tangent).max() > 0.01
         )
 
+    def test_matches_kummers_function_without_w(self):
+        cutoff = 0.008
+        decay = np.geomspace(1e-3, 1e4, 300)  # 2 pi^2 cutoff^2 k^2
+        k = np.sqrt(decay / 2) / (np.pi * cutoff)
+        for index in (0.0, 0.1, 1.0, 1.5, 1.99):
+            response = tapered_power_law_uv_response(k, 0.0, cutoff, index)
+            assert response.dtype == np.float64
+            expected = hyp1f1(1 - index / 2, 1.0, -decay)
+            np.testing.assert_allclose(response, expected, rtol=0, atol=2e-11)
+        # 1F1(0.025; 1; -1e12) by mpmath with 30 digits
+        k = np.sqrt(1e12 / 2) / (np.pi * cutoff)
+        response = tapered_power_law_uv_response(k, 0.0, cutoff, 1.95)
+        np.testing.assert_allclose(response, 0.49374981873154819, rtol=0, atol=2e-11)
+
     def test_index_zero_is_a_gaussian_and_image_is_normalised(self):
         cutoff = 0.008
         fwhm = cutoff / FWHM_TO_SIGMA
@@ -367,15 +389,20 @@ class TestTaperedPowerLaw:
             elliptical_gaussian_uv_response(U, V, fwhm, fwhm * np.cos(0.5), 0.2, w=W),
             atol=1e-14,
         )
-        n, extent = 2048, 0.1
-        axis = (np.arange(n) - n // 2) * (2 * extent / n)
-        l_grid, m_grid = np.meshgrid(axis, axis, indexing="ij")
-        cell = axis[1] - axis[0]
-        image = tapered_power_law_image(
-            l_grid, m_grid, cutoff, 1.2, np.deg2rad(40), 0.3, pixel_area=cell**2
-        )
-        assert np.isfinite(image).all()
-        np.testing.assert_allclose(image.sum() * cell**2, 1.0, atol=2e-3)
+        # the same brightness along both axes, whose integral in t = r^(2 - index) is the flux
+        index, inclination, pa = 1.2, np.deg2rad(40), 0.3
+        q = np.cos(inclination)
+        nodes, weights = np.polynomial.legendre.leggauss(100)
+        t_max = (10 * cutoff) ** (2 - index)
+        r = (t_max * (nodes + 1) / 2) ** (1 / (2 - index))
+        along, across = (
+            tapered_power_law_image(l, m, cutoff, index, inclination, pa)
+            for l, m in ((r * np.sin(pa), r * np.cos(pa)), (q * r * np.cos(pa), -q * r * np.sin(pa)))
+        )  # fmt: skip
+        np.testing.assert_allclose(across, along, rtol=1e-12)
+        area = 2 * np.pi * q * r**index / (2 - index) * t_max / 2  # 2 pi q r dr
+        np.testing.assert_allclose(np.sum(along * area * weights), 1.0, atol=1e-10)
+        assert np.isinf(tapered_power_law_image(0.0, 0.0, cutoff, index))
         with pytest.raises(ValueError):
             tapered_power_law_uv_response(U, V, cutoff, 2.0)
 
@@ -393,7 +420,7 @@ class TestShapelet:
                 l_grid, m_grid, scale, coefficients, pa
             ),
             0.06,
-            1024,
+            256,
             U,
             V,
             W,
@@ -418,8 +445,53 @@ class TestShapelet:
             return shapelet_image(l_grid, m_grid, scale, coefficients, pa)  # noqa: E731
 
         np.testing.assert_allclose(image_flux(image, 0.06, 1024), 1.0, atol=1e-10)
-        with pytest.raises(ValueError):
-            shapelet_uv_response(U, V, scale, [[0.0, 1.0]])  # odd order only: zero flux
+        # no flux: an odd order, and two orders with opposite fluxes
+        for coefficients in ([[0.0, 1.0]], [[1.0, 0.0, -1.41421356]]):
+            with pytest.raises(ValueError, match="zero flux"):
+                shapelet_uv_response(U, V, scale, coefficients)
+
+    def test_orders_up_to_40_match_a_sum_along_each_axis(self):
+        """``b = pi beta^2 w`` and ``y = 2 pi beta k`` up to 1000.
+
+        Near ``b = 3``, ``y = 30`` the terms of a sum over the powers of ``x`` cancel most.
+        """
+        scale, pa = np.array([0.006, 0.004]), 0.8
+        coefficients = np.zeros((41, 41))
+        coefficients[[0, 40, 0, 17, 39], [0, 0, 40, 22, 39]] = 1.0, 1.0, -0.5, 0.7, 0.3
+        b, y1, y2 = np.array([
+            [0, 0, 0], [2.8, 30, -5], [-6.3, 20, 30], [0, -7, 3], [1000, 0, 0], [-1000, 1000, -700], [50, -600, 300],
+        ]).T  # fmt: skip
+
+        def transform(y, b):
+            """``int h_n(t) exp(i y t - i b t^2) dt`` of the Hermite functions ``h_n``, ``n = 0 .. 40``."""
+            step = 2 * np.pi / (abs(y) + 34 * (abs(b) + 1))
+            t = np.arange(-17, 17, step)
+            phase = np.exp(1j * (y * t - b * t**2))
+            below, h, integrals = 0.0, np.pi**-0.25 * np.exp(-(t**2) / 2), []
+            for n in range(41):
+                integrals.append(step * (h @ phase))
+                above = np.sqrt(2 / (n + 1)) * t * h - np.sqrt(n / (n + 1)) * below
+                below, h = h, above
+            return np.array(integrals)
+
+        b2 = b * (scale[1] / scale[0]) ** 2
+        expected = np.array([
+            transform(y1[i], b[i]) @ coefficients @ transform(y2[i], b2[i]) for i in range(b.size)
+        ])  # fmt: skip
+        k1, k2 = y1 / (2 * np.pi * scale[0]), y2 / (2 * np.pi * scale[1])
+        u = k1 * np.sin(pa) + k2 * np.cos(pa)
+        v = k1 * np.cos(pa) - k2 * np.sin(pa)
+        w = b / (np.pi * scale[0] ** 2)
+        response = shapelet_uv_response(u, v, scale, coefficients, pa, w=w)
+        np.testing.assert_allclose(response, expected / expected[0], rtol=0, atol=1e-12)
+
+    def test_memory_is_that_of_the_result_and_one_block(self):
+        u, v, w = np.random.default_rng(3).uniform(-100, 100, (3, 100_000))
+        tracemalloc.start()
+        shapelet_uv_response(u, v, 0.005, np.eye(41), w=w)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert peak < 100 * u.size  # bytes; the result has 16 per baseline
 
 
 class TestBlurredDisk:
@@ -433,7 +505,7 @@ class TestBlurredDisk:
         )
         oracle = grid_oracle(
             lambda l_grid, m_grid: limb_darkened_disk_image(l_grid, m_grid, major, minor, pa, alpha, fwhm),
-            0.08, 1024, U, V, W,
+            0.08, 256, U, V, W,
         )  # fmt: skip
         np.testing.assert_allclose(response, oracle, atol=1e-8)
         assert response[0] == 1.0
@@ -448,6 +520,287 @@ class TestBlurredDisk:
                 * np.exp(-2 * np.pi**2 * sigma2 * (U**2 + V**2)),
                 atol=1e-13,
             )
+
+    @pytest.mark.parametrize("fwhm", [4e-3, 4e-4, 4e-5, 4e-7])
+    def test_brightness_at_the_rim(self, fwhm):
+        """The integral over ``x`` of a strip of the disk is a difference of error functions."""
+        radius, axis_ratio, sigma = 0.02, 0.75, fwhm * FWHM_TO_SIGMA
+        r = radius + sigma * np.linspace(-10, 10, 41)
+        nodes, weights = np.polynomial.hermite_e.hermegauss(40)
+        end = np.sqrt(radius**2 - (sigma * nodes) ** 2)  # of the strip y = sigma nodes
+        strips = erf((end - r[:, None]) / (np.sqrt(2) * sigma))
+        strips += erf((end + r[:, None]) / (np.sqrt(2) * sigma))
+        truth = 0.5 * strips @ weights / np.sqrt(2 * np.pi)
+        truth /= np.pi * radius**2 * axis_ratio
+        shape = 2 * radius, 2 * radius * axis_ratio, 0.0  # along m
+        image = limb_darkened_disk_image(0.0, r, *shape, fwhm=fwhm)
+        np.testing.assert_allclose(image, truth, rtol=0, atol=1e-10 * truth.max())
+        for alpha in (-1.0, 0.0, 1.0):
+            image = limb_darkened_disk_image(0.0, [0.04, 1.0], *shape, alpha, fwhm)
+            np.testing.assert_array_equal(image, 0.0)
+
+    def test_a_blur_below_the_rounding_of_the_radius_has_no_effect(self):
+        sharp, blurred = (
+            limb_darkened_disk_image(0.0, [0.0, 0.007, 0.013], 0.04, 0.03, 0.0, 1.0, f)
+            for f in (0.0, 1e-20)
+        )
+        np.testing.assert_allclose(blurred, sharp, rtol=1e-6)
+
+
+def disk_points(radius, nu, n_r=300, n_phi=800):
+    """Points ``x, y`` and weights of the brightness ``(1 - r^2 / radius^2)^(nu - 1)``; ``nu = 0``: a thin ring."""
+    phi = 2 * np.pi * np.arange(n_phi) / n_phi
+    if nu == 0:
+        r, weight = np.array([radius]), np.ones(1)
+    else:  # t = sqrt(1 - r^2 / radius^2)
+        nodes, weight = np.polynomial.legendre.leggauss(n_r)
+        t = (nodes + 1) / 2
+        r, weight = radius * np.sqrt(1 - t**2), weight * nu * t ** (2 * nu - 1)
+    return np.outer(r, np.cos(phi)), np.outer(r, np.sin(phi)), weight[:, None] / n_phi
+
+
+def sum_over_points(points, sigma2, k1, k2, w1, w2):
+    """Sum of the closed-form responses of the points, each blurred by a Gaussian of variance ``sigma2``."""
+    x, y, weight = points
+    total = []
+    for a1, a2, b1, b2 in zip(k1, k2, w1, w2, strict=True):
+        g1, g2 = 1 / (1 + 2j * np.pi * b1 * sigma2), 1 / (1 + 2j * np.pi * b2 * sigma2)
+        exponent = 2j * np.pi * (g1 * a1 * x + g2 * a2 * y)
+        exponent -= 1j * np.pi * (g1 * b1 * x**2 + g2 * b2 * y**2)
+        exponent -= 2 * np.pi**2 * sigma2 * (g1 * a1**2 + g2 * a2**2)
+        total.append(np.sqrt(g1) * np.sqrt(g2) * np.sum(weight * np.exp(exponent)))
+    return np.array(total)
+
+
+class TestLargeWAndLongBaselines:
+    """Phases of the w term up to 200 rad at the rim, and of the baseline up to 400 rad."""
+
+    radius, inner, inclination, pa = 0.02, 0.015, np.arccos(1 / 3), 0.7
+    q = np.cos(inclination)
+    # pi radius^2 w and pi radius |k|; the last five are close to the limits between the methods
+    rim_phase = np.array(
+        [150.0, -40.0, 200.0, -3.0, 0.5, -20.0, 28.0, 3.9, 0.9, 0.5, 0.95]
+    )
+    kappa = np.array([0.0, 30.0, 150.0, 200.0, 200.0, 3.0, 33.0, 15.5, 8.5, 25.0, 5.0])
+    angle = np.array([0.0, 0.3, 1.2, 2.0, 4.0, 5.5, 3.1, 1.5, 4.8, 3.6, 0.8])
+    k1 = kappa / (np.pi * radius) * np.cos(angle)
+    k2 = kappa / (np.pi * radius) * np.sin(angle)
+    w = rim_phase / (np.pi * radius**2)
+    u = k1 * np.sin(pa) + k2 / q * np.cos(pa)
+    v = k1 * np.cos(pa) - k2 / q * np.sin(pa)
+    face_on = k1, k2, w, q**2 * w
+
+    @pytest.mark.parametrize("fwhm", [0.0, 0.0015, 0.006])
+    def test_disks_match_the_sum_over_their_points(self, fwhm):
+        sigma2 = (fwhm * FWHM_TO_SIGMA) ** 2
+        major, minor = 2 * self.radius, 2 * self.radius * self.q
+        for limb_darkening in (0.0, 1.0, 300.0):
+            points = disk_points(self.radius, limb_darkening / 2 + 1)
+            expected = sum_over_points(points, sigma2, *self.face_on)
+            for ellipse in (
+                dict(major=major, minor=minor, pa=self.pa, fwhm=fwhm),
+                # the same ellipse with its axes exchanged
+                dict(major=minor, minor=major, pa=self.pa + np.pi / 2, fwhm=self.q * fwhm),
+            ):  # fmt: skip
+                response = limb_darkened_disk_uv_response(
+                    self.u, self.v, **ellipse, limb_darkening=limb_darkening, w=self.w
+                )
+                np.testing.assert_allclose(response, expected, rtol=0, atol=1e-11)
+
+        response = annulus_uv_response(
+            self.u, self.v, self.radius, self.inner, self.inclination, self.pa, fwhm, self.w
+        )  # fmt: skip
+        expected = self.radius**2 * sum_over_points(
+            disk_points(self.radius, 1), sigma2, *self.face_on
+        ) - self.inner**2 * sum_over_points(
+            disk_points(self.inner, 1), sigma2, *self.face_on
+        )
+        expected /= self.radius**2 - self.inner**2
+        np.testing.assert_allclose(response, expected, rtol=0, atol=1e-11)
+
+        # the crescent is face-on, and its hole is displaced away from the position angle
+        offset, floor = 0.004, 0.2
+        response = crescent_uv_response(
+            self.k1, self.k2, self.radius, self.inner, offset, self.pa, floor, fwhm, self.w
+        )  # fmt: skip
+        x, y, weight = disk_points(self.inner, 1)
+        hole = x - offset * np.sin(self.pa), y - offset * np.cos(self.pa), weight
+        sky = self.k1, self.k2, self.w, self.w
+        expected = self.radius**2 * sum_over_points(
+            disk_points(self.radius, 1), sigma2, *sky
+        ) - (1 - floor) * self.inner**2 * sum_over_points(hole, sigma2, *sky)
+        expected /= self.radius**2 - (1 - floor) * self.inner**2
+        np.testing.assert_allclose(response, expected, rtol=0, atol=1e-11)
+
+    @pytest.mark.parametrize("fwhm", [0.0, 0.0015, 0.006])
+    def test_rings_match_the_sum_over_their_points(self, fwhm):
+        sigma2 = (fwhm * FWHM_TO_SIGMA) ** 2
+        x, y, weight = disk_points(self.radius, 0)
+        response = gaussian_ring_uv_response(
+            self.u, self.v, self.radius, fwhm, self.inclination, self.pa, self.w
+        )
+        expected = sum_over_points((x, y, weight), sigma2, *self.face_on)
+        np.testing.assert_allclose(response, expected, rtol=0, atol=1e-11)
+
+        beta = [0.2 * np.exp(1j), 0.1]
+        response = m_ring_uv_response(
+            self.u, self.v, self.radius, beta, fwhm, self.inclination, self.pa, self.w
+        )
+        mode = np.exp(1j * (self.pa + np.arctan2(y, x)))
+        weight = weight * (1 + 2 * np.real(beta[0] * mode + beta[1] * mode**2))
+        expected = sum_over_points((x, y, weight), sigma2, *self.face_on)
+        np.testing.assert_allclose(response, expected, rtol=0, atol=1e-11)
+
+    def test_smooth_profiles_match_polar_oracle(self):
+        """``pi |w| r^2`` is 2 to 10 at the scale radius, with ``|k| r`` of 0.4 to 3."""
+        scale, q = 0.006, self.q
+        k = np.array([2.0, 3.0, 0.4]) / scale
+        w = np.array([2.0, -1.0, 10.0]) / (np.pi * scale**2)
+        k1, k2 = k * np.cos(self.angle[1:4]), k * np.sin(self.angle[1:4])
+        u = k1 * np.sin(self.pa) + k2 / q * np.cos(self.pa)
+        v = k1 * np.cos(self.pa) - k2 / q * np.sin(self.pa)
+        np.testing.assert_allclose(
+            exponential_disk_uv_response(
+                u[:2], v[:2], scale, self.inclination, self.pa, w=w[:2]
+            ),
+            polar_oracle(
+                lambda r: np.exp(-r / scale) / (2 * np.pi * scale**2),
+                24 * scale, k1[:2], k2[:2], w[:2], q**2 * w[:2], n_r=1600, n_phi=1400,
+            ),
+            rtol=0, atol=1e-9,
+        )  # fmt: skip
+        index = 1.2
+        norm = 1 / (np.pi * (2 * scale**2) ** 0.4 * gamma(0.4))
+        np.testing.assert_allclose(
+            tapered_power_law_uv_response(
+                u, v, scale, index, self.inclination, self.pa, w=w
+            ),
+            polar_oracle(
+                lambda r: norm * r**-index * np.exp(-0.5 * r**2 / scale**2),
+                7 * scale, k1, k2, w, q**2 * w, n_r=600, n_phi=800, power=2.5,
+            ),
+            rtol=0, atol=1e-10,
+        )  # fmt: skip
+
+    def test_power_law_matches_its_face_on_closed_form(self):
+        """``(1 + i c)^-a 1F1(a; 1; -x / (1 + i c))``, and its asymptotic series for a large ``x``."""
+        scale, index = 0.006, 1.9
+        a = 1 - index / 2
+        k = np.array([300.0, 0.0, 0.0]) / scale
+        c = np.array([0.02, 1e6, 0.7])  # 2 pi w scale^2
+        x = 2 * np.pi**2 * scale**2 * k[0] ** 2
+        expected = (1 + 1j * c) ** -a
+        expected[0] = x**-a / gamma(1 - a) * (1 + a**2 * (1 + 1j * c[0]) / x)
+        w = c / (2 * np.pi * scale**2)
+        response = tapered_power_law_uv_response(k, 0.0, scale, index, w=w)
+        np.testing.assert_allclose(response, expected, rtol=0, atol=1e-11)
+
+    def test_modes_average_to_zero_without_a_baseline(self):
+        w = np.array([0.0, 0.5, 2.0]) / (np.pi * self.radius**2)
+        response = m_ring_uv_response(0.0, 0.0, self.radius, np.full(12, 0.04), w=w)
+        expected = np.exp([0, -0.5j, -2j])
+        np.testing.assert_allclose(response, expected, rtol=0, atol=1e-14)
+
+    def test_thinnest_annulus_and_crescent_match_a_ring(self):
+        """The difference of two disks multiplies their errors by 5e4 at the smallest width."""
+        rng = np.random.default_rng(5)
+        k1, k2 = rng.uniform(0.004, 0.06, (2, 200)) / (np.pi * self.radius)
+        w = rng.uniform(-1.2, 1.2, 200) / (np.pi * self.radius**2)
+        inner, fwhm = self.radius * (1 - 1.01e-5), 1e-4 * self.radius
+        ring = disk_points(np.sqrt((self.radius**2 + inner**2) / 2), 0)
+        expected = sum_over_points(ring, (fwhm * FWHM_TO_SIGMA) ** 2, k1, k2, w, w)
+        for response in (
+            annulus_uv_response(k1, k2, self.radius, inner, fwhm=fwhm, w=w),
+            crescent_uv_response(k1, k2, self.radius, inner, 0.0, fwhm=fwhm, w=w),
+        ):
+            np.testing.assert_allclose(response, expected, rtol=0, atol=5e-10)
+
+    def test_strong_blur_removes_a_baseline_along_the_minor_axis(self):
+        """Nearly edge-on, the w term weakens the blur along the major axis only."""
+        inclination, fwhm = np.deg2rad(89.9), 1000 * self.radius
+        q = np.cos(inclination)
+        u, w = 2000 / (np.pi * self.radius * q), 1 / (np.pi * self.radius**2)
+        shape = dict(fwhm=fwhm, pa=0.0, w=w)
+        for response in (
+            limb_darkened_disk_uv_response(u, 0.0, 2 * self.radius, 2 * self.radius * q, **shape),
+            gaussian_ring_uv_response(u, 0.0, self.radius, inclination=inclination, **shape),
+            m_ring_uv_response(u, 0.0, self.radius, [0.2], inclination=inclination, **shape),
+        ):  # fmt: skip
+            assert response == 0.0
+
+    def test_ring_and_m_ring_agree_for_large_phases(self):
+        """The two methods are independent for a large ``w``: a contour integral and a sum over the azimuth."""
+        rng = np.random.default_rng(11)
+        u, v = rng.uniform(-1000, 1000, (2, 300)) / (np.pi * self.radius)
+        w = 1000 * rng.uniform(-1, 1, 300) ** 3 / (np.pi * self.radius**2)
+        cases = [
+            (u, v, w, fwhm, self.inclination, self.pa) for fwhm in (0.0, 1e-4, 0.1)
+        ]
+        # nearly edge-on, and the shortest baselines of the method for long baselines
+        inclination, angle = np.deg2rad(85), np.array([0.3, 0.4, 0.5])
+        k = (1.5e5 + 21) / (np.pi * self.radius)
+        u, v = k * np.sin(angle) / np.cos(inclination), k * np.cos(angle)
+        cases.append((u, v, 1e5 / (np.pi * self.radius**2), 0.0, inclination, 0.0))
+        for u, v, w, fwhm, inclination, pa in cases:
+            ring = gaussian_ring_uv_response(
+                u, v, self.radius, fwhm, inclination, pa, w=w
+            )
+            m_ring = m_ring_uv_response(
+                u, v, self.radius, [], fwhm, inclination, pa, w=w
+            )
+            np.testing.assert_allclose(ring, m_ring, rtol=0, atol=1e-10)
+            assert np.abs(ring).max() <= 1.0
+
+    def test_a_response_that_cannot_be_calculated_is_refused(self):
+        with pytest.raises(ValueError, match="nodes"):
+            limb_darkened_disk_uv_response(0.0, 0.0, 0.4, 0.4, 0.0, w=1e7)
+        ring = dict(kind="gaussian_ring", radius=0.2, fwhm=0.0, inclination=0.5)
+        ring = normalize_sky_component(
+            dict(ring, name="gap 2", flux=1.0, ra_dec=[0, 0])
+        )
+        with pytest.raises(ValueError, match="gaussian_ring.*gap 2.*nodes.*blur"):
+            component_uv_response(ring, 0.0, 0.0, w=1e7)
+        with pytest.raises(ValueError, match="points"):
+            m_ring_uv_response(1e8, 0.0, 0.2, [0.1], inclination=0.5, w=1e7)
+        with pytest.raises(ValueError, match="inner_radius"):
+            annulus_uv_response(U, V, 0.02, 0.02 * (1 - 1e-6), w=W)
+        with pytest.raises(ValueError, match="inner_radius"):
+            crescent_uv_response(U, V, 0.02, 0.02 * (1 - 1e-6), 0.0, w=W)
+
+
+INCLINED = dict(inclination=0.5, pa=0.3)
+COMPONENTS = (
+    (limb_darkened_disk_uv_response, dict(major=0.02, minor=0.01, pa=0.3, limb_darkening=1.0, fwhm=0.001)),
+    (gaussian_ring_uv_response, dict(radius=0.01, fwhm=0.001, **INCLINED)),
+    (m_ring_uv_response, dict(radius=0.01, beta=0.1, fwhm=0.001, **INCLINED)),
+    (crescent_uv_response, dict(radius=0.02, inner_radius=0.01, offset=0.002, pa=0.3, floor=0.1, fwhm=0.001)),
+    (annulus_uv_response, dict(radius=0.02, inner_radius=0.01, fwhm=0.001, **INCLINED)),
+    (exponential_disk_uv_response, dict(scale_radius=0.01, **INCLINED)),
+    (tapered_power_law_uv_response, dict(cutoff_radius=0.01, index=1.2, **INCLINED)),
+    (shapelet_uv_response, dict(scale=0.01, coefficients=[[1.0, 0.2], [0.3, 0.1]], pa=0.3)),
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_a_shape_that_is_not_finite_is_refused(bad):
+    for response, shape in COMPONENTS:
+        for name in shape:
+            with pytest.raises(ValueError, match=f"{name.split('_')[0]}.*{bad}"):
+                response(U, V, **{**shape, name: bad}, w=W)
+
+
+@pytest.mark.parametrize("w", [(0.0, 0.0), (3000.0, -500.0)])
+def test_responses_have_the_broadcast_shape_for_every_block_size(w, monkeypatch):
+    """A baseline that is not finite gives NaN, and only for itself."""
+    u = np.where(np.arange(8) == 3, np.nan, U)
+    for response, shape in COMPONENTS:
+        expected = np.stack([response(U, V, **shape, w=value) for value in w])
+        expected[:, 3] = np.nan
+        with monkeypatch.context() as small_blocks:
+            small_blocks.setattr(component_series, "BLOCK_SIZE", 5)
+            result = response(u, V, **shape, w=np.reshape(w, (2, 1)))
+        assert result.shape == (2, 8)
+        np.testing.assert_allclose(result, expected, rtol=0, atol=1e-13)
 
 
 class TestSimulatorWiring:
@@ -475,14 +828,14 @@ class TestSimulatorWiring:
             antenna1=np.array([0, 0, 0, 1]),
             antenna2=np.array([1, 2, 3, 2]),
             frequency=frequency,
-            polarization_index=np.array([0]),
+            polarization=["RR"],
             phase_center_ra_dec=phase_center,
             pointing_ra_dec=None,
             beam_model_map=np.zeros(4, dtype=int),
             packed_beam_models=[
                 {"kind": "analytic", "func": "none", "dish_diameter": 25.0, "blockage_diameter": 0.0, "max_rad_1GHz": 1.0}
             ],
-            parallactic_angle=np.zeros(1),
+            zenith_direction=np.broadcast_to([0.0, 0.0, 1.0], (1, 4, 3)),
             mueller_selection=np.array([0, 5, 10, 15]),
             implementation=implementation,
         )  # fmt: skip
@@ -496,7 +849,7 @@ class TestSimulatorWiring:
             ],
             **kwargs,
         )  # fmt: skip
-        n = 121
+        n = 81
         axis = np.linspace(-radius - 4 * fwhm, radius + 4 * fwhm, n)
         l_grid, m_grid = np.meshgrid(axis, axis, indexing="ij")
         cell = axis[1] - axis[0]

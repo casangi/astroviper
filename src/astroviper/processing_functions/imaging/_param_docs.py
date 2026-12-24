@@ -92,8 +92,8 @@ _PRIMARY_BEAM_TELESCOPE_DOC = (
     "The CASA variants, to compare with the ``.pb`` of ``tclean``, are such\n"
     'models: ``airy_disk_model(telescope, func="casa_airy")`` and\n'
     '``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.\n'
-    "Zernike aperture models and Jones images are not supported: they are\n"
-    "not azimuthally symmetric and depend on the parallactic angle."
+    "Aperture (Zernike) models are not supported: they are not azimuthally\n"
+    "symmetric and turn on the sky with the parallactic angle."
 )
 
 _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC = (
@@ -732,7 +732,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the\n"
         "model visibilities are ``sum M exp(+i phase) / n`` over the model pixels\n"
         "and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,\n"
-        "the measurement equation of ``simulate_processing_set``. It uses no\n"
+        "so that a source of flux density ``S`` has the value ``n S``. It uses no\n"
         "kernel and no ``fft_padding``. Its cost is proportional to the samples\n"
         "times the image pixels (30 to 40 s per residual update of 451,500\n"
         "samples, four correlations and 160 x 160 pixels on one core), so give\n"

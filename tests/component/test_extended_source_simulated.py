@@ -14,9 +14,9 @@ exactly: once without noise and once with thermal noise (seed 5; the noise of
 the image, sigma, is 1.27e-4 Jy by the weights).
 
 * ``test_simulated_visibilities``: 300 seeded visibilities without noise are
-  ``sum M exp(+2 pi i (u l + v m)) / n`` of the sky times the beam ``M`` to
+  ``sum M exp(+2 pi i (u l + v m))`` of the sky times the beam ``M`` to
   1e-12 of its flux (measured 6e-15; the opposite sign of the phase is off by
-  0.34, a missing ``1 / n`` by 3.5e-7), ``RR`` equals ``LL`` and w is 0. The
+  0.34, a factor ``1 / n`` by 3.5e-7), ``RR`` equals ``LL`` and w is 0. The
   noise of ``(RR - LL) / 2`` matches the weights to 3 percent (measured 0.998;
   0.991 to 1.010 over eight other seeds), with a mean within four standard
   errors of 0.
@@ -288,6 +288,7 @@ def simulate_input(directory, noise_params):
         frequency_coords=[FREQUENCY],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky_image["SKY"] = (
         ("time", "frequency", "polarization", "l", "m"),
@@ -323,9 +324,8 @@ def simulate_input(directory, noise_params):
             overwrite=True,
         )
     l, m = np.meshgrid(sky_image.l.values, sky_image.m.values, indexing="ij")
-    beam = symmetric_beam_response(
-        pack_beam_models([BEAM_MODEL])[0], l, m, np.float64(FREQUENCY), ipower=2
-    )
+    (model,) = pack_beam_models([BEAM_MODEL], FREQUENCY)
+    beam = symmetric_beam_response(model, l, m, np.float64(FREQUENCY), ipower=2)
     (ms_xdt,) = load_processing_set(result["ps_store"]).values()
     return {
         "ps_store": result["ps_store"],
@@ -751,7 +751,7 @@ def test_simulated_visibilities(noise_free, simulated, request):
     u, v = uvw[time, baseline, :2].T * clean.frequency.values[0] / speed_of_light
     l, m, flux = (noise_free[name].ravel() for name in ("l", "m", "apparent"))
     phase = 2 * np.pi * (np.outer(u, l) + np.outer(v, m))
-    expected = np.exp(1j * phase) @ (flux / np.sqrt(1 - l**2 - m**2))
+    expected = np.exp(1j * phase) @ flux
     error = np.abs(visibility[time, baseline, 0, 0] - expected).max()
 
     (ms_xdt,) = load_processing_set(simulated["ps_store"]).values()

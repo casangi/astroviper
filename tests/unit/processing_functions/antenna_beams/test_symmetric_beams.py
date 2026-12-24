@@ -9,13 +9,16 @@ from astroviper.processing_functions.antenna_beams.airy_disk import (
 )
 from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
-    read_aperture_polynomial_coefficients,
     read_beam_polynomial_coefficients,
 )
 from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     pack_symmetric_beam_model,
     symmetric_beam_image,
     symmetric_beam_response,
+)
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
 )
 
 FREQUENCY = np.array([1.0e11, 1.1e11, 2.3e11])
@@ -82,6 +85,6 @@ def test_image_of_a_beam_polynomial_and_its_dtype():
 
 
 def test_an_aperture_model_is_refused():
-    model = read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
+    model = as_dataset(aperture_model(0), ["RR", "RL", "LR", "LL"])
     with pytest.raises(ValueError, match="not azimuthally symmetric"):
         symmetric_beam_image(model, *_axes(), FREQUENCY)

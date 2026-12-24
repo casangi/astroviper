@@ -237,7 +237,7 @@ def frequencies():
 
 def primary_beam_power(radius, frequency):
     """ALMA 12 m primary-beam power at ``radius`` radians from the axis, as the simulator and the imager compute it."""
-    (model,) = pack_beam_models([airy_disk_model("alma")])
+    (model,) = pack_beam_models([airy_disk_model("alma")], frequency)
     return float(symmetric_beam_response(model, radius, 0.0, frequency, ipower=2))
 
 

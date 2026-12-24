@@ -11,18 +11,6 @@ from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import execution_identity
 
 
-def _slice_time_axis(array, axis: int, time_slice: slice):
-    """Slice ``axis`` of ``array`` with ``time_slice`` unless that axis is a singleton."""
-    if array is None:
-        return None
-    array = np.asarray(array)
-    if array.shape[axis] == 1:
-        return array
-    index = [slice(None)] * array.ndim
-    index[axis] = time_slice
-    return array[tuple(index)]
-
-
 @shares_param_docs
 def simulate_processing_set(
     ms_path: str,
@@ -36,6 +24,8 @@ def simulate_processing_set(
     beam_model_map: np.ndarray,
     beam_params: dict | None = None,
     pointing_ra_dec: np.ndarray | None = None,
+    antenna_receptor_angle: np.ndarray | None = None,
+    azimuth_axis_position: np.ndarray | None = None,
     uvw_params: dict | None = None,
     noise_params: dict | None = None,
     channel_width: float | None = None,
@@ -70,11 +60,11 @@ def simulate_processing_set(
 
     The chunk is defined by ``task_coords`` (GraphVIPER): ``task_coords["time"]``
     and ``task_coords["frequency"]`` carry the coordinate values and the slices
-    into the full axes, which are used to cut the time/frequency dependent
-    inputs (the source fluxes and positions, ``phase_center_ra_dec``,
-    ``pointing_ra_dec``).  The simulated ``VISIBILITY``,
-    ``UVW``, ``WEIGHT`` and ``FLAG`` are region-written into the MSv4 created by the
-    distributed application.
+    into the full axes.  The time/frequency dependent inputs (the source fluxes
+    and positions, ``phase_center_ra_dec``, ``pointing_ra_dec``) are those of the
+    chunk, so that a graph does not hold the whole observation for every task.
+    The simulated ``VISIBILITY``, ``UVW``, ``WEIGHT`` and ``FLAG`` are
+    region-written into the MSv4 created by the distributed application.
 
     Parameters
     ----------
@@ -88,10 +78,11 @@ def simulate_processing_set(
     site_position : np.ndarray, [3], metres
         ITRF geocentric array reference position.
     point_source_flux : np.ndarray, [n_source, n_time | 1, n_frequency | 1, 4], Jy, or None
-        Flux of every point source in the four instrumental correlations
-        (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``); singleton time/frequency axes
-        broadcast.  Real, or complex with conjugate cross hands (``XY = U + iV``,
-        ``YX = U - iV``; ``RL = Q + iU``, ``LR = Q - iU``).
+        Flux density of every point source in the four instrumental correlations
+        (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``) of receptors at position angle 0;
+        singleton time/frequency axes broadcast.  Real, or complex with conjugate
+        cross hands (``XY = U + iV``, ``YX = U - iV``; ``RL = Q + iU``,
+        ``LR = Q - iU``).  Q and U refer to north at the source (IAU).
     point_source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], radians, or None
         Right ascension and declination of the point sources (per time or fixed).
     gaussian_source_flux : np.ndarray, [n_gaussian, n_time | 1, n_frequency | 1, 4], Jy, optional
@@ -140,22 +131,30 @@ def simulate_processing_set(
         shapelet): ``{"kind", "flux", "ra_dec", <shape parameters>}`` as
         described in :mod:`~astroviper.processing_functions.simulation.sky_components`.
     sky_model_image : str, optional
-        A sky image added to the components: an XRADIO image (the path of a
-        FITS, CASA or Zarr image for the distributed application and the node
-        task, the opened dataset for the processing function) with ``SKY`` in Jy
-        per pixel, Stokes ``I`` (or the two Stokes planes of the parallel hands,
-        or ``I, Q, U, V``) and ``l, m`` about the phase centre. Every channel
-        takes the image channel nearest in frequency. It is seen through the
-        power beam of the one beam model of every antenna, which must point at
-        the phase centre (``pointing_ra_dec`` None). It is not part of the sky
-        image written with ``sky_image_params``.
+        A sky image added to the components and seen through the same beams: an
+        XRADIO image (the path of a FITS, CASA or Zarr image for the distributed
+        application and the node task, the opened dataset for the processing
+        function) with ``SKY``, the flux density of each pixel in Jy/pixel, in
+        one time plane and in Stokes planes; a Stokes plane that it does not have
+        is zero. Q and U refer to north at each pixel. ``l, m`` are SIN projected
+        about the reference direction of the image, in the frame that the image
+        names, or about the phase centre if the image has no reference direction.
+        Every channel takes the image channel in which it lies, and an image
+        of one channel holds for all. The image is not part of the sky image
+        written with ``sky_image_params``.
     sky_model_image_predict : dict, optional
         How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),
         the exact direct Fourier transform over the non-zero pixels, the w term
         included unless ``uvw_params["w_term"]`` is False; or
         ``{"predict": "gridded", "gridding_kernel_params": ...,
         "fft_padding": 1.2}``, FFT and degridding with an anti-aliasing kernel,
-        which has no w term and so needs ``uvw_params["w_term"]`` False.
+        which has no w term and so needs ``uvw_params["w_term"]`` False. It also
+        needs one symmetric beam model for all antennas, pointing at the centre of
+        the image, the phase centre; every Mueller element that is not zero; and an
+        image in the frame of the simulation with equal steps, ``l = m = 0`` at
+        pixel ``n // 2``, more pixels than the gridding kernel has cells, and cells
+        that are small enough for the longest baseline. ``fft_padding`` must be at
+        least 1.05.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
@@ -166,20 +165,40 @@ def simulate_processing_set(
     phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
         Phase centre of the array per time (time-varying for mosaics) or fixed.
     beam_models : list
-        Antenna beam models: analytic dicts, aperture (Zernike) coefficient
-        datasets, beam polynomial datasets or Jones image datasets
-        (see ``astroviper.processing_functions.antenna_beams.beam_models``).
+        Antenna beam models
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`):
+        analytic dicts, beam polynomial datasets and aperture (Zernike) models,
+        which have a full Jones matrix.  The distributed application and the node
+        task also take an aperture model as its path: ``<name>.arm.zarr`` for the
+        default model of a store, or ``<name>.arm.zarr/<model>``.  A model may
+        describe only one type of antenna (its attribute ``antenna_type``): give
+        every antenna its own with ``beam_model_map``.  A model is evaluated at the
+        channel frequencies as they are; outside its frequencies
+        or elevations an aperture model is taken at the nearest end, and the
+        distributed application warns of it.  The beam of an extended component is
+        that at its centre.
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``beam_models`` for each antenna.
     beam_params : dict, optional
-        Beam evaluation parameters: ``mueller_selection`` (row-major indices of the
-        4x4 Mueller elements to apply, default ``[0, 5, 10, 15]``), ``pa_radius``
-        (rad; parallactic-angle spacing of the Zernike beam images, default 0.2),
-        ``image_size`` (Zernike beam image size, default ``[1000, 1000]``),
-        ``fov_scaling`` (beam image extent in units of the beam cut radius,
-        default 4) and ``zernike_freq_interp`` (default ``"nearest"``).
+        Beam evaluation parameters: ``mueller_selection``, the row-major indices of
+        the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16), and ``frequency_interpolation``, how an
+        aperture model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``.
     pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], radians, optional
-        Antenna pointing directions; ``None`` points every antenna at the phase centre.
+        Direction of the beam centre of every antenna (per time or fixed);
+        ``None`` points every antenna at the phase centre.
+    antenna_receptor_angle : np.ndarray, [n_antenna], radians, optional
+        Angle of receptor X, or of the reference direction of the receptors R and
+        L, on every antenna: from the direction of increasing elevation towards
+        decreasing azimuth, the sense in which the position angle increases.
+        ``None``: 0.  An aperture model belongs to receptors at one angle (see its
+        ``provenance``), which must be given here.
+    azimuth_axis_position : np.ndarray, [n_antenna, 3], metres, optional
+        ITRF geocentric position whose vertical is the azimuth axis of each
+        antenna, for its parallactic angle and elevation (see
+        :func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.azimuth_axis_positions`).
+        ``None``: the position of the antenna, which stands on its own horizon.
     uvw_params : dict, optional
         ``auto_correlations`` (bool, default False) and ``w_term`` (bool,
         default True; ``False`` zeroes the ``w`` coordinate before the
@@ -285,6 +304,9 @@ def simulate_processing_set(
     from astroviper.processing_functions.simulation.simulate_processing_set import (
         simulate_processing_set as simulate_processing_set_pf,
     )
+    from astroviper.utils.io.antenna_response_model import (
+        load_antenna_response_model,
+    )
     from astroviper.utils.io.measurement_set_v4 import (
         write_visibility_chunk_to_disk,
     )
@@ -295,35 +317,15 @@ def simulate_processing_set(
     time_slice = task_coords["time"]["slice"]
     frequency_slice = task_coords["frequency"]["slice"]
 
-    flux_chunk = _slice_time_axis(point_source_flux, 1, time_slice)
-    flux_chunk = _slice_time_axis(flux_chunk, 2, frequency_slice)
-    source_chunk = _slice_time_axis(point_source_ra_dec, 0, time_slice)
-    gaussian_flux_chunk = _slice_time_axis(gaussian_source_flux, 1, time_slice)
-    gaussian_flux_chunk = _slice_time_axis(gaussian_flux_chunk, 2, frequency_slice)
-    gaussian_source_chunk = _slice_time_axis(gaussian_source_ra_dec, 0, time_slice)
-    disk_flux_chunk = _slice_time_axis(disk_source_flux, 1, time_slice)
-    disk_flux_chunk = _slice_time_axis(disk_flux_chunk, 2, frequency_slice)
-    disk_source_chunk = _slice_time_axis(disk_source_ra_dec, 0, time_slice)
-    ring_flux_chunk = _slice_time_axis(gaussian_ring_source_flux, 1, time_slice)
-    ring_flux_chunk = _slice_time_axis(ring_flux_chunk, 2, frequency_slice)
-    ring_source_chunk = _slice_time_axis(gaussian_ring_source_ra_dec, 0, time_slice)
-    components_chunk = None
-    if sky_components:
-        from astroviper.processing_functions.simulation.sky_components import (
-            normalize_sky_components,
-            slice_sky_components,
-        )
-
-        components_chunk = slice_sky_components(
-            normalize_sky_components(sky_components), time_slice, frequency_slice
-        )
     model_image = None
     if sky_model_image is not None:
         from astroviper.node_tasks.load_data import load_image
 
         model_image = load_image(io_engine, sky_model_image).load()
-    phase_center_chunk = _slice_time_axis(phase_center_ra_dec, 0, time_slice)
-    pointing_chunk = _slice_time_axis(pointing_ra_dec, 0, time_slice)
+    beam_models = [
+        load_antenna_response_model(model) if isinstance(model, str) else model
+        for model in beam_models
+    ]
 
     logger.debug(
         f"simulate_processing_set task {task_id}: {len(time_chunk)} times x "
@@ -335,13 +337,15 @@ def simulate_processing_set(
         polarization,
         antenna_position,
         site_position,
-        flux_chunk,
-        source_chunk,
-        phase_center_chunk,
+        point_source_flux,
+        point_source_ra_dec,
+        phase_center_ra_dec,
         beam_models,
         beam_model_map,
         beam_params=beam_params,
-        pointing_ra_dec=pointing_chunk,
+        pointing_ra_dec=pointing_ra_dec,
+        antenna_receptor_angle=antenna_receptor_angle,
+        azimuth_axis_position=azimuth_axis_position,
         uvw_params=uvw_params,
         noise_params=noise_params,
         channel_width=channel_width,
@@ -352,17 +356,17 @@ def simulate_processing_set(
         implementation=implementation,
         time_index_offset=time_slice.start or 0,
         frequency_index_offset=frequency_slice.start or 0,
-        gaussian_source_flux=gaussian_flux_chunk,
-        gaussian_source_ra_dec=gaussian_source_chunk,
+        gaussian_source_flux=gaussian_source_flux,
+        gaussian_source_ra_dec=gaussian_source_ra_dec,
         gaussian_source_shape=gaussian_source_shape,
-        disk_source_flux=disk_flux_chunk,
-        disk_source_ra_dec=disk_source_chunk,
+        disk_source_flux=disk_source_flux,
+        disk_source_ra_dec=disk_source_ra_dec,
         disk_source_shape=disk_source_shape,
         disk_source_limb_darkening=disk_source_limb_darkening,
-        gaussian_ring_source_flux=ring_flux_chunk,
-        gaussian_ring_source_ra_dec=ring_source_chunk,
+        gaussian_ring_source_flux=gaussian_ring_source_flux,
+        gaussian_ring_source_ra_dec=gaussian_ring_source_ra_dec,
         gaussian_ring_source_shape=gaussian_ring_source_shape,
-        sky_components=components_chunk,
+        sky_components=sky_components,
         sky_model_image=model_image,
         sky_model_image_predict=sky_model_image_predict,
         fft_backend=fft_backend,

@@ -29,6 +29,7 @@
         "beam_params": { "type": ["dict"], "nullable": true },
         "field_name": { "type": ["list", "str", "ndarray"], "nullable": true },
         "pointing_ra_dec": { "type": ["ndarray", "list"], "nullable": true },
+        "parallactic_angle_site": { "type": ["str"], "allowed": ["antenna", "array"], "nullable": true },
         "uvw_params": { "type": ["dict"], "nullable": true },
         "noise_params": { "type": ["dict"], "nullable": true },
         "direction_frame": { "type": ["str"], "allowed": ["icrs", "fk5"] },

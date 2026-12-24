@@ -926,6 +926,7 @@ def test_a_driver_runs_the_selection_through_its_default(tmp_path):
         frequency_coords=[3.2e9],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky = np.zeros((1, 1, 1, 64, 64))
     sky[0, 0, 0, 40, 20] = 2.0  # one point: its DFT prediction is the kernel call

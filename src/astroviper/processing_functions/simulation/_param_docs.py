@@ -20,15 +20,17 @@ SIMULATION_PARAM_DOCS = {
         "described in :mod:`~astroviper.processing_functions.simulation.sky_components`."
     ),
     "sky_model_image": (
-        "A sky image added to the components: an XRADIO image (the path of a\n"
-        "FITS, CASA or Zarr image for the distributed application and the node\n"
-        "task, the opened dataset for the processing function) with ``SKY`` in Jy\n"
-        "per pixel, Stokes ``I`` (or the two Stokes planes of the parallel hands,\n"
-        "or ``I, Q, U, V``) and ``l, m`` about the phase centre. Every channel\n"
-        "takes the image channel nearest in frequency. It is seen through the\n"
-        "power beam of the one beam model of every antenna, which must point at\n"
-        "the phase centre (``pointing_ra_dec`` None). It is not part of the sky\n"
-        "image written with ``sky_image_params``."
+        "A sky image added to the components and seen through the same beams: an\n"
+        "XRADIO image (the path of a FITS, CASA or Zarr image for the distributed\n"
+        "application and the node task, the opened dataset for the processing\n"
+        "function) with ``SKY``, the flux density of each pixel in Jy/pixel, in\n"
+        "one time plane and in Stokes planes; a Stokes plane that it does not have\n"
+        "is zero. Q and U refer to north at each pixel. ``l, m`` are SIN projected\n"
+        "about the reference direction of the image, in the frame that the image\n"
+        "names, or about the phase centre if the image has no reference direction.\n"
+        "Every channel takes the image channel in which it lies, and an image\n"
+        "of one channel holds for all. The image is not part of the sky image\n"
+        "written with ``sky_image_params``."
     ),
     "sky_model_image_predict": (
         'How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),\n'
@@ -36,13 +38,20 @@ SIMULATION_PARAM_DOCS = {
         'included unless ``uvw_params["w_term"]`` is False; or\n'
         '``{"predict": "gridded", "gridding_kernel_params": ...,\n'
         '"fft_padding": 1.2}``, FFT and degridding with an anti-aliasing kernel,\n'
-        'which has no w term and so needs ``uvw_params["w_term"]`` False.'
+        'which has no w term and so needs ``uvw_params["w_term"]`` False. It also\n'
+        "needs one symmetric beam model for all antennas, pointing at the centre of\n"
+        "the image, the phase centre; every Mueller element that is not zero; and an\n"
+        "image in the frame of the simulation with equal steps, ``l = m = 0`` at\n"
+        "pixel ``n // 2``, more pixels than the gridding kernel has cells, and cells\n"
+        "that are small enough for the longest baseline. ``fft_padding`` must be at\n"
+        "least 1.05."
     ),
     "point_source_flux": (
-        "Flux of every point source in the four instrumental correlations\n"
-        "(``RR, RL, LR, LL`` or ``XX, XY, YX, YY``); singleton time/frequency axes\n"
-        "broadcast.  Real, or complex with conjugate cross hands (``XY = U + iV``,\n"
-        "``YX = U - iV``; ``RL = Q + iU``, ``LR = Q - iU``)."
+        "Flux density of every point source in the four instrumental correlations\n"
+        "(``RR, RL, LR, LL`` or ``XX, XY, YX, YY``) of receptors at position angle 0;\n"
+        "singleton time/frequency axes broadcast.  Real, or complex with conjugate\n"
+        "cross hands (``XY = U + iV``, ``YX = U - iV``; ``RL = Q + iU``,\n"
+        "``LR = Q - iU``).  Q and U refer to north at the source (IAU)."
     ),
     "point_source_ra_dec": (
         "Right ascension and declination of the point sources (per time or fixed)."
@@ -107,21 +116,43 @@ SIMULATION_PARAM_DOCS = {
         "Phase centre of the array per time (time-varying for mosaics) or fixed."
     ),
     "beam_models": (
-        "Antenna beam models: analytic dicts, aperture (Zernike) coefficient\n"
-        "datasets, beam polynomial datasets or Jones image datasets\n"
-        "(see ``astroviper.processing_functions.antenna_beams.beam_models``)."
+        "Antenna beam models\n"
+        "(:mod:`~astroviper.processing_functions.antenna_beams.beam_models`):\n"
+        "analytic dicts, beam polynomial datasets and aperture (Zernike) models,\n"
+        "which have a full Jones matrix.  The distributed application and the node\n"
+        "task also take an aperture model as its path: ``<name>.arm.zarr`` for the\n"
+        "default model of a store, or ``<name>.arm.zarr/<model>``.  A model may\n"
+        "describe only one type of antenna (its attribute ``antenna_type``): give\n"
+        "every antenna its own with ``beam_model_map``.  A model is evaluated at the\n"
+        "channel frequencies as they are; outside its frequencies\n"
+        "or elevations an aperture model is taken at the nearest end, and the\n"
+        "distributed application warns of it.  The beam of an extended component is\n"
+        "that at its centre."
     ),
     "beam_model_map": "Index into ``beam_models`` for each antenna.",
     "beam_params": (
-        "Beam evaluation parameters: ``mueller_selection`` (row-major indices of the\n"
-        "4x4 Mueller elements to apply, default ``[0, 5, 10, 15]``), ``pa_radius``\n"
-        "(rad; parallactic-angle spacing of the Zernike beam images, default 0.2),\n"
-        "``image_size`` (Zernike beam image size, default ``[1000, 1000]``),\n"
-        "``fov_scaling`` (beam image extent in units of the beam cut radius,\n"
-        'default 4) and ``zernike_freq_interp`` (default ``"nearest"``).'
+        "Beam evaluation parameters: ``mueller_selection``, the row-major indices of\n"
+        "the elements of the 4x4 Mueller matrix of a baseline to apply, the others\n"
+        "being zero (default all 16), and ``frequency_interpolation``, how an\n"
+        'aperture model is taken between its frequencies: ``"linear"`` (default) or\n'
+        '``"nearest"``.'
     ),
     "pointing_ra_dec": (
-        "Antenna pointing directions; ``None`` points every antenna at the phase centre."
+        "Direction of the beam centre of every antenna (per time or fixed);\n"
+        "``None`` points every antenna at the phase centre."
+    ),
+    "antenna_receptor_angle": (
+        "Angle of receptor X, or of the reference direction of the receptors R and\n"
+        "L, on every antenna: from the direction of increasing elevation towards\n"
+        "decreasing azimuth, the sense in which the position angle increases.\n"
+        "``None``: 0.  An aperture model belongs to receptors at one angle (see its\n"
+        "``provenance``), which must be given here."
+    ),
+    "azimuth_axis_position": (
+        "ITRF geocentric position whose vertical is the azimuth axis of each\n"
+        "antenna, for its parallactic angle and elevation (see\n"
+        ":func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.azimuth_axis_positions`).\n"
+        "``None``: the position of the antenna, which stands on its own horizon."
     ),
     "uvw_params": (
         "``auto_correlations`` (bool, default False) and ``w_term`` (bool,\n"

@@ -374,7 +374,7 @@ DIVERGENCE_GROWTH = 10.0
 
 def primary_beam_power(l, m):
     """Primary beam power at ``l, m``, as the simulator and the cube compute it."""
-    (model,) = pack_beam_models([airy_disk_model(TELESCOPE)])
+    (model,) = pack_beam_models([airy_disk_model(TELESCOPE)], FREQUENCY)
     return np.asarray(
         symmetric_beam_response(
             model, np.asarray(l), np.asarray(m), FREQUENCY, ipower=2
@@ -385,6 +385,11 @@ def primary_beam_power(l, m):
 
 def build_sky():
     """The sources on their pixel centres: components for the simulator and the truth.
+
+    The truth is the image of the direct Fourier transform: a source of the flux
+    density S has S times ``n = sqrt(1 - l**2 - m**2)`` in its pixel, and Q and U
+    refer to north at the phase centre, carried to the source along the great
+    circle. The components have S, and Q and U relative to north at the source.
 
     Returns a dict with the simulator components, the pixels ``[n_source, 2]``,
     the Stokes fluxes ``[n_source, 4]`` (I, Q, U, V), the primary beam at the
@@ -408,8 +413,14 @@ def build_sky():
     lm = np.stack([grid.l.values[pixels[:, 0]], grid.m.values[pixels[:, 1]]], axis=-1)
     ra_dec = inverse_sin_project(PHASE_CENTER, lm)
     primary_beam = primary_beam_power(lm[:, 0], lm[:, 1])
+    # north at the source is turned by d_ra sin(dec), to the third order of the offset
+    mean_dec = (ra_dec[:, 1] + PHASE_CENTER[1]) / 2
+    turn = (ra_dec[:, 0] - PHASE_CENTER[0]) * np.sin(mean_dec)
+    linear = (stokes[:, 1] + 1j * stokes[:, 2]) * np.exp(2j * turn)
+    flux_density = np.stack([stokes[:, 0], linear.real, linear.imag, stokes[:, 3]], -1)
+    flux_density /= np.sqrt(1.0 - np.sum(lm**2, axis=-1, keepdims=True))
     components = []
-    for s, (i, q, u, v) in enumerate(stokes):
+    for s, (i, q, u, v) in enumerate(flux_density):
         # linear feeds: XX = I + Q, XY = U + iV, YX = U - iV, YY = I - Q
         flux = np.array([[i + q, u + 1j * v, u - 1j * v, i - q]])
         components.append(

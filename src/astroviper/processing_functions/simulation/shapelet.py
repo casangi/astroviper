@@ -14,23 +14,18 @@ generic "arbitrary compact morphology" component: a few coefficients describe
 lopsided, boxy or multi-lobed sources that no other analytic component fits,
 and image fits with shapelet codes can be imported directly.
 
-The Hermite functions are eigenfunctions of the Fourier transform,
+The phase of the w term is a product of one factor per axis too, so the
+response is the same sum with the integrals
 
-    int H_n(x/beta) e^{-x^2/2 beta^2} e^{2 pi i u x} dx
-        = sqrt(2 pi) beta i^n H_n(2 pi u beta) e^{-2 pi^2 u^2 beta^2},
+    F_n(k) = int phi_n(x; beta) exp(2 pi i k x - i pi w x^2) dx
 
-so the tangent-plane response is again a shapelet series.  The w term
-multiplies the Gaussian by ``exp(-i pi w x^2)``, turning its width into the
-complex ``beta_c^2 = beta^2 g``, ``g = 1 / (1 + 2 pi i w beta^2)``, while the
-polynomial keeps the real scale; the Hermite multiplication theorem
+in the place of ``phi_n``.  ``F_0`` is the response of a Gaussian.  The integral
+of the derivative of the integrand is zero, and ``x phi_n`` and ``phi_n'`` are
+combinations of ``phi_(n-1)`` and ``phi_(n+1)``.  This gives the recurrence
 
-    H_n(lambda t) = sum_k n! / (k! (n - 2k)!) (lambda^2 - 1)^k lambda^(n-2k) H_{n-2k}(t),
-    lambda = beta_c / beta = sqrt(g),
+    sqrt(n + 1) F_(n+1) = 2 pi i beta k sqrt(2) g F_n + (2 g - 1) sqrt(n) F_(n-1)
 
-re-expands the polynomial at the complex scale, after which each term
-transforms exactly (analytic continuation of the identity above to complex
-``beta_c`` with ``Re(1/beta_c^2) > 0``).  The w term is therefore exact and
-finite for shapelets: ``floor(n/2) + 1`` terms per order.
+with ``g = 1 / (1 + 2 pi i w beta^2)``.  The w term is therefore exact.
 """
 
 from __future__ import annotations
@@ -40,6 +35,7 @@ import numpy as np
 from astroviper.processing_functions.simulation.component_series import (
     deprojected_baseline,
     deprojected_sky,
+    evaluate_in_blocks,
     gaussian_width_factor,
 )
 
@@ -50,9 +46,10 @@ def _check_shapelet(scale, coefficients):
     scale = np.atleast_1d(np.asarray(scale, dtype=np.float64)).ravel()
     if scale.size == 1:
         scale = np.repeat(scale, 2)
-    if scale.size != 2 or np.any(scale <= 0):
+    if scale.size != 2 or not np.all((scale > 0.0) & (scale < np.inf)):
         raise ValueError(
-            f"shapelet scale must be a positive width or a pair [beta_1, beta_2]; got {scale}."
+            "shapelet scale must be a finite positive width or a pair [beta_1, beta_2]; "
+            f"got {scale}."
         )
     coefficients = np.atleast_2d(np.asarray(coefficients, dtype=np.float64))
     if (
@@ -61,7 +58,8 @@ def _check_shapelet(scale, coefficients):
         or not np.all(np.isfinite(coefficients))
     ):
         raise ValueError(
-            "shapelet coefficients must be a finite 2-D array [n_1 + 1, n_2 + 1]."
+            "shapelet coefficients must be a finite 2-D array [n_1 + 1, n_2 + 1]; "
+            f"got {coefficients}."
         )
     if max(coefficients.shape) - 1 > MAX_ORDER:
         raise ValueError(f"shapelet orders above {MAX_ORDER} are not supported.")
@@ -69,43 +67,23 @@ def _check_shapelet(scale, coefficients):
 
 
 def _hermite_transform_1d(k, w, beta, n_max):
-    """``F_n(k) = int phi_n(x) e^{-i pi w x^2} e^{2 pi i k x} dx`` for ``n = 0 .. n_max``.
+    """``F_n(k)`` of the module docstring for ``n = 0 .. n_max``: complex array ``[n_max + 1, *k.shape]``.
 
-    Returns an array ``[n_max + 1, *k.shape]`` (complex).  ``w`` broadcastable
-    with ``k``.
+    ``|F_n(k)| = sqrt(2 pi beta |g|) |phi_n(2 pi beta |g| k; 1)|``: the size of
+    ``F_n`` is that of a Hermite function of a real number.  So the recurrence is
+    stable upwards for every ``k`` and ``w``, as it is for these functions.  For
+    ``pi beta^2 |w|`` and ``2 pi beta |k|`` up to 1000 the error of the response
+    of each ``phi_n`` is below 1e-12.
     """
-    from math import factorial
-
-    k = np.asarray(k, dtype=np.float64)
-    w = np.asarray(w, dtype=np.float64)
-    shape = np.broadcast(k, w).shape
-    k = np.broadcast_to(k, shape)
-    w = np.broadcast_to(w, shape)
-    g = gaussian_width_factor(w, beta**2)  # complex, [shape]
-    beta_c = beta * np.sqrt(g)
-    lam = np.sqrt(g)  # beta_c / beta
-    arg = 2.0 * np.pi * k * beta_c  # complex Hermite argument
-    envelope = np.sqrt(2.0 * np.pi) * beta_c * np.exp(-0.5 * arg**2)
-    # H_j(arg) for all needed orders, by the three-term recurrence
-    hermite = np.empty((n_max + 1,) + shape, dtype=np.complex128)
-    hermite[0] = 1.0
-    if n_max >= 1:
-        hermite[1] = 2.0 * arg
-    for j in range(2, n_max + 1):
-        hermite[j] = 2.0 * arg * hermite[j - 1] - 2.0 * (j - 1) * hermite[j - 2]
-    out = np.empty((n_max + 1,) + shape, dtype=np.complex128)
-    lam2m1 = lam**2 - 1.0
-    for n in range(n_max + 1):
-        norm = 1.0 / np.sqrt(2.0**n * factorial(n) * np.sqrt(np.pi) * beta)
-        total = np.zeros(shape, dtype=np.complex128)
-        for kk in range(n // 2 + 1):
-            order = n - 2 * kk
-            coefficient = factorial(n) / (factorial(kk) * factorial(order))
-            total += (
-                coefficient * lam2m1**kk * lam**order * (1j**order) * hermite[order]
-            )
-        out[n] = norm * envelope * total
-    return out
+    g = gaussian_width_factor(w, beta**2)
+    y = 2.0 * np.pi * beta * k
+    first, second = 1j * np.sqrt(2.0) * g * y, 2.0 * g - 1.0
+    transforms = np.zeros((n_max + 1, *k.shape), dtype=np.complex128)
+    transforms[0] = np.pi**0.25 * np.sqrt(2.0 * beta * g) * np.exp(-0.5 * g * y**2)
+    for n in range(n_max):  # for n = 0 the last row, F_(-1), is still zero
+        total = first * transforms[n] + np.sqrt(n) * second * transforms[n - 1]
+        transforms[n + 1] = total / np.sqrt(n + 1.0)
+    return transforms
 
 
 def shapelet_uv_response(u, v, scale, coefficients, pa=0.0, w=0.0) -> np.ndarray:
@@ -129,15 +107,16 @@ def shapelet_uv_response(u, v, scale, coefficients, pa=0.0, w=0.0) -> np.ndarray
     numpy.ndarray of complex, broadcast shape of ``u``, ``v`` and ``w``.
     """
     scale, coefficients = _check_shapelet(scale, coefficients)
-    w = np.asarray(w, dtype=np.float64)
-    k1, k2 = deprojected_baseline(u, v, pa, 1.0)
-    shape = np.broadcast(k1, k2, w).shape
-    n1, n2 = coefficients.shape
-    f1 = _hermite_transform_1d(np.broadcast_to(k1, shape), w, scale[0], n1 - 1)
-    f2 = _hermite_transform_1d(np.broadcast_to(k2, shape), w, scale[1], n2 - 1)
-    raw = np.einsum("ij,i...,j...->...", coefficients, f1, f2)
-    flux = _raw_flux(scale, coefficients)
-    return raw / flux
+    weights = coefficients / _raw_flux(scale, coefficients)
+    n_1, n_2 = weights.shape
+
+    def response(u, v, w):
+        k1, k2 = deprojected_baseline(u, v, pa, 1.0)
+        f1 = _hermite_transform_1d(k1, w, scale[0], n_1 - 1)
+        f2 = _hermite_transform_1d(k2, w, scale[1], n_2 - 1)
+        return np.sum((weights.T @ f1) * f2, axis=0)
+
+    return evaluate_in_blocks(response, u, v, w, n_node=max(n_1, n_2))
 
 
 def _raw_flux(scale, coefficients):
@@ -145,8 +124,10 @@ def _raw_flux(scale, coefficients):
     zero = np.zeros(())
     f1 = _hermite_transform_1d(zero, zero, scale[0], coefficients.shape[0] - 1)
     f2 = _hermite_transform_1d(zero, zero, scale[1], coefficients.shape[1] - 1)
-    flux = complex(np.einsum("ij,i,j->", coefficients, f1, f2)).real
-    if abs(flux) < 1e-300:
+    fluxes = coefficients * np.outer(f1, f2).real
+    flux = np.sum(fluxes)
+    # below this limit the rounding errors of the sum are more than 1e-9 of the flux
+    if abs(flux) <= 1e-7 * np.sum(np.abs(fluxes)):
         raise ValueError(
             "shapelet coefficients integrate to zero flux; the component cannot be normalised."
         )
