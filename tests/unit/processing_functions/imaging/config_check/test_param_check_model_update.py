@@ -73,14 +73,14 @@ def test_fitting_and_direct_helper_controls(options):
         ({"cycle_control_params": {"mask_threshold": 1.1}}, "mask_threshold"),
         (
             {"deconvolver": "hogbom", "cycle_control_params": {"scales": [0.0]}},
-            "scales.*mtmfs",
+            "hogbom.*scales",
         ),
         (
             {
                 "deconvolver": "hogbom",
                 "cycle_control_params": {"small_scale_bias": 0.5},
             },
-            "MT-MFS controls",
+            "hogbom.*small_scale_bias",
         ),
         (
             {
@@ -274,7 +274,7 @@ def test_corrupt_native_hessian_results_fail_without_changing_products(
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_model_products,
     )
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
     from tests.utils.continuum_images import make_runaway_taylor_image
 
     image = make_runaway_taylor_image()

@@ -23,7 +23,7 @@ from astroviper.processing_functions.imaging.find_continuum import (
 from astroviper.processing_functions.imaging.find_continuum import (
     find_continuum_cube_reductions as reduce_chunk,
 )
-from astroviper.utils.io import write_zarr_image_store
+from astroviper.utils.io.image_store import write_zarr_image_store
 from tests.unit.processing_functions.imaging.find_continuum_test_utils import (
     make_find_continuum_image_xds,
 )

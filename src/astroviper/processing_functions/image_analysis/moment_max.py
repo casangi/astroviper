@@ -2,9 +2,6 @@ import xarray as xr
 
 
 def moment_max(input_data, input_parms):
-    # print(len(input_data),input_data[0].dims,input_data[1].dims)
-    # print(input_data)
-    # print('********')
 
     for i, img_xds in enumerate(input_data):
         input_data[i] = img_xds.max(dim="frequency", keepdims=True)

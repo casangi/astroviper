@@ -5,8 +5,7 @@ from __future__ import annotations
 import os
 
 import numpy as np
-
-SPEED_OF_LIGHT = 299792458.0  # m / s
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 # The node task timing columns of the task stream.
 SIMULATION_TASK_STREAM_COLUMNS = {
@@ -36,6 +35,11 @@ MAX_COMPONENT_ROWS = 50
 
 _ARCSEC = 180.0 / np.pi * 3600.0
 
+_PARALLACTIC_ANGLE_TEXTS = {
+    "antenna": "of each antenna, from the vertical there",
+    "array": "one for all antennas, from the vertical at the reference position of the array",
+}
+
 
 def simulate_processing_set_report(
     return_dict,
@@ -48,6 +52,7 @@ def simulate_processing_set_report(
     compute_backend="dask",
     mpi_cluster_setup=None,
     thread_info=None,
+    fft_backend="scipy",
     *,
     kernels: str | dict | None = None,
     parameters=None,
@@ -58,12 +63,12 @@ def simulate_processing_set_report(
     """Make the report of a ``simulate_processing_set`` run.
 
     The run section gives the parameters of the call
-    (:func:`~astroviper.utils.report.add_parameters_section`, with the w
+    (:func:`~astroviper.distributed_applications.reports.report.add_parameters_section`, with the w
     term, the beam models, the direction frame, the array and the time and
     frequency setup worked out from them) and the kernels that ran
-    (:func:`~astroviper.utils.report.add_kernels_section`). The processing
+    (:func:`~astroviper.distributed_applications.reports.report.add_kernels_section`). The processing
     section is the one of every distributed application
-    (:func:`~astroviper.utils.report.add_processing_section`). The results
+    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`). The results
     section, worked out from the MSv4 written (``return_dict["ms_name"]``)
     and the sky components:
 
@@ -86,7 +91,7 @@ def simulate_processing_set_report(
     - a table of the sky components (Stokes I flux at the centre channel,
       position and offset from the phase centre), the image of their sum at
       the centre channel and their total flux per channel, per Stokes plane
-      (no imaging).
+      (no imaging), all at the ``time_index`` of ``sky_image_params``.
 
     It ends with the time the report took.
 
@@ -112,7 +117,8 @@ def simulate_processing_set_report(
     sky_image_params : dict, optional
         The ``sky_image_params`` of the simulation: their ``image_size``,
         ``cell_size`` and ``phase_direction`` give the grid of the point spread
-        function and of the image of the components.
+        function and of the image of the components, and their ``time_index`` the
+        time of the components (default: the first).
     processing_function_threads : int, optional
         Passed to ``point_spread_function_cube_single_field``.
     compute_backend : str, optional
@@ -120,6 +126,8 @@ def simulate_processing_set_report(
     mpi_cluster_setup : dict, optional
         Passed to ``point_spread_function_cube_single_field``.
     thread_info : dict, optional
+        Passed to ``point_spread_function_cube_single_field``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         Passed to ``point_spread_function_cube_single_field``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
@@ -150,11 +158,7 @@ def simulate_processing_set_report(
 
     from xradio.measurement_set import open_processing_set
 
-    from astroviper.distributed_applications.simulation.simulate_processing_set import (
-        DISTRIBUTED_APPLICATION_TIMING_PHASES,
-    )
-    from astroviper.utils.data_tree import release_data_tree
-    from astroviper.utils.report import (
+    from astroviper.distributed_applications.reports.report import (
         Report,
         add_kernels_section,
         add_parameters_section,
@@ -163,6 +167,10 @@ def simulate_processing_set_report(
         report_files_directory,
         report_path,
     )
+    from astroviper.distributed_applications.simulation.simulate_processing_set import (
+        DISTRIBUTED_APPLICATION_TIMING_PHASES,
+    )
+    from astroviper.utils.data_tree import release_data_tree
 
     path = report_path(ps_store, report)
     files_directory = report_files_directory(ps_store)
@@ -224,6 +232,7 @@ def simulate_processing_set_report(
                 compute_backend,
                 mpi_cluster_setup,
                 thread_info,
+                fft_backend,
                 kernels=kernels,
             )
         _add_sky_components(
@@ -233,6 +242,7 @@ def simulate_processing_set_report(
             stokes or ["I"],
             sky_components,
             return_dict.get("sky_image_store"),
+            (sky_image_params or {}).get("time_index", 0),
         )
         sky_model_image = (parameters or {}).get("sky_model_image")
         if sky_model_image is not None:
@@ -254,8 +264,8 @@ def simulate_processing_set_report(
 
 
 def _derived_parameters(parameters, observation, uvw_params):
-    """The w term, the beam models, the direction frame, the array and the
-    time and frequency setup of the run."""
+    """The w term, the beam models, the direction frame, the parallactic angles,
+    the array and the time and frequency setup of the run."""
     if parameters is None:
         return None
     frequency = observation["frequency"]
@@ -269,17 +279,47 @@ def _derived_parameters(parameters, observation, uvw_params):
         f"{observation['n_baseline']} baselines",
         "direction frame": f"{parameters.get('direction_frame')} (the field's "
         f"phase centre in the MSv4: {observation['direction_frame']})",
+        "parallactic angles": _parallactic_angle_text(
+            parameters.get("parallactic_angle_site"), observation
+        ),
         "times": f"{len(time)} of {observation['integration_time']:.6g} s, "
         f"{(time[-1] - time[0] + observation['integration_time']) / 3600:.4g} h",
         "channels": _channels_text(frequency, observation["channel_width"]),
     }
     beam_models = parameters.get("beam_models")
     if beam_models is not None:
-        derived["beam models"] = "; ".join(
-            str(model) if isinstance(model, dict) else type(model).__name__
-            for model in beam_models
-        )
+        derived["beam models"] = "; ".join(map(_beam_model_text, beam_models))
     return derived
+
+
+def _parallactic_angle_text(parallactic_angle_site, observation):
+    """The direction from which the parallactic angles of the antennas are counted."""
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        default_parallactic_angle_site,
+    )
+
+    equatorial = observation["mount"] == "EQUATORIAL"
+    if equatorial.all():
+        return "from the pole of date (equatorial mounts)"
+    text = _PARALLACTIC_ANGLE_TEXTS[
+        parallactic_angle_site
+        or default_parallactic_angle_site(observation["telescope_name"])
+    ]
+    if equatorial.any():
+        text += "; of the equatorial mounts, from the pole of date"
+    return text
+
+
+def _beam_model_text(model):
+    """The path or the values of a beam model, or the kind and the telescope of a dataset."""
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        beam_model_kind,
+    )
+
+    if isinstance(model, (str, dict)):
+        return str(model)
+    telescope = model.attrs.get("telescope_name", "an unknown telescope")
+    return f"{beam_model_kind(model)} model of {telescope}"
 
 
 def _channels_text(frequency, channel_width):
@@ -293,7 +333,9 @@ def _channels_text(frequency, channel_width):
 
 def _observation(ps_xdt, ms_name):
     """What the report needs of the measurement set ``ms_name`` of ``ps_xdt``."""
-    from astroviper.utils.telescope_layout import observatory_position
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        observatory_position,
+    )
 
     ms_xdt = ps_xdt[ms_name]
     ms_xds = ms_xdt.dataset
@@ -328,6 +370,7 @@ def _observation(ps_xdt, ms_name):
         "telescope_name": telescope_name,
         "antenna_name": [str(name) for name in antenna_xds["antenna_name"].values],
         "antenna_position": antenna_position,
+        "mount": antenna_xds["mount"].values.astype(str),
         "site_position": observatory_position(telescope_name, antenna_position),
         "frequency": frequency,
         "channel_width": float(
@@ -432,7 +475,7 @@ def _add_summary(document, observation, noise_params, uvw_params=None):
     from astropy.coordinates import SkyCoord
     from astropy.time import Time
 
-    from astroviper.utils.report_plots import ordinal
+    from astroviper.distributed_applications.reports.report_plots import ordinal
 
     (short, short_1, short_2), (long, long_1, long_2) = _baselines(observation)
     centre_frequency = float(
@@ -564,8 +607,12 @@ def _add_summary(document, observation, noise_params, uvw_params=None):
 
 
 def _add_antenna_positions(document, observation):
-    from astroviper.utils.report_plots import plot_antenna_positions
-    from astroviper.utils.telescope_layout import itrf_to_local_tangent_plane
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_antenna_positions,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        itrf_to_local_tangent_plane,
+    )
 
     local = itrf_to_local_tangent_plane(
         observation["antenna_position"], observation["site_position"]
@@ -586,7 +633,9 @@ def _add_antenna_positions(document, observation):
 
 
 def _add_uv_coverage(document, observation):
-    from astroviper.utils.report_plots import plot_uv_coverage
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_uv_coverage,
+    )
 
     document.subsection("uv coverage")
     frequency = observation["frequency"]
@@ -613,6 +662,7 @@ def _add_point_spread_function(
     compute_backend,
     mpi_cluster_setup,
     thread_info,
+    fft_backend,
     *,
     kernels: str | dict | None = None,
 ):
@@ -621,12 +671,12 @@ def _add_point_spread_function(
     from astroviper.distributed_applications.imaging.point_spread_function_cube_single_field import (
         point_spread_function_cube_single_field,
     )
-    from astroviper.processing_functions.simulation.sky_components import (
-        polarization_basis_of,
-    )
-    from astroviper.utils.report_plots import (
+    from astroviper.distributed_applications.reports.report_plots import (
         plot_point_spread_function_cross_sections,
         plot_spectra,
+    )
+    from astroviper.processing_functions.simulation.sky_components import (
+        polarization_basis_of,
     )
 
     image_size, cell_size, phase_direction = grid
@@ -647,6 +697,13 @@ def _add_point_spread_function(
                 "fft_padding": 1.2,
             },
             imaging_weights_params={"weighting": "natural"},
+            # Any beam: this report shows no quantity that depends on it. Without
+            # one, the application looks it up from the antennas, which is not
+            # possible for all arrays (dishes of several diameters).
+            primary_beam_params={
+                "effective_dish_diameter": 1.0,
+                "blockage_diameter": 0.0,
+            },
             image_store=image_store,
             instrument_polarization_basis=basis,
             scan_intents=None,
@@ -656,6 +713,7 @@ def _add_point_spread_function(
             overwrite=True,
             compute_backend=compute_backend,
             mpi_cluster_setup=mpi_cluster_setup,
+            fft_backend=fft_backend,
             kernels=kernels,
         )
 
@@ -742,7 +800,8 @@ def _add_point_spread_function(
 def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
     """The samples (of those read) beyond the uv grid of the point spread
     function at the centre frequency, which the gridder leaves out."""
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+    from astroviper.distributed_applications.reports.report_plots import ordinal
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         resolve_gridding_kernel_params,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
@@ -752,7 +811,6 @@ def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
         uv_grid_coverage,
         uv_grid_limit,
     )
-    from astroviper.utils.report_plots import ordinal
 
     uvw = observation["uvw"]
     if not len(uvw):
@@ -795,7 +853,9 @@ def _model_grid(observation, grid, components):
     function, widened (with the same cell, at most
     :data:`MAX_MODEL_IMAGE_SIZE` pixels, then coarser) to hold every
     component position."""
-    from astroviper.utils.coordinate_transforms import sin_project
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
 
     image_size, cell_size, phase_direction = grid
     offsets = [0.0]
@@ -816,37 +876,52 @@ def _model_grid(observation, grid, components):
 
 
 def _add_sky_components(
-    document, observation, grid, stokes, sky_components, sky_image_store
+    document, observation, grid, stokes, sky_components, sky_image_store, time_index
 ):
+    """The table, the image and the total flux of the sky components at one time."""
     import pandas as pd
     import xarray as xr
+    from astropy.time import Time
     from xradio.image import make_empty_sky_image
 
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_spectra,
+        plot_stokes_images,
+    )
     from astroviper.processing_functions.simulation.sky_components import (
+        component_flux,
         normalize_sky_components,
         polarization_basis_of,
+        slice_sky_components,
         stokes_sky_model_images,
         total_stokes_flux,
     )
-    from astroviper.utils.report_plots import plot_spectra, plot_stokes_images
 
     document.subsection("Sky components")
     if not sky_components:
         document.note("No sky components were simulated (or given to the report).")
         return
     components = normalize_sky_components(sky_components)
+    at_time = ""
+    if any(len(c["flux"]) > 1 or len(c["ra_dec"]) > 1 for c in components):
+        time = Time(observation["time"][time_index], format="unix", scale="utc")
+        at_time = f" at {time.isot} UTC"
+    components = slice_sky_components(
+        components, slice(time_index, time_index + 1), slice(None)
+    )
     basis = polarization_basis_of(observation["polarization"])
     frequency = observation["frequency"]
     centre = len(frequency) // 2
     if sky_image_store is not None:
-        sky = xr.open_zarr(sky_image_store)["SKY"].isel(time=0, frequency=centre)
+        image = xr.open_zarr(sky_image_store)
+        sky = image["SKY"].isel(time=0, frequency=centre)
+        system = image.attrs["coordinate_system_info"]
+        image_centre = np.asarray(system["reference_direction"]["data"])
         source = f"the sky image of the simulation ({sky_image_store})"
     else:
-        image_size, cell_size, phase_direction = _model_grid(
-            observation, grid, components
-        )
+        image_size, cell_size, image_centre = _model_grid(observation, grid, components)
         img_xds = make_empty_sky_image(
-            phase_center=phase_direction,
+            phase_center=image_centre,
             image_size=image_size,
             cell_size=cell_size,
             frequency_coords=[float(frequency[centre])],
@@ -859,7 +934,7 @@ def _add_sky_components(
                 components,
                 img_xds["l"].values,
                 img_xds["m"].values,
-                phase_direction,
+                image_centre,
                 basis,
                 stokes,
                 frequency_index=centre,
@@ -873,7 +948,9 @@ def _add_sky_components(
         )
         source = "the components rasterised on the grid of the point spread function"
     try:
-        _add_component_table(document, components, observation, centre, sky)
+        _add_component_table(
+            document, components, observation, centre, sky, image_centre, at_time
+        )
     except Exception as error:  # the figures below are still drawn
         document.note(f"The table of the sky components could not be made: {error!r}")
     document.figure(
@@ -883,20 +960,30 @@ def _add_sky_components(
             colorbar_label="Jy/pixel",
             stretch="asinh",
         ),
-        caption=f"The sky the visibilities were simulated from, without the "
+        caption=f"The sky the visibilities were simulated from{at_time}, without the "
         f"primary beam: {source}. Point sources fill one pixel; an image of more "
         "pixels than the panel is drawn in blocks, each its value of largest "
         "magnitude; the color scale is linear up to a hundredth of the peak and "
         "logarithmic above.",
     )
     total = total_stokes_flux(components, basis, stokes, len(frequency))
+    if "I" in sky["polarization"].values:
+        inside = float(sky.sel(polarization="I").sum())
+        whole = total[centre, stokes.index("I")]
+        if abs(inside - whole) > 1e-3 * sum(
+            abs(component_flux(component, 0, centre)) for component in components
+        ):
+            document.note(
+                f"The image holds {inside:.6g} Jy of the {whole:.6g} Jy of the components "
+                "(Stokes I): the rest is outside of it."
+            )
     if len(frequency) == 1:
         document.table(
             pd.DataFrame(
                 {"total flux (Jy)": np.asarray(total, dtype=np.float64).ravel()},
                 index=pd.Index([f"Stokes {label}" for label in stokes], name=""),
             ),
-            caption=f"The sum of the component fluxes per Stokes parameter at "
+            caption=f"The sum of the component fluxes{at_time} per Stokes parameter at "
             f"{frequency[0] / 1e9:.6g} GHz, without the primary beam.",
         )
         return
@@ -908,30 +995,34 @@ def _add_sky_components(
             "Jy",
             title="Total flux of the sky components",
         ),
-        caption="The sum of the component fluxes per channel and Stokes "
+        caption=f"The sum of the component fluxes{at_time} per channel and Stokes "
         "parameter, without the primary beam.",
     )
 
 
-def _add_component_table(document, components, observation, channel, sky):
-    """One row per sky component: its name and kind, its Stokes I flux at
-    ``channel``, its position, its offset from the phase centre and the pixel
-    of the image ``sky`` nearest to it."""
+def _add_component_table(
+    document, components, observation, channel, sky, image_centre, at_time
+):
+    """One row per sky component of one time: its name and kind, its Stokes I
+    flux at ``channel``, its position, its offset from the phase centre and the
+    nearest pixel of the image ``sky`` about ``image_centre``."""
     import pandas as pd
     from astropy.coordinates import SkyCoord
 
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
     from astroviper.processing_functions.simulation.sky_components import (
         component_flux,
     )
-    from astroviper.utils.coordinate_transforms import sin_project
 
     rows = []
     l_axis = np.asarray(sky["l"].values, dtype=np.float64)
     m_axis = np.asarray(sky["m"].values, dtype=np.float64)
-    phase_direction = observation["phase_direction"]
     for number, component in enumerate(components[:MAX_COMPONENT_ROWS]):
-        ra_dec = np.asarray(component["ra_dec"], dtype=np.float64).reshape(-1, 2)[0]
-        offset = np.asarray(sin_project(phase_direction, ra_dec), dtype=np.float64)
+        ra_dec = component["ra_dec"][0]
+        offset = sin_project(observation["phase_direction"], ra_dec)
+        on_image = sin_project(image_centre, ra_dec)
         rows.append(
             {
                 "name": component.get("name") or str(number),
@@ -942,20 +1033,20 @@ def _add_component_table(document, components, observation, channel, sky):
                 ),
                 "l offset (arcsec)": offset[0] * _ARCSEC,
                 "m offset (arcsec)": offset[1] * _ARCSEC,
-                "pixel (l, m)": f"({int(np.argmin(np.abs(l_axis - offset[0])))}, {int(np.argmin(np.abs(m_axis - offset[1])))})",
+                "pixel (l, m)": f"({np.argmin(np.abs(l_axis - on_image[0]))}, {np.argmin(np.abs(m_axis - on_image[1]))})",
             }
         )
     document.table(
         pd.DataFrame(rows).set_index("name"),
-        caption=f"The sky components at channel {channel}"
+        caption=f"The sky components at channel {channel}{at_time}"
         + (
             f" (the first {MAX_COMPONENT_ROWS} of {len(components)})"
             if len(components) > MAX_COMPONENT_ROWS
             else ""
         )
-        + ": the Stokes I flux without the primary beam, the position (at the "
-        "first time, in the frame of the simulation), the offset from the phase "
-        "centre (direction cosines) and the nearest pixel of the image below.",
+        + ": the Stokes I flux without the primary beam, the position (in the "
+        "frame of the simulation), the offset from the phase centre (direction "
+        "cosines) and the nearest pixel of the image below.",
         float_format="{:.6g}",
     )
 
@@ -976,8 +1067,12 @@ def _add_output(document, return_dict, ps_store):
     from xradio.measurement_set import open_processing_set
     from xradio.schema.check import check_datatree
 
+    from astroviper.distributed_applications.reports.report import (
+        add_dataset_tables,
+        add_schema_check,
+        add_tree,
+    )
     from astroviper.utils.data_tree import release_data_tree
-    from astroviper.utils.report import add_dataset_tables, add_schema_check, add_tree
 
     document.section("Output")
     document.table(
@@ -1087,7 +1182,10 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     import xradio.image
     from scipy.ndimage import binary_dilation, find_objects, label
 
-    from astroviper.utils.report_plots import plot_image_zooms, plot_stokes_images
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_image_zooms,
+        plot_stokes_images,
+    )
 
     document.subsection("Sky model image")
     if isinstance(sky_model_image, xr.Dataset):

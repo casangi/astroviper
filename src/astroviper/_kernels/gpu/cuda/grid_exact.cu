@@ -1,8 +1,9 @@
 // grid=gpu (astroviper._kernels.gpu.grid): the exact kernels of the GPU gridder and degridder, compiled after the
 // prelude cuda/exact_fp.cuh (Device.module("grid_exact", names, prelude="exact_fp.cuh")), whose helpers they use.
 //
-// Every float operation is the reference's own, on its operands and in its order (gridders/anti_alias_grid_cpp:
-// anti_alias_grid.cpp:108-197 and :290-381, anti_alias_degrid.cpp:78-159 and include/kernel_lookup.hpp:40-65): double
+// Every float operation is the reference's own, on its operands and in its order
+// (gridders/anti_alias/anti_alias_grid_cpp: anti_alias_grid.cpp:108-197 and :290-381, anti_alias_degrid.cpp:78-159
+// and include/kernel_lookup.hpp:40-65): double
 // arithmetic by the __d*_rn intrinsics (compiled with --fmad=false, so nothing is contracted), float arithmetic and
 // conversions by PTX without .ftz (CuPy compiles with -ftz=true), |x| and the NaN and zero tests on the bits. So every
 // value written is the reference's, bit for bit, except a NaN's bits: a kernel that would write a NaN raises a flag

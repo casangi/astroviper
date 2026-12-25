@@ -4,20 +4,22 @@ Configuration, input-metadata and planned-output checks precede execution.
 Runtime array/native checks remain independent and must never be bypassed.
 """
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.check_config import (
+    check_config,
+)
+from astroviper.processing_functions.imaging.config_check.common import (
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     ImagingMode,
-)
-from astroviper.processing_functions.imaging.config_check.check_config import (
-    check_config,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
     check_driver_workflow,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_feather import (
+    check_feather_combination,
     check_feather_config,
     check_feather_inputs,
+    check_feather_output,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_find_continuum import (
     check_find_continuum_channel_range,
@@ -43,8 +45,10 @@ __all__ = [
     "CUBE_SINGLE_FIELD",
     "CONTINUUM_SINGLE_FIELD",
     "check_config",
+    "check_feather_combination",
     "check_feather_config",
     "check_feather_inputs",
+    "check_feather_output",
     "check_find_continuum_channel_range",
     "check_find_continuum_cluster_threads",
     "check_find_continuum_config",

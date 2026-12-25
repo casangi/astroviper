@@ -8,13 +8,15 @@ import pytest
 import xarray as xr
 
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
-    _make_continuum_cycle_controller,
     combine_continuum_chunks,
     combine_continuum_weight_density_chunks,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
     finalize_mvc_taylor_normal_equations,
     make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.utils import (
+    make_cycle_control_state_from_params,
 )
 
 driver = importlib.import_module(
@@ -38,16 +40,16 @@ def test_continuum_controller_receives_entropy_parameters():
         "entropy_flux_bins": 8,
     }
 
-    controller = _make_continuum_cycle_controller(params)
+    controller = make_cycle_control_state_from_params(params)
 
-    assert controller.entropy_stop is True
-    assert controller.entropy_max_snr == 4.5
-    assert controller.entropy_spatial_bins == 5
-    assert controller.entropy_flux_bins == 8
+    assert controller["entropy_stop"] is True
+    assert controller["entropy_max_snr"] == 4.5
+    assert controller["entropy_spatial_bins"] == 5
+    assert controller["entropy_flux_bins"] == 8
 
 
 def test_continuum_controller_uses_entropy_defaults():
-    controller = _make_continuum_cycle_controller(
+    controller = make_cycle_control_state_from_params(
         {
             "max_iter": 100,
             "max_cycles": 5,
@@ -60,10 +62,10 @@ def test_continuum_controller_uses_entropy_defaults():
         }
     )
 
-    assert controller.entropy_stop is False
-    assert controller.entropy_max_snr == 6.0
-    assert controller.entropy_spatial_bins == 7
-    assert controller.entropy_flux_bins == 10
+    assert controller["entropy_stop"] is False
+    assert controller["entropy_max_snr"] == 6.0
+    assert controller["entropy_spatial_bins"] == 7
+    assert controller["entropy_flux_bins"] == 10
 
 
 @pytest.mark.parametrize("partition", [(7,), (1, 6), (2, 1, 4), (1, 1, 1, 1, 1, 1, 1)])
@@ -127,7 +129,10 @@ def test_mvc_reduction_invariant_under_partition_order_tree_and_zero_chunk(
     )
     if reverse:
         leaves.reverse()
-    params = {"continuum_mode": "mvc", "additive_variables": list(whole.data_vars)}
+    params = {
+        "imager": "continuum_mvc_single_field",
+        "additive_variables": list(whole.data_vars),
+    }
     flat = combine_continuum_chunks(leaves, params)
     tree = leaves[0]
     for leaf in leaves[1:]:  # Intentionally unbalanced reduction tree.
@@ -217,11 +222,7 @@ def test_global_weight_preparation_reports_corrupt_upstream_results(
     )
     monkeypatch.setattr("dask.compute", lambda graph: (result,))
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights.normalize_imaging_weight_params",
-        lambda p: params,
-    )
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.imaging_weighting.briggs_weighting.calculate_briggs_params",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting.calculate_briggs_params",
         lambda *args: factors,
     )
     monkeypatch.setattr(

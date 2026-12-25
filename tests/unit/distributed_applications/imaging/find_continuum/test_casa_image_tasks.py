@@ -101,7 +101,7 @@ def session(tmp_path):
     def reduce(requests):
         images = {}
         for request in requests:
-            for name in cit._mask_references(request["mask"])[0]:
+            for name in cit.mask_references(request["mask"])[0]:
                 values, mask, _ = read_small_image(name)
                 images[name] = np.where(mask, values, np.nan)
         partials = find_continuum_cube_reductions(

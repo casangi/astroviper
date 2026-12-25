@@ -8,11 +8,12 @@ into memory), calls the science function
 :func:`astroviper.processing_functions.image_analysis.moments`, and writes the
 resulting moment maps into the pre-allocated Zarr store using the parallel
 chunk-writer
-:func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.  This
+:func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.  This
 mirrors the ``feather`` / ``image_cube_single_field`` node tasks.
 """
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import execution_identity
 
 
 def moment_axis_read_block(lazy_var, block_des, stream_axis, memory_budget_gb):
@@ -31,8 +32,7 @@ def moment_axis_read_block(lazy_var, block_des, stream_axis, memory_budget_gb):
       nesting level of the sharding codec, so a request spanning ``k`` shards
       holds up to ``min(k, L) x min(inner_chunks_per_shard, L)`` chunks in
       flight (``L`` = ``zarr.config async.concurrency``), each ~ compressed +
-      decoded bytes (2 x chunk size). This is what OOMed the unbounded reads
-      (2026-08); making it part of the budget bounds it by construction.
+      decoded bytes (2 x chunk size). It is part of the budget.
 
     The block is a whole number of shard lengths along ``stream_axis`` (chunk
     lengths for unsharded stores) so no shard/chunk is decoded twice, and at
@@ -299,24 +299,28 @@ def moments(
     graph_mode : bool, default True
         If ``True`` the moment maps are written into the pre-allocated Zarr
         store with
-        :func:`~astroviper.utils.io.write_result_chunk_to_disk_using_zarr`;
+        :func:`~astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`;
         if ``False`` the chunk dataset is returned instead of written (used
         for standalone testing).
     memory_budget_gb : float, default 1.0
-        Memory budget (GiB) for one streaming read request of a node task
-        along the moment axis, covering the decoded block AND the zarr
-        decode transient (see
+        Memory budget (GiB) for one read request of a node task along the
+        moment axis, covering the decoded block AND the zarr decode transient
+        (see
         :func:`~astroviper.node_tasks.image_analysis.moments.moment_axis_read_block`).
-        ``None`` (default) targets a TOTAL task footprint of ~80% of the
-        per-thread memory (``MOMENTS_MEMORY_FRACTION`` x memory_per_thread
-        minus the ``MOMENTS_TASK_BASELINE_GB`` process baseline) -- as few,
-        large read requests as the worker's memory allows; an explicit value
-        is clamped to that same ceiling. Ignored by the ``median`` slab
-        path.
+        Without ``median`` the distributed application resolves it: ``None``
+        (its default) gives ``MOMENTS_MEMORY_FRACTION x M - b`` (0.8 M - b),
+        ``M`` the ``memory_per_thread`` and ``b`` the task baseline
+        ``min(MOMENTS_TASK_BASELINE_GB, 0.2 M)`` (1.5 GiB at most), so that a
+        task's TOTAL footprint is about 80% of ``M`` -- as few, large read
+        requests as the worker's memory allows; an explicit value is clamped
+        to that ceiling. With ``median`` the application passes the value on
+        unchanged, and the budget sizes the blocks the node task reads the
+        slab in. The node task reads with 1 GiB for ``None`` (in a direct
+        call, or with ``median`` and the application's default).
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -353,10 +357,6 @@ def moments(
     )
 
     task_start = time.time()
-    # No per-task allocator tuning (mallopt pins the mmap threshold and
-    # disables glibc's dynamic adaptation -- the production policy since the
-    # 2026-08 Frontera drift investigation is a clean allocator environment
-    # set once per worker, not per task).
     logger.debug("Memory at start of moments node task: " + str(get_rss_gb()) + " GB")
 
     if selection is None:
@@ -373,7 +373,7 @@ def moments(
     )
 
     block_des = {**selection, **data_selection["img"]}
-    from astroviper.utils.node_task_io import open_image
+    from astroviper.node_tasks.load_data import open_image
 
     lazy_xds = open_image(io_engine, input_image_store)
     # dimension_flags are FULL-IMAGE flags (built once by the driver/caller);
@@ -473,7 +473,7 @@ def moments(
         moments_data_variables = [
             moment_data_variable_key(name) for name in normalize_moments(moments)
         ]
-    from astroviper.utils.io import write_result_chunk
+    from astroviper.utils.io.image_store import write_result_chunk
 
     write_result_chunk(
         io_engine,
@@ -489,19 +489,6 @@ def moments(
     free_memory()
     logger.debug("Memory after moments node task: " + str(get_rss_gb()) + " GB")
 
-    # Execution identity + wall-clock anchor, mirroring the imaging node task:
-    # start_unixtime places the task on the run timeline (task-stream /
-    # cluster-usage plots); pid/thread/worker name give exact lane assignment.
-    import os
-    import socket
-    import threading
-
-    try:
-        from dask.distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
     timing_df = pd.DataFrame(
         [
             {
@@ -521,10 +508,7 @@ def moments(
                 ),
                 "T_write": T_write,
                 "T_moments_task": time.time() - task_start,
-                "hostname": socket.gethostname(),
-                "process_pid": os.getpid(),
-                "thread_native_id": threading.get_native_id(),
-                "worker_name": worker_name,
+                **execution_identity(),
             }
         ]
     )

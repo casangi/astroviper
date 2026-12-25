@@ -36,12 +36,6 @@
 // Threads. A call runs on T threads, the caller as worker 0 and T - 1
 // threads started for the call (each in the caller's floating-point control
 // state), after its scratch exists, and joined before it returns.
-//
-// Signalling NaNs. A float32 data-weight array is scanned for a signalling NaN
-// by the team before anything is written (each worker an equal part, then a
-// barrier: the gridder's first, the degrid's own); with one, the call
-// declines (Decline::signalling_nan), so that the reference binding's float64
-// copy reports it as NumPy's error policy says.
 
 #include <cstdint>
 
@@ -50,17 +44,12 @@ namespace weights_fast {
 using i64 = std::int64_t;
 
 // The path of a call: the fast kernel ran, or nothing was written and the
-// caller runs the reference (its scratch could not be allocated, a thread of
-// its team could not be started, or its float32 data weights hold a
-// signalling NaN).
+// caller runs the reference (its scratch could not be allocated or a thread
+// of its team could not be started).
 enum class Path { fast, declined };
 
-// Why a driver declined: rule 6 of the binding (scratch, thread_start), or
-// the row of rule 4 that the drivers check (signalling_nan: a float32
-// data-weight array holding a signalling NaN, which the reference binding's
-// float64 copy reports as an invalid operation: a RuntimeWarning under
-// NumPy's default policy, a TypeError under "raise").
-enum class Decline { none, scratch, thread_start, signalling_nan };
+// Why a driver declined: rule 6 of the binding.
+enum class Decline { none, scratch, thread_start };
 
 // The element type of a weight-density grid.
 enum class Element { float32, float64 };
@@ -72,9 +61,7 @@ constexpr i64 kDegridChunk = 4096;
 // C-contiguous with the reference's dtype and shape, at any alignment, and
 // is read (grid and sum_weight also written) by memcpy; no written array
 // shares memory with another argument. data_weights is float64, or float32
-// read in place and each value widened exactly as it is read: the values of
-// the float64 copy that the reference binding makes (decision D-L7-11, as
-// grid=fast takes a complex64 vis_data, user decision U3). chan_map's values
+// read in place and each value widened exactly as it is read. chan_map's values
 // lie in [0, n_chan_g). All extents are within int (the binding checks it),
 // held as int64.
 struct GridCall {
@@ -131,9 +118,7 @@ struct Tuning {
 // length (the degrid: its chunk), the blocks (chunks), the bands per block,
 // the bytes of its scratch, worker 0's time in phase A, in the band tickets
 // and in the sum ticket summed over the blocks (the degrid: its whole time in
-// phase_b_ns), worker 0's time in the signalling-NaN scan of a float32
-// data-weight array (with the wait for the team's scans, at T > 1), and why
-// it declined.
+// phase_b_ns), and why it declined.
 struct Stats {
     int threads = 0;
     i64 block = 0;
@@ -143,19 +128,8 @@ struct Stats {
     i64 phase_a_ns = 0;
     i64 phase_b_ns = 0;
     i64 sum_ns = 0;
-    i64 scan_ns = 0;
     Decline decline = Decline::none;
 };
-
-// Whether any of the n float32 words at `data` (any alignment) is a
-// signalling NaN: exponent all ones, quiet bit clear, fraction nonzero.
-bool any_signalling_nan(const unsigned char* data, i64 n) noexcept;
-
-// any_signalling_nan on up to the hardware's threads, one per 2^20 words
-// (thread_count(0, n >> 5, true)), the caller one of them (serially when a
-// thread cannot be started): for weights=gpu, whose calls do not run the
-// drivers.
-bool any_signalling_nan_parallel(const unsigned char* data, i64 n) noexcept;
 
 // The bytes of one gridder record: the u rows of its two cells (int32), the
 // cells (int64) and the weight (double).
@@ -165,9 +139,8 @@ constexpr i64 kRecordBytes = 32;
 i64 block_length(i64 n);
 
 // The thread count of a call: the requested processing_function_threads
-// (<= 0: std::thread::hardware_concurrency, at least 1), at most the CPUs of
-// the process's affinity mask and, with work_cap, at most one thread per
-// 2^15 samples (at least 1).
+// (below 1: one), at most the CPUs of the process's affinity mask and, with
+// work_cap, at most one thread per 2^15 samples (at least 1).
 int thread_count(int requested, i64 n, bool work_cap);
 
 // The u rows of a histogram bin, max(1, ceil(T * m_u / 65,536)).

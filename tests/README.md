@@ -5,7 +5,7 @@ For continuum software coverage and regression commands, see [CONTINUUM_TESTING.
 # Test Framework
 AstroVIPER Tests use pytest and are located in the `tests` directory. There are two types of tests:
 - Unit Tests: located in `tests/unit`
-- Stakeholder Tests: located in `tests/stakeholder`
+- Component Tests: science validation on simulated and real data, located in `tests/component`
 
 Helper functions used in the tests:
 - Helper and utility functions for tests: located in `tests/utils`
@@ -146,9 +146,9 @@ After building AstroVIPER using the ```pip install "astroviper[test]``` command 
 pytest tests/unit
 ```
 
-To run the stakeholder tests, use:
+To run the component tests (slow; they download data), use:
 ```sh
-pytest tests/stakeholder
+pytest tests/component
 ```
 
 To run all tests, use:

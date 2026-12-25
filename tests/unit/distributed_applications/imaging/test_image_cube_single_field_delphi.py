@@ -29,6 +29,7 @@ from astroviper.distributed_applications.imaging.image_cube_single_field import 
     image_cube_single_field,
     read_parameters_file,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
 )
@@ -40,8 +41,9 @@ from astroviper.processing_functions.imaging.utils.imaging_parameter_heuristics 
     UNIFORM_DISK_HALF_POWER_WIDTH,
     image_size_for_field_of_view,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
@@ -173,6 +175,29 @@ def test_parameters_file_absent_forwards_the_call_unchanged():
     assert called["gridder"] == "a" and called["parameters_file"] is None
     with pytest.raises(TypeError):
         _apply_parameters_file(_target)("p")
+
+
+def test_read_only_mappings_become_dicts():
+    """MappingProxyType alone is converted, through dicts, lists and tuples;
+    other values, a Dataset (a Mapping too) included, and containers without
+    one are passed on as they are, and the caller's containers are not changed."""
+    beam_model, plain = xr.Dataset({"BPC": ("frequency", [1.0])}), {"a": [1, (2,)]}
+    nested = {"list": [types.MappingProxyType({"b": 1})], "plain": plain}
+    called = _apply_parameters_file(_target)(
+        types.MappingProxyType(
+            {"tuple": (types.MappingProxyType({"c": plain}), beam_model)}
+        ),
+        beam_model,
+        image_params=nested,
+        gridder=plain,
+    )
+    assert called["ps_store"] == {"tuple": ({"c": plain}, beam_model)}
+    assert type(called["ps_store"]) is type(called["ps_store"]["tuple"][0]) is dict
+    assert called["ps_store"]["tuple"][1] is called["image_store"] is beam_model
+    assert called["image_params"] == {"list": [{"b": 1}], "plain": plain}
+    assert type(called["image_params"]["list"][0]) is dict
+    assert called["image_params"]["plain"] is called["gridder"] is plain
+    assert type(nested["list"][0]) is types.MappingProxyType
 
 
 def test_image_cube_single_field_signature_keeps_required_arguments():
@@ -519,6 +544,8 @@ def test_delphi_end_to_end_with_stand_in_psf_pass(ps_store, tmp_path, psf_calls)
         "derived",
         "provenance",
     }
+    # make_report makes the report of the run from it
+    assert result["report_arguments"]["image_store"] == image_store
     img = load_image(image_store)
     size = result["parameters"]["image_cube_single_field"]["image_params"]["image_size"]
     assert img.sizes["l"] == size[0] and img.sizes["m"] == size[1]
@@ -528,13 +555,13 @@ def test_delphi_end_to_end_with_stand_in_psf_pass(ps_store, tmp_path, psf_calls)
         assert name in img.data_vars
     controls = result["parameters"]["image_cube_single_field"]["cycle_control_params"]
     record = result["deconvolution"]
-    assert {(key.chan, key.pol) for key in record.data} == {
+    assert {(key.chan, key.pol) for key in record} == {
         (0, 0),
         (0, 1),
         (1, 0),
         (1, 1),
     }
-    for key, entry in record.data.items():
+    for key, entry in record.items():
         threshold = controls["threshold"][key.chan][key.pol]
         assert entry["stop_code"].imaging == IMAGING_THRESHOLD, key
         assert len(entry["iter_done"]) - 1 <= controls["max_cycles"], key
@@ -921,3 +948,49 @@ def test_delphi_rejects_controls_before_metadata_io(tmp_path, name, value):
         image_cube_single_field_delphi("missing.ps.zarr", str(output), **{name: value})
     assert not output.exists()
     assert not (tmp_path / "never-created.zarr.parameters.json").exists()
+
+
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+def test_delphi_hands_its_fft_backend_on(ps_store, tmp_path, fft_backend, monkeypatch):
+    """Every transform of Delphi's PSF passes runs in the library of its
+    fft_backend, which its parameters file records for the imager and in the
+    provenance of its inputs."""
+    import dask
+
+    from astroviper.processing_functions import fft
+
+    seen = []
+    for name in ("fft2", "ifft2"):
+        real = getattr(fft, name)
+
+        def spy(*args, _real=real, **kwargs):
+            seen.append(kwargs["fft_backend"])
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(fft, name, spy)
+    image_store = str(tmp_path / "cube.img.zarr")
+    with dask.config.set(scheduler="synchronous"):
+        parameters = delphi_module.image_cube_single_field_delphi(
+            ps_store,
+            image_store,
+            processing_set_data_group_name="base",
+            calculate_parameters_only=True,
+            fft_backend=fft_backend,
+        )
+    assert seen and set(seen) == {fft_backend}
+    with open(f"{image_store}.parameters.json") as file:
+        written = json.load(file)
+    for record in (parameters, written):
+        assert record["image_cube_single_field"]["fft_backend"] == fft_backend
+        assert record["provenance"]["delphi_inputs"]["fft_backend"] == fft_backend
+
+
+@pytest.mark.parametrize("fft_backend", ["SciPy", "fftw", "NumPy"])
+def test_delphi_refuses_an_unknown_fft_backend(tmp_path, fft_backend):
+    """The schema refuses a misspelt library before any work."""
+    with pytest.raises(AssertionError, match="fft_backend"):  # the param.json schema
+        delphi_module.image_cube_single_field_delphi(
+            "missing.ps.zarr",
+            str(tmp_path / "cube.img.zarr"),
+            fft_backend=fft_backend,
+        )

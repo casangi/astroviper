@@ -7,5 +7,5 @@ astroviper_add_fast_kernel_module(
             src/hclean_fast_generic.cpp
             python/bindings.cpp
     AVX2_SOURCES src/hclean_fast_avx2.cpp
-    INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/imaging/deconvolvers/hogbom/include
+    INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/imaging/model_update/deconvolvers/hogbom/include
 )

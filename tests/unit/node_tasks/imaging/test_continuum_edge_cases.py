@@ -12,7 +12,7 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
     _extract_mvc_primary_beam_xds,
     _resolve_continuum_append_configuration,
     _unwrap_continuum_reduce_result,
-    _write_task_kill_switch_log,
+    write_task_kill_switch_log,
 )
 
 
@@ -20,7 +20,9 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
 def test_append_accepts_direct_or_single_wrapped_reduction(wrapper):
     result = {"image": xr.Dataset()}
     data = result if wrapper is None else wrapper([result])
-    assert _unwrap_continuum_reduce_result(data, "append") is result
+    unwrapped = _unwrap_continuum_reduce_result(data, "append")
+    assert unwrapped == result and unwrapped is not result
+    assert unwrapped["image"] is result["image"]
 
 
 @pytest.mark.parametrize(
@@ -164,11 +166,11 @@ def test_attach_cached_weights_checks_each_chunk_layout(fault):
         ):
             _attach_imaging_weights_continuum(inputs, weights, "base")
     else:
-        result = _attach_imaging_weights_continuum(inputs, weights, "base")
-        np.testing.assert_array_equal(result["child"].frequency, [100.0, 110.0])
-        np.testing.assert_array_equal(result["child"].WEIGHT_IMAGING, [3.0, 4.0])
+        assert _attach_imaging_weights_continuum(inputs, weights, "base") is None
+        np.testing.assert_array_equal(inputs["child"].frequency, [100.0, 110.0])
+        np.testing.assert_array_equal(inputs["child"].WEIGHT_IMAGING, [3.0, 4.0])
         assert (
-            result["child"].attrs["data_groups"]["base"]["weight_imaging"]
+            inputs["child"].attrs["data_groups"]["base"]["weight_imaging"]
             == "WEIGHT_IMAGING"
         )
 
@@ -178,7 +180,7 @@ def test_watchdog_diagnostic_never_masks_original_failure(tmp_path, writable):
     output = (
         tmp_path / "image.zarr" if writable else tmp_path / "missing" / "image.zarr"
     )
-    result = _write_task_kill_switch_log(
+    result = write_task_kill_switch_log(
         pd.DataFrame({"T_grid": [2.0]}), 3.0, 1.0, str(output), 7, "worker"
     )
     if writable:

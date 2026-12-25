@@ -21,7 +21,7 @@ from astroviper.processing_functions.visibility_manipulation import (
 from astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction import (
     DEFAULT_MS_DATA_GROUP_OUT_MODIFIED,
 )
-from astroviper.utils.io import create_empty_data_variables_on_disk
+from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
 
 N_ANTENNA, N_CHANNELS = 5, 16
 PHASE_CENTER = np.array([1.2, -0.4])
@@ -32,8 +32,12 @@ def store(tmp_path):
     from astroviper.distributed_applications.simulation import (
         simulate_processing_set,
     )
-    from astroviper.utils.beam_models import airy_disk_model
-    from astroviper.utils.telescope_layout import read_telescope_layout
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
 
     store = str(tmp_path / "node_task.ps.zarr")
     flux = np.linspace(1.0, 1.5, N_CHANNELS)

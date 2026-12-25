@@ -8,53 +8,77 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.add_visibility_grid_continuum import (
-    add_visibility_grid_continuum_single_field,
-)
-from astroviper.processing_functions.imaging.add_visibility_grid_continuum_mvc import (
-    add_visibility_grid_mvc_single_field,
-)
-from astroviper.processing_functions.imaging.degrid_visibility_grid import (
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid import (
     degrid_visibility_grid_single_field,
 )
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+    as_gridding_kernel,
     make_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    _convert_mvc_cubes_to_taylor_normal_equations,
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
+    ImagerContinuumMvcSingleField,
+)
+from astroviper.processing_functions.imaging.imager_registry import imager_name
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     _restored_spectral_products,
-    accumulate_continuum_model,
-    apply_mvc_primary_beam_convention,
-    finalize_mvc_taylor_normal_equations,
-    fit_mfs_primary_beam_taylor,
-    fit_mvc_primary_beam_taylor,
-    form_mfs_residual_grid_from_cache,
-    form_residual_grid_from_cache,
-    make_auto_mask_continuum,
-    make_mvc_taylor_normal_equation_contributions,
-    prepare_model_uv_continuum_single_field,
-    prepare_model_uv_mvc_single_field,
-    residual_update_continuum_single_field,
+    divide_taylor_polynomials,
     restore_continuum_image,
 )
-from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
-    _convert_primary_beam_to_reference_frequency,
-    _mfs_channel_imaging_weight_sums,
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    convert_primary_beam_to_reference_frequency,
 )
-from astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field import (
+from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_continuum_single_field,
 )
-from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
-    make_visibility_model_continuum_single_field,
-    residual_cycle_continuum_single_field,
+from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+    make_auto_mask_continuum,
 )
-from astroviper.processing_functions.imaging.restore import (
-    NO_FIT_BEAM,
-    _divide_taylor_polynomials,
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
+)
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    fit_mfs_primary_beam_taylor,
+    fit_mvc_primary_beam_taylor,
+)
+from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+    form_residual_grid_from_cache,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+    add_visibility_grid_continuum_single_field,
+    add_visibility_grid_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
+    make_visibility_model_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
+    apply_mvc_primary_beam_convention,
+    prepare_model_uv_continuum_single_field,
+    prepare_model_uv_mvc_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
+    residual_update_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.utils import Key
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
-from tests.utils.continuum_images import make_continuum_image
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    calculate_frequency_boundaries,
+    get_frequency_map,
+)
+from astroviper.processing_functions.imaging.weight_statistics import (
+    mfs_channel_imaging_weight_sums,
+)
+from astroviper.utils.io.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.utils.io.planes_without_fit import (
+    NO_FIT_BEAM,
+)
+from tests.utils.continuum_images import (
+    convert_mvc_cubes_to_taylor_normal_equations,
+    make_continuum_image,
+)
 
 
 def test_psf_taylor_gridding_uses_output_views_and_reuses_order_zero_weights(
@@ -84,7 +108,12 @@ def test_psf_taylor_gridding_uses_output_views_and_reuses_order_zero_weights(
         },
     )
     image = xr.Dataset(
-        coords={"l": np.arange(4) * -1.0e-5, "m": np.arange(4) * 1.0e-5},
+        coords={
+            "time": [0.0],
+            "polarization": ["I"],
+            "l": np.arange(4) * -1.0e-5,
+            "m": np.arange(4) * 1.0e-5,
+        },
         attrs={"type": "image_dataset", "data_groups": {"residual": {}}},
     )
     calls = []
@@ -96,14 +125,16 @@ def test_psf_taylor_gridding_uses_output_views_and_reuses_order_zero_weights(
         normalization[...] = 7.0 + order
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp."
+        "astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp."
         "anti_alias_grid_uv_sampling",
         fake_grid,
     )
 
     add_uv_sampling_grid_continuum_single_field(
         measurement_set,
-        np.ones(400),  # support-7 half kernel table, oversampling 100
+        as_gridding_kernel(
+            np.ones(400)  # support-7 half kernel table, oversampling 100
+        ),
         image,
         n_psf_taylor_terms=3,
         reference_frequency=100.0,
@@ -138,15 +169,18 @@ def _model_dataset(value, *, include_primary_beam=False):
     )
 
 
-def test_accumulate_continuum_model_copies_initial_mvc_state():
+def test_accumulate_continuum_model_takes_the_initial_mvc_state():
     """The initial MVC state retains its Taylor model and effective beam."""
     initial = _model_dataset(2.0, include_primary_beam=True)
 
-    actual = accumulate_continuum_model(initial, continuum_mode="mvc")
+    actual = accumulate_continuum_model(
+        initial,
+        model_state_variables=ImagerContinuumMvcSingleField.model_state_variables,
+    )
 
     assert set(actual.data_vars) == {"SKY_MODEL", "PRIMARY_BEAM"}
     np.testing.assert_array_equal(actual["SKY_MODEL"], initial["SKY_MODEL"])
-    assert actual["SKY_MODEL"].data is not initial["SKY_MODEL"].data
+    assert np.shares_memory(actual["SKY_MODEL"].values, initial["SKY_MODEL"].values)
 
 
 def _mfs_grid_dataset(grid_value, normalization_value=4.0):
@@ -180,20 +214,19 @@ def test_cached_mfs_grid_subtracts_model_but_preserves_normalization():
     observed = _mfs_grid_dataset(5.0)
     model = _mfs_grid_dataset(1.5)
 
-    residual = form_mfs_residual_grid_from_cache(observed, model)
+    assert form_residual_grid_from_cache(observed, model, grid_kind="MFS") is None
 
-    np.testing.assert_array_equal(residual.VISIBILITY, 3.5)
-    np.testing.assert_array_equal(residual.VISIBILITY_NORMALIZATION, 4.0)
+    np.testing.assert_array_equal(model.VISIBILITY, 3.5)
+    np.testing.assert_array_equal(model.VISIBILITY_NORMALIZATION, 4.0)
     np.testing.assert_array_equal(observed.VISIBILITY, 5.0)
-    np.testing.assert_array_equal(model.VISIBILITY, 1.5)
-    assert residual.attrs["visibility_grid_source"] == "cached_observed_minus_model"
+    assert model.attrs["visibility_grid_source"] == "cached_observed_minus_model"
 
 
 def test_cached_mfs_grid_ignores_model_normalization():
     """Zero predicted samples may reduce its sum; the observed sum must win."""
-    residual = form_mfs_residual_grid_from_cache(
-        _mfs_grid_dataset(5.0, normalization_value=4.0),
-        _mfs_grid_dataset(1.5, normalization_value=3.0),
+    residual = _mfs_grid_dataset(1.5, normalization_value=3.0)
+    form_residual_grid_from_cache(
+        _mfs_grid_dataset(5.0, normalization_value=4.0), residual, grid_kind="MFS"
     )
 
     np.testing.assert_array_equal(residual.VISIBILITY, 3.5)
@@ -232,14 +265,14 @@ def test_cached_mvc_frequency_grid_subtracts_model_plane_by_plane():
     model["VISIBILITY"].data[...] = np.asarray([1.0, 2.5]).reshape(1, 2, 1, 1, 1)
     model["VISIBILITY_NORMALIZATION"].data[...] = 1.0
 
-    residual = form_residual_grid_from_cache(observed, model, grid_kind="MVC")
+    form_residual_grid_from_cache(observed, model, grid_kind="MVC")
 
     np.testing.assert_allclose(
-        residual.VISIBILITY.values.ravel(),
+        model.VISIBILITY.values.ravel(),
         np.asarray([3.0, 4.5]),
     )
     np.testing.assert_array_equal(
-        residual.VISIBILITY_NORMALIZATION,
+        model.VISIBILITY_NORMALIZATION,
         observed.VISIBILITY_NORMALIZATION,
     )
 
@@ -253,15 +286,15 @@ def test_cached_grid_accepts_distinct_observed_and_model_groups():
     )
     model.attrs["data_groups"]["predicted"] = model.attrs["data_groups"].pop("residual")
 
-    residual = form_residual_grid_from_cache(
+    form_residual_grid_from_cache(
         observed,
         model,
         image_data_group_in_observed="observed",
         image_data_group_in_model="predicted",
     )
 
-    np.testing.assert_array_equal(residual.VISIBILITY, 3.5)
-    np.testing.assert_array_equal(residual.VISIBILITY_NORMALIZATION, 4.0)
+    np.testing.assert_array_equal(model.VISIBILITY, 3.5)
+    np.testing.assert_array_equal(model.VISIBILITY_NORMALIZATION, 4.0)
 
 
 def test_accumulate_continuum_model_adds_later_increment_positionally():
@@ -276,7 +309,6 @@ def test_accumulate_continuum_model_adds_later_increment_positionally():
     actual = accumulate_continuum_model(
         increment,
         previous_model_xds=previous,
-        continuum_mode="mfs",
     )
 
     np.testing.assert_array_equal(actual.SKY_MODEL.isel(taylor_term=0), 2.5)
@@ -288,8 +320,9 @@ def test_accumulate_continuum_model_adds_later_increment_positionally():
 
 def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypatch):
     """Taylor planes are degridded separately and combined in visibility space."""
-    frequencies = np.array([0.9e9, 1.1e9])
-    ms_xds = xr.Dataset(coords={"frequency": frequencies})
+    ms_xds = xr.Dataset(
+        coords={"time": [0.0], "frequency": [0.9e9, 1.1e9], "polarization": ["XX"]}
+    )
     model_grid = np.empty((1, 2, 1, 2, 2), dtype=np.complex128)
     model_grid[:, 0, ...] = 2.0
     model_grid[:, 1, ...] = 3.0
@@ -305,7 +338,16 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
     )
     captured = []
 
-    def fake_degrid(ms_arg, kernel, geometry, grid, frequency_map, **kwargs):
+    def fake_degrid(
+        ms_arg,
+        kernel,
+        geometry,
+        grid,
+        time_map,
+        frequency_map,
+        polarization_map,
+        **kwargs,
+    ):
         captured.append(
             {
                 "ms_xds": ms_arg,
@@ -315,21 +357,22 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
                 "kwargs": kwargs,
             }
         )
-        ms_arg["VISIBILITY_MODEL"] = xr.DataArray(
-            np.full(frequencies.size, grid[0, 0, 0, 0, 0], dtype=np.complex128),
-            dims=("frequency",),
-            coords={"frequency": frequencies},
-        )
+        if "VISIBILITY_MODEL" not in ms_arg:
+            ms_arg["VISIBILITY_MODEL"] = xr.DataArray(
+                np.empty((1, 1, 2, 1), dtype=np.complex128),
+                dims=("time", "baseline_id", "frequency", "polarization"),
+            )
+        ms_arg["VISIBILITY_MODEL"].values[...] = grid[0, 0, 0, 0, 0]
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.degrid_visibility_grid."
+        "astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid."
         "degrid_visibility_grid_single_field",
         fake_degrid,
     )
     make_visibility_model_continuum_single_field(
         {"partition": ms_xds},
         model_xds,
-        np.ones(351),
+        as_gridding_kernel(np.ones(400)),
         n_taylor_terms=2,
         reference_frequency=1.0e9,
         ms_data_group_in_name="corrected",
@@ -342,13 +385,13 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
         assert call["ms_xds"] is ms_xds
         assert call["geometry"] is model_xds
         assert call["kwargs"]["ms_data_group_in_name"] == "corrected"
-    np.testing.assert_allclose(ms_xds.VISIBILITY_MODEL, [1.7, 2.3])
+    np.testing.assert_allclose(ms_xds.VISIBILITY_MODEL[0, 0, :, 0], [1.7, 2.3])
 
 
 def test_primary_beam_correction_restores_every_taylor_term():
     """PB correction uses the model-first convention for every Taylor term."""
-    from astroviper.processing_functions.imaging.restore import (
-        _clean_beam_kernel_ft,
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_kernel_ft,
         primary_beam_corrected_plane,
     )
 
@@ -359,16 +402,16 @@ def test_primary_beam_correction_restores_every_taylor_term():
     residual = image.SKY_RESIDUAL.values.copy()
     beam = image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values
 
-    result, _ = restore_continuum_image(
+    restore_continuum_image(
         image,
         restoration_output="both",
         primary_beam_limit=0.2,
         continuum_mode="mvc",
     )
-    corrected = result["SKY_RESTORED_FLAT_SKY"]
+    corrected = image["SKY_RESTORED_FLAT_SKY"]
     assert corrected.dims == ("time", "taylor_term", "polarization", "l", "m")
 
-    kernel_ft = _clean_beam_kernel_ft(beam[0, 0], 8, 8, 1.0e-5, model.dtype, 1)
+    kernel_ft = clean_beam_kernel_ft(beam[0, 0], 8, 8, 1.0e-5, model.dtype, 1)
     for term in range(image.sizes["taylor_term"]):
         expected = primary_beam_corrected_plane(
             primary_beam[0, 0],
@@ -379,7 +422,7 @@ def test_primary_beam_correction_restores_every_taylor_term():
         )
         np.testing.assert_allclose(corrected.values[0, term, 0], expected)
         old_post_restore_division = (
-            result.SKY_RESTORED_FLAT_NOISE.values[0, term, 0] / primary_beam[0, 0]
+            image.SKY_RESTORED_FLAT_NOISE.values[0, term, 0] / primary_beam[0, 0]
         )
         assert not np.allclose(corrected.values[0, term, 0], old_post_restore_division)
 
@@ -403,44 +446,46 @@ def test_corrected_only_continuum_restoration_matches_the_both_product_path():
     both_image["PRIMARY_BEAM"].data[...] = primary_beam
     corrected_only_image = both_image.copy(deep=True)
 
-    both, _ = restore_continuum_image(
+    restore_continuum_image(
         both_image,
         primary_beam_limit=0.2,
         restoration_output="both",
         continuum_mode="mvc",
     )
-    corrected_only, _ = restore_continuum_image(
+    restore_continuum_image(
         corrected_only_image,
         primary_beam_limit=0.2,
         restoration_output="primary_beam_corrected",
         continuum_mode="mvc",
     )
 
-    assert "SKY_RESTORED_FLAT_NOISE" in both
-    assert "SKY_RESTORED_FLAT_NOISE" not in corrected_only
+    assert "SKY_RESTORED_FLAT_NOISE" in both_image
+    assert "SKY_RESTORED_FLAT_NOISE" not in corrected_only_image
     np.testing.assert_array_equal(
-        corrected_only.SKY_RESTORED_FLAT_SKY,
-        both.SKY_RESTORED_FLAT_SKY,
+        corrected_only_image.SKY_RESTORED_FLAT_SKY,
+        both_image.SKY_RESTORED_FLAT_SKY,
     )
-    np.testing.assert_array_equal(corrected_only.ALPHA, both.ALPHA)
-    np.testing.assert_array_equal(corrected_only.ALPHA_ERROR, both.ALPHA_ERROR)
-    np.testing.assert_array_equal(corrected_only.BETA, both.BETA)
-    expected_alpha = both.SKY_RESTORED_FLAT_SKY.isel(
+    np.testing.assert_array_equal(corrected_only_image.ALPHA, both_image.ALPHA)
+    np.testing.assert_array_equal(
+        corrected_only_image.ALPHA_ERROR, both_image.ALPHA_ERROR
+    )
+    np.testing.assert_array_equal(corrected_only_image.BETA, both_image.BETA)
+    expected_alpha = both_image.SKY_RESTORED_FLAT_SKY.isel(
         taylor_term=1
-    ) / both.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0)
-    np.testing.assert_array_equal(corrected_only.ALPHA, expected_alpha)
-    expected_beta = both.SKY_RESTORED_FLAT_SKY.isel(
+    ) / both_image.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0)
+    np.testing.assert_array_equal(corrected_only_image.ALPHA, expected_alpha)
+    expected_beta = both_image.SKY_RESTORED_FLAT_SKY.isel(
         taylor_term=2
-    ) / both.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0) - 0.5 * expected_alpha * (
+    ) / both_image.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0) - 0.5 * expected_alpha * (
         expected_alpha - 1.0
     )
-    np.testing.assert_array_equal(corrected_only.BETA, expected_beta)
+    np.testing.assert_array_equal(corrected_only_image.BETA, expected_beta)
     assert not np.allclose(
-        corrected_only.ALPHA,
-        both.SKY_RESTORED_FLAT_NOISE.isel(taylor_term=1)
-        / both.SKY_RESTORED_FLAT_NOISE.isel(taylor_term=0),
+        corrected_only_image.ALPHA,
+        both_image.SKY_RESTORED_FLAT_NOISE.isel(taylor_term=1)
+        / both_image.SKY_RESTORED_FLAT_NOISE.isel(taylor_term=0),
     )
-    assert corrected_only.attrs["data_groups"]["restored"]["sky"] == (
+    assert corrected_only_image.attrs["data_groups"]["restored"]["sky"] == (
         "SKY_RESTORED_FLAT_SKY"
     )
 
@@ -517,7 +562,9 @@ def test_spectral_index_error_is_finite_when_taylor_one_is_zero():
 
 def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore():
     """MFS restores intrinsic coefficients obtained from J(x) = A(x) I(x)."""
-    from astroviper.processing_functions.imaging.restore import _restore_image_arrays
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_image_arrays,
+    )
 
     image = make_continuum_image()
     image = image.drop_dims("taylor_term").assign_coords(taylor_term=np.arange(3))
@@ -550,14 +597,14 @@ def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore()
         "PRIMARY_BEAM_TAYLOR"
     )
 
-    result, _ = restore_continuum_image(
+    restore_continuum_image(
         image,
         primary_beam_limit=0.2,
         restoration_output="both",
         continuum_mode="mfs",
     )
 
-    expected_products, _ = _restore_image_arrays(
+    expected_products, _ = restore_image_arrays(
         intrinsic_residual,
         intrinsic_model,
         np.repeat(
@@ -569,19 +616,19 @@ def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore()
         output="apparent",
     )
     np.testing.assert_allclose(
-        result.SKY_RESTORED_FLAT_SKY,
+        image.SKY_RESTORED_FLAT_SKY,
         expected_products["apparent"],
     )
-    expected_residual = _divide_taylor_polynomials(
+    expected_residual = divide_taylor_polynomials(
         image.SKY_RESIDUAL,
         image.PRIMARY_BEAM_TAYLOR,
         0.2,
     )
     np.testing.assert_allclose(expected_residual, intrinsic_residual)
-    expected_alpha = result.SKY_RESTORED_FLAT_SKY.isel(
+    expected_alpha = image.SKY_RESTORED_FLAT_SKY.isel(
         taylor_term=1
-    ) / result.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0)
-    np.testing.assert_allclose(result.ALPHA, expected_alpha, equal_nan=True)
+    ) / image.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0)
+    np.testing.assert_allclose(image.ALPHA, expected_alpha, equal_nan=True)
 
 
 def test_mfs_taylor_division_excludes_zero_beam_at_zero_limit():
@@ -592,8 +639,8 @@ def test_mfs_taylor_division_excludes_zero_beam_at_zero_limit():
     beam.data[:, 0, :, 0, 0] = 0.0
     beam.data[:, 0, :, 0, 1] = np.nan
 
-    divided = _divide_taylor_polynomials(apparent, beam, limit=0.0)
-    model_divided = _divide_taylor_polynomials(
+    divided = divide_taylor_polynomials(apparent, beam, limit=0.0)
+    model_divided = divide_taylor_polynomials(
         apparent,
         beam,
         limit=0.0,
@@ -645,13 +692,15 @@ def _apply(planes, transform):
 
 
 def _target_kernel_and_transform():
-    from astroviper.processing_functions.imaging.restore import _clean_beam_kernel_ft
-    from tests.unit.processing_functions.imaging.test_restore import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_kernel_ft,
+    )
+    from tests.unit.processing_functions.imaging.imaging_conclude.test_restore import (
         _correcting_transform,
     )
 
     return (
-        _clean_beam_kernel_ft(TARGET_BEAM, 32, 32, 1.0e-5, np.float64, 1),
+        clean_beam_kernel_ft(TARGET_BEAM, 32, 32, 1.0e-5, np.float64, 1),
         _correcting_transform(32, 32, PSF_BEAM_PIXELS, TARGET_BEAM_PIXELS),
     )
 
@@ -680,7 +729,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
         data=_apply(image.SKY_RESIDUAL, transform)
     )
     divided_model, divided_residual = (
-        _divide_taylor_polynomials(
+        divide_taylor_polynomials(
             image[name].astype(np.float64), primary_beam_taylor, 0.2, **options
         ).values
         for name, options in (
@@ -696,45 +745,45 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
         np.nan,
     )
 
-    result, _ = restore_continuum_image(
+    restore_continuum_image(
         image,
         restoration_output=output,
         restoring_beam=TARGET_BEAM,
         continuum_mode="mfs",
     )
 
-    corrected = result.SKY_RESTORED_FLAT_SKY
+    corrected = image.SKY_RESTORED_FLAT_SKY
     inside = np.broadcast_to(primary_beam_taylor.values[:, :1] >= 0.2, corrected.shape)
     assert np.isfinite(corrected.values[inside]).all()
     assert np.isnan(corrected.values[~inside]).all()
     _assert_close(corrected, expected, dtype)
     if n_taylor_terms == 1:
-        assert "ALPHA" not in result
+        assert "ALPHA" not in image
         return
 
     flat_noise_zero = (
-        result.SKY_RESTORED_FLAT_NOISE.isel(taylor_term=0, drop=True)
+        image.SKY_RESTORED_FLAT_NOISE.isel(taylor_term=0, drop=True)
         if output == "both"
         else corrected.isel(taylor_term=0, drop=True)
-        * result.PRIMARY_BEAM_TAYLOR.isel(taylor_term=0, drop=True)
+        * image.PRIMARY_BEAM_TAYLOR.isel(taylor_term=0, drop=True)
     )
 
     def spectral_products(residual):
         return _restored_spectral_products(
             corrected,
-            _divide_taylor_polynomials(residual, result.PRIMARY_BEAM_TAYLOR, 0.2),
+            divide_taylor_polynomials(residual, image.PRIMARY_BEAM_TAYLOR, 0.2),
             flat_noise_restored_zero_da=flat_noise_zero,
-            flat_noise_residual_zero_da=result.SKY_RESIDUAL.isel(
+            flat_noise_residual_zero_da=image.SKY_RESIDUAL.isel(
                 taylor_term=0, drop=True
             ),
         )
 
-    unconvolved = spectral_products(result.SKY_RESIDUAL)
-    xr.testing.assert_equal(result.ALPHA, unconvolved["ALPHA"])
-    xr.testing.assert_equal(result.ALPHA_ERROR, unconvolved["ALPHA_ERROR"])
-    assert np.isfinite(result.ALPHA_ERROR).any()
+    unconvolved = spectral_products(image.SKY_RESIDUAL)
+    xr.testing.assert_equal(image.ALPHA, unconvolved["ALPHA"])
+    xr.testing.assert_equal(image.ALPHA_ERROR, unconvolved["ALPHA_ERROR"])
+    assert np.isfinite(image.ALPHA_ERROR).any()
     convolved = spectral_products(residual_to_beam.astype(dtype))
-    assert not np.allclose(result.ALPHA_ERROR, convolved["ALPHA_ERROR"], equal_nan=True)
+    assert not np.allclose(image.ALPHA_ERROR, convolved["ALPHA_ERROR"], equal_nan=True)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -750,7 +799,7 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
     def divided(planes):
         return np.divide(planes, primary_beam, out=np.zeros(model.shape), where=inside)
 
-    result, _ = restore_continuum_image(
+    restore_continuum_image(
         image,
         restoration_output="both",
         restoring_beam=TARGET_BEAM,
@@ -758,12 +807,12 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
     )
 
     _assert_close(
-        result.SKY_RESTORED_FLAT_NOISE,
+        image.SKY_RESTORED_FLAT_NOISE,
         _apply(model, kernel_ft) + _apply(residual, transform),
         dtype,
     )
     _assert_close(
-        result.SKY_RESTORED_FLAT_SKY,
+        image.SKY_RESTORED_FLAT_SKY,
         np.where(
             inside,
             _apply(divided(model), kernel_ft) + _apply(divided(residual), transform),
@@ -776,8 +825,8 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
     """Every Taylor term's principal residual takes the Taylor-zero H."""
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        _mtmfs_principal_residual_for_restoration,
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean import (
+        mtmfs_principal_residual_for_restoration,
     )
 
     image = _continuum_target_image(dtype).drop_dims("psf_taylor_order")
@@ -788,21 +837,21 @@ def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
         psf,
     )
     residual = image.SKY_RESIDUAL.copy(deep=True)
-    principal = _mtmfs_principal_residual_for_restoration(
+    principal = mtmfs_principal_residual_for_restoration(
         image.SKY_RESIDUAL, image.POINT_SPREAD_FUNCTION
     )
     kernel_ft, transform = _target_kernel_and_transform()
 
-    result, _ = restore_continuum_image(
+    restore_continuum_image(
         image, deconvolver="mtmfs", restoring_beam=TARGET_BEAM, continuum_mode="mfs"
     )
 
     _assert_close(
-        result.SKY_RESTORED_FLAT_NOISE,
+        image.SKY_RESTORED_FLAT_NOISE,
         _apply(image.SKY_MODEL, kernel_ft) + _apply(principal, transform),
         dtype,
     )
-    xr.testing.assert_identical(result.SKY_RESIDUAL, residual)
+    xr.testing.assert_identical(image.SKY_RESIDUAL, residual)
 
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
@@ -811,15 +860,16 @@ def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
 def test_continuum_target_equal_to_the_psf_beam_gives_the_none_result(
     continuum_mode, output, dtype
 ):
-    restored = [
+    restored = []
+    for restoring_beam in (None, [3.0e-5, 2.0e-5, 0.3]):
+        image = _continuum_target_image(dtype, continuum_mode)
         restore_continuum_image(
-            _continuum_target_image(dtype, continuum_mode),
+            image,
             restoration_output=output,
             restoring_beam=restoring_beam,
             continuum_mode=continuum_mode,
-        )[0]
-        for restoring_beam in (None, [3.0e-5, 2.0e-5, 0.3])
-    ]
+        )
+        restored.append(image)
     names = (
         "SKY_RESTORED_FLAT_NOISE",
         "SKY_RESTORED_FLAT_SKY",
@@ -840,14 +890,16 @@ def test_mfs_target_that_does_not_contain_the_psf_beam_keeps_the_residual(
     residual; one warning names the planes."""
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.restore import _restore_image_arrays
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_image_arrays,
+    )
 
     messages = []
     monkeypatch.setattr(logger, "warning", messages.append)
     image = _continuum_target_image(np.float64)
     narrow = [5.0e-5, 1.5e-5, 0.3]
     divided = {
-        name: _divide_taylor_polynomials(
+        name: divide_taylor_polynomials(
             image[name], image.PRIMARY_BEAM_TAYLOR, 0.2, **options
         ).values
         for name, options in (
@@ -855,7 +907,7 @@ def test_mfs_target_that_does_not_contain_the_psf_beam_keeps_the_residual(
             ("SKY_RESIDUAL", {}),
         )
     }
-    expected = _restore_image_arrays(
+    expected = restore_image_arrays(
         divided["SKY_RESIDUAL"],
         divided["SKY_MODEL"],
         np.broadcast_to(narrow, (1, 2, 1, 3)),
@@ -863,21 +915,22 @@ def test_mfs_target_that_does_not_contain_the_psf_beam_keeps_the_residual(
         output="apparent",
     )[0]["apparent"]
 
-    result, _ = restore_continuum_image(
+    restore_continuum_image(
         image,
         restoration_output="primary_beam_corrected",
         restoring_beam=narrow,
         continuum_mode="mfs",
     )
 
-    np.testing.assert_array_equal(result.SKY_RESTORED_FLAT_SKY, expected)
+    np.testing.assert_array_equal(image.SKY_RESTORED_FLAT_SKY, expected)
     assert len(messages) == 1
     assert "(0, 0)" in messages[0] and "(0, 1)" in messages[0]
 
 
 def test_continuum_restored_beam_variable_holds_the_target():
-    result, _ = restore_continuum_image(
-        _continuum_target_image(np.float32),
+    result = _continuum_target_image(np.float32)
+    restore_continuum_image(
+        result,
         restoring_beam=TARGET_BEAM,
         continuum_mode="mfs",
     )
@@ -908,14 +961,14 @@ def test_continuum_restore_without_a_target_records_the_beam_of_stokes_i():
     beams = [[[3.0e-5, 2.0e-5, 0.3], [4.0e-5, 2.5e-5, -0.2]]]
     image = _psf_beams(_restore_memory_image(16, 2), beams)
 
-    result, _ = restore_continuum_image(image, continuum_mode="mfs")
+    restore_continuum_image(image, continuum_mode="mfs")
 
-    restored_beam = result.BEAM_FIT_PARAMS_SKY_RESTORED
+    restored_beam = image.BEAM_FIT_PARAMS_SKY_RESTORED
     assert restored_beam.dims == ("time", "polarization", "beam_params_label")
     assert restored_beam.beam_params_label.values.tolist() == ["major", "minor", "pa"]
     assert restored_beam.attrs == {"type": "beam_fit_params_sky", "units": "rad"}
     np.testing.assert_array_equal(restored_beam, [[beams[0][0], beams[0][0]]])
-    restored_group = result.attrs["data_groups"]["restored"]
+    restored_group = image.attrs["data_groups"]["restored"]
     assert restored_group["beam_fit_params_sky"] == "BEAM_FIT_PARAMS_SKY_RESTORED"
 
 
@@ -927,10 +980,10 @@ def test_continuum_restore_without_a_target_records_the_taylor_zero_beam():
         [[[[3.0e-5, 2.0e-5, 0.3]], [[5.0e-5, 4.0e-5, -1.0]]]],
     )
 
-    result, _ = restore_continuum_image(image)
+    restore_continuum_image(image)
 
     np.testing.assert_array_equal(
-        result.BEAM_FIT_PARAMS_SKY_RESTORED,
+        image.BEAM_FIT_PARAMS_SKY_RESTORED,
         [[[[3.0e-5, 2.0e-5, 0.3]], [[3.0e-5, 2.0e-5, 0.3]]]],
     )
 
@@ -955,10 +1008,10 @@ def test_continuum_restore_without_a_target_fills_planes_without_a_fit(
         beams[0, 0] = np.nan
     image = _psf_beams(image, beams)
 
-    result, _ = restore_continuum_image(image, continuum_mode="mfs")
+    restore_continuum_image(image, continuum_mode="mfs")
 
     np.testing.assert_array_equal(
-        result.BEAM_FIT_PARAMS_SKY_RESTORED,
+        image.BEAM_FIT_PARAMS_SKY_RESTORED,
         np.broadcast_to(beams[0, 0] if first_time_fitted else NO_FIT_BEAM, (2, 2, 3)),
     )
 
@@ -1133,12 +1186,18 @@ def test_mvc_grid_accumulates_child_into_full_image_frequency_axis(
         grid[:, observed_frequency_map, ...] = 1.0
         normalization[:, observed_frequency_map, ...] = 1.0
 
-    module_name = "astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp"
+    module_name = "astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp"
     extension_module = ModuleType(module_name)
     extension_module.anti_alias_grid = fake_grid
     monkeypatch.setitem(sys.modules, module_name, extension_module)
 
-    add_visibility_grid_mvc_single_field(ms_xds, np.ones(8), image)
+    add_visibility_grid_single_field(
+        ms_xds,
+        as_gridding_kernel(np.ones(8)),
+        image,
+        frequency_map=get_frequency_map(image, ms_xds),
+        n_frequency_planes=image.sizes["frequency"],
+    )
 
     np.testing.assert_array_equal(observed_frequency_map, [1, 3])
     assert image.VISIBILITY.shape[1] == image_frequencies.size
@@ -1188,20 +1247,34 @@ def test_mvc_grid_preserves_frequency_boundaries_across_children(grid_dtype):
         attrs={"type": "image_dataset", "data_groups": {"residual": {}}},
     )
     frequency_attrs = {
-        "full_image_frequencies": full_axis.tolist(),
+        "frequency_boundaries": calculate_frequency_boundaries(full_axis),
         "units": "Hz",
         "observer": "lsrk",
     }
     image.frequency.attrs.update(frequency_attrs)
     kernel = make_gridding_kernel({"type": "prolate_spheroidal_casa"}, 1.2)
-    add_visibility_grid_mvc_single_field(child, kernel, image, complex_dtype=grid_dtype)
+    add_visibility_grid_single_field(
+        child,
+        kernel,
+        image,
+        complex_dtype=grid_dtype,
+        frequency_map=get_frequency_map(image, child),
+        n_frequency_planes=image.sizes["frequency"],
+    )
     assert image.frequency.attrs == frequency_attrs
     first_grid = image.VISIBILITY.values.copy()
     first_sum = image.VISIBILITY_NORMALIZATION.values.copy()
     assert np.any(first_grid != 0)
     grid_pointer = image.VISIBILITY.values.ctypes.data
     sum_pointer = image.VISIBILITY_NORMALIZATION.values.ctypes.data
-    add_visibility_grid_mvc_single_field(child, kernel, image, complex_dtype=grid_dtype)
+    add_visibility_grid_single_field(
+        child,
+        kernel,
+        image,
+        complex_dtype=grid_dtype,
+        frequency_map=get_frequency_map(image, child),
+        n_frequency_planes=image.sizes["frequency"],
+    )
     assert image.frequency.attrs == frequency_attrs
     assert image.VISIBILITY.values.ctypes.data == grid_pointer
     assert image.VISIBILITY_NORMALIZATION.values.ctypes.data == sum_pointer
@@ -1262,7 +1335,7 @@ def test_mfs_grid_accumulates_normalization_across_processing_children(monkeypat
         grid += weight_sum[..., None, None]
         normalization += weight_sum
 
-    module_name = "astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp"
+    module_name = "astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp"
     extension_module = ModuleType(module_name)
     extension_module.anti_alias_grid = fake_grid
     monkeypatch.setitem(sys.modules, module_name, extension_module)
@@ -1270,7 +1343,7 @@ def test_mfs_grid_accumulates_normalization_across_processing_children(monkeypat
     for child_weight in (2.0, 3.0):
         add_visibility_grid_continuum_single_field(
             make_child(child_weight),
-            np.ones(8),
+            as_gridding_kernel(np.ones(8)),
             image,
             n_taylor_terms=1,
             reference_frequency=1.0e9,
@@ -1316,7 +1389,7 @@ def test_mvc_channel_psf_conversion_matches_taylor_equations():
         residual_taylor,
         psf_taylor,
         effective_pb,
-    ) = _convert_mvc_cubes_to_taylor_normal_equations(
+    ) = convert_mvc_cubes_to_taylor_normal_equations(
         _frequency_cube(residual, frequency),
         _frequency_cube(psf, frequency),
         _frequency_cube(pb, frequency),
@@ -1355,7 +1428,7 @@ def test_mvc_local_beam_moments_apply_spatial_g_inverse_preconditioner():
     weight = np.array([1.0, 2.0, 3.0])
 
     residual_taylor, psf_taylor, effective_pb = (
-        _convert_mvc_cubes_to_taylor_normal_equations(
+        convert_mvc_cubes_to_taylor_normal_equations(
             _frequency_cube(residual, frequency),
             _frequency_cube(psf, frequency),
             _frequency_cube(primary_beam, frequency),
@@ -1397,7 +1470,7 @@ def test_mvc_conversion_uses_psf_weights_for_common_response():
     psf = np.array([1.0, 4.0])
     pb = np.array([0.5, 1.5])
 
-    _, psf_taylor, effective_pb = _convert_mvc_cubes_to_taylor_normal_equations(
+    _, psf_taylor, effective_pb = convert_mvc_cubes_to_taylor_normal_equations(
         _frequency_cube([2.0, 6.0], frequency),
         _frequency_cube(psf, frequency),
         _frequency_cube(pb, frequency),
@@ -1425,7 +1498,7 @@ def test_mvc_conversion_preserves_single_precision_image_products():
     cube = _frequency_cube([1.0, 2.0], frequency).astype(np.float32)
     normalization = _frequency_normalization([1.0, 1.0], frequency)
 
-    residual, psf, primary_beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    residual, psf, primary_beam = convert_mvc_cubes_to_taylor_normal_equations(
         cube,
         cube,
         cube,
@@ -1453,7 +1526,7 @@ def test_mvc_map_contributions_reduce_to_full_cube_result(
     primary_beam_cube = _frequency_cube([0.5, 0.7, 1.1, 1.3], frequency)
     normalization = _frequency_normalization([1.0, 2.0, 3.0, 4.0], frequency)
 
-    expected = _convert_mvc_cubes_to_taylor_normal_equations(
+    expected = convert_mvc_cubes_to_taylor_normal_equations(
         residual_cube,
         psf_cube,
         primary_beam_cube,
@@ -1517,8 +1590,8 @@ def test_mvc_prediction_applies_channel_over_effective_primary_beam():
         dims=("time", "polarization", "l", "m"),
         coords={"time": [0], "polarization": ["I"], "l": [0.0], "m": [0.0]},
     )
-    actual = apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
-    np.testing.assert_allclose(actual.squeeze(), [5.0, 30.0])
+    apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
+    np.testing.assert_allclose(model.squeeze(), [5.0, 30.0])
 
 
 def test_mvc_primary_beam_taylor_fit_survives_chunk_reduction():
@@ -1726,8 +1799,8 @@ def test_mvc_prediction_masks_zero_effective_beam_without_warning():
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        actual = apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
-    np.testing.assert_array_equal(actual, 0.0)
+        apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
+    np.testing.assert_array_equal(model, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -1764,7 +1837,7 @@ def test_mvc_residual_uses_casa_cancelled_primary_beam_moments(channel_pb):
         )
 
     channel_beam = two_pixel_cube(1.0, channel_pb)
-    _, _, effective_beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    _, _, effective_beam = convert_mvc_cubes_to_taylor_normal_equations(
         two_pixel_cube(0.0, 0.0),
         two_pixel_cube(1.0, 0.0),
         channel_beam,
@@ -1773,11 +1846,8 @@ def test_mvc_residual_uses_casa_cancelled_primary_beam_moments(channel_pb):
         mvc_model_update_approximation="channel_psf",
         **options,
     )
-    prediction = apply_mvc_primary_beam_convention(
-        two_pixel_cube(0.0, model_change[0] + model_change[1] * x),
-        channel_beam,
-        effective_beam,
-    )
+    prediction = two_pixel_cube(0.0, model_change[0] + model_change[1] * x)
+    apply_mvc_primary_beam_convention(prediction, channel_beam, effective_beam)
     residual, _, _ = finalize_mvc_taylor_normal_equations(
         make_mvc_taylor_normal_equation_contributions(
             -prediction,
@@ -1820,7 +1890,7 @@ def test_mvc_channel_near_beam_null_adds_bounded_residual(channel_pb):
     frequency = np.linspace(0.85e9, 1.15e9, nchan)
     weight = _frequency_normalization(np.ones(nchan), frequency)
     for channel in range(nchan):
-        residual, _, effective_beam = _convert_mvc_cubes_to_taylor_normal_equations(
+        residual, _, effective_beam = convert_mvc_cubes_to_taylor_normal_equations(
             _frequency_cube(np.eye(nchan)[channel], frequency),
             _frequency_cube(np.ones(nchan), frequency),
             _frequency_cube(channel_pb, frequency),
@@ -1851,7 +1921,7 @@ def _mvc_image_point_sources(
     Returns the Taylor model, effective beam, and final Taylor-zero residual
     peak.
     """
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
 
     size, centre, n_taylor_terms = 64, 32, 2
     x = (np.arange(8) - 3.5) / 32.0
@@ -1900,11 +1970,11 @@ def _mvc_image_point_sources(
     for _ in range(20):
         apparent = sky.copy()
         if effective_beam is not None:
-            apparent -= apply_mvc_primary_beam_convention(
-                cube(np.einsum("ct,tij->cij", basis, model)),
-                cube(channel_beam),
-                effective_beam,
-            ).values[0, :, 0]
+            prediction = cube(np.einsum("ct,tij->cij", basis, model))
+            apply_mvc_primary_beam_convention(
+                prediction, cube(channel_beam), effective_beam
+            )
+            apparent -= prediction.values[0, :, 0]
         padded = np.zeros((8, 2 * size, 2 * size))
         padded[:, :size, :size] = apparent
         residual_cube = np.fft.irfft2(np.fft.rfft2(padded) * psf_ft)[:, :size, :size]
@@ -2078,7 +2148,7 @@ def test_mfs_primary_beam_is_evaluated_at_reference_frequency(
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    result = _convert_primary_beam_to_reference_frequency(
+    convert_primary_beam_to_reference_frequency(
         image,
         image_params=image_params,
         reference_frequency=1.5e9,
@@ -2097,14 +2167,14 @@ def test_mfs_primary_beam_is_evaluated_at_reference_frequency(
         if make_primary_beam_taylor
         else None,
     )
-    assert "PRIMARY_BEAM_REFERENCE" in result
-    assert ("MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR" in result) is (make_primary_beam_taylor)
-    assert ("MFS_PRIMARY_BEAM_FIT_MOMENTS" in result) is make_primary_beam_taylor
-    assert "PRIMARY_BEAM" not in result
-    assert result["PRIMARY_BEAM_REFERENCE"].attrs["reference_frequency"] == 1.5e9
+    assert "PRIMARY_BEAM_REFERENCE" in image
+    assert ("MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR" in image) is (make_primary_beam_taylor)
+    assert ("MFS_PRIMARY_BEAM_FIT_MOMENTS" in image) is make_primary_beam_taylor
+    assert "PRIMARY_BEAM" not in image
+    assert image["PRIMARY_BEAM_REFERENCE"].attrs["reference_frequency"] == 1.5e9
     if make_primary_beam_taylor:
-        assert result.MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR.shape == (1, 2, 1, 8, 8)
-        assert result.MFS_PRIMARY_BEAM_FIT_MOMENTS.shape == (1, 3, 1)
+        assert image.MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR.shape == (1, 2, 1, 8, 8)
+        assert image.MFS_PRIMARY_BEAM_FIT_MOMENTS.shape == (1, 3, 1)
 
 
 def test_mfs_channel_imaging_weight_sums_accumulate_children_and_nan_flags():
@@ -2142,7 +2212,7 @@ def test_mfs_channel_imaging_weight_sums_accumulate_children_and_nan_flags():
         }
     )
 
-    actual = _mfs_channel_imaging_weight_sums(processing_set, image, "base")
+    actual = mfs_channel_imaging_weight_sums(processing_set, image, "base")
 
     np.testing.assert_array_equal(actual, [[13.0, 16.0], [19.0, 18.0]])
     assert actual.attrs["description"].startswith("Post-flagging")
@@ -2154,20 +2224,13 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
 
     frequency = np.asarray([0.8e9, 1.0e9, 1.2e9])
     polarization = ["XX", "YY"]
-    channel_beam = np.asarray(
-        [
-            [[0.75], [0.8]],
-            [[1.0], [1.0]],
-            [[1.1], [1.3]],
-        ]
-    ).reshape(3, 2, 1, 1)
+    channel_beam = np.asarray([0.75, 1.0, 1.1]).reshape(3, 1, 1)
 
-    def evaluate_primary_beam(frequencies, polarizations, *args, **kwargs):
-        frequencies = np.asarray(frequencies)
+    def beam_image(image_params, l, m, frequencies, dtype):  # noqa: E741
         indices = [np.flatnonzero(frequency == value)[0] for value in frequencies]
-        return channel_beam[None, indices, ...]
+        return channel_beam[indices]
 
-    monkeypatch.setattr(continuum_beam, "evaluate_primary_beam", evaluate_primary_beam)
+    monkeypatch.setattr(continuum_beam, "continuum_primary_beam_image", beam_image)
     image = xr.Dataset(
         coords={
             "time": [0],
@@ -2184,9 +2247,13 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
         coords={"frequency": frequency, "polarization": polarization},
     )
 
-    result = _convert_primary_beam_to_reference_frequency(
+    convert_primary_beam_to_reference_frequency(
         image,
-        image_params={"image_size": [1, 1]},
+        image_params={
+            "image_size": [1, 1],
+            "list_dish_diameters": [10.7],
+            "list_blockage_diameters": [0.75],
+        },
         reference_frequency=1.0e9,
         n_taylor_terms=2,
         float_dtype=np.float64,
@@ -2197,7 +2264,7 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
     expected_numerator = np.stack(
         [
             np.sum(
-                spectral_weights.values * channel_beam[..., 0, 0] * x[:, None] ** order,
+                spectral_weights.values * channel_beam[..., 0] * x[:, None] ** order,
                 axis=0,
             )
             for order in range(2)
@@ -2210,11 +2277,11 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
         ]
     )
     np.testing.assert_allclose(
-        result.MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR.values.squeeze((0, 3, 4)),
+        image.MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR.values.squeeze((0, 3, 4)),
         expected_numerator,
     )
     np.testing.assert_allclose(
-        result.MFS_PRIMARY_BEAM_FIT_MOMENTS.values.squeeze(0), expected_moments
+        image.MFS_PRIMARY_BEAM_FIT_MOMENTS.values.squeeze(0), expected_moments
     )
     expected_coefficients = np.stack(
         [
@@ -2231,10 +2298,10 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
         ],
         axis=1,
     )
-    fitted = fit_mfs_primary_beam_taylor(result, primary_beam_limit=0.2)
+    fitted = fit_mfs_primary_beam_taylor(image, primary_beam_limit=0.2)
     np.testing.assert_allclose(fitted.values.squeeze((0, 3, 4)), expected_coefficients)
     assert (
-        result.MFS_PRIMARY_BEAM_FIT_MOMENTS.attrs["spectral_weighting"]
+        image.MFS_PRIMARY_BEAM_FIT_MOMENTS.attrs["spectral_weighting"]
         == "post_flagging_imaging_weight_sum"
     )
 
@@ -2282,7 +2349,7 @@ def test_prepare_mfs_model_transforms_and_fourier_converts_all_terms(
     monkeypatch.setattr(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis."
         "transform_polarization_basis",
-        lambda dataset, **kwargs: dataset,
+        lambda dataset, **kwargs: dataset.copy(deep=False),
     )
 
     fft_options = {}
@@ -2296,8 +2363,8 @@ def test_prepare_mfs_model_transforms_and_fourier_converts_all_terms(
         return dataset
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder."
-        "fft_norm_continuum_img_xds",
+        "astroviper.processing_functions.imaging.normalization.normalize_image."
+        "fft_norm_img_xds",
         fake_fft,
     )
     result = prepare_model_uv_continuum_single_field(
@@ -2308,8 +2375,9 @@ def test_prepare_mfs_model_transforms_and_fourier_converts_all_terms(
         image_data_group_out_name="model_uv",
         gridding_kernel_params=gridding_kernel_params,
     )
-    assert fft_options["gridding_kernel"] is make_gridding_kernel(
-        gridding_kernel_params, 1.2
+    assert np.shares_memory(
+        fft_options["gcf_xds"]["ANTI_ALIAS"].values,
+        make_gridding_kernel(gridding_kernel_params, 1.2)["ANTI_ALIAS"].values,
     )
     assert result.VISIBILITY_MODEL.sizes["taylor_term"] == 2
     assert result.VISIBILITY_MODEL.attrs["n_taylor_terms"] == 2
@@ -2367,7 +2435,7 @@ def test_prepare_mvc_model_evaluates_taylor_terms_and_channel_beams(
     monkeypatch.setattr(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis."
         "transform_polarization_basis",
-        lambda dataset, **kwargs: dataset,
+        lambda dataset, **kwargs: None,
     )
     fft_options = {}
 
@@ -2376,7 +2444,7 @@ def test_prepare_mvc_model_evaluates_taylor_terms_and_channel_beams(
         return dataset
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder."
+        "astroviper.processing_functions.imaging.normalization.normalize_image."
         "fft_norm_img_xds",
         fake_fft,
     )
@@ -2394,8 +2462,9 @@ def test_prepare_mvc_model_evaluates_taylor_terms_and_channel_beams(
         image_data_group_out_name="model_uv",
         gridding_kernel_params=gridding_kernel_params,
     )
-    assert fft_options["gridding_kernel"] is make_gridding_kernel(
-        gridding_kernel_params, 1.2
+    assert np.shares_memory(
+        fft_options["gcf_xds"]["ANTI_ALIAS"].values,
+        make_gridding_kernel(gridding_kernel_params, 1.2)["ANTI_ALIAS"].values,
     )
     repeated = prepare_model_uv_mvc_single_field(
         model,
@@ -2430,14 +2499,11 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
     monkeypatch, continuum_mode
 ):
     """The processing entry point runs setup once and MVC image conversion locally."""
-    import importlib
-
     import pandas as pd
     import xradio.image.image_xds  # noqa: F401
 
-    module = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
     image = xr.Dataset(
         {
             "PRIMARY_BEAM": xr.DataArray([1.0], dims=("frequency",)),
@@ -2447,7 +2513,13 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         coords={"frequency": [1.0e9]},
         attrs={
             "type": "image_dataset",
-            "data_groups": {"residual": {"primary_beam": "PRIMARY_BEAM"}},
+            "data_groups": {
+                "residual": {
+                    "primary_beam": "PRIMARY_BEAM",
+                    "visibility_normalization": "VISIBILITY_NORMALIZATION",
+                    "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
+                }
+            },
         },
     )
     kernel_params = {
@@ -2460,34 +2532,38 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
 
     def fake_setup(*args, **kwargs):
         received["setup"].append(kwargs["gridding_kernel_params"])
-        return args[1], pd.DataFrame({"T_setup": [1.0]}), 1.0
+        return pd.DataFrame({"T_setup": [1.0]})
 
     def fake_cycle(*args, **kwargs):
         received["cycle"].append(kwargs["gridding_kernel_params"])
-        return args[1], pd.DataFrame({"T_grid": [1.0]})
+        return pd.DataFrame({"T_grid": [1.0]})
 
-    monkeypatch.setattr(
-        module, "imaging_preparation_continuum_single_field", fake_setup
+    imager = next(
+        imager
+        for imager in IMAGERS.values()
+        if imager.imaging_kind == "continuum"
+        and imager.continuum_mode == continuum_mode
     )
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_cycle_continuum_single_field."
-        "residual_cycle_continuum_single_field",
-        fake_cycle,
-    )
+
+    class StageSpy(imager):
+        imaging_setup = staticmethod(fake_setup)
+        residual_update = staticmethod(fake_cycle)
+
+    monkeypatch.setitem(IMAGERS, imager.name, StageSpy)
 
     def fake_ifft(dataset, image_data_group_out_modified, **kwargs):
-        received["ifft"].append(kwargs["gridding_kernel"])
-        name = next(iter(image_data_group_out_modified.values()))
+        received["ifft"].append(kwargs["gcf_xds"])
+        ((role, name),) = image_data_group_out_modified.items()
         dataset[name] = xr.DataArray([0.0], dims=("frequency",))
-        return dataset
+        dataset.attrs["data_groups"]["residual"][role] = name
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder."
+        "astroviper.processing_functions.imaging.normalization.normalize_image."
         "ifft_norm_img_xds",
         fake_ifft,
     )
     monkeypatch.setattr(
-        module,
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "make_mvc_taylor_normal_equation_contributions",
         lambda *args, **kwargs: xr.Dataset(
             {
@@ -2496,24 +2572,27 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
             }
         ),
     )
-    result, timing = residual_update_continuum_single_field(
+    timing = residual_update_continuum_single_field(
         {},
         image,
         {"n_taylor_terms": 2, "reference_frequency": 1.0e9, "fft_padding": 1.2},
         {},
-        continuum_mode=continuum_mode,
+        imager=imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
         is_first_cycle=True,
         gridding_kernel_params=kernel_params,
     )
     assert timing.iloc[0].n_taylor_terms == 2
     assert received["setup"] == received["cycle"] == [kernel_params]
     kernel = make_gridding_kernel(kernel_params, 1.2)
-    assert received["ifft"] == ([kernel, kernel] if continuum_mode == "mvc" else [])
+    assert [
+        np.shares_memory(gcf_xds["ANTI_ALIAS"].values, kernel["ANTI_ALIAS"].values)
+        for gcf_xds in received["ifft"]
+    ] == ([True, True] if continuum_mode == "mvc" else [])
     if continuum_mode == "mvc":
-        assert "SKY_RESIDUAL_MVC_CUBE" in result
-        assert "POINT_SPREAD_FUNCTION_MVC_CUBE" in result
-        np.testing.assert_array_equal(result["MVC_RESIDUAL_TAYLOR_NUMERATOR"], [0.0])
-        np.testing.assert_array_equal(result["MVC_RESIDUAL_WEIGHT_SUM"], [1.0])
+        assert "SKY_RESIDUAL_MVC_CUBE" in image
+        assert "POINT_SPREAD_FUNCTION_MVC_CUBE" in image
+        np.testing.assert_array_equal(image["MVC_RESIDUAL_TAYLOR_NUMERATOR"], [0.0])
+        np.testing.assert_array_equal(image["MVC_RESIDUAL_WEIGHT_SUM"], [1.0])
 
 
 @pytest.mark.parametrize("continuum_mode,degrid_time", [("mfs", 0.3), ("mvc", 0.5)])
@@ -2525,6 +2604,8 @@ def test_residual_cycle_times_prediction_stages_once(
     import time
 
     import pandas as pd
+
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
     image = xr.Dataset(
         coords={"frequency": [1.0e9]},
@@ -2549,42 +2630,37 @@ def test_residual_cycle_times_prediction_stages_once(
         return xr.Dataset()
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_cycle_continuum_single_field."
+        "astroviper.processing_functions.imaging.residual_update.make_visibility_model."
         "make_visibility_model_continuum_single_field",
         fake_predict,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.image_continuum_single_field."
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "prepare_model_uv_mvc_single_field",
         fake_prepare_model,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update."
+        "astroviper.processing_functions.imaging.residual_update.make_visibility_model."
         "make_visibility_model_single_field",
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update."
+        "astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities."
         "calculate_residual_visibilities",
         lambda *args, **kwargs: None,
     )
 
-    def fake_grid(*args, **kwargs):
-        assert kwargs["input_checked"] is True
-        return args[1], pd.DataFrame()
-
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum."
+    for function in (
         "make_undeconvolved_image_continuum_single_field",
-        fake_grid,
-    )
+        "make_undeconvolved_image_single_field",
+    ):
+        monkeypatch.setattr(
+            "astroviper.processing_functions.imaging.residual_update."
+            f"make_undeconvolved_image.{function}",
+            lambda *args, **kwargs: pd.DataFrame(),
+        )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum_mvc."
-        "make_undeconvolved_image_mvc_single_field",
-        fake_grid,
-    )
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.image_continuum_single_field."
+        "astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid."
         "form_residual_grid_from_cache",
         lambda observed, current, **kwargs: current,
     )
@@ -2596,13 +2672,18 @@ def test_residual_cycle_times_prediction_stages_once(
     clock = iter(times)
     monkeypatch.setattr(time, "time", lambda: next(clock))
 
-    _, timing = residual_cycle_continuum_single_field(
+    imager = next(
+        imager
+        for imager in IMAGERS.values()
+        if imager.imaging_kind == "continuum"
+        and imager.continuum_mode == continuum_mode
+    )
+    timing = imager.residual_update(
         {},
         image,
         xr.Dataset(),
         image_params,
         is_first_cycle=False,
-        continuum_mode=continuum_mode,
         model_xds=xr.Dataset(),
         primary_beam_xds=xr.Dataset(),
         visibility_memory_mode=visibility_memory_mode,
@@ -2649,16 +2730,20 @@ def test_shared_degridder_registers_output_and_calls_cpp_kernel(monkeypatch):
         vis[...] = 3.0
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp."
+        "astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp."
         "anti_alias_degrid",
         fake_kernel,
     )
     degrid_visibility_grid_single_field(
         ms,
-        np.ones(400),  # support-7 half kernel table, oversampling 100
+        as_gridding_kernel(
+            np.ones(400)  # support-7 half kernel table, oversampling 100
+        ),
         geometry,
         np.ones((1, 2, 1, 2, 2), dtype=np.complex64),
-        [0, 1],
+        time_map=[0],
+        frequency_map=[0, 1],
+        polarization_map=[0],
         fft_padding=1.0,
     )
     assert called["shape"] == (1, 2, 1, 2, 2)
@@ -2694,17 +2779,21 @@ def test_shared_degridder_allocates_model_from_weights_without_observed_data(
     )
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp."
+        "astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp."
         "anti_alias_degrid",
         lambda grid, vis, *args, **kwargs: vis.fill(2.0),
     )
 
     degrid_visibility_grid_single_field(
         ms,
-        np.ones(400),  # support-7 half kernel table, oversampling 100
+        as_gridding_kernel(
+            np.ones(400)  # support-7 half kernel table, oversampling 100
+        ),
         geometry,
         np.ones((1, 2, 1, 2, 2), dtype=np.complex64),
-        [0, 1],
+        time_map=[0],
+        frequency_map=[0, 1],
+        polarization_map=[0],
         fft_padding=1.0,
     )
 
@@ -2715,12 +2804,12 @@ def test_shared_degridder_allocates_model_from_weights_without_observed_data(
 
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask):
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
         build_continuum_residual_imaging_dict,
     )
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         get_per_cycle_limits,
+        make_cycle_control_state,
     )
 
     residual = np.full((2, 3, 2, 3, 4), 1000.0)
@@ -2743,13 +2832,13 @@ def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask)
     original = image.copy(deep=True)
     params = {"gain": 0.1}
     stats = build_continuum_residual_imaging_dict(image, "residual", params)
-    assert len(stats.data) == 4
-    for key, values in stats.data.items():
+    assert len(stats) == 4
+    for key, values in stats.items():
         assert key.chan == 0
         assert values["peakres"] == [peaks[key.time, key.pol]]
         assert values["masksum"] == [8 if with_mask else 12]
         assert values["max_psf_sidelobe"] == 0.2
-    controller = CycleController(max_iter=10, max_iter_per_cycle=3)
+    controller = make_cycle_control_state(max_iter=10, max_iter_per_cycle=3)
     limits, thresholds = get_per_cycle_limits(controller, stats)
     assert limits.shape == (2, 1, 2)
     np.testing.assert_array_equal(limits, 3)
@@ -2758,7 +2847,7 @@ def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask)
 
 
 def test_continuum_statistics_record_taylor_zero_entropy():
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
         build_continuum_residual_imaging_dict,
     )
 
@@ -2782,7 +2871,7 @@ def test_continuum_statistics_record_taylor_zero_entropy():
     )
 
     disabled = build_continuum_residual_imaging_dict(image, "residual", {"gain": 0.1})
-    for fields in disabled.data.values():
+    for fields in disabled.values():
         assert len(fields["entropy"]) == len(fields["residual_snr"]) == 1
         # the residual statistics are those of Taylor term zero
         assert fields["rms_in_mask"][0] < 100
@@ -2798,8 +2887,8 @@ def test_continuum_statistics_record_taylor_zero_entropy():
             "entropy_flux_bins": 8,
         },
     )
-    quiet = enabled.data[Key(time=0, chan=0, pol=0)]
-    bright = enabled.data[Key(time=0, chan=0, pol=1)]
+    quiet = enabled[Key(time=0, chan=0, pol=0)]
+    bright = enabled[Key(time=0, chan=0, pol=1)]
     assert np.isfinite(quiet["entropy"][0])
     assert quiet["residual_snr"][0] < 6.0
     assert np.isnan(bright["entropy"][0])
@@ -2808,8 +2897,10 @@ def test_continuum_statistics_record_taylor_zero_entropy():
 
 @pytest.mark.parametrize("explicit_mask", [False, True])
 def test_refreshed_statistics_respect_clean_support(explicit_mask):
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        _continuum_clean_support,
+    from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+        continuum_clean_support,
+    )
+    from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
         build_continuum_residual_imaging_dict,
     )
 
@@ -2835,17 +2926,16 @@ def test_refreshed_statistics_respect_clean_support(explicit_mask):
     if explicit_mask:
         image["MASK"] = (("l", "m"), [[True, False], [True, True]])
         image.attrs["data_groups"]["residual"]["mask"] = "MASK"
-    support = _continuum_clean_support(
+    support = continuum_clean_support(
         image,
         "residual",
-        image.R.isel(taylor_term=0, drop=True),
         {"primary_beam_limit": 0.2},
     )
     assert support.flags.c_contiguous
     stats = build_continuum_residual_imaging_dict(
         image, "residual", {"primary_beam_limit": 0.2}
     )
-    fields = next(iter(stats.data.values()))
+    fields = next(iter(stats.values()))
     assert fields["peakres"] == [0.05]
     assert fields["peakres_nomask"] == [10.0]
     assert fields["masksum"] == [2]
@@ -2856,7 +2946,7 @@ def test_refreshed_statistics_respect_clean_support(explicit_mask):
 def test_mvc_clips_channel_beams_in_casa_taylor_products(clipped_pb):
     """A clipped channel contributes weight but no residual, PSF, or PB signal."""
     frequency = np.array([0.9e9, 1.1e9])
-    residual, psf, pb = _convert_mvc_cubes_to_taylor_normal_equations(
+    residual, psf, pb = convert_mvc_cubes_to_taylor_normal_equations(
         _frequency_cube([5.0, 100.0], frequency),
         _frequency_cube([2.0, 10.0], frequency),
         _frequency_cube([1.0, clipped_pb], frequency),
@@ -3017,3 +3107,56 @@ def test_auto_mask_passes_on_threshold_reached(reached, stopped):
         threshold_reached=None if reached is None else np.full((1, 1, 2), reached),
     )
     assert updated["planes_stopped"][0, 0, 0] == stopped
+
+
+def _fft_backends_seen(monkeypatch):
+    """(function, fft_backend) of every call of the FFT module's restore and mask
+    forms, in call order."""
+    from astroviper.processing_functions import fft
+
+    seen = []
+    for name in ("rfft2", "irfft2", "ifft", "irfft", "set_workers"):
+        real = getattr(fft, name)
+
+        def spy(*args, _real=real, _name=name, **kwargs):
+            seen.append((_name, kwargs["fft_backend"]))
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(fft, name, spy)
+    return seen
+
+
+@pytest.mark.parametrize("fft_backend", ["numpy", "pyfftw"])
+@pytest.mark.parametrize("output", ["apparent", "primary_beam_corrected", "both"])
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+def test_the_continuum_restore_runs_every_transform_in_its_fft_backend(
+    mode, output, fft_backend, monkeypatch
+):
+    image = make_continuum_image(continuum_mode=mode)
+    image["PRIMARY_BEAM"].data[...] = np.linspace(0.25, 1.0, 64).reshape(
+        image["PRIMARY_BEAM"].shape
+    )
+    seen = _fft_backends_seen(monkeypatch)
+    restore_continuum_image(
+        image,
+        restoration_output=output,
+        primary_beam_limit=0.2,
+        continuum_mode=mode,
+        fft_backend=fft_backend,
+    )
+    assert seen and {value for _, value in seen} == {fft_backend}
+
+
+@pytest.mark.parametrize("fft_backend", ["numpy", "pyfftw"])
+def test_the_continuum_mask_runs_every_transform_in_its_fft_backend(
+    fft_backend, monkeypatch
+):
+    seen = _fft_backends_seen(monkeypatch)
+    make_auto_mask_continuum(
+        _continuum_image_with_two_sources(),
+        {},
+        primary_beam_limit=0.2,
+        fft_backend=fft_backend,
+    )
+    assert {name for name, _ in seen} == {"set_workers", "rfft2", "irfft2"}
+    assert {value for _, value in seen} == {fft_backend}

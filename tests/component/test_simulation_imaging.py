@@ -13,15 +13,15 @@ from xradio.schema.check import check_datatree
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.processing_functions.simulation.antenna_beams import (
-    airy_disk_response,
-)
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import (
+from astroviper.processing_functions.antenna_beams.airy_disk import airy_disk_response
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
     celestial_coord_to_sin_pixel,
     sin_project,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 SOURCE = SkyCoord(ra="19h59m50.51793355s", dec="+40d48m11.3694551s", frame="fk5")

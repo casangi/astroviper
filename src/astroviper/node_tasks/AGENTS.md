@@ -1,0 +1,46 @@
+# Node tasks
+
+A node task is the function of one graph node. It reads its chunk, calls
+processing functions, writes its part of the output and returns a dictionary.
+The distributed application creates the stores.
+
+## Input and output
+
+- `load_data.py` reads processing sets and images. `imaging/task_input.py` makes
+  the empty image of an imaging task and loads its visibilities. Use them in a
+  new imaging task.
+- `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
+  (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
+  the same output.
+- A task writes only complete chunks (or shards) of the output, so that two
+  tasks never write the same file.
+- A loop over a dimension is here, not in a processing function. The cube task
+  images one frequency channel at a time, and each channel has its own imaging
+  cycles.
+- Release a large object as soon as it is not necessary. `utils/data_tree.py`
+  helps with trees that hold references to themselves.
+
+## Return value
+
+- `timing_node_tasks` is a DataFrame with one row: the `T_*` columns, the task
+  number, and the identity of the process and thread. `utils/task_records.py`
+  has the functions for this (`with_resource_usage`, `gather_timing`,
+  `reduce_record`). The reports read these columns.
+- A cube task that cannot read or write its chunk records the failure and
+  returns. The other tasks continue.
+
+## Caches of the continuum imager
+
+The residual updates after the first use again the imaging weights, the
+gridded observed visibilities and the primary beams of the first one. Three
+parameters tell where they are: `weight_memory_mode`, `visibility_memory_mode`
+and `wideband_primary_beam_memory_mode`.
+
+| Mode | Place |
+| --- | --- |
+| `"in_place"` | A group of the output store, which the application removes at the end |
+| `"in_memory"` | The driver, which sends each task its part |
+| `"recompute"` | None; each cycle calculates them again (not for the weights) |
+
+`utils/io/continuum_cache.py` has the names of the caches and the policy. The
+constant `caches` of an imager tells which ones it uses.

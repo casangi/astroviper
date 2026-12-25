@@ -21,7 +21,7 @@ Paths below are relative to `tests/`.
 
 ## New test modules
 
-- `unit/processing_functions/imaging/test_mfs_beam_streaming.py`: dense-sum
+- `unit/processing_functions/imaging/imaging_setup/test_mfs_beam_streaming.py`: dense-sum
   equivalence for both Airy prescriptions, float32/64 beams, 1–4 Taylor terms,
   multiple times/polarizations, and zero-weight channels. It checks exact beam
   samples and that each channel allocation is released before the next one.
@@ -137,7 +137,7 @@ Additional modules cover execution variants and lifecycle contracts:
 
 | Module | Contracts |
 | --- | --- |
-| `unit/processing_functions/imaging/test_continuum_variants.py` | PSF/beam/legacy-metadata layouts through the real restoration backend; missing backend output; invalid layouts; exact PB cutoffs; zero/extreme weights and single-channel/single-Taylor inputs |
+| `unit/processing_functions/imaging/test_continuum_variants.py` | PSF and beam layouts through the real restoration backend; missing backend output; invalid layouts; exact PB cutoffs; zero/extreme weights and single-channel/single-Taylor inputs |
 | `unit/node_tasks/imaging/test_continuum_lifecycle.py` | Direct versus already-prepared finalization, exactly-once restoration, immutable accumulated model, cache replacement and repeated cleanup in Zarr v2/v3 |
 | `unit/distributed_applications/imaging/test_continuum_variants.py` | Uneven frequency partitions, reordered inputs, unbalanced trees, zero-contribution leaves, corrupt upstream graph results, remaining geometry/metadata exceptions |
 
@@ -177,8 +177,10 @@ Run from the repository root using an environment containing this checkout:
 
 ```bash
 python -m pytest tests/unit/processing_functions/imaging/test_continuum*.py \
+  tests/unit/processing_functions/imaging/imaging_setup/imaging_weighting/test_continuum_weight_density_products.py \
   tests/unit/node_tasks/imaging/test_continuum*.py \
   tests/unit/distributed_applications/imaging/test_continuum*.py \
+  tests/unit/utils/test_continuum_cache.py \
   tests/component/test_continuum_configurations.py -q
 
 python -m pytest tests/unit tests/component/test_continuum_configurations.py \

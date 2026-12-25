@@ -4,17 +4,23 @@ A parameter such as ``image_params`` is spelled out in every layer of the
 imaging stack (the distributed-graph driver, the node task, and the science
 processing functions).  To keep those NumPy-style ``Parameters`` descriptions
 identical without editing each docstring by hand, the canonical description of
-each shared parameter lives in **one** registry
-(:data:`astroviper.processing_functions.imaging._param_docs.IMAGING_PARAM_DOCS`),
-and the :func:`sync_param_docs` codegen rewrites the matching ``Parameters``
-entries in the source files of every function marked with
-:func:`shares_param_docs`.
+each shared parameter lives in the registry of its subdomain
+(``IMAGING_PARAM_DOCS``, ``IMAGE_ANALYSIS_PARAM_DOCS``,
+``SIMULATION_PARAM_DOCS`` and ``VISIBILITY_MANIPULATION_PARAM_DOCS`` in
+``processing_functions/<subdomain>/_param_docs.py``, merged by
+:func:`_load_registry`); a ``"<function name>.<parameter name>"`` key gives the
+functions of that name their own description, and a
+``"<class name>.<method name>.<parameter name>"`` key the method of that class
+(it takes precedence over the method's name alone). The :func:`sync_param_docs`
+codegen rewrites the matching ``Parameters`` entries in the source files of
+every function marked with :func:`shares_param_docs`.
 
 Workflow
 --------
 1. Edit a description in the registry.
 2. Run ``python -m astroviper.utils.param_docs sync`` to rewrite the source
-   docstrings (or ``--check`` to verify they are in sync, e.g. in CI).
+   docstrings (``python -m astroviper.utils.param_docs check`` verifies that
+   they are in sync, e.g. in CI).
 
 This module is intentionally dependency-light at import time; ``libcst`` is
 imported lazily inside the engine so that decorating a function with
@@ -101,8 +107,8 @@ def _target_files():
 
     root = pathlib.Path(__file__).resolve().parents[1]  # src/astroviper
     rel = [
-        "utils/node_task_io.py",
-        "utils/chunk_io/zarr_chunks.py",
+        "node_tasks/load_data.py",
+        "utils/io/chunk_io/zarr_chunks.py",
         "processing_functions/imaging/utils/frequency_mapping.py",
         "distributed_applications/imaging/image_cube_single_field.py",
         "distributed_applications/imaging/feather.py",
@@ -118,38 +124,49 @@ def _target_files():
         "distributed_applications/imaging/image_continuum_single_field.py",
         "node_tasks/imaging/image_cube_single_field.py",
         "node_tasks/imaging/image_continuum_single_field.py",
-        "utils/measurement_set_v2_input.py",
+        "utils/io/measurement_set_v2_input.py",
         "processing_functions/image_analysis/common_beam.py",
         "processing_functions/image_analysis/primary_beam_annulus_statistics.py",
         "processing_functions/image_analysis/make_auto_mask.py",
         "processing_functions/imaging/image_cube_single_field.py",
-        "processing_functions/imaging/restore.py",
-        "processing_functions/imaging/calculate_imaging_weights.py",
-        "processing_functions/imaging/image_continuum_single_field.py",
-        "processing_functions/imaging/imaging_setup_continuum_single_field.py",
-        "processing_functions/imaging/make_point_spread_function_continuum_single_field.py",
+        "processing_functions/imaging/imaging_cycle.py",
+        "processing_functions/imaging/residual_update_continuum_single_field.py",
+        "processing_functions/imaging/weight_statistics.py",
+        "processing_functions/imaging/imaging_conclude/restore.py",
+        "processing_functions/imaging/imaging_setup/imaging_weighting/calculate_imaging_weights.py",
+        "processing_functions/imaging/imager_cube_base.py",
+        "processing_functions/imaging/imager_continuum_base.py",
+        "processing_functions/imaging/imager_continuum_single_field.py",
+        "processing_functions/imaging/imaging_setup/imaging_setup.py",
+        "processing_functions/imaging/imaging_setup/fit_point_spread_function_continuum.py",
         "processing_functions/imaging/primary_beam/continuum_primary_beam.py",
-        "processing_functions/imaging/primary_beam/make_pb_symmetric.py",
         "processing_functions/imaging/primary_beam/make_primary_beam.py",
-        "processing_functions/imaging/make_undeconvolved_image_continuum.py",
-        "processing_functions/imaging/make_undeconvolved_image_continuum_mvc.py",
-        "processing_functions/imaging/residual_cycle_continuum_single_field.py",
-        "processing_functions/imaging/residual_update.py",
-        "processing_functions/imaging/model_update.py",
-        "processing_functions/imaging/deconvolution.py",
+        "processing_functions/imaging/primary_beam/primary_beam_taylor.py",
+        "processing_functions/imaging/imager_continuum_mvc_single_field.py",
+        "processing_functions/imaging/residual_update/residual_update.py",
+        "processing_functions/imaging/residual_update/calculate_residual_visibilities.py",
+        "processing_functions/imaging/residual_update/make_visibility_grid.py",
+        "processing_functions/imaging/residual_update/prepare_continuum_model.py",
+        "processing_functions/imaging/model_update/model_update.py",
+        "processing_functions/imaging/model_update/deconvolve.py",
+        "processing_functions/imaging/model_update/continuum_clean_mask.py",
+        "processing_functions/imaging/model_update/deconvolvers/mtmfs/mtmfs_clean.py",
         "processing_functions/imaging/config_check/check_config.py",
         "processing_functions/imaging/config_check/param_check_residual_update.py",
         "processing_functions/imaging/config_check/param_check_model_update.py",
         "processing_functions/imaging/config_check/param_check_driver_workflow.py",
-        "processing_functions/imaging/make_point_spread_function.py",
-        "processing_functions/imaging/make_undeconvolved_image.py",
-        "processing_functions/imaging/degrid_visibility_grid.py",
-        "processing_functions/imaging/direct_fourier_transform.py",
-        "processing_functions/imaging/cycle_acceleration.py",
+        "processing_functions/imaging/config_check/spatial_hessian.py",
+        "processing_functions/imaging/imaging_setup/make_point_spread_function.py",
+        "processing_functions/imaging/residual_update/make_undeconvolved_image.py",
+        "processing_functions/imaging/gridders/anti_alias/degrid_visibility_grid.py",
+        "processing_functions/imaging/gridders/gridder_base.py",
+        "processing_functions/imaging/gridders/direct_fourier_transform/direct_fourier_transform.py",
+        "processing_functions/imaging/model_update/cycle_acceleration.py",
         "processing_functions/imaging/utils/imaging_parameter_heuristics.py",
         "distributed_applications/image_analysis/moments.py",
         "node_tasks/image_analysis/moments.py",
         "processing_functions/image_analysis/moments.py",
+        "node_tasks/image_analysis/image_statistics.py",
         "distributed_applications/simulation/simulate_processing_set.py",
         "node_tasks/simulation/simulate_processing_set.py",
         "processing_functions/simulation/simulate_processing_set.py",
@@ -243,7 +260,7 @@ def _rewrite_docstring(docstring, registry):
 
 
 def sync_param_docs(check=False):
-    """Sync (or check) shared parameter descriptions across the imaging stack.
+    """Sync (or check) shared parameter descriptions across the subdomains.
 
     Parameters
     ----------
@@ -284,6 +301,14 @@ def sync_param_docs(check=False):
     class _DocTransformer(cst.CSTTransformer):
         def __init__(self):
             self.changed = False
+            self.classes = []
+
+        def visit_ClassDef(self, node):
+            self.classes.append(node.name.value)
+
+        def leave_ClassDef(self, original_node, updated_node):
+            self.classes.pop()
+            return updated_node
 
         def _maybe_rewrite(self, node):
             # Only rewrite functions explicitly marked with @shares_param_docs.
@@ -305,12 +330,17 @@ def sync_param_docs(check=False):
             if not isinstance(current, str):
                 return node
             # A "<function name>.<parameter name>" key gives the functions of
-            # that name their own description of the parameter.
-            function_prefix = node.name.value + "."
+            # that name their own description of the parameter, and a
+            # "<class name>.<method name>.<parameter name>" key the method of
+            # that class.
             function_registry = dict(registry)
-            for key, description in registry.items():
-                if key.startswith(function_prefix):
-                    function_registry[key[len(function_prefix) :]] = description
+            prefixes = [node.name.value + "."]
+            if self.classes:
+                prefixes.append(f"{self.classes[-1]}.{node.name.value}.")
+            for function_prefix in prefixes:
+                for key, description in registry.items():
+                    if key.startswith(function_prefix):
+                        function_registry[key[len(function_prefix) :]] = description
             new_doc = _rewrite_docstring(current, function_registry)
             if new_doc is None:
                 return node
@@ -345,7 +375,7 @@ def _main(argv=None):
 
     parser = argparse.ArgumentParser(
         prog="python -m astroviper.utils.param_docs",
-        description="Sync shared imaging parameter docstrings from the central registry.",
+        description="Sync shared parameter docstrings from the subdomains' registries.",
     )
     parser.add_argument(
         "command",

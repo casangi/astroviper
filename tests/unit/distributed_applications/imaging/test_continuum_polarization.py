@@ -19,8 +19,11 @@ from xradio.image import load_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from astroviper.utils.polarization_labels import polarization_basis
 
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
 CORRELATION_FLUX = np.array([1.2, 0.1 + 0.05j, 0.1 - 0.05j, 0.8])
@@ -49,16 +52,21 @@ def processing_sets(tmp_path_factory):
     flagged on every baseline and channel.
     """
     work_dir = tmp_path_factory.mktemp("continuum_polarization")
-    antenna_xds = read_telescope_layout(
-        "alma.cycle8.1", antenna_selection=list(range(6))
-    )
+    antennas = {
+        basis: read_telescope_layout(
+            "alma.cycle8.1",
+            antenna_selection=list(range(6)),
+            polarization_type=basis,
+        )
+        for basis in (("X", "Y"), ("R", "L"))
+    }
     stores = {}
     for name, polarization in CORRELATIONS.items():
         stores[name] = str(work_dir / f"{name}.ps.zarr")
         with dask.config.set(scheduler="synchronous"):
             distributed_applications.simulation.simulate_processing_set(
                 ps_store=stores[name],
-                antenna_xds=antenna_xds,
+                antenna_xds=antennas[polarization_basis(polarization)],
                 time_params={
                     "time_start": "2019-10-03T19:00:00.000",
                     "time_delta": 600.0,
@@ -76,7 +84,7 @@ def processing_sets(tmp_path_factory):
                 ],
                 phase_center_ra_dec=PHASE_CENTER[None, :],
                 beam_models=[airy_disk_model("alma")],
-                beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
+                beam_model_map=np.zeros(6, int),
                 n_time_chunks=1,
                 n_frequency_chunks=1,
                 overwrite=True,
@@ -89,7 +97,7 @@ def processing_sets(tmp_path_factory):
     with dask.config.set(scheduler="synchronous"):
         distributed_applications.simulation.simulate_processing_set(
             ps_store=stores["mtmfs_low_pb"],
-            antenna_xds=antenna_xds,
+            antenna_xds=antennas["X", "Y"],
             time_params={
                 "time_start": "2019-10-03T19:00:00.000",
                 "time_delta": 600.0,
@@ -108,7 +116,7 @@ def processing_sets(tmp_path_factory):
             ],
             phase_center_ra_dec=PHASE_CENTER[None, :],
             beam_models=[airy_disk_model("alma")],
-            beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
+            beam_model_map=np.zeros(6, int),
             n_time_chunks=1,
             n_frequency_chunks=1,
             overwrite=True,
@@ -484,7 +492,7 @@ def test_mtmfs_ignores_masked_structure_below_the_primary_beam_limit(
     model = np.abs(image.SKY_MODEL.isel(time=0, taylor_term=0, polarization=0))
 
     assert result["n_cycles"] < 15
-    assert result["controller"].total_iter_done > 0
+    assert result["cycle_control_state"]["total_iter_done"] > 0
     assert float(model.max()) > 0.0
     if continuum_mode == "mfs":
         assert float(residual.where(low_beam).max()) > threshold

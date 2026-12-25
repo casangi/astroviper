@@ -468,9 +468,9 @@ def _rates(device, threads):
 
 def _threads(threads):
     """The CPU threads of a call of ``processing_function_threads``
-    ``threads``: itself, at most the logical CPUs (<= 0: every one)."""
+    ``threads``: itself, at most the logical CPUs (below 1: one)."""
     cores = os.cpu_count() or 1
-    return min(threads if threads > 0 else cores, cores)
+    return min(max(threads, 1), cores)
 
 
 def split_rows(share, n_rows, used, mac, rates, factors=(1.0, 1.0)):

@@ -5,13 +5,13 @@ checks. `check_config` calls all three with the same configuration and mode.
 A validator returns `None` on success and raises at the first invalid setting.
 Checks are grouped and described in their owning `param_check_*` module.
 
-Shared imaging rules live in `_predicates.py`: primary-beam cutoffs, Briggs
+Shared imaging rules live in `predicates.py`: primary-beam cutoffs, Briggs
 robustness, positive integer Taylor counts, the restoration selector and the
 restoring beam. The three parameter-check modules
-call these utilities independently. `_common.py` retains the basic type/numerical
+call these utilities independently. `common.py` retains the basic type/numerical
 checks and imaging-mode definitions.
 
-`_spectral.py` validates selected spectral arrays, identifies positive-weight
+`spectral.py` validates selected spectral arrays, identifies positive-weight
 channels, and builds the common weighted Taylor design. Spectral SVD and
 approximate Hessian diagnostics retain their numerical acceptance tests and
 error context in their owning checkers. Neither utility imports a parameter-check
@@ -21,12 +21,15 @@ module, inserts defaults, or modifies supplied configuration or arrays.
 | --- | --- | --- |
 | `cube` | `single_field` | Supported |
 | `continuum` | `single_field` | Supported |
-| `cube` | `multifield` | Raises `NotImplementedError` |
-| `continuum` | `multifield` | Raises `NotImplementedError` |
+| `cube` | `mosaic` | Raises `NotImplementedError` |
+| `continuum` | `mosaic` | Raises `NotImplementedError` |
 
 Every validator takes `ImagingMode(imaging_kind, field_layout)`. Continuum
-`mfs`/`mvc` specifies how continuum products are formed, independently of these
-axes. Future multifield requirements belong in each of the three validators.
+`mvc`/`mfs` specifies how continuum products are formed, independently of these
+axes. The default of the continuum entry points is `mvc`. The checks have no
+default: a configuration without `continuum_mode` and `imager`, as that of a
+function that both modes use, gets no check of a mode. Future mosaic requirements
+belong in each of the three validators.
 
 ## Configuration boundaries
 
@@ -58,11 +61,10 @@ JSON schemas check basic structure, dtypes, and allowed strings. Python owns
 numerical bounds and conditional relationships, including checks on direct
 node/processing calls. Shared allowed-value rules intentionally also protect
 Python entry points that have no schema decorator. These non-mutating checks
-use `require_*` predicates; the legacy `check_params` helper inserts defaults
-and is not interchangeable with them. The three validators cover geometry, frequencies,
+use `require_*` predicates. The three validators cover geometry, frequencies,
 weighting, algorithm compatibility, scales, gain, stopping controls, memory
 policies, backend capabilities, restoration, and output compatibility.
-Unsupported requested features raise, including multifield execution,
+Unsupported requested features raise, including mosaic execution,
 continuum MPI, continuum graph visualization, and cube global
 weighting. The cube Dask graph visualization and cube MPI setup remain supported.
 `field_name` is retained as a string or `None` in all driver interfaces. Delphi
@@ -151,6 +153,10 @@ is inferred or inserted into the caller's mapping. Absolute-Briggs noise must
 be positive. `uniform` remains an
 unchanged public weighting value and uses its production kernel recipe.
 
+The density scope of `uniform` and `briggs` weights is `local` by default: each
+image channel has its own density. `global` shares one density between all
+channels of a continuum image.
+
 Natural weighting is independent of density scope and always uses the local
 execution path. The scope resolver returns `local` for natural weighting even
 when the supplied scope is `global`; it does not rewrite the caller's mapping.
@@ -176,6 +182,13 @@ imaging drivers check partition exclusivity, selected-channel coverage, and a
 common Taylor basis. The node-layer metadata helper inspects coordinates,
 attributes, shapes, and dtypes. It does not load visibility, statistical-weight,
 flag, time-centroid, or UVW arrays, calculate imaging weights, or construct PSFs.
+
+The node tasks get one role-to-variable mapping for all Measurement Sets, so
+`check_data_groups_agree` requires the data groups of the sets with selected
+channels to name the same variables for the roles imaging reads. Other entries of
+a data group may differ. `point_spread_function_cube_single_field` runs
+`check_point_spread_function_input` instead of the full preflight: the roles its
+node tasks read, the same agreement, and data for every image channel.
 
 Preflight approximates every selected frequency sample with `q_nu = 1`. For
 `x_nu = (frequency_nu - reference_frequency) / reference_frequency`, the Taylor
@@ -253,7 +266,7 @@ For delta-component amplitudes, keep the spatially coupled operator
 convolutions, not their central pixels. Under a periodic, shift-invariant boundary
 model, the Fourier transform diagonalizes the spatial convolutions. The small
 matrix at each spatial frequency is `H_kl(u) = Fourier(P_(k+l))(u)`.
-`_spatial_hessian.py` applies the same diagnostic to both representations:
+`spatial_hessian.py` applies the same diagnostic to both representations:
 
 - **Gaussian preflight:** for channel `i`, take a peak-one circular Gaussian with
   `FWHM_i = c / (frequency_i * Bmax_i)` radians. `Bmax_i` is the longest projected
@@ -408,7 +421,7 @@ same predicates rather than keeping independent copies. The standalone
 controller retains its documented acceptance of integral float cycle counts;
 distributed configuration still requires integers.
 
-Output-layout validation uses the shared generic implementation in `utils.io`,
+Output-layout validation uses the shared generic implementation in `utils.io.image_store`,
 which also serves direct writers without introducing an upward layer dependency.
 Before mapping, it checks known image extents and explicit chunks; after mapping,
 it additionally checks task alignment and inferred chunk sizes. FITS direct
@@ -422,29 +435,6 @@ that these runtime objects satisfy their contracts. Metadata-driven beam
 inference and the cached numerical kernel-edge test are single shared
 implementations called during preflight, not duplicate configuration predicates.
 
-## Retired legacy checkers
-
-`processing_functions.imaging.check_imaging_parameters` retains only
-`check_imaging_weights_params`, the active compatibility wrapper delegating to
-`check_residual_update`. Its parameters are validated without inserting defaults.
-
-The following functions had no repository callers, tests, documentation examples,
-or exports from the imaging package, and have been removed:
-
-- `check_grid_params`
-- `check_gcf_params`
-- `check_mosaic_pb_params`
-- `check_rotation_params`
-- `check_norm_params`
-- `check_pb_params`
-
-Direct imports of these legacy functions must migrate to the appropriate
-residual-update, model-update, and workflow validators (or `check_config` for
-all three). Their old dictionaries, default insertion, and unit conversions are
-not a compatibility interface: callers must supply the canonical imaging
-configuration. This retirement does not remove the general-purpose
-`astroviper.utils.check_params` utility, which still has active callers.
-
 ## Feather
 
 Feather has a separate validation entry point, without a cube/continuum mode.
@@ -452,12 +442,18 @@ Feather has a separate validation entry point, without a cube/continuum mode.
 `check_feather_inputs` checks the shapes and dtypes of opened `SKY` products
 without loading pixels. The driver retains file access, existence checks, and
 chunking. A missing overwrite key is read as `False` without changing `outim`.
+`check_feather_combination` checks `sdfactor`, `axes` and `fft_backend`, and
+`check_feather_output` the output format against the I/O engine. The
+application, the node task and `feather_core` run the combination check unless
+`input_checked`; the node task also runs the output check unless
+`input_checked`, and the application always runs it.
 
 Output layout is checked from supplied coordinates at entry and again with the
 constructed image dimensions and task boundaries when these become available.
-Both stages use the same layout validator. Continuum beam metadata validation
-returns a resolved copy for reuse across tasks and cycles; resolving a beam on
-a direct helper call still applies its own applicable checks.
+Both stages use the same layout validator. The functions that add the diameters
+of the antennas to the beam parameters (`complete_primary_beam_params`,
+`resolve_continuum_primary_beam`) check their result and return a copy, which
+all tasks and cycles use.
 
 ## find_continuum
 
@@ -519,8 +515,9 @@ Dimension/basis/precision, model, mask and derived-control checks always run;
 
 Expensive PSF/Hessian diagnostics may reuse an explicit workflow-owned
 `hessian_cache`. A content digest and coordinate labels identify the actual PSF;
-Taylor count, precision, image geometry, reference frequency, scales, scale bias
-and cell sampling also participate in the key. Changed inputs force fresh
+Taylor count, precision, image geometry, reference frequency, scales, scale bias,
+cell sampling and the FFT library of the spatial diagnostics (`fft_backend`) also
+participate in the key. Changed inputs force fresh
 checks, including in-place PSF edits and replacement products after worker
 transfer. A linear PSF read avoids repeating scale convolutions and spatial
 Fourier diagnostics. Only successful checks populate the cache. Cached
@@ -530,7 +527,7 @@ Direct calls without a cache recompute all diagnostics.
 
 After configuration validation, cube and continuum drivers check destination
 existence before opening the input or running metadata preflight. This read-only
-filesystem check lives in `utils.io`, follows XRADIO's actual Zarr naming policy,
+filesystem check lives in `utils.io.image_store`, follows XRADIO's actual Zarr naming policy,
 and checks the cube FITS output directory as supplied. It leaves existing files
 untouched, including when overwrite is enabled. Writers retain their final
 existence checks to catch destinations created after preflight.
@@ -565,7 +562,7 @@ including when the configuration was already validated.
 ## Kernel implementations
 
 `kernels` selects the implementations of the compute kernels (see
-`astroviper._kernels`). `check_kernels` in `_common.py` imports what it
+`astroviper._kernels`). `check_kernels` in `common.py` imports what it
 validates, as `check_fft_backend` does. `None`, the default, returns at once and
 imports nothing. A string or dict is parsed strictly, every implementation it
 selects must be built, a `gpu` implementation must find CuPy, NVRTC and the

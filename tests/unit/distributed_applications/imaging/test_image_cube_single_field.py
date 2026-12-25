@@ -33,6 +33,7 @@ from astroviper.distributed_applications.imaging.find_continuum_first_round impo
 from astroviper.distributed_applications.imaging.image_cube_single_field import (
     DISTRIBUTED_APPLICATION_TIMING_PHASES,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
     accumulate_moments,
     finalize_moments,
@@ -50,10 +51,11 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
 from astroviper.processing_functions.imaging.utils.spectral_windows import (
     window_rest_frequency,
 )
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from astroviper.utils.data_partitioning import COMPUTE_RESOURCES_KEYS
-from astroviper.utils.measurement_set_v2_input import msv2_engine_available
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.utils.io.measurement_set_v2_input import msv2_engine_available
 
 _ENGINE_AVAILABLE, _ENGINE_REASON = msv2_engine_available()
 requires_msv2_engine = pytest.mark.skipif(
@@ -297,8 +299,8 @@ def test_channel_without_model_update_is_restored(
     has a zero model and is restored to its residual, as in continuum
     imaging. Its masked statistics use the mask a model update would have
     made when one could run, else the primary beam fallback. Its model,
-    restored and primary beam corrected images used to keep the image
-    store's NaN fill value."""
+    restored and primary beam corrected images are written: none keeps the
+    image store's NaN fill value."""
     ps_store = _simulate_point_source(tmp_path)
     store = str(tmp_path / "cube.img.zarr")
     result = _image_restored(ps_store, store, 2, **cycle_control_params)
@@ -390,11 +392,10 @@ def test_execution_blocks_with_offset_frequencies_are_all_imaged(
     on the first one's frequencies in one node task or one per channel: every
     task selects and images both (each channel maps onto its nearest image
     channel), with the direct Zarr loader (``io_engine="chunk"``) as with the
-    standard one, and the two loaders give the same images. The direct loader
-    used to require every selected frequency to equal an image frequency to
-    1e-12, so it failed the load and, as a load failure is logged and
-    skipped, wrote no image at all; and graphviper's channel selection used
-    to drop the second block from the task of an end channel."""
+    standard one, and the two loaders give the same images. A load failure is
+    logged and skipped, so the test reads the images: a direct loader that
+    asks for equal frequencies writes none, and a channel selection by exact
+    limits leaves the second block out of the task of an end channel."""
     ps_store = _simulate_point_source(tmp_path)
     frequencies = _add_shifted_execution_block(ps_store)
 
@@ -446,6 +447,63 @@ def test_execution_blocks_with_offset_frequencies_are_all_imaged(
         _assert_images_equal(
             str(tmp_path / "cube.img.zarr"), str(tmp_path / "standard.img.zarr")
         )
+
+
+def test_read_only_mappings_image_as_dicts(tmp_path):
+    """Read-only mappings, nested ones included, give the image of the dicts
+    they hold, a Dataset beam model reaches the run as a Dataset, and the
+    recorded arguments do not follow the caller's dicts."""
+    from types import MappingProxyType
+
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        read_beam_polynomial_coefficients,
+    )
+
+    ps_store = _simulate_point_source(tmp_path)
+    parallelism = {"frequency": 2}
+    analytic = {
+        "func": "airy",
+        "dish_diameter": 24.5,
+        "blockage_diameter": 0.0,
+        "max_rad_1GHz": 0.02,
+    }
+    dataset = read_beam_polynomial_coefficients("EVLA_")
+    image_params = {
+        "image_size": [32, 32],
+        "cell_size": np.array([-5.0, 5.0]) * np.pi / (180 * 3600),
+        "phase_direction": PC,
+        "frequency_coords": [3e9, 3.4e9],
+        "polarization_coords": ["I", "V"],
+        "time_coords": [0],
+        "fft_padding": 1.2,
+    }
+
+    def image(name, read_only, beam_model):
+        return _image_cube(
+            ps_store,
+            str(tmp_path / name),
+            image_params["frequency_coords"],
+            image_params=read_only(image_params),
+            instrument_polarization_basis="circular",
+            scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
+            n_mapping_parallelism=read_only(parallelism),
+            primary_beam_params=read_only({"beam_model": beam_model}),
+        )
+
+    image("dicts.img.zarr", dict, analytic)
+    result = image("read_only.img.zarr", MappingProxyType, MappingProxyType(analytic))
+    _assert_images_equal(
+        str(tmp_path / "read_only.img.zarr"), str(tmp_path / "dicts.img.zarr")
+    )
+    parallelism["frequency"] = 1
+    analytic["dish_diameter"] = 12.0
+    recorded = result["report_arguments"]["parameters"]
+    assert recorded["n_mapping_parallelism"] == {"frequency": 2}
+    assert recorded["primary_beam_params"]["beam_model"]["dish_diameter"] == 24.5
+
+    result = image("dataset.img.zarr", MappingProxyType, dataset)
+    recorded = result["report_arguments"]["parameters"]
+    xr.testing.assert_identical(recorded["primary_beam_params"]["beam_model"], dataset)
 
 
 # --------------------------------------------------------------------------- #
@@ -1235,51 +1293,6 @@ def test_a_failed_imaging_compute_drops_the_first_round_moments(
     assert not find_continuum_node_tasks._FIRST_ROUND_MOMENTS
     store = str(tmp_path / "cube_find_continuum_first_round.zarr")
     assert not os.path.exists(find_continuum_first_round_partials_path(store))
-
-
-def test_find_continuum_first_round_merge_tiles_without_l_and_m_chunking(tmp_path):
-    """The default image chunking spans the plane; the moments of the first
-    round are merged in tiles of 625 px chunks, not of the whole plane."""
-    from xradio.image import make_empty_sky_image
-
-    from astroviper.utils.io import (
-        create_empty_data_variables_on_disk,
-        write_zarr_image_store,
-    )
-
-    driver = importlib.import_module(
-        "astroviper.distributed_applications.imaging.image_cube_single_field"
-    )
-    n_pixels = 1500
-    img_xds = make_empty_sky_image(
-        phase_center=[1.2, -0.4],
-        image_size=[n_pixels, n_pixels],
-        cell_size=[1.0e-7, 1.0e-7],
-        frequency_coords=230.0e9 + 1.0e6 * np.arange(4),
-        pol_coords=["I", "Q"],
-        time_coords=[0.0],
-    )
-    img_xds.attrs["data_groups"] = {
-        "residual": {"sky": "SKY_RESIDUAL", "primary_beam": "PRIMARY_BEAM"}
-    }
-    image_store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
-    create_empty_data_variables_on_disk(
-        image_store,
-        ["sky_residual", "primary_beam"],
-        shape_dict=dict(img_xds.sizes),
-        parallel_coords={"frequency": {"data_chunks": [[0, 1], [2, 3]]}},
-        compressor=None,
-        double_precision=False,
-        data_variable_definitions="imaging",
-    )
-    params = driver._create_find_continuum_first_round(
-        image_store, img_xds, 0.2, "dask"
-    )
-    store = params["first_round_store"]
-    for name in ("SKY_MOMENT_INTEGRATED", "SKY_MOMENT_MAXIMUM"):
-        array = zarr.open_array(os.path.join(store, name), mode="r")
-        assert array.chunks == (1, 750, 750)
-    shutil.rmtree(params["partials_directory"])
 
 
 def test_find_continuum_first_round_refuses_fits(tmp_path):

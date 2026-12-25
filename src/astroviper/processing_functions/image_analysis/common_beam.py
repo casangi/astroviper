@@ -13,27 +13,20 @@ import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
 
-from astroviper.utils._gaussian_math import SIG2FWHM
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
+from astroviper.utils.param_docs import shares_param_docs
 
-# casacore's C::arcsec and C::degree, the factors of its units "arcsec" and "deg". CASA keeps
-# its enclosing ellipses in arcsec; its unit conversions are part of its result.
-_ARCSEC = 0.00000484813681109535993589914098765
-_DEGREE = 0.0174532925199432957692369
-_AREA_FACTOR = math.pi / (4.0 * math.log(2.0))
 _MAX_GROWTH_STEPS = 1000
 _CONTAINMENT_TOLERANCE = 1e-6
 _MAX_PLANES_NAMED = 10
 
 
 class _Beam(NamedTuple):
-    """A beam as casacore holds it: the axes in the unit of factor ``unit`` (1 for
-    radians, C::arcsec for arcsec), pa in radians as stored and unwrapped."""
+    """A beam in radians, pa in (-pi/2, pi/2]."""
 
     major: float
     minor: float
     pa: float
-    unit: float
-    unwrapped_pa: float
 
 
 def common_beam(beam_fit_params):
@@ -94,13 +87,11 @@ def common_beam(beam_fit_params):
       beyond the tolerance of :func:`correcting_beam`, ``common_beam`` puts that ellipse
       in place of the two beams and repeats the test.
 
-    Elsewhere, given the same doubles in the same units and order, the result is that of
-    casatools 6.7.6, except where CAS-14719 changed it, up to the rounding of sin, cos and
-    acos, which the port and casatools take from the platform's math library. Where an
-    enclosing ellipse touches a beam, one ulp of one of them, or of an input (float32
-    storage of the beams, for example), can change the number of growth steps and so the
-    result by a factor of 1.001: the math libraries of macOS and Linux give such different
-    results for some sets.
+    Elsewhere the result is that of casatools 6.7.6, except where CAS-14719 changed it, up
+    to rounding: this function computes in radians, CASA partly in arcsec and degrees.
+    Where an enclosing ellipse touches a beam, one ulp of an input or of sin, cos or acos
+    can change the number of growth steps and so the result by a factor of 1.001: the math
+    libraries of macOS and Linux give such different results for some sets.
 
     Examples
     --------
@@ -128,54 +119,36 @@ def common_beam(beam_fit_params):
     usable = finite[finite[:, 1] > 0.0]
     if usable.size == 0:
         raise ValueError("Every beam has a zero axis or a value that is not finite.")
-    beams = [
-        _Beam(major, minor, pa, 1.0, unwrapped_pa)
-        for (major, minor, pa), unwrapped_pa in zip(
-            usable.tolist(), _unwrap(usable[:, 2]).tolist(), strict=True
-        )
-    ]
+    usable[:, 2] = _unwrap(usable[:, 2])
+    beams = [_Beam(*beam) for beam in usable.tolist()]
     while True:
-        first = beams[0]
-        if all(_equal(beam, first) for beam in beams):
-            return _result(first)
-        areas = [_area(beam, first.unit) for beam in beams]
-        largest_index = 0
-        for index, area in enumerate(areas):
-            if area > areas[largest_index]:
-                largest_index = index
+        if all(beam == beams[0] for beam in beams):
+            return np.array(beams[0])
+        areas = [beam.major * beam.minor for beam in beams]
+        largest_index = areas.index(max(areas))
         largest = beams[largest_index]
         problem = None
         for beam in beams:
-            if not _equal(beam, largest) and not _deconvolves_cleanly(largest, beam):
+            if beam != largest and not _deconvolves_cleanly(largest, beam):
                 problem = beam
         if problem is None:
-            return _result(largest)
+            return np.array(largest)
         # Modulo pi, as for axes: beyond pi/2 CASA's enclosing ellipse is mirrored (Notes).
-        angle = math.remainder(problem.unwrapped_pa - largest.unwrapped_pa, math.pi)
+        angle = math.remainder(problem.pa - largest.pa, math.pi)
         if abs(angle) == math.pi / 2:
-            if _arcsec(largest.major, largest.unit) >= _arcsec(
-                problem.major, problem.unit
-            ):
-                outer, inner = largest, problem
-            else:
-                outer, inner = problem, largest
-            right_angle = _Beam(
-                _radians(outer.major, outer.unit),
-                _radians(inner.major, inner.unit),
-                outer.unwrapped_pa,
-                1.0,
-                outer.unwrapped_pa,
+            outer, inner = (
+                (largest, problem)
+                if largest.major >= problem.major
+                else (problem, largest)
             )
-            if np.all(
-                _correcting_covariance(usable, _result(right_angle))[2] == "contained"
-            ):
-                return _result(right_angle)
+            right_angle = _Beam(outer.major, inner.major, outer.pa)
+            if np.all(correcting_covariance(usable, right_angle)[2] == "contained"):
+                return np.array(right_angle)
             # A beam sticks out of it (Notes). It touches both beams, where the
             # containment test can fail by rounding: it takes the place of both and of
             # their copies, and the test is repeated.
             beams = [
-                right_angle if _equal(beam, largest) or _equal(beam, problem) else beam
-                for beam in beams
+                right_angle if beam in (largest, problem) else beam for beam in beams
             ]
             continue
         enclosing = _enclosing_beam(largest, problem, angle)
@@ -183,9 +156,9 @@ def common_beam(beam_fit_params):
             logger.warning(
                 "Could not build an enclosing beam for the common beam within "
                 f"{_MAX_GROWTH_STEPS} growth steps; using the beam of largest area, "
-                f"{_result(largest).tolist()} rad."
+                f"{list(largest)} rad."
             )
-            return _result(largest)
+            return np.array(largest)
         beams[largest_index] = enclosing
 
 
@@ -234,7 +207,7 @@ def correcting_beam(beam_fit_params, restoring_beam):
     --------
     common_beam : The target of ``tclean``'s ``restoringbeam='common'``, with the recipe.
     """
-    from astroviper.processing_functions.imaging.config_check._predicates import (
+    from astroviper.processing_functions.imaging.config_check.predicates import (
         check_restoring_beam,
     )
 
@@ -243,7 +216,7 @@ def correcting_beam(beam_fit_params, restoring_beam):
     if beams.shape[-1:] != (3,):
         raise ValueError(f"beam_fit_params must be shaped (..., 3), not {beams.shape}.")
     target = np.asarray(restoring_beam, dtype=np.float64)
-    covariance, area_ratio, state = _correcting_covariance(beams, target)
+    covariance, area_ratio, state = correcting_covariance(beams, target)
     planes = [
         index for index in np.ndindex(state.shape) if state[index] == "not contained"
     ]
@@ -279,56 +252,11 @@ def _beams_in_casa_order(beam_fit_params):
     return np.asarray(values, dtype=np.float64).reshape(-1, 3)
 
 
-def _radians(value, unit):
-    """casacore's ``Quantum::getValue("rad")`` of a value in the unit of factor ``unit``."""
-    return value / (1.0 / unit)
-
-
-def _arcsec(value, unit):
-    """casacore's ``Quantum::getValue("arcsec")``."""
-    return value / (_ARCSEC / unit)
-
-
 def _unwrap(pa):
-    """casacore's ``GaussianBeam::getPA(true)`` of pa in radians: to (-pi/2, pi/2],
-    through degrees."""
-    degrees = np.fmod(pa / _DEGREE, 180.0)
-    degrees = np.where(
-        degrees > 90.0,
-        degrees - 180.0,
-        np.where(degrees <= -90.0, degrees + 180.0, degrees),
-    )
-    return np.where(
-        (pa > 90.0 * _DEGREE) | (pa <= -90.0 * _DEGREE), degrees * _DEGREE, pa
-    )
-
-
-def _equal(beam, other):
-    """casacore's ``GaussianBeam::operator==``: ``other`` in the unit of ``beam``, pa as
-    stored."""
-    factor = other.unit / beam.unit
-    return (
-        beam.major == other.major * factor
-        and beam.minor == other.minor * factor
-        and beam.pa == other.pa
-    )
-
-
-def _area(beam, unit):
-    """casacore's ``GaussianBeam::getArea`` in the square of the unit of factor ``unit``."""
-    return _AREA_FACTOR * (
-        (beam.major * beam.minor) / ((unit * unit) / (beam.unit * beam.unit))
-    )
-
-
-def _result(beam):
-    return np.array(
-        [
-            _radians(beam.major, beam.unit),
-            _radians(beam.minor, beam.unit),
-            beam.unwrapped_pa,
-        ]
-    )
+    """Position angles in radians taken to (-pi/2, pi/2]; those in it do not change."""
+    wrapped = np.remainder(pa, np.pi)
+    wrapped = np.where(wrapped > 0.5 * np.pi, wrapped - np.pi, wrapped)
+    return np.where((pa > 0.5 * np.pi) | (pa <= -0.5 * np.pi), wrapped, pa)
 
 
 def _square(value):
@@ -338,12 +266,10 @@ def _square(value):
 def _deconvolves_cleanly(convolved, beam):
     """Whether CASA's ``GaussianDeconvolver::deconvolve`` takes ``beam`` out of
     ``convolved`` without its point-source case or an error."""
-    major_s = _radians(convolved.major, convolved.unit)
-    minor_s = _radians(convolved.minor, convolved.unit)
-    major_b = _radians(beam.major, beam.unit)
-    minor_b = _radians(beam.minor, beam.unit)
-    cos_s, sin_s = math.cos(convolved.unwrapped_pa), math.sin(convolved.unwrapped_pa)
-    cos_b, sin_b = math.cos(beam.unwrapped_pa), math.sin(beam.unwrapped_pa)
+    major_s, minor_s, pa_s = convolved
+    major_b, minor_b, pa_b = beam
+    cos_s, sin_s = math.cos(pa_s), math.sin(pa_s)
+    cos_b, sin_b = math.cos(pa_b), math.sin(pa_b)
     alpha = (
         _square(major_s * cos_s)
         + _square(minor_s * sin_s)
@@ -413,32 +339,25 @@ def _transform_ellipse_by_scaling(major, minor, pa, x_scale, y_scale):
 
 
 def _enclosing_beam(largest, problem, angle):
-    """CASA's ellipse, in arcsec, around the beam of largest area and a beam that does not
+    """CASA's ellipse around the beam of largest area and a beam that does not
     fit in it, grown until both fit; ``None`` after 1000 growth steps or for a size that is
     not finite. Scaled so that the largest beam becomes a circle of the same area, the
     ellipse has the major axis and pa of the other beam and the circle's radius as minor
     axis."""
-    major_a = _arcsec(largest.major, largest.unit)
-    minor_a = _arcsec(largest.minor, largest.unit)
-    radius = math.sqrt(major_a * minor_a)
-    x_scale = radius / major_a
-    y_scale = radius / minor_a
+    radius = math.sqrt(largest.major * largest.minor)
+    x_scale = radius / largest.major
+    y_scale = radius / largest.minor
     major_b, _, pa_b = _transform_ellipse_by_scaling(
-        _arcsec(problem.major, problem.unit),
-        _arcsec(problem.minor, problem.unit),
-        angle,
-        x_scale,
-        y_scale,
+        problem.major, problem.minor, angle, x_scale, y_scale
     )
     major, minor, pa = _transform_ellipse_by_scaling(
         major_b, radius, pa_b, 1 / x_scale, 1 / y_scale
     )
-    pa += largest.unwrapped_pa
-    unwrapped_pa = float(_unwrap(pa))
+    pa = float(_unwrap(pa + largest.pa))
     for _ in range(_MAX_GROWTH_STEPS + 1):
         if not (math.isfinite(major) and math.isfinite(minor)):
             return None
-        enclosing = _Beam(major, minor, pa, _ARCSEC, unwrapped_pa)
+        enclosing = _Beam(major, minor, pa)
         if _deconvolves_cleanly(enclosing, largest) and _deconvolves_cleanly(
             enclosing, problem
         ):
@@ -504,7 +423,8 @@ def _beam_from_covariance(covariance):
     )
 
 
-def _correcting_covariance(beam_fit_params, restoring_beam):
+@shares_param_docs
+def correcting_covariance(beam_fit_params, restoring_beam):
     """The covariance of the correcting Gaussian of every beam, without raising.
 
     Parameters
@@ -576,9 +496,26 @@ def _correcting_covariance(beam_fit_params, restoring_beam):
     return covariance, area_ratio, state
 
 
-def _growth_factor(beam_fit_params, restoring_beam):
-    """The factor ``(...)`` by which both axes of the target must grow to contain each
-    fitted beam ``(..., 3)``, ``sqrt(max eig(S_T^-1 S_p))``."""
+@shares_param_docs
+def growth_factor(beam_fit_params, restoring_beam):
+    """The factor by which both axes of the target must grow to contain each beam.
+
+    ``sqrt(max eig(S_T^-1 S_p))``, with ``S_T`` and ``S_p`` the covariances of the
+    target and of the beam.
+
+    Parameters
+    ----------
+    beam_fit_params : array_like
+        Fitted beams ``(..., 3)``, ``[major, minor, pa]`` in radians.
+    restoring_beam : array_like
+        The target ``[major, minor, pa]`` in radians.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(...)``: the factor of every beam; a ``numpy.float64`` for one beam
+        ``(3,)``.
+    """
     return np.sqrt(
         np.linalg.eigvals(
             np.linalg.solve(
@@ -591,7 +528,7 @@ def _growth_factor(beam_fit_params, restoring_beam):
 def _not_contained_message(beam_fit_params, beams, target, planes):
     """The error of :func:`correcting_beam` for the planes whose beam the target misses."""
     selected = np.array([beams[index] for index in planes])
-    growth = _growth_factor(selected, target)
+    growth = growth_factor(selected, target)
     lines = [
         f"  {_plane_name(beam_fit_params, index)}: {_format_beam(beam)}, growth "
         f"factor {factor:.7g}"

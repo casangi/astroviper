@@ -5,6 +5,7 @@ beam before any model update."""
 
 import functools
 import importlib
+import pickle
 
 import dask
 import numpy as np
@@ -17,9 +18,16 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    make_report,
+)
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from tests.utils.recording_imager import record_imager_method
+from tests.utils.reports import report_without_times
 
 ARCSEC = np.pi / (180 * 3600)
 PHASE_CENTER = np.array([5.233686, 0.71094])
@@ -45,7 +53,9 @@ def processing_set(tmp_path_factory):
         simulate_processing_set(
             ps_store=str(store),
             antenna_xds=read_telescope_layout(
-                "vla.d", antenna_selection=list(range(N_ANTENNA))
+                "vla.d",
+                antenna_selection=list(range(N_ANTENNA)),
+                polarization_type=["X", "Y"],
             ),
             time_params={
                 "time_start": "2019-10-03T19:00:00.000",
@@ -266,7 +276,7 @@ def test_fits_rows_without_a_fit_hold_the_tclean_beam(flagged_processing_set, tm
 
 def _record_at_report(monkeypatch, read):
     """What ``read()`` returns when the driver starts its report."""
-    import astroviper.distributed_applications.imaging.image_cube_single_field_report as report_module
+    import astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report as report_module
 
     recorded = []
     report_function = report_module.image_cube_single_field_report
@@ -326,7 +336,8 @@ def test_fits_rows_are_filled_before_the_report(
     """With a restoring beam: the report starts once the rows of the flagged
     channel are filled, and names that channel as without a PSF fit in the
     section of the point spread function (its centre channel) and in that of
-    the restoring beam."""
+    the restoring beam. make_report makes the same report later from the
+    return dict, which records those planes and the kept variables."""
     import html
 
     from astropy.io import fits
@@ -360,10 +371,19 @@ def test_fits_rows_are_filled_before_the_report(
         text = html.unescape(file.read())
     assert "The beam fit of the centre channel failed" in text
     assert text.count("<td>no fit</td>") == 1
+    made = report_without_times(result["report"])
+    with dask.config.set(scheduler="synchronous"):
+        later = make_report(pickle.loads(pickle.dumps(result)))
+    assert later == result["report"]
+    assert report_without_times(later) == made
 
 
+@pytest.mark.parametrize(
+    ("continuum_mode", "imager"),
+    [("mvc", "continuum_mvc_single_field"), ("mfs", "continuum_single_field")],
+)
 def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
-    processing_set, tmp_path, monkeypatch
+    processing_set, tmp_path, monkeypatch, continuum_mode, imager
 ):
     """The restored Taylor stacks equal those without a target; the beam
     variables are kept although the caller's list (left unchanged) has
@@ -371,9 +391,10 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target the restored beam, kept although the default list does not have
     it, is the PSF beam of Stokes I, which the restore applies to Stokes Q
     too."""
-    import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
 
-    reference = _image_continuum(processing_set, tmp_path / "none.img.zarr")
+    reference = _image_continuum(
+        processing_set, tmp_path / "none.img.zarr", continuum_mode=continuum_mode
+    )
     psf_beam = reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values
     np.testing.assert_array_equal(
         reference.BEAM_FIT_PARAMS_SKY_RESTORED.values,
@@ -386,19 +407,17 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target = psf_beam.reshape(-1, 3)[0]
 
     received = []
-    restore = continuum_processing.restore_continuum_image
-
-    def recording_restore(*args, **kwargs):
-        received.append(kwargs["restoring_beam"])
-        return restore(*args, **kwargs)
-
-    monkeypatch.setattr(
-        continuum_processing, "restore_continuum_image", recording_restore
+    record_imager_method(
+        monkeypatch,
+        imager,
+        "imaging_conclude",
+        lambda *args, **kwargs: received.append(kwargs["restoring_beam"]),
     )
     keep = ["sky_residual"]
     image = _image_continuum(
         processing_set,
         tmp_path / "target.img.zarr",
+        continuum_mode=continuum_mode,
         image_data_variables_keep=keep,
         restoring_beam=target,
     )

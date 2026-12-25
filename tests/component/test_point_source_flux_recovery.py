@@ -101,8 +101,18 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.processing_functions.imaging.restore import (
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    symmetric_beam_response,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    elliptical_gaussian_kernel,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ENTROPY,
@@ -116,13 +126,9 @@ from astroviper.processing_functions.imaging.utils.cycle_control_heuristics impo
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     imaging_dict_to_dataframe,
 )
-from astroviper.processing_functions.simulation.antenna_beams import (
-    pack_beam_models,
-    symmetric_beam_response,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 ARCSEC = np.pi / (180 * 3600)
 LAYOUT = "alma.cycle8.1"  # most compact 12 m configuration
@@ -231,7 +237,7 @@ def frequencies():
 
 def primary_beam_power(radius, frequency):
     """ALMA 12 m primary-beam power at ``radius`` radians from the axis, as the simulator and the imager compute it."""
-    (model,) = pack_beam_models([airy_disk_model("alma")])
+    (model,) = pack_beam_models([airy_disk_model("alma")], frequency)
     return float(symmetric_beam_response(model, radius, 0.0, frequency, ipower=2))
 
 
@@ -516,7 +522,7 @@ def restore_truth(truth_plane, beam_params, cell_size):
     """Convolve a truth plane (Jy/pixel) with the imager's unit-peak clean beam (Jy/beam)."""
     major, minor, pa = beam_params
     n_l, n_m = truth_plane.shape
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         n_l, n_m, major / abs(cell_size[0]), minor / abs(cell_size[1]), pa, np.float64
     )
     kernel = np.roll(np.roll(kernel, -(n_l // 2), axis=0), -(n_m // 2), axis=1)
@@ -984,11 +990,11 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
     """
     import astroviper.processing_functions.imaging as pf_imaging
     from astroviper.processing_functions.image_analysis.make_mask import make_mask
-    from astroviper.processing_functions.imaging.image_cube_single_field import (
-        imaging_preparation_single_field,
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
     )
-    from astroviper.processing_functions.imaging.residual_update import (
-        residual_update_cube_single_field,
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        imaging_setup_single_field,
     )
     from astroviper.processing_functions.imaging.utils import (
         build_residual_imaging_dict,
@@ -1010,10 +1016,8 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
     def processing_function(ps_xdt, img_xds, image_params, weights, controls, **kwargs):
         prep = {key: kwargs[key] for key in prep_keys if key in kwargs}
         update = {key: kwargs[key] for key in update_keys if key in kwargs}
-        _, img_xds, _, _, _ = imaging_preparation_single_field(
-            ps_xdt, img_xds, image_params, weights, controls, **prep
-        )
-        img_xds, _ = residual_update_cube_single_field(
+        imaging_setup_single_field(ps_xdt, img_xds, image_params, weights, **prep)
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, False, **update
         )
         make_mask(img_xds, primary_beam_limit=controls["primary_beam_limit"],
@@ -1038,7 +1042,7 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
             data=truth[:, :, stokes_index] * primary_beam
         )
         modify_data_groups_xds(img_xds, "model", model_group, description="True model.")
-        img_xds, _ = residual_update_cube_single_field(
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, True, **update
         )
         captured.update(
@@ -1051,7 +1055,7 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
         timing = pd.DataFrame({"T_prep": [0.0], "T_residual_update": [0.0], "T_model_update": [0.0],
                                "T_restore": [0.0], "task_id": [kwargs.get("task_id", 0)],
                                "n_channels": [img_xds.sizes["frequency"]], "n_cycles": [1]})  # fmt: skip
-        return img_xds, timing, record
+        return timing, record
 
     image_size, cell_size = c8_geometry(size)
     controls = {"max_iter": 0, "max_cycles": 1, "threshold": 0.0, "primary_beam_limit": 0.2,

@@ -416,9 +416,10 @@ def test_noise_replacement_equals_findcontinuum():
         spectrum = _strong_lines(rng, random_spectrum(rng, n_channels), line_ranges)
         inputs = spectrum.copy()
         median, scaled_mad = robust_continuum_noise(spectrum, ranges)
-        expected, log = _findcontinuum(
+        expected = spectrum.copy()
+        _, log = _findcontinuum(
             findContinuum.replaceLineFullRangesWithNoise,
-            spectrum.copy(),
+            expected,
             _selection(line_ranges),
             median,
             scaled_mad,
@@ -490,7 +491,7 @@ def _findcontinuum_extra_mask_spectrum(
     (noise, median), _ = _findcontinuum(
         findContinuum.robustMADofContinuumRanges, channels, intensity
     )
-    intensity, log = _findcontinuum(
+    _, log = _findcontinuum(
         findContinuum.replaceLineFullRangesWithNoise,
         intensity,
         line_selection,

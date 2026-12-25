@@ -4,17 +4,23 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
-    _convert_primary_beam_to_reference_frequency,
+from astroviper.processing_functions.antenna_beams.airy_disk import (
+    airy_disk_response,
+    casa_airy_beam_image_response,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    symmetric_beam_image,
+)
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    convert_primary_beam_to_reference_frequency,
 )
 from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-    casa_airy_disk_response,
-    evaluate_primary_beam,
+    continuum_primary_beam_image,
     make_continuum_primary_beam_single_field,
     resolve_continuum_primary_beam,
 )
-from astroviper.processing_functions.imaging.primary_beam.make_pb_symmetric import (
-    airy_disk_rorder_v2,
+from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+    resolve_primary_beam_model,
 )
 
 # CASA 6.7.7.6 samples: l, m [rad], frequency [Hz], diameter [m], support [rad at 1 GHz], power.
@@ -178,51 +184,70 @@ def antennas(telescope, diameter):
     )
 
 
+@pytest.mark.parametrize("model", [None, "airy", "casa_airy"])
 @pytest.mark.parametrize(
-    ("telescope", "diameter", "effective", "model", "support_degrees"),
+    ("telescope", "diameter", "effective", "blockage", "support_degrees"),
     [
-        ("ALMA", 12, 10.7, "casa_airy", 1.784),
-        ("ALMA", 7, 6.25, "casa_airy", 3.568),
-        ("ACA", 7, 6.25, "casa_airy", 3.568),
-        ("VLA", 25, 25, "airy", None),
-        ("EVLA", 25, 25, "airy", None),
-        ("OTHER", 12, 12, "airy", None),
+        ("ALMA", 12, 10.7, 0.75, 1.784),
+        ("ALMA", 7, 6.25, 0.75, 3.568),
+        ("ACA", 7, 6.25, 0.75, 3.568),
+        ("VLA", 25, 25, 2.36, 0.8564),
+        ("EVLA", 25, 25, 2.36, None),
+        ("NGVLA", 18, 18, 0.0, None),
     ],
 )
-def test_auto_prescription_requires_telescope_identity(
-    telescope, diameter, effective, model, support_degrees
+def test_the_aperture_depends_on_the_telescope_only(
+    telescope, diameter, effective, blockage, support_degrees, model
 ):
+    """The default is the exact Airy disk; CASA's has the same aperture and a cut."""
     source = antennas(telescope, diameter)
     original = source.copy(deep=True)
-    params = {}
+    params = {"reference_frequency": 1.5e9}
+    if model is not None:
+        params["primary_beam_model"] = model
+    given = dict(params)
     actual = resolve_continuum_primary_beam(params, source)
-    assert actual["primary_beam_model"] == model
+    assert actual["primary_beam_model"] == (model or "airy")
     assert actual["list_dish_diameters"] == [effective]
-    assert actual["list_blockage_diameters"] == [0.75]
-    if support_degrees is not None:
+    assert actual["list_blockage_diameters"] == [blockage]
+    if model != "casa_airy":
+        assert "primary_beam_max_radius_1ghz" not in actual
+    elif support_degrees is not None:
         assert actual["primary_beam_max_radius_1ghz"] == np.deg2rad(support_degrees)
-    assert params == {}
+    assert params == given
     xr.testing.assert_identical(source, original)
 
 
-def test_explicit_parameters_take_precedence():
+@pytest.mark.parametrize("model", ["airy", "casa_airy"])
+def test_explicit_parameters_take_precedence(model):
     params = {
+        "primary_beam_model": model,
         "list_dish_diameters": [11.1],
         "list_blockage_diameters": [0.3],
         "primary_beam_max_radius_1ghz": 0.04,
     }
-    actual = resolve_continuum_primary_beam(params, antennas("ALMA", 12))
-    for key in params:
-        assert actual[key] == params[key]
-    assert actual["primary_beam_model"] == "casa_airy"
+    assert resolve_continuum_primary_beam(params, antennas("ALMA", 12)) == params
 
 
-def test_physical_airy_opt_out_keeps_physical_alma_diameter():
-    actual = resolve_continuum_primary_beam(
-        {"primary_beam_model": "airy"}, antennas("ALMA", 12)
+@pytest.mark.parametrize(("telescope", "diameter"), [("alma", 12), ("aca", 7)])
+def test_the_default_beam_is_the_default_beam_of_cube_imaging(telescope, diameter):
+    """One field of ALMA has the same primary beam in a cube and in a continuum image."""
+    axis = (np.arange(32) - 16) * 1e-5
+    frequencies = np.array([90e9, 230e9])
+    continuum = continuum_primary_beam_image(
+        resolve_continuum_primary_beam({}, antennas(telescope, diameter)),
+        -axis,
+        axis,
+        frequencies,
     )
-    assert actual["list_dish_diameters"] == [12]
-    assert actual["primary_beam_model"] == "airy"
+    cube = symmetric_beam_image(
+        resolve_primary_beam_model({"telescope": telescope}),
+        -axis,
+        axis,
+        frequencies,
+        2,
+    )
+    np.testing.assert_array_equal(continuum, cube)
 
 
 def test_telescope_attribute_fallback():
@@ -234,59 +259,61 @@ def test_telescope_attribute_fallback():
 def test_mixed_apertures_require_explicit_selection():
     source = antennas("ALMA", 12)
     source.ANTENNA_DISH_DIAMETER.values[1] = 7
-    with pytest.raises(NotImplementedError, match="one common"):
+    with pytest.raises(ValueError, match="one kind of antenna"):
         resolve_continuum_primary_beam({}, source)
+    params = {"list_dish_diameters": [10.7], "list_blockage_diameters": [0.75]}
+    assert resolve_continuum_primary_beam(params, source) == {
+        **params,
+        "primary_beam_model": "airy",
+    }
 
 
 @pytest.mark.parametrize(
-    ("params", "source", "error", "message", "kwargs"),
+    ("params", "source", "error", "message"),
     [
         (
             {"primary_beam_model": "invalid"},
             antennas("ALMA", 12),
             ValueError,
             "primary_beam_model",
-            {},
         ),
+        ({}, xr.Dataset(), KeyError, "ANTENNA_DISH_DIAMETER"),
+        ({}, antennas("ALMA", 10), ValueError, "10.0 m antennas of telescope 'ALMA'"),
+        ({}, antennas("OTHER", 12), ValueError, "telescope 'OTHER'"),
         (
-            {},
+            {"list_blockage_diameters": [12.0]},
             antennas("ALMA", 12),
             ValueError,
-            "continuum_mode",
-            {"continuum_mode": "cube"},
+            "0 <= blockage < dish",
         ),
-        ({}, xr.Dataset(), KeyError, "ANTENNA_DISH_DIAMETER", {}),
-        ({}, antennas("ALMA", 10), ValueError, "12-m or 7-m", {}),
     ],
 )
-def test_invalid_primary_beam_prescriptions_raise(
-    params, source, error, message, kwargs
-):
-    """Reject invalid models, modes, and missing or unsupported apertures."""
+def test_invalid_primary_beam_prescriptions_raise(params, source, error, message):
+    """Reject invalid models and missing or unsupported apertures."""
     with pytest.raises(error, match=message):
-        resolve_continuum_primary_beam(params, source, **kwargs)
+        resolve_continuum_primary_beam(params, source)
 
 
-def test_evaluation_requires_a_resolved_model():
-    """Reject an unresolved primary-beam model before evaluating its image."""
-    with pytest.raises(ValueError, match="Resolve primary_beam_model"):
-        evaluate_primary_beam(
-            [100e9],
-            ["I"],
-            {"list_dish_diameters": [10.7], "list_blockage_diameters": [0.75]},
-            {
-                "primary_beam_model": "auto",
-                "image_size": [8, 8],
-                "image_center": [4, 4],
-                "cell_size": [-1e-5, 1e-5],
-            },
+def test_evaluation_refuses_an_unknown_model():
+    params = resolve_continuum_primary_beam({}, antennas("ALMA", 12))
+    with pytest.raises(ValueError, match="'airy' or 'casa_airy', not 'auto'"):
+        continuum_primary_beam_image(
+            {**params, "primary_beam_model": "auto"}, np.zeros(8), np.zeros(8), [100e9]
         )
+
+
+@pytest.mark.parametrize("name", ["list_dish_diameters", "list_blockage_diameters"])
+def test_evaluation_refuses_a_missing_diameter(name):
+    params = resolve_continuum_primary_beam({}, antennas("ALMA", 12))
+    del params[name]
+    with pytest.raises(ValueError, match=name):
+        continuum_primary_beam_image(params, np.zeros(8), np.zeros(8), [100e9])
 
 
 def test_casa_reference_samples():
     """Independent CASA samples span six images and central/half-power/outer PB."""
     for l, m, frequency, diameter, max_radius, expected in CASA_ALMA_SAMPLES:
-        actual = casa_airy_disk_response(
+        actual = casa_airy_beam_image_response(
             l, m, frequency, diameter, 0.75, max_radius, ipower=2
         )
         np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
@@ -295,151 +322,111 @@ def test_casa_reference_samples():
 @pytest.mark.parametrize("diameter", [7, 12])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_channel_and_reference_paths_share_the_casa_prescription(diameter, dtype):
-    geometry = {
-        "image_size": [32, 32],
-        "cell_size": np.array([-2.0, 2.0]) * np.pi / (180 * 3600),
-    }
-    params = resolve_continuum_primary_beam(geometry, antennas("ALMA", diameter))
+    axis = (np.arange(32) - 16) * 2.0 * np.pi / (180 * 3600)
+    params = resolve_continuum_primary_beam(
+        {"primary_beam_model": "casa_airy"}, antennas("ALMA", diameter)
+    )
     image = xr.Dataset(
         coords={
             "time": [0],
             "frequency": [90e9, 100e9],
             "polarization": ["I", "Q"],
-            "l": np.arange(32),
-            "m": np.arange(32),
+            "l": -axis,
+            "m": axis,
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    channel, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         image,
         params,
-        list_dish_diameters=params["list_dish_diameters"],
-        list_blockage_diameters=params["list_blockage_diameters"],
-        ipower=2,
         float_dtype=dtype,
     )
-    expected = channel.PRIMARY_BEAM.isel(frequency=1).values.copy()
-    reference = _convert_primary_beam_to_reference_frequency(
-        channel,
+    expected = image.PRIMARY_BEAM.isel(frequency=1).values.copy()
+    convert_primary_beam_to_reference_frequency(
+        image,
         image_params=params,
         reference_frequency=100e9,
         n_taylor_terms=1,
         float_dtype=dtype,
         make_primary_beam_taylor=False,
     )
-    np.testing.assert_array_equal(reference.PRIMARY_BEAM_REFERENCE.values, expected)
-    assert reference.PRIMARY_BEAM_REFERENCE.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(image.PRIMARY_BEAM_REFERENCE.values, expected)
+    assert image.PRIMARY_BEAM_REFERENCE.dtype == np.dtype(dtype)
 
 
-def test_channel_beam_broadcasts_time_and_evaluates_only_selected_dish(monkeypatch):
-    """Channel beams cover every time plane without evaluating unused dishes."""
-    import astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam as continuum_beam
-
-    captured = {}
-
-    def evaluate(frequency, polarization, pb_params, image_params, dtype=None):
-        captured.update(pb_params)
-        return np.ones(
-            (
-                len(pb_params["list_dish_diameters"]),
-                len(frequency),
-                len(polarization),
-                *image_params["image_size"],
-            ),
-            dtype=dtype,
-        )
-
-    monkeypatch.setattr(continuum_beam, "evaluate_primary_beam", evaluate)
+def test_channel_beam_of_the_first_dish_in_every_time_and_polarization():
+    """The first dish gives the beam; time and polarization share its memory."""
+    axis = (np.arange(8) - 4) * 1e-5
     image = xr.Dataset(
         coords={
             "time": [0, 1],
             "frequency": [90e9, 100e9],
-            "polarization": ["I"],
-            "l": np.arange(8),
-            "m": np.arange(8),
+            "polarization": ["I", "Q"],
+            "l": -axis,
+            "m": axis,
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    actual, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         image,
-        {"image_size": [8, 8], "cell_size": [-1e-5, 1e-5]},
-        list_dish_diameters=[12.0, 7.0],
-        list_blockage_diameters=[0.75, 0.5],
+        {"list_dish_diameters": [12.0, 7.0], "list_blockage_diameters": [0.75, 0.5]},
     )
 
-    assert actual.PRIMARY_BEAM.shape == (2, 2, 1, 8, 8)
-    np.testing.assert_array_equal(
-        actual.PRIMARY_BEAM.isel(time=0), actual.PRIMARY_BEAM.isel(time=1)
+    assert image.PRIMARY_BEAM.shape == (2, 2, 2, 8, 8)
+    expected = airy_disk_response(
+        -axis[:, None], axis, np.array([90e9, 100e9])[:, None, None], 12.0, 0.75, 2
     )
-    np.testing.assert_array_equal(captured["list_dish_diameters"], [12.0])
-    np.testing.assert_array_equal(captured["list_blockage_diameters"], [0.75])
-    assert actual.PRIMARY_BEAM.attrs["dish_diameters_m"] == [12.0]
-    assert actual.PRIMARY_BEAM.attrs["blockage_diameters_m"] == [0.75]
+    for time in range(2):
+        for polarization in range(2):
+            np.testing.assert_allclose(
+                image.PRIMARY_BEAM.values[time, :, polarization],
+                expected,
+                rtol=0,
+                atol=1e-9,
+            )
+    assert np.shares_memory(
+        image.PRIMARY_BEAM.values[0, :, 0], image.PRIMARY_BEAM.values[1, :, 1]
+    )
+    assert image.PRIMARY_BEAM.attrs["dish_diameters_m"] == [12.0]
+    assert image.PRIMARY_BEAM.attrs["blockage_diameters_m"] == [0.75]
 
 
-def test_vla_airy_evaluation_unchanged():
-    grid = resolve_continuum_primary_beam(
-        {"image_size": [32, 32], "image_center": [16, 16], "cell_size": [-1e-4, 1e-4]},
-        antennas("VLA", 25),
-    )
-    pb = {
-        "list_dish_diameters": grid["list_dish_diameters"],
-        "list_blockage_diameters": grid["list_blockage_diameters"],
-        "ipower": 2,
-    }
+@pytest.mark.parametrize("ipower", [1, 2])
+def test_airy_beam_is_the_cube_beam(ipower):
+    """Both imaging modes give one textbook Airy beam, whatever the channels of a call."""
+    axis = (np.arange(32) - 16) * 1e-4
+    params = resolve_continuum_primary_beam({}, antennas("EVLA", 25))
+    params["primary_beam_ipower"] = ipower
+    assert params["primary_beam_model"] == "airy"
     frequencies = np.array([1e9, 2e9])
+    continuum = continuum_primary_beam_image(params, -axis, axis, frequencies)
+    cube = symmetric_beam_image(
+        {
+            "func": "airy",
+            "dish_diameter": 25.0,
+            "blockage_diameter": 2.36,
+            "max_rad_1GHz": None,
+        },
+        -axis,
+        axis,
+        frequencies,
+        ipower,
+    )
+    np.testing.assert_array_equal(continuum, cube)
     np.testing.assert_array_equal(
-        evaluate_primary_beam(frequencies, ["I"], pb, grid),
-        airy_disk_rorder_v2(frequencies, ["I"], pb, grid),
+        continuum_primary_beam_image(params, -axis, axis, frequencies[:1]),
+        continuum[:1],
     )
 
 
 def test_casa_lookup_support_and_voltage_power():
     l = np.array([0.0, 1e-5, 1.0])
-    voltage = casa_airy_disk_response(
+    voltage = casa_airy_beam_image_response(
         l, 0.0, 100e9, 10.7, 0.75, np.deg2rad(1.784), ipower=1
     )
-    power = casa_airy_disk_response(
+    power = casa_airy_beam_image_response(
         l, 0.0, 100e9, 10.7, 0.75, np.deg2rad(1.784), ipower=2
     )
     assert voltage[0] == power[0] == 1
     assert voltage[-1] == power[-1] == 0
     np.testing.assert_array_equal(power, voltage**2)
-
-
-def test_cube_beam_does_not_enter_continuum_prescription(monkeypatch):
-    import astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam as continuum_beam
-    from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
-        make_primary_beam_single_field,
-    )
-
-    image = xr.Dataset(
-        coords={
-            "time": [0],
-            "frequency": [90e9, 100e9],
-            "polarization": ["I"],
-            "l": np.linspace(-1e-4, 1e-4, 8),
-            "m": np.linspace(-1e-4, 1e-4, 8),
-        },
-        attrs={"data_groups": {"residual": {}}},
-    )
-    params = {"image_size": [8, 8], "cell_size": [-1e-5, 1e-5]}
-    baseline, _ = make_primary_beam_single_field(
-        image.copy(deep=True), params, list_dish_diameters=[12.0]
-    )
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Cube imaging must not call the continuum prescription")
-
-    monkeypatch.setattr(continuum_beam, "casa_airy_disk_response", forbidden)
-    monkeypatch.setattr(continuum_beam, "resolve_continuum_primary_beam", forbidden)
-    actual, _ = make_primary_beam_single_field(
-        image.copy(deep=True),
-        {
-            **params,
-            "primary_beam_model": "casa_airy",
-            "primary_beam_max_radius_1ghz": 0.01,
-        },
-        list_dish_diameters=[12.0],
-    )
-    np.testing.assert_array_equal(actual.PRIMARY_BEAM, baseline.PRIMARY_BEAM)

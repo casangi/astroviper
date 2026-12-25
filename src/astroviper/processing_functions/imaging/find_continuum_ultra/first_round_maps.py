@@ -343,10 +343,10 @@ def first_round_joint_mask(
     n_pixels_maximum_mask = int(np.count_nonzero(maximum_mask & beam_above))
 
     geometry = (
-        beam_geometry.beam_major_arcsec,
-        beam_geometry.beam_minor_arcsec,
-        beam_geometry.cell_l_arcsec,
-        beam_geometry.cell_m_arcsec,
+        beam_geometry.beam_major,
+        beam_geometry.beam_minor,
+        beam_geometry.cell_l,
+        beam_geometry.cell_m,
     )
     size = prune_size(*geometry)
     # fC 12047 takes (pixels per beam * 0.3) * 0.5: the same value, as halving
@@ -458,20 +458,20 @@ def primary_beam_based_joint_mask(
 
 
 def prune_size(
-    beam_major_arcsec: float,
-    beam_minor_arcsec: float,
-    cell_l_arcsec: float,
-    cell_m_arcsec: float,
+    beam_major: float,
+    beam_minor: float,
+    cell_l: float,
+    cell_m: float,
     fraction: float = MIN_BEAM_FRACTION,
 ) -> int:
     """The size of the smallest region a pruning keeps (fC 12021-12023).
 
     Parameters
     ----------
-    beam_major_arcsec, beam_minor_arcsec : float
-        Axes of the beam (arcsec).
-    cell_l_arcsec, cell_m_arcsec : float
-        Pixel increments (arcsec, signed).
+    beam_major, beam_minor : float
+        Axes of the beam (rad).
+    cell_l, cell_m : float
+        Pixel increments (rad, signed).
     fraction : float, default 0.3
         Of the pixels in the ellipse of the beam's axes.
 
@@ -480,13 +480,7 @@ def prune_size(
     int
         At least 4.
     """
-    pixels_per_beam = (
-        beam_major_arcsec
-        * beam_minor_arcsec
-        * np.pi
-        / 4.0
-        / np.abs(cell_l_arcsec * cell_m_arcsec)
-    )
+    pixels_per_beam = beam_major * beam_minor * np.pi / 4.0 / np.abs(cell_l * cell_m)
     return max(MIN_PRUNE_SIZE, int(pixels_per_beam * fraction))
 
 

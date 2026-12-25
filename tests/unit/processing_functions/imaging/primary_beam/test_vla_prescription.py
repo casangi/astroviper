@@ -4,9 +4,11 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.antenna_beams.airy_disk import (
+    casa_airy_beam_image_response,
+)
 from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-    casa_airy_disk_response,
-    evaluate_primary_beam,
+    continuum_primary_beam_image,
     resolve_continuum_primary_beam,
 )
 
@@ -94,69 +96,69 @@ def antennas(telescope="VLA"):
 
 
 @pytest.mark.parametrize("frequency", [0.074, 0.3, 1.5, 5, 8, 15, 22, 43])
-def test_legacy_vla_bands(frequency):
-    params = {"reference_frequency": frequency * 1e9}
+def test_casa_vla_bands(frequency):
+    params = {
+        "reference_frequency": frequency * 1e9,
+        "primary_beam_model": "casa_airy",
+    }
+    given = dict(params)
     resolved = resolve_continuum_primary_beam(params, antennas())
-    assert resolved["primary_beam_model"] == "casa_airy"
     assert resolved["list_dish_diameters"] == [25]
     assert resolved["list_blockage_diameters"] == [2.36]
     assert resolved["primary_beam_max_radius_1ghz"] == np.deg2rad(0.8564)
-    assert params == {"reference_frequency": frequency * 1e9}
+    assert params == given
 
 
 @pytest.mark.parametrize("frequency", [0.1, 0.15, 0.4, 1, 2, 3, 7, 55, 90])
-def test_vla_band_gaps_select_nvss(frequency):
+def test_casa_vla_band_gaps_select_nvss(frequency):
+    params = {"reference_frequency": frequency * 1e9}
     resolved = resolve_continuum_primary_beam(
-        {"reference_frequency": frequency * 1e9}, antennas()
+        {**params, "primary_beam_model": "casa_airy"}, antennas()
     )
-    assert resolved["primary_beam_model"] == "casa_airy"
     assert resolved["list_dish_diameters"] == [24.5]
     assert resolved["list_blockage_diameters"] == [0.0]
+    # the exact Airy disk is that of the antenna at every frequency
+    resolved = resolve_continuum_primary_beam(params, antennas())
+    assert resolved["list_dish_diameters"] == [25.0]
+    assert resolved["list_blockage_diameters"] == [2.36]
 
 
-def test_evla_is_not_legacy_vla():
+@pytest.mark.parametrize("telescope", ["VLA", "EVLA"])
+def test_vla_and_evla_have_one_aperture(telescope):
     resolved = resolve_continuum_primary_beam(
-        {"reference_frequency": 1.5e9}, antennas("EVLA")
+        {"reference_frequency": 1.5e9}, antennas(telescope)
     )
     assert resolved["primary_beam_model"] == "airy"
+    assert resolved["list_dish_diameters"] == [25.0]
+    assert resolved["list_blockage_diameters"] == [2.36]
 
 
-def test_frequency_fallbacks_and_overrides():
-    for frequency in (
-        {"reference_frequency": 1.5e9},
-        {"frequency_coords": [1e9, 2e9]},
-    ):
-        assert (
-            resolve_continuum_primary_beam(frequency, antennas())["primary_beam_model"]
-            == "casa_airy"
+def test_casa_frequency_fallback_and_overrides():
+    # without a reference frequency the band is that of the mean channel
+    for frequencies, dish in (([1e9, 2e9], 25.0), ([2e9, 3e9], 24.5)):
+        resolved = resolve_continuum_primary_beam(
+            {"primary_beam_model": "casa_airy", "frequency_coords": frequencies},
+            antennas(),
         )
+        assert resolved["list_dish_diameters"] == [dish]
     params = {
+        "primary_beam_model": "casa_airy",
         "reference_frequency": 1.5e9,
         "list_dish_diameters": [24.0],
         "list_blockage_diameters": [0.1],
         "primary_beam_max_radius_1ghz": 0.02,
     }
     resolved = resolve_continuum_primary_beam(params, antennas())
-    for key, value in params.items():
-        assert resolved[key] == value
-    params = {"reference_frequency": 1.5e9, "primary_beam_model": "airy"}
-    resolved = resolve_continuum_primary_beam(params, antennas())
-    assert resolved["primary_beam_model"] == "airy"
-    assert resolved["list_blockage_diameters"] == [0.75]
+    assert resolved == params
 
 
 def test_casa_vla_image():
     # Actual tclean output from the off-axis refim fixture, not our formula.
-    geometry = {
-        "reference_frequency": 1.5e9,
-        "image_size": [200, 200],
-        "image_center": [100, 100],
-        "cell_size": np.deg2rad([-10 / 3600, 10 / 3600]),
-    }
-    resolved = resolve_continuum_primary_beam(geometry, antennas())
-    actual = evaluate_primary_beam([1.5e9], ["I"], {**resolved, "ipower": 2}, resolved)[
-        0, 0, 0
-    ]
+    axis = (np.arange(200) - 100) * np.deg2rad(10 / 3600)
+    resolved = resolve_continuum_primary_beam(
+        {"reference_frequency": 1.5e9, "primary_beam_model": "casa_airy"}, antennas()
+    )
+    actual = continuum_primary_beam_image(resolved, -axis, axis, [1.5e9])[0]
     pixels = CASA_VLA_MFS_SAMPLES[:, :2].astype(int)
     np.testing.assert_allclose(
         actual[pixels[:, 0], pixels[:, 1]],
@@ -169,7 +171,7 @@ def test_casa_vla_image():
 def test_casa_vla_mvc_unclipped_samples():
     """Compare directly with CASA values, including a response below its PB clip."""
     l, m, frequency, expected = CASA_VLA_MVC_SAMPLES.T
-    actual = casa_airy_disk_response(
+    actual = casa_airy_beam_image_response(
         l,
         m,
         frequency,
@@ -184,12 +186,11 @@ def test_casa_vla_mvc_unclipped_samples():
 
 def test_mvc_selects_reference_frequency_independent_of_channel_order():
     geometry = {
+        "primary_beam_model": "casa_airy",
         "reference_frequency": 1.5e9,
         "frequency_coords": np.arange(20) * 5e7 + 1e9,
     }
-    resolved = resolve_continuum_primary_beam(
-        geometry, antennas(), continuum_mode="mvc"
-    )
+    resolved = resolve_continuum_primary_beam(geometry, antennas())
     assert resolved["list_dish_diameters"] == [25]
     assert resolved["list_blockage_diameters"] == [2.36]
 
@@ -197,9 +198,7 @@ def test_mvc_selects_reference_frequency_independent_of_channel_order():
         **geometry,
         "frequency_coords": geometry["frequency_coords"][::-1],
     }
-    reversed_resolved = resolve_continuum_primary_beam(
-        reversed_geometry, antennas(), continuum_mode="mvc"
-    )
+    reversed_resolved = resolve_continuum_primary_beam(reversed_geometry, antennas())
     for key in (
         "primary_beam_model",
         "list_dish_diameters",
@@ -215,16 +214,13 @@ def test_partitioned_mvc_reuses_resolved_vla_prescription(dtype):
         make_continuum_primary_beam_single_field,
     )
 
+    axis = (np.arange(20) - 10) * np.deg2rad(10 / 3600)
     geometry = {
-        "image_size": [20, 20],
-        "image_center": [10, 10],
-        "cell_size": np.deg2rad([-10 / 3600, 10 / 3600]),
+        "primary_beam_model": "casa_airy",
         "frequency_coords": [1e9, 1.5e9],
         "reference_frequency": 1.5e9,
     }
-    resolved = resolve_continuum_primary_beam(
-        geometry, antennas(), continuum_mode="mvc"
-    )
+    resolved = resolve_continuum_primary_beam(geometry, antennas())
     assert resolved["list_dish_diameters"] == [25]
     # Every partition must retain the VLA L-band choice resolved from the
     # Taylor reference frequency, without re-selection from its own channels.
@@ -233,19 +229,17 @@ def test_partitioned_mvc_reuses_resolved_vla_prescription(dtype):
             "time": [0],
             "frequency": [1.5e9],
             "polarization": ["I"],
-            "l": np.arange(20),
-            "m": np.arange(20),
+            "l": -axis,
+            "m": axis,
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    channel, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         image,
         resolved,
-        list_dish_diameters=resolved["list_dish_diameters"],
-        list_blockage_diameters=resolved["list_blockage_diameters"],
         float_dtype=dtype,
     )
-    full = evaluate_primary_beam(
-        [1e9, 1.5e9], ["I"], {**resolved, "ipower": 2}, resolved, dtype=dtype
+    full = continuum_primary_beam_image(
+        resolved, -axis, axis, [1e9, 1.5e9], dtype=dtype
     )
-    np.testing.assert_array_equal(channel.PRIMARY_BEAM.values[0, 0, 0], full[0, 1, 0])
+    np.testing.assert_array_equal(image.PRIMARY_BEAM.values[0, 0, 0], full[1])

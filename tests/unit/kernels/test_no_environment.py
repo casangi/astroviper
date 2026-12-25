@@ -137,7 +137,7 @@ def test_the_kernel_suites_options_are_taken_by_any_run_of_the_tests(tmp_path):
             sys.executable,
             "-m",
             "pytest",
-            "tests/unit/utils/test_gaussian_math.py",
+            "tests/unit/processing_functions/image_analysis/test_gaussian_math.py",
             "--collect-only",
             "-q",
             "-p",

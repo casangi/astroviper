@@ -84,17 +84,18 @@ i64 n_planes(const Call& call) {
     return call.m_time * call.m_chan;
 }
 
-// The weighted value of polarization `index` of a sample, as the reference's
+// The weighted value of polarization p of the sample (t, b, c), as the reference's
 // sample_value forms it (cpp:240-261): (re w, im w) of std::complex<double> *
 // double, or the weight for the uv sampling; false for a sample-polarization
 // that is skipped (a NaN value or a zero weight). Image: the entry is
 // dft_image (a compile-time choice, as the reference's NComponents).
 template <bool Image>
-inline bool sample_value(const Call& call, i64 index, double* out) {
-    const double weight = call.weight[index];
+inline bool sample_value(const Call& call, i64 t, i64 b, i64 c, i64 p, double* out) {
+    const double weight = call.weight(t, b, c, p);
     if constexpr (Image) {
-        const double re = call.vis[2 * index] * weight;
-        const double im = call.vis[2 * index + 1] * weight;
+        const std::complex<double> vis = call.vis(t, b, c, p);
+        const double re = vis.real() * weight;
+        const double im = vis.imag() * weight;
         if (std::isnan(re) || std::isnan(im)) return false;
         if (weight == 0.0) return false;
         out[0] = re;
@@ -187,10 +188,9 @@ Reason scan_entry(const Call& call, i64* counts, double* min_two_pi_w) {
             const double* uvw = call.uvw + (t * call.n_baseline + b) * 3;
             if (!finite_row(uvw)) continue;
             for (i64 c = 0; c < call.n_vis_chan; ++c) {
-                const i64 base = ((t * call.n_baseline + b) * call.n_vis_chan + c) * call.n_pol;
                 bool any = false;
                 for (i64 p = 0; p < call.n_pol && !any; ++p) {
-                    any = sample_value<Image>(call, base + p, value);
+                    any = sample_value<Image>(call, t, b, c, p, value);
                 }
                 if (!any) continue;
                 const i64 plane = call.time_map[t] * call.m_chan + call.frequency_map[c];
@@ -204,9 +204,9 @@ Reason scan_entry(const Call& call, i64* counts, double* min_two_pi_w) {
                     if (values_failed) continue;  // the range of the other samples still counts
                     double* sum = sums.data() + plane * call.n_pol;
                     for (i64 p = 0; p < call.n_pol; ++p) {
-                        if (!sample_value<Image>(call, base + p, value)) continue;
+                        if (!sample_value<Image>(call, t, b, c, p, value)) continue;
                         if (!std::isfinite(value[0]) || !std::isfinite(value[1]) ||
-                            !std::isfinite(call.weight[base + p])) {
+                            !std::isfinite(call.weight(t, b, c, p))) {
                             values_failed = true;
                             break;
                         }
@@ -290,7 +290,7 @@ struct Formed {
 Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Kernels& routines,
                      Formed* formed, bool values, bool fold) {
     Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
-    if (call.n_l * call.n_m == 0) return d;  // no pixel: the reference runs it (main's #479)
+    if (call.n_l * call.n_m == 0) return d;  // no pixel: the reference runs it
     const i64 planes = n_planes(call);
     std::vector<i64> counts(static_cast<std::size_t>(planes + 1));
     std::vector<double> min_two_pi_w(static_cast<std::size_t>(planes));
@@ -380,7 +380,6 @@ bool fill_entry(const Call& call, const i64* plane_start, double* u, double* v, 
             const double* uvw = call.uvw + (t * call.n_baseline + b) * 3;
             if (!finite_row(uvw)) continue;
             for (i64 c = 0; c < call.n_vis_chan; ++c) {
-                const i64 base = ((t * call.n_baseline + b) * call.n_vis_chan + c) * call.n_pol;
                 const i64 plane = call.time_map[t] * call.m_chan + call.frequency_map[c];
                 const i64 k = cursor[plane];
                 // the plane's next slot, while it has one (a kept sample always has)
@@ -388,7 +387,7 @@ bool fill_entry(const Call& call, const i64* plane_start, double* u, double* v, 
                     k < plane_start[plane + 1] ? values + k * call.n_pol * components : nullptr;
                 bool any = false;
                 for (i64 p = 0; p < call.n_pol; ++p) {
-                    if (!sample_value<Image>(call, base + p, value)) {
+                    if (!sample_value<Image>(call, t, b, c, p, value)) {
                         if (slot != nullptr) {
                             for (int i = 0; i < components; ++i) slot[p * components + i] = 0.0;
                         }
@@ -399,11 +398,11 @@ bool fill_entry(const Call& call, const i64* plane_start, double* u, double* v, 
                     if (normalization != nullptr) {
                         add_double(normalization +
                                        (plane * call.m_pol + call.pol_map[p]) * sizeof(double),
-                                   call.weight[base + p]);
+                                   call.weight(t, b, c, p));
                     }
                     if constexpr (Check) {
                         if (!std::isfinite(value[0]) || !std::isfinite(value[1]) ||
-                            !std::isfinite(call.weight[base + p])) {
+                            !std::isfinite(call.weight(t, b, c, p))) {
                             return false;
                         }
                         sums[plane * call.n_pol + p] += std::abs(value[0]) + std::abs(value[1]);
@@ -694,9 +693,9 @@ i64 column_vectors(const Knobs& knobs, i64 workers, i64 planes, i64 n_l, i64 ban
 // bit depends on the workers (C-I6).
 constexpr double kTermsPerWorker = 131072.0;  // 2^17
 
-// The workers of a call (FD 4.1): the threads it asks for (<= 0: the
-// hardware concurrency), at most one per kTermsPerWorker terms (at least
-// one); column_vectors and resolve_threads(., units) take them.
+// The workers of a call (FD 4.1): the threads it asks for (below 1: one), at
+// most one per kTermsPerWorker terms (at least one); column_vectors and
+// resolve_threads(., units) take them.
 i64 call_workers(int threads, i64 n_samples, i64 part_pixels) {
     const i64 asked = dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
     const double by_work = std::ceil(static_cast<double>(n_samples) *

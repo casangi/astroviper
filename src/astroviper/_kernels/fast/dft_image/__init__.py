@@ -82,15 +82,17 @@ field ``small_angle``:
     declined when the reference binding would convert an argument or raise;
     when the image or the normalization shares memory with the other or with
     an input; with no pixel (n_l n_m = 0: the reference writes the
-    normalization alone, since main's #479); when a kept sample has
+    normalization alone); when a kept sample has
     (|u| + |v|) + |w| >= 2**50 wavelengths (NaN included: every phase the
     reference reduces then stays below 2**51 turns, where its cos_sin_of_turns
     is exact); when a kept weighted value is not finite or a plane and
     polarization sums more than 2**1000 of |re| + |im|; and when a buffer
     cannot be allocated or a thread started.
 
-Misaligned inputs (Dask's deserialised arrays) are read through aligned
-copies; the image and the normalization are written in place at any
+``vis_data`` and ``weight`` are read in place in double precision: they can be
+of single or double precision, with any strides and at any alignment. Other
+misaligned inputs (Dask's deserialised arrays) are read through aligned copies;
+the image and the normalization are written in place at any
 alignment. ``ISA`` is the instruction set that ``isa="best"`` selects here
 (``"avx2"`` when the CPU has it, else ``"generic"``); ``bind(entry,
 isa="generic")`` runs the baseline routines, with the same bits.
@@ -110,7 +112,7 @@ from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     SMALL_ANGLE,
     XA_MIN_SAMPLES,
 )
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as _reference,
 )
 

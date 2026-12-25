@@ -54,7 +54,7 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
 )
 from tests.unit.processing_functions.imaging.find_continuum_test_utils import (
     CASA_RESULTS,
-    graphviper_tree,
+    graphviper_tree_in_place,
     make_find_continuum_image_xds,
 )
 from tests.unit.processing_functions.imaging.find_continuum_ultra.vendored_oracle import (
@@ -260,8 +260,8 @@ def _port_primary_beam_mean(primary_beam, n_chunks):
         )
         for chunk in np.array_split(np.arange(n_channels), n_chunks)
     ]
-    merged = graphviper_tree(leaves, merge_find_continuum_reductions)
-    return finalize_find_continuum_reductions(merged, [request])[0][-1]
+    graphviper_tree_in_place(leaves, merge_find_continuum_reductions)
+    return finalize_find_continuum_reductions(leaves[0], [request])[0][-1]
 
 
 @pytest.mark.parametrize("n_channels", [8, 15, 16, 41])

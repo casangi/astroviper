@@ -1,6 +1,10 @@
+import copy
+
 import numpy as np
 import xarray as xa
 from xradio.measurement_set.measurement_set_xdt import MeasurementSetXdt
+
+from astroviper.utils.data_group_tools import modify_data_groups_xds
 
 
 # I am surprised this is not some kind of standard function, but the
@@ -144,11 +148,18 @@ class SingleFringeJones:
         }
         da = xa.DataArray(coords=coords, data=v2)
         new_xds = xds.assign({"VISIBILITY_CORRECTED": da})
-        # Now we add the new data group:
-        xds.attrs["data_groups"]["calibrated"] = {
-            "correlated_data": "VISIBILITY_CORRECTED",
-            "flag": "FLAG",
-            "weight": "WEIGHT",
-            "uvw": "UVW",
-        }
+        # Now we add the new data group, to a copy of the data groups: the
+        # assign shares that dict with xds, which must not change.
+        new_xds.attrs["data_groups"] = copy.deepcopy(xds.attrs["data_groups"])
+        modify_data_groups_xds(
+            new_xds,
+            data_group_out_name="calibrated",
+            data_group_out={
+                "correlated_data": "VISIBILITY_CORRECTED",
+                "flag": "FLAG",
+                "weight": "WEIGHT",
+                "uvw": "UVW",
+            },
+            description="Visibilities with the calibration of the quantum applied.",
+        )
         return new_xds

@@ -66,8 +66,8 @@ w) before anything is written:
     result is the reference's, bit for bit, and so is any exception.
     A call declines, too, when one of its samples has ``|u| + |v| + |w|`` of
     2^50 turns or more (the reference's ``large_phases``): the reference
-    reduces the phases of such a sample exactly from 2^51 turns on (main
-    #480), which neither path does.
+    reduces the phases of such a sample exactly from 2^51 turns on,
+    which neither path does.
 
 Misaligned inputs (such as Dask's deserialised arrays) are read through
 aligned copies, and a misaligned ``vis_data`` is written in place. The path
@@ -163,7 +163,7 @@ from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import _analyse as _analyse
 from astroviper._kernels.fast.dft._dft_fast_ext import _pack as _pack
 from astroviper._kernels.fast.dft._dft_fast_ext import dft_predict as _fast_predict
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
     dft_predict as _reference_predict,
 )
 

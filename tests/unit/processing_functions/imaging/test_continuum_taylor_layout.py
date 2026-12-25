@@ -6,7 +6,7 @@ import pytest
 import xarray as xr
 from dask import delayed
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
     check_continuum_taylor_layout,
 )
 
@@ -72,9 +72,9 @@ def test_checks_metadata_without_loading_pixels(stack):
 
 
 def test_model_product_validation_uses_shared_residual_and_psf_checks(monkeypatch):
-    import astroviper.processing_functions.imaging.image_continuum_single_field as processing
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
+        param_check_model_update,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_model_products,
@@ -92,7 +92,9 @@ def test_model_product_validation_uses_shared_residual_and_psf_checks(monkeypatc
         if len(calls) == 2:
             raise CheckedBothProducts
 
-    monkeypatch.setattr(processing, "check_continuum_taylor_layout", check)
+    monkeypatch.setattr(
+        param_check_model_update, "check_continuum_taylor_layout", check
+    )
     with pytest.raises(CheckedBothProducts):
         check_model_products(
             make_runaway_taylor_image(),

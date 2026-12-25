@@ -11,11 +11,11 @@ def test_checked_fitter_still_requires_runtime_data_group(monkeypatch):
     )
 
     def unexpected_check(*args, **kwargs):
-        raise AssertionError("Repeated the shared configuration check")
+        raise ValueError("Repeated the shared configuration check")
 
     monkeypatch.setattr(checks, "check_model_update", unexpected_check)
 
-    with pytest.raises(AssertionError, match="Data group image not found"):
+    with pytest.raises(ValueError, match="Data group image not found"):
         point_spread_function_gaussian_fit(xr.Dataset(), input_checked=True)
 
 

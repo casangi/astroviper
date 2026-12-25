@@ -19,13 +19,17 @@ from xradio.measurement_set import open_processing_set
 import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
 from astroviper.distributed_applications.imaging import image_continuum_single_field
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    sin_pixel_to_celestial_coord,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_MAX_CYCLES,
     IMAGING_THRESHOLD,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import sin_pixel_to_celestial_coord
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARC = np.pi / (180 * 3600)
 IMAGE_SIZE = np.array([64, 64])
@@ -40,7 +44,11 @@ DECONVOLVERS = [("hogbom", 1, {}), ("mtmfs", 2, {"scales": [0]})]
 @pytest.fixture(scope="module")
 def simulated_store(tmp_path_factory):
     n_antennas = 10
-    antennas = read_telescope_layout("vla.d").isel(antenna_name=np.arange(n_antennas))
+    antennas = read_telescope_layout(
+        "vla.d",
+        antenna_selection=list(range(n_antennas)),
+        polarization_type=["X", "Y"],
+    )
     spectrum = FREQUENCIES / REFERENCE_FREQUENCY
     point_flux = (
         np.array([1.0, 0.6, 0.4])[:, None]
@@ -180,7 +188,7 @@ def run(simulated_store, tmp_path_factory):
         residual = image.SKY_RESIDUAL.isel(time=0, taylor_term=0, polarization=0)
         results[key] = {
             "cycles": result["n_cycles"],
-            "stop_codes": result["controller"].stop_code_imaging.ravel(),
+            "stop_codes": result["cycle_control_state"]["stop_code_imaging"].ravel(),
             "rms": float(
                 np.sqrt(np.mean(residual.values[primary_beam.values >= 0.2] ** 2))
             ),
@@ -326,7 +334,7 @@ def test_driver_warns_once_when_momentum_switches_off_on_a_plane(run, monkeypatc
     driver warns once, for that plane only."""
     import toolviper.utils.logger as logger
 
-    import astroviper.processing_functions.imaging.cycle_acceleration as acceleration
+    import astroviper.processing_functions.imaging.model_update.cycle_acceleration as acceleration
 
     step_function = acceleration.nesterov_momentum_model_step
     calls = []

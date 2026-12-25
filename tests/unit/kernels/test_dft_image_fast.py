@@ -87,7 +87,7 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import resolve
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference,
 )
 from tests.unit.kernels import dft_image_cases as cases
@@ -1013,6 +1013,41 @@ def test_image_part_refuses_rows_outside_the_rule(rows, message):
 
 
 # ------------------------------------------------- layouts and the GIL
+def _single(array):
+    return array.astype(np.complex64 if array.dtype.kind == "c" else np.float32)
+
+
+#: How the caller can hold the samples: single precision, one channel or
+#: polarization of a larger array, another order of the axes, or unaligned.
+STORAGES = {
+    "single": lambda x: x,
+    "single_strided": lambda x: np.repeat(x, 3, axis=-1)[..., ::3],
+    "single_fortran": np.asfortranarray,
+    "single_misaligned": _misaligned,
+}
+
+
+@pytest.mark.parametrize("storage", STORAGES)
+@pytest.mark.parametrize("name", ["complex64_mixed", "uv_float32_true", "planes_2x3"])
+def test_the_storage_of_the_samples_changes_no_bit(name, storage):
+    """Samples of single precision, or with strides, are read in place in double
+    precision: the call takes the path and writes the bits of the call with
+    contiguous double-precision copies of them."""
+    call = cases.case(name)
+    samples = {
+        k: _single(call.values[k]) for k in ("vis_data", "weight") if k in call.values
+    }
+    doubles = {k: v.astype(call.values[k].dtype) for k, v in samples.items()}
+    stored = {k: STORAGES[storage](v) for k, v in samples.items()}
+    expected = call.replace(**doubles)
+    path = expected.run(getattr(fast, call.entry))
+    outputs = {k: cases.case(name).values[k] for k in cases.WRITTEN}
+    given = call.replace(**stored, **outputs)
+    assert given.run(getattr(fast, call.entry)) == path != fast.DECLINED
+    for k in cases.WRITTEN:
+        assert _same_bits(given.values[k], expected.values[k]), k
+
+
 @pytest.mark.parametrize("name", ["complex64_mixed", "uv_float32_true", "planes_2x3"])
 def test_misaligned_inputs_and_outputs_are_read_and_written_in_place(name):
     routed, twin_image, twin_normalization = _routed(name)

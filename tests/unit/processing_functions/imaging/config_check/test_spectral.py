@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.config_check._spectral import (
+from astroviper.processing_functions.imaging.config_check.spectral import (
     make_weighted_taylor_design,
 )
 

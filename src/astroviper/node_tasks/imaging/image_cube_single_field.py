@@ -1,6 +1,11 @@
+from astroviper.node_tasks.imaging.task_input import (
+    load_task_visibilities,
+    make_task_image,
+)
 from astroviper.utils.param_docs import shares_param_docs
-from astroviper.utils.task_logging import (
-    write_task_kill_switch_log as _write_task_kill_switch_log,
+from astroviper.utils.task_records import (
+    execution_identity,
+    write_task_kill_switch_log,
 )
 
 
@@ -14,7 +19,7 @@ def _log_task_io_failure(phase, exc, task_id, image_store, data_selection, task_
     (``task_failed_phase`` / ``task_error`` / ``failed_channel_start`` /
     ``failed_n_channels``), and the run continues with the failed channels left
     at the image store's fill value. ``task_coords`` is the whole task's for a
-    load failure and one on-disk chunk's (see :func:`_chunk_task_coords`) for a
+    load failure and one on-disk chunk's (see :func:`chunk_task_coords`) for a
     write failure. Failures stay queryable per run from the saved node-task
     frame.
     """
@@ -69,14 +74,14 @@ def _global_channel_offset(data_selection):
 def _remap_imaging_dict_to_global_channels(
     combined_imaging_dict, task_coords, data_selection
 ):
-    """Shift a chunk-local deconvolve ImagingDict onto image channel numbers.
+    """Shift a chunk-local deconvolve imaging_dict onto image channel numbers.
 
     The per-chunk ``image_cube_single_field`` labels channels ``0..N-1`` within
     the chunk; the offset is the image channel of the task's first channel
     (:func:`_image_channel_start`), so the planes of different spectral windows
     do not collide.
 
-    Returns a new ImagingDict whose ``Key.chan`` values are image channel
+    Returns a new imaging_dict whose ``Key.chan`` values are image channel
     numbers. A no-op returning the input unchanged when the offset is 0.
     """
 
@@ -96,58 +101,76 @@ def _shift_imaging_dict_channels(imaging_dict, chan_offset):
     for a zero offset.
     """
     from astroviper.processing_functions.imaging.utils.imaging_dict import (
-        ImagingDict,
         Key,
     )
 
     if chan_offset == 0:
         return imaging_dict
 
-    shifted = ImagingDict()
-    for key, value in imaging_dict.data.items():
-        shifted.data[Key(time=key.time, pol=key.pol, chan=key.chan + chan_offset)] = (
-            value
-        )
+    shifted = {}
+    for key, value in imaging_dict.items():
+        shifted[Key(time=key.time, pol=key.pol, chan=key.chan + chan_offset)] = value
     return shifted
 
 
-def _visibility_to_image_frequency_maps(ps_xdt, img_xds):
-    """Map every measurement set's visibility channels onto the chunk's image
-    channels (``{ms_name: int array of image channel indices}``), with the same
+def visibility_to_image_frequency_maps(ps_xdt, img_xds):
+    """Map every measurement set's visibility channels onto the chunk's image channels.
+
+    The map, ``{ms_name: int array of image channel indices}``, follows the same
     nearest-channel rule the gridders apply, so the per-channel loop hands the
     science function exactly the visibility channels it would grid onto that
     image channel.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        The loaded chunk: measurement-set name to its node.
+    img_xds : xarray.Dataset
+        The empty image of the chunk.
+
+    Returns
+    -------
+    dict
+        ``{ms_name: numpy.ndarray}``: the index in ``img_xds.frequency`` of the
+        image channel of every visibility channel, from
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`.
     """
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_boundaries,
-        map_visibility_frequencies_to_image,
+        get_frequency_map,
     )
 
     return {
-        ms_name: map_visibility_frequencies_to_image(
-            ms_xdt.frequency.values,
-            img_xds.frequency.values,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
-        )
+        ms_name: get_frequency_map(img_xds, ms_xdt)
         for ms_name, ms_xdt in ps_xdt.items()
     }
 
 
-def _select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
-    """Slice the loaded chunk down to the visibility channels that map onto
-    image channel ``chan_index``.
+def select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
+    """Slice the loaded chunk to the visibility channels that map onto ``chan_index``.
 
-    Returns ``{ms_name: measurement-set node}`` holding zero-copy views of the
-    loaded arrays (the mapped visibility channels of a measurement set are a
-    contiguous run, so the frequency selection is a basic slice), each with its
-    own deep-copied ``attrs`` so the data groups and variables the processing
-    functions register (``WEIGHT_IMAGING``, ``VISIBILITY_MODEL``,
-    ``VISIBILITY_RESIDUAL`` and their data groups) never leak between channels
-    or back into the loaded chunk. Measurement sets without a visibility
-    channel on this image channel are left out; ``None`` when none remain.
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        The loaded chunk: measurement-set name to its node.
+    frequency_maps : dict
+        ``{ms_name: numpy.ndarray}``, the image channel of every visibility
+        channel of each measurement set
+        (:func:`visibility_to_image_frequency_maps`).
+    chan_index : int
+        Image channel of the chunk.
+
+    Returns
+    -------
+    dict or None
+        ``{ms_name: measurement-set node}`` holding zero-copy views of the
+        loaded arrays (the mapped visibility channels of a measurement set are
+        a contiguous run, so the frequency selection is a basic slice), each
+        with its own deep-copied ``attrs`` so the data groups and variables the
+        processing functions register (``WEIGHT_IMAGING``,
+        ``VISIBILITY_MODEL``, ``VISIBILITY_RESIDUAL`` and their data groups)
+        never leak between channels or back into the loaded chunk. Measurement
+        sets without a visibility channel on this image channel are left out;
+        ``None`` when none remain.
     """
     import copy
 
@@ -169,12 +192,12 @@ def _select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
     return selected or None
 
 
-def _whole_processing_set_channel(ps_xdt):
-    """The whole loaded chunk, for an image channel no visibility channel maps
-    onto with the chunk's image axis.
+def whole_processing_set_channel(ps_xdt):
+    """The whole loaded chunk, for an image channel no visibility channel maps onto.
 
-    The science function then maps the chunk's visibility channels onto that
-    one image channel with its own rule (see
+    No visibility channel maps onto it with the chunk's image axis; the science
+    function then maps the chunk's visibility channels onto that one image
+    channel with its own rule (see
     :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`):
     a visibility channel within half a visibility channel spacing of it, or
     the only visibility channel of the chunk at any distance, is gridded onto
@@ -182,15 +205,26 @@ def _whole_processing_set_channel(ps_xdt):
     the whole image cube, where such a channel stays empty, a chunk of one
     visibility channel is imaged onto it.
 
-    Like :func:`_select_processing_set_channel`, returns ``{ms_name:
+    Like :func:`select_processing_set_channel`, returns ``{ms_name:
     measurement-set node}`` of zero-copy views of the loaded arrays, each with
     its own deep-copied ``attrs``, so the variables and data groups the
     processing functions register (``WEIGHT_IMAGING``, ``VISIBILITY_MODEL``,
     ``VISIBILITY_RESIDUAL`` and their data groups) stay off the loaded chunk
     and die with the channel. Handing over the loaded chunk itself would
     register them on it, and the next channel's views would carry them into
-    the science function's no-overwrite checks (``AssertionError: Output data
+    the science function's no-overwrite checks (``ValueError: Output data
     variable WEIGHT_IMAGING already exists``).
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        The loaded chunk: measurement-set name to its node.
+
+    Returns
+    -------
+    dict
+        ``{ms_name: measurement-set node}``: every node of ``ps_xdt``, over all
+        its channels.
     """
     import copy
 
@@ -202,9 +236,24 @@ def _whole_processing_set_channel(ps_xdt):
     return selected
 
 
-def _select_image_channel(img_xds, chan_index):
-    """One-channel slice of the empty chunk image with its own ``attrs`` copy
-    (the science function registers data groups on it in place)."""
+def select_image_channel(img_xds, chan_index):
+    """One-channel slice of the empty chunk image with its own ``attrs`` copy.
+
+    The science function registers data groups on it in place.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The empty image of the chunk.
+    chan_index : int
+        Channel of ``img_xds``.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``img_xds`` at channel ``chan_index`` (a ``frequency`` slice of one
+        channel), with a deep copy of its ``attrs``.
+    """
     import copy
 
     img_chan = img_xds.isel(frequency=slice(chan_index, chan_index + 1))
@@ -323,12 +372,41 @@ class _ImageChunkAccumulator:
         )
 
 
-def _chunk_task_coords(task_coords, data_selection, local_start, local_stop):
-    """``task_coords`` narrowed to chunk-local channels ``[local_start,
-    local_stop)``: the ``frequency`` entry carries that range's coordinate
-    values and its global ``slice`` (from the task's own slice, or the
-    ``data_selection`` offset when the task carries none), which is what every
-    writer uses to place the chunk in the image store."""
+@shares_param_docs
+def chunk_task_coords(task_coords, data_selection, local_start, local_stop):
+    """``task_coords`` narrowed to chunk-local channels ``[local_start, local_stop)``.
+
+    The ``frequency`` entry carries that range's coordinate values and its global
+    ``slice`` (from the task's own slice, or the ``data_selection`` offset when the
+    task carries none), which is what every writer uses to place the chunk in the
+    image store.
+
+    Parameters
+    ----------
+    task_coords : dict
+        Per-chunk coordinate mapping; ``task_coords[<parallel dim>]`` supplies
+        this chunk's parallel coordinate values (``"data"``) and its
+        ``"slice"`` into the full output array (for cube imaging the
+        parallel dim is ``frequency``).
+    data_selection : dict or None
+        Per-chunk ``{ms_name: {dim: slice}}`` selection; when
+        ``task_coords["frequency"]`` has no ``"slice"`` with a start, the first
+        ``frequency`` slice start in it (0 without one) is taken as the image
+        channel of the task's first channel, exact for an image of one spectral
+        window.
+    local_start : int
+        First chunk-local channel.
+    local_stop : int
+        Chunk-local channel after the last one.
+
+    Returns
+    -------
+    dict
+        A shallow copy of ``task_coords`` with a new ``"frequency"`` entry: a
+        shallow copy of ``task_coords["frequency"]`` whose ``"data"`` are the
+        values of channels ``[local_start, local_stop)`` (a NumPy array) and
+        whose ``"slice"`` is the slice of their image channels.
+    """
     import numpy as np
 
     frequency = dict(task_coords["frequency"])
@@ -348,14 +426,14 @@ def _channel_cycle_control_params(
     """``cycle_control_params`` of chunk-local channel ``chan_index``: a per
     channel ``threshold`` (one row of Stokes plane values per image channel)
     is replaced by the row of the channel's global number (see
-    :func:`_chunk_task_coords`); any other ``threshold`` leaves the dict as
+    :func:`chunk_task_coords`); any other ``threshold`` leaves the dict as
     it is."""
     import numpy as np
 
     threshold = cycle_control_params.get("threshold")
     if np.ndim(threshold) != 2:
         return cycle_control_params
-    channel = _chunk_task_coords(
+    channel = chunk_task_coords(
         task_coords, data_selection, chan_index, chan_index + 1
     )["frequency"]["slice"].start
     return {
@@ -372,6 +450,7 @@ def _select_chunk_writer(
     image_store,
     image_data_variables_keep,
     processing_function_threads,
+    correlations,
 ):
     """The write path for this task's finished chunks, as a callable
     ``write(chunk_xds, chunk_task_coords)``.
@@ -379,16 +458,25 @@ def _select_chunk_writer(
     A variable of ``image_data_variables_keep`` that the run does not make
     (``mask`` of a run without deconvolution, for example) is skipped: only
     the kept variables a chunk holds are written, and the others keep the
-    fill value of the image store.
+    fill value of the image store. The uv grids and normalizations, which the
+    chunk holds in the basis of ``correlations``, are written in its Stokes
+    basis
+    (:func:`~astroviper.processing_functions.image_analysis.transform_polarization_basis.correlation_variables_to_stokes`).
     """
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        correlation_variables_to_stokes,
+    )
+
     if not graph_mode:
 
         def write(chunk_xds, chunk_task_coords):
-            chunk_xds.to_zarr(image_store, consolidated=True)
+            correlation_variables_to_stokes(chunk_xds, correlations).to_zarr(
+                image_store, consolidated=True
+            )
 
         return write
 
-    from astroviper.utils.io import write_result_chunk
+    from astroviper.utils.io.image_store import write_result_chunk
 
     def write(chunk_xds, chunk_task_coords):
         write_result_chunk(
@@ -396,7 +484,7 @@ def _select_chunk_writer(
             image_store,
             _variables_made(image_data_variables_keep, chunk_xds),
             chunk_task_coords,
-            chunk_xds,
+            correlation_variables_to_stokes(chunk_xds, correlations),
             output_image_format=output_image_format,
             image_sharding=image_sharding,
             processing_function_threads=processing_function_threads,
@@ -484,20 +572,19 @@ UV_GRID_COLUMNS = {
 }
 
 
-def _uv_grid(image_params, gridding_kernel_params, totals):
+def _uv_grid(image_params, gridding_kernel_params, gridder, totals):
     """The uv grid of the task's gridding and its counts of the samples beyond
-    it (see :func:`_add_uv_grid_coverage`); None for the direct Fourier
-    transform, which has no grid."""
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
-        DIRECT_FOURIER_TRANSFORM,
-        resolve_gridding_kernel_params,
+    it (see :func:`_add_uv_grid_coverage`); None for a gridder without a
+    gridding kernel, which has no grid."""
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,
     )
 
-    params = resolve_gridding_kernel_params(gridding_kernel_params)
-    if params["type"] == DIRECT_FOURIER_TRANSFORM:
+    params = GRIDDERS[gridder].resolve_gridding_kernel_params(gridding_kernel_params)
+    if params is None:
         return None
     n_uv = padded_grid_size(image_params["image_size"], image_params["fft_padding"])
     return {
@@ -636,7 +723,7 @@ def image_cube_single_field(
     instrument_polarization_basis="linear",
     single_precision_image=True,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     image_data_variables_keep=None,
     restore=False,
     restoration_output="apparent",
@@ -663,6 +750,7 @@ def image_cube_single_field(
     image_frequency_attrs,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    gridder="anti_alias",
 ):
     """Image one frequency chunk of a single-field cube and write it to disk.
 
@@ -714,7 +802,7 @@ def image_cube_single_field(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -928,7 +1016,7 @@ def image_cube_single_field(
           leaves on resolved emission in far fewer iterations, and take no
           residual below ``threshold_per_cycle``. Further keys
           (``asp_residual_component_*``) are described in
-          :func:`~astroviper.processing_functions.imaging.deconvolution.asp_clean`.
+          :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.
           Asp only. Default ``True``. No CASA equivalent.
         - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
           the residual smoothed with each of its initial scales and, once the
@@ -998,10 +1086,23 @@ def image_cube_single_field(
         precision. If ``False`` the image-domain arrays are double precision.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
         ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
@@ -1082,54 +1183,45 @@ def image_cube_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
-        mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
-        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
-        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        mask and the primary beam correction. ``None`` is the textbook obscured
+        Airy disk of the antennas of the data, without a cut: their dish and
+        blockage diameters are looked up with
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+        ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+        these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+        1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
         rows, the first), at the exact radius and zero beyond 58 arcmin at
-        1 GHz, past the 5 percent power level its polynomials were fitted
-        to), ``effective_dish_diameter`` and
-        ``blockage_diameter`` (metres; refused for ``"vla"``) and
-        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
-        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
-        given with a telescope override that telescope's values;
-        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
-        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
         or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
         ``beam_models`` (``"vla"`` is
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
-        Zernike aperture models and Jones images are not supported: they are
-        not azimuthally symmetric and depend on the parallactic angle.
+        Aperture (Zernike) models are not supported: they are not azimuthally
+        symmetric and turn on the sky with the parallactic angle.
     clean_mask : numpy.ndarray or None, optional
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
         the bool plane loaded from it
-        (:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
@@ -1196,7 +1288,7 @@ def image_cube_single_field(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -1215,9 +1307,9 @@ def image_cube_single_field(
         Measurement Set with XRADIO's ``xradio_msv2`` engine and gives every
         task, per MSv4 of its ``data_selection``, the data group's variables
         already restricted to that selection (lazily indexed arrays; see
-        :func:`~astroviper.utils.measurement_set_v2_input.add_lazy_input_data`).
+        :func:`~astroviper.utils.io.measurement_set_v2_input.add_lazy_input_data`).
         The task reads them with
-        :func:`~astroviper.utils.measurement_set_v2_input.load_processing_set_msv2`
+        :func:`~astroviper.utils.io.measurement_set_v2_input.load_processing_set_msv2`
         (used only when ``input_data`` is ``None``; ``io_engine`` and
         ``data_group`` are not consulted for the read). Any read error skips
         the chunk, as for the other inputs, except
@@ -1228,7 +1320,7 @@ def image_cube_single_field(
     graph_mode : bool, optional
         If ``True`` (default) each kept variable's slice is written into the
         pre-allocated Zarr store with
-        :func:`~astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.  If
+        :func:`~astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.  If
         ``False`` the whole chunk image is written with ``to_zarr``.
     image_chunking : dict, optional
         On-disk chunk shape of the image store as ``{dimension_name:
@@ -1242,15 +1334,21 @@ def image_cube_single_field(
         Shard shape of the (Zarr v3 sharded) image store as ``{dimension_name:
         shard_size}``; when set together with ``io_engine="chunk"`` the chunks are
         written with
-        :func:`~astroviper.utils.chunk_io.write_zarr_sharded`.
+        :func:`~astroviper.utils.io.chunk_io.write_zarr_sharded`.
         ``None`` (default) selects the unsharded writer.
     output_image_format : str, optional
         On-disk format of the image store this task writes into: ``"zarr"``
         (default) or ``"fits"``.  With ``"fits"`` the chunk is ``pwrite``-en
         directly into the pre-created XRADIO-conformant FITS files
-        (:func:`~astroviper.utils.chunk_io.write_fits`;
+        (:func:`~astroviper.utils.io.chunk_io.write_fits`;
         the driver created them with
-        :func:`~astroviper.utils.chunk_io.create_empty_fits_images`).
+        :func:`~astroviper.utils.io.chunk_io.create_empty_fits_images`).
+    task_time_kill_switch_seconds : float, optional
+        Watchdog: if a node task's total wall time exceeds this many seconds, it
+        writes an error log with that task's full timing breakdown and then raises,
+        aborting the whole distributed computation. Use to fail fast (and capture
+        the offending task) when a node hits a pathological I/O / compute stall
+        instead of hanging the run. ``None`` (default) disables the watchdog.
     report_statistics : bool, optional
         The statistics only a report of the run needs; the distributed
         application sets it when it makes one. With ``True`` the image
@@ -1314,6 +1412,26 @@ def image_cube_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
@@ -1335,7 +1453,8 @@ def image_cube_single_field(
           round failed are logged and counted in
           ``n_failed_first_round_chunks``.
         * ``"deconvolution"`` : the per-plane deconvolution
-          :class:`~astroviper.processing_functions.imaging.utils.imaging_dict.ImagingDict`,
+          ``imaging_dict``
+          (:mod:`~astroviper.processing_functions.imaging.utils.imaging_dict`),
           with channels remapped to global channel numbers.
         * ``"image_statistics"`` : ``{image_variable_key: xarray.Dataset}`` of
           NaN-ignoring per-plane statistics of the image-domain variables
@@ -1359,18 +1478,19 @@ def image_cube_single_field(
           first round could not be made.
     """
     if not input_checked:
+        # The node checks its workflow and I/O settings; the imaging settings
+        # are checked by image_cube_single_field, which it hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
-            check_config,
+            check_driver_workflow,
         )
 
-        check_config(locals(), mode=CUBE_SINGLE_FIELD)
+        check_driver_workflow(locals(), mode=CUBE_SINGLE_FIELD)
 
     import time
 
     import toolviper.utils.logger as logger
     from toolviper.utils.memory_management import get_rss_gb
-    from xradio.image import make_empty_sky_image
 
     import astroviper.processing_functions as pf
 
@@ -1389,70 +1509,31 @@ def image_cube_single_field(
             "primary_beam",
         ]
 
-    # Build the empty per-chunk image in the correlation (instrument)
-    # polarization basis the gridder works in. The requested Stokes planes
-    # (image_params["polarization_coords"]) fix the correlations: the two
-    # parallel hands for I, Q (linear) or I, V (circular), all four for
-    # I, Q, U, V. The science function transforms between the two bases.
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
-    )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
     start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        task_frequency_boundaries,
-    )
-
-    img_xds.frequency.attrs["frequency_boundaries"] = task_frequency_boundaries(
-        task_coords, image_params
-    )
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     img_xds = _with_image_spectral_reference(img_xds, image_frequency_attrs)
     T_make_empty_image = time.time() - start
 
     start = time.time()
     try:
-        if input_data is not None:
-            # Data was pre-loaded by the data loading layer (disk-chunk granularity
-            # I/O coalescing). The framework has already applied the task-level
-            # sub-selection, so use the dict directly.
-            ps_xdt = input_data
-        else:
-            # A Measurement Set v2's lazily indexed selection (attached by the
-            # distributed application) is read by XRADIO's xradio_msv2 engine.
-            from astroviper.utils.node_task_io import load_processing_set
-
-            ps_xdt = load_processing_set(
-                io_engine,
-                input_data_store,
-                data_selection,
-                processing_set_data_group_name,
-                frequency_coords=task_coords["frequency"]["data"],
-                frequency_boundaries=img_xds.frequency.attrs["frequency_boundaries"],
-                observation_frequency_boundaries=task_coords["frequency"].get(
-                    "observation_frequency_boundaries"
-                ),
-                instrument_polarization_basis=instrument_polarization_basis,
-                data_group=data_group,
-                processing_function_threads=processing_function_threads,
-                lazy_input_data=lazy_input_data,
-            )
+        ps_xdt = load_task_visibilities(
+            img_xds,
+            input_data,
+            io_engine,
+            input_data_store,
+            data_selection,
+            task_coords,
+            processing_set_data_group_name,
+            instrument_polarization_basis,
+            data_group,
+            lazy_input_data=lazy_input_data,
+            processing_function_threads=processing_function_threads,
+        )
     except Exception as exc:
         # A Measurement Set v2 that changed after the distributed application
         # opened it no longer matches the graph: every remaining task would be
         # inconsistent, which a skipped chunk would hide, so the run aborts.
-        from astroviper.utils.measurement_set_v2_input import is_fatal_load_error
+        from astroviper.utils.io.measurement_set_v2_input import is_fatal_load_error
 
         if is_fatal_load_error(exc):
             raise
@@ -1460,10 +1541,6 @@ def image_cube_single_field(
         # timing frame -- instead of aborting the whole run (dask/MPI would
         # otherwise tear down every node after this task exhausts its retries).
         import pandas as pd
-
-        from astroviper.processing_functions.imaging.utils.imaging_dict import (
-            ImagingDict,
-        )
 
         row = _log_task_io_failure(
             "load", exc, task_id, image_store, data_selection, task_coords
@@ -1478,17 +1555,13 @@ def image_cube_single_field(
         )
         return {
             "timing_node_tasks": pd.DataFrame({k: [v] for k, v in row.items()}),
-            "deconvolution": ImagingDict(),
+            "deconvolution": {},
             "image_statistics": {},
         }
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
         without_frequency_mapping_metadata,
     )
 
-    ps_xdt = attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
-    )
     T_load = time.time() - start
 
     # ---- Imaging cycle loops, one frequency channel at a time ----
@@ -1503,8 +1576,8 @@ def image_cube_single_field(
     # statistics taken, is written and is freed right away, so the task never
     # holds more than one chunk plus the channel being imaged -- and with
     # one-channel chunks nothing is ever copied. The science function itself
-    # handles full cubes -- looping over a dimension belongs here (AGENTS.md
-    # section 3), never inside a processing function.
+    # handles full cubes -- looping over a dimension belongs here, never
+    # inside a processing function (processing_functions/AGENTS.md).
     from astroviper.processing_functions.image_analysis.plane_statistics import (
         DEFAULT_STATISTICS_VARIABLES,
         calculate_plane_statistics,
@@ -1530,6 +1603,7 @@ def image_cube_single_field(
         image_store,
         image_data_variables_keep,
         processing_function_threads,
+        img_xds.polarization.values,
     )
     # Masked statistics use the clean MASK when present; a max_iter=0 run has
     # none, so the fallback mask PRIMARY_BEAM > primary_beam_limit (the same
@@ -1544,11 +1618,13 @@ def image_cube_single_field(
         for key in DEFAULT_STATISTICS_VARIABLES
         if not (no_model_update and key == "sky_model")
     )
-    frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     # The samples beyond the uv grid are counted (and, for a report, shared
     # out over all the samples) as each channel is imaged; nothing changes.
     try:
-        uv_grid = _uv_grid(image_params, gridding_kernel_params, report_statistics)
+        uv_grid = _uv_grid(
+            image_params, gridding_kernel_params, gridder, report_statistics
+        )
     except Exception as exc:  # a count never costs the run its images
         logger.debug(f"The samples beyond the uv grid are not counted: {exc!r}")
         uv_grid = None
@@ -1592,23 +1668,22 @@ def image_cube_single_field(
     T_write = 0.0
     for chan_index in range(n_chan):
         start = time.time()
-        ps_chan = _select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
+        ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
         use_whole_chunk = ps_chan is None
         if use_whole_chunk:
             # No visibility channel maps onto this image channel: hand over
-            # views of the whole chunk (see _whole_processing_set_channel for
+            # views of the whole chunk (see whole_processing_set_channel for
             # what the science function grids onto it).
             logger.debug(
                 f"Image channel {chan_index} of task {task_id} has no visibility "
                 "channels; imaging it from the full chunk."
             )
-            ps_chan = _whole_processing_set_channel(ps_xdt)
-        img_chan = _select_image_channel(img_xds, chan_index)
+            ps_chan = whole_processing_set_channel(ps_xdt)
+        img_chan = select_image_channel(img_xds, chan_index)
         if use_whole_chunk:
             # Preserve the existing empty-channel fallback's single-plane rule.
             # Its input deliberately includes channels assigned to other planes.
             img_chan.frequency.attrs = dict(img_chan.frequency.attrs)
-            img_chan.frequency.attrs.pop("full_image_frequencies", None)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
         if accumulator is None:
             accumulator = _ImageChunkAccumulator(
@@ -1616,7 +1691,7 @@ def image_cube_single_field(
             )
         T_channel_bookkeeping += time.time() - start
 
-        img_chan, timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
+        timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
             ps_chan,
             img_chan,
             image_params,
@@ -1641,7 +1716,10 @@ def image_cube_single_field(
             auto_mask_params=auto_mask_params,
             task_id=task_id,
             kernels=kernels,
-            input_checked=True,
+            # The first channel checks the imaging settings of an unchecked
+            # call; the others have the same settings.
+            input_checked=input_checked or chan_index > 0,
+            gridder=gridder,
         )
 
         start = time.time()
@@ -1683,7 +1761,7 @@ def image_cube_single_field(
         # ---- A whole on-disk frequency chunk is done: statistics, write, free ----
         chunk_xds = accumulator.assemble()
         chunk_xds = without_frequency_mapping_metadata(chunk_xds)
-        chunk_task_coords = _chunk_task_coords(
+        chunk_coords = chunk_task_coords(
             task_coords, data_selection, accumulator.start, accumulator.stop
         )
         accumulator = None
@@ -1708,13 +1786,13 @@ def image_cube_single_field(
         chunk_written = True
         start = time.time()
         try:
-            write_chunk(chunk_xds, chunk_task_coords)
+            write_chunk(chunk_xds, chunk_coords)
         except Exception as exc:
             # A chunk whose result cannot be written is skipped -- logged +
             # marked in the timing row below -- instead of aborting the whole
             # run; its channels keep the image store's fill value, and the
             # task's other chunks are still written.
-            write_failures.append((exc, chunk_task_coords))
+            write_failures.append((exc, chunk_coords))
             chunk_written = False
         T_write += time.time() - start
         # The first round describes only what is on disk. A chunk whose first
@@ -1723,7 +1801,7 @@ def image_cube_single_field(
         if first_round_params is not None and chunk_written:
             start = time.time()
             try:
-                channels = chunk_task_coords["frequency"]["slice"]
+                channels = chunk_coords["frequency"]["slice"]
                 first_round_rows.append(
                     find_continuum_first_round_chunk(
                         chunk_xds,
@@ -1732,7 +1810,7 @@ def image_cube_single_field(
                     )
                 )
             except Exception as exc:
-                first_round_failures.append((exc, chunk_task_coords))
+                first_round_failures.append((exc, chunk_coords))
             T_find_continuum_first_round += time.time() - start
         clear_cached_accessors(chunk_xds)
         chunk_xds = None
@@ -1750,7 +1828,7 @@ def image_cube_single_field(
     )
 
     # Two reference-cycle classes pin this task's gigabytes past `= None`
-    # (2026-08-12 findings; each survives until a full gc pass otherwise):
+    # (each survives until a full garbage collection otherwise):
     # 1. DataTree parent<->child links (the loaded chunk's tree, released
     #    after the last channel's science call; released here only when the
     #    loop did not run), and
@@ -1789,27 +1867,11 @@ def image_cube_single_field(
     # anchor, recorded a hair earlier around the whole task, overwrites this
     # column when monitor_resources_seconds is set).
     timing_df["start_unixtime"] = task_start
-    # Record which node ran this task so the per-chunk timing frame can be grouped
-    # by host (identify stragglers / a slow node in the sweep), plus the exact
-    # execution slot (process + thread + Dask worker name) so the task-stream
-    # analysis can reconstruct TRUE per-worker lanes -- and place reduce nodes
-    # (which record the same identity) on the lane they actually ran on --
-    # instead of inferring lanes by interval packing. worker_name is None
-    # outside a Dask worker (the MPI ranks).
-    import os
-    import socket
-    import threading
-
-    hostname = socket.gethostname()
-    timing_df["hostname"] = hostname
-    timing_df["process_pid"] = os.getpid()
-    timing_df["thread_native_id"] = threading.get_native_id()
-    try:
-        from distributed import get_worker
-
-        timing_df["worker_name"] = str(get_worker().name)
-    except Exception:
-        timing_df["worker_name"] = None
+    # The host and the worker thread, for the reports and to find a slow host.
+    identity = execution_identity()
+    hostname = identity["hostname"]
+    for key, value in identity.items():
+        timing_df[key] = value
 
     if write_failures:
         # Log every failed chunk; the timing row records the first one plus
@@ -1851,7 +1913,7 @@ def image_cube_single_field(
         and task_time_kill_switch_seconds is not None
         and task_total_time > task_time_kill_switch_seconds
     ):
-        log_path = _write_task_kill_switch_log(
+        log_path = write_task_kill_switch_log(
             timing_df,
             task_total_time,
             task_time_kill_switch_seconds,
@@ -1860,7 +1922,7 @@ def image_cube_single_field(
             hostname,
         )
         msg = (
-            f"task_time_kill_switch tripped: task {task_id} on {hostname} took "
+            f"task_time_kill_switch tripped: task {task_id} on {identity['hostname']} took "
             f"{task_total_time:.1f}s > {task_time_kill_switch_seconds}s threshold. "
             f"Aborting the run. Timing log written to: {log_path}"
         )

@@ -497,7 +497,7 @@ def after_original_round(
     _check_one_plane(
         joint_mask, maximum, moment_difference, primary_beam_above_spectrum_level
     )
-    values = _change_values(statistics)
+    values = change_values(statistics)
     amend = amend_mask_decision(
         bad_atmosphere,
         statistics.moment_difference_median,
@@ -699,7 +699,7 @@ def after_amended_round(
             unchanged._replace(
                 result="result_1",
                 change_code=change_code(
-                    _change_values(statistics), change_code_references
+                    change_values(statistics), change_code_references
                 ),
             ),
             statistics,
@@ -718,7 +718,7 @@ def after_amended_round(
                     result="result_2",
                     continuum_ranges=ranges_of_channels(reference_channels),
                     change_code=change_code(
-                        _change_values(statistics), change_code_references
+                        change_values(statistics), change_code_references
                     ),
                 ),
                 statistics,
@@ -829,7 +829,7 @@ def after_amended_intersection(
             unchanged._replace(
                 result="result_3",
                 change_code=change_code(
-                    _change_values(statistics), change_code_references
+                    change_values(statistics), change_code_references
                 ),
             ),
             statistics,
@@ -936,7 +936,7 @@ def after_extra_round(
         "no_improvement": maps_ranges.no_improvement,
         "widened": maps_ranges.widened,
     }
-    code = change_code(_change_values(statistics), change_code_references)
+    code = change_code(change_values(statistics), change_code_references)
     unchanged = _transition(
         threshold_sigma=final_threshold_sigma,
         threshold_sigma_mode=threshold_sigma_mode,
@@ -1249,7 +1249,7 @@ def _yes(kind, median, sigma, scaled_mad):
     return Decision(kind, float(median + sigma * scaled_mad), float(sigma))
 
 
-def _change_values(statistics):
+def change_values(statistics):
     """The statistics of the change code: peak anywhere, peak outside the joint
     mask, sum and scaled MAD of the moment difference."""
     return (

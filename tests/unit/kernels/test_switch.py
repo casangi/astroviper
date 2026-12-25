@@ -30,7 +30,9 @@ import pytest
 from astroviper._kernels import _switch, check, resolve
 from astroviper._kernels.__main__ import main as check_main
 from astroviper._kernels._switch import RESERVED, impl
-from astroviper.processing_functions.imaging.deconvolvers.hogbom import _hogbom_ext
+from astroviper.processing_functions.imaging.model_update.deconvolvers.hogbom import (
+    _hogbom_ext,
+)
 from tests.unit.kernels.conftest import ALL_REF, SELF_HOOKED, SHIMS
 
 ALL_REFERENCE = {
@@ -1091,7 +1093,7 @@ def test_wrap_carries_the_shim_names_and_runs_the_selection(fake_fast, fresh):
 def test_a_wrapped_self_hooked_reference_is_the_modules_own_function(
     fresh, monkeypatch
 ):
-    """The plugin replaces the FFT module's functions with wrappers: the
+    """The plugin replaces ``fourier_transform``'s functions with wrappers: the
     reference stays the module's own function (not the wrapper, which would
     call itself, nor a spy set later), and the wrappers pickle by reference."""
     import pickle

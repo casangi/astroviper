@@ -1,43 +1,40 @@
-from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-    task_frequency_boundaries,
+from astroviper.node_tasks.imaging.task_input import (
+    load_task_visibilities,
+    make_task_image,
 )
-from astroviper.utils.clean_mask import install_clean_mask
-from astroviper.utils.continuum_cache import (
-    CONTINUUM_WEIGHT_CACHE_GROUP as _CONTINUUM_WEIGHT_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    CONTINUUM_WEIGHT_CACHE_VARIABLE as _CONTINUUM_WEIGHT_CACHE_VARIABLE,
-)
-from astroviper.utils.continuum_cache import (
-    MFS_VISIBILITY_GRID_CACHE_GROUP as _MFS_VISIBILITY_GRID_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
-from astroviper.utils.continuum_cache import (
-    MVC_OBSERVED_NORMALIZATION_CACHE as _MVC_OBSERVED_NORMALIZATION_CACHE,
-)
-from astroviper.utils.continuum_cache import (
-    MVC_OBSERVED_VISIBILITY_CACHE as _MVC_OBSERVED_VISIBILITY_CACHE,
-)
-from astroviper.utils.continuum_cache import (
-    MVC_VISIBILITY_GRID_CACHE_GROUP as _MVC_VISIBILITY_GRID_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    WIDEBAND_PRIMARY_BEAM_CACHE_GROUP as _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE as _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
+from astroviper.utils.io.continuum_cache import (
+    CONTINUUM_WEIGHT_CACHE_GROUP,
+    CONTINUUM_WEIGHT_CACHE_VARIABLE,
+    MFS_VISIBILITY_GRID_CACHE_GROUP,
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    MVC_OBSERVED_NORMALIZATION_CACHE,
+    MVC_OBSERVED_VISIBILITY_CACHE,
+    MVC_VISIBILITY_GRID_CACHE_GROUP,
+    WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
+    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+    cache_array_dims,
+    open_cache_group,
 )
 from astroviper.utils.param_docs import shares_param_docs
-from astroviper.utils.task_logging import (
-    write_task_kill_switch_log as _write_task_kill_switch_log,
+from astroviper.utils.task_records import (
+    execution_identity,
+    write_task_kill_switch_log,
 )
+
+# roles of a cached observed visibility grid
+_VISIBILITY_GRID_ROLES = {
+    "visibility": "VISIBILITY",
+    "visibility_normalization": "VISIBILITY_NORMALIZATION",
+}
 
 ###############################################################################
 # Generic helper functions
 ###############################################################################
 
 
-def _prepare_continuum_result_for_transfer(result):
+def prepare_continuum_result_for_transfer(result):
     """Clear cached accessors before continuum datasets cross worker boundaries.
 
     XRADIO accessors contain weak references that cannot be pickled. Walk
@@ -45,6 +42,14 @@ def _prepare_continuum_result_for_transfer(result):
     primary-beam and visibility-grid caches. Only accessor caches are cleared;
     arrays and scientific metadata stay in place. Accessors are recreated
     lazily on the receiving worker. Repeated references are visited once.
+
+    Parameters
+    ----------
+    result : object
+        Node-task or reduce result: an ``xarray.Dataset``, or a ``dict``,
+        ``list`` or ``tuple`` holding datasets at any depth; other values are
+        left as they are. Changed in place: the cached accessors of its
+        datasets are cleared.
     """
     import xarray as xr
 
@@ -69,127 +74,12 @@ def _prepare_continuum_result_for_transfer(result):
                 clear(child)
 
     clear(result)
-    return result
-
-
-def _single_leaf_cache_mapping(
-    input_data,
-    mapping_key,
-    leaf_key,
-    fallback=None,
-):
-    """Normalize an unreduced one-task cache to the reducer's mapping schema."""
-    mapping = input_data.get(mapping_key, fallback)
-    if mapping is not None or leaf_key not in input_data:
-        return mapping
-    if "task_id" not in input_data:
-        raise KeyError(
-            f"A single-leaf {leaf_key!r} result must also contain 'task_id'."
-        )
-    return {int(input_data["task_id"]): input_data[leaf_key]}
 
 
 def _add_task_execution_metadata(timing_df, task_start):
     """Add the common wall-clock and worker identity columns in place."""
-    import os
-    import socket
-    import threading
-
-    timing_df["start_unixtime"] = task_start
-    timing_df["hostname"] = socket.gethostname()
-    timing_df["process_pid"] = os.getpid()
-    timing_df["thread_native_id"] = threading.get_native_id()
-    try:
-        from distributed import get_worker
-
-        timing_df["worker_name"] = str(get_worker().name)
-    except Exception:
-        timing_df["worker_name"] = None
-
-
-def _stored_coordinate_indexer(stored_values, selected_values, dimension):
-    """Map a loaded coordinate onto its exact positions in the Zarr store."""
-    import numpy as np
-
-    stored_values = np.asarray(stored_values)
-    selected_values = np.asarray(selected_values)
-    if np.array_equal(stored_values, selected_values):
-        return slice(None)
-
-    if np.unique(stored_values).size != stored_values.size:
-        raise ValueError(f"Stored coordinate {dimension!r} contains duplicate values.")
-
-    positions = {
-        value.item() if hasattr(value, "item") else value: index
-        for index, value in enumerate(stored_values)
-    }
-    try:
-        indices = np.asarray(
-            [
-                positions[value.item() if hasattr(value, "item") else value]
-                for value in selected_values
-            ],
-            dtype=np.int64,
-        )
-    except KeyError as exc:
-        raise ValueError(
-            f"Selected coordinate {dimension!r} contains value {exc.args[0]!r} "
-            "that is absent from the in-place store."
-        ) from exc
-
-    return indices
-
-
-def _write_cache_region(io_engine, target, array_path, indexers, values):
-    """Write ``values`` at ``indexers`` of the cache array ``target``.
-
-    ``"xradio"`` writes the orthogonal selection with zarr-python. ``"chunk"``
-    writes whole chunks with :func:`astroviper.utils.chunk_io.write_zarr`: the
-    task owns the contiguous positions it writes along ``frequency`` (one chunk
-    per channel), every other dimension is written in full and positions the
-    task does not hold keep the cache's fill value.
-    """
-    import os
-
-    import numpy as np
-
-    if io_engine != "chunk":
-        target.oindex[tuple(indexers)] = values
-        return
-
-    import xarray as xr
-
-    from astroviper.utils import chunk_io
-
-    dims = (
-        tuple(target.metadata.dimension_names)
-        if target.metadata.zarr_format == 3
-        else tuple(target.attrs["_ARRAY_DIMENSIONS"])
-    )
-    axis = dims.index("frequency")
-    index = [
-        np.arange(n)[ix] if isinstance(ix, slice) else np.asarray(ix)
-        for ix, n in zip(indexers, target.shape, strict=True)
-    ]
-    owned = index[axis]
-    start, stop = int(owned.min()), int(owned.min()) + owned.size
-    if not np.array_equal(np.sort(owned), np.arange(start, stop)):
-        raise ValueError(
-            f"{array_path}: the task's frequency positions are not contiguous."
-        )
-    values = np.asarray(values)
-    shape = list(target.shape)
-    shape[axis] = stop - start
-    block = np.full(shape, target.fill_value, dtype=values.dtype)
-    index[axis] = owned - start
-    block[np.ix_(*index)] = values
-    store, name = os.path.split(array_path)
-    chunk_io.write_zarr(
-        store,
-        [name.lower()],
-        {"frequency": {"slice": slice(start, stop)}},
-        xr.Dataset({name: (dims, block)}),
-    )
+    for key, value in {"start_unixtime": task_start, **execution_identity()}.items():
+        timing_df[key] = value
 
 
 def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
@@ -197,12 +87,18 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
     import os
 
     import numpy as np
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _CONTINUUM_WEIGHT_CACHE_GROUP not in root:
-        raise KeyError("The in-place continuum weight cache is not initialized.")
-    cache_root = root[_CONTINUUM_WEIGHT_CACHE_GROUP]
+    from astroviper.utils.io.continuum_cache import (
+        stored_coordinate_indexer,
+        write_cache_region,
+    )
+
+    cache_root = open_cache_group(
+        image_store,
+        "imaging_weights",
+        "r+",
+        "The in-place continuum weight cache is not initialized.",
+    )
     for ms_name, ms_xdt in ps_xdt.items():
         data_groups = ms_xdt.dataset.attrs.get("data_groups", {})
         weight_name = next(
@@ -222,17 +118,14 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
         if ms_name not in cache_root:
             raise KeyError(f"No in-place weight cache exists for {ms_name!r}.")
         ms_cache = cache_root[ms_name]
-        if _CONTINUUM_WEIGHT_CACHE_VARIABLE not in ms_cache:
+        if CONTINUUM_WEIGHT_CACHE_VARIABLE not in ms_cache:
             raise KeyError(
-                f"In-place weight array {_CONTINUUM_WEIGHT_CACHE_VARIABLE!r} "
+                f"In-place weight array {CONTINUUM_WEIGHT_CACHE_VARIABLE!r} "
                 f"has not been initialized for {ms_name!r}."
             )
 
-        target = ms_cache[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        if target.metadata.zarr_format == 3:
-            dimensions = tuple(target.metadata.dimension_names)
-        else:
-            dimensions = tuple(target.attrs["_ARRAY_DIMENSIONS"])
+        target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        dimensions = cache_array_dims(target)
         if weight.dims != dimensions:
             raise ValueError(
                 f"Calculated imaging-weight dimensions for {ms_name!r} are "
@@ -247,21 +140,21 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
                     f"weights for {ms_name!r} is missing."
                 )
             indexers.append(
-                _stored_coordinate_indexer(
+                stored_coordinate_indexer(
                     ms_cache[dimension][:],
                     weight.coords[dimension].values,
                     dimension,
                 )
             )
 
-        _write_cache_region(
+        write_cache_region(
             io_engine,
             target,
             os.path.join(
                 image_store,
-                _CONTINUUM_WEIGHT_CACHE_GROUP,
+                CONTINUUM_WEIGHT_CACHE_GROUP,
                 ms_name,
-                _CONTINUUM_WEIGHT_CACHE_VARIABLE,
+                CONTINUUM_WEIGHT_CACHE_VARIABLE,
             ),
             indexers,
             np.asarray(weight.values),
@@ -273,27 +166,27 @@ def _load_continuum_weights_in_place(
     image_store,
     processing_set_data_group_name,
 ):
-    """Load only this task's imaging-weight partition from the output cache."""
+    """Load only this task's imaging-weight partition from the output cache
+    and attach it to ``ps_xdt``, in place."""
     import numpy as np
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _CONTINUUM_WEIGHT_CACHE_GROUP not in root:
-        raise KeyError("The in-place continuum weight cache is missing.")
-    cache_root = root[_CONTINUUM_WEIGHT_CACHE_GROUP]
+    from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
+
+    cache_root = open_cache_group(
+        image_store,
+        "imaging_weights",
+        "r",
+        "The in-place continuum weight cache is missing.",
+    )
     weight_datasets = {}
 
     for ms_name, ms_xdt in ps_xdt.items():
         if ms_name not in cache_root:
             raise KeyError(f"No cached imaging weights exist for {ms_name!r}.")
         ms_cache = cache_root[ms_name]
-        target = ms_cache[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        dimensions = (
-            tuple(target.metadata.dimension_names)
-            if target.metadata.zarr_format == 3
-            else tuple(target.attrs["_ARRAY_DIMENSIONS"])
-        )
+        target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        dimensions = cache_array_dims(target)
         indexers = []
         coordinates = {}
         for dimension in dimensions:
@@ -304,7 +197,7 @@ def _load_continuum_weights_in_place(
                 )
             selected = np.asarray(ms_xdt.dataset.coords[dimension].values)
             indexers.append(
-                _stored_coordinate_indexer(
+                stored_coordinate_indexer(
                     ms_cache[dimension][:],
                     selected,
                     dimension,
@@ -328,7 +221,7 @@ def _load_continuum_weights_in_place(
             },
         )
 
-    return _attach_imaging_weights_continuum(
+    _attach_imaging_weights_continuum(
         ps_xdt,
         weight_datasets,
         processing_set_data_group_name=processing_set_data_group_name,
@@ -387,40 +280,42 @@ def _write_wideband_primary_beam_in_place(primary_beam_xds, image_store, io_engi
     import os
 
     import numpy as np
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC primary-beam cache has not been initialized.")
-    cache = root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
-    target = cache[_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
+    from astroviper.utils.io.continuum_cache import (
+        stored_coordinate_indexer,
+        write_cache_region,
+    )
+
+    cache = open_cache_group(
+        image_store,
+        "wideband_primary_beam",
+        "r+",
+        "The in-place MVC primary-beam cache has not been initialized.",
+    )
+    target = cache[WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
     primary_beam_name = primary_beam_xds.attrs.get(
         "primary_beam_name",
-        _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+        WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     )
     primary_beam = primary_beam_xds[primary_beam_name]
-    dimensions = (
-        tuple(target.metadata.dimension_names)
-        if target.metadata.zarr_format == 3
-        else tuple(target.attrs["_ARRAY_DIMENSIONS"])
-    )
+    dimensions = cache_array_dims(target)
     if primary_beam.dims != dimensions:
         raise ValueError(
             f"MVC primary-beam dimensions are {primary_beam.dims}; "
             f"expected {dimensions}."
         )
-    frequency_indexer = _stored_coordinate_indexer(
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
         primary_beam.coords["frequency"].values,
         "frequency",
     )
-    _write_cache_region(
+    write_cache_region(
         io_engine,
         target,
         os.path.join(
             image_store,
-            _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
-            _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+            WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
+            WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
         ),
         (slice(None), frequency_indexer, slice(None), slice(None), slice(None)),
         np.asarray(primary_beam.values),
@@ -431,15 +326,18 @@ def _load_wideband_primary_beam_in_place(img_xds, image_store):
     """Load only this task's MVC primary-beam channels from the image cache."""
     import numpy as np
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC primary-beam cache is missing.")
-    cache = root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
-    target = cache[_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
+    from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
+
+    cache = open_cache_group(
+        image_store,
+        "wideband_primary_beam",
+        "r",
+        "The in-place MVC primary-beam cache is missing.",
+    )
+    target = cache[WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
     frequency_values = np.asarray(img_xds.coords["frequency"].values, dtype=np.float64)
-    frequency_indexer = _stored_coordinate_indexer(
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
         frequency_values,
         "frequency",
@@ -459,12 +357,12 @@ def _load_wideband_primary_beam_in_place(img_xds, image_store):
         dims=dimensions,
         coords={dim: img_xds.coords[dim] for dim in dimensions},
         attrs=dict(target.attrs),
-        name=_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+        name=WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     )
     return xr.Dataset(
-        {_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: primary_beam},
+        {WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: primary_beam},
         attrs={
-            "primary_beam_name": _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+            "primary_beam_name": WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
             "continuum_mode": "mvc",
         },
     )
@@ -475,7 +373,6 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
     import os
 
     import xarray as xr
-    import zarr
 
     if not isinstance(observed_grid_xds, xr.Dataset):
         raise TypeError(
@@ -483,15 +380,18 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
             f"{type(observed_grid_xds).__name__}."
         )
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MFS_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MFS visibility-grid cache is not initialized.")
+    open_cache_group(
+        image_store,
+        "mfs_visibility_grid",
+        "r+",
+        "The in-place MFS visibility-grid cache is not initialized.",
+    )
 
     if io_engine == "chunk":
-        from astroviper.utils import chunk_io
+        from astroviper.utils.io import chunk_io
 
         chunk_io.write_zarr(
-            os.path.join(image_store, _MFS_VISIBILITY_GRID_CACHE_GROUP),
+            os.path.join(image_store, MFS_VISIBILITY_GRID_CACHE_GROUP),
             [str(name).lower() for name in observed_grid_xds.data_vars],
             {},
             observed_grid_xds,
@@ -499,7 +399,7 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
         return
     observed_grid_xds.to_zarr(
         image_store,
-        group=_MFS_VISIBILITY_GRID_CACHE_GROUP,
+        group=MFS_VISIBILITY_GRID_CACHE_GROUP,
         mode="r+",
         consolidated=False,
     )
@@ -508,15 +408,17 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
 def _load_mfs_visibility_grid_in_place(image_store):
     """Load the globally reduced observed MFS Taylor grid from the image store."""
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _MFS_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MFS visibility-grid cache is missing.")
+    open_cache_group(
+        image_store,
+        "mfs_visibility_grid",
+        "r",
+        "The in-place MFS visibility-grid cache is missing.",
+    )
 
     observed_grid_xds = xr.open_zarr(
         image_store,
-        group=_MFS_VISIBILITY_GRID_CACHE_GROUP,
+        group=MFS_VISIBILITY_GRID_CACHE_GROUP,
         consolidated=False,
     )
     observed_grid_xds.load()
@@ -529,8 +431,8 @@ def _extract_mvc_observed_visibility_grid(img_xds):
     import copy
 
     required = (
-        _MVC_OBSERVED_VISIBILITY_CACHE,
-        _MVC_OBSERVED_NORMALIZATION_CACHE,
+        MVC_OBSERVED_VISIBILITY_CACHE,
+        MVC_OBSERVED_NORMALIZATION_CACHE,
     )
     missing = [name for name in required if name not in img_xds]
     if missing:
@@ -540,21 +442,14 @@ def _extract_mvc_observed_visibility_grid(img_xds):
 
     observed_grid_xds = img_xds[list(required)].rename(
         {
-            _MVC_OBSERVED_VISIBILITY_CACHE: "VISIBILITY",
-            _MVC_OBSERVED_NORMALIZATION_CACHE: "VISIBILITY_NORMALIZATION",
+            MVC_OBSERVED_VISIBILITY_CACHE: "VISIBILITY",
+            MVC_OBSERVED_NORMALIZATION_CACHE: "VISIBILITY_NORMALIZATION",
         }
     )
     # The processing function already made these buffers independent before its
     # in-place IFFT, so transfer their ownership without copying them a second time.
     observed_grid_xds.attrs = copy.deepcopy(img_xds.attrs)
-    observed_grid_xds.attrs.setdefault("data_groups", {}).setdefault(
-        "residual", {}
-    ).update(
-        {
-            "visibility": "VISIBILITY",
-            "visibility_normalization": "VISIBILITY_NORMALIZATION",
-        }
-    )
+    set_data_group_roles_xds(observed_grid_xds, "residual", _VISIBILITY_GRID_ROLES)
     observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
     img_xds = img_xds.drop_vars(required)
     return img_xds, observed_grid_xds
@@ -565,26 +460,32 @@ def _write_mvc_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
     import os
 
     import numpy as np
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MVC_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC visibility-grid cache is not initialized.")
-    cache = root[_MVC_VISIBILITY_GRID_CACHE_GROUP]
-    frequency_indexer = _stored_coordinate_indexer(
+    from astroviper.utils.io.continuum_cache import (
+        stored_coordinate_indexer,
+        write_cache_region,
+    )
+
+    cache = open_cache_group(
+        image_store,
+        "mvc_visibility_grid",
+        "r+",
+        "The in-place MVC visibility-grid cache is not initialized.",
+    )
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
         observed_grid_xds.coords["frequency"].values,
         "frequency",
     )
-    group_path = os.path.join(image_store, _MVC_VISIBILITY_GRID_CACHE_GROUP)
-    _write_cache_region(
+    group_path = os.path.join(image_store, MVC_VISIBILITY_GRID_CACHE_GROUP)
+    write_cache_region(
         io_engine,
         cache["VISIBILITY"],
         os.path.join(group_path, "VISIBILITY"),
         (slice(None), frequency_indexer, slice(None), slice(None), slice(None)),
         np.asarray(observed_grid_xds["VISIBILITY"].values),
     )
-    _write_cache_region(
+    write_cache_region(
         io_engine,
         cache["VISIBILITY_NORMALIZATION"],
         os.path.join(group_path, "VISIBILITY_NORMALIZATION"),
@@ -599,14 +500,17 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
 
     import numpy as np
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _MVC_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC visibility-grid cache is missing.")
-    cache = root[_MVC_VISIBILITY_GRID_CACHE_GROUP]
+    from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
+
+    cache = open_cache_group(
+        image_store,
+        "mvc_visibility_grid",
+        "r",
+        "The in-place MVC visibility-grid cache is missing.",
+    )
     frequency_values = np.asarray(img_xds.coords["frequency"].values, dtype=np.float64)
-    frequency_indexer = _stored_coordinate_indexer(
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:], frequency_values, "frequency"
     )
     visibility = cache["VISIBILITY"].oindex[
@@ -638,14 +542,7 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
         },
         attrs=copy.deepcopy(img_xds.attrs),
     )
-    observed_grid_xds.attrs.setdefault("data_groups", {}).setdefault(
-        "residual", {}
-    ).update(
-        {
-            "visibility": "VISIBILITY",
-            "visibility_normalization": "VISIBILITY_NORMALIZATION",
-        }
-    )
+    set_data_group_roles_xds(observed_grid_xds, "residual", _VISIBILITY_GRID_ROLES)
     observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
     return observed_grid_xds
 
@@ -668,20 +565,17 @@ def _recompute_wideband_primary_beam(
     pb_img_xds = img_xds.copy(deep=False)
     pb_img_xds.attrs = copy.deepcopy(img_xds.attrs)
     pb_img_xds.attrs["type"] = "image_dataset"
-    pb_img_xds = pb_img_xds.xr_img.add_data_group(
+    pb_img_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={
             "description": "Task-local recomputed MVC primary beam.",
         },
     )
-    pb_img_xds, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         pb_img_xds,
         image_params,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
-        list_dish_diameters=image_params.get("list_dish_diameters"),
-        list_blockage_diameters=image_params.get("list_blockage_diameters"),
-        ipower=image_params.get("primary_beam_ipower", 2),
         float_dtype=(np.float32 if single_precision_image else np.float64),
     )
     return _extract_mvc_primary_beam_xds(
@@ -691,8 +585,44 @@ def _recompute_wideband_primary_beam(
     )
 
 
+def _continuum_imager_name(input_params):
+    """The registry name of the continuum imager that a graph node's
+    parameters name.
+
+    Parameters
+    ----------
+    input_params : dict
+        Node parameters; ``input_params["imager"]`` is the registry name of
+        the imager that the application resolved (default
+        ``"continuum_mvc_single_field"``, MVC).
+
+    Returns
+    -------
+    str
+        The imager's key in
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`.
+
+    Raises
+    ------
+    ValueError
+        If the name is not that of a continuum imager.
+    """
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_imager,
+    )
+
+    name = input_params.get("imager", "continuum_mvc_single_field")
+    check_imager(name, imaging_kind="continuum")
+    return name
+
+
 def _unwrap_continuum_reduce_result(input_data, node_name):
-    """Return the dictionary produced by the continuum reduce stage."""
+    """Return a copy of the dictionary produced by the continuum reduce stage.
+
+    The copy is shallow (its datasets are the reduce stage's), so the node
+    tasks that fill it return a new dictionary instead of the one they were
+    given.
+    """
     if isinstance(input_data, list | tuple):
         if len(input_data) != 1:
             raise ValueError(
@@ -713,7 +643,7 @@ def _unwrap_continuum_reduce_result(input_data, node_name):
             "does not contain 'image'."
         )
 
-    return input_data
+    return dict(input_data)
 
 
 def _resolve_continuum_append_configuration(input_params, *, input_checked=False):
@@ -744,7 +674,7 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
         "processing_function_threads": int(
             input_params.get("processing_function_threads", 1)
         ),
-        "fft_backend": input_params.get("fft_backend", "pyfftw"),
+        "fft_backend": input_params.get("fft_backend", "scipy"),
         "kernels": input_params.get("kernels"),
         "image_data_variables_keep": input_params.get(
             "image_data_variables_keep",
@@ -755,7 +685,20 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
             "residual",
         ),
         "gridding_kernel_params": input_params.get("gridding_kernel_params"),
+        "gridder": input_params.get("gridder", "anti_alias"),
+        "imager_params": input_params.get("imager_params"),
     }
+
+
+def _read_only_view(variable):
+    """``variable`` on a read-only view of its array.
+
+    The static products of the first imaging cycle are shared by every later
+    cycle: a stage that wrote into one of them would raise.
+    """
+    view = variable.values.view()
+    view.flags.writeable = False
+    return variable.copy(data=view)
 
 
 def _install_static_continuum_products(
@@ -763,8 +706,8 @@ def _install_static_continuum_products(
     static_xds,
     image_data_group_name="residual",
 ):
-    """Install cached PSF, PB, and beam-fit products into a residual image."""
-    import xarray as xr
+    """Install read-only views of the cached PSF, PB, and beam-fit products
+    into a residual image, ``img_xds``, in place."""
 
     static_variable_names = [
         "POINT_SPREAD_FUNCTION",
@@ -803,7 +746,12 @@ def _install_static_continuum_products(
                         f"variables still use it: {frequency_users}."
                     )
 
-                img_xds = img_xds.drop_dims("frequency")
+                for variable_name in [
+                    name
+                    for name, variable in img_xds.variables.items()
+                    if "frequency" in variable.dims
+                ]:
+                    del img_xds[variable_name]
 
             source_coords = {
                 dim: source.coords[dim]
@@ -812,18 +760,13 @@ def _install_static_continuum_products(
             }
 
             if source_coords:
-                img_xds = img_xds.assign_coords(source_coords)
+                img_xds.coords.update(source_coords)
 
-            img_xds[name] = xr.Variable(
-                source.dims,
-                source.data.copy(),
-                attrs=source.attrs.copy(),
-            )
+            img_xds[name] = _read_only_view(source.variable)
 
-    data_groups = img_xds.attrs.setdefault("data_groups", {})
-    residual_group = data_groups.setdefault(image_data_group_name, {})
-
-    residual_group.update(
+    set_data_group_roles_xds(
+        img_xds,
+        image_data_group_name,
         {
             "point_spread_function": "POINT_SPREAD_FUNCTION",
             "primary_beam": "PRIMARY_BEAM",
@@ -833,7 +776,7 @@ def _install_static_continuum_products(
             "max_sidelobe_point_spread_function": (
                 "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
             ),
-        }
+        },
     )
 
     if "UV_SAMPLING" in static_xds:
@@ -843,14 +786,12 @@ def _install_static_continuum_products(
             img_xds,
             data_group_out_name=image_data_group_name,
             data_group_out={
-                **residual_group,
+                **img_xds.attrs["data_groups"][image_data_group_name],
                 "uv_sampling": "UV_SAMPLING",
                 "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
             },
             description="Reinstalled requested static MFS sampling grid.",
         )
-
-    return img_xds
 
 
 def _attach_imaging_weights_continuum(
@@ -864,7 +805,8 @@ def _attach_imaging_weights_continuum(
     Parameters
     ----------
     ps_xdt : xarray.DataTree
-        Freshly loaded processing-set chunk.
+        Freshly loaded processing-set chunk. Changed in place: the cached
+        imaging weights are attached to its measurement sets.
 
     weight_datasets : dict
         Mapping from processing-set child name to an xarray Dataset containing
@@ -880,8 +822,7 @@ def _attach_imaging_weights_continuum(
 
     Returns
     -------
-    xarray.DataTree
-        Processing-set chunk with cached imaging weights attached.
+    None
     """
     attached = 0
 
@@ -936,16 +877,16 @@ def _attach_imaging_weights_continuum(
         # Use a direct Variable assignment to avoid coordinate alignment.
         ms_xdt[cached_weight_name] = weight_da.variable.copy(deep=False)
 
-        data_groups = ms_xdt.attrs.setdefault("data_groups", {})
-
-        if processing_set_data_group_name not in data_groups:
+        if processing_set_data_group_name not in ms_xdt.attrs.get("data_groups", {}):
             raise KeyError(
                 f"Processing-set child {ms_name!r} does not contain data group "
                 f"{processing_set_data_group_name!r}."
             )
 
-        data_groups[processing_set_data_group_name]["weight_imaging"] = (
-            cached_weight_name
+        set_data_group_roles_xds(
+            ms_xdt,
+            processing_set_data_group_name,
+            {"weight_imaging": cached_weight_name},
         )
 
         attached += 1
@@ -954,8 +895,6 @@ def _attach_imaging_weights_continuum(
         raise RuntimeError(
             "No imaging-weight datasets were attached to the processing-set chunk."
         )
-
-    return ps_xdt
 
 
 def _unregister_imaging_weights_continuum(
@@ -972,7 +911,8 @@ def _unregister_imaging_weights_continuum(
     Parameters
     ----------
     ps_xdt : xarray.DataTree
-        Freshly loaded processing-set chunk.
+        Freshly loaded processing-set chunk. Changed in place: its data group
+        registers no imaging weights.
 
     processing_set_data_group_name : str, optional
         Processing-set data group whose ``"weight_imaging"`` registration is
@@ -980,8 +920,7 @@ def _unregister_imaging_weights_continuum(
 
     Returns
     -------
-    xarray.DataTree
-        Processing-set chunk whose data group registers no imaging weights.
+    None
     """
     import toolviper.utils.logger as logger
 
@@ -1006,85 +945,6 @@ def _unregister_imaging_weights_continuum(
                 description="Imaging weights not prepared by this run unregistered.",
             )
 
-    return ps_xdt
-
-
-def _finalize_reference_primary_beam(
-    img_xds,
-    *,
-    reference_frequency,
-    image_data_group_name="residual",
-):
-    """Install the static MFS primary beam evaluated at reference frequency."""
-    import numpy as np
-
-    reference_name = "PRIMARY_BEAM_REFERENCE"
-    if reference_name not in img_xds:
-        raise KeyError(f"MFS image is missing {reference_name!r}.")
-    primary_beam = img_xds[reference_name]
-
-    # The globally reduced continuum products use Taylor dimensions, not
-    # the chunk-local frequency dimension. Remove the stale frequency
-    # coordinate before creating the effective one-channel PB.
-    if "frequency" in img_xds.dims:
-        variables_with_frequency = [
-            name
-            for name, data_array in img_xds.data_vars.items()
-            if "frequency" in data_array.dims
-        ]
-
-        if variables_with_frequency:
-            raise ValueError(
-                "Cannot replace the chunk-local frequency dimension because "
-                "these variables still depend on it: "
-                f"{variables_with_frequency}."
-            )
-
-        img_xds = img_xds.drop_dims(
-            "frequency",
-            errors="ignore",
-        )
-
-    primary_beam = primary_beam.expand_dims(
-        frequency=np.asarray(
-            [float(reference_frequency)],
-            dtype=np.float64,
-        ),
-        axis=1,
-    )
-
-    primary_beam.attrs = img_xds[reference_name].attrs.copy()
-    primary_beam.attrs.update(
-        {
-            "description": (
-                "Continuum zeroth-order primary beam evaluated directly "
-                "at the MT-MFS reference frequency."
-            ),
-            "type": "primary_beam",
-            "continuum_pb_order": 0,
-            "effective_frequency_hz": float(reference_frequency),
-            "effective_frequency_interpretation": "direct_evaluation",
-        }
-    )
-
-    img_xds["PRIMARY_BEAM"] = primary_beam
-
-    data_groups = img_xds.attrs.setdefault("data_groups", {})
-    image_data_group = data_groups.setdefault(
-        image_data_group_name,
-        {},
-    )
-
-    image_data_group["primary_beam"] = "PRIMARY_BEAM"
-    image_data_group.pop("primary_beam_reference", None)
-
-    img_xds = img_xds.drop_vars(
-        [reference_name],
-        errors="ignore",
-    )
-
-    return img_xds
-
 
 ###############################################################################
 # Node task level functionality related to the residual update
@@ -1099,13 +959,13 @@ def residual_update_continuum_single_field(
     data_selection,
     image_store,
     input_data_store,
-    continuum_mode="mfs",
+    imager="continuum_mvc_single_field",
     model_xds=None,
     processing_set_data_group_name="corrected",
     instrument_polarization_basis="linear",
     single_precision_image=True,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     image_data_variables_keep=None,
     memory_mode="in_memory",
     weight_memory_mode="in_place",
@@ -1118,10 +978,9 @@ def residual_update_continuum_single_field(
     model_uv_xds=None,
     task_id=0,
     primary_beam_limit=0.2,
-    mvc_model_update_approximation="local_beam_moments",
+    imager_params=None,
     input_data=None,
     task_time_kill_switch_seconds=None,
-    weight_cache_mapping=None,
     weight_datasets=None,
     weight_cache_is_active=False,
     primary_beam_xds=None,
@@ -1131,6 +990,7 @@ def residual_update_continuum_single_field(
     kernels: str | dict | None = None,
     input_checked: bool = False,
     calculate_auto_sensitivity: bool = False,
+    gridder="anti_alias",
 ):
     """Compute one frequency chunk's continuum products in memory.
 
@@ -1153,9 +1013,9 @@ def residual_update_continuum_single_field(
     - ``UV_SAMPLING``;
     - ``UV_SAMPLING_NORMALIZATION``;
 
-    or, with the direct Fourier transform (``gridding_kernel_params={"type":
-    "dft"}``), the unnormalised Taylor images ``SKY_RESIDUAL`` and
-    ``POINT_SPREAD_FUNCTION`` in place of the two grids.
+    or, with the direct Fourier transform
+    (``gridder="direct_fourier_transform"``), the unnormalised Taylor images
+    ``SKY_RESIDUAL`` and ``POINT_SPREAD_FUNCTION`` in place of the two grids.
 
     MVC instead returns ``MVC_RESIDUAL_TAYLOR_NUMERATOR``,
     ``MVC_RESIDUAL_WEIGHT_SUM`` and, in the first imaging cycle for
@@ -1170,28 +1030,14 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
-    continuum_mode : {"mfs", "mvc"}
-        Top-level workflow selection; do not place it inside ``image_params``.
-        ``"mfs"`` grids Taylor-weighted
-        visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
-        the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
-        both the intrinsic source spectral index and the primary-beam spectral
-        index. Wideband primary-beam correction fits the beam in the same Taylor
-        basis and divides the apparent-sky polynomial by the beam polynomial
-        before restoration, removing that contribution from corrected spectral
-        products.
-        ``"mvc"`` forms
-        channel images and common-beam Taylor equations, and predicts
-        ``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe
-        the intrinsic spectrum under the common-beam convention, so
-        ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
-        match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
-        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+    imager : str
+        Registry name of the continuum imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
+        whose methods run the stages: ``"continuum_mvc_single_field"`` (MVC, the
+        default) or ``"continuum_single_field"`` (MFS). The application
+        resolves it once from its ``continuum_mode``.
     model_xds : xarray.Dataset, optional
         Accumulated image-domain Taylor model used for MVC prediction.
-    weight_cache_mapping : dict, optional
-        Legacy all-task prepared imaging-weight mapping. New graph callers
-        attach only this task's weights through ``weight_datasets``.
     weight_datasets : dict, optional
         Prepared imaging weights for this map task only, supplied through
         ``node_task_data_mapping`` to avoid copying every task's weights into
@@ -1200,7 +1046,7 @@ def residual_update_continuum_single_field(
         ``True`` when this run's in-place imaging weights are already
         registered in the Processing Set (global weighting with
         ``weight_memory_mode="in_place"``); the first imaging cycle then uses
-        them. Otherwise it uses ``weight_cache_mapping`` or calculates the
+        them. Otherwise it uses ``weight_datasets`` or calculates the
         imaging weights: weights that an earlier run or another tool
         registered are not used.
     primary_beam_xds : xarray.Dataset, optional
@@ -1229,18 +1075,19 @@ def residual_update_continuum_single_field(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
 
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -1281,11 +1128,24 @@ def residual_update_continuum_single_field(
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
 
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
 
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
@@ -1330,7 +1190,7 @@ def residual_update_continuum_single_field(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -1357,18 +1217,11 @@ def residual_update_continuum_single_field(
     primary_beam_limit : float, optional
         Channel primary-beam cutoff used for MVC map-local Taylor products.
 
-    mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
-        MVC approximation used to construct the Taylor residuals and PSFs.
-        The default ``"local_beam_moments"`` is the least-squares-consistent
-        operator used by the main MVC path.
-        ``"channel_psf"`` retains the frequency-dependent channel PSFs while
-        approximating the channel-to-common-beam ratio as one and is retained
-        as the CASA-comparison option. On wide bands at low effective primary-
-        beam response it can satisfy the Taylor-zero stopping threshold while
-        silently biasing compact-source flux and spectral index.
-        ``"local_beam_moments"`` retains local frequency-dependent primary-beam
-        moments while approximating the channel PSFs by a common response. The
-        setting is ignored by MFS.
+    imager_params : dict or None, optional
+        Options that only the selected imager reads, keyed by name (its
+        ``own_params``). ``continuum_mvc_single_field`` has
+        ``mvc_model_update_approximation``, ``"local_beam_moments"`` when
+        left out. ``None`` takes every default.
 
     input_data : dict, optional
         Preloaded visibility data for this chunk.
@@ -1412,20 +1265,8 @@ def residual_update_continuum_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -1462,6 +1303,26 @@ def residual_update_continuum_single_field(
         On the first cycle, return additive weight statistics for automatic
         cycle limits with zero threshold. Uses loaded weights, not visibility
         or UVW data; no driver preflight scan is performed.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
@@ -1475,13 +1336,14 @@ def residual_update_continuum_single_field(
             One-row dataframe summarizing task timing information."""
 
     if not input_checked:
+        # The node checks its workflow and I/O settings; the imaging settings
+        # are checked by the processing function
+        # residual_update_continuum_single_field, which it hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
             check_driver_workflow,
-            check_residual_update,
         )
 
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
         check_driver_workflow(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
     import time
@@ -1490,7 +1352,6 @@ def residual_update_continuum_single_field(
     import toolviper.utils.logger as logger
     import xarray as xr
     from toolviper.utils.memory_management import get_rss_gb
-    from xradio.image import make_empty_sky_image
 
     import astroviper.processing_functions as pf
     from astroviper.processing_functions.imaging.utils import (
@@ -1519,33 +1380,8 @@ def residual_update_continuum_single_field(
             "primary_beam",
         ]
 
-    # Build the empty image in the correlation basis expected by the gridder.
-    # The requested Stokes planes fix the correlations (the ones the driver
-    # selected for this task's data).
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
-    )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
-
     start = time.time()
-
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        spectral_reference=image_params.get("spectral_reference", "lsrk"),
-        do_sky_coords=False,
-    )
-    img_xds.frequency.attrs["frequency_boundaries"] = task_frequency_boundaries(
-        task_coords, image_params
-    )
-
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     T_make_empty_image = time.time() - start
 
     # Load this map task's visibility partition.
@@ -1555,36 +1391,18 @@ def residual_update_continuum_single_field(
         visibility_memory_mode in ("in_memory", "in_place") and not is_first_cycle
     )
 
-    if input_data is not None:
-        # The optional GraphViper data-loading layer has already performed the
-        # task-level sub-selection.
-        ps_xdt = input_data
-
-    else:
-        from astroviper.utils.node_task_io import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=task_frequency_boundaries(task_coords, image_params),
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=not omit_observed_visibility,
-            processing_function_threads=processing_function_threads,
-        )
-
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    ps_xdt = attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=not omit_observed_visibility,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
 
@@ -1593,28 +1411,15 @@ def residual_update_continuum_single_field(
     # =============================================================
 
     if weight_datasets is not None:
-        ps_xdt = _attach_imaging_weights_continuum(
+        _attach_imaging_weights_continuum(
             ps_xdt,
             weight_datasets,
             processing_set_data_group_name=(processing_set_data_group_name),
             weight_imaging_name="WEIGHT_IMAGING",
         )
 
-    elif weight_cache_mapping is not None:
-        task_id = int(task_id)
-
-        if task_id not in weight_cache_mapping:
-            raise KeyError(f"No cached imaging weights were found for task {task_id}.")
-
-        ps_xdt = _attach_imaging_weights_continuum(
-            ps_xdt,
-            weight_cache_mapping[task_id],
-            processing_set_data_group_name=(processing_set_data_group_name),
-            weight_imaging_name="WEIGHT_IMAGING",
-        )
-
     elif weight_cache_is_active:
-        ps_xdt = _load_continuum_weights_in_place(
+        _load_continuum_weights_in_place(
             ps_xdt,
             image_store,
             processing_set_data_group_name,
@@ -1622,16 +1427,27 @@ def residual_update_continuum_single_field(
 
     elif is_first_cycle and not weight_cache_is_active:
         # This run has not prepared imaging weights, so setup calculates them.
-        ps_xdt = _unregister_imaging_weights_continuum(
+        _unregister_imaging_weights_continuum(
             ps_xdt,
             processing_set_data_group_name=(processing_set_data_group_name),
         )
+
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+    from astroviper.utils.io.continuum_cache import kept_caches
+
+    kept = kept_caches(
+        IMAGERS[imager].caches,
+        {
+            "visibility_memory_mode": visibility_memory_mode,
+            "wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode,
+        },
+    )
 
     # =============================================================
     # Resolve the task-local MVC primary beam
     # =============================================================
 
-    if continuum_mode == "mvc" and not is_first_cycle:
+    if "wideband_primary_beam" in dict(IMAGERS[imager].caches) and not is_first_cycle:
         task_id = int(task_id)
 
         if wideband_primary_beam_memory_mode == "in_place":
@@ -1700,26 +1516,28 @@ def residual_update_continuum_single_field(
                 f"task={expected_frequency}."
             )
 
-        if visibility_memory_mode == "in_place":
-            observed_visibility_grid_xds = _load_mvc_visibility_grid_in_place(
-                img_xds,
-                image_store,
-            )
-        elif (
-            visibility_memory_mode == "in_memory"
-            and observed_visibility_grid_xds is None
-        ):
-            raise ValueError(
-                "Later MVC imaging cycles with visibility_memory_mode='in_memory' "
-                "require a task-local observed_visibility_grid_xds."
-            )
+    # A later map task's kept MVC grid: from the image store, or received in memory.
+    if not is_first_cycle and kept.get("mvc_visibility_grid") == "in_place":
+        observed_visibility_grid_xds = _load_mvc_visibility_grid_in_place(
+            img_xds,
+            image_store,
+        )
+    elif (
+        not is_first_cycle
+        and kept.get("mvc_visibility_grid") == "in_memory"
+        and observed_visibility_grid_xds is None
+    ):
+        raise ValueError(
+            "Later MVC imaging cycles with visibility_memory_mode='in_memory' "
+            "require a task-local observed_visibility_grid_xds."
+        )
 
     # =============================================================
     # Run processing function
     # =============================================================
 
     # Run the continuum processing function.
-    img_xds, timing_df = pf.imaging.residual_update_continuum_single_field(
+    timing_df = pf.imaging.residual_update_continuum_single_field(
         ps_xdt,
         img_xds,
         image_params,
@@ -1737,13 +1555,14 @@ def residual_update_continuum_single_field(
         model_uv_xds=model_uv_xds,
         model_xds=model_xds,
         primary_beam_xds=primary_beam_xds,
-        continuum_mode=continuum_mode,
+        imager=imager,
         task_id=task_id,
         primary_beam_limit=primary_beam_limit,
-        mvc_model_update_approximation=mvc_model_update_approximation,
+        imager_params=imager_params,
         gridding_kernel_params=gridding_kernel_params,
         kernels=kernels,
-        input_checked=True,
+        input_checked=input_checked,
+        gridder=gridder,
     )
 
     auto_weight_sums = None
@@ -1760,29 +1579,25 @@ def residual_update_continuum_single_field(
     pb_xds = None
     mvc_observed_visibility_grid_xds = None
 
-    if (
-        continuum_mode == "mvc"
-        and is_first_cycle
-        and wideband_primary_beam_memory_mode in ("in_memory", "in_place")
-    ):
+    if is_first_cycle and "wideband_primary_beam" in kept:
         pb_xds = _extract_mvc_primary_beam_xds(img_xds, task_coords, task_id)
-        if wideband_primary_beam_memory_mode == "in_place":
+        if kept["wideband_primary_beam"] == "in_place":
             _write_wideband_primary_beam_in_place(pb_xds, image_store, io_engine)
             pb_xds = None
 
-    if continuum_mode == "mvc":
-        if is_first_cycle and visibility_memory_mode != "recompute":
-            img_xds, mvc_observed_visibility_grid_xds = (
-                _extract_mvc_observed_visibility_grid(img_xds)
+    if is_first_cycle and "mvc_visibility_grid" in kept:
+        img_xds, mvc_observed_visibility_grid_xds = (
+            _extract_mvc_observed_visibility_grid(img_xds)
+        )
+        if kept["mvc_visibility_grid"] == "in_place":
+            _write_mvc_visibility_grid_in_place(
+                mvc_observed_visibility_grid_xds,
+                image_store,
+                io_engine,
             )
-            if visibility_memory_mode == "in_place":
-                _write_mvc_visibility_grid_in_place(
-                    mvc_observed_visibility_grid_xds,
-                    image_store,
-                    io_engine,
-                )
-                mvc_observed_visibility_grid_xds = None
+            mvc_observed_visibility_grid_xds = None
 
+    if IMAGERS[imager].images_channels:
         # Taylor numerators and normalization sums have already been formed by
         # this map task.  Keep the channel PB only in pb_xds for later model
         # prediction and do not send any frequency-sized image through reduce.
@@ -1873,7 +1688,7 @@ def residual_update_continuum_single_field(
         task_time_kill_switch_seconds is not None
         and task_total_time > task_time_kill_switch_seconds
     ):
-        log_path = _write_task_kill_switch_log(
+        log_path = write_task_kill_switch_log(
             timing_df,
             task_total_time,
             task_time_kill_switch_seconds,
@@ -1921,7 +1736,8 @@ def residual_update_continuum_single_field(
         return_dict["task_id"] = int(task_id)
         return_dict["observed_visibility_grid_xds"] = mvc_observed_visibility_grid_xds
 
-    return _prepare_continuum_result_for_transfer(return_dict)
+    prepare_continuum_result_for_transfer(return_dict)
+    return return_dict
 
 
 @shares_param_docs
@@ -1977,17 +1793,18 @@ def grid_imaging_weight_density_continuum_node(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -2015,11 +1832,23 @@ def grid_imaging_weight_density_continuum_node(
         Use single-precision density-grid storage when true.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -2097,92 +1926,33 @@ def grid_imaging_weight_density_continuum_node(
 
     import pandas as pd
     import toolviper.utils.logger as logger
-    from xradio.image import make_empty_sky_image
 
-    from astroviper.processing_functions.imaging.calculate_imaging_weights import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         grid_imaging_weight_density_continuum,
-    )
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
     )
 
     task_id = int(task_id)
     task_start = time.time()
 
-    # ------------------------------------------------------------------
-    # Load this task's visibility partition.
-    # ------------------------------------------------------------------
     start = time.time()
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
+    T_make_empty_image = time.time() - start
 
-    if input_data is not None:
-        # GraphViper or another caller already loaded and selected the
-        # processing-set partition.
-        ps_xdt = input_data
-
-    else:
-        from astroviper.utils.node_task_io import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=task_frequency_boundaries(task_coords, image_params),
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=False,
-            processing_function_threads=processing_function_threads,
-        )
-
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    ps_xdt = attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    start = time.time()
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=False,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
-
-    # ------------------------------------------------------------------
-    # Construct the local image geometry used by the density gridder.
-    # ------------------------------------------------------------------
-    if "frequency" not in task_coords:
-        raise KeyError(
-            "grid_imaging_weight_density_continuum_node requires "
-            "task_coords['frequency']."
-        )
-
-    if "data" not in task_coords["frequency"]:
-        raise KeyError(
-            "task_coords['frequency'] must contain the local frequency "
-            "coordinate under the key 'data'."
-        )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
-
-    start = time.time()
-
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-
-    # Required by the xradio image accessor used to retrieve the image
-    # cell size.
-    img_xds.attrs["type"] = "image_dataset"
-
-    T_make_empty_image = time.time() - start
 
     # ------------------------------------------------------------------
     # Grid the partition-local density contribution.
@@ -2258,13 +2028,13 @@ def grid_imaging_weight_density_continuum_node(
     ps_xdt = None
     img_xds = None
 
-    return _prepare_continuum_result_for_transfer(
-        {
-            "task_id": task_id,
-            "weight_density": weight_density_xds,
-            "timing_node_tasks": timing_df,
-        }
-    )
+    result = {
+        "task_id": task_id,
+        "weight_density": weight_density_xds,
+        "timing_node_tasks": timing_df,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 @shares_param_docs
@@ -2322,17 +2092,18 @@ def degrid_imaging_weights_continuum_node(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -2362,7 +2133,19 @@ def degrid_imaging_weights_continuum_node(
         is used only if none of its loaded correlations is flagged.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     weight_memory_mode : {"in_memory", "in_place"}, optional
         Storage policy for calculated continuum imaging weights.
         ``"in_memory"``
@@ -2378,7 +2161,7 @@ def degrid_imaging_weights_continuum_node(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -2448,13 +2231,9 @@ def degrid_imaging_weights_continuum_node(
     import pandas as pd
     import toolviper.utils.logger as logger
     import xarray as xr
-    from xradio.image import make_empty_sky_image
 
-    from astroviper.processing_functions.imaging.calculate_imaging_weights import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         degrid_imaging_weights_continuum,
-    )
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
     )
 
     task_id = int(task_id)
@@ -2466,81 +2245,32 @@ def degrid_imaging_weights_continuum_node(
             f"{type(global_weighting_xds).__name__}."
         )
 
-    # -------------------------------------------------------------
-    # Load this task's visibility partition.
-    # -------------------------------------------------------------
     start = time.time()
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
+    T_make_empty_image = time.time() - start
 
-    if input_data is not None:
-        ps_xdt = input_data
-
-    else:
-        from astroviper.utils.node_task_io import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=task_frequency_boundaries(task_coords, image_params),
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=False,
-            processing_function_threads=processing_function_threads,
-        )
-
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    ps_xdt = attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    start = time.time()
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=False,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
-
-    # -------------------------------------------------------------
-    # Construct the local image geometry needed by the degridder.
-    # -------------------------------------------------------------
-    if "frequency" not in task_coords:
-        raise KeyError(
-            "degrid_imaging_weights_continuum_node requires task_coords['frequency']."
-        )
-
-    if "data" not in task_coords["frequency"]:
-        raise KeyError(
-            "task_coords['frequency'] must contain the local channel "
-            "coordinate under 'data'."
-        )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
-
-    start = time.time()
-
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-    img_xds.attrs["type"] = "image_dataset"
-
-    T_make_empty_image = time.time() - start
 
     # -------------------------------------------------------------
     # Degrid the global weighting products.
     # -------------------------------------------------------------
     start = time.time()
 
-    ps_xdt = degrid_imaging_weights_continuum(
+    degrid_imaging_weights_continuum(
         ps_xdt,
         img_xds,
         global_weighting_xds,
@@ -2650,13 +2380,13 @@ def degrid_imaging_weights_continuum_node(
     ps_xdt = None
     img_xds = None
 
-    return _prepare_continuum_result_for_transfer(
-        {
-            "task_id": task_id,
-            "weight_datasets": weight_datasets,
-            "timing_node_tasks": timing_df,
-        }
-    )
+    result = {
+        "task_id": task_id,
+        "weight_datasets": weight_datasets,
+        "timing_node_tasks": timing_df,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 ###############################################################################
@@ -2676,7 +2406,7 @@ def _prepare_continuum_image(
     For ``continuum_mode='mfs'``, the reduced visibility grids already represent
     Taylor residual terms. They are inverse Fourier-transformed directly into
     ``SKY_RESIDUAL(taylor_term)``. With the direct Fourier transform
-    (``gridding_kernel_params={"type": "dft"}``) the reduced residual and PSF
+    (``gridder="direct_fourier_transform"``) the reduced residual and PSF
     are already Taylor images and are only divided by their normalization.
 
     For ``continuum_mode='mvc'``, map tasks have already normalized and inverse
@@ -2694,6 +2424,8 @@ def _prepare_continuum_image(
     ----------
     img_xds : xarray.Dataset
         Globally reduced image dataset produced by the distributed reduce stage.
+        Changed in place: it becomes the image-domain dataset of Taylor
+        residuals and static products, in the Stokes basis.
 
     input_params : dict
         Parameters supplied to the append node. Must contain ``image_params``.
@@ -2701,7 +2433,7 @@ def _prepare_continuum_image(
         ``restoring_beam`` that does not contain the fitted PSF beam
         (:func:`~astroviper.processing_functions.image_analysis.common_beam.correcting_beam`),
         or any ``restoring_beam`` when the fit failed, raises
-        :class:`ValueError` right after the fit.
+        ``ValueError`` right after the fit.
 
     initialize_static_products : bool
         If true, construct and cache the global PSF, restoring-beam fit, and
@@ -2715,8 +2447,7 @@ def _prepare_continuum_image(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image-domain dataset containing Taylor residuals and static products.
+    None
 
     static_xds : xarray.Dataset
         Cached PSF, primary beam, beam-fit parameters, and maximum sidelobe.
@@ -2725,6 +2456,8 @@ def _prepare_continuum_image(
         PSF Gaussian-fit timing information. It is non-null only when static
         products are initialized.
     """
+    import copy
+
     import numpy as np
 
     from astroviper.processing_functions.image_analysis.common_beam import (
@@ -2733,230 +2466,42 @@ def _prepare_continuum_image(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.direct_fourier_transform import (
-        normalize_dft_image,
-    )
-    from astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder import (
-        ifft_norm_img_xds,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
-        is_direct_fourier_transform,
-        make_gridding_kernel,
-    )
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        check_continuum_taylor_layout,
-        finalize_mvc_taylor_normal_equations,
+    from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
         point_spread_function_gaussian_fit_continuum,
+    )
+    from astroviper.processing_functions.imaging.utils.taylor_planes import (
+        check_continuum_taylor_layout,
     )
 
     config = _resolve_continuum_append_configuration(
         input_params, input_checked=input_checked
     )
 
-    image_params = config["image_params"]
     n_taylor_terms = config["n_taylor_terms"]
     n_psf_taylor_terms = config["n_psf_taylor_terms"]
     reference_frequency = config["reference_frequency"]
     image_data_group_name = config["image_data_group_in_name"]
 
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-    mvc_model_update_approximation = input_params.get(
-        "mvc_model_update_approximation",
-        "local_beam_moments",
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = IMAGERS[_continuum_imager_name(input_params)]
+
+    if not initialize_static_products and "static_xds" not in input_params:
+        raise KeyError(
+            "static_xds must be supplied when static products are "
+            "not initialized in this node."
+        )
+    static_xds = None if initialize_static_products else input_params["static_xds"]
+
+    # The MFS map tasks return Taylor-weighted uv grids (or, with the direct
+    # Fourier transform, sums of Taylor images) and the MVC map tasks return
+    # Taylor images: the imager makes the residual Taylor images from either.
+    imager.combine(
+        img_xds,
+        config,
+        static_xds,
+        initialize_static_products=initialize_static_products,
     )
-
-    # MFS still reduces Taylor-weighted UV grids and therefore performs its
-    # inverse FFT globally. MVC map tasks already returned Taylor products.
-    # With the direct Fourier transform the MFS map tasks returned the sums of
-    # the Taylor images themselves, which are only normalised here.
-    residual_output_name = "SKY_RESIDUAL"
-    direct_fourier_transform = is_direct_fourier_transform(
-        config["gridding_kernel_params"]
-    )
-
-    if continuum_mode == "mfs" and direct_fourier_transform:
-        normalize_dft_image(img_xds, image_data_group_name, uv_sampling=False)
-    elif continuum_mode == "mfs":
-        gridding_kernel = make_gridding_kernel(
-            config["gridding_kernel_params"], image_params["fft_padding"]
-        )
-        img_xds = ifft_norm_img_xds(
-            img_xds,
-            image_params=image_params,
-            image_data_group_in_name=image_data_group_name,
-            image_data_group_out_name=image_data_group_name,
-            image_data_group_out_modified={
-                "sky": residual_output_name,
-            },
-            image_data_variables_keep=config["image_data_variables_keep"],
-            processing_function_threads=config["processing_function_threads"],
-            fft_backend=config["fft_backend"],
-            complex_dtype=config["complex_dtype"],
-            gridding_kernel=gridding_kernel,
-            kernels=config["kernels"],
-        )
-
-    if continuum_mode == "mfs" and residual_output_name not in img_xds:
-        raise RuntimeError(
-            f"The global residual inverse FFT did not create {residual_output_name!r}."
-        )
-
-    # ------------------------------------------------------------------
-    # Direct MFS: the inverse-FFT result is already a Taylor stack.
-    # Store validated scalar values as Python numbers for Zarr serialization.
-    # ------------------------------------------------------------------
-    if continuum_mode == "mfs":
-        residual = img_xds["SKY_RESIDUAL"]
-
-        check_continuum_taylor_layout(
-            residual,
-            name="SKY_RESIDUAL",
-            term_dimension="taylor_term",
-            expected_count=n_taylor_terms,
-        )
-
-        residual.attrs.update(
-            {
-                "description": "Continuum residual Taylor products.",
-                "continuum_mode": "mfs",
-                "n_taylor_terms": int(n_taylor_terms),
-                "reference_frequency": float(reference_frequency),
-                "placeholder": False,
-            }
-        )
-
-    elif continuum_mode == "mvc":
-        if (
-            initialize_static_products
-            and mvc_model_update_approximation == "local_beam_moments"
-        ):
-            # Counts must remain additive through every reduce level. Once the
-            # global reduction is complete, later cycles only need count >= N.
-            img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"] = (
-                img_xds["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"] >= n_taylor_terms
-            )
-            img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"].attrs = {
-                "n_taylor_terms": n_taylor_terms,
-                "description": "At least n_taylor_terms positive-weight channels above the PB cutoff.",
-            }
-            img_xds = img_xds.drop_vars("MVC_RESIDUAL_BEAM_CHANNEL_COUNT")
-        effective_primary_beam = None
-        if not initialize_static_products:
-            if "static_xds" not in input_params:
-                raise KeyError(
-                    "static_xds must be supplied when static products are "
-                    "not initialized in this node."
-                )
-            static_xds = input_params["static_xds"]
-            static_primary_beam = static_xds["PRIMARY_BEAM"]
-            effective_primary_beam = static_primary_beam.isel(
-                frequency=0,
-                drop=True,
-            ).transpose("time", "polarization", "l", "m")
-
-            if mvc_model_update_approximation == "local_beam_moments":
-                missing = [
-                    name
-                    for name in MVC_LOCAL_BEAM_STATIC_VARIABLES
-                    if name not in static_xds
-                ]
-                if missing:
-                    raise KeyError(
-                        f"The cached MVC local-beam state is missing {missing}."
-                    )
-                for name in MVC_LOCAL_BEAM_STATIC_VARIABLES:
-                    # Reattach shallow views of the first-cycle global moments;
-                    # finalization reads but does not modify their backing arrays.
-                    img_xds[name] = static_xds[name].copy(deep=False)
-
-        (
-            residual_taylor,
-            psf_taylor,
-            effective_primary_beam,
-        ) = finalize_mvc_taylor_normal_equations(
-            img_xds,
-            effective_primary_beam=effective_primary_beam,
-        )
-
-        img_xds["SKY_RESIDUAL"] = residual_taylor
-        img_xds.attrs["data_groups"][image_data_group_name]["sky"] = "SKY_RESIDUAL"
-
-        if initialize_static_products:
-            if psf_taylor is None:
-                raise RuntimeError(
-                    "The first MVC reduction did not contain Taylor PSF contributions."
-                )
-            img_xds["POINT_SPREAD_FUNCTION"] = psf_taylor
-            img_xds.attrs["data_groups"][image_data_group_name][
-                "point_spread_function"
-            ] = "POINT_SPREAD_FUNCTION"
-
-        # ----------------------------------------------------------
-        # Construct the effective PB used only by the model update.
-        # ----------------------------------------------------------
-
-        contribution_variables = [
-            name for name in img_xds.data_vars if name.startswith("MVC_")
-        ]
-        if initialize_static_products:
-            contribution_variables = [
-                name
-                for name in contribution_variables
-                if name not in MVC_LOCAL_BEAM_STATIC_VARIABLES
-            ]
-        img_xds = img_xds.drop_vars(contribution_variables, errors="ignore")
-
-        # ----------------------------------------------------------
-        # Recreate the weighted common PB as a singleton-frequency image.
-        # ----------------------------------------------------------
-
-        if "time" in effective_primary_beam.dims:
-            frequency_axis = effective_primary_beam.dims.index("time") + 1
-        else:
-            frequency_axis = 0
-
-        effective_primary_beam = effective_primary_beam.expand_dims(
-            frequency=np.asarray(
-                [reference_frequency],
-                dtype=np.float64,
-            ),
-            axis=frequency_axis,
-        )
-
-        effective_primary_beam.attrs.update(
-            {
-                "description": "Effective MVC primary beam",
-                "type": "primary_beam",
-                "continuum_mode": "mvc",
-                "primary_beam_usage": "common_taylor_convention",
-                "method": "airy_disk",
-            }
-        )
-
-        if "frequency" in img_xds.dims:
-            frequency_users = [
-                variable_name
-                for variable_name, variable in img_xds.data_vars.items()
-                if "frequency" in variable.dims
-            ]
-            if frequency_users:
-                raise ValueError(
-                    "Cannot install the effective MVC primary beam while "
-                    f"variables still use the chunk frequency: {frequency_users}."
-                )
-            img_xds = img_xds.drop_dims("frequency")
-
-        img_xds["PRIMARY_BEAM"] = effective_primary_beam
-
-        residual_group = img_xds.attrs.setdefault(
-            "data_groups",
-            {},
-        ).setdefault(
-            image_data_group_name,
-            {},
-        )
-
-        residual_group["primary_beam"] = "PRIMARY_BEAM"
 
     psf_fit_return_df = None
 
@@ -2965,25 +2510,6 @@ def _prepare_continuum_image(
     # ------------------------------------------------------------------
 
     if initialize_static_products:
-        if continuum_mode == "mfs" and direct_fourier_transform:
-            normalize_dft_image(img_xds, image_data_group_name, uv_sampling=True)
-        elif continuum_mode == "mfs":
-            img_xds = ifft_norm_img_xds(
-                img_xds,
-                image_params=image_params,
-                image_data_group_in_name=image_data_group_name,
-                image_data_group_out_name=image_data_group_name,
-                image_data_group_out_modified={
-                    "point_spread_function": "POINT_SPREAD_FUNCTION",
-                },
-                image_data_variables_keep=config["image_data_variables_keep"],
-                processing_function_threads=config["processing_function_threads"],
-                fft_backend=config["fft_backend"],
-                complex_dtype=config["complex_dtype"],
-                gridding_kernel=gridding_kernel,
-                kernels=config["kernels"],
-            )
-
         # register name of data group
         psf_name = img_xds.attrs["data_groups"][image_data_group_name][
             "point_spread_function"
@@ -3014,10 +2540,7 @@ def _prepare_continuum_image(
         )
 
         # Fit point spread function
-        (
-            img_xds,
-            psf_fit_return_df,
-        ) = point_spread_function_gaussian_fit_continuum(
+        psf_fit_return_df = point_spread_function_gaussian_fit_continuum(
             img_xds,
             image_data_group_in_name=image_data_group_name,
             image_data_group_out_name=image_data_group_name,
@@ -3051,43 +2574,6 @@ def _prepare_continuum_image(
         # Construct or validate the PB used by the model-update/static API.
         # ----------------------------------------------------------
 
-        if continuum_mode == "mfs":
-            # Install the static PB evaluated at the Taylor reference frequency.
-            img_xds = _finalize_reference_primary_beam(
-                img_xds,
-                reference_frequency=reference_frequency,
-                image_data_group_name=image_data_group_name,
-            )
-
-        elif continuum_mode == "mvc":
-            # MVC already constructed PRIMARY_BEAM immediately after the
-            # frequency-cube-to-Taylor conversion.
-            if "PRIMARY_BEAM" not in img_xds:
-                raise RuntimeError(
-                    "MVC image preparation did not construct PRIMARY_BEAM."
-                )
-
-            primary_beam = img_xds["PRIMARY_BEAM"]
-
-            expected_dims = (
-                "time",
-                "frequency",
-                "polarization",
-                "l",
-                "m",
-            )
-
-            if primary_beam.dims != expected_dims:
-                raise ValueError(
-                    "MVC PRIMARY_BEAM has unexpected dimensions: "
-                    f"{primary_beam.dims}; expected {expected_dims}."
-                )
-
-            if primary_beam.sizes["frequency"] != 1:
-                raise ValueError(
-                    "MVC PRIMARY_BEAM must have exactly one effective frequency plane."
-                )
-
         # Static variables shared with the model-update controls.
         static_image_variable_names = (
             "POINT_SPREAD_FUNCTION",
@@ -3097,16 +2583,9 @@ def _prepare_continuum_image(
             "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
             "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
-        if continuum_mode == "mfs" and "uv_sampling" in input_params.get(
-            "image_data_variables_keep", ()
-        ):
-            static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
-        static_variable_names = static_image_variable_names
-        if (
-            continuum_mode == "mvc"
-            and mvc_model_update_approximation == "local_beam_moments"
-        ):
-            static_variable_names += MVC_LOCAL_BEAM_STATIC_VARIABLES
+        static_image_variable_names, static_variable_names = imager.static_products(
+            img_xds, config, static_image_variable_names
+        )
 
         missing = [name for name in static_variable_names if name not in img_xds]
 
@@ -3117,41 +2596,29 @@ def _prepare_continuum_image(
                 f"Missing: {missing}."
             )
 
-        # Keep the correlation-basis cache independent: img_xds is converted
-        # to Stokes below, while later residual updates reinstall this cache
-        # and perform that conversion exactly once per cycle.
-        static_xds = img_xds[list(static_image_variable_names)].copy(deep=True)
-        for name in static_variable_names[len(static_image_variable_names) :]:
-            # The contribution arrays are dropped from img_xds before its
-            # polarization conversion, so the cache can retain them without a
-            # second image-sized allocation.
-            static_xds[name] = img_xds[name].copy(deep=False)
-        static_xds.attrs = dict(img_xds.attrs)
-        img_xds = img_xds.drop_vars(
-            [
-                "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
-                "MFS_PRIMARY_BEAM_FIT_MOMENTS",
-                *MVC_LOCAL_BEAM_STATIC_VARIABLES,
-            ],
-            errors="ignore",
-        )
+        # The image and the cache share the static products: a PSF, its beam and
+        # a primary beam are the same in the correlation and the Stokes basis,
+        # and no stage changes them.
+        for name in static_variable_names:
+            img_xds[name] = _read_only_view(img_xds[name].variable)
+        static_xds = img_xds[list(static_variable_names)].copy(deep=False)
+        # The image's data groups and validation records change in place later.
+        static_xds.attrs = copy.deepcopy(img_xds.attrs)
+        for name in (
+            "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
+            "MFS_PRIMARY_BEAM_FIT_MOMENTS",
+            *MVC_LOCAL_BEAM_STATIC_VARIABLES,
+        ):
+            if name in img_xds:
+                del img_xds[name]
 
     # ------------------------------------------------------------------
     # Later imaging cycles: reinstall static products.
     # ------------------------------------------------------------------
 
     else:
-        # At later iterations, static_xds needs to be present already
-        if "static_xds" not in input_params:
-            raise KeyError(
-                "static_xds must be supplied when static products are "
-                "not initialized in this node."
-            )
-
-        static_xds = input_params["static_xds"]
-
         # Write static variables into img_xds
-        img_xds = _install_static_continuum_products(
+        _install_static_continuum_products(
             img_xds,
             static_xds,
             image_data_group_name=image_data_group_name,
@@ -3159,7 +2626,7 @@ def _prepare_continuum_image(
 
     # This transformation is performed exactly once, after the global
     # inverse FFT. The map/reduce products must remain in correlation basis.
-    img_xds = transform_polarization_basis(
+    transform_polarization_basis(
         img_xds,
         new_polarization_basis="stokes",
         overwrite=True,
@@ -3221,7 +2688,7 @@ def _prepare_continuum_image(
 
         img_xds[variable_name] = data_array.transpose(*expected_dims)
 
-    return img_xds, static_xds, psf_fit_return_df
+    return static_xds, psf_fit_return_df
 
 
 def _prepare_post_update_continuum_model_state(
@@ -3255,11 +2722,6 @@ def _prepare_post_update_continuum_model_state(
     model_uv_xds : xarray.Dataset or None
         Fourier-domain MFS Taylor model, or ``None`` for MVC.
     """
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        accumulate_continuum_model,
-        prepare_model_uv_continuum_single_field,
-    )
-
     is_first_cycle = bool(input_params.get("is_first_cycle", True))
 
     if not is_first_cycle and input_params.get("model_xds") is None:
@@ -3267,67 +2729,52 @@ def _prepare_post_update_continuum_model_state(
             "Later continuum append nodes require input_params['model_xds']."
         )
 
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-    model_xds = accumulate_continuum_model(
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = IMAGERS[_continuum_imager_name(input_params)]
+    model_xds = imager.accumulate_model(
         model_update_xds,
         previous_model_xds=previous_model_xds,
-        continuum_mode=continuum_mode,
+        model_state_variables=imager.model_state_variables,
         input_checked=input_checked or input_params.get("input_checked", False),
     )
 
-    if continuum_mode == "mfs":
-        model_uv_xds = prepare_model_uv_continuum_single_field(
-            model_xds,
-            image_params=input_params["image_params"],
-            instrument_polarization_basis=input_params.get(
-                "instrument_polarization_basis",
-                "linear",
-            ),
-            single_precision_image=input_params.get(
-                "single_precision_image",
-                True,
-            ),
-            processing_function_threads=input_params.get(
-                "processing_function_threads",
-                1,
-            ),
-            fft_backend=input_params.get("fft_backend", "pyfftw"),
-            gridding_kernel_params=input_params.get("gridding_kernel_params"),
-            kernels=input_params.get("kernels"),
-            input_checked=input_checked or input_params.get("input_checked", False),
-        )
-    elif continuum_mode == "mvc":
-        model_uv_xds = None
+    model_uv_xds = imager.prepare_model_uv(
+        model_xds, input_params=input_params, input_checked=input_checked
+    )
 
     return model_xds, model_uv_xds
 
 
-def _stop_codes_after_model_update(controller, deconvolution):
+def _stop_codes_after_model_update(cycle_control_state, deconvolution):
     """Imaging stop codes of the residual each plane's model update ended with.
 
-    The cycle controller decides on the residual of the next residual update
+    Cycle control decides on the residual of the next residual update
     and only books a model update (``record_model_update``), so after the
-    model update its ``stop_code_imaging`` still holds the codes of the check
+    model update ``stop_code_imaging`` still holds the codes of the check
     before it. The plain-step planes are chosen before the next residual
-    exists, so the controller's stop test is made, on a copy, on the
+    exists, so the stop test is made, on a copy of the state, on the
     deconvolver's own residual: the latest ``peakres`` and ``masksum`` in
     ``deconvolution``, with the budgets and the no progress and divergence
     runs the model update has booked. The entropy is not followed, as that
-    test belongs to the residual of a residual update. Neither ``controller``
-    nor ``deconvolution`` changes. Returns a ``(time, polarization)`` array.
+    test belongs to the residual of a residual update. Neither
+    ``cycle_control_state`` nor ``deconvolution`` changes. Returns a
+    ``(time, polarization)`` array.
     """
     import copy
 
-    probe = copy.deepcopy(controller)
-    probe.entropy_stop = False
-    probe.check_convergence(copy.deepcopy(deconvolution))
-    return probe.stop_code_imaging[:, 0, :]
+    from astroviper.processing_functions.imaging.utils import check_convergence
+
+    probe = copy.deepcopy(cycle_control_state)
+    probe["entropy_stop"] = False
+    check_convergence(probe, copy.deepcopy(deconvolution))
+    return probe["stop_code_imaging"][:, 0, :]
 
 
 def _accelerate_continuum_model_increment(
     model_update_xds,
     residual_before_model_update,
-    controller,
+    cycle_control_state,
     deconvolution,
     input_params,
 ):
@@ -3336,7 +2783,7 @@ def _accelerate_continuum_model_increment(
     The model update added its components to the previous model
     (``input_params["model_xds"]``, none in the first imaging cycle) in place;
     its increment is its model minus that model, positionally.
-    The plain increment is taken where the controller's stop test, made on
+    The plain increment is taken where the cycle control stop test, made on
     the residual the model update ended with
     (:func:`_stop_codes_after_model_update`), would stop a plane: by the
     conjugate gradient on planes whose residual is below the global
@@ -3348,7 +2795,7 @@ def _accelerate_continuum_model_increment(
     import numpy as np
     import xarray as xr
 
-    from astroviper.processing_functions.imaging.cycle_acceleration import (
+    from astroviper.processing_functions.imaging.model_update.cycle_acceleration import (
         conjugate_gradient_model_step,
         nesterov_momentum_model_step,
     )
@@ -3358,10 +2805,10 @@ def _accelerate_continuum_model_increment(
     )
 
     stop_codes = xr.DataArray(
-        _stop_codes_after_model_update(controller, deconvolution),
+        _stop_codes_after_model_update(cycle_control_state, deconvolution),
         dims=("time", "polarization"),
     )
-    entropy_followed = np.isfinite(controller.max_entropy[:, 0, :])
+    entropy_followed = np.isfinite(cycle_control_state["max_entropy"][:, 0, :])
     state_xds = input_params.get("cycle_acceleration_state_xds")
     model_increment = model_update_xds["SKY_MODEL"]
     previous_model_xds = input_params.get("model_xds")
@@ -3430,7 +2877,7 @@ def _book_accelerated_model_flux(deconvolve_dict, model_step, previous_model_xds
         model = model + taylor_term_zero(previous_model_xds["SKY_MODEL"])
     model_flux_by_sign = cube_flux_by_sign(model)
 
-    for key, fields in deconvolve_dict.data.items():
+    for key, fields in deconvolve_dict.items():
         model_flux = fields.get("model_flux")
         start_model_flux = fields.get("start_model_flux")
         if model_flux is None or start_model_flux is None:
@@ -3478,15 +2925,13 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
             f"'recompute'; received {visibility_memory_mode!r}."
         )
 
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-    if continuum_mode == "mvc":
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = IMAGERS[_continuum_imager_name(input_params)]
+    if "mfs_visibility_grid" not in dict(imager.caches):
         # MVC caches are task-local and have already been applied before each
         # map task's inverse FFT and Taylor construction.
         return None
-    if continuum_mode != "mfs":
-        raise ValueError(
-            f"continuum_mode must be either 'mfs' or 'mvc'; received {continuum_mode!r}."
-        )
 
     image_data_group_name = input_params.get(
         "image_data_group_in_name",
@@ -3517,7 +2962,11 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
             raise KeyError(
                 f"The first MFS reduction cannot cache missing variables {missing}."
             )
-        observed_grid_xds = image_xds[cache_names].copy(deep=True)
+        # The inverse FFT works in place on the grid of image_xds, so the grid
+        # that stays in memory is a copy.
+        observed_grid_xds = image_xds[cache_names].copy(
+            deep=visibility_memory_mode == "in_memory"
+        )
         observed_grid_xds.attrs = copy.deepcopy(image_xds.attrs)
         observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
         if visibility_memory_mode == "in_place":
@@ -3548,15 +2997,16 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
     if observed_grid_xds is None:
         raise KeyError("The cached observed-data MFS visibility grid is missing.")
 
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        form_mfs_residual_grid_from_cache,
+    from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+        form_residual_grid_from_cache,
     )
 
-    input_data["image"] = form_mfs_residual_grid_from_cache(
+    form_residual_grid_from_cache(
         observed_grid_xds,
         image_xds,
         image_data_group_in_observed=image_data_group_name,
         image_data_group_in_model=image_data_group_name,
+        grid_kind="MFS",
     )
     return None
 
@@ -3645,6 +3095,8 @@ def continuum_cycle_append_node(
 
     import time
 
+    from astroviper.utils.io.continuum_cache import single_leaf_cache_mapping
+
     input_data = _unwrap_continuum_reduce_result(
         input_data,
         "continuum_cycle_append_node",
@@ -3656,55 +3108,37 @@ def continuum_cycle_append_node(
         input_data,
         input_params,
     )
-    observed_visibility_grid_mapping = _single_leaf_cache_mapping(
+    observed_visibility_grid_mapping = single_leaf_cache_mapping(
         input_data,
-        "observed_visibility_grid_mapping",
-        "observed_visibility_grid_xds",
+        "mvc_visibility_grid",
     )
 
     # prepare continuum image, this is doing 1.-4.
-    pb_cache_mapping = _single_leaf_cache_mapping(
+    pb_cache_mapping = single_leaf_cache_mapping(
         input_data,
-        "pb_cache_mapping",
-        "pb_xds",
+        "wideband_primary_beam",
         fallback=input_params.get("pb_cache_mapping"),
     )
 
     restoration_xds = None
     if is_first_cycle:
-        continuum_mode = input_params.get("continuum_mode", "mfs")
-        if continuum_mode == "mfs" and input_params.get(
-            "make_primary_beam_taylor", False
-        ):
-            from astroviper.processing_functions.imaging.image_continuum_single_field import (
-                fit_mfs_primary_beam_taylor,
-            )
+        try:
+            from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-            restoration_xds = fit_mfs_primary_beam_taylor(
-                input_data["image"],
-                primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
-            ).to_dataset()
-        elif continuum_mode == "mvc":
-            from astroviper.processing_functions.imaging.image_continuum_single_field import (
-                fit_mvc_primary_beam_taylor,
-            )
+            imager = IMAGERS[_continuum_imager_name(input_params)]
+        except ValueError:
+            # _prepare_continuum_image refuses a name that is no continuum imager.
+            pass
+        else:
+            restoration_xds = imager.fit_primary_beam_taylor(input_data, input_params)
 
-            restoration_xds = fit_mvc_primary_beam_taylor(
-                input_data["image"]
-            ).to_dataset()
-
-    (
+    img_xds = input_data["image"]
+    static_xds, psf_fit_return_df = _prepare_continuum_image(
         img_xds,
-        static_xds,
-        psf_fit_return_df,
-    ) = _prepare_continuum_image(
-        input_data["image"],
         input_params,
         initialize_static_products=is_first_cycle,
         input_checked=input_checked or input_params.get("input_checked", False),
     )
-
-    input_data["image"] = img_xds
 
     install_clean_mask(
         img_xds,
@@ -3717,10 +3151,9 @@ def continuum_cycle_append_node(
     if input_params.get("auto_mask_params") is not None:
         import numpy as np
 
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
-            make_auto_mask_continuum,
-        )
+        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
+        imager = IMAGERS[_continuum_imager_name(input_params)]
         start = time.time()
         cycle_control_params = input_params["cycle_control_params"]
         image_data_group_name = input_params.get("image_data_group_in_name", "residual")
@@ -3731,12 +3164,12 @@ def continuum_cycle_append_node(
             threshold_per_cycle = np.full(
                 previous_state["planes_stopped"].shape, np.inf
             )
-            for key, fields in input_params["deconvolution"].data.items():
+            for key, fields in input_params["deconvolution"].items():
                 threshold_per_cycle[key.time, key.chan, key.pol] = fields[
                     "threshold_per_cycle"
                 ][-1]
             threshold_reached = (threshold > 0) & (threshold_per_cycle <= threshold)
-        auto_mask_state = make_auto_mask_continuum(
+        auto_mask_state = imager.auto_mask(
             img_xds,
             input_params["auto_mask_params"],
             auto_mask_state=previous_state,
@@ -3750,6 +3183,7 @@ def continuum_cycle_append_node(
             ),
             image_data_group_in_name=image_data_group_name,
             image_data_group_out_name=image_data_group_name,
+            fft_backend=input_params.get("fft_backend", "scipy"),
             input_checked=True,
         )
         T_auto_mask = time.time() - start
@@ -3758,23 +3192,22 @@ def continuum_cycle_append_node(
     model_update_input_params.pop("static_xds", None)
 
     # A residual-update reduce has no deconvolution work of its own, but keeps
-    # the result schema stable by returning an empty ImagingDict. Do not let
+    # the result schema stable by returning an empty imaging_dict. Do not let
     # that placeholder hide the history supplied by the previous model update.
     reduced_deconvolution = input_data.get("deconvolution")
     previous_deconvolution = input_params.get("deconvolution")
     if (
         reduced_deconvolution is not None
-        and not reduced_deconvolution.data
+        and not reduced_deconvolution
         and previous_deconvolution is not None
-        and previous_deconvolution.data
+        and previous_deconvolution
     ):
         input_data["deconvolution"] = previous_deconvolution
 
     # Preserve imaging weights collected during the first imaging-cycle reduce.
-    weight_cache_mapping = _single_leaf_cache_mapping(
+    weight_cache_mapping = single_leaf_cache_mapping(
         input_data,
-        "weight_cache_mapping",
-        "weight_datasets",
+        "imaging_weights",
     )
 
     cycle_acceleration = input_params.get("cycle_acceleration", "none")
@@ -3804,7 +3237,7 @@ def continuum_cycle_append_node(
                 _accelerate_continuum_model_increment(
                     model_update_xds,
                     residual_before_model_update,
-                    return_dict["controller"],
+                    return_dict["cycle_control_state"],
                     return_dict["deconvolution"],
                     input_params,
                 )
@@ -3875,7 +3308,8 @@ def continuum_cycle_append_node(
         None if psf_fit_return_df is None else psf_fit_return_df.reset_index(drop=True)
     )
 
-    return _prepare_continuum_result_for_transfer(return_dict)
+    prepare_continuum_result_for_transfer(return_dict)
+    return return_dict
 
 
 @shares_param_docs
@@ -3916,13 +3350,14 @@ def continuum_finalize_node(
 
     checked = input_checked or input_params.get("input_checked", False)
     if not checked:
+        # The node checks its workflow and I/O settings; the restore's
+        # settings are checked by the imager's imaging_conclude, which it
+        # hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
             check_driver_workflow,
-            check_model_update,
         )
 
-        check_model_update(input_params, mode=CONTINUUM_SINGLE_FIELD)
         check_driver_workflow(input_params, mode=CONTINUUM_SINGLE_FIELD)
 
     import time
@@ -3951,19 +3386,19 @@ def continuum_finalize_node(
     else:
         _prepare_cached_mfs_residual_grid(input_data, input_params)
 
-        img_xds, static_xds, _ = _prepare_continuum_image(
-            input_data["image"],
+        img_xds = input_data["image"]
+        static_xds, _ = _prepare_continuum_image(
+            img_xds,
             input_params,
             initialize_static_products=False,
             input_checked=checked,
         )
 
     model_xds = input_params["model_xds"]
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        install_continuum_model,
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-    img_xds = install_continuum_model(img_xds, model_xds)
+    imager = IMAGERS[_continuum_imager_name(input_params)]
+    imager.install_model(img_xds, model_xds)
 
     beam_fit_start = time.time()
     restoration_xds = input_params.get("restoration_xds")
@@ -3973,7 +3408,7 @@ def continuum_finalize_node(
         )
 
         beam_image = restoration_xds.assign(PRIMARY_BEAM=static_xds.PRIMARY_BEAM)
-        beam_image = transform_polarization_basis(
+        transform_polarization_basis(
             beam_image, new_polarization_basis="stokes", overwrite=True
         )
         primary_beam_taylor = beam_image.PRIMARY_BEAM_TAYLOR
@@ -3992,13 +3427,8 @@ def continuum_finalize_node(
 
     # restore
     if input_params.get("restore", False):
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
-            restore_continuum_image,
-        )
-
-        continuum_mode = input_params.get("continuum_mode", "mfs")
         restoration_output = input_params.get("restoration_output", "apparent")
-        img_xds, restore_timing_df = restore_continuum_image(
+        restore_timing_df = imager.imaging_conclude(
             img_xds,
             image_data_group_in_residual_name=(
                 input_params.get(
@@ -4016,8 +3446,8 @@ def continuum_finalize_node(
             deconvolver=input_params.get("deconvolver", "hogbom"),
             restoration_output=restoration_output,
             restoring_beam=input_params.get("restoring_beam"),
-            continuum_mode=continuum_mode,
-            input_checked=True,
+            input_checked=checked,
+            fft_backend=input_params.get("fft_backend", "scipy"),
         )
 
         input_data["timing_restore"] = restore_timing_df.reset_index(drop=True)
@@ -4040,7 +3470,8 @@ def continuum_finalize_node(
     )
     _add_task_execution_metadata(finalization_timing, finalization_start)
     input_data["timing_finalization"] = finalization_timing
-    return _prepare_continuum_result_for_transfer(input_data)
+    prepare_continuum_result_for_transfer(input_data)
+    return input_data
 
 
 @shares_param_docs
@@ -4050,32 +3481,12 @@ def model_update_continuum_single_field(
     *,
     input_checked: bool = False,
 ):
-    """Run one continuum model-update node entirely in memory.
+    """Stop test and model update of one imaging cycle, in memory.
 
-    This node is intended for the GraphViper append stage following the global
-    reduce operation. It receives the globally accumulated continuum image
-    products, determines the model-update parameters using the iteration
-    controller, executes one continuum model-update step, and returns the updated
-    image dataset in memory.
-
-    No image or processing-set data are read from or written to disk.
-
-    reduce output dictionary
-    │
-    ├── input_data["image"]
-    └── input_data["timing_node_tasks"]
-            │
-            ▼
-    model_update_continuum_single_field
-            │
-            ├── updates the cycle controller
-            ├── determines the model-update parameters
-            ├── calls model_update_mtmfs_single_field
-            ├── updates the continuum sky model
-            └── updates convergence information
-            │
-            ▼
-    updated result dictionary remains in memory
+    The append stage of the graph runs it on the reduced image: it makes the
+    stop test on the residual, takes the per-cycle limits from cycle control,
+    calls :meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.model_update`
+    and books its iterations. It reads and writes no files.
 
     Parameters
     ----------
@@ -4105,12 +3516,9 @@ def model_update_continuum_single_field(
         ``processing_function_threads``
             Number of threads passed to the model-update processing function.
 
-        ``is_first_cycle``
-            Whether this is the first imaging cycle. Defaults to ``True``.
-
-        ``controller``
-            Existing :class:`CycleController`. If omitted, a new controller is
-            constructed from ``cycle_control_params``.
+        ``cycle_control_state``
+            Existing cycle control state. If omitted, a new one is made from
+            ``cycle_control_params``.
 
         ``image_data_group_in_name``
             Residual image data-group name. Defaults to ``"residual"``.
@@ -4119,8 +3527,7 @@ def model_update_continuum_single_field(
             Model image data-group name. Defaults to ``"model"``.
 
         ``cycle_acceleration``
-            With ``"conjugate_gradient"``, Högbom and Asp write their updated
-            residual back into the image. Defaults to ``"none"``.
+            The acceleration of the imaging cycles. Defaults to ``"none"``.
 
         ``model_xds``
             The model of the preceding imaging cycle. The model update adds
@@ -4144,8 +3551,8 @@ def model_update_continuum_single_field(
         ``"timing_node_tasks"``
             Timing dataframe including the model-update stage.
 
-        ``"controller"``
-            Updated cycle controller.
+        ``"cycle_control_state"``
+            Updated cycle control state.
 
         ``"residual_converged"``
             True only when refreshed residual statistics confirm a stop,
@@ -4161,22 +3568,28 @@ def model_update_continuum_single_field(
         check_model_update(input_params, mode=CONTINUUM_SINGLE_FIELD)
         check_driver_workflow(input_params, mode=CONTINUUM_SINGLE_FIELD)
 
+    import copy
     import time
 
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        build_continuum_residual_imaging_dict,
-        model_update_mtmfs_single_field,
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
     )
     from astroviper.processing_functions.imaging.utils import (
-        ImagingDict,
+        check_convergence,
+        check_refreshed_residual_divergence,
         copy_residual_statistics,
+        ensure_planes,
         get_per_cycle_limits,
-        make_continuum_cycle_controller,
+        make_cycle_control_state_from_params,
         merge_imaging_dicts,
+        plane_threshold,
         record_cycle_time,
+        record_model_update,
+        resolve_max_cycles,
+        update_counts,
     )
 
     node_start = time.time()
@@ -4225,7 +3638,6 @@ def model_update_continuum_single_field(
         "processing_function_threads",
         1,
     )
-    is_first_cycle = input_params.get("is_first_cycle", True)
 
     image_data_group_in_name = input_params.get(
         "image_data_group_in_name",
@@ -4240,15 +3652,15 @@ def model_update_continuum_single_field(
     hessian_cache = dict(input_params.get("hessian_cache") or {})
     if "spectral_diagnostics" in input_params:
         img_xds.attrs.setdefault("input_validation", {})["spectral_design"] = (
-            input_params["spectral_diagnostics"]
+            copy.deepcopy(input_params["spectral_diagnostics"])
         )
 
     # -------------------------------------------------------------
-    # Obtain the cycle controller.
+    # Obtain the cycle control state.
     # -------------------------------------------------------------
-    controller = input_params.get("controller")
-    if controller is None:
-        controller = make_continuum_cycle_controller(cycle_control_params)
+    cycle_control_state = input_params.get("cycle_control_state")
+    if cycle_control_state is None:
+        cycle_control_state = make_cycle_control_state_from_params(cycle_control_params)
 
     # A fresh map/reduce graph does not contain the preceding append node's
     # convergence history. Accept that persistent state through input_params so
@@ -4259,7 +3671,7 @@ def model_update_continuum_single_field(
     )
 
     if combined_deconvolve_dict is None:
-        combined_deconvolve_dict = ImagingDict()
+        combined_deconvolve_dict = {}
 
     timing = {
         "T_cycle_control": 0.0,
@@ -4271,8 +3683,13 @@ def model_update_continuum_single_field(
     # check consumes neither iterations nor a model-update cycle; a threshold
     # stop reported by the preceding model update may be revoked here.
     start = time.time()
-    controller.ensure_planes(img_xds.sizes["time"], 1, img_xds.sizes["polarization"])
-    residual_imaging_dict = build_continuum_residual_imaging_dict(
+    ensure_planes(
+        cycle_control_state, img_xds.sizes["time"], 1, img_xds.sizes["polarization"]
+    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = IMAGERS[_continuum_imager_name(input_params)]
+    residual_imaging_dict = imager.residual_imaging_dict(
         img_xds, image_data_group_in_name, cycle_control_params
     )
     # The residual update of this cycle ran in the map tasks before this one:
@@ -4286,10 +3703,15 @@ def model_update_continuum_single_field(
         )
     # MVC's minor-cycle Hessian is approximate. Compare successive exact,
     # visibility-refreshed Taylor-zero residuals and stop a runaway before
-    # another model update. Asp is excluded because a healthy scale change can
-    # transiently raise its peak; its own scale-aware safeguards remain active.
-    if input_params.get("continuum_mode", "mfs") == "mvc" and deconvolver != "asp":
-        diverged = controller.check_refreshed_residual_divergence(residual_imaging_dict)
+    # another model update, unless the deconvolver can raise the peak of a
+    # healthy residual.
+    if (
+        imager.approximate_hessian
+        and not DECONVOLVERS[deconvolver].peak_residual_can_rise
+    ):
+        diverged = check_refreshed_residual_divergence(
+            cycle_control_state, residual_imaging_dict
+        )
         if diverged:
             details = ", ".join(
                 f"(time={idx[0]}, polarization={idx[2]}): {previous:.6g} -> "
@@ -4303,7 +3725,7 @@ def model_update_continuum_single_field(
                 "converged solution; the resulting image is not scientifically "
                 "usable."
             )
-    if controller.max_cycles == "auto":
+    if cycle_control_state["max_cycles"] == "auto":
         import numpy as np
 
         from astroviper.processing_functions.imaging.weight_statistics import (
@@ -4312,7 +3734,7 @@ def model_update_continuum_single_field(
 
         sensitivity = None
         if any(
-            controller._plane_threshold(pol) <= 0
+            plane_threshold(cycle_control_state, pol) <= 0
             for pol in range(img_xds.sizes["polarization"])
         ):
             if "auto_weight_sums" not in input_data:
@@ -4325,9 +3747,11 @@ def model_update_continuum_single_field(
                 ),
                 (img_xds.sizes["time"], 1, img_xds.sizes["polarization"]),
             )
-        controller.resolve_max_cycles(residual_imaging_dict, sensitivity=sensitivity)
+        resolve_max_cycles(
+            cycle_control_state, residual_imaging_dict, sensitivity=sensitivity
+        )
 
-    stopcode, stopdesc = controller.check_convergence(residual_imaging_dict)
+    stopcode, stopdesc = check_convergence(cycle_control_state, residual_imaging_dict)
     if stopcode.imaging != 0:
         # No processing-function update follows convergence. Validate the
         # actual final products here, with the same content-verified cache.
@@ -4361,28 +3785,28 @@ def model_update_continuum_single_field(
         )
         timing["T_convergence"] = time.time() - start
         timing["T_model_update_node_task"] = time.time() - node_start
-        return _prepare_continuum_result_for_transfer(
-            {
-                "image": img_xds,
-                "timing_node_tasks": input_data.get("timing_node_tasks"),
-                "timing_model_update": pd.DataFrame(
-                    {key: [value] for key, value in timing.items()}
-                ),
-                "deconvolution": combined_deconvolve_dict,
-                "controller": controller,
-                "stopcode": stopcode,
-                "stopdesc": stopdesc,
-                "residual_statistics": residual_imaging_dict,
-                "residual_converged": True,
-                "is_first_cycle": False,
-                "hessian_cache": hessian_cache,
-            }
-        )
+        result = {
+            "image": img_xds,
+            "timing_node_tasks": input_data.get("timing_node_tasks"),
+            "timing_model_update": pd.DataFrame(
+                {key: [value] for key, value in timing.items()}
+            ),
+            "deconvolution": combined_deconvolve_dict,
+            "cycle_control_state": cycle_control_state,
+            "stopcode": stopcode,
+            "stopdesc": stopdesc,
+            "residual_statistics": residual_imaging_dict,
+            "residual_converged": True,
+            "is_first_cycle": False,
+            "hessian_cache": hessian_cache,
+        }
+        prepare_continuum_result_for_transfer(result)
+        return result
 
     # Reuse the shared controls with fresh statistics on every cycle, rather
     # than using the preceding approximate model-update residual history.
     max_iter_per_cycle_updated, threshold_per_cycle = get_per_cycle_limits(
-        controller, residual_imaging_dict
+        cycle_control_state, residual_imaging_dict
     )
 
     timing["T_cycle_control"] = time.time() - start
@@ -4413,17 +3837,13 @@ def model_update_continuum_single_field(
     (
         deconvolve_dict,
         model_update_return_df,
-    ) = model_update_mtmfs_single_field(
+    ) = imager.model_update(
         img_xds,
         deconvolver,
         deconvolve_params,
-        is_first_cycle=is_first_cycle,
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
-        write_back_deconvolver_residual=(
-            input_params.get("cycle_acceleration", "none") == "conjugate_gradient"
-        ),
         kernels=input_params.get("kernels"),
         input_checked=True,
         product_config=input_params,
@@ -4442,8 +3862,8 @@ def model_update_continuum_single_field(
     # The model update decides nothing: its iterations, its stop code and the
     # no progress and divergence runs are booked for the stop test on the next
     # refreshed residual. stopcode and stopdesc stay those of the check above.
-    controller.update_counts(deconvolve_dict)
-    controller.record_model_update(deconvolve_dict)
+    update_counts(cycle_control_state, deconvolve_dict)
+    record_model_update(cycle_control_state, deconvolve_dict)
 
     combined_deconvolve_dict = merge_imaging_dicts(
         [
@@ -4473,18 +3893,18 @@ def model_update_continuum_single_field(
 
     # Preserve the map/reduce timing separately rather than mixing rows from
     # different types of node task.
-    return _prepare_continuum_result_for_transfer(
-        {
-            "image": img_xds,
-            "timing_node_tasks": input_data.get("timing_node_tasks"),
-            "timing_model_update": node_timing_df,
-            "deconvolution": combined_deconvolve_dict,
-            "residual_converged": False,
-            "residual_statistics": residual_imaging_dict,
-            "controller": controller,
-            "stopcode": stopcode,
-            "stopdesc": stopdesc,
-            "is_first_cycle": False,
-            "hessian_cache": hessian_cache,
-        }
-    )
+    result = {
+        "image": img_xds,
+        "timing_node_tasks": input_data.get("timing_node_tasks"),
+        "timing_model_update": node_timing_df,
+        "deconvolution": combined_deconvolve_dict,
+        "residual_converged": False,
+        "residual_statistics": residual_imaging_dict,
+        "cycle_control_state": cycle_control_state,
+        "stopcode": stopcode,
+        "stopdesc": stopdesc,
+        "is_first_cycle": False,
+        "hessian_cache": hessian_cache,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result

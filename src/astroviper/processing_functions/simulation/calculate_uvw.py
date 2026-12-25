@@ -7,7 +7,9 @@ import astropy.units as u
 import numpy as np
 from astropy.time import Time
 
-from astroviper.utils.measurement_set_tools import baseline_antenna_pairs
+from astroviper.processing_functions.simulation.measurement_set_layout import (
+    baseline_antenna_pairs,
+)
 
 # The first GCRS sky offset frame adds its transforms to astropy's global
 # transform graph and resets the graph's caches, which the next transform
@@ -28,8 +30,7 @@ def calculate_antenna_uvw(
     The antenna ITRF positions are transformed to GCRS with the array centre as
     observer and then rotated into the sky-offset frame of the phase centre, so
     that ``w`` points towards the phase centre and ``u``/``v`` lie in the plane
-    perpendicular to it (east / north).  This is the SIRIUS ``_calc_uvw_astropy``
-    algorithm.
+    perpendicular to it (east / north).
 
     Parameters
     ----------
@@ -136,7 +137,7 @@ def calculate_uvw(
 
     Notes
     -----
-    The historical MSv2 definition text describes the opposite direction
+    The MSv2 definition text describes the opposite direction
     (``POSITION2 - POSITION1``); decades of practice -- and therefore archives
     and everything converted from them -- realise ``POSITION1 - POSITION2``
     (see ``experiments/uvw_convention_investigation``).  AstroVIPER and the

@@ -14,21 +14,25 @@ import unittest
 
 import numpy as np
 import pytest
+import xarray as xr
 
-from astroviper.processing_functions.imaging.add_visibility_grid import (
-    add_visibility_grid_single_field,
-)
-from astroviper.processing_functions.imaging.get_visibility_grid import (
-    get_visibility_grid_single_field,
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+    as_gridding_kernel,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_prolate_spheroidal import (
     create_prolate_spheroidal_kernel_1D,
 )
-from astroviper.processing_functions.imaging.make_point_spread_function import (
+from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+    add_visibility_grid_single_field,
+    get_visibility_grid_single_field,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     calculate_frequency_boundaries,
+    get_frequency_boundaries,
+    get_frequency_map,
     map_visibility_frequencies_to_image,
     select_frequency_boundaries,
 )
@@ -161,12 +165,16 @@ class TestCubePathsShareFrequencyMap(unittest.TestCase):
         )
         # add_visibility_grid / add_uv_sampling_grid read the "residual" group.
         img_xds.attrs["data_groups"]["residual"] = {}
-        cgk = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+        cgk = as_gridding_kernel(
+            create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+        )
 
         model_plane_values = np.array([1.0, 2.0, 3.0, 4.0])
         for channel, value in enumerate(model_plane_values):
             img_xds["SKY_MODEL"].values[:, channel] = value
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
         expected_model = np.broadcast_to(
             np.array([2.0, 4.0])[np.newaxis, np.newaxis, :],
             ms_xds["VISIBILITY_MODEL"].values[:, :, :, 0].shape,
@@ -178,12 +186,24 @@ class TestCubePathsShareFrequencyMap(unittest.TestCase):
         )
 
         ms_xds["VISIBILITY"].values[...] = 1.0 + 0.0j
-        add_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        add_visibility_grid_single_field(
+            ms_xds,
+            cgk,
+            img_xds,
+            frequency_map=get_frequency_map(img_xds, ms_xds),
+            n_frequency_planes=img_xds.sizes["frequency"],
+        )
         visibility_norm = img_xds["VISIBILITY_NORMALIZATION"].values[0, :, 0]
         np.testing.assert_array_equal(visibility_norm[[0, 2]], 0.0)
         self.assertTrue(np.all(visibility_norm[[1, 3]] > 0.0))
 
-        add_uv_sampling_grid_single_field(ms_xds, cgk, img_xds)
+        add_uv_sampling_grid_single_field(
+            ms_xds,
+            cgk,
+            img_xds,
+            frequency_map=get_frequency_map(img_xds, ms_xds),
+            n_frequency_planes=img_xds.sizes["frequency"],
+        )
         sampling_norm = img_xds["UV_SAMPLING_NORMALIZATION"].values[0, :, 0]
         np.testing.assert_array_equal(sampling_norm[[0, 2]], 0.0)
         self.assertTrue(np.all(sampling_norm[[1, 3]] > 0.0))
@@ -200,11 +220,15 @@ class TestCubePathsShareFrequencyMap(unittest.TestCase):
             sky_value=0.0 + 0.0j,
         )
         img_xds.attrs["data_groups"]["residual"] = {}
-        cgk = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+        cgk = as_gridding_kernel(
+            create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+        )
 
         for channel in range(3):
             img_xds["SKY_MODEL"].values[:, channel] = channel + 1.0
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
         for channel in range(3):
             np.testing.assert_allclose(
                 ms_xds["VISIBILITY_MODEL"].values[:, :, channel],
@@ -213,99 +237,55 @@ class TestCubePathsShareFrequencyMap(unittest.TestCase):
             )
 
         ms_xds["VISIBILITY"].values[...] = 1.0 + 0.0j
-        add_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        add_visibility_grid_single_field(
+            ms_xds,
+            cgk,
+            img_xds,
+            frequency_map=get_frequency_map(img_xds, ms_xds),
+            n_frequency_planes=img_xds.sizes["frequency"],
+        )
         self.assertTrue(
             np.all(img_xds["VISIBILITY_NORMALIZATION"].values[0, :, 0] > 0.0)
         )
-        add_uv_sampling_grid_single_field(ms_xds, cgk, img_xds)
+        add_uv_sampling_grid_single_field(
+            ms_xds,
+            cgk,
+            img_xds,
+            frequency_map=get_frequency_map(img_xds, ms_xds),
+            n_frequency_planes=img_xds.sizes["frequency"],
+        )
         self.assertTrue(
             np.all(img_xds["UV_SAMPLING_NORMALIZATION"].values[0, :, 0] > 0.0)
         )
 
 
 class TestPartitionedFrequencyMapping(unittest.TestCase):
-    """Task boundaries must retain the full image axis's mapping policy."""
+    """The intervals of the full image axis keep its mapping in every task."""
 
-    def test_reported_mvc_single_channel_task(self):
+    def test_single_channel_task_of_a_broad_image_axis(self):
         full = 4107516045.6904545 + np.arange(8) * 533950857.6451702
         observed = 4380616641.112875 + np.arange(13) * 8001126.285138
         with self.assertRaises(ValueError):
             map_visibility_frequencies_to_image(observed, full[1:2])
         np.testing.assert_array_equal(
             map_visibility_frequencies_to_image(
-                observed, full[1:2], full_image_frequencies=full
+                observed,
+                full[1:2],
+                frequency_boundaries=calculate_frequency_boundaries(full),
             ),
             np.zeros(13, dtype=np.int64),
         )
 
-    def test_partition_invariance_and_global_ties(self):
-        from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
-
-        for full in (
-            np.arange(8, dtype=float) * 10,
-            np.array([0.0, 2.0, 8.0, 10.0, 30.0, 60.0, 65.0, 100.0]),
-            np.array([100.0, 65.0, 60.0, 30.0, 10.0, 8.0, 2.0, 0.0]),
-        ):
-            sorted_axis = np.sort(full)
-            observed = np.concatenate(
-                (
-                    full,
-                    (sorted_axis[1:] + sorted_axis[:-1]) / 2,
-                    full + 1e-6,
-                    full - 1e-6,
-                )
-            )
-            expected = map_to_nearest_coordinate(observed, full)
-            for chunks in (1, 2, 4, 8):
-                actual = np.full(observed.size, -1)
-                for indices in np.array_split(np.arange(8), chunks):
-                    selected = np.isin(expected, indices)
-                    local = map_visibility_frequencies_to_image(
-                        observed[selected], full[indices], full_image_frequencies=full
-                    )
-                    actual[selected] = indices[local]
-                np.testing.assert_array_equal(actual, expected)
-
-    def test_wrong_task_and_outside_global_band_remain_errors(self):
-        with self.assertRaisesRegex(ValueError, "outside this task"):
-            map_visibility_frequencies_to_image(
-                [20.0], [10.0], full_image_frequencies=[0.0, 10.0, 20.0]
-            )
-        with self.assertRaisesRegex(ValueError, "half an image channel"):
-            map_visibility_frequencies_to_image(
-                [26.0], [20.0], full_image_frequencies=[0.0, 10.0, 20.0]
-            )
-
-    def test_invalid_full_axis_or_subset(self):
-        for full in ([], [[1.0, 2.0]], [np.nan], [np.inf]):
-            with self.assertRaisesRegex(ValueError, "Full image frequencies"):
+    def test_a_channel_of_another_task_is_refused(self):
+        boundaries = calculate_frequency_boundaries([0.0, 10.0, 20.0])
+        for observed, task in ((20.0, 10.0), (26.0, 20.0)):
+            with self.assertRaises(ValueError):
                 map_visibility_frequencies_to_image(
-                    [1.0], [1.0], full_image_frequencies=full
+                    [observed], [task], frequency_boundaries=boundaries
                 )
-        for local, full in (([1.0], [1.0, 1.0]), ([1.0, 1.0], [1.0, 2.0])):
-            with self.assertRaisesRegex(ValueError, "unique"):
-                map_visibility_frequencies_to_image(
-                    [1.0], local, full_image_frequencies=full
-                )
-        with self.assertRaisesRegex(ValueError, "subset"):
-            map_visibility_frequencies_to_image(
-                [1.0], [1.1], full_image_frequencies=[1.0, 2.0]
-            )
-
-    def test_true_single_channel_preserves_existing_behavior(self):
-        for observed in ([12.0], [9.0, 11.0]):
-            np.testing.assert_array_equal(
-                map_visibility_frequencies_to_image(observed, [10.0]),
-                map_visibility_frequencies_to_image(
-                    observed, [10.0], full_image_frequencies=[10.0]
-                ),
-            )
 
 
-@pytest.mark.parametrize("context_kind", ["legacy", "boundaries"])
-def test_single_plane_gridding_and_prediction_preserve_original_boundaries(
-    context_kind,
-):
+def test_single_plane_gridding_and_prediction_preserve_original_boundaries():
     """The context reaches PSF, visibility and prediction kernels after slicing."""
     full = np.array([1.0e9, 1.2e9, 1.4e9])
     ms, image, _ = build_datasets(
@@ -313,22 +293,232 @@ def test_single_plane_gridding_and_prediction_preserve_original_boundaries(
         image_frequencies=full,
         sky_value=2.0 + 0j,
     )
-    if context_kind == "legacy":
-        image.frequency.attrs["full_image_frequencies"] = full.tolist()
-    else:
+    image.frequency.attrs["frequency_boundaries"] = calculate_frequency_boundaries(full)
+    image = image.isel(frequency=slice(1, 2))
+    image.attrs["data_groups"]["residual"] = {}
+    cgk = as_gridding_kernel(create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT))
+    get_visibility_grid_single_field(
+        ms, cgk, image, frequency_map=get_frequency_map(image, ms)
+    )
+    np.testing.assert_allclose(ms.VISIBILITY_MODEL.values, 2.0, atol=1e-5)
+    ms.VISIBILITY.values[:] = 1.0
+    add_visibility_grid_single_field(
+        ms,
+        cgk,
+        image,
+        frequency_map=get_frequency_map(image, ms),
+        n_frequency_planes=image.sizes["frequency"],
+    )
+    assert np.all(image.VISIBILITY_NORMALIZATION.values > 0)
+    add_uv_sampling_grid_single_field(
+        ms,
+        cgk,
+        image,
+        frequency_map=get_frequency_map(image, ms),
+        n_frequency_planes=image.sizes["frequency"],
+    )
+    assert np.all(image.UV_SAMPLING_NORMALIZATION.values > 0)
+
+
+@pytest.mark.parametrize("context_kind", ["none", "boundaries", "observation"])
+def test_get_frequency_map_maps_with_the_image_and_observation_context(context_kind):
+    """get_frequency_map gives the map that the gridding functions made for a
+    cube: nearest channel, with the intervals of get_frequency_boundaries, from the
+    image or from the observation."""
+    full = np.array([1.0e9, 1.2e9, 1.4e9])
+    ms, image, _ = build_datasets(
+        visibility_frequencies=[1.15e9, 1.16e9, 1.17e9], image_frequencies=full
+    )
+    expected = [1, 1, 1]
+    if context_kind == "boundaries":
         image.frequency.attrs["frequency_boundaries"] = calculate_frequency_boundaries(
             full
         )
-    image = image.isel(frequency=slice(1, 2))
+    elif context_kind == "observation":
+        ms.frequency.attrs["image_frequency_boundaries"] = (
+            calculate_frequency_boundaries([1.2e9], [1.1e9, 1.3e9])
+        )
+    if context_kind != "none":
+        # Without its context the single plane would refuse these channels.
+        image = image.isel(frequency=slice(1, 2))
+        expected = [0, 0, 0]
+    frequency_map = get_frequency_map(image, ms)
+    assert frequency_map.dtype == np.int64
+    np.testing.assert_array_equal(frequency_map, expected)
+    np.testing.assert_array_equal(
+        frequency_map,
+        map_visibility_frequencies_to_image(
+            ms.frequency.values,
+            image.frequency.values,
+            frequency_boundaries=get_frequency_boundaries(image, ms),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "function, grid_name, normalization_name",
+    [
+        (add_visibility_grid_single_field, "VISIBILITY", "VISIBILITY_NORMALIZATION"),
+        (
+            add_uv_sampling_grid_single_field,
+            "UV_SAMPLING",
+            "UV_SAMPLING_NORMALIZATION",
+        ),
+    ],
+)
+def test_an_all_zero_map_collapses_the_channels_onto_one_plane(
+    function, grid_name, normalization_name
+):
+    """An all-zero map with one plane grids every channel onto that plane: the
+    sum of the planes that the cube's map gives the channels, to rounding."""
+    visibility_frequencies = np.array([1.0e9, 1.05e9, 1.1e9])
+    cgk = as_gridding_kernel(create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT))
+    images = {}
+    for name, image_frequencies in (
+        ("cube", visibility_frequencies),
+        ("collapsed", [1.05e9]),
+    ):
+        ms, image, _ = build_datasets(
+            visibility_frequencies=visibility_frequencies,
+            image_frequencies=image_frequencies,
+        )
+        shape = ms["VISIBILITY"].shape
+        ms["VISIBILITY"].values[...] = np.random.default_rng(3).standard_normal(shape)
+        image.attrs["data_groups"]["residual"] = {}
+        if name == "cube":
+            planes = {"frequency_map": get_frequency_map(image, ms)}
+            planes["n_frequency_planes"] = 3
+        else:
+            planes = {"frequency_map": np.zeros(3, np.int64), "n_frequency_planes": 1}
+        function(ms, cgk, image, **planes)
+        images[name] = image
+    cube, collapsed = images["cube"], images["collapsed"]
+    assert collapsed[grid_name].sizes["frequency"] == 1
+    summed = cube[grid_name].values.sum(axis=1, keepdims=True)
+    np.testing.assert_allclose(
+        collapsed[grid_name].values,
+        summed,
+        rtol=1e-12,
+        atol=1e-12 * np.abs(summed).max(),
+    )
+    np.testing.assert_allclose(
+        collapsed[normalization_name].values,
+        cube[normalization_name].values.sum(axis=1, keepdims=True),
+        rtol=1e-12,
+    )
+
+
+GRIDDER_FUNCTIONS = pytest.mark.parametrize(
+    "function",
+    [
+        add_visibility_grid_single_field,
+        add_uv_sampling_grid_single_field,
+        get_visibility_grid_single_field,
+    ],
+)
+GRIDDER_NAMES = pytest.mark.parametrize(
+    "gridder", ["anti_alias", "direct_fourier_transform"]
+)
+
+
+def _three_channel_datasets(gridder):
+    """A measurement set, an image of the same three channels with the model that
+    ``gridder`` degrids, and the ``gcf_xds``."""
+    ms, image, _ = build_datasets(n_l=20, n_m=20, n_baseline=4, n_chan=3)
+    rng = np.random.default_rng(3)
+    shape = ms["VISIBILITY"].shape
+    ms["VISIBILITY"].values[...] = rng.standard_normal(shape)
+    image = image.assign_coords(time=[0.0], polarization=["XX", "YY"])
+    if gridder == "anti_alias":
+        shape = image["SKY_MODEL"].shape
+        image["SKY_MODEL"].values[...] = rng.standard_normal(shape)
+    else:
+        image["SKY_MODEL"] = (
+            ("time", "frequency", "polarization", "l", "m"),
+            rng.standard_normal((1, 3, 2, 20, 20)),
+        )
+        image.attrs["data_groups"]["model"] = {"sky": "SKY_MODEL"}
     image.attrs["data_groups"]["residual"] = {}
-    cgk = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
-    get_visibility_grid_single_field(ms, cgk, image)
-    np.testing.assert_allclose(ms.VISIBILITY_MODEL.values, 2.0, atol=1e-5)
-    ms.VISIBILITY.values[:] = 1.0
-    add_visibility_grid_single_field(ms, cgk, image)
-    assert np.all(image.VISIBILITY_NORMALIZATION.values > 0)
-    add_uv_sampling_grid_single_field(ms, cgk, image)
-    assert np.all(image.UV_SAMPLING_NORMALIZATION.values > 0)
+    kernel = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+    return ms, image, as_gridding_kernel(kernel)
+
+
+def _call(function, gridder, ms, gcf_xds, image, frequency_map, n_frequency_planes=3):
+    planes = (
+        {}
+        if function is get_visibility_grid_single_field
+        else {"n_frequency_planes": n_frequency_planes}
+    )
+    function(ms, gcf_xds, image, gridder=gridder, frequency_map=frequency_map, **planes)
+
+
+@pytest.mark.parametrize(
+    "frequency_map, message",
+    [
+        ([0.5, 0, 0], "integer dtype"),
+        ([0.0, 1.0, 2.0], "integer dtype"),
+        ([np.nan, 1, 2], "integer dtype"),
+        ([True, False, True], "integer dtype"),
+        ([0, 1], "each of the 3 visibility channels"),
+        ([[0, 1, 2]], "each of the 3 visibility channels"),
+        ([0, 1, 3], "each of the 3 visibility channels"),
+        ([-1, 1, 2], "each of the 3 visibility channels"),
+        (np.array([0, 1, 2**63], np.uint64), "each of the 3 visibility channels"),
+    ],
+)
+@GRIDDER_FUNCTIONS
+@GRIDDER_NAMES
+def test_an_invalid_map_is_refused_before_anything_is_added(
+    gridder, function, frequency_map, message
+):
+    """A map without an integer plane of the grid for every channel leaves the
+    image and the measurement set as they were."""
+    ms, image, gcf_xds = _three_channel_datasets(gridder)
+    ms_before, image_before = ms.copy(deep=True), image.copy(deep=True)
+    with pytest.raises(ValueError, match=message):
+        _call(function, gridder, ms, gcf_xds, image, frequency_map)
+    xr.testing.assert_identical(ms, ms_before)
+    xr.testing.assert_identical(image, image_before)
+
+
+@GRIDDER_NAMES
+def test_a_map_is_checked_against_the_planes_of_an_existing_grid(gridder):
+    ms, image, gcf_xds = _three_channel_datasets(gridder)
+    image = image.isel(frequency=slice(0, 1))
+    function = add_visibility_grid_single_field
+    _call(function, gridder, ms, gcf_xds, image, np.zeros(3, np.int64), 1)
+    before = image.copy(deep=True)
+    with pytest.raises(ValueError, match=r"plane of the grid \(0 to 0\)"):
+        _call(function, gridder, ms, gcf_xds, image, [0, 1, 2], 1)
+    with pytest.raises(ValueError, match="img_xds holds .* needs"):
+        _call(function, gridder, ms, gcf_xds, image, [0, 1, 2], 3)
+    xr.testing.assert_identical(image, before)
+
+
+@GRIDDER_FUNCTIONS
+@GRIDDER_NAMES
+def test_every_integer_map_gives_the_results_of_an_int64_map(gridder, function):
+    """int32, uint64, a list and a strided array: the same bits as int64."""
+
+    def results(frequency_map):
+        ms, image, gcf_xds = _three_channel_datasets(gridder)
+        _call(function, gridder, ms, gcf_xds, image, frequency_map)
+        if function is get_visibility_grid_single_field:
+            return {"VISIBILITY_MODEL": ms["VISIBILITY_MODEL"].values}
+        return {name: image[name].values for name in image if name != "SKY_MODEL"}
+
+    expected = results(np.array([2, 0, 1], np.int64))
+    assert all(values.any() for values in expected.values())
+    for frequency_map in (
+        np.array([2, 0, 1], np.int32),
+        np.array([2, 0, 1], np.uint64),
+        [2, 0, 1],
+        np.array([2, 9, 0, 9, 1], np.int64)[::2],
+    ):
+        actual = results(frequency_map)
+        assert actual.keys() == expected.keys()
+        for name, values in expected.items():
+            assert actual[name].tobytes() == values.tobytes(), name
 
 
 if __name__ == "__main__":
@@ -514,7 +704,6 @@ def test_finished_image_metadata_cleanup_preserves_input_and_array_buffers():
     }
     image.frequency.attrs = {
         **scientific_attrs,
-        "full_image_frequencies": [1e9, 1.2e9],
         "frequency_boundaries": {"1000000000.0": [0.9e9, 1.1e9]},
         "image_frequency_boundaries": {},
         "observation_frequency_boundaries": {},

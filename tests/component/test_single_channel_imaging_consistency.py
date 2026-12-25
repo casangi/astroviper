@@ -22,14 +22,13 @@ is above 0.2; the Stokes planes I, Q, U and V in double precision; one thread;
 the continuum in MFS with one Taylor term at the channel frequency.
 
 The true model is known, so one residual update with it measures the error of
-the residual update alone: for the one model update of each run, the model
-update of both imagers (``model_update_cube_single_field``, which the
-continuum's Hogbom model update calls as well) leaves the true model, the
+the residual update alone: for the one model update of each run, the
+deconvolution of both imagers (``deconvolve``) leaves the true model, the
 truth times the exact primary beam (:func:`oracle_model_update`), and the
 residual written is the residual of the true model.
 
 * ``test_direct_fourier_transform_truth``: with the exact direct Fourier
-  transform (``gridding_kernel_params={"type": "dft"}``, w term included)
+  transform (``gridder="direct_fourier_transform"``, w term included)
   there is neither a kernel nor a w error. The imaging weights the PSF is made
   of, the PSF, the clean mask, the dirty image and the fitted beam of the two
   imagers agree to ``PRODUCT_RTOL`` of their peaks (measured on Linux x86-64:
@@ -150,12 +149,24 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
-from astroviper.processing_functions.imaging import model_update
-from astroviper.processing_functions.imaging.gridders import (
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    symmetric_beam_response,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import (
     direct_fourier_transform_cpp,
 )
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
+)
+from astroviper.processing_functions.imaging.model_update import (
+    deconvolve as deconvolve_module,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_DIVERGENCE,
@@ -168,13 +179,9 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     THRESHOLD_TOLERANCE,
 )
-from astroviper.processing_functions.simulation.antenna_beams import (
-    pack_beam_models,
-    symmetric_beam_response,
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
 
 STOKES = ["I", "Q", "U", "V"]
 LAYOUT = "aca.cycle8"
@@ -234,17 +241,17 @@ KEEP = [
 ]
 # the far region: the mask beyond 3 fitted major axes of every source
 FAR_RADIUS_BEAMS = 3.0
-DFT = {"type": "dft"}
+DFT = "direct_fourier_transform"
 # the NumPy direct Fourier transform is evaluated at the source pixels and at
 # this many seeded others
 REFERENCE_PIXELS = 58
 REFERENCE_SEED = 20261026
 # Tolerances, with the values measured on Linux x86-64 (GCC 15.2, NumPy 2.5,
-# FFTW through pyfftw).
+# fft_backend="pyfftw").
 # The two imagers' products, relative to their peaks: the same bit for bit.
 PRODUCT_RTOL = 1e-12
-# The continuum's primary beam (a 1e4 point table of the Airy disk) against the
-# cube's, absolute: 8.8e-9.
+# The continuum's primary beam against the cube's, absolute. Both take the Airy
+# disk from a table of step AIRY_TABLE_STEP.
 CONTINUUM_PRIMARY_BEAM_ATOL = 1e-7
 # The cube's primary beam (a radial table, AIRY_TABLE_STEP) at the sources
 # against the simulator's, absolute: 2.3e-10.
@@ -367,7 +374,7 @@ DIVERGENCE_GROWTH = 10.0
 
 def primary_beam_power(l, m):
     """Primary beam power at ``l, m``, as the simulator and the cube compute it."""
-    (model,) = pack_beam_models([airy_disk_model(TELESCOPE)])
+    (model,) = pack_beam_models([airy_disk_model(TELESCOPE)], FREQUENCY)
     return np.asarray(
         symmetric_beam_response(
             model, np.asarray(l), np.asarray(m), FREQUENCY, ipower=2
@@ -378,6 +385,11 @@ def primary_beam_power(l, m):
 
 def build_sky():
     """The sources on their pixel centres: components for the simulator and the truth.
+
+    The truth is the image of the direct Fourier transform: a source of the flux
+    density S has S times ``n = sqrt(1 - l**2 - m**2)`` in its pixel, and Q and U
+    refer to north at the phase centre, carried to the source along the great
+    circle. The components have S, and Q and U relative to north at the source.
 
     Returns a dict with the simulator components, the pixels ``[n_source, 2]``,
     the Stokes fluxes ``[n_source, 4]`` (I, Q, U, V), the primary beam at the
@@ -401,8 +413,14 @@ def build_sky():
     lm = np.stack([grid.l.values[pixels[:, 0]], grid.m.values[pixels[:, 1]]], axis=-1)
     ra_dec = inverse_sin_project(PHASE_CENTER, lm)
     primary_beam = primary_beam_power(lm[:, 0], lm[:, 1])
+    # north at the source is turned by d_ra sin(dec), to the third order of the offset
+    mean_dec = (ra_dec[:, 1] + PHASE_CENTER[1]) / 2
+    turn = (ra_dec[:, 0] - PHASE_CENTER[0]) * np.sin(mean_dec)
+    linear = (stokes[:, 1] + 1j * stokes[:, 2]) * np.exp(2j * turn)
+    flux_density = np.stack([stokes[:, 0], linear.real, linear.imag, stokes[:, 3]], -1)
+    flux_density /= np.sqrt(1.0 - np.sum(lm**2, axis=-1, keepdims=True))
     components = []
-    for s, (i, q, u, v) in enumerate(stokes):
+    for s, (i, q, u, v) in enumerate(flux_density):
         # linear feeds: XX = I + Q, XY = U + iV, YX = U - iV, YY = I - Q
         flux = np.array([[i + q, u + 1j * v, u - 1j * v, i - q]])
         components.append(
@@ -451,24 +469,21 @@ def simulate(work_dir, sky, w_term):
 
 
 def oracle_model_update(true_model, captured):
-    """A ``model_update_cube_single_field`` that leaves the true model.
+    """A ``deconvolve`` that leaves the true model.
 
-    It runs the model update (which makes the clean mask), records the residual
-    the first model update starts from (the dirty image), the PSF, the primary
-    beam and the mask, and counts the model updates; then it replaces the model
-    by ``true_model`` (Stokes, l, m), or with ``true_model`` None keeps the
-    model the update made.
+    It runs the deconvolution, records the residual the first model update
+    starts from (the dirty image), the PSF and the mask, and counts the model
+    updates; then it replaces the values of the model by ``true_model``
+    (Stokes, l, m), or with ``true_model`` None keeps the model the update made.
     """
-    real = model_update.model_update_cube_single_field
+    real = deconvolve_module.deconvolve
 
-    def model_update_with_the_true_model(
-        img_xds, deconvolver, deconvolve_params, model_exists, **kwargs
-    ):
+    def deconvolve_to_the_true_model(img_xds, *args, **kwargs):
         group_in = kwargs.get("image_data_group_in_name", "residual")
         group_out = kwargs.get("image_data_group_out_name", "model")
         dirty = img_xds[img_xds.attrs["data_groups"][group_in]["sky"]].values
         dirty = dirty[0, 0].astype(np.float64)
-        result = real(img_xds, deconvolver, deconvolve_params, model_exists, **kwargs)
+        result = real(img_xds, *args, **kwargs)
         roles = img_xds.attrs["data_groups"][group_in]
         labels = [str(label) for label in img_xds.polarization.values]
         assert labels == STOKES, labels
@@ -480,7 +495,6 @@ def oracle_model_update(true_model, captured):
             captured.update(
                 dirty=dirty,
                 point_spread_function=plane("point_spread_function"),
-                primary_beam=np.nan_to_num(plane("primary_beam")),
                 mask=plane("mask", bool),
             )
         captured["n_model_updates"] = captured.get("n_model_updates", 0) + 1
@@ -489,12 +503,10 @@ def oracle_model_update(true_model, captured):
         model_name = img_xds.attrs["data_groups"][group_out]["sky"]
         model = img_xds[model_name]
         assert model.dims == ("time", "frequency", "polarization", "l", "m"), model.dims
-        data = np.empty(model.shape, dtype=model.dtype)
-        data[...] = true_model
-        img_xds[model_name] = model.copy(data=data)
+        model.values[...] = true_model
         return result
 
-    return model_update_with_the_true_model
+    return deconvolve_to_the_true_model
 
 
 def psf_weights_spy(captured):
@@ -556,7 +568,9 @@ def image(
         "processing_function_threads": 1,
         "n_mapping_parallelism": {"frequency": 1},
         "restore": deconvolve,
-        "gridding_kernel_params": dict(gridding_kernel_params),
+        "gridding_kernel_params": (
+            None if gridding_kernel_params is None else dict(gridding_kernel_params)
+        ),
         "overwrite": True,
     }
     if imager == "cube":
@@ -597,8 +611,8 @@ def image(
     with (
         dask.config.set(scheduler="synchronous"),
         mock.patch.object(
-            model_update,
-            "model_update_cube_single_field",
+            deconvolve_module,
+            "deconvolve",
             oracle_model_update(None if deconvolve else sky["true_model"], captured),
         ),
         mock.patch.object(
@@ -646,13 +660,13 @@ def image(
         ),
         stop_code={
             STOKES[key.pol]: int(fields["stop_code"].imaging)
-            for key, fields in final.data.items()
+            for key, fields in final.items()
         },
         iterations={
             STOKES[key.pol]: np.atleast_1d(fields["iter_done"])[
                 :n_model_updates
             ].tolist()
-            for key, fields in result["deconvolution"].data.items()
+            for key, fields in result["deconvolution"].items()
         },
     )
     return captured
@@ -808,11 +822,13 @@ def deconvolution_errors(run, sky, threshold):
     return out
 
 
-def run_pair(work_dir, field, w_term, gridding_kernel_params, tag):
+def run_pair(work_dir, field, w_term, gridding_kernel_params, tag, **overrides):
     """The cube and the continuum run of one store and kernel, and the far region."""
     store, sky = field["stores"][w_term], field["sky"]
     runs = {
-        imager: image(work_dir, store, imager, sky, gridding_kernel_params, tag)
+        imager: image(
+            work_dir, store, imager, sky, gridding_kernel_params, tag, **overrides
+        )
         for imager in ("cube", "continuum")
     }
     cube = runs["cube"]
@@ -832,9 +848,10 @@ def assert_same_products(cube, continuum, sky):
     at_sources = cube["written_primary_beam"][0][pixels]
     difference = np.abs(at_sources - sky["primary_beam"]).max()
     assert difference <= CUBE_PRIMARY_BEAM_ATOL, difference
-    for name in ("primary_beam", "written_primary_beam"):
-        difference = np.abs(continuum[name] - cube[name]).max()
-        assert difference <= CONTINUUM_PRIMARY_BEAM_ATOL, (name, difference)
+    difference = np.abs(
+        continuum["written_primary_beam"] - cube["written_primary_beam"]
+    ).max()
+    assert difference <= CONTINUUM_PRIMARY_BEAM_ATOL, difference
     # both write the true model unchanged (measured on macOS arm64)
     for run in (cube, continuum):
         difference = np.abs(run["model"] - sky["true_model"]).max()
@@ -854,7 +871,7 @@ def field(tmp_path_factory):
 def dft_pair(request, field, tmp_path_factory):
     """Both imagers with the direct Fourier transform on one store, for both tests."""
     work_dir = str(tmp_path_factory.mktemp("dft"))
-    runs, far = run_pair(work_dir, field, request.param, DFT, "dft")
+    runs, far = run_pair(work_dir, field, request.param, None, "dft", gridder=DFT)
     return {"w_term": request.param, "runs": runs, "far": far}
 
 
@@ -967,7 +984,7 @@ def test_hogbom_divergence_stop(tmp_path, field):
             DEFAULT_GRIDDING_KERNEL_PARAMS,
             f"divergence_{name}",
             controls={**DIVERGENCE_CONTROLS, **change},
-        )["record"].data
+        )["record"]
         for name, change in (
             ("on", {}),
             ("off", {"max_iter_divergence": -1, "max_cycles": 1}),

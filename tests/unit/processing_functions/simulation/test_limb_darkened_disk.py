@@ -6,6 +6,7 @@ from scipy.integrate import quad
 from scipy.special import j0, j1
 
 from astroviper.processing_functions.simulation import (
+    elliptical_gaussian_uv_response,
     limb_darkened_disk_image,
     limb_darkened_disk_uv_response,
     simulate_processing_set,
@@ -13,7 +14,9 @@ from astroviper.processing_functions.simulation import (
 from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
     cpp_kernel_available,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 DIAMETER = 1e-3  # radians
@@ -50,6 +53,9 @@ def test_uv_response_special_cases():
     np.testing.assert_allclose(
         limb_darkened_disk_uv_response(*args, -2.0), j0(x), atol=1e-14
     )
+    # no response on a baseline so long that a power of x is too large for a number
+    far = limb_darkened_disk_uv_response(1e20, 0.0, 2 * DIAMETER, DIAMETER, 0.0, w=2e5)
+    assert abs(far) < 1e-14
     # unit response at the origin, for a zero-diameter disk, and the small-x series joins smoothly
     assert limb_darkened_disk_uv_response(0.0, 0.0, DIAMETER, DIAMETER, 0.3, 1.0) == 1.0
     assert limb_darkened_disk_uv_response(1e5, 3e4, 0.0, 0.0, 0.3, 1.0) == 1.0
@@ -67,6 +73,37 @@ def test_uv_response_special_cases():
         limb_darkened_disk_uv_response(u, v, DIAMETER, DIAMETER, 0.0, -2.5)
     with pytest.raises(ValueError):
         limb_darkened_disk_uv_response(u, v, -DIAMETER, DIAMETER, 0.0, 0.0)
+
+
+def test_edge_on_disk_with_the_w_term():
+    """``minor = 0``: a line with the brightness ``(2 / pi) sqrt(1 - x^2)`` along the major axis."""
+    radius, pa, n = 0.02, 0.4, 1500
+    k = np.array([0.0, 40.0, 200.0]) / radius
+    w = np.array([50.0, -3.0, 0.2]) / (np.pi * radius**2)
+    angle = np.pi * np.arange(1, n) / n  # Gauss-Chebyshev rule of the second kind
+    x, weight = radius * np.cos(angle), 2.0 / n * np.sin(angle) ** 2
+    phase = 2.0 * np.pi * np.outer(k, x) - np.pi * np.outer(w, x**2)
+    # the component of the baseline along the minor axis, 90 wavelengths, has no effect
+    u, v = k * np.sin(pa) + 90 * np.cos(pa), k * np.cos(pa) - 90 * np.sin(pa)
+    np.testing.assert_allclose(
+        limb_darkened_disk_uv_response(u, v, 2 * radius, 0.0, pa, w=w),
+        np.exp(1j * phase) @ weight,
+        rtol=0,
+        atol=1e-12,
+    )
+
+
+def test_blurred_point_is_a_gaussian():
+    u, v, w = np.array([[0.0, 50.0, -90.0], [0.0, 20.0, 10.0], [900.0, 0.0, -2000.0]])
+    fwhm = 0.01
+    np.testing.assert_allclose(
+        limb_darkened_disk_uv_response(u, v, 0.0, 0.0, 0.0, w=w, fwhm=fwhm),
+        elliptical_gaussian_uv_response(u, v, fwhm, fwhm, 0.0, w=w),
+        rtol=0,
+        atol=1e-14,
+    )
+    with pytest.raises(ValueError, match="major"):
+        limb_darkened_disk_uv_response(u, v, 0.0, fwhm, 0.0, w=w)
 
 
 @pytest.mark.parametrize("alpha", [0.0, 1.5, -0.5])

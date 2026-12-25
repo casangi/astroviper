@@ -384,8 +384,8 @@ def test_shared_basis_cannot_change_between_stages():
 
 
 def test_later_plane_hessian_failure_precedes_every_clean_update():
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        model_update_mtmfs_single_field,
+    from astroviper.processing_functions.imaging.model_update.model_update import (
+        model_update_continuum_single_field,
     )
 
     first = make_runaway_taylor_image()
@@ -394,7 +394,7 @@ def test_later_plane_hessian_failure_precedes_every_clean_update():
     image = xr.concat([first, second], dim="time")
     snapshot = image.copy(deep=True)
     with pytest.raises(ValueError, match="Taylor-Hessian preflight.*time=1"):
-        model_update_mtmfs_single_field(
+        model_update_continuum_single_field(
             image,
             "mtmfs",
             {"max_iter": 1, "gain": 0.1, "threshold": 0.0, "scales": [0.0]},
@@ -404,7 +404,7 @@ def test_later_plane_hessian_failure_precedes_every_clean_update():
 
 
 def test_frequency_lookup_uses_nearest_channels_without_changing_coordinates():
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         selected_frequency_mask,
     )
 

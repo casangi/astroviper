@@ -33,6 +33,8 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
     from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
 
     from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+        IMAGING_DATA_GROUP_ROLES,
+        check_data_groups_agree,
         check_input_metadata,
         check_selected_fields,
         check_selected_samples,
@@ -50,6 +52,7 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
         config.get("instrument_polarization_basis", "linear"),
     )
     group_name = config.get("processing_set_data_group_name", "corrected")
+    data_groups = {}
     fields = set()
     spectral_windows = set()
     samples = []
@@ -68,6 +71,7 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
             output_channels.extend(image_channels[indices].tolist())
         if not indices.size:
             continue
+        data_groups[ms_name] = source.attrs["data_groups"][group_name]
         correlation_selection(source.polarization.values, correlation_coords, ms_name)
         partition_info = (
             child.xr_ms.get_partition_info(data_group_name=group_name)
@@ -90,9 +94,13 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
         )
 
     # --- Selection contract ---
-    # Missing coordinates and mixed fields are known without inspecting flags.
+    # Missing coordinates, mixed fields and data groups that name different
+    # variables are known without inspecting flags.
     check_selected_fields(fields, mode=mode)
     check_selected_samples(samples)
+    check_data_groups_agree(
+        data_groups, IMAGING_DATA_GROUP_ROLES, group_name=group_name
+    )
     context = {
         "field": sorted(fields),
         "spectral_window": sorted(spectral_windows),

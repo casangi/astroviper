@@ -30,7 +30,11 @@ from astroviper.processing_functions.imaging.utils.imaging_parameter_heuristics 
 )
 from astroviper.utils.param_docs import shares_param_docs
 
-_PARAM_CONFIG_DIR = os.path.dirname(__file__)
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 PSF_FITTING_METHOD = "astroviper"
 IMAGE_DATA_VARIABLES_KEEP = [
@@ -76,6 +80,7 @@ def image_cube_single_field_delphi(
     compute_backend: str = "dask",
     mpi_cluster_setup: dict[str, Any] | None = None,
     processing_function_threads: int = 1,
+    fft_backend: str = "scipy",
     *,
     kernels: str | dict | None = None,
     input_checked=False,
@@ -191,7 +196,23 @@ def image_cube_single_field_delphi(
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.image_cube_single_field`).
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -234,9 +255,12 @@ def image_cube_single_field_delphi(
         (``frequency_refit``, ``minor_axis_estimate``, ``cell_size_refit``,
         ``image_size_refit`` and the Stokes I ``beam_fit_params_refit``) and
         the derived geometry}, "provenance": {"astroviper": version,
-        "delphi_inputs": {the arguments of this call}}}``. Otherwise the result
+        "delphi_inputs": {the arguments of this call, with
+        processing_function_threads as resolved}}}``. Otherwise the result
         of :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.image_cube_single_field`
-        with the parameters added under ``"parameters"``.
+        with the parameters added under ``"parameters"``;
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
+        makes its report (the run makes none).
 
     Raises
     ------
@@ -247,12 +271,21 @@ def image_cube_single_field_delphi(
         robust when ``robust`` is ``None``), correlations the imager cannot
         image, or refits of the PSF that give no plausible minor axis.
     """
+    from astroviper.utils.data_partitioning import (
+        processing_function_threads_resolved,
+        resolve_processing_function_threads,
+    )
+
+    processing_function_threads = resolve_processing_function_threads(
+        processing_function_threads, compute_backend
+    )
+
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
             check_driver_workflow,
         )
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
         from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
@@ -344,6 +377,7 @@ def image_cube_single_field_delphi(
         "primary_beam_params": primary_beam_params,
         "psf_fitting_method": PSF_FITTING_METHOD,
         "processing_function_threads": processing_function_threads,
+        "fft_backend": fft_backend,
         "compute_backend": compute_backend,
         "kernels": kernels,
     }
@@ -358,14 +392,16 @@ def image_cube_single_field_delphi(
             if k != "teardown_force_exit_seconds"
         }
     )
-    point_spread_function_xds = point_spread_function_cube_single_field(
-        ps_store,
-        image_params,
-        imaging_weights_params,
-        n_mapping_parallelism=n_mapping_parallelism,
-        mpi_cluster_setup=mpi_cluster_setup_before_last,
-        **point_spread_function_arguments,
-    )
+    # The applications it calls take the count resolved above.
+    with processing_function_threads_resolved(processing_function_threads):
+        point_spread_function_xds = point_spread_function_cube_single_field(
+            ps_store,
+            image_params,
+            imaging_weights_params,
+            n_mapping_parallelism=n_mapping_parallelism,
+            mpi_cluster_setup=mpi_cluster_setup_before_last,
+            **point_spread_function_arguments,
+        )
 
     # The pass samples the minor axis with 2 to 3 pixels, too few for a
     # reliable fit: the PSF of its highest channel is fitted again at 5 and
@@ -379,23 +415,24 @@ def image_cube_single_field_delphi(
     refits = []
     for index, refit_cell in enumerate(refit_cell_sizes):
         last_compute = calculate_parameters_only and index == len(refit_cell_sizes) - 1
-        refits.append(
-            point_spread_function_cube_single_field(
-                ps_store,
-                {
-                    **image_params,
-                    "image_size": [refit_image_sizes[index]] * 2,
-                    "cell_size": np.array([-refit_cell, refit_cell]),
-                    "frequency_coords": np.array([refit_frequency]),
-                },
-                imaging_weights_params,
-                n_mapping_parallelism={"frequency": 1},
-                mpi_cluster_setup=mpi_cluster_setup
-                if last_compute
-                else mpi_cluster_setup_before_last,
-                **point_spread_function_arguments,
+        with processing_function_threads_resolved(processing_function_threads):
+            refits.append(
+                point_spread_function_cube_single_field(
+                    ps_store,
+                    {
+                        **image_params,
+                        "image_size": [refit_image_sizes[index]] * 2,
+                        "cell_size": np.array([-refit_cell, refit_cell]),
+                        "frequency_coords": np.array([refit_frequency]),
+                    },
+                    imaging_weights_params,
+                    n_mapping_parallelism={"frequency": 1},
+                    mpi_cluster_setup=mpi_cluster_setup
+                    if last_compute
+                    else mpi_cluster_setup_before_last,
+                    **point_spread_function_arguments,
+                )
             )
-        )
     beam_fit_params_refit = [
         refit["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].sel(polarization="I").values[0]
         for refit in refits
@@ -449,6 +486,7 @@ def image_cube_single_field_delphi(
         image_data_variables_keep=IMAGE_DATA_VARIABLES_KEEP,
         processing_set_data_group_name=processing_set_data_group_name,
         processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
         n_mapping_parallelism=n_mapping_parallelism,
         overwrite=overwrite,
         restore=True,
@@ -497,7 +535,8 @@ def image_cube_single_field_delphi(
     if calculate_parameters_only:
         return parameters
 
-    result = image_cube_single_field(parameters_file=parameters_file)
+    with processing_function_threads_resolved(processing_function_threads):
+        result = image_cube_single_field(parameters_file=parameters_file)
     result["parameters"] = parameters
     return result
 

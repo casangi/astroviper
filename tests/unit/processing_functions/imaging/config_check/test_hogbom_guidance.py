@@ -13,12 +13,12 @@ from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
     check_model_update,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    model_update_mtmfs_single_field,
+from astroviper.processing_functions.imaging.model_update.model_update import (
+    model_update_continuum_single_field,
 )
 from tests.utils.continuum_images import make_runaway_taylor_image
 
-GUIDANCE = "Use deconvolver='mtmfs' for 2 to 4 Taylor terms"
+GUIDANCE = "Use deconvolver='mtmfs' for [234] Taylor terms"
 
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
@@ -72,5 +72,5 @@ def test_direct_hogbom_product_errors_also_explain_mtmfs(checked):
     image = make_runaway_taylor_image()
     before = image.copy(deep=True)
     with pytest.raises(ValueError, match=GUIDANCE):
-        model_update_mtmfs_single_field(image, "hogbom", {}, input_checked=checked)
+        model_update_continuum_single_field(image, "hogbom", {}, input_checked=checked)
     xr.testing.assert_identical(image, before)

@@ -35,6 +35,8 @@
 
 #include <cstdint>
 
+#include "sample_view.hpp"
+
 // The instruction set of the fast modules (fast/common/isa.hpp), declared
 // here without its values: the AVX2 unit includes this header and must not
 // include isa.hpp, whose inline functions would be weak symbols there. The
@@ -91,21 +93,21 @@ enum class Reason { none, args, overlap, empty, range, values, resources };
 // One call, as the reference binding sees it after its checks
 // (python/bindings.cpp): C-contiguous arrays with the reference's shapes,
 // maps within their image axes and direction cosines in front of the
-// horizon. The inputs are aligned; image and normalization may be at any
-// address (their values are read and written as bytes), and none of the
+// horizon. The samples (vis and weight) are read through their views; the
+// other inputs are aligned; image and normalization may be at any address (their values are read and written as bytes), and none of the
 // arrays may change during the call.
 struct Call {
     Entry entry;
     Element image_type;  // float32 or float64 for the uv sampling
     void* image;          // (m_time, m_chan, m_pol, n_l, n_m) of image_type
     void* normalization;  // (m_time, m_chan, m_pol) float64
-    const double* vis;    // (n_time, n_baseline, n_vis_chan, n_pol) complex128 as (re, im); null for the uv sampling
+    astroviper::ComplexSamples vis;  // (n_time, n_baseline, n_vis_chan, n_pol); empty for the uv sampling
     const double* uvw;    // (n_time, n_baseline, 3)
     const double* frequency;
     const i64* frequency_map;
     const i64* time_map;
     const i64* pol_map;
-    const double* weight;  // (n_time, n_baseline, n_vis_chan, n_pol)
+    astroviper::RealSamples weight;  // (n_time, n_baseline, n_vis_chan, n_pol)
     const double* l;
     const double* m;
     i64 m_time, m_chan, m_pol, n_l, n_m;

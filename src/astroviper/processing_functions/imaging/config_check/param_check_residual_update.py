@@ -2,17 +2,22 @@
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.config_check.common import (
     imaging_weighting_scope,
+    makes_channel_images,
     require_boolean,
-    require_finite_real,
     require_mapping,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_briggs_robust,
     check_taylor_count,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.value_checks import require_finite_real
+
+# The data group roles whose variables the cube and continuum imagers load.
+IMAGING_DATA_GROUP_ROLES = ("correlated_data", "weight", "flag", "uvw")
 
 # ========================================================================
 # Configuration checks
@@ -43,54 +48,65 @@ def check_residual_update(config, *, mode, require_complete=False):
     ValueError
         If frequencies, continuum mode, or weighting scope are invalid.
     NotImplementedError
-        If multifield imaging is requested.
+        If mosaic imaging is requested.
     """
     # ========================================================================
     # 1. Supported execution choices
     # ========================================================================
 
     # --- Supported imaging mode ---
-    # Reject multifield requests until their residual-update path is implemented.
+    # Reject mosaic requests until their residual-update path is implemented.
     mode.require_supported()
     require_mapping("config", config)
 
     # --- FFT implementation ---
     # Fail before allocating grids if the requested transform is unavailable.
     if "fft_backend" in config:
-        from astroviper.processing_functions.imaging.config_check._common import (
-            check_fft_backend,
-        )
-
-        check_fft_backend(config["fft_backend"])
+        fft.check_fft_backend(config["fft_backend"])
 
     # --- Kernel implementations ---
     # Fail before any data is read if a selected implementation is not built
     # or cannot run here; None selects the reference kernels and imports nothing.
     if config.get("kernels") is not None:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 
         check_kernels(config["kernels"])
 
     # --- Implemented gridder ---
-    # The single-field nodes implement anti-alias gridding only; no fallback.
-    if "gridder" in config and config["gridder"] != "anti_alias":
-        raise ValueError("Single-field imaging supports only gridder='anti_alias'.")
+    # The single-field nodes implement the gridders of the registry; no fallback.
+    if "gridder" in config:
+        from astroviper.processing_functions.imaging.config_check.gridding import (
+            check_gridder,
+        )
+
+        check_gridder(config["gridder"])
 
     # --- MVC model-update approximation ---
     # Each approximation needs its own static products; reject unknown names
     # before creating them rather than silently changing the selected model.
-    if "mvc_model_update_approximation" in config:
-        approximation = config["mvc_model_update_approximation"]
-        if not isinstance(approximation, str) or approximation not in (
-            "channel_psf",
-            "local_beam_moments",
-        ):
+    imager_params = config.get("imager_params") or {}
+    require_mapping("imager_params", imager_params)
+    for options in (config, imager_params):
+        if "mvc_model_update_approximation" in options and options[
+            "mvc_model_update_approximation"
+        ] not in ("channel_psf", "local_beam_moments"):
             raise ValueError(
                 "mvc_model_update_approximation must be 'channel_psf' or "
                 "'local_beam_moments'."
             )
+
+    # --- Options of one imager ---
+    # A misspelled option must not leave the imager's default in place.
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    known = {name for imager in IMAGERS.values() for name in imager.own_params}
+    unknown = set(imager_params) - known
+    if unknown:
+        raise ValueError(
+            f"Unknown imager_params: {sorted(unknown)}; known: {sorted(known)}."
+        )
 
     # --- Reusable MVC moments ---
     # This switch determines whether static moments are computed this cycle.
@@ -166,15 +182,17 @@ def check_residual_update(config, *, mode, require_complete=False):
         ):
             raise TypeError("complex_dtype must be complex64 or complex128.")
 
-    # --- Continuum construction ---
-    # Continuum residuals can be formed by either the MFS or MVC path.
-    continuum_mode = config.get("continuum_mode", "mfs")
-    if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.config_check._common import (
-            check_continuum_mode,
-        )
+    # --- Imager and gridder ---
+    # The imager declares whether it forms channel images or grids all channels
+    # together (MVC or MFS).
+    from astroviper.processing_functions.imaging.config_check.gridding import (
+        check_gridder,
+    )
 
-        check_continuum_mode(continuum_mode)
+    is_mvc = mode.imaging_kind == "continuum" and makes_channel_images(
+        config, mode=mode
+    )
+    check_gridder(config.get("gridder", "anti_alias"))
 
     # --- Cube weighting scope ---
     # Cube imaging does not implement a density shared across all channels.
@@ -264,11 +282,7 @@ def check_residual_update(config, *, mode, require_complete=False):
             raise ValueError(
                 "Single-field imaging requires exactly one image time plane."
             )
-        if (
-            mode.imaging_kind == "continuum"
-            and continuum_mode == "mvc"
-            and time_coords.size != 1
-        ):
+        if is_mvc and time_coords.size != 1:
             raise ValueError("Single-field MVC requires exactly one image time plane.")
 
     # ========================================================================
@@ -315,7 +329,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- MVC beam support ---
     # The cutoff is known before a primary-beam image is available.
     if "primary_beam_limit" in config:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
         )
 
@@ -334,7 +348,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         correlations = correlations_for_stokes(
             image_params["polarization_coords"], config["instrument_polarization_basis"]
         )
-        if continuum_mode == "mvc":
+        if is_mvc:
             from astroviper.processing_functions.imaging.utils.imaging_polarization import (
                 is_four_correlation_basis,
             )
@@ -347,7 +361,7 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Primary-beam prescription ---
     # Explicit choices and physical apertures are known without a PSF.
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_continuum_primary_beam,
         check_cube_primary_beam,
     )
@@ -363,12 +377,14 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Kernel design ---
     # Validate schema, padding and cached image-edge correction before gridding.
+    # A gridder without a gridding kernel refuses a recipe.
     if "gridding_kernel_params" in config:
-        from astroviper.processing_functions.imaging.config_check._gridding import (
+        from astroviper.processing_functions.imaging.config_check.gridding import (
             check_gridding_kernel,
         )
 
         check_gridding_kernel(
+            config.get("gridder", "anti_alias"),
             config["gridding_kernel_params"],
             fft_padding=image_params.get("fft_padding"),
         )
@@ -402,7 +418,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     ):
         raise ValueError("weighting_scope must be 'local' or 'global'.")
     # Absolute Briggs uses per-channel density; continuum Briggs may use global.
-    scope = imaging_weighting_scope(weights, mode=mode)
+    scope = imaging_weighting_scope(weights)
     if weighting == "briggs_abs" and scope == "global":
         raise ValueError("briggs_abs requires weighting_scope='local'.")
 
@@ -460,7 +476,6 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     """
     mode.require_supported()
     group_name = config.get("processing_set_data_group_name", "corrected")
-    group = source.attrs.get("data_groups", {}).get(group_name)
 
     # --- Spectral units ---
     # Metadata are compared in Hz; never interpret another unit as Hz.
@@ -471,14 +486,12 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
         )
 
     # --- Role targets ---
-    # A registered role is insufficient if its variable is absent on disk.
-    if group is None:
-        raise KeyError(f"{measurement_set}: data group {group_name!r} is missing.")
-    for role in ("correlated_data", "weight", "flag", "uvw"):
-        if role not in group or group[role] not in source:
-            raise KeyError(
-                f"{measurement_set}: data group {group_name!r} lacks {role!r} or its variable."
-            )
+    group = check_data_group_roles(
+        source,
+        IMAGING_DATA_GROUP_ROLES,
+        group_name=group_name,
+        measurement_set=measurement_set,
+    )
 
     # --- Sample axes ---
     # These shapes are metadata, so mismatches need no visibility I/O to find.
@@ -526,11 +539,8 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     # --- Channel assignment ---
     # Use the production nearest-channel rule, preserving averaging/shifted axes.
     image = config.get("image_params", {})
-    continuum_mode = config.get("continuum_mode", "mfs")
-    if "frequency_coords" in image and (
-        mode.imaging_kind == "cube" or continuum_mode == "mvc"
-    ):
-        from astroviper.processing_functions.imaging.config_check._common import (
+    if "frequency_coords" in image and makes_channel_images(config, mode=mode):
+        from astroviper.processing_functions.imaging.config_check.common import (
             selected_frequency_mask,
         )
         from astroviper.processing_functions.imaging.utils.frequency_mapping import (
@@ -551,6 +561,125 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
                 image["frequency_coords"],
                 frequency_boundaries=boundaries,
             )
+
+
+def check_data_group_roles(
+    source, roles, *, group_name, measurement_set, not_loaded=()
+):
+    """Require a data group to name the variables of ``roles`` and the source to hold them.
+
+    Parameters
+    ----------
+    source : xarray.Dataset
+        Lazy Measurement Set dataset; only its attributes and variable names
+        are read.
+    roles : sequence of str
+        The data group roles to check.
+    group_name : str
+        The data group.
+    measurement_set : str
+        Dataset name included in failures.
+    not_loaded : sequence of str, optional
+        Those of ``roles`` whose variable is named but not loaded: the source
+        need not hold it.
+
+    Returns
+    -------
+    dict
+        The data group, as the source registers it.
+    """
+    group = source.attrs.get("data_groups", {}).get(group_name)
+    if group is None:
+        raise KeyError(f"{measurement_set}: data group {group_name!r} is missing.")
+    # A registered role is insufficient if its variable is absent on disk.
+    for role in roles:
+        if role not in group or (role not in not_loaded and group[role] not in source):
+            raise KeyError(
+                f"{measurement_set}: data group {group_name!r} lacks {role!r} or its variable."
+            )
+    return group
+
+
+def check_data_groups_agree(data_groups, roles, *, group_name):
+    """Require the measurement sets of a run to name the same variables.
+
+    The node tasks get one role->variable mapping for all the measurement sets
+    they read.
+
+    Parameters
+    ----------
+    data_groups : mapping
+        ``{measurement set name: data group}`` of the measurement sets that a
+        task reads.
+    roles : sequence of str
+        The data group roles to compare; every other entry, such as the
+        description and the date, may differ.
+    group_name : str
+        The data group, for the message.
+    """
+    for name, group in data_groups.items():
+        first_name, first_group = next(iter(data_groups.items()))
+        for role in roles:
+            if group[role] != first_group[role]:
+                raise ValueError(
+                    f"{name}: data group {group_name!r} names {group[role]!r} as "
+                    f"{role!r}, but that of {first_name} names {first_group[role]!r}. "
+                    "Measurement sets imaged together must name the same variables."
+                )
+
+
+def check_point_spread_function_input(
+    processing_set, image_frequencies, *, group_name, roles
+):
+    """Check the input of a point spread function run before its output is created.
+
+    Every measurement set that a task reads must have ``roles`` in its data
+    group, all of them naming the same variables, and every image channel must
+    have data. A measurement set without a channel in the image is not read,
+    and not checked. The correlated data are not loaded, so only their role is
+    checked.
+
+    Parameters
+    ----------
+    processing_set : xarray.DataTree or mapping
+        Lazy input measurement sets; only coordinates, attributes and variable
+        names are read.
+    image_frequencies : array-like
+        Frequencies of all image channels in Hz.
+    group_name : str
+        The data group.
+    roles : sequence of str
+        The data group roles that the node tasks use.
+    """
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    image_frequencies = np.asarray(image_frequencies)
+    has_data = np.zeros(image_frequencies.size, dtype=bool)
+    data_groups = {}
+    for name, child in processing_set.items():
+        # The mapping by which the graph selects each task's data.
+        image_channels = map_to_nearest_coordinate(
+            child.frequency.values, image_frequencies
+        )
+        image_channels = image_channels[image_channels >= 0]
+        if not image_channels.size:
+            continue
+        has_data[image_channels] = True
+        data_groups[name] = check_data_group_roles(
+            child.dataset,
+            roles,
+            group_name=group_name,
+            measurement_set=name,
+            not_loaded=("correlated_data",),
+        )
+    check_selected_samples(data_groups)
+    check_data_groups_agree(data_groups, roles, group_name=group_name)
+    if not np.all(has_data):
+        channels = np.flatnonzero(~has_data)
+        raise ValueError(
+            "No measurement set has data for the image channels "
+            f"{channels.tolist()}, at {image_frequencies[channels].tolist()} Hz."
+        )
 
 
 # ========================================================================
@@ -678,54 +807,6 @@ def check_selected_samples(samples):
         )
 
 
-def check_continuum_beam_metadata(image_params, antenna_xds, *, continuum_mode):
-    """Check and return inferred continuum apertures before output creation.
-
-    Parameters
-    ----------
-    image_params : mapping
-        Unchanged caller configuration, including optional explicit apertures.
-    antenna_xds : xarray.Dataset
-        Small combined antenna metadata dataset.
-    continuum_mode : {"mfs", "mvc"}
-        Beam-selection context, shared by all frequency tasks.
-
-    Returns
-    -------
-    dict
-        Validated copy with the resolved beam prescription. Reuse it throughout
-        the workflow so all tasks share the same metadata-derived apertures.
-        The caller's configuration and antenna metadata are unchanged.
-    """
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
-        check_continuum_primary_beam,
-    )
-    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        resolve_continuum_primary_beam,
-    )
-
-    # --- Physical antenna metadata ---
-    # A missing/mixed aperture cannot be inferred from a single common dish.
-    if (
-        image_params.get("list_dish_diameters") is None
-        and "ANTENNA_DISH_DIAMETER" in antenna_xds
-    ):
-        require_finite_real(
-            "ANTENNA_DISH_DIAMETER",
-            antenna_xds.ANTENNA_DISH_DIAMETER.values,
-            positive=True,
-        )
-
-    # --- Inferred prescription ---
-    # The resolver checks common diameters and ALMA aperture support.
-    # It returns a copy; validate that copy without changing the caller config.
-    resolved = resolve_continuum_primary_beam(
-        image_params, antenna_xds, continuum_mode=continuum_mode
-    )
-    check_continuum_primary_beam(resolved)
-    return resolved
-
-
 # ========================================================================
 # Spectral sampling and numerical diagnostics
 # ========================================================================
@@ -777,7 +858,7 @@ def check_spectral_sampling(
     """
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.config_check._spectral import (
+    from astroviper.processing_functions.imaging.config_check.spectral import (
         make_weighted_taylor_design,
         prepare_spectral_samples,
     )
@@ -1007,7 +1088,7 @@ def check_continuum_basis(image_params):
     TypeError, ValueError
         The supplied configuration violates the continuum basis rules.
     """
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CONTINUUM_SINGLE_FIELD,
     )
 
@@ -1019,15 +1100,14 @@ def check_continuum_basis(image_params):
 
 
 def check_reference_frequency(value, *, allow_one_element=False):
-    """Check a shared reference, allowing legacy one-element helper inputs.
+    """Check the reference frequency of the Taylor expansion.
 
     Parameters
     ----------
     value : float or array-like
         Finite positive scalar reference frequency in Hz.
     allow_one_element : bool, optional
-        Also accept a one-element array at legacy helper boundaries without
-        modifying it.
+        Also accept an array with one element.
     """
     values = value
     if allow_one_element:

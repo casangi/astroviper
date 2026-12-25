@@ -4,12 +4,14 @@ Transform image data between polarization bases.
 Supports 4-pol (XX,XY,YX,YY or RR,RL,LR,LL ↔ I,Q,U,V) and
 2-pol (XX,YY ↔ I,Q  or  RR,LL ↔ I,V) conversions.
 
-The workhorse is :func:`_select_transform_matrix`, which is the single
+The workhorse is :func:`select_transform_matrix`, which is the single
 source of truth for every supported (input basis, output basis) pair.
-:func:`transform_polarization_basis` and
-:func:`transform_polarization_basis_image_data_variable` both delegate to it
+:func:`transform_polarization_basis` and :func:`get_transformation_matrix`
+both delegate to it
 so that the output polarization labels are never computed in two places.
 """
+
+import copy
 
 import numpy as np
 import toolviper.utils.logger as logger
@@ -112,17 +114,17 @@ _CUSTOM_MATRIX_OUTPUT_LABELS: dict[tuple[str, int], list[str]] = {
 }
 
 
-def _select_transform_matrix(
+def select_transform_matrix(
     pol_set: frozenset,
     new_polarization_basis: str,
 ) -> tuple[np.ndarray, list[str], list[str]]:
     """Return the transformation matrix and ordered polarization labels.
 
     This is the single source of truth for every supported conversion.
-    Both :func:`transform_polarization_basis` and
-    :func:`transform_polarization_basis_image_data_variable` call this
-    function so that input/output labels and the matrix are always derived
-    from the same place.
+    :func:`transform_polarization_basis`, :func:`get_transformation_matrix` and
+    :func:`~astroviper.processing_functions.imaging.weight_statistics.stokes_weight_statistics`
+    call this function so that input/output labels and the matrix are always
+    derived from the same place.
 
     Parameters
     ----------
@@ -194,15 +196,91 @@ def _select_transform_matrix(
     )
 
 
+def _correlation_basis_variables(img_xds):
+    """The variables a change of basis leaves in the basis they were made in.
+
+    These are the uv grids (a ``u`` or ``v`` dimension) and the gridders'
+    normalizations, the sums of the weights of each correlation: the
+    variables of the ``visibility_normalization`` and
+    ``uv_sampling_normalization`` roles of the data groups.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset.
+
+    Returns
+    -------
+    set of str
+        Names of data variables of ``img_xds``.
+    """
+    names = {
+        data_group[role]
+        for data_group in img_xds.attrs.get("data_groups", {}).values()
+        for role in ("visibility_normalization", "uv_sampling_normalization")
+        if role in data_group
+    }
+    names.update(
+        name
+        for name, variable in img_xds.data_vars.items()
+        if "u" in variable.dims or "v" in variable.dims
+    )
+    return names & set(img_xds.data_vars)
+
+
+def _mix_polarization_planes(variable, matrix, *, real, out=None):
+    """Combine the polarization planes of a variable with a mixing matrix.
+
+    One line of pixels is combined at a time: the scratch memory is one line per
+    polarization, and ``out`` can be the array of ``variable`` itself.
+
+    Parameters
+    ----------
+    variable : xarray.DataArray
+        Floating-point variable with a ``polarization`` dimension.
+    matrix : numpy.ndarray of shape (n_out, n_in)
+        Mixing matrix, its columns in the order of the polarization planes of
+        ``variable``. It is used in the precision of ``variable``.
+    real : bool
+        Whether to keep the real part of the result only.
+    out : numpy.ndarray, optional
+        Array that receives the result; a new array by default.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``out``.
+    """
+    planes = variable.values
+    single = planes.dtype in (np.float32, np.complex64)
+    if np.iscomplexobj(matrix):
+        matrix = matrix.astype(np.complex64 if single else np.complex128)
+    else:
+        matrix = matrix.astype(np.float32 if single else np.float64)
+    if out is None:
+        dtype = np.result_type(planes, matrix)
+        if real:
+            dtype = np.empty(0, dtype).real.dtype
+        out = np.empty(planes.shape, dtype)
+    axis = variable.dims.index("polarization")
+    source = np.moveaxis(planes, axis, 0)
+    target = np.moveaxis(out, axis, 0)
+    for line in np.ndindex(source.shape[1:-1]):
+        line = (slice(None), *line)
+        mixed = np.einsum("pq,q...->p...", matrix, source[line])
+        target[line] = mixed.real if real else mixed
+    return out
+
+
 def transform_polarization_basis(
     img_xds: xr.Dataset,
     new_polarization_basis: str,
     transformation_matrix: np.ndarray | None = None,
     overwrite: bool = True,
-) -> xr.Dataset:
+) -> xr.Dataset | None:
     """Transform the polarization basis of every data variable in an image dataset.
 
-    Output polarization labels are determined by :func:`_select_transform_matrix`
+    Output polarization labels are determined by :func:`select_transform_matrix`
     for all standard conversions.  When a custom *transformation_matrix* is
     supplied the labels are looked up from ``_CUSTOM_MATRIX_OUTPUT_LABELS``
     using *new_polarization_basis* and the matrix output size; if no match is
@@ -216,7 +294,10 @@ def transform_polarization_basis(
         four-correlation basis the sky images are complex (the cross hands
         carry two Stokes parameters in their real and imaginary parts): the
         conversion to Stokes returns real images, the conversion from Stokes
-        complex ones.  Masks are left untouched by these conversions.
+        complex ones.  Masks are left untouched by these conversions, and so
+        are the uv grids and the variables of the ``visibility_normalization``
+        and ``uv_sampling_normalization`` roles of the data groups, the
+        gridders' sums of the weights of each correlation.
     new_polarization_basis : str
         Target basis.  One of ``'stokes'``, ``'linear'``, or ``'circular'``
         for built-in conversions; any string is accepted when
@@ -226,45 +307,33 @@ def transform_polarization_basis(
         is only used for the output-label fallback lookup and is otherwise
         ignored.
     overwrite : bool, default True
-        If ``True`` the input dataset is modified in place.
-        If ``False`` a deep copy is returned with its data variables
-        transformed and the input left untouched.
+        If ``True`` the input dataset is changed in place (its data variables
+        transformed, its ``polarization`` coordinate updated) and nothing is
+        returned. If ``False`` a new dataset is returned and the input is left
+        untouched: the transformed variables have new arrays, the others share
+        those of the input.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with transformed data variables and an updated
-        ``polarization`` coordinate.
+    xr.Dataset or None
+        With ``overwrite=False``, the transformed dataset; with ``overwrite=True``,
+        ``None``.
     """
     if overwrite:
         img_transformed_xds = img_xds
     else:
-        # Independent deep copy so the loop below can transform its data
-        # variables in place without mutating the caller's dataset. A deep copy
-        # (rather than an empty Dataset) guarantees every data variable is
-        # present in the output -- including the pass-through variables (PSF,
-        # primary beam, uv-domain grids) that the loop skips.
-        img_transformed_xds = img_xds.copy(deep=True)
-
-    # Determine the output polarization labels via the single source of truth.
-    if transformation_matrix is not None:
-        n_out = np.asarray(transformation_matrix).shape[0]
-        key = (new_polarization_basis, n_out)
-        new_pol_labels: list = (
-            _CUSTOM_MATRIX_OUTPUT_LABELS[key]
-            if key in _CUSTOM_MATRIX_OUTPUT_LABELS
-            else list(range(n_out))
-        )
-    else:
-        _, _, new_pol_labels = _select_transform_matrix(
-            frozenset(img_xds.polarization.values), new_polarization_basis
-        )
+        img_transformed_xds = img_xds.copy(deep=False)
+        img_transformed_xds.attrs = copy.deepcopy(img_xds.attrs)
 
     matrix, in_pol_labels, out_pol_labels = get_transformation_matrix(
         list(img_transformed_xds.polarization.values),
         new_polarization_basis,
         transformation_matrix,
     )
+    # The columns in the order of the dataset's polarization planes.
+    matrix = matrix[
+        :, [in_pol_labels.index(p) for p in img_transformed_xds.polarization.values]
+    ]
 
     # A matrix with imaginary entries is one of the four-correlation
     # conversions: the cross hands carry two Stokes parameters in their real and
@@ -274,38 +343,26 @@ def transform_polarization_basis(
     complex_conversion = bool(np.any(np.imag(matrix) != 0))
     to_stokes = new_polarization_basis == "stokes"
 
+    correlation_basis_variables = _correlation_basis_variables(img_xds)
+
     for var_name in list(img_xds.data_vars):
         variable_type = img_xds[var_name].attrs.get("type")
         if variable_type in {
             "point_spread_function",
             "point_spread_function_metadata",
+            "primary_beam",
         }:
-            # A PSF and its fitted beam/sidelobe metadata describe the same uv
-            # coverage in every polarization plane; they are not sky signals
-            # to be linearly mixed into Stokes parameters.
+            # A PSF, the metadata of its fit and a primary beam are the same in
+            # every polarization plane; they are not sky signals to be linearly
+            # mixed into Stokes parameters.
             continue
 
-        if (
-            "type" in img_xds[var_name].attrs
-            and img_xds[var_name].attrs["type"] == "primary_beam"
-        ):
-            if img_xds["PRIMARY_BEAM"].attrs["method"] in (
-                "airy_disk",
-                "beam_polynomial",
-                "uniform",
-            ):
-                continue
-
-        # Skip uv-domain grids (e.g. VISIBILITY_MODEL). The residual update grids
-        # and degrids in the telescope's NATIVE polarization basis while the model
-        # update works in Stokes, so a uv grid is never the thing being
-        # basis-transformed -- transforming one would be wasteful (large complex
-        # grid, padded 1.2x) and pointless. Since 2026-08 the per-cycle grids are
-        # freed as soon as they are consumed (VISIBILITY_MODEL right after the
-        # degrid, VISIBILITY inside ifft_norm), so this skip is usually vacuous,
-        # but it must stay: it also protects any grid a caller chose to keep via
-        # image_data_variables_keep.
-        if "u" in img_xds[var_name].dims or "v" in img_xds[var_name].dims:
+        # The uv grids stay in the correlation basis: the residual update grids
+        # and degrids there, and only the image-domain variables are in Stokes.
+        # The normalizations of the gridders stay with their grids
+        # (_correlation_basis_variables); writers convert both
+        # (correlation_variables_to_stokes).
+        if var_name in correlation_basis_variables:
             continue
 
         if ("polarization" in img_xds[var_name].dims) and ("BEAM_FIT" not in var_name):
@@ -314,60 +371,75 @@ def transform_polarization_basis(
                 # Masks belong to their plane; they are not linear combinations
                 # of each other.
                 continue
-            original_dims = list(img_transformed_xds[var_name].dims)
-
-            # Cast the mixing matrix to the image's precision so xr.dot keeps the
-            # result in the image dtype instead of upcasting single-precision
-            # images/grids to float64 / complex128 (the matrices are declared
-            # float64 / complex128). Only the precision is matched; the matrix
-            # stays real or complex as appropriate.
-            single = (img_dtype == np.float32) or (img_dtype == np.complex64)
-            if np.iscomplexobj(matrix):
-                matrix_dtype = np.complex64 if single else np.complex128
-            else:
-                matrix_dtype = np.float32 if single else np.float64
-            transform_da = xr.DataArray(
-                matrix.astype(matrix_dtype),
-                dims=["polarization", "pol_in"],
-                coords={"polarization": out_pol_labels, "pol_in": in_pol_labels},
-            )
-            transformed = (
-                xr.dot(
-                    transform_da,
-                    img_transformed_xds[var_name].rename({"polarization": "pol_in"}),
-                    dim="pol_in",
-                    optimize=True,
-                )
-                .transpose(*original_dims)
-                .values
-            )
-
-            if complex_conversion:
+            variable = img_transformed_xds[var_name]
+            real = to_stokes if complex_conversion else img_dtype.kind == "f"
+            if complex_conversion or not overwrite:
                 # The data type changes with the basis (complex correlations,
-                # real Stokes parameters), so the variable is replaced by a new
-                # C-contiguous array instead of being overwritten.
-                attrs = dict(img_transformed_xds[var_name].attrs)
-                if to_stokes:
-                    transformed = transformed.real
+                # real Stokes parameters), or the input is kept.
                 img_transformed_xds[var_name] = xr.DataArray(
-                    np.ascontiguousarray(transformed), dims=original_dims, attrs=attrs
+                    _mix_polarization_planes(variable, matrix, real=real),
+                    dims=variable.dims,
+                    attrs=dict(variable.attrs),
                 )
             else:
-                # Use [:] slice assignment so the transposed result is copied
-                # into the DataArray's existing C-contiguous buffer. Writing
-                # `.values = rhs` instead would *replace* the buffer with the
-                # transposed view, which is strided and thus neither C- nor
-                # F-contiguous.
-                img_transformed_xds[var_name].values[:] = transformed
+                _mix_polarization_planes(
+                    variable, matrix, real=real, out=variable.values
+                )
 
-    # Update the polarization labels in place on the (possibly copied) dataset
-    # and return it. ``assign_coords`` would return a *new* object and leave the
-    # caller's coordinate stale; doing it in place keeps overwrite=True a true
-    # in-place operation -- the returned dataset is the input, now fully
-    # consistent (transformed data *and* the new labels).
-    img_transformed_xds.coords["polarization"] = new_pol_labels
+    # Update the polarization labels in place on the (possibly copied) dataset.
+    # ``assign_coords`` would return a *new* object and leave the caller's
+    # coordinate stale; doing it in place keeps overwrite=True a true in-place
+    # operation (transformed data *and* the new labels).
+    img_transformed_xds.coords["polarization"] = out_pol_labels
 
-    return img_transformed_xds
+    if not overwrite:
+        return img_transformed_xds
+
+
+def correlation_variables_to_stokes(img_xds, correlations):
+    """``img_xds`` with its uv grids and normalizations in its Stokes basis.
+
+    :func:`transform_polarization_basis` leaves the uv grids and the gridders'
+    normalizations in the correlation basis they were made in, under the
+    Stokes labels it gives the dataset. A written image holds every variable
+    in the basis its ``polarization`` coordinate names, so its writers convert
+    them with the matrix of :func:`select_transform_matrix`. A normalization,
+    a real sum of weights, takes the real part, as a Stokes image does; a uv
+    grid stays complex, as the transform of a real image is.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset in the Stokes basis.
+    correlations : sequence of str
+        The correlations of the uv grids and normalizations in the order of
+        their polarization planes: the polarization labels of ``img_xds``
+        before its transform to Stokes.
+
+    Returns
+    -------
+    xarray.Dataset
+        A shallow copy of ``img_xds`` with those variables converted, or
+        ``img_xds`` itself when it has none. ``img_xds`` is not changed.
+    """
+    names = _correlation_basis_variables(img_xds)
+    if not names:
+        return img_xds
+    matrix, in_pol_labels, out_pol_labels = select_transform_matrix(
+        frozenset(correlations), "stokes"
+    )
+    rows = [out_pol_labels.index(p) for p in img_xds.polarization.values]
+    columns = [in_pol_labels.index(p) for p in correlations]
+    matrix = matrix[np.ix_(rows, columns)]
+    converted_xds = img_xds.copy(deep=False)
+    for name in sorted(names):
+        variable = img_xds[name]
+        converted_xds[name] = variable.copy(
+            data=_mix_polarization_planes(
+                variable, matrix, real=variable.dtype.kind == "f"
+            )
+        )
+    return converted_xds
 
 
 def get_transformation_matrix(
@@ -397,7 +469,7 @@ def get_transformation_matrix(
             raise ValueError(
                 "new_polarization_basis must be provided when transformation_matrix is None."
             )
-        matrix, in_pol_labels, out_pol_labels = _select_transform_matrix(
+        matrix, in_pol_labels, out_pol_labels = select_transform_matrix(
             frozenset(in_pol_labels), new_polarization_basis
         )
         logger.debug(
@@ -406,70 +478,3 @@ def get_transformation_matrix(
         )
 
     return matrix, in_pol_labels, out_pol_labels
-
-
-# def transform_polarization_basis_image_data_variable(
-#     data_var: xr.DataArray,
-#     new_polarization_basis: Optional[str] = None,
-#     transformation_matrix: Optional[np.ndarray] = None,
-# ) -> xr.DataArray:
-#     """Apply a polarization basis transformation to a single image data variable.
-
-#     The contraction is performed with :func:`xarray.dot` using ``optimize=True``,
-#     which delegates to *opt_einsum* when it is installed.  xarray's
-#     label-based alignment ensures that the polarization axis is matched by
-#     coordinate value, so the input data does not need to be in any particular
-#     polarization order.
-
-#     Parameters
-#     ----------
-#     data_var : xr.DataArray
-#         Image with dimensions ``(time, frequency, polarization, l, m)``.
-#         The ``polarization`` coordinate must contain recognized labels
-#         (e.g. ``["XX", "XY", "YX", "YY"]`` or ``["I", "Q", "U", "V"]``)
-#         unless *transformation_matrix* is supplied, in which case any labels
-#         are accepted.
-#     new_polarization_basis : str, optional
-#         Target basis: ``'stokes'``, ``'linear'``, or ``'circular'``.
-#         Drives the automatic matrix selection via :func:`_select_transform_matrix`.
-#         Ignored when *transformation_matrix* is provided, except as a hint
-#         for the output polarization labels (see *transformation_matrix*).
-#     transformation_matrix : np.ndarray of shape (n_out, n_in), optional
-#         Explicit transformation matrix.  When provided *new_polarization_basis*
-#         is only used to look up standard output labels from
-#         ``_CUSTOM_MATRIX_OUTPUT_LABELS``; if no match is found, integer
-#         indices ``[0, 1, …, n_out-1]`` are used as the output
-#         ``polarization`` coordinate.
-
-#     Returns
-#     -------
-#     xr.DataArray
-#         Transformed array with the same dimension order as *data_var* and an
-#         updated ``polarization`` coordinate.  All other coordinates and
-#         attributes are preserved.
-#     """
-
-#     matrix, in_pol_labels, out_pol_labels = get_transformation_matrix(list(data_var.polarization.values), new_polarization_basis, transformation_matrix)
-
-
-#     # Rename the input polarization dim to avoid a name clash with the output
-#     # "polarization" dim that xr.dot will produce from the transform DataArray.
-#     data_renamed = data_var.rename({"polarization": "pol_in"})
-
-#     original_dims = list(data_var.dims)
-
-#     transform_da = xr.DataArray(
-#         matrix,
-#         dims=["polarization", "pol_in"],
-#         coords={"polarization": out_pol_labels, "pol_in": in_pol_labels},
-#     )
-
-#     # xr.dot contracts over "pol_in", aligning on coordinate labels.
-#     # optimize=True enables opt_einsum path optimization when available.
-#     result = xr.dot(transform_da, data_renamed, dim="pol_in", optimize=True)
-
-#     # Restore the original dimension order: (time, frequency, polarization, l, m)
-#     result = result.transpose(*original_dims)
-
-#     result.attrs = data_var.attrs.copy()
-#     return result

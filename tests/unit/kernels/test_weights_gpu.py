@@ -6,9 +6,7 @@ binding called with the same arguments in the same process, every byte of
 every buffer compared (guards and NaN payloads included).
 
 * Routing, no device needed: the decline corpus takes path ``"declined"``
-  with ``weights=fast``'s rule, and the reference's outcome (a float32
-  weights array with a signalling NaN also under NumPy's three error
-  policies); the default floor routes the corpus's small calls (``"floor"``,
+  with ``weights=fast``'s rule, and the reference's outcome; the default floor routes the corpus's small calls (``"floor"``,
   ``cpu_path`` fast); ``"empty"``, ``"shape"``, ``"fp_environment"`` (a fresh
   interpreter whose calling thread rounds toward zero, or flushes to zero;
   a host that is not x86-64), ``"no weights=fast"``; the options of
@@ -50,7 +48,7 @@ pytest.importorskip(
     exc_type=ModuleNotFoundError,
 )
 
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
     _grid_imaging_weights_ext as reference,
 )
 
@@ -60,19 +58,9 @@ TAKEN = wc.taken_cases()
 THREADS = (1, 6, 0, -1)
 #: Whether the host is x86-64. The device makes x86's NaNs (SSE2's default NaN
 #: has its sign set; gpu/weights.py:12-15), so elsewhere _routing returns
-#: "fp_environment" for every call past "empty" and "floor"
-#: (gpu/weights.py:331), before the "shape" rules and before _call scans for
-#: rule 4 (_declines, gpu/weights.py:294-297), and available() is False
-#: (gpu/weights.py:266): no call runs on the GPU. A follow-up PR (the device
-#: making the host's NaN convention) is to lift that routing on AArch64, and
-#: these host-dependent expectations with it.
+#: "fp_environment" for every call past "empty" and "floor", before the
+#: "shape" rules, and available() is False: no call runs on the GPU.
 X86_64 = platform.machine().lower() in ("x86_64", "amd64")
-#: The route of a call that x86-64 declines by rule 4 (see X86_64).
-SIGNALLING_NAN_ROUTE = (
-    ("declined", {"reason": wc.SIGNALLING_NAN, "cpu_path": "ref"})
-    if X86_64
-    else ("routed", {"reason": "fp_environment", "cpu_path": "ref"})
-)
 
 
 @pytest.fixture
@@ -118,14 +106,7 @@ def test_declined_calls_are_the_reference(
         got = wc.outcome(gpu_weights.bind(case.entry, **ON_GPU), case)
     assert got == expected
     assert wc.same_bytes(case.snapshot(), oracle) == []
-    if rule == wc.SIGNALLING_NAN and name.endswith("no output pol"):
-        # an empty call is routed to weights=fast, whose driver declines it
-        assert _final(reports) == ("routed", {"reason": "empty", "cpu_path": "ref"})
-    elif rule == wc.SIGNALLING_NAN:
-        # off x86-64 routed to weights=fast first, whose driver declines it
-        assert _final(reports) == SIGNALLING_NAN_ROUTE
-    else:
-        assert _final(reports) == ("declined", {"reason": rule, "cpu_path": "ref"})
+    assert _final(reports) == ("declined", {"reason": rule, "cpu_path": "ref"})
 
 
 @pytest.mark.parametrize("name,build", TAKEN, ids=[n for n, _ in TAKEN])
@@ -186,25 +167,6 @@ def test_a_host_that_is_not_x86_64_runs_every_call_on_weights_fast(
             "routed",
             {"reason": "fp_environment", "cpu_path": "fast"},
         )
-
-
-@pytest.mark.parametrize("policy", wc.POLICIES)
-@pytest.mark.parametrize("entry", wc.ENTRIES)
-def test_a_signalling_nan_follows_numpys_error_policy(
-    entry, policy, reports, no_device_run
-):
-    """Review round 1, C1: a call that the GPU would run whose float32 weights
-    hold a signalling NaN is declined (rule 4, the host's scan), so the
-    reference runs it: its warning, its TypeError and its bytes under each
-    NumPy error policy."""
-    case = wc.signalling_case(entry)
-    expected, warned = wc.outcome_under(policy, getattr(reference, entry), case)
-    oracle = case.snapshot()
-    case = wc.signalling_case(entry)
-    got = wc.outcome_under(policy, gpu_weights.bind(entry, **ON_GPU), case)
-    assert got == (expected, warned)
-    assert wc.same_bytes(case.snapshot(), oracle) == []
-    assert _final(reports) == SIGNALLING_NAN_ROUTE
 
 
 def test_without_weights_fast_every_call_is_the_reference(
@@ -269,7 +231,7 @@ sys.path.insert(0, sys.argv[1])
 import numpy as np
 from tests.unit.kernels import weights_cases as wc
 from astroviper._kernels.gpu import weights as w
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
     _grid_imaging_weights_ext as reference,
 )
 

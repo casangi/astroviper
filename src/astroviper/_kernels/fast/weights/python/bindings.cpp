@@ -6,7 +6,7 @@
 // caller runs the reference binding with the same arguments). They never
 // raise for the reference's arguments: they decline every call that the
 // reference binding (imaging_weighting/grid_imaging_weights_cpp/python/
-// bindings.cpp, main's #460 form) would not run exactly as given with
+// bindings.cpp) would not run exactly as given with
 // defined behaviour, or that the fast path cannot run, so that pybind11's
 // conversions, the defaults and every error message stay the reference's.
 // The rules are checked here with the GIL held, in this order, before
@@ -22,13 +22,9 @@
 //    (grid) and imaging_weight (degrid) ndarrays whose dtype equals float64;
 //    the other arrays of the reference's element type, native byte order and
 //    C-contiguous by NumPy's flags (pybind11's own test, check_), so not a
-//    list nor another dtype, which pybind11 would convert into a copy, with
-//    one exception (D-L7-11, as grid=fast's U3): a float32 data_weights
-//    (data_weight), native and C-contiguous, which the reference converts into
-//    a float64 copy, is read in place and each value widened exactly, the
-//    values of that copy; n_uv and delta_lm as the reference's forcecast
-//    casters make them;
-//    processing_function_threads and truncate_uv_cells as its int and bool
+//    list nor another dtype, which the reference refuses; data_weights
+//    (data_weight) float32 or float64; n_uv and delta_lm as the reference's
+//    forcecast casters make them; processing_function_threads and truncate_uv_cells as its int and bool
 //    casters take them (with conversions: pybind11 makes one pass, with
 //    conversions, over the reference's single overload);
 // 3. the reference binding's checks (bindings.cpp:113-178, 236-311): the
@@ -39,17 +35,10 @@
 //    (degrid), the map values inside the grid, a delta_lm of shape (2,);
 // 4. what the reference would not run to its end with defined results: a
 //    NaN in briggs_factors (degrid: the reference throws on one that it reads;
-//    a declined call gets the reference's outcome), every floating-point
+//    a declined call gets the reference's outcome), and every floating-point
 //    exception masked on the calling thread (fp_exceptions_masked: the fast
 //    path runs the reference's operations in another order across samples,
-//    so a trap would stop it elsewhere), and a float32 data_weights
-//    (data_weight) without a signalling NaN: the reference's float64 copy is
-//    NumPy's cast, which reports widening one as an invalid operation (a
-//    RuntimeWarning by default; a TypeError under np.errstate(invalid=
-//    "raise") or a warnings filter "error"), so such a call is the
-//    reference's. That row is checked by the drivers, whose team scans the
-//    array in parallel before anything is written (weights_fast.hpp), not by
-//    _accept (weights=gpu scans it with _signalling_nan);
+//    so a trap would stop it elsewhere);
 // 5. memory: no written array (grid and sum_weight; imaging_weight) sharing
 //    memory with another array argument;
 // 6. resources: the drivers allocate their scratch (std::nothrow) and start
@@ -59,10 +48,9 @@
 // Every array is read (and written) by memcpy at any alignment, as the
 // reference's ScalarBuffer does, so the arrays that Dask hands its workers at
 // arbitrary offsets run without copies. The drivers run without the GIL, on
-// processing_function_threads threads at most (<= 0: the hardware
-// concurrency; at most the CPUs of the affinity mask and one thread per 2^15
-// samples), which the reference accepts and ignores; the bits do not depend
-// on the thread count.
+// processing_function_threads threads at most (below 1: one; at most the
+// CPUs of the affinity mask and one thread per 2^15 samples), which the
+// reference accepts and ignores; the bits do not depend on the thread count.
 //
 // Private entries (for the tests and for weights=gpu):
 // _weights_blocked(entry, *args, block=0, bands_per_thread=2, work_cap=True,
@@ -72,12 +60,10 @@
 // capped by the work unless work_cap is false, with faults injected (rule 6),
 // and returns (path, stats), stats["reason"] naming the rule a declined call
 // breaks (None when it runs);
-// _accept(entry, *args, **kwargs) applies rules 1-5 only (rule 4's
-// signalling-NaN row excepted) and returns (reason, call): reason None and
+// _accept(entry, *args, **kwargs) applies rules 1-5 only and returns
+// (reason, call): reason None and
 // the call's arguments as the reference binding takes them when they pass,
 // else the rule broken and None;
-// _signalling_nan(array) is whether a C-contiguous native float32 array
-// holds a signalling NaN, scanned on several threads without the GIL;
 // _fold_sums(flags, first, *args, **kwargs) adds the sum_weight terms of
 // samples [first, first + flags.size) of an accepted grid_imaging_weights
 // call whose cells were found elsewhere (weights_fast::fold_sums), raising
@@ -130,7 +116,6 @@ constexpr const char* kShape = "rule 3: shapes";
 constexpr const char* kMapValue = "rule 3: map values";
 constexpr const char* kBriggs = "rule 4: NaN Briggs factor";
 constexpr const char* kTraps = "rule 4: floating-point traps";
-constexpr const char* kSignallingNan = "rule 4: signalling NaN weights";
 constexpr const char* kOverlap = "rule 5: overlap";
 constexpr const char* kScratch = "rule 6: scratch";
 constexpr const char* kThreadStart = "rule 6: thread start";
@@ -375,9 +360,6 @@ const char* accept_grid(const py::args& args, const py::dict& kwargs, Accepted& 
     const auto uvw = typed<double>(bound[2]);
     const auto frequency_coord = typed<double>(bound[3]);
     const auto chan_map = typed<i64>(bound[4]);
-    // D-L7-11: a float32 data_weights (as WEIGHT data often are), which the
-    // reference converts into a float64 copy, is read in place and each value
-    // widened exactly as it is read, the values of that copy.
     auto data_weights = typed<double>(bound[5]);
     Element weights_type = Element::float64;
     if (!data_weights) {
@@ -478,7 +460,7 @@ const char* accept_degrid(const py::args& args, const py::dict& kwargs, Accepted
     const auto frequency_coord = typed<double>(bound[4]);
     const auto chan_map = typed<i64>(bound[5]);
     const auto pol_map = typed<i64>(bound[6]);
-    auto data_weight = typed<double>(bound[7]);  // or float32, as data_weights (D-L7-11)
+    auto data_weight = typed<double>(bound[7]);  // or float32, as data_weights
     Element weights_type = Element::float64;
     if (!data_weight) {
         data_weight = typed<float>(bound[7]);
@@ -584,9 +566,8 @@ const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Ac
 }
 
 // Runs an accepted call without the GIL: "declined" only when its scratch
-// cannot be allocated or a thread of its team cannot be started (rule 6), or
-// its float32 data weights hold a signalling NaN (rule 4), before anything is
-// written.
+// cannot be allocated or a thread of its team cannot be started (rule 6),
+// before anything is written.
 weights_fast::Path execute(const Accepted& accepted, const weights_fast::Tuning& tuning,
                            weights_fast::Stats* stats) {
     py::gil_scoped_release release;
@@ -629,7 +610,6 @@ py::dict stats_dict(const weights_fast::Stats& stats, const char* reason) {
     out["phase_a_ns"] = stats.phase_a_ns;
     out["phase_b_ns"] = stats.phase_b_ns;
     out["sum_ns"] = stats.sum_ns;
-    out["scan_ns"] = stats.scan_ns;
     out["reason"] = reason != nullptr ? py::object(py::str(reason)) : py::object(py::none());
     return out;
 }
@@ -664,9 +644,7 @@ py::tuple weights_blocked(const py::str& entry_name, const py::args& args, const
     if (reason == nullptr) {
         path = execute(accepted, tuning, &stats);
         if (path == weights_fast::Path::declined) {
-            reason = stats.decline == weights_fast::Decline::thread_start     ? kThreadStart
-                     : stats.decline == weights_fast::Decline::signalling_nan ? kSignallingNan
-                                                                              : kScratch;
+            reason = stats.decline == weights_fast::Decline::thread_start ? kThreadStart : kScratch;
         }
     }
     return py::make_tuple(path_name(path), stats_dict(stats, reason));
@@ -678,16 +656,6 @@ py::tuple accept_entry(const py::str& entry_name, const py::args& args, const py
     const char* reason = accept(entry, args, kwargs, accepted);
     if (reason != nullptr) return py::make_tuple(py::str(reason), py::none());
     return py::make_tuple(py::none(), accepted.arguments);
-}
-
-bool signalling_nan_entry(const py::array& array) {
-    if (!py::array_t<float, py::array::c_style>::check_(array))
-        throw py::value_error(
-            "_signalling_nan: the array must be a C-contiguous native float32 array");
-    const auto* data = static_cast<const unsigned char*>(array.data());
-    const auto n = static_cast<i64>(array.size());
-    py::gil_scoped_release release;
-    return weights_fast::any_signalling_nan_parallel(data, n);
 }
 
 void fold_sums_entry(const py::array& flags, i64 first, const py::args& args,
@@ -736,15 +704,9 @@ PYBIND11_MODULE(_weights_fast_ext, module) {
                py::arg("entry"));
     module.def("_accept", &accept_entry,
                "Private entry of weights=gpu: _accept(entry, *args, **kwargs) applies the "
-               "decline rules 1-5 (rule 4's signalling-NaN row excepted: _signalling_nan) and "
-               "returns (None, arguments), the arguments as the reference binding takes them "
+               "decline rules 1-5 and returns (None, arguments), the arguments as the reference binding takes them "
                "(by name; n_uv and delta_lm as cast), or (reason, None).",
                py::arg("entry"));
-    module.def("_signalling_nan", &signalling_nan_entry,
-               "Private entry of weights=gpu: _signalling_nan(array) is whether a C-contiguous "
-               "native float32 array holds a signalling NaN (rule 4), scanned on several "
-               "threads without the GIL.",
-               py::arg("array"));
     module.def("_fold_sums", &fold_sums_entry,
                "Private entry of weights=gpu: _fold_sums(flags, first, *args, **kwargs) adds the "
                "sum_weight terms of samples [first, first + flags.size) of an accepted "

@@ -24,10 +24,10 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ZERO_MASK,
 )
-from astroviper.utils.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,
@@ -217,8 +217,10 @@ def test_continuum_masks_the_sources_by_itself(
     for taylor_term in range(n_taylor_terms):
         np.testing.assert_array_equal(image.MASK.values[0, taylor_term, 0], mask)
     assert not image.MASK.values[0, :, 1].any()
-    assert result["controller"].stop_code_imaging[0, 0, 1] == IMAGING_ZERO_MASK
-    assert result["controller"].cycles_done >= 2
+    assert (
+        result["cycle_control_state"]["stop_code_imaging"][0, 0, 1] == IMAGING_ZERO_MASK
+    )
+    assert result["cycle_control_state"]["cycles_done"] >= 2
 
 
 def test_continuum_mask_stays_inside_primary_beam_limit(tmp_path, simulated):

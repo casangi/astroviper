@@ -5,19 +5,21 @@ import pytest
 import xarray as xr
 
 from astroviper.node_tasks.imaging.image_continuum_single_field import (
-    _finalize_reference_primary_beam,
     _prepare_cached_mfs_residual_grid,
     continuum_finalize_node,
     model_update_continuum_single_field,
 )
-from astroviper.utils.clean_mask import install_clean_mask
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    finalize_reference_primary_beam,
+)
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
 
 
 @pytest.mark.parametrize(
     "fault,error,message",
     [
         ("mode", ValueError, "visibility_memory_mode"),
-        ("continuum_mode", ValueError, "continuum_mode"),
+        ("imager", ValueError, "imager must be one of"),
         ("group", KeyError, "data group"),
         ("role", KeyError, "register both"),
         ("variable", KeyError, "missing variables"),
@@ -35,11 +37,11 @@ def test_cached_mfs_append_rejects_incomplete_state(fault, error, message):
             }
         },
     )
-    params = {"visibility_memory_mode": "in_memory", "continuum_mode": "mfs"}
+    params = {"visibility_memory_mode": "in_memory", "imager": "continuum_single_field"}
     if fault == "mode":
         params["visibility_memory_mode"] = "unsupported"
-    elif fault == "continuum_mode":
-        params["continuum_mode"] = "cube"
+    elif fault == "imager":
+        params["imager"] = "cube_single_field"
     elif fault == "group":
         image.attrs["data_groups"] = {}
     elif fault == "role":
@@ -134,4 +136,4 @@ def test_reference_beam_finalization_rejects_missing_or_unreduced_state(dependen
         ValueError if dependent_cube else KeyError,
         match="still depend|PRIMARY_BEAM_REFERENCE",
     ):
-        _finalize_reference_primary_beam(image, reference_frequency=100.0)
+        finalize_reference_primary_beam(image, reference_frequency=100.0)
