@@ -87,6 +87,15 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # it was 9 mJy with 0.1, 0.3 mJy with 0.3 and 0.002 mJy with 0.5 and 1. The number of
     # updates was not higher with 0.5 than with 0.1.
     "polarization_threshold_fraction": 0.5,
+    # Each source has its own point spread function. An update that cleans deeper than their
+    # differences makes false components, and the cycles do not take all of them away.
+    # Measured without noise, down to a residual of 1e-7 Jy, with four sources of 0.3 to 1 Jy
+    # and pointing errors of 2 % of the beam, in six fields where a PSF fraction of 0.22 to
+    # 0.28 follows from the sidelobes: errors of 5e-6 to 4e-5 Jy stayed in the restored image
+    # and up to 4e-3 Jy in the model. With 0.5 they were below 1e-7 and 3e-7 Jy. At the
+    # declination 0 two of nine such fields still had 2e-6 and 3e-6 Jy in the restored image
+    # with 0.52, and none had more than 1e-7 Jy with 0.6.
+    "min_psf_fraction": 0.5,
 }
 
 

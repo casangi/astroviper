@@ -80,6 +80,23 @@ def test_complete_configuration_requires_inputs(group, key):
         check_config(config, mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
 
 
+def test_beam_models_give_the_lower_clamp_a_default():
+    config = {**configuration(), "deconvolver": "hogbom"}
+    controls = config["cycle_control_params"]
+    for name in ("n_taylor_terms", "reference_frequency"):
+        del config["image_params"][name]
+    del controls["min_psf_fraction"]
+    options = {"mode": CUBE_SINGLE_FIELD, "require_complete": True}
+    with pytest.raises(KeyError, match="min_psf_fraction"):
+        check_model_update(config, **options)
+    config["beam_models"] = [{"func": "airy"}]
+    check_model_update(config, **options)
+    assert "min_psf_fraction" not in controls
+    controls["max_psf_fraction"] = 0.4
+    with pytest.raises(ValueError, match="min_psf_fraction must not exceed"):
+        check_model_update(config, **options)
+
+
 @pytest.mark.parametrize(
     "params,error",
     [

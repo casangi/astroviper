@@ -1015,10 +1015,12 @@ def image_cube_single_field(
           remaining ``max_iter``.
         - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
           fraction defined below. Raising it limits how deep a single model
-          update cleans. With ``beam_models`` take 0.5: where the sidelobes of
-          the point spread function are low, ``psf_sidelobe_factor`` alone lets
-          an update clean below the differences between the sources, and in
-          tests without noise false components stayed in the model. Take 0.8 if
+          update cleans. With ``beam_models`` it can be left out, the default is
+          0.5: where the sidelobes of the point spread function are low,
+          ``psf_sidelobe_factor`` alone lets an update clean below the
+          differences between the sources. In tests without noise updates down
+          to a quarter of the peak left errors of up to 4e-5 of the brightest
+          source in the restored image, with a residual of 1e-7. Take 0.8 if
           the beams of a part of the antennas end far inside those of the
           others: a source between the two ends has the point spread function
           of the other antennas alone.

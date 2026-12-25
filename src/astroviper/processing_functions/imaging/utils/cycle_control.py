@@ -648,8 +648,8 @@ def complete_cycle_control_params(cycle_control_params, wide_field):
     Returns
     -------
     dict
-        A new dict. With ``wide_field`` a missing ``primary_beam_limit`` and
-        ``polarization_threshold_fraction`` are those of
+        A new dict. With ``wide_field`` a missing ``primary_beam_limit``,
+        ``polarization_threshold_fraction`` or ``min_psf_fraction`` is that of
         :data:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics.WIDE_FIELD_CYCLE_CONTROL`.
     """
     defaults = WIDE_FIELD_CYCLE_CONTROL if wide_field else {}

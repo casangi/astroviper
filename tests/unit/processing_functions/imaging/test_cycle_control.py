@@ -3957,10 +3957,12 @@ def test_defaults_with_beam_models():
     assert complete_cycle_control_params(given, wide_field=True) == {
         **given,
         "polarization_threshold_fraction": 0.5,
+        "min_psf_fraction": 0.5,
     }
     assert complete_cycle_control_params({}, wide_field=True) == {
         "primary_beam_limit": 0.05,
         "polarization_threshold_fraction": 0.5,
+        "min_psf_fraction": 0.5,
     }
     assert given == {"gain": 0.1, "primary_beam_limit": 0.2}
 

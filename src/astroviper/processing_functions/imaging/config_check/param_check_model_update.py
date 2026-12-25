@@ -12,6 +12,9 @@ from astroviper.processing_functions.imaging.config_check.predicates import (
     check_primary_beam_limit,
     check_taylor_count,
 )
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    complete_cycle_control_params,
+)
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
     check_continuum_taylor_layout,
 )
@@ -168,6 +171,12 @@ def check_model_update(config, *, mode, require_complete=False):
         controls = require_mapping(
             "deconvolve_params", config.get("deconvolve_params", {})
         )
+
+    # --- Defaults with beam models ---
+    # The imagers fill them in after this check; the configuration does not change.
+    controls = complete_cycle_control_params(
+        controls, wide_field=config.get("beam_models") is not None
+    )
 
     for name in ("threshold", "threshold_per_cycle"):
         if name in controls:
