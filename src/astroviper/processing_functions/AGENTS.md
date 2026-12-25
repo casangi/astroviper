@@ -21,7 +21,7 @@ Use these. Do not write a second version.
 | `fft.py` | All FFTs in Python: transforms, shifts, frequencies, `next_fast_len` |
 | `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, aperture fits, checks of the models against the data |
 | `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles, positions of observatories, geometry of an observation |
-| `visibility_prediction/` | Exact visibilities of point sources and pixels through the beams of the antennas (`make_antenna_response`, `add_point_source_visibilities`, `image_point_sources`) |
+| `visibility_prediction/` | Exact visibilities of point sources and pixels through the beams of the antennas (`make_antenna_response`, `mean_antenna_response`, `add_point_source_visibilities`, `image_point_sources`) |
 | `image_analysis/gaussian_math.py` | Values of a Gaussian, conversions of its parameters |
 | `include/` | C++ headers that all kernels use |
 

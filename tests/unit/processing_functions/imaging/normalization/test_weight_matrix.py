@@ -1,0 +1,625 @@
+"""Weight matrix, flat noise and flat sky against the exact interferometer."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    read_beam_polynomial_coefficients,
+)
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+    sample_jones,
+)
+from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+    transform_polarization_basis,
+)
+from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.normalization import weight_matrix
+from astroviper.processing_functions.imaging.normalization.weight_matrix import (
+    apply_flat_noise_matrix,
+    effective_primary_beam,
+    make_normalization,
+    make_weight_sums,
+)
+from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
+    make_undeconvolved_image_single_field,
+)
+from astroviper.processing_functions.visibility_prediction import (
+    point_source_visibilities,
+)
+from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    make_antenna_response,
+)
+from tests.unit.processing_functions.simulation import exact_interferometer as exact
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
+
+STOKES = ["I", "Q", "U", "V"]
+CENTER = [1.0, -0.35]  # rad
+CORRELATIONS = {
+    "circular": ["RR", "RL", "LR", "LL"],
+    "linear": ["XX", "XY", "YX", "YY"],
+}
+TO_CORRELATIONS = {
+    "circular": np.array([[1, 0, 0, 1], [0, 1, 1j, 0], [0, 1, -1j, 0], [1, 0, 0, -1]]),
+    "linear": np.array([[1, 1, 0, 0], [0, 0, 1, 1j], [0, 0, 1, -1j], [1, -1, 0, 0]]),
+}
+DIMS = ("time", "baseline_id", "frequency", "polarization")
+# Two types of antenna with leakage and squint. Their beams are about 1 degree wide.
+MODELS = [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
+
+
+def _observation(
+    basis,
+    declination,
+    beam_model_map,
+    pointing_error,
+    n_time=4,
+    frequency=(1.1e9,),
+    order=(0, 1, 2, 3),
+    scan_step=0.0,
+    seed=1,
+):
+    """An MSv4 of all baselines, also of each antenna with itself, its antenna response
+    and the arguments of the exact interferometer for the same antennas.
+
+    Each antenna has its own pointing error, each type its own receptor angle. The
+    parallactic angles change by tens of degrees, and no two weights are equal.
+    ``order`` are the correlations of the data. The array scans in declination with
+    ``scan_step`` (rad) between two times.
+    """
+    rng = np.random.default_rng(seed)
+    n_antenna = len(beam_model_map)
+    center = np.array([1.0, declination])
+    offset = rng.uniform(-1, 1, (n_time, n_antenna, 2)) * pointing_error
+    offset[..., 0] /= np.cos(declination)
+    offset[..., 1] += scan_step * (np.arange(n_time)[:, None] % 9 - 4)
+    hour_angle = np.linspace(-0.6, 0.6, n_time)[:, None] + 0.02 * np.arange(n_antenna)
+    truth = {
+        "frequency": np.array(frequency),
+        "phase_center_ra_dec": np.tile(center, (n_time, 1)),
+        "pointing_ra_dec": center + offset,
+        "zenith": exact.unit_vector(
+            np.stack([1.0 + hour_angle, np.full(hour_angle.shape, 0.6)], axis=-1)
+        ),
+        "receptor_angle": np.array([0.7, -1.2])[beam_model_map],
+        "beam_model_map": np.array(beam_model_map),
+    }
+    labels = [CORRELATIONS[basis][i] for i in order]
+    response = make_antenna_response(
+        labels,
+        center,
+        truth["pointing_ra_dec"],
+        truth["zenith"],
+        truth["beam_model_map"],
+        pack_beam_models(
+            [as_dataset(model, CORRELATIONS[basis]) for model in MODELS], frequency
+        ),
+        np.arange(16),
+        truth["receptor_angle"],
+    )
+
+    antenna1, antenna2 = np.triu_indices(n_antenna)
+    shape = (n_time, antenna1.size, len(frequency), len(order))
+    weight = rng.uniform(1.0, 2.0, shape)
+    weight_imaging = rng.uniform(0.5, 3.0, shape) * np.linspace(1, 2, shape[-1])
+    flag = np.zeros(shape, bool)
+    # Between the first two antennas: samples that do not count, and a missing row.
+    weight[0, 1, 0, 1] = 0.0
+    flag[1, 1, 0, 0] = True
+    weight_imaging[2, 1, 0, 1] = np.nan
+    weight[-1, 1] = weight_imaging[-1, 1] = np.nan
+    flag[-1, 1] = True
+    antennas = np.array([f"ea{i:02d}" for i in range(n_antenna)])
+    roles = {"weight": weight, "weight_imaging": weight_imaging, "flag": flag}
+    ms_xdt = xr.DataTree(
+        xr.Dataset(
+            {name.upper(): (DIMS, values) for name, values in roles.items()},
+            coords={
+                "time": np.arange(n_time),
+                "frequency": truth["frequency"],
+                "polarization": labels,
+                "baseline_antenna1_name": ("baseline_id", antennas[antenna1]),
+                "baseline_antenna2_name": ("baseline_id", antennas[antenna2]),
+            },
+            attrs={"data_groups": {"base": {name: name.upper() for name in roles}}},
+        )
+    )
+    ms_xdt["antenna_xds"] = xr.DataTree(xr.Dataset(coords={"antenna_name": antennas}))
+    used = ~flag & np.isfinite(weight_imaging) & (weight > 0)
+    used &= (antenna1 != antenna2)[:, None, None]
+    return SimpleNamespace(
+        ms_xdt=ms_xdt,
+        response=response,
+        order=list(order),
+        used=used,
+        to_correlations=TO_CORRELATIONS[basis],
+        truth={
+            **truth,
+            "uvw": np.zeros((*shape[:2], 3)),
+            "antenna1": antenna1,
+            "antenna2": antenna2,
+            "circular": basis == "circular",
+            "flux": np.ones((1, 4)),
+            "models": MODELS,
+        },
+        weight=np.where(used, weight, np.inf),
+        weight_imaging=np.where(used, weight_imaging, 0.0),
+    )
+
+
+def _image(center, n_l, n_m, cell, frequency=(1.1e9,), stokes=STOKES):
+    """An image of zeros. ``l`` falls along its axis, the reference is not in the middle."""
+    shape = (1, len(frequency), len(stokes), n_l, n_m)
+    dims = ("time", "frequency", "polarization", "l", "m")
+    reference = {"data": list(center), "attrs": {"frame": "icrs", "units": "rad"}}
+    return xr.Dataset(
+        {"SKY_RESIDUAL": (dims, np.zeros(shape))},
+        coords={
+            "time": [0.0],
+            "frequency": np.array(frequency),
+            "polarization": stokes,
+            "l": -(np.arange(n_l) - n_l // 2) * cell,
+            "m": (np.arange(n_m) - n_m // 2) * cell,
+        },
+        attrs={
+            "data_groups": {"residual": {"sky": "SKY_RESIDUAL"}},
+            "coordinate_system_info": {"reference_direction": reference},
+        },
+    )
+
+
+def _direction(center, l, m):  # noqa: E741
+    """Unit vector of the direction cosines to the east and to the north of a direction."""
+    center = exact.unit_vector(center)
+    north, east = exact.north_and_east(center)
+    return l * east + m * north + np.sqrt(1.0 - l**2 - m**2) * center
+
+
+def _axis_to_north(center, direction):
+    """``[4, 4]`` from Stokes parameters relative to the axis ``m`` of an image, carried
+    to a direction, to those relative to north there."""
+    start = exact.unit_vector(center)
+    axis = exact.carried(exact.north_and_east(start)[0], start, direction)
+    north, east = exact.north_and_east(direction)
+    turn = 2.0 * np.arctan2(axis @ east, axis @ north)
+    matrix = np.eye(4)
+    matrix[1:3, 1:3] = [[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]
+    return matrix
+
+
+def _response(observation, direction, uvw=None):
+    """``M T``, ``[n_time, n_baseline, n_frequency, n_correlation, 4]``: the correlations
+    of the data for 1 Jy in each Stokes parameter, relative to north, of a source, with
+    its fringes on the baselines ``uvw`` (m)."""
+    truth = dict(observation.truth)
+    if uvw is not None:
+        truth["uvw"] = uvw
+    ra_dec = [np.arctan2(direction[1], direction[0]), np.arcsin(direction[2])]
+    mueller = exact.mueller_terms(source_ra_dec=np.array([ra_dec]), **truth)
+    return (mueller @ observation.to_correlations)[..., observation.order, :]
+
+
+@pytest.mark.parametrize("basis, declination", [("linear", -0.35), ("circular", 1.4)])
+def test_matrices_are_those_of_the_exact_beams(basis, declination, monkeypatch):
+    """At the nodes, for two Measurement Sets with other antennas, channels and orders of
+    correlations. Each antenna has its own beam model: there is no mean beam."""
+    observations = {
+        "a": _observation(
+            basis, declination, [0, 1], 5e-3, 5, (1.08e9, 1.12e9, 1.3e9), (3, 0, 1, 2)
+        ),
+        "b": _observation(basis, declination, [1, 0], 5e-3, 4, (1.3e9,), seed=2),
+    }
+    img_xds = _image([1.0, declination], 7, 4, 4e-3, (1.1e9, 1.3e9))
+    ps_xdt = {name: observation.ms_xdt for name, observation in observations.items()}
+    responses = {name: observations[name].response for name in observations}
+    sums = make_weight_sums(ps_xdt, img_xds, responses, "base", 2)
+
+    assert min(sums.sizes["l_raster"], sums.sizes["m_raster"]) >= 5
+    assert sums.correlation.values.tolist() == CORRELATIONS[basis]
+    planes = (sums.sizes["frequency"], 4)
+    of_channel = {"a": [0, 0, 1], "b": [1]}
+    sum_of_weights, noise = np.zeros(planes), np.zeros(planes)
+    for name, observation in observations.items():
+        for i, channel in enumerate(of_channel[name]):
+            weight_imaging = observation.weight_imaging[:, :, i]
+            squared = weight_imaging**2 / observation.weight[:, :, i]
+            sum_of_weights[channel, observation.order] += weight_imaging.sum((0, 1))
+            noise[channel, observation.order] += squared.sum((0, 1))
+    np.testing.assert_allclose(sums.SUM_OF_WEIGHTS[0], sum_of_weights, rtol=1e-12)
+    np.testing.assert_allclose(
+        sums.NOISE_MATRIX_SUM[0, ..., 2, 1], noise[..., None] * np.eye(4), rtol=1e-12
+    )
+
+    normalization = make_normalization(sums).isel(time=0)
+    to_stokes = np.linalg.inv(TO_CORRELATIONS[basis]) / sum_of_weights[:, None]
+    covariance = (to_stokes * noise[:, None] @ to_stokes.conj().mT).real
+    for node in [(0, 0), (4, 5), (-1, 2), (7, -1)]:
+        l, m = sums.l_raster.values[node[0]], sums.m_raster.values[node[1]]  # noqa: E741
+        direction = _direction([1.0, declination], l, m)
+        expected = np.zeros((*planes, 4), complex)
+        for name, observation in observations.items():
+            weight_imaging = observation.weight_imaging[..., None]
+            weighted = weight_imaging * _response(observation, direction)
+            for i, channel in enumerate(of_channel[name]):
+                expected[channel, observation.order] += weighted[:, :, i].sum((0, 1))
+        expected = expected @ _axis_to_north([1.0, declination], direction)
+        found = sums.WEIGHT_MATRIX_SUM.values[(0, ..., *node)]
+        np.testing.assert_allclose(found, expected, rtol=0, atol=1e-10)
+
+        # P is inverse to the noise of Stokes I in the flat sky image, and F D = P.
+        matrix = (to_stokes @ expected).real
+        flat_sky = np.linalg.inv(matrix)
+        noise_i = np.sqrt((flat_sky @ covariance @ flat_sky.mT)[:, 0, 0])
+        at_node = normalization.sel(l_raster=l, m_raster=m, method="nearest")
+        primary_beam = at_node.PRIMARY_BEAM.values
+        np.testing.assert_allclose(
+            primary_beam, at_node.SENSITIVITY[:, 0] / noise_i, atol=2e-5
+        )
+        np.testing.assert_allclose(
+            at_node.FLAT_NOISE_MATRIX.values @ matrix,
+            primary_beam[:, None, None] * np.eye(4),
+            atol=2e-5,
+        )
+
+    # The sums of parts of the data, made in small blocks, add up.
+    monkeypatch.setattr(weight_matrix, "_BLOCK_BYTES", 1000)
+    first, second = (
+        make_weight_sums({name: ps_xdt[name]}, img_xds, responses, "base")
+        for name in ps_xdt
+    )
+    xr.testing.assert_allclose(first + second, sums, rtol=1e-12)
+    # A Measurement Set without a valid sample adds nothing.
+    ps_xdt["b"].FLAG[:] = True
+    sums = make_weight_sums(ps_xdt, img_xds, responses, "base")
+    xr.testing.assert_allclose(sums, first, rtol=1e-12)
+
+
+def _normalization(observation, img_xds, n_power=0):
+    ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
+    sums = make_weight_sums(ps_xdt, img_xds, responses, "base")
+    return sums, make_normalization(sums, n_power)
+
+
+def _image_a_source(observation, img_xds, direction, stokes):
+    """The image, in Stokes parameters, of the data of a source by the direct Fourier
+    transform."""
+    gridder = "direct_fourier_transform"
+    uvw = np.random.default_rng(3).uniform(-90, 90, observation.truth["uvw"].shape)
+    ms_xds = observation.ms_xdt.to_dataset().assign(
+        VISIBILITY=(DIMS, _response(observation, direction, uvw) @ stokes),
+        UVW=(("time", "baseline_id", "uvw_label"), uvw),
+    )
+    # As the calculation of the imaging weights leaves them.
+    ms_xds["WEIGHT_IMAGING"] = ms_xds.WEIGHT_IMAGING.where(observation.used)
+    ms_xds.attrs["data_groups"] = {
+        "base": {
+            "correlated_data": "VISIBILITY",
+            "uvw": "UVW",
+            "weight_imaging": "WEIGHT_IMAGING",
+        }
+    }
+    img_xds = img_xds.drop_vars("SKY_RESIDUAL").assign_coords(
+        polarization=ms_xds.polarization.values
+    )
+    img_xds.attrs = {**img_xds.attrs, "data_groups": {"residual": {}}}
+    ps_xdt = {"a": xr.DataTree(ms_xds)}
+    make_undeconvolved_image_single_field(
+        ps_xdt, img_xds, {}, None, "base", "residual", gridder=gridder
+    )
+    GRIDDERS[gridder].uv_to_image(
+        img_xds,
+        image_params={},
+        gcf_xds=None,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="residual",
+        image_data_group_out_modified={"sky": "SKY_RESIDUAL"},
+        overwrite=True,
+        image_data_variables_keep=None,
+        processing_function_threads=1,
+        fft_backend="scipy",
+        complex_dtype=np.complex128,
+    )
+    transform_polarization_basis(img_xds, "stokes", overwrite=True)
+    return img_xds
+
+
+@pytest.mark.parametrize(
+    "basis, declination, order, stokes",
+    [
+        ("circular", 1.4, [0, 1, 2, 3], [1.0, 0.3, -0.5, 0.2]),
+        ("linear", 1.4, [0, 1, 2, 3], [0.8, -0.4, 0.2, -0.1]),
+        ("circular", -0.35, [0, 3], [1.0, 0.0, 0.0, -0.3]),
+        ("linear", 1.5, [0, 3], [1.0, 0.4, 0.0, 0.0]),
+    ],
+)
+def test_a_source_gets_its_flux_times_the_primary_beam(
+    basis, declination, order, stokes, monkeypatch
+):
+    """A source at three pixels, each time alone in the data, near a pole of the sky and
+    with two correlations. ``stokes`` are relative to the axis ``m``: there XX and YY,
+    which do not tell U, need a source without U. The four antennas have pointing errors
+    of 1/200 of the beam: the matrix has the mean pointing, which is good enough for such
+    errors."""
+    monkeypatch.setattr(weight_matrix, "_BLOCK_PIXELS", 10)
+    observation = _observation(basis, declination, [0, 1, 1, 0], 1e-4, order=order)
+    planes = np.flatnonzero(stokes)
+    empty = _image([1.0, declination], 8, 5, 4.5e-3, stokes=[STOKES[i] for i in planes])
+    _, normalization = _normalization(observation, empty, n_power=1)
+    primary_beam = effective_primary_beam(normalization, empty)[0]
+    for i, j in [(0, 4), (6, 0), (3, 2)]:
+        direction = _direction([1.0, declination], empty.l.values[i], empty.m.values[j])
+        flux = _axis_to_north([1.0, declination], direction) @ stokes
+        img_xds = _image_a_source(observation, empty, direction, flux)
+        img_xds["SKY_RESIDUAL"] = img_xds.SKY_RESIDUAL.astype(np.float32)
+        expected = primary_beam[i, j] * flux[planes]
+        before = img_xds.SKY_RESIDUAL.values[0, 0, :, i, j].copy()
+        apply_flat_noise_matrix(img_xds, normalization, processing_function_threads=2)
+        after = img_xds.SKY_RESIDUAL.values[0, 0, :, i, j]
+        assert after.dtype == np.float32
+        assert np.abs(before - expected).max() > 2e-3
+        np.testing.assert_allclose(after, expected, atol=5e-4)
+
+
+def test_noise_is_flat_in_the_flat_noise_image():
+    """The images are so small that all of their pixels see the same beam. Each pixel
+    gets its own draw of the noise of the visibilities."""
+    observation = _observation("circular", -0.35, [0, 1, 1], 3e-3)
+    field = _image(CENTER, 9, 8, 3e-3)
+    sums, normalization = _normalization(observation, field)
+    rng = np.random.default_rng(4)
+    weight, weight_imaging = observation.weight, observation.weight_imaging
+    uvw = rng.uniform(-300.0, 300.0, weight.shape[:2] + (3,))
+    sigma = np.where(np.isfinite(weight), weight, 1.0) ** -0.5
+    to_stokes = np.linalg.inv(observation.to_correlations)
+    levels = []
+    for l, m in [(0.0, 0.0), (-6e-3, 9e-3), (12e-3, -6e-3)]:  # noqa: E741
+        small = _image(CENTER, 90, 100, 1e-9)
+        small = small.assign_coords(l=small.l + l, m=small.m + m)
+        shape = (9000, *weight.shape)
+        noise = sigma * (rng.normal(size=shape) + 1j * rng.normal(size=shape))
+        path = uvw @ [l, m, np.sqrt(1.0 - l**2 - m**2) - 1.0]
+        fringe = np.exp(-2j * np.pi * path * 1.1e9 / exact.SPEED_OF_LIGHT)
+        image = np.einsum("tbfc,ntbfc,tb->nc", weight_imaging, noise, fringe)
+        image = (image / weight_imaging.sum((0, 1, 2)) @ to_stokes.T).real
+
+        variance = np.diagonal(sums.NOISE_MATRIX_SUM.values[0, 0, :, :, 0, 0])
+        variance = variance / sums.SUM_OF_WEIGHTS.values[0, 0] ** 2
+        covariance = (to_stokes * variance @ to_stokes.conj().T).real
+        np.testing.assert_allclose(
+            np.cov(image.T), covariance, atol=0.05 * covariance[0, 0]
+        )
+        small.SKY_RESIDUAL[0, 0] = image.T.reshape(4, 90, 100)
+        apply_flat_noise_matrix(small, normalization)
+        levels.append(small.SKY_RESIDUAL[0, 0].std(dim=("l", "m")).values)
+    sensitivity = normalization.SENSITIVITY.values[0]
+    np.testing.assert_allclose([level[0] for level in levels], sensitivity[0], rtol=0.03)  # fmt: skip
+    np.testing.assert_allclose(levels[0], sensitivity, rtol=0.03)
+
+
+def test_one_round_beam_over_the_whole_sky():
+    """A dish of two wavelengths, whose image has a factor n, with some nodes of the
+    raster outside of the celestial sphere. The second channel has no RL."""
+    dish = {"dish_diameter": 0.6, "blockage_diameter": 0.1}
+    frequency = (1.0e9, 1.2e9)
+    observation = _observation("circular", -0.35, [0, 0], 0.0, frequency=frequency)
+    observation.truth["models"] = [{**dish, "max_radius_1ghz": 2.0}]
+    observation.response["beam_models"] = pack_beam_models(
+        [{"func": "airy", "max_rad_1GHz": 2.0, **dish}], frequency
+    )
+    observation.ms_xdt.FLAG[:, :, 1, 1] = True
+    observation.used[:, :, 1, 1] = False
+    empty = _image(CENTER, 12, 9, 0.13, frequency)
+    sums, normalization = _normalization(observation, empty, n_power=1)
+    assert (sums.l_raster**2 + sums.m_raster**2).max() > 1.0
+    primary_beam = effective_primary_beam(normalization, empty)
+    power = np.zeros((12, 9))
+    for i, j in np.ndindex(12, 9):
+        l, m = empty.l.values[i], empty.m.values[j]  # noqa: E741
+        beam = exact.jones_matrix(observation.truth["models"][0], l, m, 1.0e9, 0.0)
+        power[i, j] = abs(beam[0, 0]) ** 2
+    np.testing.assert_allclose(primary_beam[0], power, atol=1e-4)
+
+    stokes = np.array([1.0, 0.4, -0.3, 0.2])
+    for i, j in [(9, 6), (4, 2)]:
+        direction = _direction(CENTER, empty.l.values[i], empty.m.values[j])
+        img_xds = _image_a_source(observation, empty, direction, stokes)
+        apply_flat_noise_matrix(img_xds, normalization)
+        value = img_xds.SKY_RESIDUAL.values[0, :, :, i, j]
+        np.testing.assert_allclose(value[0], power[i, j] * stokes, atol=1e-5)
+        assert not value[1].any()
+
+    assert not primary_beam[1].any()
+    assert not normalization.FLAT_NOISE_MATRIX[0, 1].any()
+    variance = (observation.weight_imaging**2 / observation.weight).sum((0, 1))[0]
+    variance = variance / observation.weight_imaging.sum((0, 1))[0] ** 2
+    i_v, q_u = np.sqrt((variance[[0, 1]] + variance[[3, 2]]) / 4.0)
+    np.testing.assert_allclose(
+        normalization.SENSITIVITY, [[i_v, q_u, q_u, i_v], [np.inf] * 4], rtol=1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    "beam_model",
+    [
+        read_beam_polynomial_coefficients("EVLA_"),
+        {
+            "func": "casa_airy",
+            "dish_diameter": 25.0,
+            "blockage_diameter": 2.0,
+            "max_rad_1GHz": 0.0132,
+        },
+    ],
+    ids=["polynomial", "casa_airy"],
+)
+def test_beams_that_are_not_those_of_an_aperture(beam_model):
+    """The polynomial has a kink at its end and the Airy disk of CASA a narrow peak at
+    its centre. Both beams end inside of the image, whose pixels are between the nodes."""
+    observation = _observation("circular", -0.35, [0, 0], 0.0)
+    packed = pack_beam_models([beam_model], [1.1e9])
+    observation.response["beam_models"] = packed
+    empty = _image(CENTER, 160, 4, 1.8e-4).assign_coords(m=[0.0, 3e-4, 7e-4, 5e-3])
+    _, normalization = _normalization(observation, empty)
+    primary_beam = effective_primary_beam(normalization, empty)[0]
+    lm = np.stack(np.meshgrid(empty.l, empty.m, indexing="ij"), axis=-1)
+    jones = sample_jones(packed[0], lm.reshape(-1, 2), np.array([1.1e9]), 0.0)
+    power = np.abs(jones[:, 0, 0].reshape(primary_beam.shape)) ** 2
+    assert (power == 0.0).any()
+    strong = power > 0.05
+    np.testing.assert_allclose(primary_beam[strong], power[strong], atol=1e-3)
+    np.testing.assert_allclose(primary_beam, power, atol=1e-2)
+    assert primary_beam.min() >= 0.0
+
+
+def test_only_sums_with_one_raster_can_be_added():
+    """The largest aperture sets the raster, here the long axis of an ellipse, also in a
+    part of the data in which no antenna has it."""
+    parts = []
+    for beam_model_map in ([0, 0], [1, 1]):
+        observation = _observation("circular", -0.35, beam_model_map, 0.0)
+        large = observation.response["beam_models"][1]
+        large["axis_ratio"] = 2.0 * large["axis_ratio"]
+        parts.append(_normalization(observation, _image(CENTER, 9, 10, 4e-3))[0])
+    first, second = parts
+    resolution = (
+        exact.SPEED_OF_LIGHT / 1.1e9 / (2.0 * large["radius"] * large["axis_ratio"])
+    )
+    np.testing.assert_allclose(first.raster_step, 0.11 * resolution.min())
+    make_normalization(first + second)
+
+    # Every third node of one raster is every fourth node of the other.
+    axes = ("l_raster", "m_raster", "raster_step")
+    other = second.assign_coords({axis: 0.75 * second[axis] for axis in axes})
+    for total in (first + other, first + other + second):
+        assert min(total.sizes["l_raster"], total.sizes["m_raster"]) > 4
+        with pytest.raises(ValueError, match="only sums with the same raster"):
+            make_normalization(total)
+
+
+@pytest.mark.parametrize(
+    "step, n_predicted, tolerance", [(0.0, range(5, 20), 5e-4), (2e-4, [59], 1e-12)]
+)
+def test_integrations_that_see_the_same_beam_are_one(
+    step, n_predicted, tolerance, monkeypatch
+):
+    """Integrations along 50 degrees of parallactic angle on one place, and a slow scan
+    that moves by 1/60 of the beam in each integration."""
+    observation = _observation("circular", -0.35, [0, 1], 0.0, 60, scan_step=step)
+    times = set()
+
+    def add_point_source_visibilities(*arguments):
+        times.update(arguments[7]["parallactic_angle"][:, 0])
+        point_source_visibilities.add_point_source_visibilities(*arguments)
+
+    monkeypatch.setattr(
+        weight_matrix, "add_point_source_visibilities", add_point_source_visibilities
+    )
+    sums, _ = _normalization(observation, _image(CENTER, 7, 4, 4e-3))
+    assert len(times) in n_predicted
+    l, m = sums.l_raster.values[4], sums.m_raster.values[-3]  # noqa: E741
+    direction = _direction(CENTER, l, m)
+    weighted = observation.weight_imaging[..., None] * _response(observation, direction)
+    expected = weighted.sum((0, 1, 2)) @ _axis_to_north(CENTER, direction)
+    np.testing.assert_allclose(
+        sums.WEIGHT_MATRIX_SUM.values[0, 0, :, :, 4, -3],
+        expected,
+        atol=tolerance * observation.weight_imaging.sum((0, 1, 2)).max(),
+    )
+
+
+@pytest.mark.parametrize(
+    "change, error, message",
+    [
+        (lambda a: a["ps_xdt"].clear(), ValueError, "has no Measurement Set"),
+        (lambda a: a.update(antenna_responses={}), KeyError, r"has no \['a'\]"),
+        (
+            lambda a: a["ps_xdt"].update(
+                b=_observation("linear", -0.35, [0, 1], 0.0).ms_xdt
+            ),
+            ValueError,
+            "must be the same everywhere",
+        ),
+        (
+            lambda a: a["antenna_responses"]["a"].update(correlation_index=[0, 3]),
+            ValueError,
+            r"\(\(4, 2\), \[0, 1, 2, 3\]\) of the Measurement Set, got \(\(4, 2\), \[0, 3\]\)",
+        ),
+        (
+            lambda a: a["antenna_responses"]["a"].update(
+                parallactic_angle=np.zeros((4, 3))
+            ),
+            ValueError,
+            r"got \(\(4, 3\), ",
+        ),
+        (
+            lambda a: a["antenna_responses"]["a"].update(mueller_selection=[0, 5, 15]),
+            ValueError,
+            r"the Mueller elements \[0, 5, 10, 15\] for .* got .* \[0, 5, 15\]",
+        ),
+        (
+            lambda a: a["antenna_responses"]["a"].update(
+                elevation=np.full((4, 2), np.nan)
+            ),
+            ValueError,
+            r"antenna_responses\['a'\] must have finite values",
+        ),
+        (
+            lambda a: a.update(
+                img_xds=a["img_xds"].drop_vars("time").isel(time=[0, 0])
+            ),
+            ValueError,
+            "one image time plane",
+        ),
+        (
+            lambda a: a.update(img_xds=_image(CENTER, 7, 4, 4e-3, (1.0e9, 1.05e9))),
+            ValueError,
+            "half an image channel",
+        ),
+        (
+            lambda a: a.update(img_xds=_image(CENTER, 7, 4, 4e-3, stokes=["I", "V"])),
+            ValueError,
+            "2 image polarizations for 4",
+        ),
+        (
+            lambda a: a["img_xds"].attrs.pop("coordinate_system_info"),
+            ValueError,
+            "reference direction",
+        ),
+    ],
+)
+def test_data_that_do_not_fit_are_refused(change, error, message):
+    observation = _observation("circular", -0.35, [0, 1], 0.0)
+    arguments = {
+        "ps_xdt": {"a": observation.ms_xdt},
+        "img_xds": _image(CENTER, 7, 4, 4e-3),
+        "antenna_responses": {"a": observation.response, "b": observation.response},
+        "ms_data_group_in_name": "base",
+    }
+    change(arguments)
+    with pytest.raises(error, match=message):
+        make_weight_sums(**arguments)
+
+
+@pytest.mark.parametrize(
+    "image, message",
+    [
+        ({"frequency": (1.2e9,)}, "must have the frequencies"),
+        ({"stokes": ["I", "V", "Q", "U"]}, "must have the Stokes parameters"),
+        ({"n_l": 70}, "The axis l of img_xds must be inside"),
+        ({"n_m": 70}, "The axis m of img_xds must be inside"),
+    ],
+)
+def test_an_image_that_does_not_fit_stays_as_it_is(image, message):
+    observation = _observation("circular", -0.35, [0, 1], 0.0)
+    size = {"n_l": 7, "n_m": 4, "cell": 4e-3}
+    _, normalization = _normalization(observation, _image(CENTER, **size))
+    img_xds = _image(CENTER, **{**size, **image})
+    img_xds.SKY_RESIDUAL[:] = 1.0
+    with pytest.raises(ValueError, match=message):
+        apply_flat_noise_matrix(img_xds, normalization)
+    assert (img_xds.SKY_RESIDUAL == 1.0).all()

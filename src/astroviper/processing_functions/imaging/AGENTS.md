@@ -13,7 +13,7 @@ cube image through the code.
 | `model_update/` | Clean mask, deconvolution, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
-| `normalization/` | uv to image and image to uv, with the grid correction |
+| `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`) |
 | `config_check/` | All checks of the parameters |
 | `utils/` | Cycle control, frequency and plane maps, polarization |
 | `imaging_cycle.py` | The imaging cycles of a cube channel |

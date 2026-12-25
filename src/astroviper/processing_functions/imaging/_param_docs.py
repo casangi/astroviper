@@ -1213,6 +1213,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "variable, each variable is encoded and written in turn in the calling\n"
         "thread."
     ),
+    "apply_flat_noise_matrix.processing_function_threads": (
+        "Number of threads, each of which changes another block of rows. A count\n"
+        "below 1 runs one thread."
+    ),
     "fft_backend": (
         'FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or\n'
         '``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++\n'

@@ -5,7 +5,9 @@ import pytest
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    ANTENNA_ANGLES,
     make_antenna_response,
+    mean_antenna_response,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 
@@ -122,3 +124,41 @@ def test_a_fixed_phase_center_has_one_row():
 def test_unusable_arguments_are_refused(changed, message):
     with pytest.raises(ValueError, match=message):
         make_antenna_response(**{**_arguments(), **changed})
+
+
+def test_mean_antennas():
+    """Each mean is half way between two directions, some of them on both sides of the
+    angle 0. The antennas 0 and 2 have the last of three models."""
+    pi = np.pi
+    response = {
+        **make_antenna_response(**_arguments()),
+        "beam_model_map": np.array([2, 0, 2]),
+        "beam_models": ["first", "without an antenna", "last"],
+        "phase_center_ra_dec": np.array([[0.1, 0.0], [2 * pi - 0.3, 0.0]]),
+        "pointing_ra_dec": np.array(
+            [
+                [[0.2, 0.0], [1.0, 0.5], [2 * pi - 0.3, 0.0]],
+                [[0.6, 0.0], [2.0, -0.5], [0.5, 0.4]],
+            ]
+        ),
+        **dict.fromkeys(ANTENNA_ANGLES, np.array([[3.0, 0.5, -3.1], [2.8, 0.7, 2.0]])),
+    }
+    mean = mean_antenna_response(response)
+    assert mean["beam_models"] == ["first", "last"]
+    np.testing.assert_array_equal(mean["beam_model_map"], [0, 1])
+    np.testing.assert_allclose(mean["pointing_ra_dec"][0], [[1.0, 0.5], [-0.05, 0.0]], atol=1e-14)  # fmt: skip
+    for name in ANTENNA_ANGLES:
+        np.testing.assert_allclose(mean[name], [[0.5, pi - 0.05], [0.7, 2.4]])
+
+    # The direction of an antenna without weight may not be known.
+    weight = np.array([[1.0, 2.0, 0.0], [1.0, 2.0, 0.0]])
+    for name in ("pointing_ra_dec", *ANTENNA_ANGLES):
+        response[name][:, 2] = np.nan
+    mean = mean_antenna_response(response, weight, np.array([0, 0]))
+    np.testing.assert_allclose(mean["phase_center_ra_dec"], [[-0.1, 0.0]], atol=1e-14)
+    np.testing.assert_allclose(mean["pointing_ra_dec"], [[[1.5, 0.0], [0.4, 0.0]]], atol=1e-14)  # fmt: skip
+    for name in ANTENNA_ANGLES:
+        np.testing.assert_allclose(mean[name], [[0.6, 2.9]])
+
+    with pytest.raises(ValueError, match=r"weight must have shape .* = \[2, 3\]"):
+        mean_antenna_response(response, weight[0])
