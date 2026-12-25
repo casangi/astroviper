@@ -46,7 +46,10 @@ return_dict = image_cube_single_field(
 The rest of this section walks down the layers behind that call:
 
 ### 1 Driver — `distributed_applications/imaging/image_cube_single_field.py`
-The user-facing function. It checks the configuration, plans the run in
+The user-facing function hands all its arguments to
+`run_cube_imaging("cube_single_field", ...)` in the same file. This body takes
+the imaging mode and the name of the application from the registry name of the
+imager. It checks the configuration, plans the run in
 memory, checks the input against the plan, and only then creates the output,
 so a configuration or an input that a check refuses leaves no image behind.
 (`make_empty_image_xds`, `make_frequency_parallel_coords`,
@@ -111,7 +114,8 @@ so a configuration or an input that a check refuses leaves no image behind.
 ### 2 Node task — `node_tasks/imaging/image_cube_single_field.py`
 The node task has a **fully explicit, NumPy-documented, standalone-callable
 signature** (`image_cube_single_field(image_params, imaging_weights_params, ...,
-task_coords, data_selection, image_store, input_data_store, ..., graph_mode=True)`);
+task_coords, data_selection, image_store, input_data_store, ..., graph_mode=True)`).
+Its body is `run_cube_imaging_task("cube_single_field", ...)` in the same file:
 it checks its workflow and I/O settings (`check_driver_workflow`) unless
 `input_checked`; the processing function that it calls checks the rest.
 1. Make the empty `img_xds` of the chunk in the correlations

@@ -20,7 +20,8 @@ The distributed application creates the stores.
   tasks never write the same file.
 - A loop over a dimension is here, not in a processing function. The cube task
   images one frequency channel at a time, and each channel has its own imaging
-  cycles.
+  cycles. Its body is `run_cube_imaging_task(imager, ...)`; the public function has
+  the signature with its defaults and hands over all its arguments.
 - Release a large object as soon as it is not necessary. `utils/data_tree.py`
   helps with trees that hold references to themselves: that is each Measurement
   Set with sub-datasets, also one that `isel` made.

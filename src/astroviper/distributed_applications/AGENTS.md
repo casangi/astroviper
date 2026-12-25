@@ -70,6 +70,11 @@ There are two levels: the tasks of the graph, and the threads of one task.
 ## Imaging
 
 - `imaging/driver_steps.py` has the steps that the imaging applications share.
+- `run_cube_imaging(imager, ...)` is the body of a cube application. The public
+  function has the decorators, the signature with its defaults and the docstring,
+  and hands over all its arguments. The body takes from the name of the imager what
+  belongs to one application: `"image_" + imager` is the name of the application, of
+  its node task and of its block in a parameters file.
 - `image_cube_single_field` also takes a Measurement Set v2. XRADIO's
   `xradio_msv2` engine reads it. Run such an input with processes, not threads:
   python-casacore holds the GIL.

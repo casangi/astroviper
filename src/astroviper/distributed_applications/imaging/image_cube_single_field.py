@@ -66,16 +66,19 @@ _PARAMETERS_FILE_ARRAY_IMAGE_PARAMS = (
 )
 
 
-def read_parameters_file(parameters_file):
-    """The ``image_cube_single_field`` arguments of a parameters file.
+def read_parameters_file(parameters_file, application_name="image_cube_single_field"):
+    """The arguments of an application in a parameters file.
 
     Parameters
     ----------
     parameters_file : str
-        JSON file whose ``"image_cube_single_field"`` block maps argument
+        JSON file whose block ``application_name`` maps argument
         names to values, as
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
         writes it.
+    application_name : str, optional
+        Name of the application, and of its block. Default
+        ``"image_cube_single_field"``.
 
     Returns
     -------
@@ -87,7 +90,7 @@ def read_parameters_file(parameters_file):
     import numpy as np
 
     with open(parameters_file) as file:
-        arguments = dict(json.load(file)["image_cube_single_field"])
+        arguments = dict(json.load(file)[application_name])
     arguments.pop("parameters_file", None)
     if isinstance(arguments.get("image_params"), dict):
         image_params = dict(arguments["image_params"])
@@ -121,6 +124,8 @@ def _read_only_mappings_as_dicts(value):
 def _apply_parameters_file(function):
     """Fill the arguments of ``function`` that the caller leaves out from its ``parameters_file``.
 
+    The block of the file has the name of the function.
+
     The arguments the caller passes (by position or keyword) are found by
     binding the call to the signature and win over the file; without a
     ``parameters_file`` the call is forwarded as it is. Read-only mappings in
@@ -137,9 +142,10 @@ def _apply_parameters_file(function):
         arguments = signature.bind_partial(*args, **kwargs).arguments
         if arguments.get("parameters_file") is None:
             return function(*args, **kwargs)
-        return function(
-            **{**read_parameters_file(arguments["parameters_file"]), **arguments}
+        from_file = read_parameters_file(
+            arguments["parameters_file"], function.__name__
         )
+        return function(**{**from_file, **arguments})
 
     return wrapper
 
@@ -1407,9 +1413,152 @@ def image_cube_single_field(
     first (:func:`xradio.measurement_set.convert_msv2_to_processing_set`) or
     using fewer, wider tasks is faster.
     """
+    return run_cube_imaging(
+        "cube_single_field",
+        ps_store=ps_store,
+        image_store=image_store,
+        image_params=image_params,
+        imaging_weights_params=imaging_weights_params,
+        cycle_control_params=cycle_control_params,
+        gridder=gridder,
+        deconvolver=deconvolver,
+        instrument_polarization_basis=instrument_polarization_basis,
+        scan_intents=scan_intents,
+        field_name=field_name,
+        image_data_variables_keep=image_data_variables_keep,
+        compressor=compressor,
+        processing_set_data_group_name=processing_set_data_group_name,
+        single_precision_image=single_precision_image,
+        thread_info=thread_info,
+        processing_function_threads=processing_function_threads,
+        n_mapping_parallelism=n_mapping_parallelism,
+        image_chunking=image_chunking,
+        overwrite=overwrite,
+        memory_mode=memory_mode,
+        cache_directory=cache_directory,
+        write_visibility_model_to_ps=write_visibility_model_to_ps,
+        write_imaging_weights_to_ps=write_imaging_weights_to_ps,
+        clear_cache=clear_cache,
+        vizualize_graph=vizualize_graph,
+        fft_backend=fft_backend,
+        restore=restore,
+        restoration_output=restoration_output,
+        restoring_beam=restoring_beam,
+        psf_fitting_method=psf_fitting_method,
+        gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params=primary_beam_params,
+        clean_mask=clean_mask,
+        auto_mask_params=auto_mask_params,
+        io_engine=io_engine,
+        compute_backend=compute_backend,
+        mpi_cluster_setup=mpi_cluster_setup,
+        reduce_mode=reduce_mode,
+        reduce_n_batch=reduce_n_batch,
+        image_sharding=image_sharding,
+        output_image_format=output_image_format,
+        task_time_kill_switch_seconds=task_time_kill_switch_seconds,
+        monitor_resources_seconds=monitor_resources_seconds,
+        msv2_open_options=msv2_open_options,
+        report=report,
+        report_known_sky_image=report_known_sky_image,
+        find_continuum_first_round=find_continuum_first_round,
+        parameters_file=parameters_file,
+        kernels=kernels,
+        input_checked=input_checked,
+        beam_models=beam_models,
+        beam_model_map=beam_model_map,
+        beam_params=beam_params,
+        visibility_prediction_params=visibility_prediction_params,
+        pointing=pointing,
+        parallactic_angle_site=parallactic_angle_site,
+        sky_components=sky_components,
+    )
+
+
+def run_cube_imaging(
+    imager,
+    ps_store,
+    image_store,
+    image_params,
+    imaging_weights_params,
+    cycle_control_params,
+    gridder,
+    deconvolver,
+    instrument_polarization_basis,
+    scan_intents,
+    field_name,
+    image_data_variables_keep,
+    compressor,
+    processing_set_data_group_name,
+    single_precision_image,
+    thread_info,
+    processing_function_threads,
+    n_mapping_parallelism,
+    image_chunking,
+    overwrite,
+    memory_mode,
+    cache_directory,
+    write_visibility_model_to_ps,
+    write_imaging_weights_to_ps,
+    clear_cache,
+    vizualize_graph,
+    fft_backend,
+    restore,
+    restoration_output,
+    restoring_beam,
+    psf_fitting_method,
+    gridding_kernel_params,
+    primary_beam_params,
+    clean_mask,
+    auto_mask_params,
+    io_engine,
+    compute_backend,
+    mpi_cluster_setup,
+    reduce_mode,
+    reduce_n_batch,
+    image_sharding,
+    output_image_format,
+    task_time_kill_switch_seconds,
+    monitor_resources_seconds,
+    msv2_open_options,
+    report,
+    report_known_sky_image,
+    find_continuum_first_round,
+    parameters_file,
+    *,
+    kernels: str | dict | None = None,
+    input_checked,
+    beam_models,
+    beam_model_map,
+    beam_params,
+    visibility_prediction_params,
+    pointing,
+    parallactic_angle_site,
+    sky_components,
+):
+    """Run an application that makes a cube, with one imager.
+
+    The body of :func:`image_cube_single_field`, which hands over all its arguments.
+
+    Parameters
+    ----------
+    imager : str
+        Registry name of the imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`), whose
+        image has frequency channels. The application, its node task and its processing
+        function have the name ``"image_" + imager``.
+
+    The other parameters are those of :func:`image_cube_single_field`.
+
+    Returns
+    -------
+    dict
+        As for :func:`image_cube_single_field`.
+    """
     # The call as made, for the report: a copy, which the caller's later
     # changes do not reach and which shares no default list of this function.
     call_parameters = dict(locals())
+    del call_parameters["imager"]
     if beam_models is not None:
         from astroviper.processing_functions.imaging.config_check.wide_field import (
             describe_beam_models,
@@ -1423,13 +1572,13 @@ def image_cube_single_field(
         processing_function_threads, compute_backend
     )
 
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CUBE_SINGLE_FIELD,
-            check_config,
-        )
+    from astroviper.processing_functions.imaging.imager_registry import imaging_mode
 
-        check_config(locals(), mode=CUBE_SINGLE_FIELD, require_complete=True)
+    mode = imaging_mode(imager)
+    if not input_checked:
+        from astroviper.processing_functions.imaging.config_check import check_config
+
+        check_config(locals(), mode=mode, require_complete=True)
         if find_continuum_first_round:
             from astroviper.processing_functions.imaging.config_check import (
                 check_find_continuum_first_round,
@@ -1568,7 +1717,7 @@ def image_cube_single_field(
     img_xds = make_empty_image_xds(
         image_params,
         image_data_variables_keep,
-        "image_cube_single_field",
+        f"image_{imager}",
         timing_distributed_application,
     )
 
@@ -1718,14 +1867,12 @@ def image_cube_single_field(
         )
         timing_distributed_application["T_add_lazy_input_data"] = time.time() - start
 
-    from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
-
     spectral_diagnostics = check_task_inputs(
         node_task_data_mapping,
         ps_xdt,
         locals(),
         image_params=image_params,
-        mode=CUBE_SINGLE_FIELD,
+        mode=mode,
         timing=timing_distributed_application,
     )
     img_xds.attrs["input_validation"] = spectral_diagnostics

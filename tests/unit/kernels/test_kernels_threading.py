@@ -71,6 +71,7 @@ def _dict(*carriers):
 CHAIN = {
     # distributed applications and their graph builders
     (f"{DA}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
+    (f"{DA}/imaging/image_cube_single_field.py", "run_cube_imaging"): KEYWORD,
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
@@ -111,6 +112,7 @@ CHAIN = {
     ): CLOSURE,
     # node tasks
     (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
+    (f"{NT}/imaging/image_cube_single_field.py", "run_cube_imaging_task"): KEYWORD,
     (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): KEYWORD,
     (
         f"{NT}/imaging/image_continuum_single_field.py",
@@ -563,6 +565,14 @@ DOCUMENTED_BY = {
     (f"{GR}/gridder_base.py", "Gridder.grid_uv_sampling"): (
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
+    ),
+    (f"{DA}/imaging/image_cube_single_field.py", "run_cube_imaging"): (
+        ":func:`image_cube_single_field`",
+        (f"{DA}/imaging/image_cube_single_field.py", "image_cube_single_field"),
+    ),
+    (f"{NT}/imaging/image_cube_single_field.py", "run_cube_imaging_task"): (
+        ":func:`image_cube_single_field`",
+        (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"),
     ),
     (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): (
         ":func:`image_cube_single_field`",
@@ -1759,11 +1769,11 @@ def test_the_walk_sees_every_edge(tree):
     deconvolve = f"{IM}/model_update/deconvolve.py"
     for edge in [
         # by attribute through the package's re-export (pf.imaging....)
-        ((f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"), cube),
+        ((f"{NT}/imaging/image_cube_single_field.py", "run_cube_imaging_task"), cube),
         ((f"{NT}/imaging/feather.py", "feather"), (f"{IM}/feather.py", "feather_core")),
         # handed to the graph (map), and to the report (make_report)
         (
-            (f"{DA}/imaging/image_cube_single_field.py", "image_cube_single_field"),
+            (f"{DA}/imaging/image_cube_single_field.py", "run_cube_imaging"),
             (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"),
         ),
         (

@@ -113,6 +113,10 @@ def _target(ps_store, image_store, image_params, gridder="a", parameters_file=No
     }
 
 
+# An application reads the block of the file that has its name.
+_target.__name__ = "image_cube_single_field"
+
+
 def test_parameters_file_fills_every_argument(tmp_path):
     """A call with the file alone takes every argument from it; the arrays of
     image_params come back as float arrays."""

@@ -1839,18 +1839,140 @@ def image_cube_single_field(
           and ``write_failed``, whether a chunk could not be written or its
           first round could not be made.
     """
+    return run_cube_imaging_task(
+        "cube_single_field",
+        image_params=image_params,
+        imaging_weights_params=imaging_weights_params,
+        cycle_control_params=cycle_control_params,
+        task_coords=task_coords,
+        data_selection=data_selection,
+        image_store=image_store,
+        input_data_store=input_data_store,
+        processing_set_data_group_name=processing_set_data_group_name,
+        deconvolver=deconvolver,
+        instrument_polarization_basis=instrument_polarization_basis,
+        single_precision_image=single_precision_image,
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+        image_data_variables_keep=image_data_variables_keep,
+        restore=restore,
+        restoration_output=restoration_output,
+        restoring_beam=restoring_beam,
+        psf_fitting_method=psf_fitting_method,
+        gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params=primary_beam_params,
+        clean_mask=clean_mask,
+        auto_mask_params=auto_mask_params,
+        memory_mode=memory_mode,
+        io_engine=io_engine,
+        data_group=data_group,
+        task_id=task_id,
+        input_data=input_data,
+        lazy_input_data=lazy_input_data,
+        graph_mode=graph_mode,
+        image_chunking=image_chunking,
+        image_sharding=image_sharding,
+        output_image_format=output_image_format,
+        task_time_kill_switch_seconds=task_time_kill_switch_seconds,
+        report_statistics=report_statistics,
+        find_continuum_first_round_params=find_continuum_first_round_params,
+        image_frequency_attrs=image_frequency_attrs,
+        kernels=kernels,
+        input_checked=input_checked,
+        gridder=gridder,
+        beam_models=beam_models,
+        beam_model_map=beam_model_map,
+        beam_params=beam_params,
+        visibility_prediction_params=visibility_prediction_params,
+        pointing=pointing,
+        parallactic_angle_site=parallactic_angle_site,
+        sky_components=sky_components,
+    )
+
+
+def run_cube_imaging_task(
+    imager,
+    image_params,
+    imaging_weights_params,
+    cycle_control_params,
+    task_coords,
+    data_selection,
+    image_store,
+    input_data_store,
+    processing_set_data_group_name,
+    deconvolver,
+    instrument_polarization_basis,
+    single_precision_image,
+    processing_function_threads,
+    fft_backend,
+    image_data_variables_keep,
+    restore,
+    restoration_output,
+    restoring_beam,
+    psf_fitting_method,
+    gridding_kernel_params,
+    primary_beam_params,
+    clean_mask,
+    auto_mask_params,
+    memory_mode,
+    io_engine,
+    data_group,
+    task_id,
+    input_data,
+    lazy_input_data,
+    graph_mode,
+    image_chunking,
+    image_sharding,
+    output_image_format,
+    task_time_kill_switch_seconds,
+    report_statistics,
+    find_continuum_first_round_params,
+    *,
+    image_frequency_attrs,
+    kernels: str | dict | None = None,
+    input_checked,
+    gridder,
+    beam_models,
+    beam_model_map,
+    beam_params,
+    visibility_prediction_params,
+    pointing,
+    parallactic_angle_site,
+    sky_components,
+):
+    """Image one frequency chunk of a cube with one imager, and write it to disk.
+
+    The body of :func:`image_cube_single_field`, which hands over all its arguments.
+
+    Parameters
+    ----------
+    imager : str
+        Registry name of the imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`), whose
+        image has frequency channels. The node task and its processing function have the
+        name ``"image_" + imager``.
+
+    The other parameters are those of :func:`image_cube_single_field`.
+
+    Returns
+    -------
+    dict
+        As for :func:`image_cube_single_field`.
+    """
     if not input_checked:
         # The node checks its workflow and I/O settings; the imaging settings
-        # are checked by image_cube_single_field, which it hands input_checked.
+        # are checked by the processing function, which it hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
-            CUBE_SINGLE_FIELD,
             check_driver_workflow,
         )
         from astroviper.processing_functions.imaging.config_check.wide_field import (
             check_wide_field_params,
         )
+        from astroviper.processing_functions.imaging.imager_registry import (
+            imaging_mode,
+        )
 
-        check_driver_workflow(locals(), mode=CUBE_SINGLE_FIELD)
+        check_driver_workflow(locals(), mode=imaging_mode(imager))
         check_wide_field_params(locals())
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         complete_cycle_control_params,
