@@ -1,6 +1,6 @@
 // Python entries of the fast Asp model update: clean and clean_cube of the
-// reference binding (deconvolvers/aspclean/python/bindings.cpp at e0c0d126),
-// with its names, parameters, defaults, docstrings, checks, exceptions and
+// reference binding (deconvolvers/aspclean/python/bindings.cpp), with its
+// names, parameters, defaults, docstrings, checks, exceptions and
 // results, calling aspclean_fast:: instead of aspclean::. The reference's test
 // helpers (psf_gaussian_width, convolve_centered, lbfgs_minimize) are not
 // hooked and not repeated here. The changes, none of which changes a value:
@@ -12,7 +12,7 @@
 //    "declined". In a cube only the planes that need the reference run it,
 //    each alone (ReferencePlanes), unless all do or the cube's arrays overlap;
 //    the call's path is then "fast";
-//  * the PSF and the mask are read in place at any alignment (Unaligned); a
+//  * the PSF and the mask are read in place at any alignment; a
 //    misaligned residual or model is updated through an aligned copy
 //    (Aligned) that goes back to the caller's buffer at the end; an argument
 //    that is the residual or the model itself (the same address) is read from
@@ -578,6 +578,21 @@ py::array_t<T> plane_array(const std::vector<T>& v, py::ssize_t ny, py::ssize_t 
     return a;
 }
 
+// The rows of an image of nx columns, as a pass loads them, and a mask of 0.0 and 1.0 as bytes.
+aspdev::LoadRows rows_of(const std::vector<double>& image, int nx) {
+    return [&image, nx](int j0, int j1, double* rows) {
+        std::copy_n(image.data() + static_cast<std::size_t>(j0) * nx, static_cast<std::size_t>(j1 - j0) * nx, rows);
+    };
+}
+std::vector<unsigned char> mask_bytes(const std::vector<double>& mask) {
+    std::vector<unsigned char> bytes(mask.size());
+    for (std::size_t k = 0; k < mask.size(); ++k) {
+        if (mask[k] != 0.0 && mask[k] != 1.0) throw std::invalid_argument("mask must hold 0 and 1 only");
+        bytes[k] = mask[k] == 1.0;
+    }
+    return bytes;
+}
+
 template <typename T>
 py::dict step_check_t(const py::array& residual, const py::array& psf, const py::array& mask, const Box4& box4,
                       const py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>& positions,
@@ -594,8 +609,9 @@ py::dict step_check_t(const py::array& residual, const py::array& psf, const py:
         throw std::invalid_argument("positions must be (k, 2) and factors (k,)");
     const BoxIndex box = box_index(box4), bbox = box_index(bbox4.value_or(box4));
     const int inx = static_cast<int>(nx), iny = static_cast<int>(ny);
-    std::vector<double> psfd(psfT.size());
-    for (std::size_t k = 0; k < psfT.size(); ++k) psfd[k] = static_cast<double>(psfT[k]);  // the fast's psfd_
+    const std::vector<double> psfd(psfT.begin(), psfT.end());
+    const std::vector<unsigned char> masks = mask_bytes(mask0);
+    const aspdev::PlaneSource source{rows_of(psfd, inx), masks.data(), box, nullptr};
     std::vector<T> dev = host;
 
     const py::ssize_t k = factors.shape(0);
@@ -607,7 +623,7 @@ py::dict step_check_t(const py::array& residual, const py::array& psf, const py:
     HeldSlot held;
     aspdev::Transfers moved;
     aspdev::DeviceLink<T> link(held.table(), held.slot(), inx, iny, &moved);
-    const bool entered = link.enter(dev.data(), psfd.data(), mask0.data(), box);
+    const bool entered = link.enter(dev.data(), source);
     r["entered"] = entered;
     py::ssize_t done = 0, nonfinite = -1;
     if (entered) {
@@ -647,7 +663,7 @@ py::dict step_check_t(const py::array& residual, const py::array& psf, const py:
             done = s + 1;
             if (reenter && s + 1 < k) {
                 link.leave(dev.data());
-                if (!link.enter(dev.data(), psfd.data(), mask0.data(), box))
+                if (!link.enter(dev.data(), source))
                     throw std::runtime_error("asp device: a plane that entered once did not enter again");
             }
         }
@@ -689,15 +705,14 @@ py::dict sum_check_t(const py::array& plane, const Box4& box4) {
     const std::vector<T> input = plane_copy<T>(plane, "plane", ny, nx);
     const BoxIndex box = box_index(box4);
     const int inx = static_cast<int>(nx), iny = static_cast<int>(ny);
-    std::vector<double> psfd(input.size(), 0.0), mask0(input.size(), 0.0);
-    if (!box.empty() && box.i0 >= 0 && box.j0 >= 0 && box.i1 < inx && box.j1 < iny)
-        for (int j = box.j0; j <= box.j1; ++j)
-            for (int i = box.i0; i <= box.i1; ++i) mask0[static_cast<std::size_t>(j) * nx + i] = 1.0;
+    const std::vector<double> psfd(input.size(), 0.0);
+    const std::vector<unsigned char> masks(input.size(), 1);
+    const aspdev::PlaneSource source{rows_of(psfd, inx), masks.data(), box, nullptr};
     std::vector<T> dev = input;
     py::dict r;
     HeldSlot held;
     aspdev::DeviceLink<T> link(held.table(), held.slot(), inx, iny);
-    const bool entered = link.enter(dev.data(), psfd.data(), mask0.data(), box);
+    const bool entered = link.enter(dev.data(), source);
     r["entered"] = entered;
     r["nonfinite"] = false;
     if (!entered) return r;
@@ -1292,6 +1307,19 @@ static py::buffer_info check_array(py::array& arr, const char* name, int ndim,
     return info;
 }
 
+// The clean mask: of the images' type or bool, with their shape; empty for none.
+template <typename T>
+static py::buffer_info check_mask(py::array& mask, int ndim, const std::vector<py::ssize_t>& shape) {
+    if (mask.size() == 0) return {};
+    return mask.dtype().equal(py::dtype::of<bool>()) ? check_array<bool>(mask, "mask", ndim, shape, false)
+                                                     : check_array<T>(mask, "mask", ndim, shape, false);
+}
+template <typename T>
+static aspclean::CleanMask<T> clean_mask(const py::buffer_info& mask) {
+    if (mask.itemsize == sizeof(bool)) return {nullptr, static_cast<const bool*>(mask.ptr)};
+    return {static_cast<const T*>(mask.ptr), nullptr};
+}
+
 // The iteration history fields (record_iteration_history), with their records.
 static const std::pair<const char*, std::vector<double> aspclean::AspResult::*>
     kIterationHistoryRecords[] = {
@@ -1386,21 +1414,15 @@ private:
     T* data_ = nullptr;
 };
 
-template <typename T>
-static aspclean_fast::Unaligned<T> items(const void* p) {
-    return {static_cast<const unsigned char*>(p)};
-}
-
-// A read-only argument at `p` (null: absent): read in place at any alignment,
-// or from the residual's or the model's working buffer when it is that array
-// itself (the same address), so that the kernel sees the updates of it, as the
+// A read-only argument at `p` (null: absent): where it is, at any alignment,
+// or the residual's or the model's working buffer when it is that array itself
+// (the same address), so that the kernel sees the updates of it, as the
 // reference, which works in place, does.
 template <typename T>
-static aspclean_fast::Unaligned<T> read_only(const void* p, const void* residual, const T* residual_data,
-                                            const void* model, const T* model_data) {
-    if (p != nullptr && p == residual) return items<T>(residual_data);
-    if (p != nullptr && p == model) return items<T>(model_data);
-    return items<T>(p);
+static const T* read_only(const T* p, const void* residual, const T* residual_data, const void* model,
+                          const T* model_data) {
+    if (p == nullptr) return nullptr;
+    return p == residual ? residual_data : p == model ? model_data : p;
 }
 
 // Whether two checked arrays share a byte (an absent mask shares none).
@@ -1424,8 +1446,9 @@ static bool declines(const py::buffer_info& residual, const py::buffer_info& mod
                      const py::buffer_info& mask, int threads) {
     if (entangled(residual, model)) return true;
     py::gil_scoped_release release;
-    return aspclean_fast::needs_reference<T>(items<T>(residual.ptr), items<T>(model.ptr), items<T>(psf.ptr),
-                                             items<T>(mask.ptr), static_cast<std::size_t>(residual.size),
+    return aspclean_fast::needs_reference<T>(static_cast<const T*>(residual.ptr), static_cast<const T*>(model.ptr),
+                                             static_cast<const T*>(psf.ptr), clean_mask<T>(mask),
+                                             static_cast<std::size_t>(residual.size),
                                              static_cast<std::size_t>(psf.size), threads);
 }
 
@@ -1481,9 +1504,7 @@ static py::dict plane_impl(py::array residual, py::array psf, py::array model,
     py::buffer_info mi = check_array<T>(model, "model", 2, shp, true);
     py::buffer_info pi = check_array<T>(psf, "psf", 2, shp, false);
 
-    py::buffer_info ki;
-    if (mask.size() > 0) ki = check_array<T>(mask, "mask", 2, shp, false);
-    // No mask: a null pointer (ki holds none).
+    py::buffer_info ki = check_mask<T>(mask, 2, shp);
     aspclean_fast::check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode,
                                   asp_scale_normalization_method, options.asp_min_mask_coverage);
     if (declines<T>(ri, mi, pi, ki, processing_function_threads))
@@ -1498,12 +1519,14 @@ static py::dict plane_impl(py::array residual, py::array psf, py::array model,
     divergence.max_iter_divergence = max_iter_divergence;
     divergence.rms_factor = divergence_rms_factor;
     divergence.peak_factor = divergence_peak_factor;
+    const T* const psfp = read_only(static_cast<const T*>(pi.ptr), ri.ptr, rd.get(), mi.ptr, modelp);
+    aspclean::CleanMask<T> searched = clean_mask<T>(ki);
+    searched.values = read_only(searched.values, ri.ptr, rd.get(), mi.ptr, modelp);
     aspclean::AspResult res;
     {
         py::gil_scoped_release release;  // C++ touches no Python objects
         res = aspclean_fast::aspclean_plane<T>(
-            rd.get(), modelp, read_only<T>(pi.ptr, ri.ptr, rd.get(), mi.ptr, modelp),
-            read_only<T>(ki.ptr, ri.ptr, rd.get(), mi.ptr, modelp), nx, ny, gain, threshold_per_cycle,
+            rd.get(), modelp, psfp, searched, nx, ny, gain, threshold_per_cycle,
             max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width, asp_largest_scale,
             asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run,
             verbose, divergence, processing_function_threads, options);
@@ -1670,8 +1693,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
     const std::vector<py::ssize_t> pshp = {nt, nf, np_psf, ny, nx};
     py::buffer_info pi = check_array<T>(psf, "psf", 5, pshp, false);
 
-    py::buffer_info ki;
-    if (mask.size() > 0) ki = check_array<T>(mask, "mask", 5, shp, false);
+    py::buffer_info ki = check_mask<T>(mask, 5, shp);
 
     // Per-plane iteration control: threshold_per_cycle (float64) and
     // max_iter_per_cycle_updated (int32) are (nt, nf, np_img) arrays so every
@@ -1682,7 +1704,6 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
         check_array<double>(threshold_per_cycle, "threshold_per_cycle", 3, cshp, false);
     py::buffer_info nit_info =
         check_array<int>(max_iter_per_cycle_updated, "max_iter_per_cycle_updated", 3, cshp, false);
-    // No mask: a null pointer (ki holds none).
     aspclean_fast::check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode,
                                   asp_scale_normalization_method, options.asp_min_mask_coverage);
     if (entangled(ri, mi)) return run_reference("clean_cube", arguments());
@@ -1693,9 +1714,9 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
     int ndeclined = 0;
     {
         py::gil_scoped_release release;
-        ndeclined = aspclean_fast::planes_needing_reference<T>(items<T>(ri.ptr), items<T>(mi.ptr), items<T>(pi.ptr),
-                                                                items<T>(ki.ptr), nt, nf, np_img, np_psf, plane,
-                                                                processing_function_threads, declined.data());
+        ndeclined = aspclean_fast::planes_needing_reference<T>(
+            static_cast<const T*>(ri.ptr), static_cast<const T*>(mi.ptr), static_cast<const T*>(pi.ptr),
+            clean_mask<T>(ki), nt, nf, np_img, np_psf, plane, processing_function_threads, declined.data());
     }
     // The reference runs the whole cube when all its planes need it, or when
     // some do and the PSF or the mask overlaps the residual or the model (the
@@ -1722,7 +1743,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
         reference.run = [&](int p, int threads) {
             py::gil_scoped_acquire gil;
             const int tt = p / (nf * np_img), nn = (p / np_img) % nf, pp = p % np_img;
-            const std::size_t off = static_cast<std::size_t>(p) * plane * sizeof(T);
+            const std::size_t first = static_cast<std::size_t>(p) * plane, off = first * sizeof(T);
             const std::size_t psf_off =
                 ((static_cast<std::size_t>(tt) * nf + nn) * np_psf + (np_psf == 1 ? 0 : pp)) * plane * sizeof(T);
             const std::vector<py::ssize_t> one = {1, 1, 1, ny, nx};
@@ -1732,7 +1753,8 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
             a["model"] = py::array(model.dtype(), one, reinterpret_cast<unsigned char*>(modelp) + off, model);
             a["psf"] = py::array(psf.dtype(), one, static_cast<const unsigned char*>(pi.ptr) + psf_off, psf);
             if (ki.ptr != nullptr)
-                a["mask"] = py::array(mask.dtype(), one, static_cast<const unsigned char*>(ki.ptr) + off, mask);
+                a["mask"] = py::array(mask.dtype(), one,
+                                      static_cast<const unsigned char*>(ki.ptr) + first * ki.itemsize, mask);
             py::array_t<double> threshold(std::vector<py::ssize_t>{1, 1, 1});
             py::array_t<int> limit(std::vector<py::ssize_t>{1, 1, 1});
             *threshold.mutable_data() = thr.get()[p];
@@ -1749,12 +1771,14 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
     divergence.max_iter_divergence = max_iter_divergence;
     divergence.rms_factor = divergence_rms_factor;
     divergence.peak_factor = divergence_peak_factor;
+    const T* const psfp = read_only(static_cast<const T*>(pi.ptr), ri.ptr, rd.get(), mi.ptr, modelp);
+    aspclean::CleanMask<T> searched = clean_mask<T>(ki);
+    searched.values = read_only(searched.values, ri.ptr, rd.get(), mi.ptr, modelp);
     {
         py::gil_scoped_release release;
         aspclean_fast::aspclean_cube<T>(
-            rd.get(), modelp, read_only<T>(pi.ptr, ri.ptr, rd.get(), mi.ptr, modelp),
-            read_only<T>(ki.ptr, ri.ptr, rd.get(), mi.ptr, modelp), nt, nf, np_img, np_psf, nx,
-            ny, gain, thr.get(), nit.get(), asp_fused_threshold, asp_psf_width, asp_largest_scale,
+            rd.get(), modelp, psfp, searched, nt, nf, np_img, np_psf, nx, ny, gain, thr.get(),
+            nit.get(), asp_fused_threshold, asp_psf_width, asp_largest_scale,
             asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run,
             processing_function_threads, divergence, results.data(), options, reference);
     }
@@ -1903,7 +1927,7 @@ namespace certified_entries {
 
 inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
     aspclean_fast::CertifiedForce f;
-    const std::string takes = " (asp=fast takes radius_scale, replay_at, snapshot_fails and byte_mask)";
+    const std::string takes = " (asp=fast takes radius_scale, replay_at and snapshot_fails)";
     for (const auto& item : force) {
         if (!py::isinstance<py::str>(item.first))
             throw py::value_error("_force: keys are knob names" + takes + ", not " +
@@ -1944,10 +1968,6 @@ inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
             if (!py::isinstance<py::bool_>(v))
                 throw py::value_error("_force: snapshot_fails=" + value + ": expected True or False");
             f.snapshot_fails = v.cast<bool>();
-        } else if (key == "byte_mask") {
-            if (!py::isinstance<py::bool_>(v))
-                throw py::value_error("_force: byte_mask=" + value + ": expected True or False");
-            f.byte_mask = v.cast<bool>();
         } else if (key == "nonfinite_at" || key == "fail_at" || key == "poison") {
             throw py::value_error("_force: " + key + " is a device knob of asp=gpu" + takes);
         } else {
@@ -1957,14 +1977,13 @@ inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
     return f;
 }
 
-// The knobs of `force` as parse_force reads them, every one: {radius_scale, replay_at, snapshot_fails, byte_mask}.
+// The knobs of `force` as parse_force reads them, every one: {radius_scale, replay_at, snapshot_fails}.
 inline py::dict parsed_force(const py::dict& force) {
     const aspclean_fast::CertifiedForce f = parse_force(force);
     py::dict d;
     d["radius_scale"] = f.radius_scale;
     d["replay_at"] = f.replay_at;
     d["snapshot_fails"] = f.snapshot_fails;
-    d["byte_mask"] = f.byte_mask;
     return d;
 }
 
@@ -1983,7 +2002,6 @@ inline py::tuple with_force(const py::module_& m, const py::dict& force, const s
     py::dict stats;
     stats["planes"] = s.planes.load();
     stats["certified_planes"] = s.certified_planes.load();
-    stats["byte_mask_planes"] = s.byte_mask_planes.load();
     stats["snapshots"] = s.snapshots.load();
     stats["box_passes"] = s.box_passes.load();
     stats["cached_searches"] = s.cached_searches.load();
@@ -1997,11 +2015,11 @@ inline py::tuple with_force(const py::module_& m, const py::dict& force, const s
 
 template <typename T>
 inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, const std::array<int, 4>& box,
-                             const std::array<int, 4>& bbox, int threads, bool byte_mask) {
+                             const std::array<int, 4>& bbox, int threads) {
     const int ny = static_cast<int>(residual.shape(0)), nx = static_cast<int>(residual.shape(1));
-    if (!mask0.dtype().equal(py::dtype::of<double>()) || mask0.ndim() != 2 || mask0.shape(0) != ny ||
+    if (!mask0.dtype().equal(py::dtype::of<bool>()) || mask0.ndim() != 2 || mask0.shape(0) != ny ||
         mask0.shape(1) != nx || !(mask0.flags() & py::array::c_style))
-        throw py::value_error("_pass_check: mask0 must be a C-contiguous float64 array of the residual's shape");
+        throw py::value_error("_pass_check: mask0 must be a C-contiguous bool array of the residual's shape");
     const bool empty = box[0] == nx && box[1] == ny && box[2] == -1 && box[3] == -1;
     const bool inBbox =
         0 <= bbox[0] && bbox[0] <= bbox[2] && bbox[2] < nx && 0 <= bbox[1] && bbox[1] <= bbox[3] && bbox[3] < ny;
@@ -2010,8 +2028,8 @@ inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, 
     if (!inBbox || !(empty || inside))
         throw py::value_error("_pass_check: bbox must lie in the plane and box in bbox (or be {nx, ny, -1, -1})");
     const aspclean_fast::PassCheck c =
-        aspclean_fast::pass_check<T>(static_cast<const T*>(residual.data()), static_cast<const double*>(mask0.data()),
-                                     nx, ny, box.data(), bbox.data(), threads, byte_mask);
+        aspclean_fast::pass_check<T>(static_cast<const T*>(residual.data()), static_cast<const bool*>(mask0.data()),
+                                     nx, ny, box.data(), bbox.data(), threads);
     py::dict d;
     d["peak"] = c.peak;
     d["peak_signed"] = c.peak_signed;
@@ -2028,13 +2046,13 @@ inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, 
 }
 
 inline py::dict pass_check(const py::array& residual, const py::array& mask0, const std::array<int, 4>& box,
-                           const std::array<int, 4>& bbox, int threads, bool byte_mask) {
+                           const std::array<int, 4>& bbox, int threads) {
     if (residual.ndim() != 2 || !(residual.flags() & py::array::c_style))
         throw py::value_error("_pass_check: residual must be a C-contiguous 2-D array");
     if (residual.dtype().equal(py::dtype::of<float>()))
-        return pass_check_t<float>(residual, mask0, box, bbox, threads, byte_mask);
+        return pass_check_t<float>(residual, mask0, box, bbox, threads);
     if (residual.dtype().equal(py::dtype::of<double>()))
-        return pass_check_t<double>(residual, mask0, box, bbox, threads, byte_mask);
+        return pass_check_t<double>(residual, mask0, box, bbox, threads);
     throw py::value_error("_pass_check: residual must be float32 or float64");
 }
 
@@ -2057,7 +2075,7 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
     // _parse_force and returns a wrapper of _with_force (the result only); the tests read the counts from _with_force.
     m.def("_parse_force", &certified_entries::parsed_force,
           "Tests (lane U1): the test knobs of force (bind's _force) as _with_force reads them, every one: a dict of "
-          "radius_scale, replay_at, snapshot_fails and byte_mask; ValueError naming a key or value it refuses.",
+          "radius_scale, replay_at and snapshot_fails; ValueError naming a key or value it refuses.",
           py::arg("force"));
     m.def(
         "_with_force",
@@ -2066,16 +2084,13 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
         },
         "Tests (lane U1): run clean or clean_cube (entry) with the test knobs force, a dict of radius_scale (a "
         "number >= 1 that multiplies every box pass's radius), replay_at (the k-th divergence decision on a "
-        "box pass's sum replays the plane; 0 off), snapshot_fails (True: every replay snapshot's allocation "
-        "fails) and byte_mask (False: the box pass reads the scale-0 mask's double rows, not its bytes); returns "
-        "(the entry's result, the call's counts).",
+        "box pass's sum replays the plane; 0 off) and snapshot_fails (True: every replay snapshot's allocation "
+        "fails); returns (the entry's result, the call's counts).",
         py::arg("force"), py::arg("entry"));
     m.def("_pass_check", &certified_entries::pass_check,
-          "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 over box {i0, j0, i1, j1} (or "
-          "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both. byte_mask: the "
-          "box pass reads mask0 as bytes (U1.2; mask0 must hold only 1.0 and +0.0 in the box).",
-          py::arg("residual"), py::arg("mask0"), py::arg("box"), py::arg("bbox"), py::arg("threads") = 1,
-          py::arg("byte_mask") = false);
+          "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 (bool) over box {i0, j0, i1, j1} (or "
+          "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both.",
+          py::arg("residual"), py::arg("mask0"), py::arg("box"), py::arg("bbox"), py::arg("threads") = 1);
 #endif
     // The baseline routines only: what isa "best" and "generic" both select
     // (the isa option is taken by bind() of __init__.py, so that these entries

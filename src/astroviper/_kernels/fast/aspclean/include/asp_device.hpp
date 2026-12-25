@@ -25,19 +25,20 @@
 //    slots (per slot a stream and its device buffers; with shared_psf one PSF
 //    buffer for all), the pixel floor and the test knobs, and the call's
 //    counts (DeviceStats); the calling thread's table is thread_table();
-//  * DeviceLink<T>: one plane on one slot. enter() uploads the PSF as doubles
-//    (once per plane), the scale-0 box mask as bytes (once per plane, checked
-//    to be exactly 0.0 or 1.0) and the residual; step() runs one Hogbom-mode
-//    point update on the device (cuda/asp_exact.cu) and returns the box's
-//    extrema and its sum of squares as a Sum; leave() downloads the residual;
+//  * DeviceLink<T>: one plane on one slot. enter() uploads the residual;
+//    step() runs one Hogbom-mode point update on the device
+//    (cuda/asp_exact.cu) and returns the box's extrema and its sum of squares
+//    as a Sum; the PSF (as doubles) and the scale-0 box mask (as bytes) go up
+//    at the first step that reads them, from the host's own arrays, a few rows
+//    at a time (PlaneSource); leave() downloads the residual;
 //  * StepResult and its decoding into the values of the host's serial scans
 //    (masked_peak: peakResidualMasked; search_extrema: the scale-0
 //    find_max_abs_mask_box).
 //
 // Part 3, a plane's device mode inside the fast cleaner (DESIGN §5, P6):
 //  * PlaneDevice<T>: made by clean_plane for every plane it cleans, it holds
-//    the plane's snapshot (its residual and model at the first write), its
-//    slot (taken at the plane's first write, returned at its end) and its
+//    the plane's snapshot (its residual and model at the first write,
+//    asp_snapshot.hpp), its slot (taken at the plane's first write, returned at its end) and its
 //    DeviceLink, applies the test knobs, and restores the snapshot for the
 //    replay;
 //  * call_table() and ThreadTable: the calling thread's table, gated on its
@@ -79,6 +80,7 @@
 
 #include "asp_certified.hpp"  // Replay, Uncertain, NonFinite, DeviceFailure, Sum, require_exact, CertifiedStopTest
 #include "asp_clean.hpp"  // deconvolvers::PlaneStopTest, DivergenceControl, StopReason
+#include "asp_snapshot.hpp"
 #include "cuda_driver.hpp"
 #include "strict_fp.hpp"
 
@@ -216,6 +218,16 @@ struct Slot {
     std::shared_ptr<ExecCache> exec = make_exec_cache();  // what the executor keeps between passes (R4, R7)
 };
 
+// What the device's copies of a plane's PSF and box mask are made from, when a step needs them: the rows of the PSF as
+// doubles, the masks of the scales (nx ny bytes, whose bit 0 is the mask of scale 0), the box of scale 0, and the key
+// of a PSF that planes share (the host PSF's address; null: never shared). They outlive the plane's steps.
+struct PlaneSource {
+    LoadRows psf;
+    const unsigned char* masks = nullptr;
+    BoxIndex box;
+    const void* psfKey = nullptr;
+};
+
 // The counts of a call (its table's), for the trace (_take_device_stats). The
 // planes add theirs at their end; times are summed over the planes.
 struct DeviceStats {
@@ -328,6 +340,16 @@ struct DeviceTable {
     }
     void return_slot(int slot) { busy_[static_cast<std::size_t>(slot)].store(false); }
 
+    // A slot as the executor takes it, its transfers counted in `transfers`.
+    ExecSlot exec_slot(const Slot& s, Transfers* transfers) const {
+        ExecSlot e{driver, s.stream, &passKernels, s.stage2, transfers};
+        e.cache = s.exec.get();
+        e.residual = s.residual;
+        e.residualBytes = s.residualBytes;
+        e.result = s.result;
+        return e;
+    }
+
     // The step kernel of the residual's type (null when it was not compiled).
     template <typename T>
     cudadrv::CUfunction step() const {
@@ -377,22 +399,19 @@ public:
     // Moves the plane's residual (nx * ny values) to the device, or returns
     // false, having changed nothing, when the plane cannot go there: a side
     // above kMaxSide, an empty box, a box outside the plane or of more than
-    // kMaxBoxPixels, a buffer of the slot too small, a box mask that is not
-    // exactly 0.0 and 1.0 (+0.0 and 1.0 bit for bit), or a table with a shared
-    // PSF that holds another plane's PSF (psfKey: the host PSF's address; null
-    // never shares), which then keep the plane on the host for good. At the
-    // plane's first entry it keeps the PSF (psfd, nx * ny doubles: the fast's
-    // psfd_, which outlives the link) and the bytes of the box mask (mask0: the
-    // scale-0 mask, nx * ny doubles), and claims the shared buffer for its PSF;
-    // they go up lazily (R5): the box mask at the first step or measure, the
-    // PSF at the first step (into the shared buffer once per table), so that a
-    // plane whose passes only read the residual moves neither. Every entry
-    // moves the residual only when the device copy is stale.
-    bool enter(const T* residual, const double* psfd, const double* mask0, BoxIndex box,
-               const void* psfKey = nullptr) {
+    // kMaxBoxPixels, a buffer of the slot too small, or a table with a shared
+    // PSF that holds another plane's PSF, which then keep the plane on the
+    // host for good. At the plane's first entry it keeps `source` and claims
+    // the shared buffer for its PSF; the PSF and the box mask go up lazily
+    // (R5): the box mask at the first step or measure, the PSF at the first
+    // step (into the shared buffer once per table), so that a plane whose
+    // passes only read the residual moves neither. Every entry moves the
+    // residual only when the device copy is stale.
+    bool enter(const T* residual, const PlaneSource& source) {
         if (!eligible_) return false;
         const std::size_t n = static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
         if (!planeReady_) {
+            const BoxIndex& box = source.box;
             eligible_ = false;  // until every check has passed
             if (nx_ < 1 || ny_ < 1 || nx_ > kMaxSide || ny_ > kMaxSide || box.empty() || box.i0 < 0 ||
                 box.j0 < 0 || box.i1 >= nx_ || box.j1 >= ny_)
@@ -402,23 +421,11 @@ public:
                 slot_.psfBytes < sizeof(double) * n || slot_.maskBytes < nb ||
                 slot_.rowsBytes < kRowBytes * static_cast<std::size_t>(box.height()))
                 return false;
-            std::vector<unsigned char> bytes(nb);
-            std::size_t k = 0;
-            for (int j = box.j0; j <= box.j1; ++j) {
-                const double* row = mask0 + static_cast<std::size_t>(j) * nx_;
-                for (int i = box.i0; i <= box.i1; ++i) {
-                    std::uint64_t bits;
-                    std::memcpy(&bits, row + i, sizeof bits);
-                    if (bits != kOneBits && bits != 0) return false;
-                    bytes[k++] = bits == kOneBits ? 1 : 0;
-                }
-            }
-            if (table_.shared_psf && (psfKey == nullptr || !table_.claim_psf(psfKey))) return false;
+            if (table_.shared_psf && (source.psfKey == nullptr || !table_.claim_psf(source.psfKey))) return false;
             box_ = box;
             nb_ = static_cast<double>(nb);
             whole_ = box.i0 == 0 && box.j0 == 0 && box.i1 == nx_ - 1 && box.j1 == ny_ - 1;
-            psfd_ = psfd;
-            maskBytes_ = std::move(bytes);
+            source_ = source;
             eligible_ = true;
             planeReady_ = true;
         }
@@ -486,26 +493,30 @@ public:
 
 private:
     // The PSF and the box mask, each at the first launch that reads it (R5): into the slot's buffers, the PSF into
-    // the table's shared buffer once per table; the step's or the measure's wait follows the copies (the host data
-    // outlive them: psfd_ is the fast's psfd_, the mask's bytes are freed after that wait).
+    // the table's shared buffer once per table.
     void ensure_psf() {
         if (psfReady_) return;
-        const std::size_t bytes = sizeof(double) * static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
+        const auto upload = [&](const char* what) {
+            upload_rows(table_.exec_slot(slot_, transfers_), slot_.psf, ny_, nx_, source_.psf, what);
+        };
         if (table_.shared_psf) {
-            const bool uploaded = table_.upload_shared_psf([&] {
-                copy_up(slot_.psf, psfd_, bytes, "the shared PSF");
-                sync("the shared PSF upload");
-            });
-            if (uploaded) ++psfUploads_;
+            if (table_.upload_shared_psf([&] { upload("the shared PSF"); })) ++psfUploads_;
         } else {
-            copy_up(slot_.psf, psfd_, bytes, "the PSF");
+            upload("the PSF");
             ++psfUploads_;
         }
         psfReady_ = true;
     }
     void ensure_mask() {
         if (maskReady_) return;
-        copy_up(slot_.mask, maskBytes_.data(), maskBytes_.size(), "the box mask");
+        const int width = static_cast<int>(box_.width());
+        upload_mask(table_.exec_slot(slot_, transfers_), slot_.mask, static_cast<int>(box_.height()), width, 0,
+                    [&](int, int r0, int r1, unsigned char* bytes) {
+                        for (int r = r0; r < r1; ++r) {
+                            const unsigned char* row = source_.masks + static_cast<std::size_t>(box_.j0 + r) * nx_ + box_.i0;
+                            for (int i = 0; i < width; ++i) *bytes++ = row[i] & 1;
+                        }
+                    }, "the box mask");
         ++maskUploads_;
         maskReady_ = true;
     }
@@ -541,7 +552,6 @@ private:
             residualGen_ = next_stamp();
         }
         sync("the device step");
-        if (!maskBytes_.empty()) maskBytes_ = std::vector<unsigned char>();  // on the device now (ensure_mask)
         StepWords w;
         std::memcpy(&w, slot_.pinned, sizeof w);
         if (w.flag != 0) throw NonFinite("asp device: a device step made a value that is not finite");
@@ -620,8 +630,6 @@ public:
     std::int64_t mask_uploads() const { return maskUploads_; }  // 0 or 1
 
 private:
-    static constexpr std::uint64_t kOneBits = 0x3ff0000000000000ULL;  // 1.0
-
     void check(cudadrv::CUresult result, const char* what) const {
         if (result != cudadrv::kSuccess)
             throw DeviceFailure(std::string("asp device: ") + what + " failed: " + table_.driver->error_name(result));
@@ -649,9 +657,7 @@ private:
     bool modelHost_ = true, modelDevice_ = false;
     std::int64_t residualUploads_ = 0;
     std::uint64_t residualGen_ = next_stamp();  // residual_generation
-    // the PSF and the box mask, uploaded lazily (R5): kept from the plane's first entry until then
-    const double* psfd_ = nullptr;
-    std::vector<unsigned char> maskBytes_;
+    PlaneSource source_;  // of the PSF and the box mask, uploaded lazily (R5)
     bool psfReady_ = false, maskReady_ = false;
     std::int64_t psfUploads_ = 0, maskUploads_ = 0;
 };
@@ -721,7 +727,7 @@ private:
 //  * before_write(): at the plane's first write to its residual or model (the
 //    residual phase's write-back, a point update, a scale update) it takes a
 //    free slot, unless a device pass took one first (acquire), which it keeps
-//    to its end, and keeps a copy of both arrays (2 b N bytes): the snapshots
+//    to its end, and keeps a copy of both arrays (Snapshot, 2 b N bytes): these
 //    are bounded by the slots (DESIGN §10, P6). A plane that finds every slot
 //    taken there, or has no room for the copy, stays on the host for good; a
 //    plane with no snapshot never enters.
@@ -737,18 +743,19 @@ private:
 //    device's copy is then stale, DeviceLink::host_wrote).
 //  * enter(): HOST -> DEVICE, at a Hogbom run's second point update (or its
 //    first, with a pass placed, when the device's copy is valid: R6), on the
-//    plane's slot; a plane that the slot or its box mask cannot take stays on
-//    the host for good and returns its slot (DeviceLink::enter).
+//    plane's slot; a plane that the slot cannot take stays on the host for
+//    good and returns its slot (DeviceLink::enter).
 //  * step(), leave(): the device step and DEVICE -> HOST (the cleaner's
 //    ensureHost), with the test knobs applied (TestKnobs, per plane: the
 //    k-th device step of the plane; the poison fills the host residual
 //    whenever its copy becomes stale, at a device step after a valid one).
 //  * replay(): the snapshot back into the residual and the model, the reason
 //    counted; a DeviceFailure ends the device for the call.
-// A device pass's clock (PlaneDevice::pass_clock): its start, and the plane's nested seconds then.
+// A device pass's clock (PlaneDevice::pass_clock): its start, and the plane's nested seconds and the seconds of the
+// host's work on rows then.
 struct PassClock {
     std::chrono::steady_clock::time_point t0;
-    double nested0 = 0.0;
+    double nested0 = 0.0, host0 = 0.0;
 };
 
 template <typename T>
@@ -756,7 +763,8 @@ class PlaneDevice {
 public:
     PlaneDevice(std::shared_ptr<DeviceTable> table, T* residual, T* model, int nx, int ny, bool takes)
         : table_(std::move(table)), residual_(residual), model_(model), nx_(nx), ny_(ny),
-          n_(static_cast<std::size_t>(std::max(nx, 0)) * static_cast<std::size_t>(std::max(ny, 0))) {
+          n_(static_cast<std::size_t>(std::max(nx, 0)) * static_cast<std::size_t>(std::max(ny, 0))),
+          snapshot_(residual, model, n_) {
         if (!table_) return;
         if (!fp_state_default()) {
             mine_.fp_state = 1;
@@ -788,34 +796,27 @@ public:
         return true;
     }
 
-    void before_write() {
-        if (snapped_ || !active()) return;
+    // Before the plane's first write to its residual or its model: a slot and the snapshot, copied by `threads` threads.
+    void before_write(int threads) {
+        if (snapshot_.taken() || !active()) return;
         if (!acquire()) return;  // every slot is taken: the plane stays on the host, with no snapshot
-        try {
-            snapResidual_.assign(residual_, residual_ + n_);
-            snapModel_.assign(model_, model_ + n_);
-        } catch (const std::bad_alloc&) {  // no room for the snapshot: the plane stays on the host
-            snapResidual_ = std::vector<T>();
-            snapModel_ = std::vector<T>();
+        if (!snapshot_.take(threads)) {  // no room: it stays on the host
             eligible_ = false;
             release();
             return;
         }
-        snapped_ = true;
         ++mine_.snapshots;
     }
 
-    // HOST -> DEVICE (DeviceLink::enter, psfKey its shared-PSF key) on the
-    // plane's slot (taken by before_write); false when the plane stays on the
-    // host, having changed nothing. residentOnly (a run's first point update
-    // with a pass placed, R6): only when the device's copy of the residual is
-    // valid (DeviceLink::reenter: nothing moves); false otherwise, the plane
-    // still eligible.
-    bool enter(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey, bool residentOnly = false) {
-        if (!snapped_ || !active()) return false;
+    // HOST -> DEVICE (DeviceLink::enter) on the plane's slot (taken by before_write); false when the plane stays on the
+    // host, having changed nothing. residentOnly (a run's first point update with a pass placed, R6): only when the
+    // device's copy of the residual is valid (DeviceLink::reenter: nothing moves); false otherwise, the plane still
+    // eligible.
+    bool enter(const PlaneSource& source, bool residentOnly = false) {
+        if (!snapshot_.taken() || !active()) return false;
         if (residentOnly) {
             if (!link_) return false;
-            const auto t0 = Clock::now();
+            const PassClock t0 = pass_clock();
             const bool entered = link_->reenter();
             timed(mine_.upload_s, t0);
             if (!entered) return false;
@@ -823,9 +824,9 @@ public:
             return true;
         }
         if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
-        const auto t0 = Clock::now();
+        const PassClock t0 = pass_clock();
         const std::int64_t uploads = link_->residual_uploads();
-        const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
+        const bool entered = link_->enter(residual_, source);
         mine_.residual_uploads += link_->residual_uploads() - uploads;
         timed(mine_.upload_s, t0);
         if (!entered) {
@@ -841,7 +842,7 @@ public:
         const TestKnobs& knobs = table_->knobs;
         if (knobs.fail_at > 0 && steps_ + 1 == knobs.fail_at)
             throw DeviceFailure("asp device: a device failure injected by _force['fail_at']");
-        const auto t0 = Clock::now();
+        const PassClock t0 = pass_clock();
         const bool hostValid = !link_->on_device();
         StepResult r = link_->step(posI, posJ, sf);
         if (knobs.poison && hostValid)  // the host copy is now stale: a host read the device sites missed shows
@@ -857,7 +858,7 @@ public:
 
     // DEVICE -> HOST: the residual into the plane's host buffer.
     void leave() {
-        const auto t0 = Clock::now();
+        const PassClock t0 = pass_clock();
         link_->leave(residual_);
         timed(mine_.download_s, t0);
     }
@@ -876,14 +877,14 @@ public:
     // Stage 2's passes on the residual (DESIGN §6.2). resident(): the residual's device copy made valid for a pass on
     // the plane's slot (the link made and entered, DeviceLink::enter: the residual when its device copy is stale; the
     // PSF and the box mask go up only at a first step or measure, R5), with no snapshot (a pass that only reads
-    // writes nothing) and not counted as a run; false, as at enter(), when the slot or the box mask cannot take the
-    // plane, which then stays on the host for good.
-    bool resident(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey) {
+    // writes nothing) and not counted as a run; false, as at enter(), when the slot cannot take the plane, which then
+    // stays on the host for good.
+    bool resident(const PlaneSource& source) {
         if (!active() || !acquire()) return false;
         if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
-        const auto t0 = Clock::now();
+        const PassClock t0 = pass_clock();
         const std::int64_t uploads = link_->residual_uploads();
-        const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
+        const bool entered = link_->enter(residual_, source);
         mine_.residual_uploads += link_->residual_uploads() - uploads;
         timed(mine_.upload_s, t0);
         if (!entered) {
@@ -896,7 +897,7 @@ public:
     // The measure of the residual a device pass wrote (DeviceLink::measure), its radius scaled as a step's
     // (UNCERTAIN); not a device step (neither counted nor seen by the step knobs).
     StepResult measure() {
-        const auto t0 = Clock::now();
+        const PassClock t0 = pass_clock();
         StepResult r = link_->measure();
         timed(mine_.step_s, t0);
         r.sum.radius *= table_->knobs.radius_scale;
@@ -922,10 +923,18 @@ public:
     void ensure_host_model() {
         if (link_) link_->ensure_host_model(model_);
     }
-    // The rows [j0, j1) of the residual the device holds, into `rows`.
-    void residual_rows(int j0, int j1, std::vector<T>& rows) {
-        rows.resize(static_cast<std::size_t>(std::max(nx_, 0)) * static_cast<std::size_t>(std::max(j1 - j0, 0)));
-        link_->download_rows(rows.data(), j0, j1);
+    // use(row) for the rows [j0, j1) of the residual the device holds, in their order.
+    template <typename Use>
+    void residual_rows(int j0, int j1, Use use) {
+        const std::size_t nx = static_cast<std::size_t>(std::max(nx_, 1));
+        const int block = static_cast<int>(std::clamp<std::size_t>(kStagingBytes / (nx * sizeof(T)), 1,
+                                                                   static_cast<std::size_t>(std::max(j1 - j0, 1))));
+        astroviper::Buf<T> rows(nx * static_cast<std::size_t>(block));
+        for (int b = j0; b < j1; b += block) {
+            const int e = std::min(j1, b + block);
+            link_->download_rows(rows.data(), b, e);
+            for (int j = b; j < e; ++j) use(rows.data() + static_cast<std::size_t>(j - b) * nx);
+        }
     }
     void lazy_sum() { ++mine_.lazy_sums; }  // a bounding-box sum made exact at its reader (counted)
 
@@ -946,13 +955,14 @@ public:
 
     // A device pass's clock (R2): pass_done counts the seconds since pass_clock() in pass_s but for the nested ones
     // (the link's uploads, measures and downloads in the window, which upload_s, step_s and download_s count), and
-    // those in pass_nested_s, so that the trace's device_s counts each second once.
-    PassClock pass_clock() const { return PassClock{Clock::now(), nested_}; }
+    // those in pass_nested_s, so that the trace's device_s counts each second once. The host's work on the rows that a
+    // pass or the link takes or gives back (Transfers::host_s) is in none of them.
+    PassClock pass_clock() const { return PassClock{Clock::now(), nested_, transfers_.host_s}; }
     // A device pass ran (since `clock`): counted, and its data now in the slot keep the slot with the plane to its end.
     void pass_done(Pass pass, const PassClock& clock) {
         ++mine_.passes[pass_slot_index(pass)];
         const double nested = nested_ - clock.nested0;
-        mine_.pass_s += std::max(0.0, seconds(clock.t0) - nested);
+        mine_.pass_s += std::max(0.0, seconds(clock) - nested);
         mine_.pass_nested_s += nested;
         holdsData_ = true;
     }
@@ -960,13 +970,7 @@ public:
     // The plane's slot for the host copies of what its passes made (the plane holds it).
     ExecSlot exec_slot() {
         if (slot_ < 0) throw DeviceFailure("asp device: the plane holds no slot");
-        const Slot& s = table_->slots.at(static_cast<std::size_t>(slot_));
-        ExecSlot e{table_->driver, s.stream, &table_->passKernels, s.stage2, &transfers_};
-        e.cache = s.exec.get();
-        e.residual = s.residual;
-        e.residualBytes = s.residualBytes;
-        e.result = s.result;
-        return e;
+        return table_->exec_slot(table_->slots.at(static_cast<std::size_t>(slot_)), &transfers_);
     }
 
     // The plane's counts so far, the bytes moved among them.
@@ -997,21 +1001,19 @@ public:
         if (reason == "uncertain") ++mine_.uncertain;
         else if (reason == "nonfinite") ++mine_.nonfinite;
         else ++mine_.device_failure;
-        if (snapped_) {
-            std::copy(snapResidual_.begin(), snapResidual_.end(), residual_);
-            std::copy(snapModel_.begin(), snapModel_.end(), model_);
-        }
-        snapResidual_ = std::vector<T>();
-        snapModel_ = std::vector<T>();
+        snapshot_.restore();
         eligible_ = false;
         release(true);  // the replay's cleaner has no device: the slot's data are no one's
     }
 
 private:
     using Clock = std::chrono::steady_clock;
-    static double seconds(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
+    // The seconds since `clock` without the host's work on rows.
+    double seconds(const PassClock& clock) const {
+        return std::chrono::duration<double>(Clock::now() - clock.t0).count() - (transfers_.host_s - clock.host0);
+    }
     // The seconds since t0 into `field` (upload_s, step_s or download_s) and into the nested total (pass_clock).
-    void timed(double& field, Clock::time_point t0) {
+    void timed(double& field, const PassClock& t0) {
         const double s = seconds(t0);
         field += s;
         nested_ += s;
@@ -1035,8 +1037,8 @@ private:
     T* model_;
     int nx_, ny_;
     std::size_t n_;
-    bool eligible_ = false, snapped_ = false;
-    std::vector<T> snapResidual_, snapModel_;
+    aspclean_fast::Snapshot<T> snapshot_;
+    bool eligible_ = false;
     int slot_ = -1;
     std::optional<DeviceLink<T>> link_;
     std::int64_t steps_ = 0;  // the plane's device steps (the test knobs count them)
@@ -1056,7 +1058,7 @@ private:
 struct SetupProbe {
     int padNx = 0, padNy = 0, scales = 0;  // scales: the initial scales (0 for noClean_)
     bool noClean = false;
-    bool psfDevice = false, masksDevice = false;      // the device made psfXfrPad_, the scale masks
+    bool psfDevice = false, masksDevice = false;      // the device made the padded PSF spectrum, the scale masks
     bool psfHostCopy = false, masksHostCopy = false;  // the setup itself needed their host copies
     std::vector<std::complex<double>> psfXfr;        // [padNy][padNx/2 + 1]
     std::vector<std::vector<double>> masks;          // per scale, [ny][nx]
@@ -1081,28 +1083,13 @@ struct PhaseProbe {
     DeviceStats stats;
 };
 
-// An objective evaluation's grid and inputs for the device (FastObjective's deviceSpectra hook, asp_clean_fast.cpp):
-// the grid lx x ly, the padded branch or a cutout's, the host's PSF spectrum of the grid (psfFT: its cutout spectrum,
-// [ly][lx/2 + 1] complex128), the 1-D spectra, the norms, and the rows and columns the sum reads.
-struct ObjectiveGrid {
-    int lx, ly;
-    bool padded;
-    const void* psfFT;
-    const std::vector<std::complex<double>>* Gx;
-    const std::vector<std::complex<double>>* Hx;
-    const std::vector<std::complex<double>>* Gy;
-    const std::vector<std::complex<double>>* Hy;
-    double norm, dnorm;
-    int r0, nr, c0, nc;
-};
-
 // The objective probe of the dev module's _objective_check (tests): per point, the value and the gradient of the
 // setup search's FastObjective (its position and rescale), whether the evaluation took the padded branch.
 struct ObjectiveProbe {
     std::vector<double> value, grad0, grad1;
     std::vector<unsigned char> padded;
     int posI = 0, posJ = 0;
-    bool psfHostCopy = false;  // the host made psfXfrPad_ from the device's (for a host consumer, R3)
+    bool psfHostCopy = false;  // the host has the padded PSF spectrum from the device (for a host consumer, R3)
     DeviceStats stats;
 };
 

@@ -6,12 +6,12 @@
 // What one step computes, as the fast kernel's host loops do (asp_clean_fast.cpp; the reference's asp_clean.cpp):
 //  * the point update over the overlap [i0, i1) x [j0, j1) of the component's shifted PSF:
 //      r(i, j) = T(double(r(i, j)) - sf * psf(i + di, j + dj)),
-//    a rounded multiply and then a rounded subtract (__dmul_rn, __dsub_rn: never fused), with the PSF as doubles (the
-//    fast's psfd_) and, for float32, the conversions of the prelude (PTX cvt without .ftz: CuPy compiles with
-//    -ftz=true, under which a C cast would flush a subnormal);
+//    a rounded multiply and then a rounded subtract (__dmul_rn, __dsub_rn: never fused), with the PSF as doubles and,
+//    for float32, the conversions of the prelude (PTX cvt without .ftz: CuPy compiles with -ftz=true, under which a C
+//    cast would flush a subnormal);
 //  * over the scale-0 mask box [bi0, bi1] x [bj0, bj1] (inclusive), after the update: v = double(r) * m with m the
-//    mask byte as 1.0 or 0.0 (the host checked that the mask is exactly those doubles), x = v * v, the sum of the x,
-//    and the largest and the smallest v, each with the lowest linear index j * nx + i at which it is reached;
+//    mask byte as 1.0 or 0.0, x = v * v, the sum of the x, and the largest and the smallest v, each with the lowest
+//    linear index j * nx + i at which it is reached;
 //  * v at (0, 0) when the box holds it (the search's start when the box is the whole image);
 //  * a flag when an updated pixel or an x is not finite: the host then replays the plane (a NaN made on the GPU is
 //    the GPU's default NaN, not SSE2's).
@@ -167,19 +167,19 @@ asp_point_finish(const RowPartial* __restrict__ rows, int nrows, StepOut* __rest
 //  * asp_pad_psf: setup()'s padded PSF grid ([padNy][padNx] doubles): the row pj = (j - ny/2) mod padNy holds PSF row
 //    j with psfd(i, j) at the column (i - nx/2) mod padNx and +0 elsewhere (std::fill_n(dst, padNx, 0.0)); the rows
 //    without a PSF row are not written (the transform skips them: they get the zero-row spectrum).
-//  * asp_scale_product: convolveScalesRows' product on the [ny][hx] half spectrum of (re, im) pairs, P = mul(F[ky][kx],
-//    mul(X[kx], Y[ky])) with aspfft2::vmul's formula (a.r b.r - a.i b.i, a.r b.i + a.i b.r) in its operand order.
+//  * asp_scale_product: convolveInitScales' product on the [ny][hx] half spectrum of (re, im) pairs, P = mul(F[ky][kx],
+//    mul(X[kx], Y[ky])) with mul(a, b) = (a.r b.r - a.i b.i, a.r b.i + a.i b.r) in its operand order.
 //  * asp_scale_threshold: setInitScaleMasks' scale mask s >= 1 as bytes over the whole [ny][nx] plane: on the rows
-//    [r0, r1), whose convolution is rows ([r1 - r0][nx]), v / scaleSum > least && maskMat_ > 0.99 (the scale-0 byte:
-//    initScaleMasks_[0] is maskMat_ > 0.99, which no border touches); 0 on the other rows (the fast's Mat starts at +0
-//    and is written on [blc1, trc1] only); then 0 inside each of the nrect borders (zeroBox, inclusive (b0, b1, t0, t1)
-//    boxes already clamped by verify_box; zeroing is idempotent, so their order does not matter).
+//    [r0, r1), whose convolution is rows ([r1 - r0][nx]), v / scaleSum > least and the mask above 0.99 (the scale-0
+//    byte: no border touches scale 0); 0 on the other rows, where the mask has no such pixel; then 0 inside each of the
+//    nrect borders (zeroBox, inclusive (b0, b1, t0, t1) boxes already clamped by verify_box; zeroing is idempotent, so
+//    their order does not matter).
 //  * asp_scale_boxes: the box of a scale mask (setInitScaleMasks' last loop): over [i0, i1] x [j0, j1] (inclusive),
 //    the least and the largest i and j of a byte that is not 0, by integer atomics into box = (i0, j0, i1, j1), which
 //    the host sets to (nx, ny, -1, -1) first: min and max of integers, so any order of the blocks gives the same box.
 //    One block per row j0 + blockIdx.x.
 
-// aspfft2::vmul of one lane on (re, im): (a.r b.r - a.i b.i, a.r b.i + a.i b.r), each product rounded, then the sum.
+// mul(a, b) on (re, im): (a.r b.r - a.i b.i, a.r b.i + a.i b.r), each product rounded, then the sum.
 __device__ __forceinline__ void asp_cmul(double ar, double ai, double br, double bi, double& cr, double& ci) {
     cr = __dsub_rn(__dmul_rn(ar, br), __dmul_rn(ai, bi));
     ci = __dadd_rn(__dmul_rn(ar, bi), __dmul_rn(ai, br));
@@ -256,14 +256,14 @@ asp_scale_boxes(const M* __restrict__ masks, int nx, int i0, int j0, int i1, int
 //  * asp_widen: double(r) of a float32 residual (the prelude's cvt.f64.f32, exact), the input of the transforms that
 //    the fast loads with static_cast<double>.
 //  * asp_row_extrema: row_extrema of asp_clean_fast.cpp on one row of a scale's convolution per block: over the
-//    columns [i0, i1], v = row[i] * m with m the scale mask's byte as 1.0 or 0.0 (the host's Mat of the mask holds
-//    exactly those doubles), the largest and the smallest v, each at its lowest column (the serial scan's first
-//    strict extreme: "the larger value, and of equal values (-0 = +0) the lower index" is associative and commutative,
-//    DESIGN Lemma L1), and v at i0; the host merges the rows in their order (merge_extrema).
+//    columns [i0, i1], v = row[i] * m with m the scale mask's byte as 1.0 or 0.0, the largest and the smallest v, each
+//    at its lowest column (the serial scan's first strict extreme: "the larger value, and of equal values (-0 = +0) the
+//    lower index" is associative and commutative, DESIGN Lemma L1), and v at i0; the host merges the rows in their
+//    order (merge_extrema).
 //  * asp_gather: estimateScaleNoise's samples: vals[m] = the convolution at the pixel idx[m], from the rows that the
 //    inverse made (the first at the pixel `base`); copies move bits.
-//  * asp_update_product: scaleUpdate's product on the padded half spectrum, mul(mul(ay[ky], X[kx]), psf[ky][kx]) with
-//    aspfft2::vmul's formula in its operand order.
+//  * asp_update_product: scaleUpdate's product on the padded half spectrum, mul(mul(ay[ky], X[kx]), psf[ky][kx]) in its
+//    operand order.
 //  * asp_scale_apply: scaleUpdate's row consumer for i < nx, j < ny: model += T(sf * (gy[j] * rx[i])) (a T add: PTX
 //    add.rn.f32 for float32, never flushed), residual = T(double(residual) - sf * row_j[i]); a value made that is not
 //    finite sets the flag word (the step result's acc: the next measure reports it, and the plane replays).
@@ -364,11 +364,11 @@ asp_scale_apply(const double* __restrict__ rows, int padNx, int nx, int ny, doub
 }
 
 // ================================================================================ stage 2: the residual phase
-// The kernels of asp=gpu's "residual_phase" pass (residualComponentPhase's boxConvolve on the box grid lx x ly):
+// The kernels of asp=gpu's "residual_phase" pass (residualComponentPhase's convolve on the box grid lx x ly):
 //  * the box image's load is asp_box_place (below) at (i0, j0) = (0, 0) on a grid of lx columns: the grid rows j < by
-//    get the image's row j (bx values), then +0 (boxConvolve's r2c load: std::copy then std::fill with 0.0); the rows
-//    j >= by are not written (the transform takes the zero-row spectrum for them); copies move bits.
-//  * asp_spectrum_mul: F = vmul(F, Pp) per element of the half spectrum (boxConvolve's product, a = F, b = Pp).
+//    get the image's row j (bx values), then +0 (as convolve loads them); the rows j >= by are not written (the
+//    transform takes the zero-row spectrum for them); copies move bits.
+//  * asp_spectrum_mul: F = mul(F, Pp) per element of the half spectrum (convolveColumns' product, a = F, b = Pp).
 //  * asp_box_crop: the columns i < bx of the inverse's rows j < by into the box (std::copy of row, row + bx).
 template <typename R>
 __global__ void __launch_bounds__(256)
@@ -393,13 +393,12 @@ asp_box_crop(const R* __restrict__ rows, int bx, int by, int lx, R* __restrict__
 
 // ==================================================================== stage 2: the padded convolve and the objective
 //  * asp_box_place: a grid's rows [j0, j0 + by) of padNx doubles: acc's row j - j0 at the columns [i0, i0 + bx), +0
-//    elsewhere (paddedConvolve's load in the residual phase's write-back: std::fill_n then std::copy; at (0, 0) on the
-//    box grid, boxConvolve's load of a box image).
+//    elsewhere (the load of the residual phase's write-back; at (0, 0) on the box grid, that of a box image).
 //  * asp_residual_sub: the write-back's row consumer, residual(i, j) = T(double(residual(i, j)) - row_j[i]) for i < nx,
 //    j < ny (dirtySet(i, j, dirtyAt(i, j) - row[i])); a value made that is not finite sets the flag word.
-//  * asp_objective_spectra: FastObjective's products on the [ly][hx] half spectrum, with gg = vmul(Gx[kx], Gy[ky]):
-//    SA = vscale(vmul(gg, p), norm), SD = vscale(vmul(vsub(vadd(vmul(Hx[kx], Gy[ky]), vmul(Gx[kx], Hy[ky])), gg), p),
-//    dnorm) (aspfft2's vmul, vadd, vsub, vscale in their operand order, each operation rounded once).
+//  * asp_objective_spectra: FastObjective's products on the [ly][hx] half spectrum, with gg = mul(Gx[kx], Gy[ky]):
+//    SA = mul(gg, p) * norm, SD = mul(mul(Hx[kx], Gy[ky]) + mul(Gx[kx], Hy[ky]) - gg, p) * dnorm (in this order, each
+//    operation rounded once).
 template <typename R>
 __global__ void __launch_bounds__(256)
 asp_box_place(const R* __restrict__ acc, int bx, int by, int i0, int j0, int padNx, R* __restrict__ image) {

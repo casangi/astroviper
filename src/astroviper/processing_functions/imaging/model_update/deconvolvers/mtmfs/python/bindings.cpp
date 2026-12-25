@@ -127,7 +127,7 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     if (overlaps(ri, pi) || overlaps(mi, pi))
         throw std::runtime_error("writable residual and model arrays must not overlap psf");
 
-    const T* mask_ptr = nullptr;
+    deconvolvers::CleanMask<T> mask;
     py::array mask_arr;
     py::buffer_info ki;
     if (!mask_obj.is_none()) {
@@ -135,11 +135,16 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
         if (!py::isinstance<py::array>(mask_obj)) throw py::type_error("mask must be a numpy.ndarray or None");
         mask_arr = py::reinterpret_borrow<py::array>(mask_obj);
         if (mask_arr.size() > 0) {
-            ki = check_array<T>(mask_arr, "mask", {ny, nx}, false);
-            mask_ptr = static_cast<const T*>(ki.ptr);
+            if (mask_arr.dtype().equal(py::dtype::of<bool>())) {
+                ki = check_array<bool>(mask_arr, "mask", {ny, nx}, false);
+                mask.flags = static_cast<const bool*>(ki.ptr);
+            } else {
+                ki = check_array<T>(mask_arr, "mask", {ny, nx}, false);
+                mask.values = static_cast<const T*>(ki.ptr);
+            }
         }
     }
-    if (mask_ptr != nullptr && (overlaps(ri, ki) || overlaps(mi, ki)))
+    if (mask.given() && (overlaps(ri, ki) || overlaps(mi, ki)))
         throw std::runtime_error("writable residual and model arrays must not overlap mask");
 
     T* res = static_cast<T*>(ri.ptr);
@@ -153,7 +158,7 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     mtmfs::CleanResult<T> result;
     {
         py::gil_scoped_release release;
-        result = mtmfs::clean<T>(res, mod, psf_ptr, mask_ptr, nterms, nx, ny, scales, small_scale_bias,
+        result = mtmfs::clean<T>(res, mod, psf_ptr, mask, nterms, nx, ny, scales, small_scale_bias,
                                  max_iter_per_cycle_updated, static_cast<T>(gain), static_cast<T>(threshold_per_cycle),
                                  static_cast<T>(mask_threshold), divergence,
                                  ri.strides[0] / static_cast<py::ssize_t>(sizeof(T)), record_iteration_history,
@@ -277,7 +282,7 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
           "C-contiguous; the Taylor-term axis may be strided so views into a larger image are updated without "
           "a copy. model must be fully C-contiguous. psf is "
           "(2*nterms-1, ny, nx), read-only. mask is an optional (ny, nx) array of the same "
-          "dtype, or None. scales are pixel sizes (empty -> [0]; otherwise 0 is required; sorted and de-duplicated; "
+          "dtype or bool, or None. scales are pixel sizes (empty -> [0]; otherwise 0 is required; sorted and de-duplicated; "
           "sizes larger than half the image are dropped). small_scale_bias is clamped to "
           "[-1, 1]. gain <= 0 selects casacore adaptive gain. max_iter_per_cycle_updated [CASA cycleniter] caps "
           "the components added in this call. The call stops when max |residual[0] convolved with the smallest "

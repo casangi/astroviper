@@ -16,8 +16,8 @@
 //    tests/unit/kernels/pocketfft_exact_driver.py (256 threads per column and elementwise launch, the row schedule's
 //    threads per row block), the plan, twiddle and step tables and zero-row spectra in the slot's arena (its head:
 //    kept while the next pass on the slot plans the same grid, with the host's plans, in the slot's ExecCache, R4);
-//  * the setup passes (DESIGN §6.2): "psf", the padded grid's rfft2_half of the PSF (the fast's psfXfrPad_), and
-//    "masks", the scale masks s >= 1 of setInitScaleMasks with their borders and boxes;
+//  * the setup passes (DESIGN §6.2): "psf", the padded grid's rfft2_half of the PSF (psfOnPaddedGrid()'s spectrum),
+//    and "masks", the scale masks s >= 1 of setInitScaleMasks with their borders and boxes;
 //  * the passes on the residual (DESIGN §6.2), which read the slot's residual (the plane's DeviceLink keeps it
 //    there): "noise", estimateScaleNoise's samples of the residual's convolutions with the scales s >= 1 (the host
 //    takes their medians); "search", searchScales' row extrema of those convolutions on the scales' boxes and masks
@@ -37,6 +37,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -136,6 +137,7 @@ struct Stage2Buffers {
 
 struct Transfers {
     std::int64_t upload = 0, download = 0;  // bytes
+    double host_s = 0.0;                    // the seconds in LoadRows, UseRows and their like, the host's work on rows
     // the executor's caches (R4, R7): the residual spectra a search took from the noise pass's arena, and the
     // uploads of a plane's noise sample indices into the slot
     std::int64_t spectraReused = 0, indexUploads = 0;
@@ -177,6 +179,25 @@ struct RowLimits {
 RowLimits row_limits(const PassKernels& kernels);
 
 // ---------------------------------------------------------------------------
+// Rows between the host and a slot. What a pass takes from the host, load(j0, j1, rows) writes: the rows [j0, j1) of
+// an image, one after the other; what it gives back, use(j0, j1, rows) reads. A pass asks for the rows in their order,
+// at most kStagingBytes of them at a time (one row at least), so the host never holds the image as doubles for it.
+// ---------------------------------------------------------------------------
+using LoadRows = std::function<void(int j0, int j1, double* rows)>;
+using UseRows = std::function<void(int j0, int j1, const double* rows)>;
+using UseRowPairs = std::function<void(int j0, int j1, const double* a, const double* d)>;  // of two images
+// The same for the masks of the scales s in [1, scales), one byte a pixel (0 or 1), scale after scale.
+using LoadMaskRows = std::function<void(int s, int j0, int j1, unsigned char* rows)>;
+using UseMaskRows = std::function<void(int s, int j0, int j1, const unsigned char* rows)>;
+inline constexpr std::size_t kStagingBytes = std::size_t{8} << 20;
+// The image of `rows` x `cols` doubles from `load` to the device address dst, where it is when this returns; and the
+// mask of the scale s of `rows` x `cols` bytes.
+void upload_rows(const ExecSlot& slot, cudadrv::CUdeviceptr dst, int rows, int cols, const LoadRows& load,
+                 const char* what);
+void upload_mask(const ExecSlot& slot, cudadrv::CUdeviceptr dst, int rows, int cols, int s, const LoadMaskRows& load,
+                 const char* what);
+
+// ---------------------------------------------------------------------------
 // Sizes (DESIGN §10, D2 terms of the placed passes; gpu/aspclean.py's slot_sizes through _stage2_sizes).
 // ---------------------------------------------------------------------------
 inline constexpr int kMaxScales = 5;  // the initial scales of setInitScales: at most 5, scale 0 among them
@@ -214,10 +235,10 @@ bool pass_grid_supported(Pass pass, int nx, int ny, std::string* reason = nullpt
 // The setup passes (DESIGN §6.2). Each returns false, having done nothing, when it stays on the host (the grid, a
 // kernel or a buffer); a CUDA call that fails throws DeviceFailure (the plane replays on the host).
 // ---------------------------------------------------------------------------
-// "psf": psfXfrPad_ of setup(): rfft2_half of the padded grid (padNx x padNy) that holds the PSF (psfd: nx x ny
-// doubles, the fast's psfd_) with its centre (nx/2, ny/2) at the origin, its rows without a PSF row skipped (exact:
-// they are +0, and get the zero-row spectrum), into the slot's psf_xfr buffer.
-bool psf_pass(const ExecSlot& slot, const double* psfd, int nx, int ny, int padNx, int padNy);
+// "psf": psfOnPaddedGrid()'s spectrum: rfft2_half of the padded grid (padNx x padNy) that holds the PSF (nx x ny) with
+// its centre (nx/2, ny/2) at the origin, its rows without a PSF row skipped (exact: they are +0, and get the zero-row
+// spectrum), into the slot's psf_xfr buffer.
+bool psf_pass(const ExecSlot& slot, const LoadRows& psf, int nx, int ny, int padNx, int padNy);
 // The host copy of the slot's psf_xfr ([padNy][padNx/2 + 1] complex128, 16 (padNx/2 + 1) padNy bytes at out).
 void psf_download(const ExecSlot& slot, int padNx, int padNy, void* out);
 
@@ -229,28 +250,28 @@ void psf_download(const ExecSlot& slot, int padNx, int padNy, void* out);
 struct MaskInputs {
     int nx = 0, ny = 0, scales = 0;  // scales: the initial scales, scale 0 among them (2 to kMaxScales here)
     int blc0 = 0, blc1 = 0, trc0 = 0, trc1 = 0;
-    const double* mask = nullptr;   // maskMat_ (nx ny)
-    const double* mask0 = nullptr;  // initScaleMasks_[0] (nx ny, 0.0 or 1.0)
-    // per scale s (index s; 0 unused): the sum and the least share (scaleSums, leasts), the border
-    // (compiled_int(1.5 size)), the 1-D spectra X_s (nx/2 + 1) and Y_s (ny, with the norm)
+    LoadRows mask;                         // nx x ny
+    const unsigned char* mask0 = nullptr;  // the mask of scale 0 (nx ny, 0 or 1)
+    double least = 0.0;                    // the least share of a scale on the mask
+    // per scale s (index s; 0 unused): the sum, the border (compiled_int(1.5 size)), the 1-D spectra X_s (nx/2 + 1) and
+    // Y_s (ny, with the norm)
     const double* scaleSum = nullptr;
-    const double* least = nullptr;
     const int* border = nullptr;
     const std::vector<std::complex<double>>* X = nullptr;
     const std::vector<std::complex<double>>* Y = nullptr;
 };
 // Whether masks_pass runs on the slot for planes of nx x ny pixels with `scales` initial scales and the mask's rows
-// [blc1, trc1] (rows of them): the grid, the kernels and the buffers (the cleaner asks before it makes any Mat).
+// [blc1, trc1] (rows of them): the grid, the kernels and the buffers.
 bool masks_fit(const ExecSlot& slot, int nx, int ny, int scales, int rows);
 // boxes[s - 1] = (i0, j0, i1, j1) of scale s (the fast's Box: (nx, ny, -1, -1) when the mask is empty).
 bool masks_pass(const ExecSlot& slot, const MaskInputs& in, std::vector<std::array<int, 4>>& boxes);
-// The bytes of the scale masks s in [1, scales) ((scales - 1) n bytes, n = nx ny, scale s at (s - 1) n).
-void masks_download(const ExecSlot& slot, std::size_t n, int scales, unsigned char* out);
-// The host's scale masks s in [1, scales) (their Mats of 0.0 and 1.0, made by the host's masks pass) into the slot's
-// scale_masks buffer as bytes, for a device search; false (nothing done) when the buffer is missing or too small.
-bool masks_upload(const ExecSlot& slot, std::size_t n, int scales, const unsigned char* bytes);
-// The host's psfXfrPad_ ([padNy][padNx/2 + 1] complex128) into the slot's psf_xfr buffer, for a device scale update
-// whose PSF spectrum the host made; false (nothing done) when the buffer is missing or too small.
+// The scale masks s in [1, scales) of the slot (planes of rows x cols pixels) to `use`.
+void masks_download(const ExecSlot& slot, int rows, int cols, int scales, const UseMaskRows& use);
+// The host's scale masks s in [1, scales) into the slot's scale_masks buffer, for a device search; false (nothing
+// done) when the buffer is missing or too small.
+bool masks_upload(const ExecSlot& slot, int rows, int cols, int scales, const LoadMaskRows& load);
+// The host's padded PSF spectrum ([padNy][padNx/2 + 1] complex128) into the slot's psf_xfr buffer, for a device scale
+// update whose PSF spectrum the host made; false (nothing done) when the buffer is missing or too small.
 bool psf_upload(const ExecSlot& slot, int padNx, int padNy, const void* host);
 
 // ---------------------------------------------------------------------------
@@ -258,7 +279,7 @@ bool psf_upload(const ExecSlot& slot, int padNx, int padNy, const void* host);
 // elemBytes, made valid there by the caller). Each returns false, having done nothing, when it stays on the host;
 // a CUDA call that fails throws DeviceFailure.
 // ---------------------------------------------------------------------------
-// convolveScalesRows of the residual: rfft2_half of every row of double(residual) (the fast transforms them all), and
+// The residual's convolutions with the scales: rfft2_half of every row of double(residual), and
 // per scale s in [1, scales) with rows (re[s] > rb[s]) the product mul(F[ky], mul(X_s[kx], Y_s[ky])), the backward
 // columns and the c2r of the rows [rb[s], re[s]) with fct 1 / (nx ny).
 struct ScaleRows {
@@ -289,15 +310,17 @@ bool search_fit(const ExecSlot& slot, int nx, int ny, int scales, int elemBytes)
 bool search_pass(const ExecSlot& slot, const ScaleRows& in, const int* i0, const int* i1,
                  std::vector<std::vector<RowExtremaWords>>& out);
 
-// "noise": per scale s with rows, the convolution's values at the sampled pixels idx[s] (linear indices in
-// increasing order, every one on the rows [rb[s], re[s])) into vals[s] (as many, in their order). The indices go up
-// into the slot's noise_idx buffer once per indexStamp (the plane's: they depend on its mask only, R4; 0: every call).
+// "noise": per scale s with rows, the convolution's values at the sampled pixels into vals[s], whose size is their
+// number: pixels(s, k) writes their linear indices, in increasing order and every one on the rows [rb[s], re[s]). They
+// go up into the slot's noise_idx buffer once per indexStamp (the plane's: they depend on its mask only, R4; 0: every
+// call), and are asked for only then.
+using NoisePixels = std::function<void(int s, std::int64_t* k)>;
 bool noise_fit(const ExecSlot& slot, int nx, int ny, int scales, std::size_t samples, int elemBytes);
-bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std::vector<std::size_t>>& idx,
+bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const NoisePixels& pixels,
                 std::vector<std::vector<double>>& vals, std::uint64_t indexStamp = 0);
 
 // "scale_update": scaleUpdate of a scale component on the slot's residual and model (nx * ny values of elemBytes
-// each): the product mul(mul(ay[ky], X[kx]), psfXfrPad[ky][kx]) on the padded half spectrum (the slot's psf_xfr), the
+// each): the product mul(mul(ay[ky], X[kx]), psf[ky][kx]) on the padded half spectrum (the slot's psf_xfr), the
 // backward columns and the c2r of the rows j < ny with fct 1 / (padNx padNy), then for i < nx, j < ny
 //   model(i, j) += T(sf * (gy[j] * rx[i])),  residual(i, j) = T(double(residual(i, j)) - sf * row_j[i]),
 // with the flag word set when a value made is not finite.
@@ -313,16 +336,15 @@ struct UpdateInputs {
 bool scale_update_fit(const ExecSlot& slot, int nx, int ny, int padNx, int padNy, int elemBytes);
 bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in);
 
-// "residual_phase": residualComponentPhase's boxConvolve (adjoint false) of `count` box images in[m] (bx x by,
-// row-major doubles) with the cutout spectrum psfFT ([ly][lx/2 + 1]) on the box grid lx x ly, evaluated on the box,
-// into out[m]: per image the grid rows j < by (the image's row, then +0), rfft2_half with the rows j >= by taking the
-// zero-row spectrum, the product vmul(F, Pp), irfft2_half of the rows j < by and the columns i < bx. psfFT (null:
-// the one the slot's arena holds from the phase's earlier call) goes up to the head of the arena.
+// "residual_phase": residualComponentPhase's convolution of a box image (bx x by) with the PSF's spectrum on the box
+// grid lx x ly ([ly][lx/2 + 1]), evaluated on the box: the grid rows j < by (the image's row, then +0), rfft2_half with
+// the rows j >= by taking the zero-row spectrum, the product vmul(F, Pp), irfft2_half of the rows j < by, the columns
+// i < bx. box_psf_upload puts the spectrum into the slot's arena, where it is until another pass uses the arena.
 bool box_fit(const ExecSlot& slot, int bx, int by, int lx, int ly);
-bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const std::complex<double>* psfFT,
-                       const double* const* in, double* const* out, int count);
+bool box_psf_upload(const ExecSlot& slot, int bx, int by, int lx, int ly, const void* psfFT);
+bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const LoadRows& load, const UseRows& use);
 
-// "padded_convolve": the residual phase's write-back on the slot's residual: paddedConvolve of acc (bx x by doubles,
+// "padded_convolve": the residual phase's write-back on the slot's residual: the convolution of acc (bx x by doubles,
 // placed at the columns [i0, i0 + bx) of the padded grid's rows [j0, j0 + by); the other rows take the zero-row
 // spectrum) with the slot's padded PSF spectrum (psf_xfr), the rows j < ny, then residual(i, j) = T(double(residual(i,
 // j)) - row_j[i]) for i < nx, with the flag word set when a value made is not finite.
@@ -338,19 +360,19 @@ bool padded_convolve_pass(const ExecSlot& slot, const PaddedInputs& in);
 // "objective": FastObjective's transforms of one evaluation on its grid lx x ly with the grid's PSF spectrum psf (a
 // device address: the slot's psf_xfr in the padded branch, a cutout spectrum of the slot's cutouts cache otherwise):
 // SA and SD from Gx, Hx (lx/2 + 1), Gy, Hy (ly), norm and dnorm, the backward columns and the c2r of the rows [r0, r0
-// + nr), the columns [c0, c0 + nc) into CA and CD (nr nc doubles each, row-major).
-struct ObjectiveInputs {
-    int lx = 0, ly = 0;
-    const std::vector<std::complex<double>>* Gx = nullptr;
-    const std::vector<std::complex<double>>* Hx = nullptr;
-    const std::vector<std::complex<double>>* Gy = nullptr;
-    const std::vector<std::complex<double>>* Hy = nullptr;
-    double norm = 0.0, dnorm = 0.0;
-    int r0 = 0, nr = 0, c0 = 0, nc = 0;
-    cudadrv::CUdeviceptr psf = 0;
+// + nr), whose columns [c0, c0 + nc) `use` gets (the convolution's and the derivative's).
+struct ObjectiveGrid {
+    int lx, ly;
+    bool padded;  // the padded branch
+    const std::vector<std::complex<double>>* Gx;
+    const std::vector<std::complex<double>>* Hx;
+    const std::vector<std::complex<double>>* Gy;
+    const std::vector<std::complex<double>>* Hy;
+    double norm, dnorm;
+    int r0, nr, c0, nc;
 };
 bool objective_fit(const ExecSlot& slot, int lx, int ly, int nr, int nc);
-bool objective_pass(const ExecSlot& slot, const ObjectiveInputs& in, double* CA, double* CD);
+bool objective_pass(const ExecSlot& slot, const ObjectiveGrid& in, cudadrv::CUdeviceptr psf, const UseRowPairs& use);
 // A host spectrum (bytes) into the device address dst on the slot's stream (the objective's cutout cache).
 void spectrum_upload(const ExecSlot& slot, cudadrv::CUdeviceptr dst, const void* host, std::size_t bytes);
 

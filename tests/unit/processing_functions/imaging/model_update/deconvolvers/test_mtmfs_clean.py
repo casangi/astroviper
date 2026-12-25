@@ -996,7 +996,7 @@ class TestArrayValidation:
         psf = make_psf_stack(2, 48, 40)
         with pytest.raises(RuntimeError, match="dtype"):
             mtmfs.clean(
-                residual, psf, model, mask=np.ones(residual.shape[1:], dtype=bool)
+                residual, psf, model, mask=np.ones(residual.shape[1:], dtype=np.int32)
             )
         with pytest.raises(RuntimeError, match="shape"):
             mtmfs.clean(residual, psf, model, mask=np.ones((40, 47), dtype=np.float32))
@@ -1835,15 +1835,15 @@ def test_multiscale_mtmfs_updates_unaligned_strided_external_buffers(
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("shape", [(64, 64), (101, 97), (257, 263)])
+@pytest.mark.parametrize("shape", [(101, 97), (257, 263)])
 def test_clean_identical_for_every_thread_count(dtype, shape):
     """2, 3 and 7 threads, 512 (more than the lines of any transform) and the
     counts below 1 give the residual, the model and every returned value of one
-    thread, bit for bit. At these sizes pocketfft runs both passes of every
-    transform on several threads for a count of 2 or more; (101, 97) takes
-    Bluestein's algorithm along y and a prime-length pass along x, and
-    (257, 263) Bluestein's along both axes. The Hessians are those of hessian,
-    which runs one thread."""
+    thread, bit for bit. (101, 97) takes Bluestein's algorithm along y and a
+    prime-length pass along x, and (257, 263) Bluestein's along both axes; the
+    second is large enough for both passes of every transform to run on several
+    threads for a count of 2 or more. The Hessians are those of hessian, which
+    runs one thread."""
     ny, nx = shape
     psf = make_psf_stack(2, nx, ny, dtype)
     yy, xx = np.mgrid[0:ny, 0:nx]
@@ -1888,8 +1888,8 @@ def test_clean_starts_fft_threads_only_for_a_count_above_one():
     code = (
         "import numpy as np, psutil\n"
         "from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs\n"
-        "yy, xx = np.mgrid[0:64, 0:64]\n"
-        "psf = np.exp(-((xx - 32) ** 2 + (yy - 32) ** 2) / 8.0)[None]\n"
+        "yy, xx = np.mgrid[0:256, 0:256]\n"
+        "psf = np.exp(-((xx - 128) ** 2 + (yy - 128) ** 2) / 8.0)[None]\n"
         "process = psutil.Process()\n"
         "start = process.num_threads()\n"
         "for threads in (1, 0, -1, 2):\n"
@@ -1905,3 +1905,37 @@ def test_clean_starts_fft_threads_only_for_a_count_above_one():
     new_threads = [int(line) for line in result.stdout.split()]
     assert new_threads[:3] == [0, 0, 0]
     assert new_threads[3] > 0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("mask_threshold", [0.0, 0.9])
+def test_a_bool_mask_is_the_mask_of_zeros_and_ones(dtype, mask_threshold):
+    """A mask off the image's centre, whose searches keep only its box, as bool and
+    as values of the image's type: the same bits of the residual, the model and
+    every returned value, with the convolved mask as a weight and as a threshold."""
+    ny, nx = 90, 76
+    psf = make_psf_stack(2, nx, ny, dtype)
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    blob = np.exp(-((yy - 30) ** 2 + (xx - 50) ** 2) / (2 * 3.0**2))
+    dirty = _dirty_from_model(psf, np.stack([blob, -0.4 * blob]).astype(dtype))
+    mask = np.zeros((ny, nx), dtype=bool)
+    mask[18:44, 37:66] = True
+    mask[25:28, 40:43] = False
+    results = []
+    for given in (mask, mask.astype(dtype)):
+        residual, model = dirty.copy(), np.zeros_like(dirty)
+        out = mtmfs.clean(
+            residual,
+            psf,
+            model,
+            given,
+            scales=[0.0, 3.0, 6.0],
+            max_iter_per_cycle_updated=40,
+            gain=0.2,
+            mask_threshold=mask_threshold,
+            record_iteration_history=True,
+        )
+        results.append((residual, model, *(out[key] for key in sorted(out))))
+    assert out["n_scale_components"] > 0
+    for of_bool, of_values in zip(*results, strict=True):
+        np.testing.assert_array_equal(of_bool, of_values)

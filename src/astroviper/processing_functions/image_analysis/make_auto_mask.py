@@ -49,6 +49,71 @@ _SMALLEST_BEAM_FRACTION = 0.1
 MAD_TO_SIGMA = 1.4826
 # Half width of the smoothing kernel in units of its major axis FWHM.
 KERNEL_HALF_WIDTH = 3.0
+# Rows or columns that the smoothing transforms at a time.
+LINES_AT_ONCE = 32
+# glibc's malloc can keep the memory of freed arrays, but not of those from this size on.
+SMALLEST_RETURNED_ARRAY = 32 << 20
+# The threads and plans of the transforms, and other small things.
+FIXED_BYTES = 1_000_000
+
+
+def auto_mask_bytes(
+    residual_shape,
+    dtype,
+    auto_mask_params=None,
+    *,
+    beam_major_pixels=10.0,
+    fft_backend="scipy",
+):
+    """Largest memory that :func:`make_auto_mask` takes above its image.
+
+    The number is an upper limit for the resident memory of the process: 1.1 to 1.6 times
+    the measured peak of the first masks of an image, 1.1 to 1.2 times for planes of
+    about 2000 x 2000 pixels, except with pyFFTW and features of both signs. The planes
+    get their masks one after the other, so one plane decides it, except for the masks
+    themselves: a byte for each pixel of the image.
+
+    Parameters
+    ----------
+    residual_shape : sequence of int
+        ``(time, frequency, polarization, l, m)``.
+    dtype : numpy.dtype or type
+        Type of the residual.
+    auto_mask_params : dict, optional
+        As :func:`make_auto_mask` takes them. ``fast_noise`` and ``smooth_factor`` have an
+        effect here, with ``"pyfftw"`` also ``negative_threshold``.
+    beam_major_pixels : float, optional
+        Major axis (FWHM) of the clean beam in pixels, on which the padding of the
+        smoothing depends.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library of the smoothing.
+
+    Returns
+    -------
+    int
+        Bytes.
+    """
+    params = {**AUTO_MASK_DEFAULTS, **(auto_mask_params or {})}
+    plane = tuple(residual_shape[-2:])
+    pixels = math.prod(plane)
+    masks = 5 * pixels + math.prod(residual_shape)  # up to five of the plane at a time
+    # The noise takes a copy of the pixels, or two to leave out the outliers.
+    sample = np.dtype(dtype).itemsize * pixels
+    noise = sample if params["fast_noise"] else 2 * sample
+    # The smoothing has its spectrum and three blocks of the columns. The plans of pyFFTW
+    # keep the blocks of all transforms for a moment, up to 12 more for a smoothing.
+    # Features of both signs are smoothed one after the other. malloc can still have arrays
+    # that are free since the steps before: the labels of the regions, and one from the
+    # search for outliers.
+    kernel_size = _kernel_size(params["smooth_factor"] * beam_major_pixels)
+    rows, columns = _padded_shape(plane, kernel_size)
+    n_blocks = 3
+    if fft_backend == "pyfftw":
+        n_blocks += 12 * (1 if params["negative_threshold"] == 0 else 2)
+    smoothing = 16 * rows * (columns // 2 + 1 + n_blocks * LINES_AT_ONCE)
+    freed = (4 * pixels, noise - sample)
+    smoothing += sum(size for size in freed if size < SMALLEST_RETURNED_ARRAY)
+    return FIXED_BYTES + masks + max(noise, smoothing)
 
 
 def _sidelobe_fraction(sidelobe, params):
@@ -176,8 +241,11 @@ def prune(mask, min_pixels):
     if not mask.any():
         return mask
     box = _bounding_box(mask)
-    labels, _ = scipy.ndimage.label(mask[box])
-    keep = np.bincount(labels[mask[box]]) >= min_pixels
+    labels, n_regions = scipy.ndimage.label(mask[box])
+    n_pixels = np.zeros(n_regions + 1, int)
+    for some in _blocks(labels.shape[0]):  # numpy counts in a copy of the labels
+        n_pixels += np.bincount(labels[some].ravel(), minlength=n_regions + 1)
+    keep = n_pixels >= min_pixels
     keep[0] = False
     pruned = np.zeros_like(mask)
     pruned[box] = keep[labels]
@@ -185,13 +253,50 @@ def prune(mask, min_pixels):
 
 
 def _convolve(box, kernel, fft_backend="scipy"):
-    """Convolution of a bool ``box``, padded to the FFT size, two spectra at most."""
-    shape = [
-        fft.next_fast_len(size + kernel.shape[0] - 1, real=True) for size in box.shape
+    """Convolution of a bool ``box`` with ``kernel``, padded to the FFT size.
+
+    One half spectrum holds all steps, so that this needs little more than the memory of
+    the result: the transforms of the rows of the box, then the columns of its product
+    with the transform of the kernel, and then the rows of the convolution.
+    """
+    rows, columns = _padded_shape(box.shape, kernel.shape[0])
+    spectrum = np.zeros((rows, columns // 2 + 1), dtype=np.complex128)
+    for some in _blocks(box.shape[0]):
+        spectrum[some] = fft.rfft(
+            box[some].astype(np.float64), columns, fft_backend=fft_backend
+        )
+    kernel_rows = fft.rfft(kernel, columns, fft_backend=fft_backend)
+    for some in _blocks(spectrum.shape[1]):
+        product = fft.fft(spectrum[:, some], axis=0, fft_backend=fft_backend)
+        product *= fft.fft(kernel_rows[:, some], rows, axis=0, fft_backend=fft_backend)
+        spectrum[:, some] = fft.ifft(
+            product, axis=0, norm="forward", fft_backend=fft_backend
+        )
+    convolution = spectrum.view(np.float64)[:, :columns]
+    for some in _blocks(rows):
+        convolution[some] = fft.irfft(
+            spectrum[some], columns, norm="forward", fft_backend=fft_backend
+        )
+        convolution[some] *= 1.0 / (rows * columns)
+    return convolution
+
+
+def _padded_shape(shape, kernel_size):
+    """Rows and columns of the transforms that convolve a plane without wrapping."""
+    return [fft.next_fast_len(size + kernel_size - 1, real=True) for size in shape]
+
+
+def _kernel_size(major_pixels):
+    """Rows and columns of a smoothing kernel with this major axis (FWHM)."""
+    return 2 * math.ceil(KERNEL_HALF_WIDTH * major_pixels) + 1
+
+
+def _blocks(n_lines):
+    """Slices of up to ``LINES_AT_ONCE`` of ``n_lines`` rows or columns."""
+    return [
+        slice(start, min(start + LINES_AT_ONCE, n_lines))
+        for start in range(0, n_lines, LINES_AT_ONCE)
     ]
-    spectrum = fft.rfft2(box.astype(np.float64), shape, fft_backend=fft_backend)
-    spectrum *= fft.rfft2(kernel, shape, fft_backend=fft_backend)
-    return fft.irfft2(spectrum, shape, fft_backend=fft_backend)
 
 
 def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="scipy"):
@@ -301,7 +406,7 @@ def _update_plane_mask(
     )
 
     major_pixels = params["smooth_factor"] * major / delta
-    kernel_size = 2 * math.ceil(KERNEL_HALF_WIDTH * major_pixels) + 1
+    kernel_size = _kernel_size(major_pixels)
     kernel = elliptical_gaussian_kernel(
         kernel_size,
         kernel_size,

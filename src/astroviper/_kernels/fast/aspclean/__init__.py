@@ -2,8 +2,7 @@
 Fast Asp (Coral) model update, selected by ``kernels="asp=fast"``.
 
 ``clean`` and ``clean_cube`` are those of the reference
-(``model_update.deconvolvers.aspclean``, PR #410 semantics with
-``asp_min_mask_coverage``):
+(``model_update.deconvolvers.aspclean``):
 the same parameters, defaults, checks, exceptions and results. The residual,
 the model and every value of the returned dict (the components, the
 residual-shaped fits, the iteration history and every count) have the
@@ -11,13 +10,12 @@ reference's bits, at any number of threads; only the wall times in ``timing``
 differ. The algorithm, its control flow and every floating-point expression
 are the reference's; what changes is how the work is done:
 
-* the 2-D transforms run pocketfft's own 1-D plans line by line, as the
-  reference's calls do, but only on the rows that are not zero on input or
-  are read on output, fused with the products of the spectra and with the
-  passes that use the rows of the inverse transforms (peak searches, residual
-  updates, noise samples), and threaded over blocks of rows and columns;
-* the smoothed residuals of the search are never stored: each row is searched
-  as it is made;
+* the transforms of the columns run pocketfft's own plans in its vectors, two
+  columns at a time. Where the reference makes several passes over the same
+  columns, one pass makes all their products and transforms: for the scales
+  of a search, and for the two convolutions of an evaluation of a fit;
+* the passes that use the rows of the inverse transforms (peak searches,
+  residual updates, noise samples) use them on all threads as they are made;
 * elementwise passes run on all threads, and sums stay serial, in the
   reference's order, but one: after a Hogbom-mode point update, one pass on
   all threads gives the masked peak, the next scale-0 search and the sum of
@@ -49,15 +47,11 @@ one) is updated through an aligned copy of its bytes, written back in place.
 
 Floating-point environment: each task on the transforms' thread pool runs in
 the calling thread's floating-point control state (on x86-64 MXCSR: rounding,
-flush-to-zero, denormals-are-zero), so the bits do not depend on the thread
-count in any environment. They are the reference's in the default
-environment, and whenever every thread has the same one. With flush-to-zero
-or denormals-are-zero set on the calling thread only (a library built with
-``-ffast-math`` does that when it is loaded), they are the reference's at 1
-thread; the reference's own bits at more threads can then change, as its
-transforms run on its pool, in the pool's state. Directed rounding on the
-calling thread only is not supported: the reference's bits change with its
-thread count there.
+flush-to-zero, denormals-are-zero), here and in the reference, so the bits do
+not depend on the thread count in any environment. They are the reference's in
+the default one, and with flush-to-zero or denormals-are-zero (a library built
+with ``-ffast-math`` sets them when it is loaded). Directed rounding is not
+supported: there the bits can differ from the reference's.
 
 The module is built for the baseline instruction set only (``ISA`` is
 ``"generic"``), which both values of the ``isa`` option of :func:`bind`
@@ -93,12 +87,10 @@ def bind(entry, *, isa="best", _force=None):
         finite number >= 1: every box pass's bound times it, so that the
         divergence test decides on the serial sum or replays the plane),
         ``replay_at`` (an int >= 0, 0 off: the k-th divergence decision on a
-        box pass's sum replays the plane from its snapshot), ``snapshot_fails``
-        (a bool: no replay snapshot can be allocated, as when memory runs out,
-        so the plane runs without the box pass) and ``byte_mask`` (a bool,
-        True by default: the box pass reads the scale-0 mask as bytes where
-        they stand for its values exactly; False: its double rows). None:
-        none. The results are the reference's bits with any knobs.
+        box pass's sum replays the plane from its snapshot) and
+        ``snapshot_fails`` (a bool: no replay snapshot can be allocated, as when
+        memory runs out, so the plane runs without the box pass). None: none.
+        The results are the reference's bits with any knobs.
 
     Returns
     -------

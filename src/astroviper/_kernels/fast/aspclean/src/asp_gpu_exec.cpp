@@ -6,14 +6,16 @@
 // in its named buffers. No device memory is allocated here. Kept between the passes of a slot (its ExecCache, R4, R7):
 // the host's plans by length, the arena head's grid tables and zero-row spectrum while the next pass plans the same
 // grid, the residual spectrum of a pass on the scales for the next one on the same residual (stamped), and a plane's
-// noise sample indices in the noise_idx buffer (stamped); also kept, by their callers: the residual phase's cutout
-// spectrum across its box convolutions (box_convolve_pass with psfFT null) and the objective's cutout spectra in the
-// cutouts buffer.
+// noise sample indices in the noise_idx buffer (stamped); also kept, by their callers: the PSF's spectrum on the box
+// grid in the arena for the residual phase's convolutions (box_psf_upload) and the objective's cutout spectra in the
+// cutouts buffer. An image goes to a slot and back a few rows at a time (Staging), so the host holds none for a pass.
 
 #include "asp_device.hpp"  // the replay reasons, then asp_gpu_exec.hpp
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <map>
@@ -25,6 +27,7 @@
 
 #include "pocketfft_plans.hpp"
 #include "strict_fp.hpp"  // every unit of the fast modules (test_strict_fp)
+#include "work_buffer.hpp"
 
 namespace aspdev {
 
@@ -52,6 +55,7 @@ struct ExecCache {
     bool spectrumValid = false;
     std::uint64_t spectrumStamp = 0;
     std::size_t spectrumAt = 0, spectrumBytes = 0;
+    astroviper::Buf<double> staging;  // the rows of a transfer (Staging), kept for the next
 };
 
 std::shared_ptr<ExecCache> make_exec_cache() { return std::make_shared<ExecCache>(); }
@@ -732,19 +736,71 @@ Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const 
     return z;
 }
 
+namespace {
+
+// The rows of a transfer on the host: the slot cache's buffer, which stays for the next transfer, or its own.
+class Staging {
+public:
+    explicit Staging(const ExecSlot& slot) : buffer_(slot.cache != nullptr ? slot.cache->staging : own_) {}
+    // f(), a pass's callback, its seconds counted (Transfers::host_s).
+    template <typename F>
+    static void on_host(const ExecSlot& slot, F f) {
+        const auto t0 = std::chrono::steady_clock::now();
+        f();
+        if (slot.transfers != nullptr)
+            slot.transfers->host_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    // move(j0, j1, values) for the rows [0, rows) of rowBytes each in their order, as many at a time as kStagingBytes
+    // hold, one at least.
+    template <typename V, typename Move>
+    void each(int rows, std::size_t rowBytes, Move move) {
+        const int block = static_cast<int>(std::clamp<std::size_t>(kStagingBytes / std::max<std::size_t>(rowBytes, 1), 1,
+                                                                   static_cast<std::size_t>(std::max(rows, 1))));
+        buffer_.resize((rowBytes * static_cast<std::size_t>(block) + sizeof(double) - 1) / sizeof(double));
+        for (int j0 = 0; j0 < rows; j0 += block)
+            move(j0, std::min(rows, j0 + block), reinterpret_cast<V*>(buffer_.data()));
+    }
+
+private:
+    astroviper::Buf<double> own_;
+    astroviper::Buf<double>& buffer_;
+};
+
+}  // namespace
+
+void upload_rows(const ExecSlot& slot, CUdeviceptr dst, int rows, int cols, const LoadRows& load, const char* what) {
+    const FftEngine e(slot);
+    const std::size_t row = sizeof(double) * static_cast<std::size_t>(cols);
+    Staging(slot).each<double>(rows, row, [&](int j0, int j1, double* values) {
+        Staging::on_host(slot, [&] { load(j0, j1, values); });
+        e.up(dst + row * static_cast<std::size_t>(j0), values, row * static_cast<std::size_t>(j1 - j0), what);
+        e.sync(what);  // the copy has read the rows
+    });
+}
+
+void upload_mask(const ExecSlot& slot, CUdeviceptr dst, int rows, int cols, int s, const LoadMaskRows& load,
+                 const char* what) {
+    const FftEngine e(slot);
+    const std::size_t row = static_cast<std::size_t>(cols);
+    Staging(slot).each<unsigned char>(rows, row, [&](int j0, int j1, unsigned char* bytes) {
+        Staging::on_host(slot, [&] { load(s, j0, j1, bytes); });
+        e.up(dst + row * static_cast<std::size_t>(j0), bytes, row * static_cast<std::size_t>(j1 - j0), what);
+        e.sync(what);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // "psf"
 // ---------------------------------------------------------------------------
-bool psf_pass(const ExecSlot& slot, const double* psfd, int nx, int ny, int padNx, int padNy) {
+bool psf_pass(const ExecSlot& slot, const LoadRows& psf, int nx, int ny, int padNx, int padNy) {
     const PsfLayout p = plan_psf(nx, ny, padNx, padNy, row_limits(*slot.kernels), slot.cache);
     if (!p.grid.supported || !kernels_present(p.grid, *slot.kernels, {kPadPsf})) return false;
     const Stage2Buffers& b = slot.buffers;
     if (b.psfXfr == 0 || b.psfXfrBytes < p.xfrBytes || b.arena == 0 || b.arenaBytes < p.layout.bytes) return false;
     const FftEngine e(slot);
     e.upload(p.grid);
-    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
-    e.up(e.at(p.psfd), psfd, sizeof(double) * n, "the PSF");
-    // setup()'s srcRow: grid row pj = (j - ny/2) mod padNy holds PSF row j; the others are +0 (skipped)
+    upload_rows(slot, e.at(p.psfd), ny, nx, psf, "the PSF");
+    // grid row pj = (j - ny/2) mod padNy holds PSF row j; the others are +0 (skipped)
     std::vector<unsigned char> skip(static_cast<std::size_t>(padNy), 1);
     for (int j = 0; j < ny; ++j) skip[static_cast<std::size_t>(((j - ny / 2) % padNy + padNy) % padNy)] = 0;
     e.up(e.at(p.skip), skip.data(), skip.size(), "the PSF's zero rows");
@@ -803,22 +859,17 @@ bool masks_pass(const ExecSlot& slot, const MaskInputs& in, std::vector<std::arr
         if (in.X[s].size() != hx || in.Y[s].size() != ny) return false;  // not the 1-D spectra of this grid
     const FftEngine e(slot);
     e.upload(m.grid);
-    e.up(e.at(m.real), in.mask, sizeof(double) * n, "the mask");
-    // the rows of the mask that are all +0 (aspfft2::all_positive_zero: their bits)
+    // with the rows of the mask that are all +0 (their bits), whose spectrum is the zero row's
     std::vector<unsigned char> skip(ny, 1);
-    for (std::size_t j = 0; j < ny; ++j)
-        for (std::size_t i = 0; i < nx; ++i) {
-            std::uint64_t bits;
-            std::memcpy(&bits, in.mask + j * nx + i, sizeof bits);
-            if (bits != 0) {
-                skip[j] = 0;
-                break;
-            }
+    upload_rows(slot, e.at(m.real), in.ny, in.nx, [&](int j0, int j1, double* rows) {
+        in.mask(j0, j1, rows);
+        for (int j = j0; j < j1; ++j) {
+            const double* row = rows + static_cast<std::size_t>(j - j0) * nx;
+            skip[static_cast<std::size_t>(j)] = std::all_of(row, row + nx, [](double v) { return v == 0.0 && !std::signbit(v); });
         }
+    }, "the mask");
     e.up(e.at(m.skip), skip.data(), ny, "the mask's zero rows");
-    std::vector<unsigned char> mask0(n);
-    for (std::size_t k = 0; k < n; ++k) mask0[k] = in.mask0[k] != 0.0 ? 1 : 0;
-    e.up(e.at(m.mask0), mask0.data(), n, "the scale-0 mask");
+    e.up(e.at(m.mask0), in.mask0, n, "the scale-0 mask");
     std::vector<std::complex<double>> X(hx * static_cast<std::size_t>(S - 1)), Y(ny * static_cast<std::size_t>(S - 1));
     std::vector<std::int32_t> rects(4 * kRects * static_cast<std::size_t>(S - 1), 0), init(4 * static_cast<std::size_t>(S - 1));
     std::vector<int> nrects(static_cast<std::size_t>(S), 0);
@@ -862,7 +913,7 @@ bool masks_pass(const ExecSlot& slot, const MaskInputs& in, std::vector<std::arr
             CUdeviceptr r = real, m0 = e.at(m.mask0), rc = e.at(m.rects) + sizeof(std::int32_t) * 4 * kRects * q;
             CUdeviceptr out = b.scaleMasks + n * q;
             int inx = in.nx, iny = in.ny, r0 = in.blc1, r1 = in.trc1 + 1, nr = nrects[static_cast<std::size_t>(s)];
-            double sum = in.scaleSum[s], least = in.least[s];
+            double sum = in.scaleSum[s], least = in.least;
             void* params[] = {&r, &inx, &iny, &r0, &r1, &sum, &least, &m0, &rc, &nr, &out};
             e.launch(kScaleThreshold, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
         }
@@ -881,21 +932,28 @@ bool masks_pass(const ExecSlot& slot, const MaskInputs& in, std::vector<std::arr
     return true;
 }
 
-void masks_download(const ExecSlot& slot, std::size_t n, int scales, unsigned char* out) {
-    const FftEngine e(slot);
-    const std::size_t bytes = n * static_cast<std::size_t>(std::max(scales - 1, 0));
-    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < bytes)
+void masks_download(const ExecSlot& slot, int rows, int cols, int scales, const UseMaskRows& use) {
+    const std::size_t nx = static_cast<std::size_t>(cols), n = nx * static_cast<std::size_t>(rows);
+    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < n * static_cast<std::size_t>(std::max(scales - 1, 0)))
         throw DeviceFailure("asp device: the slot holds no scale masks");
-    e.down(out, slot.buffers.scaleMasks, bytes, "the scale masks");
-    e.sync("the scale masks' download");
+    const FftEngine e(slot);
+    for (int s = 1; s < scales; ++s) {
+        const CUdeviceptr mask = slot.buffers.scaleMasks + n * static_cast<std::size_t>(s - 1);
+        Staging(slot).each<unsigned char>(rows, nx, [&](int j0, int j1, unsigned char* bytes) {
+            e.down(bytes, mask + nx * static_cast<std::size_t>(j0), nx * static_cast<std::size_t>(j1 - j0), "the scale masks");
+            e.sync("the scale masks' download");
+            Staging::on_host(slot, [&] { use(s, j0, j1, bytes); });
+        });
+    }
 }
 
-bool masks_upload(const ExecSlot& slot, std::size_t n, int scales, const unsigned char* bytes) {
-    const std::size_t total = n * static_cast<std::size_t>(std::max(scales - 1, 0));
-    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < total) return false;
-    const FftEngine e(slot);
-    e.up(slot.buffers.scaleMasks, bytes, total, "the host's scale masks");
-    e.sync("the scale masks' upload");
+bool masks_upload(const ExecSlot& slot, int rows, int cols, int scales, const LoadMaskRows& load) {
+    const std::size_t nx = static_cast<std::size_t>(cols), n = nx * static_cast<std::size_t>(rows);
+    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < n * static_cast<std::size_t>(std::max(scales - 1, 0)))
+        return false;
+    for (int s = 1; s < scales; ++s)
+        upload_mask(slot, slot.buffers.scaleMasks + n * static_cast<std::size_t>(s - 1), rows, cols, s, load,
+                    "the host's scale masks");
     return true;
 }
 
@@ -1001,7 +1059,7 @@ bool run_scales(const ExecSlot& slot, const ScalesLayout& m, const ScaleRows& in
     for (int s = 1; s < S; ++s) {
         if (in.re[s] <= in.rb[s]) continue;
         const std::size_t q = static_cast<std::size_t>(s - 1);
-        {  // P = mul(F[ky][kx], mul(X_s[kx], Y_s[ky])) (convolveScalesRows' product)
+        {  // P = mul(F[ky][kx], mul(X_s[kx], Y_s[ky])) (convolveInitScales' product)
             CUdeviceptr f = F, x = e.at(m.X) + 16 * hx * q, y = e.at(m.Y) + 16 * ny * q, p = P;
             int ihx = static_cast<int>(hx), iny = in.ny;
             void* params[] = {&f, &x, &y, &p, &ihx, &iny};
@@ -1031,7 +1089,7 @@ bool search_pass(const ExecSlot& slot, const ScaleRows& in, const int* i0, const
     const std::size_t n = static_cast<std::size_t>(in.nx) * static_cast<std::size_t>(in.ny);
     const std::size_t s1 = static_cast<std::size_t>(std::max(in.scales - 1, 0));
     if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < s1 * n) return false;
-    if (totalRows == 0) {  // no scale has a box: convolveScalesRows transforms nothing either
+    if (totalRows == 0) {  // no scale has a box: nothing to transform
         out.assign(static_cast<std::size_t>(std::max(in.scales, 0)), {});
         return true;
     }
@@ -1083,48 +1141,47 @@ bool noise_fit(const ExecSlot& slot, int nx, int ny, int scales, std::size_t sam
            indices_fit(slot, samples);
 }
 
-bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std::vector<std::size_t>>& idx,
+bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const NoisePixels& pixels,
                 std::vector<std::vector<double>>& vals, std::uint64_t indexStamp) {
     int maxRows = 0;
     std::size_t totalRows = 0;
     scale_rows(in, maxRows, totalRows);
-    if (idx.size() < static_cast<std::size_t>(in.scales) || vals.size() < static_cast<std::size_t>(in.scales))
-        return false;
+    if (vals.size() < static_cast<std::size_t>(in.scales)) return false;
     const std::size_t nx = static_cast<std::size_t>(in.nx);
     std::vector<std::size_t> at(static_cast<std::size_t>(in.scales), 0);  // each scale's first sample
     std::size_t samples = 0;
     for (int s = 1; s < in.scales; ++s) {
         if (in.re[s] <= in.rb[s]) continue;
-        const std::vector<std::size_t>& k = idx[static_cast<std::size_t>(s)];
-        if (k.empty() || vals[static_cast<std::size_t>(s)].size() != k.size() ||
-            k.front() < static_cast<std::size_t>(in.rb[s]) * nx || k.back() >= static_cast<std::size_t>(in.re[s]) * nx)
-            return false;  // a sample off the scale's rows
+        if (vals[static_cast<std::size_t>(s)].empty()) return false;
         at[static_cast<std::size_t>(s)] = samples;
-        samples += k.size();
+        samples += vals[static_cast<std::size_t>(s)].size();
     }
-    if (totalRows == 0) return true;  // no scale has samples: convolveScalesRows transforms nothing either
+    if (totalRows == 0) return true;  // no scale has samples: nothing to transform
     ScalesLayout m;
     if (!scales_layout(slot, in.nx, in.ny, in.scales, maxRows, in.elemBytes, 0, std::max<std::size_t>(samples, 1),
                        kGather, m) ||
         !indices_fit(slot, samples))
         return false;
-    static_assert(sizeof(std::size_t) == sizeof(std::int64_t), "the sample indices go up as int64");
     // the indices go up once per stamp (the plane's: they depend on its mask only, R4)
     ExecCache* c = slot.cache;
     const bool held = c != nullptr && indexStamp != 0 && c->indexStamp == indexStamp;
     if (c != nullptr && !held) c->indexStamp = 0;  // until this plane's are enqueued
     std::vector<std::vector<std::complex<double>>> keep;
     const bool ran = run_scales(slot, m, in, keep, [&](int s, const FftEngine& e, CUdeviceptr rows) {
-        const std::vector<std::size_t>& k = idx[static_cast<std::size_t>(s)];
-        const std::size_t first = at[static_cast<std::size_t>(s)];
+        const std::size_t samplesOf = vals[static_cast<std::size_t>(s)].size(), first = at[static_cast<std::size_t>(s)];
         CUdeviceptr ix = slot.buffers.noiseIdx + sizeof(std::int64_t) * first;
         CUdeviceptr v = e.at(m.vals) + sizeof(double) * first;
-        if (!held) e.up(ix, k.data(), sizeof(std::int64_t) * k.size(), "the noise samples' pixels");
+        if (!held) {
+            std::vector<std::int64_t> k(samplesOf);
+            Staging::on_host(slot, [&] { pixels(s, k.data()); });
+            e.up(ix, k.data(), sizeof(std::int64_t) * samplesOf, "the noise samples' pixels");
+            e.sync("the noise samples' pixels");  // k is read before it goes
+        }
         CUdeviceptr r = rows;
         long long base = static_cast<long long>(static_cast<std::size_t>(in.rb[s]) * nx);
-        long long count = static_cast<long long>(k.size());
+        long long count = static_cast<long long>(samplesOf);
         void* params[] = {&r, &base, &ix, &count, &v};
-        e.launch(kGather, (k.size() + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        e.launch(kGather, (samplesOf + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
     });
     if (!ran) return false;
     if (!held) {
@@ -1181,7 +1238,7 @@ bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in) {
     e.up(e.at(u.gy), in.gy->data(), sizeof(double) * in.gy->size(), "the component's y profile");
     e.up(e.at(u.rx), in.rx->data(), sizeof(double) * in.rx->size(), "the component's x profile");
     const CUdeviceptr P = e.at(u.P), out = e.at(u.out), work = uses_work(u.grid) ? e.at(u.work) : 0;
-    {  // P = mul(mul(ay[ky], X[kx]), psfXfrPad[ky][kx]) (scaleUpdate's product)
+    {  // P = mul(mul(ay[ky], X[kx]), psf[ky][kx]) (scaleUpdate's product)
         CUdeviceptr psf = slot.buffers.psfXfr, x = e.at(u.X), ay = e.at(u.ay), p = P;
         int ihp = static_cast<int>(hp), ipy = static_cast<int>(py);
         void* params[] = {&psf, &x, &ay, &p, &ihp, &ipy};
@@ -1219,48 +1276,56 @@ bool box_fit(const ExecSlot& slot, int bx, int by, int lx, int ly) {
     return box_layout(slot, bx, by, lx, ly, b);
 }
 
-bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const std::complex<double>* psfFT,
-                       const double* const* in, double* const* out, int count) {
+bool box_psf_upload(const ExecSlot& slot, int bx, int by, int lx, int ly, const void* psfFT) {
     BoxLayout b;
-    if (count < 1 || !box_layout(slot, bx, by, lx, ly, b)) return false;
+    if (!box_layout(slot, bx, by, lx, ly, b)) return false;
     const FftEngine e(slot);
     e.upload(b.grid);
-    if (psfFT != nullptr) e.up(e.at(b.psf), psfFT, b.psfBytes, "the cutout spectrum");
-    const std::vector<unsigned char> skip = [&] {  // the rows j >= by: boxConvolve's zero-row spectra
-        std::vector<unsigned char> s(static_cast<std::size_t>(ly), 0);
-        std::fill(s.begin() + by, s.end(), 1);
-        return s;
-    }();
+    e.up(e.at(b.psf), psfFT, b.psfBytes, "the PSF's spectrum on the box grid");
+    e.sync("the PSF's spectrum on the box grid");
+    return true;
+}
+
+bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const LoadRows& load, const UseRows& use) {
+    BoxLayout b;
+    if (!box_layout(slot, bx, by, lx, ly, b)) return false;
+    const FftEngine e(slot);
+    e.upload(b.grid);
+    std::vector<unsigned char> skip(static_cast<std::size_t>(ly), 0);
+    std::fill(skip.begin() + by, skip.end(), 1);  // the rows j >= by take the zero row's spectrum
     e.up(e.at(b.skip), skip.data(), skip.size(), "the box grid's zero rows");
     const std::size_t nb = static_cast<std::size_t>(bx) * static_cast<std::size_t>(by);
     const std::size_t spectrum = b.grid.hx * b.grid.ny;
     const CUdeviceptr work = uses_work(b.grid) ? e.at(b.work) : 0;
-    for (int m = 0; m < count; ++m) {
-        e.up(e.at(b.vin), in[m], sizeof(double) * nb, "a box image");
-        {  // the grid rows j < by: the image's row, then +0 (asp_box_place at (0, 0) on the box grid)
-            CUdeviceptr src = e.at(b.vin), dst = e.at(b.image);
-            int ibx = bx, iby = by, ii0 = 0, ij0 = 0, ilx = lx;
-            void* params[] = {&src, &ibx, &iby, &ii0, &ij0, &ilx, &dst};
-            const std::size_t n = static_cast<std::size_t>(lx) * static_cast<std::size_t>(by);
-            e.launch(kBoxPlace, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
-        }
-        e.rfft2_half(b.grid, e.at(b.image), e.at(b.F), work, e.at(b.skip));
-        {  // F = vmul(F, Pp)
-            CUdeviceptr f = e.at(b.F), p = e.at(b.psf);
-            long long n = static_cast<long long>(spectrum);
-            void* params[] = {&f, &p, &n};
-            e.launch(kSpectrumMul, (spectrum + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
-        }
-        e.irfft2_half(b.grid, e.at(b.F), e.at(b.out), work, 0, static_cast<std::size_t>(by));
-        {  // the columns i < bx of the rows j < by
-            CUdeviceptr src = e.at(b.out), dst = e.at(b.vout);
-            int ibx = bx, iby = by, ilx = lx;
-            void* params[] = {&src, &ibx, &iby, &ilx, &dst};
-            e.launch(kBoxCrop, (nb + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
-        }
-        e.down(out[m], e.at(b.vout), sizeof(double) * nb, "a box convolution");
+    upload_rows(slot, e.at(b.vin), by, bx, load, "a box image");
+    {  // the grid rows j < by: the image's row, then +0 (asp_box_place at (0, 0) on the box grid)
+        CUdeviceptr src = e.at(b.vin), dst = e.at(b.image);
+        int ibx = bx, iby = by, ii0 = 0, ij0 = 0, ilx = lx;
+        void* params[] = {&src, &ibx, &iby, &ii0, &ij0, &ilx, &dst};
+        const std::size_t n = static_cast<std::size_t>(lx) * static_cast<std::size_t>(by);
+        e.launch(kBoxPlace, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
     }
-    e.sync("the residual phase's box convolution");
+    e.rfft2_half(b.grid, e.at(b.image), e.at(b.F), work, e.at(b.skip));
+    {  // F = vmul(F, Pp)
+        CUdeviceptr f = e.at(b.F), p = e.at(b.psf);
+        long long n = static_cast<long long>(spectrum);
+        void* params[] = {&f, &p, &n};
+        e.launch(kSpectrumMul, (spectrum + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    e.irfft2_half(b.grid, e.at(b.F), e.at(b.out), work, 0, static_cast<std::size_t>(by));
+    {  // the columns i < bx of the rows j < by
+        CUdeviceptr src = e.at(b.out), dst = e.at(b.vout);
+        int ibx = bx, iby = by, ilx = lx;
+        void* params[] = {&src, &ibx, &iby, &ilx, &dst};
+        e.launch(kBoxCrop, (nb + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    const std::size_t row = sizeof(double) * static_cast<std::size_t>(bx);
+    Staging(slot).each<double>(by, row, [&](int j0, int j1, double* rows) {
+        e.down(rows, e.at(b.vout) + row * static_cast<std::size_t>(j0), row * static_cast<std::size_t>(j1 - j0),
+               "a box convolution");
+        e.sync("the residual phase's box convolution");
+        Staging::on_host(slot, [&] { use(j0, j1, rows); });
+    });
     return true;
 }
 
@@ -1308,7 +1373,7 @@ bool padded_convolve_pass(const ExecSlot& slot, const PaddedInputs& in) {
     }
     const CUdeviceptr work = uses_work(p.grid) ? e.at(p.work) : 0;
     e.rfft2_half(p.grid, e.at(p.image), e.at(p.F), work, e.at(p.skip));
-    {  // F = vmul(F, psfXfrPad)
+    {  // F = vmul(F, psf_xfr)
         CUdeviceptr f = e.at(p.F), psf = slot.buffers.psfXfr;
         long long n = static_cast<long long>(p.grid.hx * p.grid.ny);
         void* params[] = {&f, &psf, &n};
@@ -1344,9 +1409,9 @@ bool objective_fit(const ExecSlot& slot, int lx, int ly, int nr, int nc) {
     return objective_layout(slot, lx, ly, nr, nc, o);
 }
 
-bool objective_pass(const ExecSlot& slot, const ObjectiveInputs& in, double* CA, double* CD) {
+bool objective_pass(const ExecSlot& slot, const ObjectiveGrid& in, CUdeviceptr psf, const UseRowPairs& use) {
     ObjectiveLayout o;
-    if (in.psf == 0 || in.r0 < 0 || in.c0 < 0 || in.r0 + in.nr > in.ly || in.c0 + in.nc > in.lx ||
+    if (psf == 0 || in.r0 < 0 || in.c0 < 0 || in.r0 + in.nr > in.ly || in.c0 + in.nc > in.lx ||
         !objective_layout(slot, in.lx, in.ly, in.nr, in.nc, o))
         return false;
     const std::size_t hx = o.grid.hx, ly = o.grid.ny;
@@ -1358,7 +1423,7 @@ bool objective_pass(const ExecSlot& slot, const ObjectiveInputs& in, double* CA,
     e.up(e.at(o.Gy), in.Gy->data(), 16 * ly, "the objective's Gy");
     e.up(e.at(o.Hy), in.Hy->data(), 16 * ly, "the objective's Hy");
     {  // SA, SD: FastObjective's products
-        CUdeviceptr psf = in.psf, gx = e.at(o.Gx), hxv = e.at(o.Hx), gy = e.at(o.Gy), hy = e.at(o.Hy);
+        CUdeviceptr gx = e.at(o.Gx), hxv = e.at(o.Hx), gy = e.at(o.Gy), hy = e.at(o.Hy);
         CUdeviceptr sa = e.at(o.SA), sd = e.at(o.SD);
         double norm = in.norm, dnorm = in.dnorm;
         int ihx = static_cast<int>(hx), ily = static_cast<int>(ly);
@@ -1376,10 +1441,15 @@ bool objective_pass(const ExecSlot& slot, const ObjectiveInputs& in, double* CA,
         const std::size_t n = static_cast<std::size_t>(in.nr) * static_cast<std::size_t>(in.nc);
         e.launch(kBoxCrop, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
     }
-    const std::size_t box = sizeof(double) * static_cast<std::size_t>(in.nr) * static_cast<std::size_t>(in.nc);
-    e.down(CA, e.at(o.CA), box, "the objective's CA");
-    e.down(CD, e.at(o.CD), box, "the objective's CD");
-    e.sync("the objective's transforms");
+    const std::size_t row = sizeof(double) * static_cast<std::size_t>(in.nc);
+    Staging(slot).each<double>(in.nr, 2 * row, [&](int j0, int j1, double* rows) {
+        const std::size_t at = row * static_cast<std::size_t>(j0), bytes = row * static_cast<std::size_t>(j1 - j0);
+        double* derivative = rows + static_cast<std::size_t>(j1 - j0) * static_cast<std::size_t>(in.nc);
+        e.down(rows, e.at(o.CA) + at, bytes, "the objective's convolution");
+        e.down(derivative, e.at(o.CD) + at, bytes, "the objective's derivative");
+        e.sync("the objective's transforms");
+        Staging::on_host(slot, [&] { use(j0, j1, rows, derivative); });
+    });
     return true;
 }
 

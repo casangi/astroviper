@@ -553,6 +553,94 @@ class TestCube:
         assert out["model_flux"].shape == (nt, nf, npol)
         assert np.all(out["model_flux"] > 0)
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_planes_that_share_a_psf_with_masks_of_their_own(self, dtype):
+        """Three planes with one PSF, two of them with one mask box, whose PSF
+        spectra they share: every thread count, with bool masks and with masks of
+        numbers, gives the bits of each plane cleaned alone."""
+        ny, nx = 90, 112
+        psf = _centered_psf(nx, ny, 2.0, dtype)
+        noise = np.random.default_rng(5).standard_normal((3, ny, nx))
+        sky = np.stack(
+            [_gauss(nx, ny, cx, cy, 6.0) for cx, cy in ((60, 40), (50, 45), (30, 60))]
+        )
+        sky[1] *= -1.0
+        dirty = np.stack(
+            [
+                aspclean.convolve_centered(plane, psf.astype(np.float64))
+                for plane in sky + 0.02 * noise
+            ]
+        ).astype(dtype)
+        masks = np.zeros(dirty.shape, dtype=bool)
+        masks[0, 15:70, 30:95] = masks[1, 15:70, 30:95] = masks[2, 40:85, 8:52] = True
+        masks[1, 40:44, 60:66] = False
+        options = dict(
+            gain=0.2,
+            asp_fused_threshold=3.0,
+            asp_residual_components=True,
+            asp_scale_significance=True,
+        )
+
+        def clean_planes(mask, threads):
+            residual, model = dirty[None, None].copy(), np.zeros_like(dirty)[None, None]
+            out = aspclean.clean_cube(
+                residual,
+                psf[None, None, None],
+                model,
+                mask[None, None],
+                threshold_per_cycle=np.full((1, 1, 3), 0.5),
+                max_iter_per_cycle_updated=np.full((1, 1, 3), 60, dtype=np.int32),
+                processing_function_threads=threads,
+                **options,
+            )
+            return residual[0, 0], model[0, 0], out
+
+        alone = []
+        for plane, mask in zip(dirty, masks, strict=True):
+            residual, model = plane.copy(), np.zeros_like(plane)
+            aspclean.clean(
+                residual,
+                psf,
+                model,
+                mask,
+                threshold_per_cycle=0.5,
+                max_iter_per_cycle_updated=60,
+                **options,
+            )
+            alone.append((residual, model))
+        for mask, threads in (
+            (masks, 1),
+            (masks, 2),
+            (masks, 8),
+            (masks.astype(dtype), 1),
+            (masks.astype(dtype), 3),
+        ):
+            residual, model, out = clean_planes(mask, threads)
+            assert np.all(out["iterations_performed"] > 5)
+            for p, (residual_alone, model_alone) in enumerate(alone):
+                np.testing.assert_array_equal(residual[p], residual_alone)
+                np.testing.assert_array_equal(model[p], model_alone)
+
+    def test_the_psf_and_the_mask_may_be_the_residual(self):
+        """The kernel reads the PSF and the mask as they were at the start of the
+        call, also where its own updates of the residual change them."""
+        ny, nx = 48, 60
+        dirty = np.stack([_centered_psf(nx, ny, 3.0), _gauss(nx, ny, 33, 20, 4.0)])
+        dirty = dirty[None, None]
+        limits = dict(
+            threshold_per_cycle=np.full((1, 1, 2), 0.02),
+            max_iter_per_cycle_updated=np.full((1, 1, 2), 30, dtype=np.int32),
+        )
+        results = []
+        for shared in (False, True):
+            residual, model = dirty.copy(), np.zeros_like(dirty)
+            psf, mask = (residual, residual) if shared else (dirty, dirty.copy())
+            aspclean.clean_cube(residual, psf, model, mask, gain=0.2, **limits)
+            results.append((residual, model))
+        assert results[0][1].any()
+        for separate, shared in zip(*results, strict=True):
+            np.testing.assert_array_equal(shared, separate)
+
 
 # ---------------------------------------------------------------------------
 # Divergence test shared with the other deconvolvers

@@ -42,6 +42,18 @@ static py::buffer_info check_array(py::array& arr, const char* name, int ndim,
     return info;
 }
 
+// The clean mask: of the images' type or bool, with their shape; empty for none.
+template <typename T>
+static aspclean::CleanMask<T> check_mask(py::array& mask, int ndim, const std::vector<py::ssize_t>& shape) {
+    aspclean::CleanMask<T> checked;
+    if (mask.size() == 0) return checked;
+    if (mask.dtype().equal(py::dtype::of<bool>()))
+        checked.flags = static_cast<const bool*>(check_array<bool>(mask, "mask", ndim, shape, false).ptr);
+    else
+        checked.values = static_cast<const T*>(check_array<T>(mask, "mask", ndim, shape, false).ptr);
+    return checked;
+}
+
 // The iteration history fields (record_iteration_history), with their records.
 static const std::pair<const char*, std::vector<double> aspclean::AspResult::*>
     kIterationHistoryRecords[] = {
@@ -75,12 +87,7 @@ static py::dict plane_impl(py::array residual, py::array psf, py::array model,
     py::buffer_info mi = check_array<T>(model, "model", 2, shp, true);
     py::buffer_info pi = check_array<T>(psf, "psf", 2, shp, false);
 
-    const T* mask_ptr = nullptr;
-    py::buffer_info ki;
-    if (mask.size() > 0) {
-        ki = check_array<T>(mask, "mask", 2, shp, false);
-        mask_ptr = static_cast<const T*>(ki.ptr);
-    }
+    const aspclean::CleanMask<T> clean_mask = check_mask<T>(mask, 2, shp);
 
     deconvolvers::DivergenceControl<double> divergence;
     divergence.max_iter_divergence = max_iter_divergence;
@@ -91,7 +98,7 @@ static py::dict plane_impl(py::array residual, py::array psf, py::array model,
         py::gil_scoped_release release;  // C++ touches no Python objects
         res = aspclean::aspclean_plane<T>(
             static_cast<T*>(ri.ptr), static_cast<T*>(mi.ptr),
-            static_cast<const T*>(pi.ptr), mask_ptr, nx, ny, gain, threshold_per_cycle,
+            static_cast<const T*>(pi.ptr), clean_mask, nx, ny, gain, threshold_per_cycle,
             max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width, asp_largest_scale,
             asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run,
             verbose, divergence, processing_function_threads, options);
@@ -230,12 +237,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
     const std::vector<py::ssize_t> pshp = {nt, nf, np_psf, ny, nx};
     py::buffer_info pi = check_array<T>(psf, "psf", 5, pshp, false);
 
-    const T* mask_ptr = nullptr;
-    py::buffer_info ki;
-    if (mask.size() > 0) {
-        ki = check_array<T>(mask, "mask", 5, shp, false);
-        mask_ptr = static_cast<const T*>(ki.ptr);
-    }
+    const aspclean::CleanMask<T> clean_mask = check_mask<T>(mask, 5, shp);
 
     // Per-plane iteration control: threshold_per_cycle (float64) and
     // max_iter_per_cycle_updated (int32) are (nt, nf, np_img) arrays so every
@@ -259,7 +261,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
         py::gil_scoped_release release;
         aspclean::aspclean_cube<T>(
             static_cast<T*>(ri.ptr), static_cast<T*>(mi.ptr),
-            static_cast<const T*>(pi.ptr), mask_ptr, nt, nf, np_img, np_psf, nx,
+            static_cast<const T*>(pi.ptr), clean_mask, nt, nf, np_img, np_psf, nx,
             ny, gain, thr_ptr, nit_ptr, asp_fused_threshold, asp_psf_width, asp_largest_scale,
             asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run,
             processing_function_threads, divergence, results.data(), options);

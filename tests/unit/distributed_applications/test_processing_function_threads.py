@@ -94,7 +94,17 @@ ONE_THREAD = {
     f"{PF}.imaging.config_check.spatial_hessian.check_psf_spatial_hessian",
 }
 FFT = f"{PF}.fft"
-FFT_FUNCTIONS = ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft", "set_workers")
+FFT_FUNCTIONS = (
+    "fft2",
+    "ifft2",
+    "rfft2",
+    "irfft2",
+    "fft",
+    "ifft",
+    "rfft",
+    "irfft",
+    "set_workers",
+)
 HESSIAN_CALLERS = {
     f"{PF}.imaging.config_check.param_check_model_update.check_model_products",
     f"{PF}.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.mtmfs_principal_residual_for_restoration",
@@ -139,7 +149,9 @@ IMAGE_IFFT2 = "fft.ifft2[scipy]"
 IMAGE_FFT2 = "fft.fft2[scipy]"
 GRIDDED_IMAGING = {AA_GRID, AA_UV_SAMPLING, AA_DEGRID, IMAGE_IFFT2, IMAGE_FFT2}
 RESTORE = {"fft.rfft2[scipy]", "fft.ifft[scipy]", "fft.irfft[scipy]"}
-MASK_FFTS = {"fft.rfft2[scipy]", "fft.irfft2[scipy]", "fft.set_workers[scipy]"}
+MASK_FFTS = {
+    f"fft.{name}[scipy]" for name in ("set_workers", "rfft", "fft", "ifft", "irfft")
+}
 SPATIAL_HESSIAN = {"fft.rfft2[scipy]"}
 MTMFS = {"mtmfs.clean", "mtmfs.hessian"}
 VISIBILITY_KERNEL = "visibility_kernel_cpp.calculate_visibilities"

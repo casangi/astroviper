@@ -32,7 +32,12 @@ def get_image_masksum(image_xds, data_group_name):
     mask_name = data_group.get("mask", None)
 
     if mask_name is not None and mask_name in image_xds:
-        mask_sum = image_xds[mask_name].sum(dim=spatial_dims).values
+        # A sum that skips NaN copies a mask of numbers, so only a mask that
+        # holds one takes it.
+        mask = image_xds[mask_name]
+        mask_sum = mask.sum(dim=spatial_dims, skipna=False).values
+        if np.isnan(mask_sum).any():
+            mask_sum = mask.sum(dim=spatial_dims).values
     else:
         # No mask present = all pixels valid, on every plane
         n_pixels = int(np.prod(image_xds[sky_name].shape[-2:]))

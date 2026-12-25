@@ -43,9 +43,10 @@ def fft_test_binary(tmp_path_factory):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["double_64x64", "double_101x97", "float_128x128", "float_101x97"]
+    "scenario",
+    ["double_64x64", "double_101x97", "float_128x128", "float_101x97", "passes"],
 )
-def test_fft_matches_direct_summation_for_every_thread_count(fft_test_binary, scenario):
+def test_transforms_for_every_thread_count(fft_test_binary, scenario):
     result = subprocess.run(
         [str(fft_test_binary), scenario],
         capture_output=True,

@@ -29,7 +29,21 @@ terms of one image are solved together. All results have the same form.
 - `include/plane_stop_test.hpp` has the divergence test of all kernels. Its limits
   depend on the loop gain. The components of Asp can increase the peak of a
   healthy residual, so Asp has no limit on the peak.
-- `processing_functions/include/fft.hpp` has the FFTs.
+- `include/clean_mask.hpp` has the mask that a caller gives: one byte for each
+  pixel (bool), or numbers of the type of the image. No kernel copies it.
+- `processing_functions/include/fft.hpp` and `fft_passes.hpp` have the FFTs.
+
+## Memory
+
+The deconvolvers have the largest arrays of an imaging run. Keep them small:
+
+- The masks of the scales are bits, one byte for each pixel for all scales.
+- A search needs only the box around the mask. Its arrays have the size of this
+  box, also for the scales of MT-MFS.
+- Planes with one PSF share the spectra of this PSF (`PsfSpectra` in
+  `aspclean/include/asp_storage.hpp`).
+- A sum over an image is in the order of its rows. An array is not necessary for
+  that: `irfft_rows_in_order` gives the rows in their order.
 
 ## Asp
 

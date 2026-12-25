@@ -1,9 +1,7 @@
 # The fast Asp model update (kernels="asp=fast"), see __init__.py. It
-# has no AVX2 unit. The reference's headers (asp_clean.hpp and asp_lbfgs.hpp)
-# are read from its include directory and pocketfft_hdronly.h from
-# processing_functions/include. include/asp_fft.hpp is the reference's FFT
-# wrapper as main had it at a60b0657, which the fast kernel reads; the
-# reference now uses processing_functions/include/fft.hpp.
+# has no AVX2 unit. The reference's headers (asp_clean.hpp, asp_storage.hpp and
+# asp_lbfgs.hpp) are read from its include directory, and those of the FFTs, the
+# threads and the work arrays from processing_functions/include.
 astroviper_add_fast_kernel_module(
     NAME _aspclean_fast_ext
     PROBE probe.cpp
@@ -14,7 +12,8 @@ astroviper_add_fast_kernel_module(
 
 # The host side of asp=gpu (astroviper._kernels.gpu.aspclean): the same sources
 # compiled again with their ASP_DEVICE blocks (include/asp_device.hpp), and the
-# executor of stage 2's device passes (src/asp_gpu_exec.cpp); CUDA is
+# executor of stage 2's device passes (src/asp_gpu_exec.cpp), whose tables of
+# pocketfft's plans read the 2-D transforms of include/asp_fft.hpp; CUDA is
 # reached at run time through the driver that CuPy has loaded, so no CUDA
 # toolkit is needed to build it. Linux x86-64 and AArch64 (macOS has no CUDA:
 # the module is not built there, which _build_info records). The two modules define

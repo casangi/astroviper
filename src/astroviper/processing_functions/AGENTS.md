@@ -74,11 +74,17 @@ in place and writes in place.
 6. **Release the GIL** (`py::gil_scoped_release`) around the computation, after
    you have the pointers.
 7. **Threads.** `processing_function_threads` is the total for the kernel. Use
-   `parallel_for.hpp`; do not call `std::thread::hardware_concurrency()`. A
-   number below 1 gives one thread. FFTs in a parallel loop share the number.
+   `parallel_for.hpp`, or `thread_pool.hpp` for loops that are too short for new
+   threads; do not call `std::thread::hardware_concurrency()`. A number below 1
+   gives one thread. FFTs in a parallel loop share the number.
    The result must not depend on the number of threads. The one exception is
    the anti-alias gridder, whose threads add into shared cells.
-8. **FFTs in C++** use `include/fft.hpp` (pocketfft).
+8. **FFTs in C++** use `include/fft.hpp` (pocketfft). The passes by rows and by
+   columns of `include/fft_passes.hpp` do not need an image beside the spectrum:
+   they get each row when they transform it, and give each row when it is ready.
+9. **Work arrays** as large as an image are a `Buf` (`include/work_buffer.hpp`),
+   which gives the memory back to the system. Free each one when it is not
+   needed any more, and make none that a pass over rows can replace.
 
 Build:
 

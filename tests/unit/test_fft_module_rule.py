@@ -47,7 +47,17 @@ SIGNAL_TRANSFORMING = {
 }
 ASTROPY_TRANSFORMING = {"convolve_fft"}
 #: The module's functions that take ``fft_backend``.
-MODULE_TRANSFORMS = {"fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft", "set_workers"}
+MODULE_TRANSFORMS = {
+    "fft2",
+    "ifft2",
+    "rfft2",
+    "irfft2",
+    "fft",
+    "ifft",
+    "rfft",
+    "irfft",
+    "set_workers",
+}
 
 
 def _names_library(name):

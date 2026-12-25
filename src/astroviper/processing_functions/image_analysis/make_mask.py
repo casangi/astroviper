@@ -113,8 +113,10 @@ def make_mask(
         overwrite=overwrite,
     )
 
-    support = primary_beam_support(
-        img_xds[image_data_group_in["primary_beam"]], primary_beam_limit
+    # In bools of the size of the image, with the attributes of the primary beam.
+    primary_beam = img_xds[image_data_group_in["primary_beam"]]
+    support = primary_beam_support(primary_beam, primary_beam_limit).assign_attrs(
+        primary_beam.attrs
     )
     if combine_mask:
         # Union the threshold mask with the existing mask: a pixel ends up

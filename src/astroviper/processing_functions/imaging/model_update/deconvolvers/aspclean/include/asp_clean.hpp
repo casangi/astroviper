@@ -52,6 +52,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "../../include/clean_mask.hpp"
 #include "../../include/plane_stop_test.hpp"
 
 namespace aspclean {
@@ -184,9 +185,12 @@ struct AspOptions {
     double asp_min_mask_coverage = 0.995;
 };
 
+using deconvolvers::CleanMask;
+
 // Estimate the PSF Gaussian width (mean FWHM in pixels) that seeds the Asp
 // initial scale sizes (0, w, 2w, 4w, 8w). `psf` is row-major [ny][nx].
-double psf_gaussian_width(const double* psf, int nx, int ny);
+template <typename T>
+double psf_gaussian_width(const T* psf, int nx, int ny);
 
 // FFT-based circular convolution of two real images (row-major [ny][nx]),
 // recentred so that convolving two centre-origin images yields a centre-origin
@@ -199,7 +203,7 @@ void convolve_centered(const double* a, const double* b, int nx, int ny,
 //   residual : [ny][nx] dirty image -> residual          (in/out, writable)
 //   model    : [ny][nx] model, components accumulated     (in/out, writable)
 //   psf      : [ny][nx] point spread function             (read only)
-//   mask     : [ny][nx] clean mask, or nullptr for "clean everywhere"
+//   mask     : [ny][nx] clean mask                        (read only)
 // `asp_psf_width` is positive, or -1 for an internal PSF Gaussian-width
 // estimate. `asp_largest_scale` is at least 0 or -1, `asp_stop_point_mode`
 // positive or -1, `asp_scale_normalization_method` 1 or 2; -1, -1 and 1
@@ -207,10 +211,10 @@ void convolve_centered(const double* a, const double* b, int nx, int ny,
 // `asp_stop_after_hogbom_run` reproduces CASA's end of the model update after
 // a Hogbom run. `divergence` is the divergence test shared with the other
 // deconvolvers (plane_stop_test.hpp). `processing_function_threads` is the
-// number of threads of every 2-D transform. No copies of the caller's buffers
-// are made.
+// number of threads of every 2-D transform. The caller's buffers are not copied,
+// except a PSF or a mask in the memory of the residual or the model.
 template <typename T>
-AspResult aspclean_plane(T* residual, T* model, const T* psf, const T* mask,
+AspResult aspclean_plane(T* residual, T* model, const T* psf, const CleanMask<T>& mask,
                          int nx, int ny, double gain, double threshold_per_cycle,
                          int max_iter_per_cycle_updated, double asp_fused_threshold,
                          double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
@@ -223,14 +227,15 @@ AspResult aspclean_plane(T* residual, T* model, const T* psf, const T* mask,
 // plane of a 5-D cube [nt, nf, np, ny, nx], in place, across `processing_function_threads`
 // worker threads (one plane per thread; when there are more threads than
 // planes, each plane's transforms share the rest). The PSF cube may have np_psf == np_img or np_psf == 1
-// (Stokes-I broadcast). `results` must have length nt*nf*np_img.
+// (Stokes-I broadcast); polarizations with the same PSF share its spectra. `results`
+// must have length nt*nf*np_img.
 //
 // Iteration control is independent per plane: `threshold_per_cycle` and
 // `max_iter_per_cycle_updated` are per-plane arrays of length nt*nf*np_img in
 // (t, f, p) C-order, so every (time, frequency, polarization) plane is cleaned
 // with its own threshold and iteration limit.
 template <typename T>
-void aspclean_cube(T* residual, T* model, const T* psf, const T* mask,
+void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask,
                    int nt, int nf, int np_img, int np_psf, int nx, int ny,
                    double gain, const double* threshold_per_cycle,
                    const int* max_iter_per_cycle_updated,

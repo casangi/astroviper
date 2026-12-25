@@ -16,6 +16,6 @@ include(AstroviperPybind)
 
 astroviper_add_pybind_module(
     NAME _mtmfs_ext
-    SOURCES src/mt_fft.cpp src/mt_scales.cpp src/mt_image_math.cpp
+    SOURCES src/mt_scales.cpp src/mt_image_math.cpp
             src/mtmfs_clean.cpp python/bindings.cpp
 )

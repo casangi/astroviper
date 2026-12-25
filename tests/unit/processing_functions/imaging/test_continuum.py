@@ -3121,7 +3121,7 @@ def _fft_backends_seen(monkeypatch):
     from astroviper.processing_functions import fft
 
     seen = []
-    for name in ("rfft2", "irfft2", "ifft", "irfft", "set_workers"):
+    for name in ("rfft2", "irfft2", "fft", "ifft", "rfft", "irfft", "set_workers"):
         real = getattr(fft, name)
 
         def spy(*args, _real=real, _name=name, **kwargs):
@@ -3164,5 +3164,5 @@ def test_the_continuum_mask_runs_every_transform_in_its_fft_backend(
         primary_beam_limit=0.2,
         fft_backend=fft_backend,
     )
-    assert {name for name, _ in seen} == {"set_workers", "rfft2", "irfft2"}
+    assert {name for name, _ in seen} == {"set_workers", "rfft", "fft", "ifft", "irfft"}
     assert {value for _, value in seen} == {fft_backend}

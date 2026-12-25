@@ -2,6 +2,7 @@
 
 import importlib
 import math
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ from astroviper.processing_functions.image_analysis.make_auto_mask import (
     _location_and_noise,
     _plane_levels,
     _smooth_and_cut,
+    auto_mask_bytes,
     make_auto_mask,
     prune,
 )
@@ -779,13 +781,52 @@ def test_mask_convolution_with_three_workers_stays_within_rounding(size, fft_bac
     assert np.abs(three - one).max() <= bound
 
 
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+@pytest.mark.parametrize(
+    "dtype, fast_noise, negative_threshold",
+    [("float32", True, 0.0), ("float64", False, 0.0), ("float64", False, None)],
+)
+def test_the_estimate_of_the_memory_is_a_close_upper_limit(
+    dtype, fast_noise, negative_threshold, fft_backend
+):
+    """Of the arrays of numpy, for a first mask whose box is the whole plane: its
+    smoothing needs the memory of one spectrum, not of two."""
+    rng = np.random.default_rng(4)
+    residual = rng.normal(size=(1, 1, 2, 700, 810))
+    for row, column in ((0, 0), (300, 400), (690, 800)):
+        residual[..., row : row + 10, column : column + 10] += 60.0
+        # In Q the box of the negative features is the whole plane, too.
+        residual[0, 0, 1, row : row + 10, 799 - column : 809 - column] -= 60.0
+    params = {"fast_noise": fast_noise, "negative_threshold": negative_threshold}
+
+    def peak_of_an_update():
+        xds = image(residual)
+        xds["SKY_RESIDUAL"] = xds.SKY_RESIDUAL.astype(dtype)
+        tracemalloc.start()
+        make_auto_mask(xds, params, fft_backend=fft_backend)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert xds.MASK.values[..., [0, -1], [0, -1]].all()
+        return peak
+
+    peak_of_an_update()  # loads the library
+    estimate = auto_mask_bytes(
+        residual.shape, dtype, params, beam_major_pixels=6, fft_backend=fft_backend
+    )
+    peak = peak_of_an_update()
+    assert peak < estimate
+    # With both signs it counts plans of pyFFTW that can be gone when Q has its second one.
+    if negative_threshold is not None:
+        assert 0.6 * estimate < peak
+
+
 def _fft_backends_seen(monkeypatch):
-    """(function, fft_backend) of every call of the FFT module's restore and mask
-    forms, in call order."""
+    """(function, fft_backend) of every call of the smoothing and of its transforms, in
+    call order."""
     from astroviper.processing_functions import fft
 
     seen = []
-    for name in ("rfft2", "irfft2", "ifft", "irfft", "set_workers"):
+    for name in ("rfft", "fft", "ifft", "irfft", "set_workers"):
         real = getattr(fft, name)
 
         def spy(*args, _real=real, _name=name, **kwargs):
@@ -793,6 +834,13 @@ def _fft_backends_seen(monkeypatch):
             return _real(*args, **kwargs)
 
         monkeypatch.setattr(fft, name, spy)
+    module = importlib.import_module(make_auto_mask.__module__)
+    convolve = module._convolve
+    monkeypatch.setattr(
+        module,
+        "_convolve",
+        lambda *args: seen.append(("_convolve", args[2])) or convolve(*args),
+    )
     return seen
 
 
@@ -808,8 +856,9 @@ def test_the_mask_runs_every_transform_in_its_fft_backend(fft_backend, monkeypat
         {"negative_threshold": 4.0},
         fft_backend=fft_backend,
     )
-    assert [name for name, _ in seen].count("irfft2") == 3
-    assert {name for name, _ in seen} == {"set_workers", "rfft2", "irfft2"}
+    names = [name for name, _ in seen]
+    assert names.count("_convolve") == 3
+    assert {*names} == {"set_workers", "_convolve", "rfft", "fft", "ifft", "irfft"}
     assert {value for _, value in seen} == {fft_backend}
 
 

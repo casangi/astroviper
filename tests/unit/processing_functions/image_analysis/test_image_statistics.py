@@ -1,9 +1,11 @@
-"""Unit tests for ``image_statistics.image_residual_entropy``.
+"""Unit tests for ``image_statistics.image_residual_entropy`` and ``get_image_masksum``.
 
 The entropy of Homan, Roth and Pushkarev (2024, AJ 167, 11) is computed from
 the fractions of the pixels of a plane in cells of (spatial bin, flux bin),
 the flux taken in units of the RMS of the plane.
 """
+
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -11,6 +13,7 @@ import xarray as xr
 
 from astroviper.processing_functions.image_analysis import image_statistics
 from astroviper.processing_functions.image_analysis.image_statistics import (
+    get_image_masksum,
     image_residual_entropy,
 )
 
@@ -287,3 +290,24 @@ class TestResidualStatistics:
         values = np.nan_to_num(plane)
         assert positive[0, 0] == pytest.approx(values[values > 0].sum())
         assert negative[1, 0] == pytest.approx(-2 * values[values > 0].sum())
+
+
+@pytest.mark.parametrize("dtype", ["bool", "float32"])
+def test_the_sum_of_a_mask_takes_no_copy_of_it(dtype):
+    """A pixel that is NaN in a mask of numbers counts as 0."""
+    mask = np.zeros((1, 1, 2, 900, 1000), dtype)
+    mask[0, 0, 0, 10:12] = 1
+    mask[0, 0, 1, :, 7] = 1
+    img_xds = _img_xds(np.zeros(mask.shape)).assign(MASK=(DIMS, mask))
+    img_xds.attrs["data_groups"]["residual"]["mask"] = "MASK"
+    get_image_masksum(img_xds, "residual")  # what xarray loads at its first sum
+    tracemalloc.start()
+    mask_sum = get_image_masksum(img_xds, "residual")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    np.testing.assert_array_equal(mask_sum, [[[2000, 900]]])
+    assert peak < 0.1 * mask.nbytes
+    if dtype == "float32":
+        mask[0, 0, 1, 5, 7] = np.nan
+        mask_sum = get_image_masksum(img_xds, "residual")
+        np.testing.assert_array_equal(mask_sum, [[[2000, 899]]])

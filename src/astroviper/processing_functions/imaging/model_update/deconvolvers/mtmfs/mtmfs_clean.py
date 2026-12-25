@@ -242,7 +242,7 @@ def model_update_native_mtmfs(
                 model_view if model_native_layout else np.ascontiguousarray(model_view)
             )
             start_model_flux = float(model_work[0].sum())
-            mask_work = np.ascontiguousarray(support[tt, pp], dtype=residual_work.dtype)
+            mask_work = np.ascontiguousarray(support[tt, pp])
             selected = support[tt, pp] & np.isfinite(residual_work[0])
             start_peak = float(np.max(np.abs(residual_work[0][selected]), initial=0.0))
             start_peak_nomask = float(np.max(np.abs(residual_work[0]), initial=0.0))

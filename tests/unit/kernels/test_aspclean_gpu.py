@@ -902,7 +902,7 @@ def _grid_arena(nx, ny, forward, backward, lines, blocks, shared):
 
 def _d2(ny, nx, passes, blocks, shared, itemsize=8, box=None):
     """DESIGN §10's D2 terms of the placed passes, as this step lays them out:
-    psf: the padded half spectrum psfXfrPad 16 hp py, and an arena of the PSF
+    psf: the PSF's padded half spectrum 16 hp py, and an arena of the PSF
     (8 N), the padded grid (8 px py), the work spectrum (the FFT ping-pong's
     second half, 16 hp py, when the column passes are odd), the zero-row
     flags and the grid's tables and row work; masks: the scale masks as bytes
@@ -1432,31 +1432,6 @@ def test_a_sum_that_overflows_is_not_finite(attached):
     plane = np.full((2, 3), 1.2e154)
     r = dev._device_sum_check(plane, (0, 0, 2, 1))
     assert r["entered"] and r["nonfinite"]
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [0.5, -0.0, float(np.nextafter(1.0, 2.0)), 2.0, math.nan],
-    ids=["half", "minus_zero", "one_ulp_up", "two", "nan"],
-)
-def test_a_box_mask_that_is_not_zero_and_one_stays_on_the_host(attached, bad):
-    """The box mask goes to the device as bytes only when every value in the
-    box is +0.0 or 1.0 bit for bit; otherwise nothing is uploaded."""
-    ny, nx = 32, 40
-    residual = np.random.default_rng(3).standard_normal((ny, nx))
-    mask = np.zeros((ny, nx))
-    mask[4:20, 5:30] = 1.0
-    mask[10, 17] = bad
-    r = dev._device_step_check(
-        residual,
-        residual,
-        mask,
-        (5, 4, 29, 19),
-        np.array([[20, 16]], np.int64),
-        np.array([0.1]),
-    )
-    assert not r["entered"] and r["steps"] == 0
-    assert np.array_equal(_bits(r["device_residual"]), _bits(residual))
 
 
 @pytest.mark.parametrize(

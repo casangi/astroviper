@@ -2,9 +2,10 @@
 // direct summation, and identical to the bit for every thread count (a count
 // below 1 runs one thread). fft.hpp must hand pocketfft max(1, count) threads,
 // and the sizes are large enough that pocketfft runs both passes of a 2-D
-// transform on several threads.
+// transform on several threads. The passes by rows and columns (fft_passes.hpp)
+// give the bits of the transforms of whole images.
 
-#include "fft.hpp"
+#include "fft_passes.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -214,6 +215,56 @@ void check_transforms(int nx, int ny, double tolerance) {
     }
 }
 
+template <typename T>
+void check_passes(int nx, int ny) {
+    namespace fft = astroviper::fft;
+    const int hx = nx / 2 + 1;
+    if (fft::pass_threads(8, static_cast<std::int64_t>(hx) * ny) < 2)
+        throw std::runtime_error("the image is too small for passes on several threads");
+    const auto row_of = [&](auto& values, int r) { return values.data() + static_cast<std::size_t>(r) * nx; };
+    const std::vector<T> image = random_values<T>(static_cast<std::size_t>(nx) * ny, 4);
+    const std::vector<std::complex<T>> half = fft::rfft2_half(image.data(), nx, ny, 1);
+    const auto spectrum = for_each_thread_count(
+        [&](int threads) {
+            std::vector<std::complex<T>> spec(half.size());
+            fft::rfft_rows(nx, ny, spec.data(), threads,
+                           [&](int r, T* row) { std::copy_n(row_of(image, r), nx, row); });
+            fft::rfft_columns(spec.data(), hx, ny, threads);
+            return spec;
+        },
+        "rfft_rows and rfft_columns");
+    if (!same_bits(spectrum, half)) throw std::runtime_error("rfft_rows and rfft_columns differ from rfft2_half");
+
+    std::vector<std::complex<T>> scratch = half;
+    std::vector<T> whole(image.size());
+    fft::irfft2_half(scratch.data(), nx, ny, whole.data(), 1);
+    const int first = ny / 3, n_rows = ny / 2;
+    const std::vector<T> some(row_of(whole, first), row_of(whole, first + n_rows));
+    const T fct = T(1) / (static_cast<T>(nx) * static_cast<T>(ny));
+    for (const bool in_order : {false, true}) {
+        const std::string what = in_order ? "irfft_columns and irfft_rows_in_order" : "irfft_columns and irfft_rows";
+        const auto rows = for_each_thread_count(
+            [&](int threads) {
+                std::vector<std::complex<T>> spec(static_cast<std::size_t>(n_rows) * hx);
+                fft::irfft_columns(hx, ny, first, n_rows, spec.data(), threads,
+                                   [&](int kx, int ky) { return half[static_cast<std::size_t>(ky) * hx + kx]; });
+                std::vector<T> out(some.size());
+                int next = 0;
+                const auto use = [&](int r, const T* row) {
+                    if (in_order && r != next++) throw std::runtime_error(what + ": a row out of its order");
+                    std::copy_n(row, nx, row_of(out, r));
+                };
+                if (in_order)
+                    fft::irfft_rows_in_order(spec.data(), nx, n_rows, fct, threads, use);
+                else
+                    fft::irfft_rows(spec.data(), nx, n_rows, fct, threads, use);
+                return out;
+            },
+            what);
+        if (!same_bits(rows, some)) throw std::runtime_error(what + " differ from irfft2_half");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -232,6 +283,9 @@ int main(int argc, char** argv) {
             check_transforms<float>(128, 128, 1e-5);
         } else if (scenario == "float_101x97") {
             check_transforms<float>(101, 97, 1e-5);
+        } else if (scenario == "passes") {
+            check_passes<double>(640, 521);
+            check_passes<float>(521, 512);
         } else {
             throw std::runtime_error("Unknown scenario");
         }

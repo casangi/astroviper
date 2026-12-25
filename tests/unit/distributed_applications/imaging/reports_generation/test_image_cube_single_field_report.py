@@ -1042,7 +1042,7 @@ def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch
 
         return wrapper
 
-    for name in ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft"):
+    for name in ("fft2", "ifft2", "rfft2", "irfft2", "fft", "ifft", "rfft", "irfft"):
         monkeypatch.setattr(fft, name, spy(name, getattr(fft, name)))
     sections = _known_sky_section(
         tmp_path, 1.0, fft_backend="numpy", processing_function_threads=2

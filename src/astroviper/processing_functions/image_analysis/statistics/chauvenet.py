@@ -48,7 +48,10 @@ def chauvenet_sample(values):
             break
         mean, deviation = values.mean(), values.std(ddof=1)
         z_score = math.sqrt(2.0) * float(scipy.special.erfcinv(0.5 / values.size))
-        kept = values[np.abs(values - mean) <= z_score * deviation]
+        distance = values - mean
+        keep = np.abs(distance, out=distance) <= z_score * deviation
+        del distance  # one copy of the values at a time
+        kept = values[keep]
         if kept.size == values.size:
             break
         values = kept

@@ -443,9 +443,9 @@ def test_an_aligned_plane_is_transformed_in_place(fft_backend, name):
     assert peak <= BOOKKEEPING
 
 
-# The forms of the restore and the automatic mask: a plane's rfft2 (also zero padded
-# to s), irfft2 to a plane's shape, ifft in place along the first axis and irfft along
-# the last, both with norm="forward".
+# The forms of the restore: a plane's rfft2 (also zero padded to s), irfft2 to a plane's
+# shape, ifft in place along the first axis and irfft along the last, both with
+# norm="forward".
 RESTORE_SIZES = [48, 63, 64, 97, 128, 160, 250]
 
 
@@ -526,10 +526,10 @@ def test_restore_forms_give_their_library_bits(fft_backend, n, dtype, layout):
 
 
 @pytest.mark.parametrize("size", [64, 182, 600])
-def test_mask_padded_forms_under_pyfftw_stay_within_rounding(size):
-    """The automatic mask's padded transforms (a box zero padded to next_fast_len
-    of the box plus the kernel) under "pyfftw" stay within 8 eps of the peak of
-    pyFFTW's interface. On arm64 with pyFFTW 0.15.1 they give the interface's bits
+def test_padded_forms_under_pyfftw_stay_within_rounding(size):
+    """The transforms of a convolution (a box zero padded to next_fast_len of the box
+    plus the kernel) under "pyfftw" stay within 8 eps of the peak of pyFFTW's
+    interface. On arm64 with pyFFTW 0.15.1 they give the interface's bits
     (measured); on the Linux CI (x86_64) they do not."""
     rng = np.random.default_rng(size)
     box = (rng.random((size, size)) > 0.7).astype(np.float64)
@@ -601,6 +601,8 @@ def test_restore_forms_refuse_unknown_names(name):
     plane = _real_plane(8, np.float64)
     spectrum = np.fft.rfft2(plane)
     calls = (
+        lambda: fft.rfft(plane, fft_backend=name),
+        lambda: fft.fft(spectrum, axis=0, fft_backend=name),
         lambda: fft.rfft2(plane, fft_backend=name),
         lambda: fft.irfft2(spectrum, plane.shape, fft_backend=name),
         lambda: fft.ifft(spectrum.copy(), axis=-2, overwrite_x=True, fft_backend=name),
@@ -612,6 +614,30 @@ def test_restore_forms_refuse_unknown_names(name):
             ValueError, match="fft_backend must be 'numpy', 'scipy' or 'pyfftw'"
         ):
             call()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+def test_forward_lines_are_those_of_the_selected_library(
+    fft_backend, dtype, monkeypatch
+):
+    """rfft of rows and fft of columns, both zero padded to ``n``, as the automatic
+    mask takes them."""
+    library = LIBRARIES[fft_backend]
+    plane = _real_plane(48, dtype)
+    expected_rows = library.rfft(plane, 64)
+    expected = library.fft(expected_rows, 60, axis=0)
+    for other in LIBRARIES.values():
+        if other is not library:
+            monkeypatch.setattr(other, "rfft", None)
+            monkeypatch.setattr(other, "fft", None)
+    rows = fft.rfft(plane, 64, processing_function_threads=1, fft_backend=fft_backend)
+    np.testing.assert_array_equal(rows, expected_rows)
+    columns = fft.fft(
+        rows, 60, axis=0, processing_function_threads=1, fft_backend=fft_backend
+    )
+    np.testing.assert_array_equal(columns, expected)
+    assert columns.dtype == np.result_type(dtype, np.complex64)
 
 
 @pytest.mark.parametrize("length", [7, 9, 10])
@@ -800,20 +826,20 @@ def test_restore_helpers_take_scipys_memory(fft_backend, dtype):
 
 
 @pytest.mark.parametrize("fft_backend", ["numpy", "pyfftw"])
-def test_mask_padded_forms_take_scipys_memory(fft_backend):
-    """The automatic mask's convolution of a box of 600 takes at most its "scipy"
-    peak and 8 KiB of bookkeeping."""
-    import importlib
-
-    make_auto_mask = importlib.import_module(
-        "astroviper.processing_functions.image_analysis.make_auto_mask"
-    )
+def test_padded_forms_take_scipys_memory(fft_backend):
+    """The zero padded transforms of a convolution with a box of 600 take at most their
+    "scipy" peak and 8 KiB of bookkeeping."""
     rng = np.random.default_rng(3)
-    box = rng.random((600, 600)) > 0.7
-    kernel = rng.random((37, 37))
-    scipy_peak = _largest_peak(lambda: make_auto_mask._convolve(box, kernel, "scipy"))
-    peak = _largest_peak(lambda: make_auto_mask._convolve(box, kernel, fft_backend))
-    assert peak <= scipy_peak + BOOKKEEPING
+    box, kernel = rng.random((600, 600)), rng.random((37, 37))
+    shape = [fft.next_fast_len(s + 36, real=True) for s in box.shape]
+
+    def convolve(backend):
+        spectrum = fft.rfft2(box, shape, fft_backend=backend)
+        spectrum *= fft.rfft2(kernel, shape, fft_backend=backend)
+        return fft.irfft2(spectrum, shape, fft_backend=backend)
+
+    scipy_peak = _largest_peak(lambda: convolve("scipy"))
+    assert _largest_peak(lambda: convolve(fft_backend)) <= scipy_peak + BOOKKEEPING
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

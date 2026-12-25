@@ -97,7 +97,7 @@ def processing_set(tmp_path_factory):
 def fft_libraries(monkeypatch):
     """The ``fft_backend`` of every FFT that runs during the test."""
     libraries = []
-    for name in ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft"):
+    for name in ("fft2", "ifft2", "rfft2", "irfft2", "fft", "ifft", "rfft", "irfft"):
         transform = getattr(fft, name)
 
         def recorded(*args, transform=transform, **kwargs):

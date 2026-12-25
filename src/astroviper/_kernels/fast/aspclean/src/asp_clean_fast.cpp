@@ -2,20 +2,21 @@
 //
 // The algorithm, its control flow and every floating-point expression that
 // feeds a decision or an output are those of the reference, asp_clean.cpp of
-// deconvolvers/aspclean at e0c0d126 (casangi/astroviper#410,
-// asp_min_mask_coverage), so the model, the residual, the components and the
+// deconvolvers/aspclean, so the model, the residual, the components and the
 // history are the same bits. A call with a value that is not finite (or of
 // magnitude 2^64 or more) where the transforms would read it is the
 // reference's to run (needs_reference): only on such values can a NaN's sign
-// bit or payload differ. What changes is how the work is done:
-//  * the 2-D transforms are those of asp_fft2.hpp: pocketfft's own 1-D plans
-//    (bit-identical lines), pruned to the rows that are non-zero on input or
-//    read on output, fused with the products of the spectra and with the
-//    passes that consume the inverse rows (peak searches, residual updates,
-//    noise samples), and threaded over row and column blocks;
-//  * the search convolves the residual with the initial scales only on the
-//    rows of their mask boxes and searches each row as it is made: the
-//    smoothed residuals are never stored;
+// bit or payload differ. What the cleaner stores is the reference's too
+// (asp_storage.hpp, and the text at the class Cleaner there). What changes is
+// how the work is done:
+//  * the transforms of the columns run two columns at a time in pocketfft's
+//    vectors (asp_lanes.hpp), and one pass over the columns makes all the
+//    products that need them: the scales of a search or of the masks, the two
+//    convolutions of an evaluation of a fit;
+//  * the rows of an inverse transform go to the pass that reads them on the
+//    thread that made them (residual updates, peak searches, scale masks);
+//    only rows whose values are added up go in order, one at a time;
+//  * the scale masks are made on the rows of the mask's bounding box alone;
 //  * the elementwise passes (point and scale updates, residual-shaped
 //    components and their Jacobian, model updates) run on all threads; the
 //    peak searches run on row blocks and merge the per-row extrema in scan
@@ -33,8 +34,7 @@
 //    reads (unchanged since the pass), or the plane is run again from its
 //    inputs without the pass (clean_plane), so the bits are the reference's;
 //  * the Levenberg-Marquardt fit of the residual-shaped components reuses the
-//    misfit of a point it has evaluated (the same inputs give the same bits);
-//  * work buffers persist across iterations.
+//    misfit of a point it has evaluated (the same inputs give the same bits).
 
 #include "asp_clean_fast.hpp"
 
@@ -46,22 +46,27 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "asp_fft.hpp"
-#include "asp_fft2.hpp"
+#include "asp_certified.hpp"
+#include "asp_lanes.hpp"
 #include "asp_lbfgs.hpp"
+#include "asp_snapshot.hpp"
+#include "asp_storage.hpp"
+#include "fft_passes.hpp"
 #include "parallel_for.hpp"
 #include "scalar_buffer.hpp"
 #include "strict_fp.hpp"
-#include "asp_certified.hpp"
+#include "thread_pool.hpp"
 #if ASP_DEVICE
 #include "asp_device.hpp"
 #endif
@@ -79,33 +84,28 @@ CertifiedCallScope::~CertifiedCallScope() { tl_certified_call = previous_; }
 
 namespace {
 
-using aspfft::cd;
-using aspfft2::Buf;
-using aspfft2::cv;
-using cpx = aspfft2::cx;
-using aspfft2::VL;
-using aspfft2::parallel_for;
-using aspfft2::threads_for;
-namespace pd = pocketfft::detail;
+using aspclean::Box;
+using aspclean::Buf;
+using aspclean::cd;
+using aspclean::CleanMask;
+using aspclean::FftThreads;
+using aspclean::good_fft_size;
+using aspclean::kMaskThreshold;
+using aspclean::NonFiniteOutside;
+using aspclean::PlaneInputs;
+using aspclean::PsfSpectra;
+using aspclean::ScaleBits;
+using aspclean::Spectrum;
+using aspclean::weight;
+using astroviper::pool::parallel_for;
+using astroviper::pool::threads_for;
+using astroviper::scalar_load;
+using astroviper::fft::fft1d_forward;
+using astroviper::fft::rfft1d_half;
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwoPi = 2.5066282746310002;
-constexpr double kMaskThreshold = 0.99;
 constexpr double kElemGrain = 32768.0;  // elementwise work per thread
-
-struct Mat {
-    int nx = 0, ny = 0;
-    std::vector<double> d;
-    Mat() = default;
-    Mat(int nx_, int ny_) : nx(nx_), ny(ny_), d(static_cast<std::size_t>(nx_) * ny_, 0.0) {}
-    double& operator()(int i, int j) { return d[static_cast<std::size_t>(j) * nx + i]; }
-    double operator()(int i, int j) const { return d[static_cast<std::size_t>(j) * nx + i]; }
-    std::size_t size() const { return d.size(); }
-};
-
-struct Box {
-    int i0 = 0, j0 = 0, i1 = -1, j1 = -1;
-};
 
 // static_cast<int>(v) as the reference's compiled code computes it, where v
 // can lie outside the range of int: the scale sizes of asp_psf_width or of
@@ -126,10 +126,6 @@ inline int compiled_int(double v) {
     return static_cast<int>(v);
 #endif
 }
-
-// v modulo 2^32 as an int: the reference's int arithmetic on the values of
-// compiled_int, which overflows there (undefined; compiled, it wraps).
-inline int wrapped(long long v) { return static_cast<int>(static_cast<unsigned int>(v)); }
 
 void verify_box(int& blc0, int& blc1, int& trc0, int& trc1, int nx, int ny) {
     blc0 = std::max(0, std::min(blc0, nx - 1));
@@ -161,31 +157,22 @@ double lap(std::chrono::steady_clock::time_point& start) {
     return dt;
 }
 
-int good_fft_size(int n) {
-    return static_cast<int>(pocketfft::detail::util::good_size_cmplx(static_cast<std::size_t>(std::max(n, 1))));
-}
-
-struct FftThreads {
-    int total = 1;
-    const std::atomic<int>* active = nullptr;
-    std::size_t get() const {
-        const int n = active ? std::max(1, active->load(std::memory_order_relaxed)) : 1;
-        return static_cast<std::size_t>(std::max(1, total / n));
-    }
-};
-
 // PSF Gaussian width (mean FWHM in pixels) that seeds the initial scales: the
 // reference's psf_gaussian_width, verbatim.
-double psf_gaussian_width(const double* psf, int nx, int ny) {
+template <typename T>
+double psf_gaussian_width(const T* psf, int nx, int ny) {
+    auto at = [&](int i, int j) {
+        return static_cast<double>(astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i));
+    };
     // Locate the PSF peak (expected near the centre, value ~ 1).
     int px = nx / 2, py = ny / 2;
-    double peak = astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + px);
+    double peak = at(px, py);
     for (int j = 0; j < ny; ++j)
         for (int i = 0; i < nx; ++i) {
-            const double v = astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i);
+            const double v = at(i, j);
             if (v > peak) { peak = v; px = i; py = j; }
         }
-    if (peak <= 0.0) return std::max(1.0, 2.5 * std::abs(astroviper::scalar_load(psf, 0)) + 1.0);
+    if (peak <= 0.0) return std::max(1.0, 2.5 * std::abs(at(0, 0)) + 1.0);
 
     // Quadratic-in-log least-squares fit of the main lobe:
     //   ln(psf/peak) ~ a0 + a1 dx + a2 dy + a3 dx^2 + a4 dx dy + a5 dy^2
@@ -199,7 +186,7 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
         for (int di = -win; di <= win; ++di) {
             const int i = px + di;
             if (i < 0 || i >= nx) continue;
-            const double val = astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i) / peak;
+            const double val = at(i, j) / peak;
             if (val <= cutoff) continue;
             const double dx = di, dy = dj;
             const double basis[6] = {1.0, dx, dy, dx * dx, dx * dy, dy * dy};
@@ -215,10 +202,10 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
     auto fwhm_fallback = [&]() {
         // Count main-lobe pixels above half maximum along the peak row/column.
         int wx = 1, wy = 1;
-        for (int i = px + 1; i < nx && astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + i) / peak > 0.5; ++i) ++wx;
-        for (int i = px - 1; i >= 0 && astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + i) / peak > 0.5; --i) ++wx;
-        for (int j = py + 1; j < ny && astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + px) / peak > 0.5; ++j) ++wy;
-        for (int j = py - 1; j >= 0 && astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + px) / peak > 0.5; --j) ++wy;
+        for (int i = px + 1; i < nx && at(i, py) / peak > 0.5; ++i) ++wx;
+        for (int i = px - 1; i >= 0 && at(i, py) / peak > 0.5; --i) ++wx;
+        for (int j = py + 1; j < ny && at(px, j) / peak > 0.5; ++j) ++wy;
+        for (int j = py - 1; j >= 0 && at(px, j) / peak > 0.5; --j) ++wy;
         return std::ceil((wx + wy) / 2.0);
     };
 
@@ -259,11 +246,11 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
 }
 
 // ---------------------------------------------------------------------------
-// Masked extrema of find_max_abs_mask_box (reference), by rows. The serial
-// scan keeps the first pixel in row-major order that beats the running
-// extreme (strict comparisons, NaN never), from 0 at (0, 0) (or the value at
-// (0, 0) when the box is the whole image). Each row's first strict extreme,
-// merged in row order with the same strict test, is the same pixel.
+// The reference's peak search (PeakSearch), by rows. The serial scan keeps the
+// first pixel in row-major order that beats the running extreme (strict
+// comparisons, NaN never), from 0 at (0, 0) (or the value at (0, 0) when the
+// box is the whole image). Each row's first strict extreme, merged in row
+// order with the same strict test, is the same pixel.
 // ---------------------------------------------------------------------------
 struct RowExtrema {
     double mx = -std::numeric_limits<double>::infinity();
@@ -271,18 +258,23 @@ struct RowExtrema {
     int mxI = -1, mnI = -1;
 };
 
+// Of the columns [i0, i1] of a row times the mask of scale s, whose bits are given.
 template <typename V>
-inline RowExtrema row_extrema(const V* arow, const double* wrow, int i0, int i1) {
+inline RowExtrema row_extrema(const V* arow, const ScaleBits* bits, int s, int i0, int i1) {
     RowExtrema e;
     for (int i = i0; i <= i1; ++i) {
-        const double v = static_cast<double>(arow[i]) * wrow[i];
+        const double v = static_cast<double>(arow[i]) * weight(bits[i], s);
         if (v > e.mx) { e.mx = v; e.mxI = i; }
         if (v < e.mn) { e.mn = v; e.mnI = i; }
     }
     return e;
 }
 
-// Merge of the rows j0.. of a box into find_max_abs_mask_box's result.
+inline bool whole_image(const Box& box, int nx, int ny) {
+    return box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1;
+}
+
+// Merge of the rows j0.. of a box into the search's result.
 inline void merge_extrema(const RowExtrema* rows, int j0, int nrows, double start, double& maxAbs, int& posI,
                           int& posJ) {
     double mn = start, mx = start;
@@ -296,22 +288,20 @@ inline void merge_extrema(const RowExtrema* rows, int j0, int nrows, double star
     if (std::abs(mn) > std::abs(mx)) { maxAbs = mn; posI = mnI; posJ = mnJ; }
 }
 
+// The search of scale 0: `masks` holds the bits of the scale masks, [ny][nx].
 template <typename V>
-void find_max_abs_mask_box(const V* a, const Mat& w, const Box& box, double& maxAbs, int& posI, int& posJ,
-                           std::size_t nthreads, std::vector<RowExtrema>& scratch) {
-    const int nx = w.nx, ny = w.ny;
+void find_max_abs_mask_box(const V* a, const ScaleBits* masks, int nx, int ny, const Box& box, double& maxAbs,
+                           int& posI, int& posJ, int nthreads, std::vector<RowExtrema>& scratch) {
     double start = 0.0;
-    if (box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1)
-        start = static_cast<double>(a[0]) * w(0, 0);
+    if (whole_image(box, nx, ny)) start = static_cast<double>(a[0]) * weight(masks[0], 0);
     const int nrows = std::max(0, box.j1 - box.j0 + 1);
     scratch.resize(static_cast<std::size_t>(nrows));
     const double work = double(nrows) * std::max(0, box.i1 - box.i0 + 1);
     parallel_for(threads_for(nthreads, work, kElemGrain), static_cast<std::size_t>(nrows),
                  [&](std::size_t b, std::size_t e) {
                      for (std::size_t r = b; r < e; ++r) {
-                         const int j = box.j0 + static_cast<int>(r);
-                         scratch[r] = row_extrema(a + static_cast<std::size_t>(j) * nx,
-                                                  w.d.data() + static_cast<std::size_t>(j) * nx, box.i0, box.i1);
+                         const std::size_t row = (static_cast<std::size_t>(box.j0) + r) * nx;
+                         scratch[r] = row_extrema(a + row, masks + row, 0, box.i0, box.i1);
                      }
                  });
     merge_extrema(scratch.data(), box.j0, nrows, start, maxAbs, posI, posJ);
@@ -331,13 +321,9 @@ void find_max_abs_mask_box(const V* a, const Mat& w, const Box& box, double& max
 //    added in row order on the calling thread. Every term passes through at
 //    most n - 1 additions, so the reference's serial sum of the same n terms
 //    lies within 4 n u of this sum (aspdev::Sum, whose comment has the bound,
-//    proved for n <= 2^33: clean_plane_fast's eligibility).
+//    proved for n <= 2^33: clean_plane's eligibility).
 //    A row is one thread's whatever the thread count, so the extrema, the sum
 //    and its radius are the same bits at any number of threads.
-//  * The mask (U1.2): w's rows, or the same rows as bytes (ByteMask), read as
-//    the literals 1.0 and +0.0 that they stand for: then v = double(a) *
-//    (b ? 1.0 : 0.0) is double(a) * w, the same multiplication of the same
-//    operands, in 9 bytes per pixel instead of 16.
 // ---------------------------------------------------------------------------
 struct BoxPass {
     double maxVal = 0.0, minVal = 0.0;  // peakResidualMasked's (start +0)
@@ -346,42 +332,8 @@ struct BoxPass {
     double sum = 0.0, radius = 0.0;  // the box's sum of squares, and its radius (aspdev::Sum)
 };
 
-inline double mask_value(double w) { return w; }
-inline double mask_value(std::uint8_t b) { return b ? 1.0 : 0.0; }
-
-// The box rows of a scale-0 mask as bytes (nx per row): 1 for 1.0, 0 for +0.0.
-struct ByteMask {
-    std::vector<std::uint8_t> b;
-    int j0 = 0, nx = 0;
-    const std::uint8_t* row(int j) const { return b.data() + static_cast<std::size_t>(j - j0) * nx; }
-};
-
-// `out` from w's values in box, if each is the bits of 1.0 or of +0.0 (so the
-// bytes stand for them exactly), else false. With maskThreshold_ > 0 (always:
-// 0.99) setInitScaleMasks writes only those two literals into the scale-0 mask
-// and zeroBox +0.0; the check keeps any other mask on the double rows.
-inline bool byte_mask(const Mat& w, const Box& box, ByteMask& out) {
-    const int nrows = std::max(0, box.j1 - box.j0 + 1);
-    out.j0 = box.j0;
-    out.nx = w.nx;
-    out.b.assign(static_cast<std::size_t>(nrows) * static_cast<std::size_t>(w.nx), 0);
-    constexpr std::uint64_t kOne = 0x3FF0000000000000ull;
-    for (int j = box.j0; j <= box.j1; ++j) {
-        const double* wrow = w.d.data() + static_cast<std::size_t>(j) * w.nx;
-        std::uint8_t* brow = out.b.data() + static_cast<std::size_t>(j - box.j0) * w.nx;
-        for (int i = box.i0; i <= box.i1; ++i) {
-            std::uint64_t bits;
-            std::memcpy(&bits, wrow + i, sizeof bits);
-            if (bits != kOne && bits != 0) return false;
-            brow[i] = bits == kOne;
-        }
-    }
-    return true;
-}
-
-// rowOf(j): row j of the mask (double or byte items), read at the box's columns.
-template <typename V, typename RowOf>
-BoxPass box_pass(const V* a, RowOf rowOf, int nx, int ny, const Box& box, std::size_t nthreads,
+template <typename V>
+BoxPass box_pass(const V* a, const ScaleBits* masks, int nx, int ny, const Box& box, int nthreads,
                  std::vector<RowExtrema>& rows, std::vector<double>& sums) {
     const int nrows = std::max(0, box.j1 - box.j0 + 1);
     const int ncols = std::max(0, box.i1 - box.i0 + 1);
@@ -390,13 +342,13 @@ BoxPass box_pass(const V* a, RowOf rowOf, int nx, int ny, const Box& box, std::s
     parallel_for(threads_for(nthreads, double(nrows) * ncols, kElemGrain), static_cast<std::size_t>(nrows),
                  [&](std::size_t b, std::size_t e) {
                      for (std::size_t r = b; r < e; ++r) {
-                         const int j = box.j0 + static_cast<int>(r);
-                         const V* arow = a + static_cast<std::size_t>(j) * nx;
-                         const auto* wrow = rowOf(j);
+                         const std::size_t row = (static_cast<std::size_t>(box.j0) + r) * nx;
+                         const V* arow = a + row;
+                         const ScaleBits* bits = masks + row;
                          RowExtrema ex;
                          double s = 0.0;
                          for (int i = box.i0; i <= box.i1; ++i) {
-                             const double v = static_cast<double>(arow[i]) * mask_value(wrow[i]);
+                             const double v = static_cast<double>(arow[i]) * weight(bits[i], 0);
                              s += v * v;
                              if (v > ex.mx) { ex.mx = v; ex.mxI = i; }
                              if (v < ex.mn) { ex.mn = v; ex.mnI = i; }
@@ -414,8 +366,7 @@ BoxPass box_pass(const V* a, RowOf rowOf, int nx, int ny, const Box& box, std::s
         sum += sums[static_cast<std::size_t>(r)];
     }
     double start = 0.0;
-    if (box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1)
-        start = static_cast<double>(a[0]) * mask_value(rowOf(0)[0]);
+    if (whole_image(box, nx, ny)) start = static_cast<double>(a[0]) * weight(masks[0], 0);
     merge_extrema(rows.data(), box.j0, nrows, start, p.search, p.searchI, p.searchJ);
     p.sum = sum;
     // 4 n u is exact (n < 2^53); its product with the sum rounds once (aspdev::Sum's proof allows for it)
@@ -442,7 +393,7 @@ constexpr std::uint64_t kFpcrControlBits = 0x03C00003u;
 constexpr std::uint64_t kFpcrTrapEnables = 0x9F00u;
 inline bool default_fp_state() {
 #if defined(__x86_64__) || defined(_M_X64)
-    const unsigned int csr = aspfft2::fp_state();
+    const unsigned int csr = astroviper::pool::fp_state();
     return (csr & kFpControlBits) == 0 && (csr & kFpExceptionMasks) == kFpExceptionMasks;
 #elif defined(__aarch64__)
     std::uint64_t fpcr;
@@ -454,135 +405,65 @@ inline bool default_fp_state() {
 }
 
 // ---------------------------------------------------------------------------
-// 2-D forward transform of a real image (aspfft::rfft2_half, bit for bit) into
-// `out` ([ny][nx/2 + 1]); rows for which data(j) is false are +0 rows and get
-// the zero-row spectrum, the others are written by load(j, dst).
-// ---------------------------------------------------------------------------
-template <typename Data, typename Load>
-void forward2d(int nx, int ny, std::size_t nthreads, Data&& data, Load&& load, cpx* out) {
-    const std::size_t hx = static_cast<std::size_t>(nx) / 2 + 1;
-    std::vector<int> rows;
-    rows.reserve(static_cast<std::size_t>(ny));
-    for (int j = 0; j < ny; ++j)
-        if (data(j)) rows.push_back(j);
-    const std::vector<cpx>& z = aspfft2::zero_row(static_cast<std::size_t>(nx));
-    for (int j = 0; j < ny; ++j)
-        if (!data(j)) std::copy(z.begin(), z.end(), out + static_cast<std::size_t>(j) * hx);
-    aspfft2::r2c_rows(static_cast<std::size_t>(nx), rows.size(), nthreads,
-                      [&](std::size_t r, double* dst) { load(rows[r], dst); },
-                      [&](std::size_t r) { return out + static_cast<std::size_t>(rows[r]) * hx; });
-    auto plan = pd::get_plan<pd::pocketfft_c<double>>(static_cast<std::size_t>(ny));
-    aspfft2::column_blocks(hx, static_cast<std::size_t>(ny), 1, nthreads,
-                           [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                               cv* F = bufs[0].data();
-                               aspfft2::gather(out, hx, k0, nl, 0, static_cast<std::size_t>(ny), F);
-                               plan->exec(F, 1.0, true);
-                               aspfft2::scatter(F, 0, static_cast<std::size_t>(ny), out, hx, k0, nl);
-                           });
-}
-
-// PSF cutout spectra of the objective (PsfCutoutSpectra of the reference),
-// cached per grid with the same eviction (8 entries, oldest first).
-struct CutoutSpectra {
-    const double* psf = nullptr;
-    int nx = 0, ny = 0;
-    const FftThreads* threads = nullptr;
-    std::deque<std::pair<std::pair<int, int>, Buf<cpx>>> cache;
-
-    const cpx* get(int lx, int ly) {
-        for (auto& entry : cache)
-            if (entry.first.first == lx && entry.first.second == ly) return entry.second.data();
-        const int cxp = nx / 2, cyp = ny / 2;
-        const int hx = (lx - 1) / 2, hy = (ly - 1) / 2;
-        Buf<cpx> spec(static_cast<std::size_t>(lx / 2 + 1) * ly);
-        // grid row (dj + ly) % ly holds PSF row cy + dj for |dj| <= hy inside the PSF image
-        std::vector<int> srcRow(static_cast<std::size_t>(ly), -1);
-        for (int dj = -hy; dj <= hy; ++dj) {
-            const int pj = cyp + dj;
-            if (pj < 0 || pj >= ny) continue;
-            srcRow[static_cast<std::size_t>((dj + ly) % ly)] = pj;
-        }
-        forward2d(lx, ly, threads->get(), [&](int r) { return srcRow[static_cast<std::size_t>(r)] >= 0; },
-                  [&](int r, double* dst) {
-                      std::fill_n(dst, lx, 0.0);
-                      const double* prow = psf + static_cast<std::size_t>(srcRow[static_cast<std::size_t>(r)]) * nx;
-                      for (int di = -hx; di <= hx; ++di) {
-                          const int pi = cxp + di;
-                          if (pi < 0 || pi >= nx) continue;
-                          dst[(di + lx) % lx] = prow[pi];
-                      }
-                  },
-                  spec.data());
-        if (cache.size() >= 8) cache.pop_front();
-        cache.emplace_back(std::make_pair(lx, ly), std::move(spec));
-        return cache.back().second.data();
-    }
-};
-
-// Work buffers of the objective (persist across evaluations).
-struct ObjWork {
-    Buf<cpx> UA, UD;
-    Buf<double> CA, CD;
-};
-
-// ---------------------------------------------------------------------------
-// The per-Aspen objective (AspObjective of the reference): the same values;
-// (Aspen (*) psf) and its scale derivative are computed only on the grid rows
-// and columns the sum reads, with both spectra built and inverted column
-// block by column block.
+// The per-Aspen objective (AspObjective of the reference): the same values.
 // ---------------------------------------------------------------------------
 template <typename T>
 struct FastObjective {
     const T* dirty;
-    CutoutSpectra& psfCutouts;
-    const Buf<cpx>& psfXfrPad;
     int padNx, padNy;
     int nx, ny;
     int cx, cy;
     double inv_rescale;
     const FftThreads& threads;
-    ObjWork& ws;
+    Buf<cd>& work;
+    std::function<Spectrum(int, int, bool)> psfOn;  // the PSF's half spectrum on the grid lx x ly (true: the padded one)
+    Spectrum psfFT = nullptr;                       // of the grid of the last evaluation
+    int psfNx = 0, psfNy = 0;
 #if ASP_DEVICE
-    // asp=gpu: makes the host's psfXfrPad when the device holds it (empty: the host has it), before its padded branch.
-    std::function<void()> needPsfXfrPad;
     // asp=gpu's "objective" pass (empty: none): whether the device takes an evaluation on the grid lx x ly (padded:
-    // the padded branch) with nr x nc rows and columns to sum, decided before the host's PSF spectrum is taken (a
-    // padded evaluation on the device needs no host psfXfrPad, R3); then its transforms on the device, CA and CD made
-    // there (true; it throws DeviceFailure when it cannot run after deviceTakes said it would).
-    std::function<bool(int, int, bool, int, int)> deviceTakes;
-    std::function<bool(const aspdev::ObjectiveGrid&, Buf<double>&, Buf<double>&)> deviceSpectra;
+    // the padded branch) with nr x nc rows and columns to sum, decided before the host's PSF spectrum is taken (an
+    // evaluation on the device needs it on the host only for the slot's first copy of it, R3); then the evaluation's
+    // transforms on the device, whose rows of both convolutions go to use(j0, j1, rows, derivative rows) in the order
+    // of j (it throws DeviceFailure when it cannot run after deviceTakes said it would).
+    std::function<bool(int, int, bool, int, int)> deviceTakes = {};
+    std::function<void(const aspdev::ObjectiveGrid&, const aspdev::UseRowPairs&)> deviceRows = {};
 #endif
 
-    double operator()(const std::vector<double>& x, std::vector<double>& grad) const {
+    double operator()(const std::vector<double>& x, std::vector<double>& grad) {
         const double amp = x[0];
         double asc = std::fabs(x[1]);
         if (!std::isfinite(amp) || asc < 1e-3) asc = 1e-3;
 
         const double sigma5 = 5.0 * asc / 2.0;
-        // The reference's box, also for a scale beyond the range of int
-        // (compiled_int, wrapped): then maxI (maxJ) is INT_MIN on x86, and the
-        // box is empty.
         const int minI = std::max(0, compiled_int(cx - sigma5));
         const int maxI = std::min(nx - 1, compiled_int(cx + sigma5));
         const int minJ = std::max(0, compiled_int(cy - sigma5));
         const int maxJ = std::min(ny - 1, compiled_int(cy + sigma5));
-        const int bx = wrapped(static_cast<long long>(maxI) - minI + 1);
-        const int by = wrapped(static_cast<long long>(maxJ) - minJ + 1);
-        int lx = good_fft_size(wrapped(2LL * bx - 1)), ly = good_fft_size(wrapped(2LL * by - 1));
+        // The sums run over the pixels [minI, maxI) x [minJ, maxJ): none for a scale that
+        // has run away beyond the range of int.
+        if (maxI <= minI || maxJ <= minJ) {
+            grad[0] = grad[1] = 0.0;
+            return 0.0;
+        }
+        const int cols = maxI - minI, rows = maxJ - minJ;
+        int lx = good_fft_size(2 * cols + 1), ly = good_fft_size(2 * rows + 1);
         const bool padded = static_cast<double>(lx) * ly >= static_cast<double>(padNx) * padNy;
         int ox = -minI, oy = -minJ, px = 0, py = 0;
         if (padded) {
             lx = padNx; ly = padNy; ox = 0; oy = 0; px = minI; py = minJ;
         }
+        const int nthreads = threads.get();
 #if ASP_DEVICE
-        // asp=gpu: whether the "objective" pass takes this evaluation, before the PSF spectrum is taken (R3)
-        const int deviceNr = maxJ > minJ ? maxJ - minJ : 0, deviceNc = maxI > minI ? maxI - minI : 0;
-        const bool onDevice =
-            deviceNr > 0 && deviceNc > 0 && deviceTakes && deviceTakes(lx, ly, padded, deviceNr, deviceNc);
-        if (padded && needPsfXfrPad && !onDevice) needPsfXfrPad();
+        const bool onDevice = deviceTakes && deviceTakes(lx, ly, padded, rows, cols);
+        if (!onDevice && (lx != psfNx || ly != psfNy)) {
+#else
+        if (lx != psfNx || ly != psfNy) {
 #endif
-        const cpx* psfFT = padded ? psfXfrPad.data() : psfCutouts.get(lx, ly);
-        const int hx = lx / 2 + 1;
+            psfFT.reset();  // before the next one is made
+            psfFT = psfOn(lx, ly, padded);
+            psfNx = lx;
+            psfNy = ly;
+        }
 
         const double inv_s2 = 1.0 / (asc * asc);
         const double inv2s2 = 0.5 * inv_s2;
@@ -599,82 +480,79 @@ struct FastObjective {
             gy[k] = std::exp(-d * d * inv2s2);
             hy[k] = d * d * inv_s2 * gy[k];
         }
-        const std::vector<cd> Gx = aspfft::rfft1d_half(gx);
-        const std::vector<cd> Hx = aspfft::rfft1d_half(hxv);
-        const std::vector<cd> Gy = aspfft::fft1d_forward(gy);
-        const std::vector<cd> Hy = aspfft::fft1d_forward(hy);
+        const std::vector<cd> Gx = rfft1d_half(gx, 1);
+        const std::vector<cd> Hx = rfft1d_half(hxv, 1);
+        const std::vector<cd> Gy = fft1d_forward(gy, 1);
+        const std::vector<cd> Hy = fft1d_forward(hy, 1);
 
         const double norm = 1.0 / (kSqrtTwoPi * asc);
         const double dnorm = norm / asc;
-        // The sum reads grid rows j + oy, j in [minJ, maxJ), and columns
-        // i + ox, i in [minI, maxI) (none for an empty box).
-        const int r0 = minJ + oy, nr = maxJ > minJ ? maxJ - minJ : 0;
-        const int c0 = minI + ox, nc = maxI > minI ? maxI - minI : 0;
-        const std::size_t nthreads = threads.get();
-#if ASP_DEVICE
-        if (onDevice &&
-            deviceSpectra(aspdev::ObjectiveGrid{lx, ly, padded, psfFT, &Gx, &Hx, &Gy, &Hy, norm, dnorm, r0, nr, c0, nc},
-                          ws.CA, ws.CD)) {
-        } else  // asp=gpu's "objective" pass made CA and CD
-#endif
-        if (nr > 0 && nc > 0) {
-            ws.UA.resize(static_cast<std::size_t>(nr) * hx);
-            ws.UD.resize(static_cast<std::size_t>(nr) * hx);
-            auto plan = pd::get_plan<pd::pocketfft_c<double>>(static_cast<std::size_t>(ly));
-            aspfft2::column_blocks(
-                static_cast<std::size_t>(hx), static_cast<std::size_t>(ly), 2, nthreads,
-                [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                    cv* SA = bufs[0].data();
-                    cv* SD = bufs[1].data();
-                    const cv gxk = aspfft2::vlanes(Gx.data(), k0, nl);
-                    const cv hxk = aspfft2::vlanes(Hx.data(), k0, nl);
-                    for (int ky = 0; ky < ly; ++ky) {
-                        const cv gyk = aspfft2::vbroadcast(Gy[static_cast<std::size_t>(ky)]);
-                        const cv hyk = aspfft2::vbroadcast(Hy[static_cast<std::size_t>(ky)]);
-                        const cv p = aspfft2::vlanes(psfFT + static_cast<std::size_t>(ky) * hx, k0, nl);
-                        const cv gg = aspfft2::vmul(gxk, gyk);
-                        SA[ky] = aspfft2::vscale(aspfft2::vmul(gg, p), norm);
-                        SD[ky] = aspfft2::vscale(
-                            aspfft2::vmul(aspfft2::vsub(aspfft2::vadd(aspfft2::vmul(hxk, gyk), aspfft2::vmul(gxk, hyk)), gg), p),
-                            dnorm);
-                    }
-                    plan->exec(SA, 1.0, false);
-                    plan->exec(SD, 1.0, false);
-                    aspfft2::scatter(SA, static_cast<std::size_t>(r0), static_cast<std::size_t>(r0 + nr), ws.UA.data(),
-                                     static_cast<std::size_t>(hx), k0, nl);
-                    aspfft2::scatter(SD, static_cast<std::size_t>(r0), static_cast<std::size_t>(r0 + nr), ws.UD.data(),
-                                     static_cast<std::size_t>(hx), k0, nl);
-                });
-            ws.CA.resize(static_cast<std::size_t>(nr) * nc);
-            ws.CD.resize(static_cast<std::size_t>(nr) * nc);
-            const double fct = 1.0 / (static_cast<double>(lx) * static_cast<double>(ly));
-            aspfft2::c2r_rows(
-                static_cast<std::size_t>(lx), static_cast<std::size_t>(2 * nr), fct, nthreads,
-                [&](std::size_t r) {
-                    return r < static_cast<std::size_t>(nr) ? ws.UA.data() + r * hx
-                                                            : ws.UD.data() + (r - nr) * hx;
-                },
-                [&](std::size_t r, const double* row) {
-                    double* dst = r < static_cast<std::size_t>(nr) ? ws.CA.data() + r * nc
-                                                                   : ws.CD.data() + (r - nr) * nc;
-                    std::copy(row + c0, row + c0 + nc, dst);
-                });
-        }
-
         double func = 0.0, dA = 0.0, dS = 0.0;
-        for (int j = minJ; j < maxJ; ++j) {
-            const double* arow = ws.CA.data() + static_cast<std::size_t>(j - minJ) * nc;
-            const double* drow2 = ws.CD.data() + static_cast<std::size_t>(j - minJ) * nc;
-            const T* drow = dirty + static_cast<std::size_t>(j) * nx;
-            for (int i = minI; i < maxI; ++i) {
-                const double aspConvPsf = arow[i - minI];
-                const double dAspConvPsf = drow2[i - minI];
-                const double res = static_cast<double>(drow[i]) * inv_rescale - amp * aspConvPsf;
+        // Row j of the sums, from the values there of (Aspen (*) psf) and of its scale derivative.
+        auto sumRow = [&](int j, const double* aspConvPsf, const double* dAspConvPsf) {
+            const T* drow = dirty + static_cast<std::size_t>(j + minJ) * nx + minI;
+            for (int i = 0; i < cols; ++i) {
+                const double res = static_cast<double>(drow[i]) * inv_rescale - amp * aspConvPsf[i];
                 func += res * res;
-                dA += -2.0 * res * aspConvPsf;
-                dS += -2.0 * amp * res * dAspConvPsf;
+                dA += -2.0 * res * aspConvPsf[i];
+                dS += -2.0 * amp * res * dAspConvPsf[i];
             }
+        };
+#if ASP_DEVICE
+        if (onDevice) {
+            deviceRows(aspdev::ObjectiveGrid{lx, ly, padded, &Gx, &Hx, &Gy, &Hy, norm, dnorm, minJ + oy, rows,
+                                             minI + ox, cols},
+                       [&](int j0, int j1, const double* a, const double* d) {
+                           for (int j = j0; j < j1; ++j)
+                               sumRow(j, a + static_cast<std::size_t>(j - j0) * cols,
+                                      d + static_cast<std::size_t>(j - j0) * cols);
+                       });
+            grad[0] = dA;
+            grad[1] = dS;
+            return func;
         }
+#endif
+        // The convolution is stored on the pixels of the sums, its derivative goes into them row by row. The
+        // transforms of the rows of both are made in one pass over the columns where they fit into the memory that
+        // the searches use, else one after the other.
+        const int hx = lx / 2 + 1;
+        const std::size_t nSpec = static_cast<std::size_t>(hx) * rows;
+        const std::size_t nConv = (static_cast<std::size_t>(cols) * rows + 1) / 2;
+        const bool together = nConv + 2 * nSpec <= 2 * static_cast<std::size_t>(nx / 2 + 1) * ny;
+        work.resize(nConv + (together ? 2 : 1) * nSpec);
+        double* conv = reinterpret_cast<double*>(work.data());
+        cd* const convSpec = work.data() + nConv;
+        cd* const derivativeSpec = together ? convSpec + nSpec : convSpec;
+        auto columns = [&](bool convolution, bool derivative) {
+            lanes::column_pass(hx, ly, 1, nthreads, [&](int k0, int count, lanes::Lanes* column, const auto& plan) {
+                const lanes::Lanes gxk = lanes::load(Gx.data() + k0, count), hxk = lanes::load(Hx.data() + k0, count);
+                // product(ky) times the PSF's spectrum and `factor`, transformed: its rows of the sums, to spec.
+                auto transform = [&](auto product, double factor, cd* spec) {
+                    const cd* psfColumn = psfFT->data() + k0;
+                    for (int ky = 0; ky < ly; ++ky, psfColumn += hx)
+                        column[ky] = product(ky) * lanes::load(psfColumn, count) * factor;
+                    plan.exec(column, 1.0, false);
+                    lanes::store_column(column + minJ + oy, rows, count, spec + k0, hx);
+                };
+                if (convolution) transform([&](int ky) { return gxk * lanes::broadcast(Gy[ky]); }, norm, convSpec);
+                if (derivative)
+                    transform(
+                        [&](int ky) {
+                            const lanes::Lanes gyk = lanes::broadcast(Gy[ky]), hyk = lanes::broadcast(Hy[ky]);
+                            return hxk * gyk + gxk * hyk - gxk * gyk;
+                        },
+                        dnorm, derivativeSpec);
+            });
+        };
+        const double fct = 1.0 / (static_cast<double>(lx) * static_cast<double>(ly));
+        columns(true, together);
+        astroviper::fft::irfft_rows(convSpec, lx, rows, fct, nthreads, [&](int j, const double* row) {
+            std::copy_n(row + minI + ox, cols, conv + static_cast<std::size_t>(j) * cols);
+        });
+        if (!together) columns(false, true);
+        astroviper::fft::irfft_rows_in_order(derivativeSpec, lx, rows, fct, nthreads, [&](int j, const double* row) {
+            sumRow(j, conv + static_cast<std::size_t>(j) * cols, row + minI + ox);
+        });
         grad[0] = dA;
         grad[1] = dS;
         return func;
@@ -687,17 +565,17 @@ struct FastObjective {
 template <typename T>
 class Cleaner {
 public:
-    Cleaner(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain, double threshold,
-            int max_iter_per_cycle_updated, double asp_fused_threshold, double asp_psf_width, int asp_largest_scale,
-            int asp_stop_point_mode, int asp_scale_normalization_method, bool asp_stop_after_hogbom_run,
-            bool verbose, const deconvolvers::DivergenceControl<double>& divergence, const FftThreads& fft_threads,
-            const AspOptions& options = AspOptions{})
-        : residual_(residual), model_(model), psf_(psf), mask_(mask), nx_(nx), ny_(ny), gain_(gain),
-          threshold_(threshold), maxNiter_(max_iter_per_cycle_updated), fusedThreshold_(asp_fused_threshold),
-          userLargestScale_(static_cast<double>(asp_largest_scale)), stopPointMode_(asp_stop_point_mode),
-          normMethod_(asp_scale_normalization_method), stopAfterHogbomRun_(asp_stop_after_hogbom_run),
-          verbose_(verbose), psfWidthInput_(asp_psf_width), divergence_(divergence), fftThreads_(fft_threads),
-          options_(options) {}
+    Cleaner(T* residual, T* model, const T* psf, const CleanMask<T>& mask, int nx, int ny, PsfSpectra<T>& psf_spectra,
+            double gain, double threshold, int max_iter_per_cycle_updated, double asp_fused_threshold,
+            double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode, int asp_scale_normalization_method,
+            bool asp_stop_after_hogbom_run, bool verbose, const deconvolvers::DivergenceControl<double>& divergence,
+            const FftThreads& fft_threads, const AspOptions& options)
+        : residual_(residual), model_(model), psf_(psf), mask_(mask), nx_(nx), ny_(ny), psfSpectra_(psf_spectra),
+          gain_(gain), threshold_(threshold), maxNiter_(max_iter_per_cycle_updated),
+          fusedThreshold_(asp_fused_threshold), userLargestScale_(static_cast<double>(asp_largest_scale)),
+          stopPointMode_(asp_stop_point_mode), normMethod_(asp_scale_normalization_method),
+          stopAfterHogbomRun_(asp_stop_after_hogbom_run), verbose_(verbose), psfWidthInput_(asp_psf_width),
+          divergence_(divergence), fftThreads_(fft_threads), options_(options) {}
 
     AspResult run() {
         auto t0 = std::chrono::steady_clock::now();
@@ -733,12 +611,16 @@ public:
 
     // Lane U1: the plane's Hogbom-mode point iterations take the box pass (box_pass) instead of the serial
     // bookkeeping, with a certified sum of squares; clean_plane calls this for an eligible plane of the fast
-    // module only. `call` (null: none) holds the tests' knobs and counts (_aspclean_fast_ext._with_force).
-    void certify(CertifiedCall* call) {
+    // module only. `call` (null: none) holds the tests' knobs and counts (_aspclean_fast_ext._with_force);
+    // `snapshot` (null: no decision can be left open) is taken before the plane's first write: where there is no
+    // memory for it, the plane takes no box pass.
+    void certify(CertifiedCall* call, Snapshot<T>* snapshot) {
         certified_ = true;
         call_ = call;
+        snapshot_ = snapshot;
         if (call_ && call_->force.radius_scale > 1.0) radiusScale_ = call_->force.radius_scale;
     }
+    bool certified() const { return certified_; }
 #if ASP_DEVICE
 
     // The plane's device mode (clean_plane), which the device sites below drive.
@@ -755,16 +637,19 @@ public:
         p.padNx = padNx_;
         p.padNy = padNy_;
         p.noClean = noClean_;
-        p.scales = static_cast<int>(initScaleMasks_.size());
+        p.scales = noClean_ ? 0 : static_cast<int>(initScaleSizes_.size());
         p.psfDevice = psfXfrDevice_;
         p.masksDevice = masksDevice_;
-        p.psfHostCopy = psfXfrHost_;
+        p.psfHostCopy = psfXfrDevice_ && psfPadded_ != nullptr;
         p.masksHostCopy = masksHost_;
-        ensureHostPsfXfrPad();
+        const cd* psfFT = psfOnPaddedGrid();
+        p.psfXfr.assign(psfFT, psfFT + (static_cast<std::size_t>(padNx_) / 2 + 1) * static_cast<std::size_t>(padNy_));
         ensureHostScaleMasks();
-        p.psfXfr.resize(psfXfrPad_.size());
-        if (!p.psfXfr.empty()) std::memcpy(p.psfXfr.data(), psfXfrPad_.data(), psfXfrPad_.size() * sizeof(cpx));
-        for (const Mat& m : initScaleMasks_) p.masks.push_back(m.d);
+        for (int s = 0; s < p.scales; ++s) {
+            std::vector<double> mask(static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_));
+            for (std::size_t k = 0; k < mask.size(); ++k) mask[k] = weight(scaleMasks_[k], s);
+            p.masks.push_back(std::move(mask));
+        }
         for (const Box& b : initScaleMaskBoxes_) p.boxes.push_back({b.i0, b.j0, b.i1, b.j1});
         if (dev_) p.stats = dev_->stats();
         return p;
@@ -788,8 +673,8 @@ public:
             std::vector<double> gx(padNx_, 0.0), gy(padNy_, 0.0);
             std::copy(rx.begin(), rx.end(), gx.begin());
             std::copy(ry.begin(), ry.end(), gy.begin());
-            const std::vector<cd> X = aspfft::rfft1d_half(gx);
-            const std::vector<cd> Y = aspfft::fft1d_forward(gy);
+            const std::vector<cd> X = rfft1d_half(gx, 1);
+            const std::vector<cd> Y = fft1d_forward(gy, 1);
             const double norm = 1.0 / (kSqrtTwoPi * usedScale);
             scaleUpdate(X, Y, rx, ry, norm, scaleFactor);
             p.peak.push_back(peakResidualMasked());
@@ -821,9 +706,10 @@ public:
 private:
     T* residual_;
     T* model_;
-    Unaligned<T> psf_;   // read once, at setup
-    Unaligned<T> mask_;  // read once, at setup; null: no mask
+    const T* psf_;
+    CleanMask<T> mask_;
     int nx_, ny_;
+    PsfSpectra<T>& psfSpectra_;
 
     double gain_, threshold_;
     int maxNiter_;
@@ -842,32 +728,20 @@ private:
     bool lastSearchAllScales_ = false;
 
     double psfWidth_ = 0.0;
-    std::vector<double> psfd_;
     int padNx_ = 0, padNy_ = 0;
-    Buf<cpx> psfXfrPad_;  // [padNy][padNx / 2 + 1]
-    CutoutSpectra psfCutouts_;
+    Spectrum psfPadded_;  // of the PSF on the padded grid, [padNy][padNx / 2 + 1]: psfOnPaddedGrid()
     std::vector<double> initScaleSizes_;
     int nInitScales_ = 5;
     std::vector<std::vector<cd>> initScaleXfrX_, initScaleXfrY_;
-    std::vector<Mat> initScaleMasks_;
+    Buf<ScaleBits> scaleMasks_;  // [ny][nx], the bits of the scales
     std::vector<Box> initScaleMaskBoxes_;
-    Mat maskMat_;
-    double maskThreshold_ = kMaskThreshold;
     bool noClean_ = false;
     int blc0_ = 0, blc1_ = 0, trc0_ = 0, trc1_ = 0;
 
-    // work buffers
-    Buf<cpx> spec_;                       // [ny][nx/2 + 1] forward spectrum of a search / noise / mask image
-    std::vector<Buf<cpx>> rowSpec_;       // per scale: inverse-transformed columns, the rows a pass reads
-    Buf<cpx> padSpec_;                    // [rows][padNx/2 + 1] of a padded inverse
-    std::vector<std::vector<RowExtrema>> rowExtrema_;
-    ObjWork objWork_;
-    // noise samples (estimateScaleNoise): per scale, the sampled pixels in scan order
-    std::vector<std::vector<std::size_t>> noiseIdx_;
-    std::vector<std::vector<std::size_t>> noiseRowStart_;  // per scale: offsets into noiseIdx_ by row
-    bool noiseIdxReady_ = false;
-    // residual-shaped components: box transforms
-    Buf<cpx> boxSpec_, boxRows_;
+    // The spectra of the searches, fits and updates. It stays between them: fresh
+    // pages from the system cost about as much as a transform.
+    Buf<cd> work_;
+    std::vector<RowExtrema> rowExtrema_;  // of the rows of a search
 
     double strengthOptimum_ = 0.0;
     int optimumScale_ = 0;
@@ -887,16 +761,13 @@ private:
     int stopCode_ = deconvolvers::STOP_NONE;
     double maximumResidual_ = 0.0, totalFlux_ = 0.0;
     std::vector<double> goodAspActiveSet_, goodAspAmplitude_;
-#if ASP_DEVICE
-    aspdev::CertifiedStopTest stopTest_;  // PlaneStopTest<double> on sums with a radius
-#else
-    aspdev::CertifiedStopTest stopTest_;  // PlaneStopTest<double> on exact sums; U1's box pass gives it a radius
-#endif
+    aspdev::CertifiedStopTest stopTest_;  // PlaneStopTest<double> on sums that the box pass or the device gives a radius
     double sumSquares_ = 0.0;
     double bboxSumSquares_ = 0.0;
     // Lane U1 (certify(); the box pass, the restore, checkDivergence and the cached scale-0 search below).
     bool certified_ = false;
     CertifiedCall* call_ = nullptr;
+    Snapshot<T>* snapshot_ = nullptr;
     double radiusScale_ = 1.0;      // tests only (_force radius_scale)
     double sumRadius_ = 0.0;        // radius of sumSquares_ (aspdev::Sum); 0: the serial loop's exact sum
     bool sumsPending_ = false;      // the last pass was a box pass: bboxSumSquares_ is not made, sumSquares_ has a radius
@@ -905,8 +776,6 @@ private:
     double scale0Max_ = 0.0;
     int scale0I_ = 0, scale0J_ = 0;
     std::vector<double> boxRowSums_;
-    ByteMask mask0Bytes_;           // U1.2: the scale-0 mask's box rows as bytes (made at the first box pass)
-    int mask0BytesState_ = 0;       // 0: not made yet; 1: the box pass reads them; -1: it reads the double rows
 #if ASP_DEVICE
     double sumSquaresErr_ = 0.0;      // radius of sumSquares_ (aspdev::Sum); 0: exact
     double bboxSumSquaresErr_ = 0.0;  // radius of bboxSumSquares_; 0: exact
@@ -919,10 +788,30 @@ private:
     std::uint64_t stepGen_ = 0;                                            // device steps made
     std::uint64_t searchGen_ = std::numeric_limits<std::uint64_t>::max();  // the step peakResidualMasked took
 
-    // Before the plane's first write to its residual or model: the replay snapshot (DESIGN P6).
-    void beforeWrite() {
-        if (dev_) dev_->before_write();
+    // f(j) for the rows [j0, j1) of a pass, `cols` pixels each, several at once: what the device takes from the host
+    // or gives back, a few rows at a time.
+    template <typename F>
+    void hostRows(int j0, int j1, int cols, F f) const {
+        parallel_for(threads_for(nthreads(), double(j1 - j0) * cols, kElemGrain), static_cast<std::size_t>(j1 - j0),
+                     [&](std::size_t b, std::size_t e) {
+                         for (std::size_t r = b; r < e; ++r) f(j0 + static_cast<int>(r));
+                     });
     }
+    // The rows of the PSF as doubles, and what else the plane's device copies are made from.
+    aspdev::LoadRows psfRows() const {
+        return [this](int j0, int j1, double* rows) {
+            hostRows(j0, j1, nx_, [&](int j) {
+                const T* prow = psf_ + static_cast<std::size_t>(j) * nx_;
+                double* row = rows + static_cast<std::size_t>(j - j0) * nx_;
+                for (int i = 0; i < nx_; ++i) row[i] = static_cast<double>(scalar_load(prow, i));
+            });
+        };
+    }
+    aspdev::PlaneSource planeSource() const {
+        const Box& b = initScaleMaskBoxes_[0];
+        return {psfRows(), scaleMasks_.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1}, psf_};
+    }
+
     // DEVICE -> HOST (DESIGN §5): the residual back into the host buffer, then the host's serial
     // peakResidualMasked makes both sums exact (its peak and peakSigned_ are the device's: Lemma L1).
     void ensureHost() {
@@ -943,10 +832,7 @@ private:
         if (first && !dev_->places_any()) return false;
         beforeWrite();
         if (!dev_->on_device() || !runEntered_) {
-            const Box& b = initScaleMaskBoxes_[0];
-            if (!dev_->enter(psfd_.data(), initScaleMasks_[0].d.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1},
-                             psf_.bytes, first))
-                return false;
+            if (!dev_->enter(planeSource(), first)) return false;
             runEntered_ = true;
         }
         ensureHostModel();        // a device scale update may hold it
@@ -974,34 +860,34 @@ private:
     }
 
     // asp=gpu stage 2, the setup passes (DESIGN §6.2): what the device made for this plane stays in its slot. The
-    // padded PSF spectrum (psfXfrDevice_): psfXfrPad_ is made on the host only for a host consumer (scaleUpdate,
-    // paddedConvolve, the objective's padded branch: ensureHostPsfXfrPad). The scale masks s >= 1 (masksDevice_), as
-    // bytes: their Mats of 0.0 and 1.0 are made only for the host's search of the scales (ensureHostScaleMasks).
-    bool psfXfrDevice_ = false, psfXfrHost_ = false;
+    // padded PSF spectrum (psfXfrDevice_) comes to the host only for a host consumer (psfOnPaddedGrid), and so do the
+    // scale masks s >= 1 (masksDevice_), whose bits are set only for the host's search of the scales
+    // (ensureHostScaleMasks).
+    bool psfXfrDevice_ = false;
     bool masksDevice_ = false, masksHost_ = false;
 
     // The "psf" pass, when the call places it for the padded grid, the engine supports that grid and the plane has
-    // (or takes) a slot whose buffers hold it; false: the host makes psfXfrPad_ (the fast's lines).
-    bool devicePsfXfrPad() {
+    // (or takes) a slot whose buffers hold it; else the host makes the spectrum.
+    void devicePsfXfrPad() {
         const double pixels = static_cast<double>(padNx_) * static_cast<double>(padNy_);
         if (!dev_ || !dev_->places(aspdev::Pass::kPsf, pixels) ||
             !aspdev::pass_grid_supported(aspdev::Pass::kPsf, nx_, ny_))
-            return false;
+            return;
         const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kPsf, pixels);
-        if (!slot || !aspdev::psf_pass(*slot, psfd_.data(), nx_, ny_, padNx_, padNy_)) return false;
+        if (!slot || !aspdev::psf_pass(*slot, psfRows(), nx_, ny_, padNx_, padNy_)) return;
         dev_->pass_done(aspdev::Pass::kPsf, t0);
         psfXfrDevice_ = true;
-        return true;
-    }
-    void ensureHostPsfXfrPad() {
-        if (!psfXfrDevice_ || psfXfrHost_) return;
-        psfXfrPad_.resize((static_cast<std::size_t>(padNx_) / 2 + 1) * static_cast<std::size_t>(padNy_));
-        aspdev::psf_download(dev_->exec_slot(), padNx_, padNy_, psfXfrPad_.data());
-        psfXfrHost_ = true;
     }
 
-    // Whether the "masks" pass runs on the device (setInitScaleMasks, after blc/trc and before any scale mask): the
+    // The device's padded PSF spectrum as the host's (psfOnPaddedGrid).
+    void downloadPsfXfr() {
+        auto host = std::make_shared<Buf<cd>>(static_cast<std::size_t>(padNx_ / 2 + 1) * padNy_);
+        aspdev::psf_download(dev_->exec_slot(), padNx_, padNy_, host->data());
+        psfPadded_ = std::move(host);
+    }
+
+    // Whether the "masks" pass runs on the device (setInitScaleMasks, after blc/trc and before the masks s >= 1): the
     // call places it for the image grid, the engine supports that grid, there is a scale s >= 1, and the plane has (or
     // takes) a slot whose buffers hold the pass.
     bool deviceMasksPlaced() {
@@ -1012,11 +898,17 @@ private:
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kMasks, pixels);
         return slot && aspdev::masks_fit(*slot, nx_, ny_, nInitScales_, trc1_ - blc1_ + 1);
     }
-    // The "masks" pass: the scale masks s >= 1 with their borders and boxes (setInitScaleMasks' lines for s >= 1).
-    void deviceScaleMasks(const std::vector<double>& scaleSums, const std::vector<double>& leasts) {
+    // The "masks" pass: the scale masks s >= 1 with their borders and boxes (setInitScaleMasks' lines for s >= 1),
+    // from the mask and the mask of scale 0, whose bits alone are set then.
+    template <typename Border>
+    void deviceScaleMasks(Border borderOf) {
         const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         std::vector<int> borders(static_cast<std::size_t>(nInitScales_), 0);
-        for (int s = 0; s < nInitScales_; ++s) borders[static_cast<std::size_t>(s)] = compiled_int(initScaleSizes_[s] * 1.5);
+        std::vector<double> scaleSums(static_cast<std::size_t>(nInitScales_), 0.0);
+        for (int s = 1; s < nInitScales_; ++s) {
+            borders[static_cast<std::size_t>(s)] = borderOf(s);
+            scaleSums[static_cast<std::size_t>(s)] = initScaleXfrX_[s][0].real() * initScaleXfrY_[s][0].real();
+        }
         aspdev::MaskInputs in;
         in.nx = nx_;
         in.ny = ny_;
@@ -1025,10 +917,16 @@ private:
         in.blc1 = blc1_;
         in.trc0 = trc0_;
         in.trc1 = trc1_;
-        in.mask = maskMat_.d.data();
-        in.mask0 = initScaleMasks_[0].d.data();
+        in.mask = [this](int j0, int j1, double* rows) {
+            hostRows(j0, j1, nx_, [&](int j) {
+                const std::size_t begin = static_cast<std::size_t>(j) * nx_;
+                double* row = rows + static_cast<std::size_t>(j - j0) * nx_;
+                for (int i = 0; i < nx_; ++i) row[i] = mask_.at(begin + i);
+            });
+        };
+        in.mask0 = scaleMasks_.data();
         in.scaleSum = scaleSums.data();
-        in.least = leasts.data();
+        in.least = options_.asp_min_mask_coverage;
         in.border = borders.data();
         in.X = initScaleXfrX_.data();
         in.Y = initScaleXfrY_.data();
@@ -1042,19 +940,15 @@ private:
         dev_->pass_done(aspdev::Pass::kMasks, t0);
         masksDevice_ = true;
     }
-    // The host's Mats of the scale masks s >= 1 (exact 0.0 and 1.0, from the device's bytes), once.
+    // The bits of the scale masks s >= 1 on the host, from the device's bytes, once.
     void ensureHostScaleMasks() {
         if (!masksDevice_ || masksHost_) return;
-        const int scales = static_cast<int>(initScaleMasks_.size());
-        const std::size_t n = static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
-        std::vector<unsigned char> bytes(n * static_cast<std::size_t>(scales - 1));
-        aspdev::masks_download(dev_->exec_slot(), n, scales, bytes.data());
-        for (int s = 1; s < scales; ++s) {
-            Mat m(nx_, ny_);
-            const unsigned char* b = bytes.data() + n * static_cast<std::size_t>(s - 1);
-            for (std::size_t k = 0; k < n; ++k) m.d[k] = b[k] != 0 ? 1.0 : 0.0;
-            initScaleMasks_[static_cast<std::size_t>(s)] = std::move(m);
-        }
+        aspdev::masks_download(dev_->exec_slot(), ny_, nx_, static_cast<int>(initScaleSizes_.size()),
+                               [&](int s, int j0, int j1, const unsigned char* bytes) {
+                                   ScaleBits* bits = scaleMasks_.data() + static_cast<std::size_t>(j0) * nx_;
+                                   for (std::size_t k = 0; k < static_cast<std::size_t>(j1 - j0) * nx_; ++k)
+                                       bits[k] |= static_cast<ScaleBits>((bytes[k] != 0) << s);
+                               });
         masksHost_ = true;
     }
 
@@ -1065,7 +959,7 @@ private:
     // measure (devicePeakResidualMasked), the search the measure's scale-0 extrema (Lemma L1), and the runlong tests
     // the exact bounding-box sum made from the device's rows (exactBboxSumSquares); every host reader of the residual
     // or the model brings its copy back first (ensureHost, ensureHostModel).
-    bool psfXfrUploaded_ = false;          // the host's psfXfrPad_ is in the slot (a device update, psf on the host)
+    bool psfXfrUploaded_ = false;          // the host's padded PSF spectrum is in the slot (psf on the host)
     bool masksUploaded_ = false;           // the host's scale masks are in the slot (a device search, masks on the host)
     aspdev::SetupProbe* probe_ = nullptr;  // the setup probe's (tests): the noise samples and the last search
 
@@ -1073,11 +967,7 @@ private:
 
     // The residual's device copy made valid on the plane's slot (PlaneDevice::resident); false: the pass stays on the
     // host.
-    bool deviceResident() {
-        const Box& b = initScaleMaskBoxes_[0];
-        return dev_->resident(psfd_.data(), initScaleMasks_[0].d.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1},
-                              psf_.bytes);
-    }
+    bool deviceResident() { return dev_->resident(planeSource()); }
     // The model's host copy (after a device scale update the device holds it), before a host write or read.
     void ensureHostModel() {
         if (dev_) dev_->ensure_host_model();
@@ -1096,24 +986,31 @@ private:
         return in;
     }
 
-    // The "noise" pass: estimateScaleNoise's samples of the convolutions with the scales s >= 1 on the rows [rb[s],
-    // re[s]) into vals (the host's scale-0 samples and medians stay); false: the host's convolveScalesRows runs. The
-    // sample indices go up once per slot (noiseIdxStamp_: they depend on the mask only, R4).
+    // The "noise" pass: estimateScaleNoise's samples of the convolutions with the scales s >= 1, samples[s] on the
+    // rows [rb[s], re[s]), into vals (the host's scale-0 samples and the medians stay); false: the host convolves. The
+    // samples' pixels go up once per slot (noiseIdxStamp_: they depend on the mask only, R4).
     std::uint64_t noiseIdxStamp_ = 0;
-    bool deviceNoise(std::vector<std::vector<double>>& vals, const std::vector<int>& rb, const std::vector<int>& re) {
+    bool deviceNoise(std::vector<std::vector<double>>& vals, const std::vector<std::size_t>& samples,
+                     const std::vector<int>& rb, const std::vector<int>& re) {
         const double pixels = static_cast<double>(nx_) * static_cast<double>(ny_);
         const int ns = static_cast<int>(initScaleSizes_.size());
         if (!dev_ || ns < 2 || ns > aspdev::kMaxScales || !dev_->places(aspdev::Pass::kNoise, pixels) ||
             !aspdev::pass_grid_supported(aspdev::Pass::kNoise, nx_, ny_))
             return false;
-        std::size_t samples = 0;
+        std::size_t total = 0;
         for (int s = 1; s < ns; ++s)
-            if (re[s] > rb[s]) samples += noiseIdx_[s].size();
+            if (re[s] > rb[s]) total += samples[s];
         const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kNoise, pixels);
-        if (!slot || !aspdev::noise_fit(*slot, nx_, ny_, ns, samples, kElemBytes) || !deviceResident()) return false;
-        if (noiseIdxStamp_ == 0) noiseIdxStamp_ = aspdev::next_stamp();  // noiseIdx_ is fixed once made
-        if (!aspdev::noise_pass(dev_->exec_slot(), scaleRows(ns, rb, re), noiseIdx_, vals, noiseIdxStamp_))
+        if (!slot || !aspdev::noise_fit(*slot, nx_, ny_, ns, total, kElemBytes) || !deviceResident()) return false;
+        if (noiseIdxStamp_ == 0) noiseIdxStamp_ = aspdev::next_stamp();  // the samples' pixels never change
+        vals.assign(static_cast<std::size_t>(ns), {});
+        for (int s = 1; s < ns; ++s)
+            if (re[s] > rb[s]) vals[static_cast<std::size_t>(s)].resize(samples[s]);
+        const auto pixelsOf = [&](int s, std::int64_t* out) {
+            for (int j = rb[s]; j < re[s]; ++j) noisePixels(s, j, [&](std::size_t k) { *out++ = static_cast<std::int64_t>(k); });
+        };
+        if (!aspdev::noise_pass(dev_->exec_slot(), scaleRows(ns, rb, re), pixelsOf, vals, noiseIdxStamp_))
             throw aspdev::DeviceFailure("asp device: the noise pass did not run on the slot that holds it");
         dev_->pass_done(aspdev::Pass::kNoise, t0);
         return true;
@@ -1143,15 +1040,13 @@ private:
             ensureHost();
             return false;
         }
-        const std::size_t n = static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
         if (!masksDevice_ && !masksUploaded_) {  // the host's scale masks s >= 1, as bytes, once
-            std::vector<unsigned char> bytes(n * static_cast<std::size_t>(nInitScales_ - 1));
-            for (int s = 1; s < nInitScales_; ++s) {
-                const std::vector<double>& m = initScaleMasks_[static_cast<std::size_t>(s)].d;
-                unsigned char* b = bytes.data() + n * static_cast<std::size_t>(s - 1);
-                for (std::size_t k = 0; k < n; ++k) b[k] = m[k] != 0.0 ? 1 : 0;
-            }
-            if (!aspdev::masks_upload(*slot, n, nInitScales_, bytes.data()))
+            if (!aspdev::masks_upload(*slot, ny_, nx_, nInitScales_,
+                                      [&](int s, int j0, int j1, unsigned char* bytes) {
+                                          const ScaleBits* bits = scaleMaskRow(j0);
+                                          for (std::size_t k = 0; k < static_cast<std::size_t>(j1 - j0) * nx_; ++k)
+                                              bytes[k] = (bits[k] >> s) & 1;
+                                      }))
                 throw aspdev::DeviceFailure("asp device: the scale masks do not fit the slot that holds the search");
             masksUploaded_ = true;
         }
@@ -1161,9 +1056,8 @@ private:
             // the device holds the residual, but peakResidualMasked took no measure since its last write (e.g. after
             // a device write-back with the significance off): it comes back for the host's scale-0 search
             ensureHost();
-            if (static_cast<int>(rowExtrema_.size()) < 1) rowExtrema_.resize(1);
-            find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
-                                  posMaxJ[0], nthreads(), rowExtrema_[0]);
+            find_max_abs_mask_box(residual_, scaleMasks_.data(), nx_, ny_, initScaleMaskBoxes_[0], maxima[0],
+                                  posMaxI[0], posMaxJ[0], nthreads(), rowExtrema_);
         }
         std::vector<int> rb(nInitScales_, 0), re(nInitScales_, 0), i0(nInitScales_, 0), i1(nInitScales_, -1);
         for (int s = 1; s < nInitScales_; ++s) {
@@ -1177,17 +1071,15 @@ private:
         std::vector<std::vector<aspdev::RowExtremaWords>> rows;
         if (!aspdev::search_pass(dev_->exec_slot(), scaleRows(nInitScales_, rb, re), i0.data(), i1.data(), rows))
             throw aspdev::DeviceFailure("asp device: the search pass did not run on the slot that holds it");
-        std::vector<RowExtrema> merged;
         for (int s = 1; s < nInitScales_; ++s) {
             const Box& b = initScaleMaskBoxes_[s];
             if (b.i1 < b.i0) { maxima[s] = 0.0; posMaxI[s] = 0; posMaxJ[s] = 0; continue; }
             const std::vector<aspdev::RowExtremaWords>& w = rows[static_cast<std::size_t>(s)];
-            merged.assign(w.size(), RowExtrema{});
+            rowExtrema_.assign(w.size(), RowExtrema{});
             for (std::size_t r = 0; r < w.size(); ++r)
-                merged[r] = RowExtrema{w[r].mx, w[r].mn, static_cast<int>(w[r].mxI), static_cast<int>(w[r].mnI)};
-            const bool whole = b.i0 == 0 && b.j0 == 0 && b.i1 == nx_ - 1 && b.j1 == ny_ - 1;
-            const double start = whole ? w[0].v0 : 0.0;  // row[0] * mask_s(0, 0), the fast's start
-            merge_extrema(merged.data(), b.j0, re[s] - rb[s], start, maxima[s], posMaxI[s], posMaxJ[s]);
+                rowExtrema_[r] = RowExtrema{w[r].mx, w[r].mn, static_cast<int>(w[r].mxI), static_cast<int>(w[r].mnI)};
+            const double start = whole_image(b, nx_, ny_) ? w[0].v0 : 0.0;  // row[0] * mask_s(0, 0), the fast's start
+            merge_extrema(rowExtrema_.data(), b.j0, re[s] - rb[s], start, maxima[s], posMaxI[s], posMaxJ[s]);
         }
         dev_->pass_done(aspdev::Pass::kSearch, t0);
         return true;
@@ -1206,11 +1098,8 @@ private:
         if (!slot || !aspdev::scale_update_fit(*slot, nx_, ny_, padNx_, padNy_, kElemBytes)) return false;
         beforeWrite();  // the replay snapshot, at the plane's first write (the host copies are valid then)
         if (!deviceResident() || !dev_->ensure_device_model()) return false;
-        if (!psfXfrDevice_ && !psfXfrUploaded_) {  // the host made psfXfrPad_: into the slot, once
-            if (!aspdev::psf_upload(*slot, padNx_, padNy_, psfXfrPad_.data()))
-                throw aspdev::DeviceFailure("asp device: the PSF spectrum does not fit the slot that holds the update");
-            psfXfrUploaded_ = true;
-        }
+        if (!devicePsfXfr(*slot))
+            throw aspdev::DeviceFailure("asp device: the PSF spectrum does not fit the slot that holds the update");
         std::vector<cd> ay(static_cast<std::size_t>(padNy_));
         for (int ky = 0; ky < padNy_; ++ky) ay[static_cast<std::size_t>(ky)] = norm * Y[static_cast<std::size_t>(ky)];
         std::vector<double> gy(static_cast<std::size_t>(ny_));
@@ -1238,42 +1127,52 @@ private:
     // The exact bounding-box sum of squares (DESIGN §6.2, the lazy sum): peakResidualMasked's serial bboxSumSquares_
     // loop over the residual, the device's rows of the bounding box brought down first when the device holds it.
     void exactBboxSumSquares() {
-        std::vector<T> rows;
-        const bool device = dev_ && dev_->on_device();
-        if (device) dev_->residual_rows(blc1_, trc1_ + 1, rows);
-        bboxSumSquares_ = 0.0;
-        for (int j = blc1_; j <= trc1_; ++j) {
-            const T* drow = device ? rows.data() + static_cast<std::size_t>(j - blc1_) * nx_
-                                   : residual_ + static_cast<std::size_t>(j) * nx_;
+        double sum = 0.0;
+        auto addRow = [&](const T* drow) {
             for (int i = blc0_; i <= trc0_; ++i) {
                 const double d = static_cast<double>(drow[i]);
-                bboxSumSquares_ += d * d;
+                sum += d * d;
             }
+        };
+        if (dev_ && dev_->on_device()) {
+            dev_->residual_rows(blc1_, trc1_ + 1, addRow);
+            dev_->lazy_sum();
+        } else {
+            for (int j = blc1_; j <= trc1_; ++j) addRow(residual_ + static_cast<std::size_t>(j) * nx_);
         }
+        bboxSumSquares_ = sum;
         bboxSumSquaresErr_ = 0.0;
-        if (device) dev_->lazy_sum();
     }
 
     // asp=gpu stage 2's "residual_phase" pass (step 3, D-L6b-14): residualComponentPhase's box convolutions on the
     // plane's slot when the call places them for the box grid (lx ly pixels) and the slot's arena holds them; every
     // other line of the phase (component() with its tanh, r, the Jacobian's scaling, every sum, the fit) stays the
-    // host's. The phase's cutout spectrum goes up at its first box convolution and stays in the arena for the others
-    // (boxPsfReady_, reset at the phase's start: nothing else uses the arena inside the phase).
-    bool boxPsfReady_ = false;
-    bool deviceBoxConvolve(const cpx* psfFT, int bx, int by, int lx, int ly, const double* const* in,
-                           double* const* out, int count) {
+    // host's. deviceBoxPhase() decides for the whole phase, and puts the PSF's spectrum on the box grid into the arena,
+    // where it stays for the phase's convolutions: nothing else uses the arena inside the phase, and the host keeps no
+    // copy. A convolution that then cannot run throws DeviceFailure.
+    bool deviceBoxPhase(int bx, int by, int lx, int ly) {
         const double pixels = static_cast<double>(lx) * static_cast<double>(ly);
         if (!dev_ || !dev_->places(aspdev::Pass::kResidualPhase, pixels)) return false;
-        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kResidualPhase, pixels);
         if (!slot || !aspdev::box_fit(*slot, bx, by, lx, ly)) return false;
-        static_assert(sizeof(cpx) == sizeof(std::complex<double>), "the cutout spectrum is complex128");
-        const auto* p = boxPsfReady_ ? nullptr : reinterpret_cast<const std::complex<double>*>(psfFT);
-        if (!aspdev::box_convolve_pass(*slot, bx, by, lx, ly, p, in, out, count))
-            throw aspdev::DeviceFailure("asp device: the box convolution did not run on the slot that holds it");
-        boxPsfReady_ = true;
+        return aspdev::box_psf_upload(*slot, bx, by, lx, ly, psfSpectra_.on_grid(lx, ly, nthreads())->data());
+    }
+    // The convolution of the box image whose rows load(j, row) writes: its rows to make(j, row), several at once, and
+    // then to sum(j, row) (if given) in the order of j.
+    template <typename Load, typename Make, typename... Sum>
+    void deviceBoxConvolve(int bx, int by, int lx, int ly, Load load, Make make, Sum... sum) {
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
+        const bool ran = aspdev::box_convolve_pass(
+            dev_->exec_slot(), bx, by, lx, ly,
+            [&](int j0, int j1, double* rows) {
+                hostRows(j0, j1, bx, [&](int j) { load(j, rows + static_cast<std::size_t>(j - j0) * bx); });
+            },
+            [&](int j0, int j1, const double* rows) {
+                hostRows(j0, j1, bx, [&](int j) { make(j, rows + static_cast<std::size_t>(j - j0) * bx); });
+                for (int j = j0; j < j1; ++j) (sum(j, rows + static_cast<std::size_t>(j - j0) * bx), ...);
+            });
+        if (!ran) throw aspdev::DeviceFailure("asp device: the box convolution did not run on the slot that holds it");
         dev_->pass_done(aspdev::Pass::kResidualPhase, t0);
-        return true;
     }
 
     // The phase probe (the dev module's _phase_check, tests): setup(), then residualComponentPhase(), its values, and
@@ -1314,17 +1213,7 @@ public:
         setup();
         if (noClean_) throw std::invalid_argument("_objective_check: the mask leaves nothing to clean");
         ensureHost();
-        FastObjective<T> obj{residual_, psfCutouts_, psfXfrPad_, padNx_, padNy_, nx_, ny_,
-                             posOptI_, posOptJ_, 1.0, fftThreads_, objWork_};
-        if (psfXfrDevice_ && !psfXfrHost_) obj.needPsfXfrPad = [this] { ensureHostPsfXfrPad(); };
-        if (dev_)
-            obj.deviceSpectra = [this](const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
-                return deviceObjective(g, CA, CD);
-            };
-        if (dev_)
-            obj.deviceTakes = [this](int lx, int ly, bool padded, int nr, int nc) {
-                return deviceObjectiveTakes(lx, ly, padded, nr, nc);
-            };
+        FastObjective<T> obj = objective(posOptI_, posOptJ_, 1.0);
         for (const std::array<double, 2>& x : points) {
             std::vector<double> grad(2);
             p.value.push_back(obj({x[0], x[1]}, grad));
@@ -1333,18 +1222,14 @@ public:
             double asc = std::fabs(x[1]);
             if (!std::isfinite(x[0]) || asc < 1e-3) asc = 1e-3;
             const double sigma5 = 5.0 * asc / 2.0;
-            const int minI = std::max(0, compiled_int(posOptI_ - sigma5));
-            const int maxI = std::min(nx_ - 1, compiled_int(posOptI_ + sigma5));
-            const int minJ = std::max(0, compiled_int(posOptJ_ - sigma5));
-            const int maxJ = std::min(ny_ - 1, compiled_int(posOptJ_ + sigma5));
-            const int bx = wrapped(static_cast<long long>(maxI) - minI + 1);
-            const int by = wrapped(static_cast<long long>(maxJ) - minJ + 1);
-            const int lx = good_fft_size(wrapped(2LL * bx - 1)), ly = good_fft_size(wrapped(2LL * by - 1));
+            const int cols = std::min(nx_ - 1, compiled_int(posOptI_ + sigma5)) - std::max(0, compiled_int(posOptI_ - sigma5));
+            const int rows = std::min(ny_ - 1, compiled_int(posOptJ_ + sigma5)) - std::max(0, compiled_int(posOptJ_ - sigma5));
+            const int lx = good_fft_size(2 * cols + 1), ly = good_fft_size(2 * rows + 1);
             p.padded.push_back(static_cast<double>(lx) * ly >= static_cast<double>(padNx_) * padNy_ ? 1 : 0);
         }
         p.posI = posOptI_;
         p.posJ = posOptJ_;
-        p.psfHostCopy = psfXfrHost_;
+        p.psfHostCopy = psfXfrDevice_ && psfPadded_ != nullptr;
         if (dev_) p.stats = dev_->stats();
         return p;
     }
@@ -1354,14 +1239,15 @@ private:
     // psf pass's, or the host's uploaded once (D-L6b-11); false when the slot's buffer cannot hold it.
     bool devicePsfXfr(const aspdev::ExecSlot& slot) {
         if (psfXfrDevice_ || psfXfrUploaded_) return true;
-        if (!aspdev::psf_upload(slot, padNx_, padNy_, psfXfrPad_.data())) return false;
+        const Spectrum psfFT = psfPadded_ ? psfPadded_ : psfSpectra_.on_grid(padNx_, padNy_, nthreads());
+        if (!aspdev::psf_upload(slot, padNx_, padNy_, psfFT->data())) return false;
         psfXfrUploaded_ = true;
         return true;
     }
 
-    // The residual phase's write-back convolution on the device ("padded_convolve"), then the measure that the next
-    // peakResidualMasked takes; false: the host's paddedConvolve runs.
-    bool devicePaddedConvolve(const Box& box, int bx, int by, const std::vector<double>& acc) {
+    // The residual phase's write-back convolution of acc ([by][bx]) on the device ("padded_convolve"), then the
+    // measure that the next peakResidualMasked takes; false: the host's lines run.
+    bool devicePaddedConvolve(const Box& box, int bx, int by, const double* acc) {
         const double pixels = static_cast<double>(padNx_) * static_cast<double>(padNy_);
         if (!dev_ || !dev_->places(aspdev::Pass::kPaddedConvolve, pixels) ||
             !aspdev::pass_grid_supported(aspdev::Pass::kPaddedConvolve, nx_, ny_))
@@ -1378,7 +1264,7 @@ private:
         in.j0 = box.j0;
         in.bx = bx;
         in.by = by;
-        in.acc = acc.data();
+        in.acc = acc;
         if (!slot || !aspdev::padded_fit(*slot, in) || !deviceResident()) return false;
         if (!devicePsfXfr(*slot))
             throw aspdev::DeviceFailure("asp device: the PSF spectrum does not fit the slot that holds the write-back");
@@ -1392,26 +1278,26 @@ private:
     }
 
     // The objective's cutout spectra on the device (the "objective" pass's cache): the host's spectrum of each grid
-    // (CutoutSpectra::get, the fast's) uploaded once into the slot's cutouts buffer and kept while it fits (when the
-    // next one does not, the cache starts again from the buffer's head); 0 when it cannot hold the grid's.
+    // uploaded once into the slot's cutouts buffer and kept while it fits (when the next one does not, the cache starts
+    // again from the buffer's head); 0 when it cannot hold the grid's.
     struct CutoutEntry {
         int lx, ly;
         std::size_t offset;
     };
     std::vector<CutoutEntry> cutoutCache_;
     std::size_t cutoutEnd_ = 0;
-    cudadrv::CUdeviceptr deviceCutout(const aspdev::ExecSlot& slot, int lx, int ly, const void* host) {
+    cudadrv::CUdeviceptr deviceCutout(const aspdev::ExecSlot& slot, int lx, int ly) {
         const std::size_t bytes = 16 * (static_cast<std::size_t>(lx) / 2 + 1) * static_cast<std::size_t>(ly);
         const aspdev::Stage2Buffers& b = slot.buffers;
         for (const CutoutEntry& c : cutoutCache_)
             if (c.lx == lx && c.ly == ly) return b.cutouts + c.offset;
-        if (b.cutouts == 0 || bytes > b.cutoutsBytes || host == nullptr) return 0;
+        if (b.cutouts == 0 || bytes > b.cutoutsBytes) return 0;
         if (cutoutEnd_ + bytes > b.cutoutsBytes) {
             cutoutCache_.clear();
             cutoutEnd_ = 0;
         }
         const std::size_t at = cutoutEnd_;
-        aspdev::spectrum_upload(slot, b.cutouts + at, host, bytes);
+        aspdev::spectrum_upload(slot, b.cutouts + at, psfSpectra_.on_grid(lx, ly, nthreads())->data(), bytes);
         cutoutCache_.push_back(CutoutEntry{lx, ly, at});
         cutoutEnd_ += (bytes + 255) / 256 * 256;
         return b.cutouts + at;
@@ -1431,45 +1317,27 @@ private:
         return slot->buffers.cutouts != 0 && bytes <= slot->buffers.cutoutsBytes;
     }
 
-    // An objective evaluation's transforms on the device ("objective"), which deviceObjectiveTakes took: a pass that
-    // then cannot run throws DeviceFailure (the plane replays; a padded evaluation has no host psfXfrPad then, R3).
-    bool deviceObjective(const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
+    // An objective evaluation's transforms on the device ("objective"), which deviceObjectiveTakes took, their rows to
+    // `use`: a pass that then cannot run throws DeviceFailure (the plane replays).
+    void deviceObjective(const aspdev::ObjectiveGrid& g, const aspdev::UseRowPairs& use) {
         const double pixels = static_cast<double>(g.lx) * static_cast<double>(g.ly);
         const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kObjective, pixels);
         cudadrv::CUdeviceptr psf = 0;
         if (slot && aspdev::objective_fit(*slot, g.lx, g.ly, g.nr, g.nc)) {
-            if (!g.padded) psf = deviceCutout(*slot, g.lx, g.ly, g.psfFT);
+            if (!g.padded) psf = deviceCutout(*slot, g.lx, g.ly);
             else if (devicePsfXfr(*slot)) psf = slot->buffers.psfXfr;
         }
         if (psf == 0) throw aspdev::DeviceFailure("asp device: the objective did not run on the slot that took it");
-        const std::size_t n = static_cast<std::size_t>(g.nr) * static_cast<std::size_t>(g.nc);
-        CA.resize(n);
-        CD.resize(n);
-        aspdev::ObjectiveInputs in;
-        in.lx = g.lx;
-        in.ly = g.ly;
-        in.Gx = g.Gx;
-        in.Hx = g.Hx;
-        in.Gy = g.Gy;
-        in.Hy = g.Hy;
-        in.norm = g.norm;
-        in.dnorm = g.dnorm;
-        in.r0 = g.r0;
-        in.nr = g.nr;
-        in.c0 = g.c0;
-        in.nc = g.nc;
-        in.psf = psf;
-        if (!aspdev::objective_pass(dev_->exec_slot(), in, CA.data(), CD.data()))
+        if (!aspdev::objective_pass(dev_->exec_slot(), g, psf, use))
             throw aspdev::DeviceFailure("asp device: the objective did not run on the slot that holds it");
         dev_->pass_done(aspdev::Pass::kObjective, t0);
-        return true;
     }
 #endif
     AspResult timing_;
     std::vector<double> components_;
 
-    std::size_t nthreads() const { return fftThreads_.get(); }
+    int nthreads() const { return fftThreads_.get(); }
 
     double dirtyAt(int i, int j) const { return static_cast<double>(residual_[static_cast<std::size_t>(j) * nx_ + i]); }
     void dirtySet(int i, int j, double v) { residual_[static_cast<std::size_t>(j) * nx_ + i] = static_cast<T>(v); }
@@ -1480,245 +1348,142 @@ private:
         return s;
     }
 
+    const ScaleBits* scaleMaskRow(int j) const { return scaleMasks_.data() + static_cast<std::size_t>(j) * nx_; }
+
     double computeThreshold() const { return std::max(0.0 * maximumResidual_, threshold_); }
 
-    // -----------------------------------------------------------------------
-    // Convolution of an image with the initial scales s in [1, nInit), on the
-    // rows [rb[s], re[s]) of each, as aspfft::rfft2_half of the image followed
-    // by convolveInitScale (reference), bit for bit; use(s, j, row) gets each
-    // row. data(j) false marks a +0 row of the image, load(j, dst) writes the
-    // others. Scales are fused into one column pass when their rows fit the
-    // budget, else the spectrum is kept and each scale makes its own pass.
-    // -----------------------------------------------------------------------
-    template <typename Data, typename Load, typename Use>
-    void convolveScalesRows(int nInit, Data&& data, Load&& load, const std::vector<int>& rb,
-                            const std::vector<int>& re, Use&& use) {
-        const std::size_t hx = static_cast<std::size_t>(nx_) / 2 + 1;
-        const std::size_t ny = static_cast<std::size_t>(ny_);
-        const std::size_t nt = nthreads();
-        if (static_cast<int>(rowSpec_.size()) < nInit) rowSpec_.resize(static_cast<std::size_t>(nInit));
-        std::size_t totalRows = 0;
-        for (int s = 1; s < nInit; ++s) totalRows += static_cast<std::size_t>(std::max(0, re[s] - rb[s]));
-        if (totalRows == 0) return;
-        spec_.resize(hx * ny);
-        // x pass of the image rows
-        std::vector<int> rows;
-        rows.reserve(ny);
-        for (int j = 0; j < ny_; ++j)
-            if (data(j)) rows.push_back(j);
-        {
-            const std::vector<cpx>& z = aspfft2::zero_row(static_cast<std::size_t>(nx_));
-            for (int j = 0; j < ny_; ++j)
-                if (!data(j)) std::copy(z.begin(), z.end(), spec_.data() + static_cast<std::size_t>(j) * hx);
-        }
-        aspfft2::r2c_rows(static_cast<std::size_t>(nx_), rows.size(), nt,
-                          [&](std::size_t r, double* dst) { load(rows[r], dst); },
-                          [&](std::size_t r) { return spec_.data() + static_cast<std::size_t>(rows[r]) * hx; });
-        auto plan = pd::get_plan<pd::pocketfft_c<double>>(ny);
-        const bool fused = totalRows * hx * sizeof(cpx) <= (std::size_t(96) << 20);
-        auto productInverse = [&](int s, std::size_t k0, std::size_t nl, const cv* F, cv* P) {
-            const cv xs = aspfft2::vlanes(initScaleXfrX_[static_cast<std::size_t>(s)].data(), k0, nl);
-            const std::vector<cd>& Y = initScaleXfrY_[static_cast<std::size_t>(s)];
-            for (std::size_t ky = 0; ky < ny; ++ky)
-                P[ky] = aspfft2::vmul(F[ky], aspfft2::vmul(xs, aspfft2::vbroadcast(Y[ky])));
-            plan->exec(P, 1.0, false);
-            aspfft2::scatter(P, static_cast<std::size_t>(rb[s]), static_cast<std::size_t>(re[s]),
-                             rowSpec_[static_cast<std::size_t>(s)].data(), hx, k0, nl);
-        };
-        std::vector<int> scales;
-        for (int s = 1; s < nInit; ++s)
-            if (re[s] > rb[s]) {
-                scales.push_back(s);
-                rowSpec_[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(re[s] - rb[s]) * hx);
-            }
-        const double fct = 1.0 / (static_cast<double>(nx_) * static_cast<double>(ny_));
-        auto rowPass = [&](const std::vector<int>& which) {
-            std::vector<std::size_t> start(which.size() + 1, 0);
-            for (std::size_t q = 0; q < which.size(); ++q)
-                start[q + 1] = start[q] + static_cast<std::size_t>(re[which[q]] - rb[which[q]]);
-            auto locate = [&](std::size_t r, int& s, int& j) {
-                std::size_t q = 0;
-                while (r >= start[q + 1]) ++q;
-                s = which[q];
-                j = rb[s] + static_cast<int>(r - start[q]);
-            };
-            aspfft2::c2r_rows(
-                static_cast<std::size_t>(nx_), start.back(), fct, nt,
-                [&](std::size_t r) {
-                    int s, j;
-                    locate(r, s, j);
-                    return rowSpec_[static_cast<std::size_t>(s)].data() + static_cast<std::size_t>(j - rb[s]) * hx;
-                },
-                [&](std::size_t r, const double* row) {
-                    int s, j;
-                    locate(r, s, j);
-                    use(s, j, row);
-                });
-        };
-        if (fused) {
-            aspfft2::column_blocks(hx, ny, 2, nt, [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                cv* F = bufs[0].data();
-                cv* P = bufs[1].data();
-                aspfft2::gather(spec_.data(), hx, k0, nl, 0, ny, F);
-                plan->exec(F, 1.0, true);
-                for (int s : scales) productInverse(s, k0, nl, F, P);
-            });
-            rowPass(scales);
+    // Before a write to the residual or the model: at the plane's first, the copy from which clean_plane can run it
+    // again (asp=gpu: PlaneDevice's; asp=fast: lane U1's).
+    void beforeWrite() {
+#if ASP_DEVICE
+        if (dev_) dev_->before_write(nthreads());
+#else
+        if (snapshot_ == nullptr || snapshot_->taken()) return;
+        if (!(call_ && call_->force.snapshot_fails) && snapshot_->take(nthreads())) {
+            count(&CertifiedStats::snapshots);
         } else {
-            aspfft2::column_blocks(hx, ny, 1, nt, [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                cv* F = bufs[0].data();
-                aspfft2::gather(spec_.data(), hx, k0, nl, 0, ny, F);
-                plan->exec(F, 1.0, true);
-                aspfft2::scatter(F, 0, ny, spec_.data(), hx, k0, nl);
+            certified_ = false;
+            snapshot_ = nullptr;
+        }
+#endif
+    }
+
+    // -----------------------------------------------------------------------
+    // The convolutions, on work_: the same transforms, products and factors as
+    // the reference's, line by line.
+    // -----------------------------------------------------------------------
+
+    // The circular convolutions of the image whose rows load(j, row) writes with the initial scales of which
+    // `wanted` has rows: rows(s, spectra) gets the transforms of these rows of each, one scale after the other, for
+    // irfft_rows() with imageFactor(). The half spectrum of the image is the first half of work_. One pass over its
+    // columns makes the products and the transforms of as many scales as have place for their rows in the second
+    // half.
+    struct Rows {
+        int first = 0, count = 0;
+    };
+    template <typename Load, typename Use>
+    void convolveInitScales(Load load, const std::vector<Rows>& wanted, Use rows) {
+        std::vector<int> scales;
+        for (int s = 0; s < static_cast<int>(wanted.size()); ++s)
+            if (wanted[s].count > 0) scales.push_back(s);
+        if (scales.empty()) return;
+        const int hx = nx_ / 2 + 1;
+        work_.resize(2 * static_cast<std::size_t>(hx) * ny_);
+        cd* const spec = work_.data();
+        cd* const products = spec + static_cast<std::size_t>(hx) * ny_;
+        astroviper::fft::rfft_rows(nx_, ny_, spec, nthreads(), load);
+        for (std::size_t begin = 0, end = 0; begin < scales.size(); begin = end) {
+            for (int count = 0; end < scales.size() && count + wanted[scales[end]].count <= ny_; ++end)
+                count += wanted[scales[end]].count;
+            lanes::column_pass(hx, ny_, 2, nthreads(), [&](int k0, int count, lanes::Lanes* buffers, const auto& plan) {
+                lanes::Lanes *column = buffers, *product = buffers + ny_;
+                lanes::load_column(spec + k0, hx, ny_, count, column);
+                if (begin == 0) {  // the first pass transforms the columns, and keeps them if there are more
+                    plan.exec(column, 1.0, true);
+                    if (end < scales.size()) lanes::store_column(column, ny_, count, spec + k0, hx);
+                }
+                cd* to = products + k0;
+                for (std::size_t q = begin; q < end; ++q) {
+                    const lanes::Lanes x = lanes::load(initScaleXfrX_[scales[q]].data() + k0, count);
+                    const cd* y = initScaleXfrY_[scales[q]].data();
+                    for (int ky = 0; ky < ny_; ++ky) product[ky] = column[ky] * (x * lanes::broadcast(y[ky]));
+                    plan.exec(product, 1.0, false);
+                    const Rows& kept = wanted[scales[q]];
+                    lanes::store_column(product + kept.first, kept.count, count, to, hx);
+                    to += static_cast<std::size_t>(hx) * kept.count;
+                }
             });
-            for (int s : scales) {
-                aspfft2::column_blocks(hx, ny, 2, nt, [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                    cv* F = bufs[0].data();
-                    cv* P = bufs[1].data();
-                    aspfft2::gather(spec_.data(), hx, k0, nl, 0, ny, F);
-                    productInverse(s, k0, nl, F, P);
-                });
-                rowPass(std::vector<int>{s});
+            const cd* from = products;
+            for (std::size_t q = begin; q < end; ++q) {
+                rows(scales[q], from);
+                from += static_cast<std::size_t>(hx) * wanted[scales[q]].count;
             }
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Exact linear convolution of `count` box images (bx x by, row-major) with
-    // the PSF cutout spectrum psfFT on the lx x ly grid, evaluated on the box:
-    // boxConvolve (reference) with adjoint false, for several inputs at once.
-    // -----------------------------------------------------------------------
-    void boxConvolve(const cpx* psfFT, int bx, int by, int lx, int ly, const double* const* in, double* const* out,
-                     int count) {
-#if ASP_DEVICE
-        if (deviceBoxConvolve(psfFT, bx, by, lx, ly, in, out, count)) return;  // asp=gpu's "residual_phase" pass
-#endif
-        const std::size_t hx = static_cast<std::size_t>(lx) / 2 + 1;
-        const std::size_t nrows = static_cast<std::size_t>(count) * by;
-        const std::size_t nt = nthreads();
-        boxSpec_.resize(nrows * hx);
-        boxRows_.resize(nrows * hx);
-        aspfft2::r2c_rows(
-            static_cast<std::size_t>(lx), nrows, nt,
-            [&](std::size_t r, double* dst) {
-                const std::size_t m = r / by, j = r % by;
-                const double* src = in[m] + j * bx;
-                std::copy(src, src + bx, dst);
-                std::fill(dst + bx, dst + lx, 0.0);
-            },
-            [&](std::size_t r) { return boxSpec_.data() + r * hx; });
-        const std::vector<cpx>& z = aspfft2::zero_row(static_cast<std::size_t>(lx));
-        auto plan = pd::get_plan<pd::pocketfft_c<double>>(static_cast<std::size_t>(ly));
-        aspfft2::column_blocks(hx, static_cast<std::size_t>(ly), 2, nt,
-                               [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                                   cv* F = bufs[0].data();
-                                   cv* Pp = bufs[1].data();
-                                   aspfft2::gather(psfFT, hx, k0, nl, 0, static_cast<std::size_t>(ly), Pp);
-                                   for (int m = 0; m < count; ++m) {
-                                       aspfft2::gather(boxSpec_.data() + static_cast<std::size_t>(m) * by * hx, hx, k0,
-                                                       nl, 0, static_cast<std::size_t>(by), F);
-                                       aspfft2::gather_zero(z, k0, nl, static_cast<std::size_t>(by),
-                                                            static_cast<std::size_t>(ly), F);
-                                       plan->exec(F, 1.0, true);
-                                       for (int ky = 0; ky < ly; ++ky) F[ky] = aspfft2::vmul(F[ky], Pp[ky]);
-                                       plan->exec(F, 1.0, false);
-                                       aspfft2::scatter(F, 0, static_cast<std::size_t>(by),
-                                                        boxRows_.data() + static_cast<std::size_t>(m) * by * hx, hx,
-                                                        k0, nl);
-                                   }
-                               });
-        const double fct = 1.0 / (static_cast<double>(lx) * static_cast<double>(ly));
-        aspfft2::c2r_rows(
-            static_cast<std::size_t>(lx), nrows, fct, nt, [&](std::size_t r) { return boxRows_.data() + r * hx; },
-            [&](std::size_t r, const double* row) {
-                const std::size_t m = r / by, j = r % by;
-                std::copy(row, row + bx, out[m] + j * bx);
-            });
+    double imageFactor() const { return 1.0 / (static_cast<double>(nx_) * static_cast<double>(ny_)); }
+    // Row j of the residual in double precision, for convolveInitScales().
+    auto residualRows() const {
+        return [this](int j, double* row) {
+            const T* drow = residual_ + static_cast<std::size_t>(j) * nx_;
+            for (int i = 0; i < nx_; ++i) row[i] = static_cast<double>(drow[i]);
+        };
     }
 
-    // -----------------------------------------------------------------------
-    // Convolution of an image held on rows [j0, j0 + nrows) of the padded grid
-    // (data at columns [i0, i0 + ncols), +0 elsewhere) with the PSF on the
-    // padded grid, as rfft2_half + product with psfXfrPad_ + irfft2_half
-    // (reference); use(j, row) gets the rows j < ny of the result.
-    // -----------------------------------------------------------------------
-    template <typename Load, typename Use>
-    void paddedConvolve(int j0, int nrows, Load&& load, Use&& use) {
+    // The column passes of a convolution with the PSF on an lx x ly grid, in place on work_ ([kept][lx / 2 + 1]):
+    // it holds the row transforms of the grid rows [first, first + rows), all others are rows of zeros, and gets
+    // those of rows [0, kept) of the convolution.
+    void convolveColumns(const cd* psfFT, int lx, int ly, int first, int rows, int kept) {
+        const int hx = lx / 2 + 1;
+        const std::vector<cd> zeroRow = rfft1d_half(std::vector<double>(static_cast<std::size_t>(lx), 0.0), 1);
+        const cd* firstRow = work_.data() + first * static_cast<std::size_t>(hx);
+        lanes::column_pass(hx, ly, 1, nthreads(), [&](int k0, int count, lanes::Lanes* column, const auto& plan) {
+            std::fill_n(column, ly, lanes::load(zeroRow.data() + k0, count));
+            lanes::load_column(firstRow + k0, hx, rows, count, column + first);
+            plan.exec(column, 1.0, true);
+            const cd* psfColumn = psfFT + k0;
+            for (int ky = 0; ky < ly; ++ky, psfColumn += hx) column[ky] = column[ky] * lanes::load(psfColumn, count);
+            plan.exec(column, 1.0, false);
+            lanes::store_column(column, kept, count, work_.data() + k0, hx);
+        });
+    }
+
+    // Rows [0, rows) of an inverse transform on an lx x ly grid from their transforms in work_: each goes to
+    // make(j, row), on the thread that made it, and then to sum(j, row), one row at a time in the order of j.
+    template <typename Make>
+    void inverseRows(int lx, int ly, int rows, Make make) {
+        astroviper::fft::irfft_rows(work_.data(), lx, rows, 1.0 / (static_cast<double>(lx) * static_cast<double>(ly)),
+                                    nthreads(), make);
+    }
+    template <typename Make, typename Sum>
+    void inverseRows(int lx, int ly, int rows, Make make, Sum sum) {
+        astroviper::fft::irfft_rows_in_order(work_.data(), lx, rows,
+                                             1.0 / (static_cast<double>(lx) * static_cast<double>(ly)), nthreads(),
+                                             make, sum);
+    }
+
+    // The PSF's half spectrum on the padded grid of the residual updates, held until the next phase of
+    // residual-shaped components or the end.
+    const cd* psfOnPaddedGrid() {
 #if ASP_DEVICE
-        ensureHostPsfXfrPad();  // a host consumer of psfXfrPad_
-        hostWrites(true, false);  // use() writes the residual on the host (the write-back's host path, R1)
+        if (!psfPadded_ && psfXfrDevice_) downloadPsfXfr();  // asp=gpu's "psf" pass made it
 #endif
-        const std::size_t hx = static_cast<std::size_t>(padNx_) / 2 + 1;
-        const std::size_t nt = nthreads();
-        Buf<cpx>& S = spec_;
-        S.resize(static_cast<std::size_t>(nrows) * hx);
-        aspfft2::r2c_rows(static_cast<std::size_t>(padNx_), static_cast<std::size_t>(nrows), nt,
-                          [&](std::size_t r, double* dst) { load(j0 + static_cast<int>(r), dst); },
-                          [&](std::size_t r) { return S.data() + r * hx; });
-        const std::vector<cpx>& z = aspfft2::zero_row(static_cast<std::size_t>(padNx_));
-        padSpec_.resize(static_cast<std::size_t>(ny_) * hx);
-        auto plan = pd::get_plan<pd::pocketfft_c<double>>(static_cast<std::size_t>(padNy_));
-        aspfft2::column_blocks(hx, static_cast<std::size_t>(padNy_), 1, nt,
-                               [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                                   cv* F = bufs[0].data();
-                                   aspfft2::gather_zero(z, k0, nl, 0, static_cast<std::size_t>(j0), F);
-                                   aspfft2::gather_from(S.data(), hx, 0, k0, nl, static_cast<std::size_t>(j0),
-                                                        static_cast<std::size_t>(j0 + nrows), F);
-                                   aspfft2::gather_zero(z, k0, nl, static_cast<std::size_t>(j0 + nrows),
-                                                        static_cast<std::size_t>(padNy_), F);
-                                   plan->exec(F, 1.0, true);
-                                   for (int ky = 0; ky < padNy_; ++ky)
-                                       F[ky] = aspfft2::vmul(F[ky], aspfft2::vlanes(psfXfrPad_.data() +
-                                                                                        static_cast<std::size_t>(ky) * hx,
-                                                                                    k0, nl));
-                                   plan->exec(F, 1.0, false);
-                                   aspfft2::scatter(F, 0, static_cast<std::size_t>(ny_), padSpec_.data(), hx, k0, nl);
-                               });
-        const double fct = 1.0 / (static_cast<double>(padNx_) * static_cast<double>(padNy_));
-        aspfft2::c2r_rows(static_cast<std::size_t>(padNx_), static_cast<std::size_t>(ny_), fct, nt,
-                          [&](std::size_t r) { return padSpec_.data() + r * hx; },
-                          [&](std::size_t r, const double* row) { use(static_cast<int>(r), row); });
+        if (!psfPadded_) psfPadded_ = psfSpectra_.on_grid(padNx_, padNy_, nthreads());
+        return psfPadded_->data();
     }
 
     // -----------------------------------------------------------------------
     // One-time setup (reference setup()).
     // -----------------------------------------------------------------------
     void setup() {
-        psfd_.resize(static_cast<std::size_t>(nx_) * ny_);
-        parallel_for(threads_for(nthreads(), double(psfd_.size()), 4 * kElemGrain), static_cast<std::size_t>(ny_),
-                     [&](std::size_t b, std::size_t e) {
-                         for (std::size_t k = b * nx_; k < e * nx_; ++k) psfd_[k] = static_cast<double>(psf_[k]);
-                     });
-        padNx_ = good_fft_size((3 * nx_ + 1) / 2);
-        padNy_ = good_fft_size((3 * ny_ + 1) / 2);
+        padNx_ = PsfSpectra<T>::padded(nx_);
+        padNy_ = PsfSpectra<T>::padded(ny_);
 #if ASP_DEVICE
-        if (!devicePsfXfrPad())  // asp=gpu's "psf" pass (DESIGN §6.2): psfXfrPad_ on the device, else the host's below
+        devicePsfXfrPad();  // asp=gpu's "psf" pass (DESIGN §6.2): the PSF's padded spectrum on the device
 #endif
-        {
-            // PSF centre (nx/2, ny/2) at the origin of the padded grid: grid row
-            // pj = (j - ny/2) mod padNy holds PSF row j.
-            std::vector<int> srcRow(static_cast<std::size_t>(padNy_), -1);
-            for (int j = 0; j < ny_; ++j) srcRow[static_cast<std::size_t>(((j - ny_ / 2) % padNy_ + padNy_) % padNy_)] = j;
-            const std::size_t hxp = static_cast<std::size_t>(padNx_) / 2 + 1;
-            psfXfrPad_.resize(hxp * padNy_);
-            forward2d(padNx_, padNy_, nthreads(), [&](int r) { return srcRow[static_cast<std::size_t>(r)] >= 0; },
-                      [&](int r, double* dst) {
-                          std::fill_n(dst, padNx_, 0.0);
-                          const double* prow = psfd_.data() + static_cast<std::size_t>(srcRow[static_cast<std::size_t>(r)]) * nx_;
-                          for (int i = 0; i < nx_; ++i) dst[((i - nx_ / 2) % padNx_ + padNx_) % padNx_] = prow[i];
-                      },
-                      psfXfrPad_.data());
-        }
-        psfCutouts_.psf = psfd_.data();
-        psfCutouts_.nx = nx_;
-        psfCutouts_.ny = ny_;
-        psfCutouts_.threads = &fftThreads_;
-        psfCutouts_.cache.clear();
-
         // An empty plane has no PSF to measure (the reference reads past the
         // end of it, and crashes): it takes the floor width.
         if (psfWidthInput_ > 0.0) psfWidth_ = psfWidthInput_;
-        else psfWidth_ = psfd_.empty() ? 1.0 : psf_gaussian_width(psfd_.data(), nx_, ny_);
+        else psfWidth_ = nx_ < 1 || ny_ < 1 ? 1.0 : psf_gaussian_width(psf_, nx_, ny_);
         if (psfWidth_ < 1.0) psfWidth_ = 1.0;
 
         setInitScaleXfrs();
@@ -1730,6 +1495,20 @@ private:
         defineAspScales(scaleSizes);
     }
 
+    // The pixels k of row j that estimateScaleNoise samples at scale s: every stride-th pixel of the image, outside
+    // the mask and a border of three scale sizes (the search convolutions are circular). A scale can be wider than
+    // any int (a PSF much wider than the image): then no pixel is inside the border.
+    template <typename F>
+    void noisePixels(int s, int j, F f) const {
+        const double width = 3.0 * initScaleSizes_[s];
+        const int border = width < nx_ + ny_ ? static_cast<int>(width) + 1 : nx_ + ny_;
+        if (j < border || j >= ny_ - border || nx_ - border <= border) return;
+        const std::size_t stride = std::max<std::size_t>(1, static_cast<std::size_t>(nx_) * ny_ / 400000);
+        const std::size_t begin = static_cast<std::size_t>(j) * nx_;
+        for (std::size_t k = (begin + border + stride - 1) / stride * stride; k < begin + nx_ - border; k += stride)
+            if (!(mask_.at(k) > 1e-6)) f(k);
+    }
+
     // Robust noise of the residual and of its convolution with each initial
     // scale (reference estimateScaleNoise): the same samples in the same order.
     void estimateScaleNoise() {
@@ -1738,105 +1517,104 @@ private:
 #endif
         const int ns = static_cast<int>(initScaleSizes_.size());
         noiseScale_.assign(ns, std::numeric_limits<double>::infinity());
-        const std::size_t n_all = static_cast<std::size_t>(nx_) * ny_;
-        const std::size_t stride = std::max<std::size_t>(1, n_all / 400000);
-        if (!noiseIdxReady_) {
-            // The pixels sampled at each scale (they depend on the mask only).
-            noiseIdx_.assign(ns, {});
-            noiseRowStart_.assign(ns, std::vector<std::size_t>(static_cast<std::size_t>(ny_) + 1, 0));
-            for (int s = 0; s < ns; ++s) {
-                // The reference's border, also for a scale beyond the range
-                // of int (then every pixel is skipped).
-                const int border = wrapped(static_cast<long long>(compiled_int(3.0 * initScaleSizes_[s])) + 1);
-                const int xEnd = wrapped(static_cast<long long>(nx_) - border);
-                const int yEnd = wrapped(static_cast<long long>(ny_) - border);
-                std::vector<std::size_t>& idx = noiseIdx_[s];
-                std::vector<std::size_t>& rs = noiseRowStart_[s];
-                for (std::size_t k = 0; k < n_all; k += stride) {
-                    const int i = static_cast<int>(k % nx_), j = static_cast<int>(k / nx_);
-                    if (i < border || j < border || i >= xEnd || j >= yEnd) continue;
-                    if (maskMat_(i, j) > 1e-6) continue;
-                    idx.push_back(k);
-                    rs[static_cast<std::size_t>(j) + 1] += 1;
-                }
-                for (int j = 0; j < ny_; ++j) rs[static_cast<std::size_t>(j) + 1] += rs[static_cast<std::size_t>(j)];
+        // The samples of each scale and their rows: a scale with fewer than 100 has no noise.
+        std::vector<std::size_t> samples(ns, 0);
+        std::vector<int> rb(ns, 0), re(ns, 0);
+        for (int s = 0; s < ns; ++s) {
+            for (int j = 0; j < ny_; ++j) {
+                const std::size_t before = samples[s];
+                noisePixels(s, j, [&](std::size_t) { ++samples[s]; });
+                if (samples[s] == before) continue;
+                if (before == 0) rb[s] = j;
+                re[s] = j + 1;
             }
-            noiseIdxReady_ = true;
+            if (samples[s] < 100) rb[s] = re[s] = 0;
         }
-        std::vector<std::vector<double>> vals(static_cast<std::size_t>(ns));
-        for (int s = 0; s < ns; ++s) vals[s].resize(noiseIdx_[s].size());
-        // scale 0: the residual itself
-        for (std::size_t m = 0; m < noiseIdx_[0].size(); ++m) vals[0][m] = static_cast<double>(residual_[noiseIdx_[0][m]]);
-        if (ns > 1) {
-            std::vector<int> rb(ns, 0), re(ns, 0);
-            for (int s = 1; s < ns; ++s) {
-                if (noiseIdx_[s].size() < 100) continue;  // no noise from this scale: skip its transform
-                rb[s] = static_cast<int>(noiseIdx_[s].front() / nx_);
-                re[s] = static_cast<int>(noiseIdx_[s].back() / nx_) + 1;
+        // The noise of scale s from its samples, of which each row gives its own.
+        std::vector<double> vals;
+        auto sampleRow = [&](int s, int j, const auto* row) {
+            noisePixels(s, j, [&](std::size_t k) {
+                vals.push_back(static_cast<double>(row[k - static_cast<std::size_t>(j) * nx_]));
+            });
+        };
+        auto measure = [&](int s) {
+#if ASP_DEVICE
+            if (probe_) probe_->noiseSamples[s] = vals;  // the setup probe (tests): the samples before their medians
+#endif
+            auto mid = vals.begin() + static_cast<std::ptrdiff_t>(vals.size() / 2);
+            std::nth_element(vals.begin(), mid, vals.end());
+            const double med = *mid;
+            for (double& v : vals) v = std::fabs(v - med);
+            std::nth_element(vals.begin(), mid, vals.end());
+            noiseScale_[s] = 1.4826 * (*mid);
+        };
+#if ASP_DEVICE
+        std::vector<std::vector<double>> deviceVals;  // the scales s >= 1 from asp=gpu's "noise" pass (DESIGN §6.2)
+        const bool onDevice = deviceNoise(deviceVals, samples, rb, re);
+        if (probe_) probe_->noiseSamples.assign(static_cast<std::size_t>(ns), {});
+        for (int s = 1; s < ns && onDevice; ++s) {
+            if (re[s] == 0) continue;
+            vals = std::move(deviceVals[s]);
+            measure(s);
+            rb[s] = re[s] = 0;
+        }
+#endif
+        std::vector<Rows> wanted(static_cast<std::size_t>(ns));
+        for (int s = 0; s < ns; ++s) {
+            if (re[s] == 0) continue;
+            if (s > 0) {
+                wanted[s] = {rb[s], re[s] - rb[s]};
+                continue;
             }
-#if ASP_DEVICE
-            if (!deviceNoise(vals, rb, re))  // asp=gpu's "noise" pass (DESIGN §6.2), else the host's convolution
-#endif
-            convolveScalesRows(
-                ns, [](int) { return true; },
-                [&](int j, double* dst) {
-                    const T* src = residual_ + static_cast<std::size_t>(j) * nx_;
-                    for (int i = 0; i < nx_; ++i) dst[i] = static_cast<double>(src[i]);
-                },
-                rb, re,
-                [&](int s, int j, const double* row) {
-                    const std::vector<std::size_t>& idx = noiseIdx_[s];
-                    const std::vector<std::size_t>& rs = noiseRowStart_[s];
-                    const std::size_t base = static_cast<std::size_t>(j) * nx_;
-                    for (std::size_t m = rs[static_cast<std::size_t>(j)]; m < rs[static_cast<std::size_t>(j) + 1]; ++m)
-                        vals[s][m] = row[idx[m] - base];
-                });
+            vals.clear();
+            vals.reserve(samples[s]);
+            for (int j = rb[s]; j < re[s]; ++j) sampleRow(s, j, residual_ + static_cast<std::size_t>(j) * nx_);
+            measure(s);
         }
-#if ASP_DEVICE
-        if (probe_) probe_->noiseSamples = vals;  // the setup probe (tests): the samples before their medians
-#endif
-        parallel_for(std::min<std::size_t>(nthreads(), static_cast<std::size_t>(ns)), static_cast<std::size_t>(ns),
-                     [&](std::size_t b, std::size_t e) {
-                         for (std::size_t s = b; s < e; ++s) {
-                             std::vector<double>& v = vals[s];
-                             if (v.size() < 100) continue;
-                             auto mid = v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2);
-                             std::nth_element(v.begin(), mid, v.end());
-                             const double med = *mid;
-                             for (double& x : v) x = std::fabs(x - med);
-                             std::nth_element(v.begin(), mid, v.end());
-                             noiseScale_[s] = 1.4826 * (*mid);
-                         }
-                     });
+        convolveInitScales(residualRows(), wanted, [&](int s, const cd* spec) {
+            vals.clear();
+            vals.reserve(samples[s]);
+            astroviper::fft::irfft_rows_in_order(spec, nx_, re[s] - rb[s], imageFactor(), nthreads(),
+                                                 [&](int r, const double* row) { sampleRow(s, rb[s] + r, row); });
+            measure(s);
+        });
     }
 
     // The residual-shaped component phase (reference residualComponentPhase).
     int residualComponentPhase() {
 #if ASP_DEVICE
-        ensureHost();          // it reads the residual's box on the host
-        boxPsfReady_ = false;  // a new cutout spectrum for the device's box convolutions
+        ensureHost();  // it reads the residual's box on the host
 #endif
         auto clock = std::chrono::steady_clock::now();
         const Box& box = initScaleMaskBoxes_[0];
         if (box.i1 < box.i0) return deconvolvers::STOP_NONE;
         const int bx = box.i1 - box.i0 + 1, by = box.j1 - box.j0 + 1;
         const int lx = good_fft_size(2 * bx - 1), ly = good_fft_size(2 * by - 1);
-        Buf<cpx> psfFTcopy(static_cast<std::size_t>(lx / 2 + 1) * ly);  // a copy: the cache may evict it
-        {
-            const cpx* p = psfCutouts_.get(lx, ly);
-            std::copy(p, p + psfFTcopy.size(), psfFTcopy.data());
-        }
-        const cpx* psfFT = psfFTcopy.data();
         const std::size_t nb = static_cast<std::size_t>(bx) * by;
-        const std::size_t nt = nthreads();
-        const std::size_t ntElem = threads_for(nt, double(nb), kElemGrain);
-        std::vector<double> R(nb), inMask(nb), acc(nb, 0.0), C(nb), dCdT(nb), dCde(nb), CP(nb), r(nb);
-        for (int j = 0; j < by; ++j)
-            for (int i = 0; i < bx; ++i) {
-                const std::size_t k = static_cast<std::size_t>(j) * bx + i;
-                R[k] = dirtyAt(box.i0 + i, box.j0 + j);
-                inMask[k] = initScaleMasks_[0](box.i0 + i, box.j0 + j) != 0.0 ? 1.0 : 0.0;
-            }
+        const int rowThreads = threads_for(nthreads(), double(nb), kElemGrain);
+        // The arrays of this phase are the largest of a model update whose mask is wide, so what the searches keep
+        // is given back first.
+        work_.release();
+        psfPadded_.reset();
+        psfSpectra_.release();
+        Spectrum psfFT;  // of the PSF on the grid of the box
+#if ASP_DEVICE
+        const bool onDevice = deviceBoxPhase(bx, by, lx, ly);  // the device then has it alone
+        if (!onDevice)
+#endif
+            psfFT = psfSpectra_.on_grid(lx, ly, nthreads());
+        Buf<double> R(nb), acc(nb), CP(nb), J1(nb);  // residual, components, C (*) psf, d(residual)/dfrac
+        auto rowOf = [&](Buf<double>& a, int j) { return a.data() + static_cast<std::size_t>(j) * bx; };
+        auto bitsOf = [&](int j) { return scaleMaskRow(box.j0 + j) + box.i0; };
+        auto eachRow = [&](auto f) {
+            parallel_for(rowThreads, static_cast<std::size_t>(by), [&](std::size_t b, std::size_t e) {
+                for (std::size_t j = b; j < e; ++j) f(static_cast<int>(j));
+            });
+        };
+        eachRow([&](int j) {
+            std::fill_n(rowOf(acc, j), bx, 0.0);
+            for (int i = 0; i < bx; ++i) rowOf(R, j)[i] = dirtyAt(box.i0 + i, box.j0 + j);
+        });
         double floor = (!noiseScale_.empty() && std::isfinite(noiseScale_[0]))
                            ? options_.asp_residual_component_noise_floor * noiseScale_[0] : 0.0;
         if (options_.asp_residual_component_floor_at_threshold) floor = std::max(floor, threshold_);
@@ -1845,14 +1623,12 @@ private:
         const double elo = options_.asp_residual_component_min_epsilon_fraction;
         const double ehi = options_.asp_residual_component_max_epsilon_fraction;
         const double llo = std::log(elo), lhi = std::log(ehi);
-        std::vector<double> J1(nb), J2(nb);
         double frac = std::min(std::max(0.7, flo), fhi);
         double logEps = std::min(std::max(std::log(1.0), llo), lhi);
         int status = deconvolvers::STOP_NONE;
-        // The point (frac, log eps_frac) whose C, CP, r and f the buffers hold. The reference evaluates the
-        // misfit again at the point of a trial it has just accepted (to get the Jacobian there) and once more
-        // for the final component: the same inputs, so the same bits. Here those repeats take C (*) psf, r
-        // and f from the buffers; only the Jacobian columns are transformed.
+        // The point (frac, log eps_frac) whose misfit is memoF and whose C (*) psf CP holds. The reference
+        // evaluates the misfit again at the point of a trial it has just accepted (to get the Jacobian there) and
+        // the convolution once more for the final component: the same inputs, so the same bits.
         bool memoValid = false;
         double memoFr = 0.0, memoLe = 0.0, memoF = 0.0;
         auto samePoint = [&](double fr, double le) {
@@ -1862,11 +1638,15 @@ private:
             memoValid = false;  // R changes with every component
             double A = 0.0, peak = 0.0, sumSquares = 0.0;
             std::size_t kPeak = 0;
-            for (std::size_t k = 0; k < nb; ++k) {
-                if (inMask[k] == 0.0) continue;
-                sumSquares += R[k] * R[k];
-                const double v = options_.asp_residual_component_positive_only ? R[k] : std::fabs(R[k]);
-                if (v > A) { A = v; peak = R[k]; kPeak = k; }
+            for (int j = 0; j < by; ++j) {
+                const double* Rrow = rowOf(R, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    if (weight(bits[i], 0) == 0.0) continue;
+                    sumSquares += Rrow[i] * Rrow[i];
+                    const double v = options_.asp_residual_component_positive_only ? Rrow[i] : std::fabs(Rrow[i]);
+                    if (v > A) { A = v; peak = Rrow[i]; kPeak = static_cast<std::size_t>(j) * bx + i; }
+                }
             }
             if (A <= options_.asp_residual_component_switch_factor * threshold_) break;
             if (stopTest_.check_divergence(A, sumSquares, divergence_) != deconvolvers::STOP_NONE) {
@@ -1874,81 +1654,88 @@ private:
                 break;
             }
             const double s = peak > 0 ? 1.0 : -1.0;
-            auto component = [&](double fr, double epsf, bool derivatives, bool& floorActive) {
-                const double T0 = fr * A;
-                floorActive = floor > T0;
-                const double level = std::max(T0, floor), eps = epsf * A;
-                parallel_for(ntElem, nb, [&](std::size_t b, std::size_t e) {
-                    for (std::size_t k = b; k < e; ++k) {
-                        const double sR = s * R[k];
-                        if (inMask[k] == 0.0 || sR < level) {
-                            C[k] = 0.0;
-                            if (derivatives) { dCdT[k] = 0.0; dCde[k] = 0.0; }
-                            continue;
-                        }
-                        const double u = (sR - level) / eps;
-                        const double th = std::tanh(u);
-                        C[k] = R[k] * th;
-                        if (derivatives) {
-                            const double sech2 = 1.0 - th * th;
-                            dCdT[k] = -R[k] * sech2 / eps;
-                            dCde[k] = -R[k] * sech2 * u / eps;
-                        }
+            // Row j of the component C of (frac, eps_frac), or of its derivative by the level T or by the width eps.
+            enum Part { VALUE, BY_LEVEL, BY_WIDTH };
+            auto component = [&](double fr, double epsf, Part part, int j, double* out) {
+                const double level = std::max(fr * A, floor), eps = epsf * A;
+                const double* Rrow = rowOf(R, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    const double sR = s * Rrow[i];
+                    if (weight(bits[i], 0) == 0.0 || sR < level) {
+                        out[i] = 0.0;
+                        continue;
                     }
-                });
+                    const double u = (sR - level) / eps;
+                    const double th = std::tanh(u);
+                    const double sech2 = 1.0 - th * th;
+                    out[i] = part == VALUE ? Rrow[i] * th : part == BY_LEVEL ? -Rrow[i] * sech2 / eps : -Rrow[i] * sech2 * u / eps;
+                }
             };
+            // The rows of (component (*) psf) on the box, for make(j, row) and sum(j, row) of inverseRows().
+            auto convolve = [&](double fr, double epsf, Part part, auto... use) {
+                auto load = [&](int j, double* row) { component(fr, epsf, part, j, row); };
+#if ASP_DEVICE
+                if (onDevice) {
+                    deviceBoxConvolve(bx, by, lx, ly, load, use...);
+                    return;
+                }
+#endif
+                work_.resize(static_cast<std::size_t>(lx / 2 + 1) * by);
+                astroviper::fft::rfft_rows(lx, by, work_.data(), nthreads(), [&](int j, double* row) {
+                    load(j, row);
+                    std::fill(row + bx, row + lx, 0.0);
+                });
+                convolveColumns(psfFT->data(), lx, ly, 0, by, by);
+                inverseRows(lx, ly, by, use...);
+            };
+            auto storeCP = [&](int j, const double* conv) { std::copy_n(conv, bx, rowOf(CP, j)); };
+            // misfit f = sum_mask r^2, r = R - C (*) psf on the mask, at (fr, le); with
+            // jacobian also the normal equations of r and its derivatives
+            // J1 = dr/dfrac and J2 = dr/dlog eps_frac.
+            double a11 = 0, a12 = 0, a22 = 0, g1 = 0, g2 = 0;
             auto misfit = [&](double fr, double le, bool jacobian) {
-                bool floorActive = false;
                 const double epsf = std::exp(le);
-                double f = 0.0;
-                if (jacobian && samePoint(fr, le)) {
-                    // C (made again, the same bits), CP, r and f are those of the evaluation at this point
-                    component(fr, epsf, true, floorActive);
-                    const double* in[2] = {dCdT.data(), dCde.data()};
-                    double* out[2] = {J1.data(), J2.data()};
-                    boxConvolve(psfFT, bx, by, lx, ly, in, out, 2);
-                    f = memoF;
-                } else {
-                    component(fr, epsf, jacobian, floorActive);
-                    if (jacobian) {
-                        const double* in[3] = {C.data(), dCdT.data(), dCde.data()};
-                        double* out[3] = {CP.data(), J1.data(), J2.data()};
-                        boxConvolve(psfFT, bx, by, lx, ly, in, out, 3);
-                    } else {
-                        const double* in[1] = {C.data()};
-                        double* out[1] = {CP.data()};
-                        boxConvolve(psfFT, bx, by, lx, ly, in, out, 1);
-                    }
-                    for (std::size_t k = 0; k < nb; ++k) {
-                        r[k] = inMask[k] * (R[k] - CP[k]);
-                        f += r[k] * r[k];
-                    }
+                if (!samePoint(fr, le)) {
+                    double f = 0.0;
+                    convolve(fr, epsf, VALUE, storeCP, [&](int j, const double* conv) {
+                        const double* Rrow = rowOf(R, j);
+                        const ScaleBits* bits = bitsOf(j);
+                        for (int i = 0; i < bx; ++i) {
+                            const double r = weight(bits[i], 0) * (Rrow[i] - conv[i]);
+                            f += r * r;
+                        }
+                    });
                     memoValid = true;
                     memoFr = fr;
                     memoLe = le;
                     memoF = f;
                 }
                 if (jacobian) {
-                    const double c1 = floorActive ? 0.0 : -A, c2 = -epsf * A;
-                    parallel_for(ntElem, nb, [&](std::size_t b, std::size_t e) {
-                        for (std::size_t k = b; k < e; ++k) {
-                            J1[k] = inMask[k] * c1 * J1[k];
-                            J2[k] = inMask[k] * c2 * J2[k];
+                    const double c1 = floor > fr * A ? 0.0 : -A, c2 = -epsf * A;
+                    convolve(fr, epsf, BY_LEVEL, [&](int j, const double* conv) {
+                        const ScaleBits* bits = bitsOf(j);
+                        for (int i = 0; i < bx; ++i) rowOf(J1, j)[i] = weight(bits[i], 0) * c1 * conv[i];
+                    });
+                    a11 = a12 = a22 = g1 = g2 = 0;
+                    convolve(fr, epsf, BY_WIDTH, [](int, const double*) {}, [&](int j, const double* conv) {
+                        const double *Rrow = rowOf(R, j), *Crow = rowOf(CP, j), *j1 = rowOf(J1, j);
+                        const ScaleBits* bits = bitsOf(j);
+                        for (int i = 0; i < bx; ++i) {
+                            const double w = weight(bits[i], 0);
+                            const double r = w * (Rrow[i] - Crow[i]), j2 = w * c2 * conv[i];
+                            a11 += j1[i] * j1[i]; a12 += j1[i] * j2; a22 += j2 * j2;
+                            g1 += j1[i] * r; g2 += j2 * r;
                         }
                     });
                 }
                 ++timing_.n_residual_fit_evaluations;
-                return f;
+                return memoF;
             };
             double f = misfit(frac, logEps, true);
             double lambda = 1e-3;
             const int fitIterations = options_.asp_residual_component_fit_iterations;
             for (int it = 0; it < fitIterations; ++it) {
-                double a11 = 0, a12 = 0, a22 = 0, g1 = 0, g2 = 0;
-                for (std::size_t k = 0; k < nb; ++k) {
-                    a11 += J1[k] * J1[k]; a12 += J1[k] * J2[k]; a22 += J2[k] * J2[k];
-                    g1 += J1[k] * r[k]; g2 += J2[k] * r[k];
-                }
                 bool accepted = false;
                 for (int tries = 0; tries < 8 && !accepted; ++tries) {
                     const double m11 = a11 * (1 + lambda) + 1e-30, m22 = a22 * (1 + lambda) + 1e-30;
@@ -1970,65 +1757,93 @@ private:
                 if (!accepted) break;
                 if (it + 1 < fitIterations) f = misfit(frac, logEps, true);
             }
+            const double epsFrac = std::exp(logEps);
             if (options_.record_components) {
-                const double rec[6] = {peak, frac, std::exp(logEps), 0.0, 0.0, f};
+                const double rec[6] = {peak, frac, epsFrac, 0.0, 0.0, f};
                 timing_.residual_fits.insert(timing_.residual_fits.end(), rec, rec + 6);
             }
-            if (!samePoint(frac, logEps)) {  // else C and CP already hold the final component
-                bool floorActive = false;
-                component(frac, std::exp(logEps), false, floorActive);
-                const double* in[1] = {C.data()};
-                double* out[1] = {CP.data()};
-                boxConvolve(psfFT, bx, by, lx, ly, in, out, 1);
-            }
+            if (!samePoint(frac, logEps)) convolve(frac, epsFrac, VALUE, storeCP);
             double fNone = 0.0, fComp = 0.0;
-            for (std::size_t k = 0; k < nb; ++k) {
-                if (inMask[k] == 0.0) continue;
-                fNone += R[k] * R[k];
-                const double d = R[k] - gain_ * CP[k];
-                fComp += d * d;
+            for (int j = 0; j < by; ++j) {
+                const double *Rrow = rowOf(R, j), *Crow = rowOf(CP, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    if (weight(bits[i], 0) == 0.0) continue;
+                    fNone += Rrow[i] * Rrow[i];
+                    const double d = Rrow[i] - gain_ * Crow[i];
+                    fComp += d * d;
+                }
             }
             if (!(fComp < fNone * (1.0 - 1e-6))) break;
+            // The component goes into acc and out of R; its rows are made again, before R changes there.
             double flux = 0.0, sumSquaresAfter = 0.0;
-            for (std::size_t k = 0; k < nb; ++k) {
-                acc[k] += gain_ * C[k];
-                flux += gain_ * C[k];
-                R[k] -= gain_ * CP[k];
-                sumSquaresAfter += inMask[k] * R[k] * R[k];
-            }
+            const int block = std::max(1, static_cast<int>(kElemGrain) / bx);
+            auto rowsOf = [&](int b, auto f) {
+                for (int j = b * block; j < std::min(by, (b + 1) * block); ++j) f(j, static_cast<std::size_t>(j - b * block) * bx);
+            };
+            astroviper::pool::make_then_use(
+                rowThreads, (by + block - 1) / block,
+                [&] { return Buf<double>(static_cast<std::size_t>(block) * bx); },
+                [&](int b, Buf<double>& C) {
+                    rowsOf(b, [&](int j, std::size_t at) {
+                        double *Crow = C.data() + at, *arow = rowOf(acc, j), *Rrow = rowOf(R, j);
+                        const double* CProw = rowOf(CP, j);
+                        component(frac, epsFrac, VALUE, j, Crow);
+                        for (int i = 0; i < bx; ++i) {
+                            arow[i] += gain_ * Crow[i];
+                            Rrow[i] -= gain_ * CProw[i];
+                        }
+                    });
+                },
+                [&](int b, Buf<double>& C) {
+                    rowsOf(b, [&](int j, std::size_t at) {
+                        const double *Crow = C.data() + at, *Rrow = rowOf(R, j);
+                        const ScaleBits* bits = bitsOf(j);
+                        for (int i = 0; i < bx; ++i) {
+                            flux += gain_ * Crow[i];
+                            sumSquaresAfter += weight(bits[i], 0) * Rrow[i] * Rrow[i];
+                        }
+                    });
+                });
             recordComponent(peak, nMasked_ > 0 ? std::sqrt(sumSquaresAfter / nMasked_) : 0.0,
                             box.i0 + static_cast<int>(kPeak % bx), box.j0 + static_cast<int>(kPeak / bx), -1.0,
                             flux);
             ++iteration_;
             ++timing_.n_residual_components;
         }
-        bool any = false;
-        for (double v : acc) any = any || v != 0.0;
-        if (any) {
+        R.release();
+        CP.release();
+        J1.release();
+        psfFT.reset();
+        psfSpectra_.release();
+        astroviper::give_back_free_memory(static_cast<std::size_t>(nx_) * ny_ * sizeof(cd));  // of a small box
+        if (std::any_of(acc.data(), acc.data() + nb, [](double v) { return v != 0.0; })) {
+            beforeWrite();
 #if ASP_DEVICE
-            beforeWrite();  // the residual phase's write-back: a first write (DESIGN P6)
             ensureHostModel();
-            hostWrites(false, true);  // modelAdd below; the residual is written by the device or paddedConvolve (R1)
+            hostWrites(false, true);  // modelAdd below; the residual is written by the device or the host's pass (R1)
 #endif
-            parallel_for(threads_for(nt, double(nb), kElemGrain), static_cast<std::size_t>(by),
-                         [&](std::size_t b, std::size_t e) {
-                             for (std::size_t j = b; j < e; ++j)
-                                 for (int i = 0; i < bx; ++i)
-                                     modelAdd(box.i0 + i, box.j0 + static_cast<int>(j), acc[j * bx + i]);
-                         });
+            eachRow([&](int j) {
+                for (int i = 0; i < bx; ++i) modelAdd(box.i0 + i, box.j0 + j, rowOf(acc, j)[i]);
+            });
 #if ASP_DEVICE
-            if (!devicePaddedConvolve(box, bx, by, acc))  // asp=gpu's "padded_convolve" pass, else the host's
+            if (!devicePaddedConvolve(box, bx, by, acc.data())) {  // asp=gpu's "padded_convolve" pass, else the host's
+                hostWrites(true, false);
+#else
+            {
 #endif
-            paddedConvolve(
-                box.j0, by,
-                [&](int pj, double* dst) {
-                    std::fill_n(dst, padNx_, 0.0);
-                    std::copy(acc.data() + static_cast<std::size_t>(pj - box.j0) * bx,
-                              acc.data() + static_cast<std::size_t>(pj - box.j0 + 1) * bx, dst + box.i0);
-                },
-                [&](int j, const double* row) {
+                const std::size_t hx = padNx_ / 2 + 1;
+                work_.resize(hx * ny_);
+                astroviper::fft::rfft_rows(padNx_, by, work_.data() + box.j0 * hx, nthreads(), [&](int j, double* row) {
+                    std::fill_n(row, padNx_, 0.0);
+                    std::copy_n(rowOf(acc, j), bx, row + box.i0);
+                });
+                acc.release();
+                convolveColumns(psfOnPaddedGrid(), padNx_, padNy_, box.j0, by, ny_);
+                inverseRows(padNx_, padNy_, ny_, [&](int j, const double* row) {
                     for (int i = 0; i < nx_; ++i) dirtySet(i, j, dirtyAt(i, j) - row[i]);
                 });
+            }
         }
         timing_.t_residual_components += lap(clock);
         return status;
@@ -2087,17 +1902,17 @@ private:
         };
         for (int s = 1; s < nInitScales_; ++s) {
             const double size = initScaleSizes_[s];
-            initScaleXfrX_[s] = aspfft::rfft1d_half(wrapped_profile(nx_, size));
-            initScaleXfrY_[s] = aspfft::fft1d_forward(wrapped_profile(ny_, size));
+            initScaleXfrX_[s] = rfft1d_half(wrapped_profile(nx_, size), 1);
+            initScaleXfrY_[s] = fft1d_forward(wrapped_profile(ny_, size), 1);
             const double norm = 1.0 / (kSqrtTwoPi * size);
             for (cd& v : initScaleXfrY_[s]) v *= norm;
         }
     }
 
     // Share of the flux of the Gaussian at (ci, cj) on the mask (reference
-    // maskCoverage, PR #410). The same bits as the reference's serial loops:
-    // the reference makes each row sum of the mask box serially, row = +0 then
-    // row += maskMat_(i, j) * rx[i] for i = blc0_..trc0_ in order, and adds
+    // maskCoverage). The same bits as the reference's serial loops: the
+    // reference makes each row sum of the mask box serially, row = +0 then
+    // row += mask(i, j) * rx[i] for i = blc0_..trc0_ in order, and adds
     // the rows serially, onMask = +0 then onMask += ry[j] * row for j =
     // blc1_..trc1_ in order. Here the row sums are made by that same loop
     // (the same operands in the same order; -ffp-contract=off, so no fused
@@ -2119,10 +1934,9 @@ private:
         const double work = double(nrows) * std::max(0, trc0_ - blc0_ + 1);
         parallel_for(threads_for(nthreads(), work, kElemGrain), nrows, [&](std::size_t b, std::size_t e) {
             for (std::size_t r = b; r < e; ++r) {
-                const int j = blc1_ + static_cast<int>(r);
+                const std::size_t begin = (static_cast<std::size_t>(blc1_) + r) * nx_;
                 double row = 0.0;
-                for (int i = blc0_; i <= trc0_; ++i)
-                    row += maskMat_(i, j) * rx[static_cast<std::size_t>(i)];
+                for (int i = blc0_; i <= trc0_; ++i) row += mask_.at(begin + i) * rx[static_cast<std::size_t>(i)];
                 rowSum[r] = row;
             }
         });
@@ -2133,119 +1947,75 @@ private:
                          std::accumulate(ry.begin(), ry.end(), 0.0));
     }
 
-    // setInitScaleMasks (reference, with PR #410: a scale s > 0 keeps the mask
-    // pixels where (mask (*) scale) / (the sum of the scale) is above
-    // asp_min_mask_coverage and the mask is above the search threshold). The
-    // scale masks are read only inside the bounding box [blc, trc] of the mask
-    // (the search boxes, the peak and the residual-shaped components all lie
-    // in it), so their convolutions are made on its rows only; elsewhere they
-    // stay 0. Since #410 the reference's are 0 there too: outside the rows of
-    // the box the mask is at most 1e-6 (or not a number), so it is not above
-    // the search threshold, and the scale masks are subsets of the scale-0
-    // mask (before their borders are zeroed).
+    // setInitScaleMasks (reference: a scale s > 0 keeps the mask pixels where
+    // (mask (*) scale) / (the sum of the scale) is above asp_min_mask_coverage
+    // and the mask is above the search threshold). The scale masks are read
+    // only inside the bounding box [blc, trc] of the mask (the search boxes,
+    // the peak and the residual-shaped components all lie in it), so their
+    // convolutions are made on its rows only; elsewhere they are 0, as the
+    // reference's are: outside the rows of the box the mask is at most 1e-6
+    // (or not a number), so it is not above the search threshold.
     void setInitScaleMasks() {
-        maskMat_ = Mat(nx_, ny_);
+        const std::size_t n_all = static_cast<std::size_t>(nx_) * ny_;
         double maxMask = -1e30;
-        for (int j = 0; j < ny_; ++j)
-            for (int i = 0; i < nx_; ++i) {
-                const double v = mask_ ? static_cast<double>(mask_[static_cast<std::size_t>(j) * nx_ + i]) : 1.0;
-                maskMat_(i, j) = v;
-                if (v > maxMask) maxMask = v;
-            }
-        noClean_ = (maxMask < maskThreshold_);
+        for (std::size_t k = 0; k < n_all; ++k) maxMask = std::max(maxMask, mask_.at(k));
+        noClean_ = (maxMask < kMaskThreshold);
         if (noClean_) return;
 
-        blc0_ = 0; blc1_ = 0; trc0_ = nx_ - 1; trc1_ = ny_ - 1;
+        // Scale 0 (the delta): the mask itself, and the bounding box.
+        scaleMasks_.resize(n_all);
         int xbeg = nx_ - 1, ybeg = ny_ - 1, xend = 0, yend = 0;
         bool any = false;
         for (int j = 0; j < ny_; ++j)
-            for (int i = 0; i < nx_; ++i)
-                if (maskMat_(i, j) > 0.000001) {
+            for (int i = 0; i < nx_; ++i) {
+                const std::size_t k = static_cast<std::size_t>(j) * nx_ + i;
+                const double v = mask_.at(k);
+                scaleMasks_[k] = v > kMaskThreshold;
+                if (v > 0.000001) {
                     any = true;
                     xbeg = std::min(xbeg, i); ybeg = std::min(ybeg, j);
                     xend = std::max(xend, i); yend = std::max(yend, j);
                 }
+            }
+        blc0_ = 0; blc1_ = 0; trc0_ = nx_ - 1; trc1_ = ny_ - 1;
         if (any) { blc0_ = xbeg; blc1_ = ybeg; trc0_ = xend; trc1_ = yend; }
 
-        // The sum of each scale and the least share it must keep on the mask
-        // (reference, PR #410; scale 0: the delta, the search threshold).
-        std::vector<double> scaleSums(static_cast<std::size_t>(nInitScales_));
-        std::vector<double> leasts(static_cast<std::size_t>(nInitScales_));
-        for (int s = 0; s < nInitScales_; ++s) {
-            const double scaleSum =
-                s == 0 ? 1.0 : initScaleXfrX_[s][0].real() * initScaleXfrY_[s][0].real();
-            const double least = s == 0 ? maskThreshold_ : options_.asp_min_mask_coverage;
-            scaleSums[static_cast<std::size_t>(s)] = scaleSum;
-            leasts[static_cast<std::size_t>(s)] = least;
-        }
-
+        // The border of a scale, whose mask is zero there, as the reference's compiled code computes it, also for a
+        // scale beyond the range of int (then INT_MIN on x86: no border is zeroed).
+        auto borderOf = [&](int s) { return compiled_int(initScaleSizes_[s] * 1.5); };
+        initScaleMaskBoxes_.assign(nInitScales_, Box{});
 #if ASP_DEVICE
-        // asp=gpu's "masks" pass (DESIGN §6.2): the scale masks s >= 1, their borders and their boxes on the device (at
-        // the end); the host makes scale 0, the others' mask test, and keeps no Mat of the others until its search of
-        // the scales needs them.
+        // asp=gpu's "masks" pass (DESIGN §6.2) makes the masks of the scales s >= 1, their borders and their boxes on
+        // the device, from the mask and scale 0; their bits stay unset on the host until its search of the scales
+        // needs them.
         const bool deviceMasks = deviceMasksPlaced();
+        if (deviceMasks) deviceScaleMasks(borderOf);
         const int hostScales = deviceMasks ? 1 : nInitScales_;
-        initScaleMasks_.assign(nInitScales_, Mat());
-        for (int s = 0; s < hostScales; ++s) initScaleMasks_[static_cast<std::size_t>(s)] = Mat(nx_, ny_);
 #else
-        initScaleMasks_.assign(nInitScales_, Mat(nx_, ny_));
+        const int hostScales = nInitScales_;
 #endif
-        {
-            // scale 0 on the whole image: conv = maskMat_.d (mask (*) delta)
-            const double scaleSum = scaleSums[0], least = leasts[0];
-            for (int j = 0; j < ny_; ++j)
-                for (int i = 0; i < nx_; ++i) {
-                    double v = maskMat_(i, j);
-                    if (maskThreshold_ > 0)
-                        v = (v / scaleSum > least && maskMat_(i, j) > maskThreshold_) ? 1.0 : 0.0;
-                    initScaleMasks_[0](i, j) = v;
-                }
-        }
-#if ASP_DEVICE
-        if (hostScales > 1) {
-#else
-        if (nInitScales_ > 1) {
-#endif
-            std::vector<char> rowData(static_cast<std::size_t>(ny_), 0);
-            for (int j = 0; j < ny_; ++j)
-                rowData[static_cast<std::size_t>(j)] =
-                    !aspfft2::all_positive_zero(maskMat_.d.data() + static_cast<std::size_t>(j) * nx_,
-                                                static_cast<std::size_t>(nx_));
-            std::vector<int> rb(nInitScales_, blc1_), re(nInitScales_, trc1_ + 1);
-            convolveScalesRows(
-                nInitScales_, [&](int j) { return rowData[static_cast<std::size_t>(j)] != 0; },
-                [&](int j, double* dst) {
-                    std::copy(maskMat_.d.data() + static_cast<std::size_t>(j) * nx_,
-                              maskMat_.d.data() + static_cast<std::size_t>(j + 1) * nx_, dst);
-                },
-                rb, re,
-                [&](int s, int j, const double* row) {
-                    // row = (mask (*) scale s) on image row j, the reference's conv bits
-                    const double scaleSum = scaleSums[static_cast<std::size_t>(s)];
-                    const double least = leasts[static_cast<std::size_t>(s)];
-                    double* m = initScaleMasks_[s].d.data() + static_cast<std::size_t>(j) * nx_;
-                    for (int i = 0; i < nx_; ++i) {
-                        double v = row[i];
-                        if (maskThreshold_ > 0)
-                            v = (v / scaleSum > least && maskMat_(i, j) > maskThreshold_) ? 1.0 : 0.0;
-                        m[i] = v;
-                    }
-                });
-        }
-
-#if ASP_DEVICE
+        std::vector<Rows> wanted(static_cast<std::size_t>(hostScales), Rows{blc1_, trc1_ - blc1_ + 1});
+        wanted[0] = {};
+        auto maskRow = [&](int j, double* row) {
+            for (int i = 0; i < nx_; ++i) row[i] = mask_.at(static_cast<std::size_t>(j) * nx_ + i);
+        };
+        convolveInitScales(maskRow, wanted, [&](int s, const cd* spec) {
+            const double scaleSum = initScaleXfrX_[s][0].real() * initScaleXfrY_[s][0].real();
+            const double least = options_.asp_min_mask_coverage;
+            const int rows = wanted[s].count;
+            astroviper::fft::irfft_rows(spec, nx_, rows, imageFactor(), nthreads(), [&](int r, const double* row) {
+                ScaleBits* bits = scaleMasks_.data() + static_cast<std::size_t>(blc1_ + r) * nx_;
+                for (int i = 0; i < nx_; ++i)
+                    if (row[i] / scaleSum > least && (bits[i] & 1)) bits[i] |= static_cast<ScaleBits>(1 << s);
+            });
+        });
         for (int s = 0; s < hostScales; ++s) {
-#else
-        for (int s = 0; s < nInitScales_; ++s) {
-#endif
-            // The reference's border, also for a scale beyond the range of
-            // int (then INT_MIN on x86: no border is zeroed).
-            const int border = compiled_int(initScaleSizes_[s] * 1.5);
-            Mat& m = initScaleMasks_[s];
+            const int border = borderOf(s);
             auto zeroBox = [&](int b0, int b1, int t0, int t1) {
                 verify_box(b0, b1, t0, t1, nx_, ny_);
                 for (int j = b1; j <= t1; ++j)
-                    for (int i = b0; i <= t0; ++i) m(i, j) = 0.0;
+                    for (int i = b0; i <= t0; ++i)
+                        scaleMasks_[static_cast<std::size_t>(j) * nx_ + i] &= static_cast<ScaleBits>(~(1 << s));
             };
             if (border > 0) {
                 zeroBox(0, 0, nx_ - 1, border);
@@ -2253,26 +2023,15 @@ private:
                 zeroBox(0, border, border, ny_ - border - 1);
                 zeroBox(nx_ - border - 1, border, nx_ - 1, ny_ - border - 1);
             }
-        }
-
-        initScaleMaskBoxes_.assign(nInitScales_, Box{});
-#if ASP_DEVICE
-        for (int s = 0; s < hostScales; ++s) {
-#else
-        for (int s = 0; s < nInitScales_; ++s) {
-#endif
             Box box{nx_, ny_, -1, -1};
             for (int j = blc1_; j <= trc1_; ++j)
                 for (int i = blc0_; i <= trc0_; ++i)
-                    if (initScaleMasks_[s](i, j) != 0.0) {
+                    if (weight(scaleMaskRow(j)[i], s) != 0.0) {
                         box.i0 = std::min(box.i0, i); box.j0 = std::min(box.j0, j);
                         box.i1 = std::max(box.i1, i); box.j1 = std::max(box.j1, j);
                     }
             initScaleMaskBoxes_[s] = box;
         }
-#if ASP_DEVICE
-        if (deviceMasks) deviceScaleMasks(scaleSums, leasts);
-#endif
     }
 
     void defineAspScales(std::vector<double>& scaleSizes) { std::sort(scaleSizes.begin(), scaleSizes.end()); }
@@ -2299,42 +2058,30 @@ private:
         // "search" pass), else the host's, the residual on the host.
         if (deviceSearch(maxima, posMaxI, posMaxJ)) return;
 #endif
-        if (static_cast<int>(rowExtrema_.size()) < nInitScales_) rowExtrema_.resize(static_cast<std::size_t>(nInitScales_));
         if (!cachedScale0(maxima[0], posMaxI[0], posMaxJ[0]))  // lane U1: this iteration's box pass
-            find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
-                                  posMaxJ[0], nthreads(), rowExtrema_[0]);
+            find_max_abs_mask_box(residual_, scaleMasks_.data(), nx_, ny_, initScaleMaskBoxes_[0], maxima[0],
+                                  posMaxI[0], posMaxJ[0], nthreads(), rowExtrema_);
         if (nInitScales_ <= 1) return;
 #if ASP_DEVICE
         ensureHostScaleMasks();  // the host's search of the scales reads their masks
 #endif
-        std::vector<int> rb(nInitScales_, 0), re(nInitScales_, 0);
+        std::vector<Rows> wanted(static_cast<std::size_t>(nInitScales_));  // none for a scale with an empty mask
         for (int s = 1; s < nInitScales_; ++s) {
             const Box& b = initScaleMaskBoxes_[s];
-            if (b.i1 < b.i0) continue;
-            rb[s] = b.j0;
-            re[s] = b.j1 + 1;
-            rowExtrema_[s].assign(static_cast<std::size_t>(re[s] - rb[s]), RowExtrema{});
+            if (b.i1 >= b.i0) wanted[s] = {b.j0, b.j1 - b.j0 + 1};
         }
-        std::vector<double> start(nInitScales_, 0.0);
-        convolveScalesRows(
-            nInitScales_, [](int) { return true; },
-            [&](int j, double* dst) {
-                const T* src = residual_ + static_cast<std::size_t>(j) * nx_;
-                for (int i = 0; i < nx_; ++i) dst[i] = static_cast<double>(src[i]);
-            },
-            rb, re,
-            [&](int s, int j, const double* row) {
-                const Box& b = initScaleMaskBoxes_[s];
-                rowExtrema_[s][static_cast<std::size_t>(j - rb[s])] =
-                    row_extrema(row, initScaleMasks_[s].d.data() + static_cast<std::size_t>(j) * nx_, b.i0, b.i1);
-                if (j == 0 && b.i0 == 0 && b.j0 == 0 && b.i1 == nx_ - 1 && b.j1 == ny_ - 1)
-                    start[s] = row[0] * initScaleMasks_[s](0, 0);
+        convolveInitScales(residualRows(), wanted, [&](int s, const cd* spec) {
+            const Box& b = initScaleMaskBoxes_[s];
+            const int rows = wanted[s].count;
+            rowExtrema_.resize(static_cast<std::size_t>(rows));
+            double start = 0.0;
+            astroviper::fft::irfft_rows(spec, nx_, rows, imageFactor(), nthreads(), [&](int r, const double* row) {
+                const ScaleBits* bits = scaleMaskRow(b.j0 + r);
+                rowExtrema_[static_cast<std::size_t>(r)] = row_extrema(row, bits, s, b.i0, b.i1);
+                if (r == 0 && whole_image(b, nx_, ny_)) start = row[0] * weight(bits[0], s);
             });
-        for (int s = 1; s < nInitScales_; ++s) {
-            const Box& b = initScaleMaskBoxes_[s];
-            if (b.i1 < b.i0) { maxima[s] = 0.0; posMaxI[s] = 0; posMaxJ[s] = 0; continue; }
-            merge_extrema(rowExtrema_[s].data(), b.j0, re[s] - rb[s], start[s], maxima[s], posMaxI[s], posMaxJ[s]);
-        }
+            merge_extrema(rowExtrema_.data(), b.j0, rows, start, maxima[s], posMaxI[s], posMaxJ[s]);
+        });
     }
 
     void maxDirtyConvInitScales(double& strengthOptimum, int& optimumScale, int& posI, int& posJ) {
@@ -2386,6 +2133,27 @@ private:
         }
     }
 
+    // The objective of the fit of an Aspen at (ci, cj) to the residual times inv_rescale.
+    FastObjective<T> objective(int ci, int cj, double inv_rescale) {
+        FastObjective<T> obj{residual_, padNx_, padNy_, nx_, ny_, ci, cj, inv_rescale, fftThreads_, work_,
+                             [this](int lx, int ly, bool padded) {
+                                 if (!padded) return psfSpectra_.on_grid(lx, ly, nthreads());
+                                 psfOnPaddedGrid();
+                                 return psfPadded_;
+                             }};
+#if ASP_DEVICE
+        if (dev_) {  // asp=gpu's "objective" pass: the evaluations' transforms on the device
+            obj.deviceTakes = [this](int lx, int ly, bool padded, int nr, int nc) {
+                return deviceObjectiveTakes(lx, ly, padded, nr, nc);
+            };
+            obj.deviceRows = [this](const aspdev::ObjectiveGrid& g, const aspdev::UseRowPairs& use) {
+                deviceObjective(g, use);
+            };
+        }
+#endif
+        return obj;
+    }
+
     std::vector<double> getActiveSetAspen() {
         if (!switchedToHogbom_ &&
             std::accumulate(numIterNoGoodAspen_.begin(), numIterNoGoodAspen_.end(), 0) >= 5) {
@@ -2412,20 +2180,10 @@ private:
 
         double rescale = std::fabs(strengthOptimum / psfWidth_);
         if (!(rescale > 0.0) || !std::isfinite(rescale)) rescale = 1.0;
-        FastObjective<T> obj{residual_, psfCutouts_, psfXfrPad_, padNx_, padNy_, nx_, ny_,
-                             posI, posJ, 1.0 / rescale, fftThreads_, objWork_};
 #if ASP_DEVICE
-        if (psfXfrDevice_ && !psfXfrHost_) obj.needPsfXfrPad = [this] { ensureHostPsfXfrPad(); };
         ensureHost();  // the fit's objective (and dirtyAt below) read the residual on the host
-        if (dev_)      // asp=gpu's "objective" pass: the evaluations' transforms on the device
-            obj.deviceSpectra = [this](const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
-                return deviceObjective(g, CA, CD);
-            };
-        if (dev_)
-            obj.deviceTakes = [this](int lx, int ly, bool padded, int nr, int nc) {
-                return deviceObjectiveTakes(lx, ly, padded, nr, nc);
-            };
 #endif
+        FastObjective<T> obj = objective(posI, posJ, 1.0 / rescale);
         std::vector<double> x = {strengthOptimum / rescale, initScaleSizes_[optimumScale]};
         std::vector<double> sc = {std::fabs(strengthOptimum) / rescale, initScaleSizes_[optimumScale]};
         asplbfgs::Options opt;  // m=1, maxits=5, eps*=1e-3 -> matches ALGLIB call
@@ -2442,9 +2200,8 @@ private:
         // the amplitude, vanishes. (Reference, PR #410, verbatim. obj is this
         // file's objective: a pure function of its argument and of the
         // residual, which nothing changes between the fit and here; it keeps
-        // no memo of earlier evaluations, and its cutout cache, plans and
-        // per-thread buffers are keyed by the grid or rewritten before they
-        // are read. Like the reference, the two evaluations are not counted
+        // no memo of earlier evaluations, and what it keeps of the last one
+        // (the PSF's spectrum) is that of the grid. Like the reference, the two evaluations are not counted
         // in n_fit_evaluations, and their time goes to t_fit.)
         const double least = options_.asp_min_mask_coverage;
         if (maskCoverage(posI, posJ, scale) < least) {
@@ -2481,9 +2238,9 @@ private:
         if (dev_ && dev_->on_device()) return devicePeakResidualMasked();
 #endif
         // The reference's serial loop. Its two running sums are kept in locals and stored at the end: the same
-        // additions in the same order, but held in registers (as double members they may alias the double mask
-        // rows read here, and for T = double the residual's items too, so each addition would go through memory;
-        // measured 3x slower for either T, NOTES_u1 "Aliasing check").
+        // additions in the same order, but held in registers (as double members they may alias the residual's items
+        // for T = double, and the mask's bytes for either T, so each addition would go through memory: measured 3x
+        // slower, NOTES_u1 "Aliasing check").
         double minVal = 0.0;
         double maxVal = 0.0;
         double sumSquares = 0.0;
@@ -2492,12 +2249,12 @@ private:
         for (int j = blc1_; j <= trc1_; ++j) {
             const bool inRows = (j >= box.j0 && j <= box.j1);
             const T* drow = residual_ + static_cast<std::size_t>(j) * nx_;
-            const double* mrow = initScaleMasks_[0].d.data() + static_cast<std::size_t>(j) * nx_;
+            const ScaleBits* bits = scaleMaskRow(j);
             for (int i = blc0_; i <= trc0_; ++i) {
                 const double d = static_cast<double>(drow[i]);
                 bboxSumSquares += d * d;
                 if (inRows && i >= box.i0 && i <= box.i1) {
-                    const double v = d * mrow[i];
+                    const double v = d * weight(bits[i], 0);
                     sumSquares += v * v;
                     if (v > maxVal) maxVal = v;
                     if (v < minVal) minVal = v;
@@ -2531,18 +2288,7 @@ private:
     // plane off this path (clean_plane).
     double boxPassPeak() {
         const Box& box = initScaleMaskBoxes_[0];
-        if (rowExtrema_.empty()) rowExtrema_.resize(1);
-        const Mat& w = initScaleMasks_[0];
-        if (mask0BytesState_ == 0) {  // the plane's first box pass (a test's _force byte_mask=False: the double rows)
-            mask0BytesState_ = (!call_ || call_->force.byte_mask) && byte_mask(w, box, mask0Bytes_) ? 1 : -1;
-            if (mask0BytesState_ > 0) count(&CertifiedStats::byte_mask_planes);
-        }
-        const BoxPass p =
-            mask0BytesState_ > 0
-                ? box_pass(residual_, [&](int j) { return mask0Bytes_.row(j); }, nx_, ny_, box, nthreads(),
-                           rowExtrema_[0], boxRowSums_)
-                : box_pass(residual_, [&](int j) { return w.d.data() + static_cast<std::size_t>(j) * nx_; }, nx_,
-                           ny_, box, nthreads(), rowExtrema_[0], boxRowSums_);
+        const BoxPass p = box_pass(residual_, scaleMasks_.data(), nx_, ny_, box, nthreads(), rowExtrema_, boxRowSums_);
         peakSigned_ = std::fabs(p.maxVal) >= std::fabs(p.minVal) ? p.maxVal : p.minVal;
         sumSquares_ = p.sum;
         sumRadius_ = p.radius * radiusScale_;
@@ -2626,7 +2372,7 @@ private:
         if (options_.record_iteration_history) {
             const Box& box = initScaleMaskBoxes_[0];
             for (int j = box.j0; j <= box.j1; ++j)
-                for (int i = box.i0; i <= box.i1; ++i) nMasked_ += initScaleMasks_[0](i, j) != 0.0;
+                for (int i = box.i0; i <= box.i1; ++i) nMasked_ += scaleMaskRow(j)[i] & 1;
         }
         if (options_.asp_residual_components) {
             if (residualComponentPhase() == deconvolvers::STOP_DIVERGED) {
@@ -2778,11 +2524,11 @@ private:
             } else if (usedScale == 0.0) {
                 ensureHost();
                 ensureHostModel();
-                beforeWrite();
                 hostWrites(true, true);
 #else
             if (usedScale == 0.0) {
 #endif
+                beforeWrite();
                 modelAdd(posOptI_, posOptJ_, scaleFactor);
                 const int di = nx_ / 2 - posOptI_, dj = ny_ / 2 - posOptJ_;
                 const int i0 = std::max(0, -di), i1 = std::min(nx_, nx_ - di);
@@ -2792,11 +2538,11 @@ private:
                                  static_cast<std::size_t>(j1 - j0), [&](std::size_t b, std::size_t e) {
                                      for (std::size_t r = b; r < e; ++r) {
                                          const int j = j0 + static_cast<int>(r);
-                                         const double* prow = psfd_.data() + static_cast<std::size_t>(j + dj) * nx_;
+                                         const T* prow = psf_ + static_cast<std::size_t>(j + dj) * nx_;
                                          T* drow = residual_ + static_cast<std::size_t>(j) * nx_;
                                          for (int i = i0; i < i1; ++i)
                                              drow[i] = static_cast<T>(static_cast<double>(drow[i]) -
-                                                                      scaleFactor * prow[i + di]);
+                                                                      scaleFactor * static_cast<double>(scalar_load(prow, i + di)));
                                      }
                                  });
                 }
@@ -2808,8 +2554,8 @@ private:
                 std::vector<double> gx(padNx_, 0.0), gy(padNy_, 0.0);
                 std::copy(rx.begin(), rx.end(), gx.begin());
                 std::copy(ry.begin(), ry.end(), gy.begin());
-                const std::vector<cd> X = aspfft::rfft1d_half(gx);
-                const std::vector<cd> Y = aspfft::fft1d_forward(gy);
+                const std::vector<cd> X = rfft1d_half(gx, 1);
+                const std::vector<cd> Y = fft1d_forward(gy, 1);
                 const double norm = 1.0 / (kSqrtTwoPi * usedScale);
                 componentFlux = scaleFactor * norm * std::accumulate(rx.begin(), rx.end(), 0.0) *
                                 std::accumulate(ry.begin(), ry.end(), 0.0);
@@ -2864,184 +2610,131 @@ private:
 
     // The residual update of a scale component (reference: the separable
     // spectrum times the PSF spectrum on the padded grid, inverted; model and
-    // residual updated on the image), with only the image rows inverted and
-    // each row applied as it is made.
+    // residual updated on the image), each row applied as it is made.
     void scaleUpdate(const std::vector<cd>& X, const std::vector<cd>& Y, const std::vector<double>& rx,
                      const std::vector<double>& ry, double norm, double scaleFactor) {
 #if ASP_DEVICE
         if (deviceScaleUpdate(X, Y, rx, ry, norm, scaleFactor)) return;  // asp=gpu's "scale_update" pass (DESIGN §6.2)
         ensureHost();
         ensureHostModel();
-        beforeWrite();
-        hostWrites(true, true);
-        ensureHostPsfXfrPad();  // a host consumer of psfXfrPad_
 #endif
-        const std::size_t hx = static_cast<std::size_t>(padNx_) / 2 + 1;
-        const std::size_t nt = nthreads();
-        padSpec_.resize(static_cast<std::size_t>(ny_) * hx);
-        auto plan = pd::get_plan<pd::pocketfft_c<double>>(static_cast<std::size_t>(padNy_));
-        aspfft2::column_blocks(hx, static_cast<std::size_t>(padNy_), 1, nt,
-                               [&](std::size_t k0, std::size_t nl, std::vector<Buf<cv>>& bufs) {
-                                   cv* P = bufs[0].data();
-                                   const cv xk = aspfft2::vlanes(X.data(), k0, nl);
-                                   for (int ky = 0; ky < padNy_; ++ky) {
-                                       const cd ay = norm * Y[static_cast<std::size_t>(ky)];
-                                       const cv p =
-                                           aspfft2::vlanes(psfXfrPad_.data() + static_cast<std::size_t>(ky) * hx, k0, nl);
-                                       P[ky] = aspfft2::vmul(aspfft2::vmul(aspfft2::vbroadcast(ay), xk), p);
-                                   }
-                                   plan->exec(P, 1.0, false);
-                                   aspfft2::scatter(P, 0, static_cast<std::size_t>(ny_), padSpec_.data(), hx, k0, nl);
-                               });
-        const double fct = 1.0 / (static_cast<double>(padNx_) * static_cast<double>(padNy_));
-        aspfft2::c2r_rows(static_cast<std::size_t>(padNx_), static_cast<std::size_t>(ny_), fct, nt,
-                          [&](std::size_t r) { return padSpec_.data() + r * hx; },
-                          [&](std::size_t r, const double* row) {
-                              const int j = static_cast<int>(r);
-                              const double gyj = norm * ry[static_cast<std::size_t>(j)];
-                              T* mrow = model_ + static_cast<std::size_t>(j) * nx_;
-                              T* drow = residual_ + static_cast<std::size_t>(j) * nx_;
-                              for (int i = 0; i < nx_; ++i) {
-                                  mrow[i] += static_cast<T>(scaleFactor * (gyj * rx[static_cast<std::size_t>(i)]));
-                                  drow[i] = static_cast<T>(static_cast<double>(drow[i]) - scaleFactor * row[i]);
-                              }
-                          });
+        beforeWrite();
+#if ASP_DEVICE
+        hostWrites(true, true);
+#endif
+        const int hx = padNx_ / 2 + 1;
+        const cd* psfFT = psfOnPaddedGrid();
+        work_.resize(static_cast<std::size_t>(hx) * ny_);
+        lanes::column_pass(hx, padNy_, 1, nthreads(), [&](int k0, int count, lanes::Lanes* column, const auto& plan) {
+            const lanes::Lanes x = lanes::load(X.data() + k0, count);
+            const cd* psfColumn = psfFT + k0;
+            for (int ky = 0; ky < padNy_; ++ky, psfColumn += hx)
+                column[ky] = lanes::broadcast(norm * Y[ky]) * x * lanes::load(psfColumn, count);
+            plan.exec(column, 1.0, false);
+            lanes::store_column(column, ny_, count, work_.data() + k0, hx);
+        });
+        inverseRows(padNx_, padNy_, ny_, [&](int j, const double* row) {
+            const double gyj = norm * ry[static_cast<std::size_t>(j)];
+            T* mrow = model_ + static_cast<std::size_t>(j) * nx_;
+            T* drow = residual_ + static_cast<std::size_t>(j) * nx_;
+            for (int i = 0; i < nx_; ++i) {
+                mrow[i] += static_cast<T>(scaleFactor * (gyj * rx[static_cast<std::size_t>(i)]));
+                drow[i] = static_cast<T>(static_cast<double>(drow[i]) - scaleFactor * row[i]);
+            }
+        });
     }
 };
 
 // ---------------------------------------------------------------------------
-// Lane U1: a plane of the fast module (clean_plane's own branch; the dev
-// module's cleaners never take the box pass). An eligible plane runs with the
-// box pass (Cleaner::certify): no iteration history and no stop after a
-// Hogbom run (both read the sums of squares otherwise), Hogbom runs possible
-// (asp_fused_threshold >= 0), a model that is not the residual, a budget, a
-// search region, at most 2^33 pixels (aspdev::Sum's bound is proved for
-// n u <= 2^-20; nx ny bounds the box's n) and the calling thread in the
-// default floating-point state (default_fp_state: the radius's proof, and no
-// unmasked exception). When a divergence
-// decision is still open on the serial sum (the lowest sum so far is known
-// only within a radius: checkDivergence), its residual and model are restored
-// from the snapshot taken here and a cleaner without the box pass runs it
-// again: today's asp=fast, whose bits are the reference's. The snapshot
-// (2 b N bytes) is taken only when a decision can read a sum
-// (max_iter_divergence >= 0, or a test's replay_at), by a threaded copy into
-// uninitialized storage, and freed before the replay or when the plane ends;
-// a failed allocation (nothrow, before any write) runs the plane as an
-// ineligible one.
+// The model update of a plane, which can be run again from its inputs.
+//
+// Lane U1 (the fast module; the dev module's cleaners never take the box
+// pass): an eligible plane runs with the box pass (Cleaner::certify): no
+// iteration history and no stop after a Hogbom run (both read the sums of
+// squares otherwise), Hogbom runs possible (asp_fused_threshold >= 0), a model
+// that is not the residual, a budget, a search region, at most 2^33 pixels
+// (aspdev::Sum's bound is proved for n u <= 2^-20; nx ny bounds the box's n)
+// and the calling thread in the default floating-point state
+// (default_fp_state: the radius's proof, and no unmasked exception). When a
+// divergence decision is still open on the serial sum (the lowest sum so far
+// is known only within a radius: checkDivergence), its residual and model are
+// restored from the snapshot and a cleaner without the box pass runs it again:
+// its bits are the reference's. The snapshot (2 b N bytes, Cleaner::beforeWrite)
+// is taken only when a decision can read a sum (max_iter_divergence >= 0, or a
+// test's replay_at).
+//
+// asp=gpu (DESIGN §5, P6): the plane may hold a slot of the thread's table
+// during its Hogbom runs. It keeps its residual and model as they are at its
+// first write; on Uncertain, NonFinite or DeviceFailure they are restored and
+// a cleaner without a device runs the plane again, here, so its bits are the
+// fast's. The device takes no plane whose model is its residual (the host's
+// modelAdd would write the residual's stale host copy), and no call that reads
+// a sum of squares at every iteration (the history) or at the end of each
+// Hogbom run (the stop after a Hogbom run), or that has no Hogbom runs (a
+// negative fused threshold). A plane with no budget, or whose mask has no
+// value of 0.99 or more (noClean_), never writes: it takes no slot, not even
+// at a device pass of its setup.
+//
+// `shared`: the spectra of `psf` that other planes use too, or nullptr for a
+// plane that makes its own.
 // ---------------------------------------------------------------------------
 template <typename T>
-AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
-                           double threshold_per_cycle, int max_iter_per_cycle_updated, double asp_fused_threshold,
-                           double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
-                           int asp_scale_normalization_method, bool asp_stop_after_hogbom_run, bool verbose,
-                           const deconvolvers::DivergenceControl<double>& divergence, const FftThreads& fft_threads,
-                           const AspOptions& options) {
-    CertifiedCall* const call = certified_call();
-    if (call) call->stats.planes.fetch_add(1, std::memory_order_relaxed);
-    auto run = [&](bool certified) {
-        Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
-                           asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
-                           asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
-                           fft_threads, options);
-        if (certified) cleaner.certify(call);
-        return cleaner.run();
-    };
-    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
-    bool region = !mask;
-    for (std::size_t k = 0; !region && k < n; ++k) region = static_cast<double>(mask[k]) >= kMaskThreshold;
-    const bool eligible = model != residual && !asp_stop_after_hogbom_run && !options.record_iteration_history &&
-                          !(asp_fused_threshold < 0) && max_iter_per_cycle_updated > 0 && region &&
-                          static_cast<double>(n) <= 0x1p33 && default_fp_state();
-    if (!eligible) return run(false);
-    std::unique_ptr<T[]> snapshot;
-    if (divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0)) {
-        // Uninitialized (the threaded copy below is the first touch of its pages) and nothrow: taken before the
-        // plane's first write, so a failed allocation (or a test's snapshot_fails) runs today's code instead.
-        if (!(call && call->force.snapshot_fails)) snapshot.reset(new (std::nothrow) T[2 * n]);
-        if (!snapshot) return run(false);
-        constexpr std::size_t kChunk = std::size_t(1) << 20;
-        const std::size_t chunks = (n + kChunk - 1) / kChunk;
-        T* const copy = snapshot.get();
-        parallel_for(threads_for(fft_threads.get(), double(2 * n), 8 * kElemGrain), chunks,
-                     [&](std::size_t b, std::size_t e) {
-                         for (std::size_t c = b; c < e; ++c) {
-                             const std::size_t k0 = c * kChunk, m = std::min(kChunk, n - k0);
-                             std::memcpy(copy + k0, residual + k0, m * sizeof(T));
-                             std::memcpy(copy + n + k0, model + k0, m * sizeof(T));
-                         }
-                     });
-        if (call) call->stats.snapshots.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (call) call->stats.certified_planes.fetch_add(1, std::memory_order_relaxed);
-    try {
-        return run(true);
-    } catch (const aspdev::Uncertain&) {
-        if (!snapshot) throw;  // not reached: without a snapshot no decision is left open
-        std::memcpy(residual, snapshot.get(), n * sizeof(T));
-        std::memcpy(model, snapshot.get() + n, n * sizeof(T));
-        snapshot.reset();
-        if (call) call->stats.replays.fetch_add(1, std::memory_order_relaxed);
-        return run(false);
-    }
-}
-
-template <typename T>
-AspResult clean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
-                      double threshold_per_cycle, int max_iter_per_cycle_updated, double asp_fused_threshold,
-                      double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
+AspResult clean_plane(T* residual, T* model, const T* psf, const CleanMask<T>& mask, PsfSpectra<T>* shared, int nx,
+                      int ny, double gain, double threshold_per_cycle, int max_iter_per_cycle_updated,
+                      double asp_fused_threshold, double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
                       int asp_scale_normalization_method, bool asp_stop_after_hogbom_run, bool verbose,
                       const deconvolvers::DivergenceControl<double>& divergence, const FftThreads& fft_threads,
-                      const AspOptions& options = AspOptions{}) {
-    std::vector<std::pair<std::size_t, T>> nonFinite;
-    if (mask) {
-        const std::size_t n = static_cast<std::size_t>(nx) * ny;
-        for (std::size_t k = 0; k < n; ++k)
-            if (!(static_cast<double>(mask[k]) > kMaskThreshold) && !std::isfinite(residual[k])) {
-                nonFinite.emplace_back(k, residual[k]);
-                residual[k] = T(0);
-            }
-    }
+                      const AspOptions& options) {
+    const std::size_t n = static_cast<std::size_t>(nx) * ny;
+    astroviper::give_back_free_memory(n * sizeof(cd));  // of the steps before, for the arrays of the plane
+    const NonFiniteOutside<T> outside(residual, mask, n);
+    const PlaneInputs<T> inputs(psf, mask, residual, model, n);
+    if (inputs.psf() != psf) shared = nullptr;
+    PsfSpectra<T> own(inputs.psf(), nx, ny);
+    bool region = !inputs.mask().given();
+    for (std::size_t k = 0; !region && k < n; ++k) region = inputs.mask().at(k) >= kMaskThreshold;
+    const bool eligible = model != residual && !asp_stop_after_hogbom_run && !options.record_iteration_history &&
+                          !(asp_fused_threshold < 0) && max_iter_per_cycle_updated > 0 && region;
+    std::optional<Cleaner<T>> cleaner;
+    auto new_cleaner = [&]() -> Cleaner<T>& {
+        return cleaner.emplace(residual, model, inputs.psf(), inputs.mask(), nx, ny, shared != nullptr ? *shared : own,
+                               gain, threshold_per_cycle, max_iter_per_cycle_updated, asp_fused_threshold,
+                               asp_psf_width, asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
+                               asp_stop_after_hogbom_run, verbose, divergence, fft_threads, options);
+    };
 #if ASP_DEVICE
-    // asp=gpu (DESIGN §5, P6): the plane may hold a slot of the thread's table during its Hogbom runs. It keeps
-    // its residual and model as they are at its first write; on Uncertain, NonFinite or DeviceFailure they are
-    // restored and a cleaner without a device runs the plane again, here, so its bits are the fast's. The device
-    // takes no plane whose model is its residual (the host's modelAdd would write the residual's stale host
-    // copy), and no call that reads a sum of squares at every iteration (the history) or at the end of each
-    // Hogbom run (the stop after a Hogbom run), or that has no Hogbom runs (a negative fused threshold).
-    // A plane with no budget, or whose mask has no value of 0.99 or more (noClean_), never writes: it takes no slot,
-    // not even at a device pass of its setup.
-    bool region = !mask;
-    for (std::size_t k = 0, n = static_cast<std::size_t>(nx) * ny; !region && k < n; ++k)
-        region = static_cast<double>(mask[k]) >= kMaskThreshold;
-    aspdev::PlaneDevice<T> device(aspdev::thread_table(), residual, model, nx, ny,
-                                  model != residual && !asp_stop_after_hogbom_run &&
-                                      !options.record_iteration_history && !(asp_fused_threshold < 0) &&
-                                      max_iter_per_cycle_updated > 0 && region);
-    AspResult result;
+    aspdev::PlaneDevice<T> device(aspdev::thread_table(), residual, model, nx, ny, eligible);
     try {
-        Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
-                           asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
-                           asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
-                           fft_threads, options);
-        cleaner.attach(&device);
-        result = cleaner.run();
+        new_cleaner().attach(&device);
+        return cleaner->run();
     } catch (const aspdev::Replay& why) {
+        cleaner.reset();  // its arrays go before the plane runs again
         device.replay(why);
-        Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
-                           asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
-                           asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
-                           fft_threads, options);
-        result = cleaner.run();
     }
 #else
-    // Lane U1: the box pass where the plane is eligible, with its replay (clean_plane_fast).
-    const AspResult result = clean_plane_fast<T>(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle,
-                                                 max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
-                                                 asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
-                                                 asp_stop_after_hogbom_run, verbose, divergence, fft_threads, options);
+    CertifiedCall* const call = certified_call();
+    auto count = [&](std::atomic<std::int64_t> CertifiedStats::* counter) {
+        if (call) (call->stats.*counter).fetch_add(1, std::memory_order_relaxed);
+    };
+    count(&CertifiedStats::planes);
+    Snapshot<T> snapshot(residual, model, n);
+    try {
+        new_cleaner();
+        const bool open = divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0);
+        if (eligible && static_cast<double>(n) <= 0x1p33 && default_fp_state())
+            cleaner->certify(call, open ? &snapshot : nullptr);
+        const AspResult result = cleaner->run();
+        if (cleaner->certified()) count(&CertifiedStats::certified_planes);
+        return result;
+    } catch (const aspdev::Uncertain&) {
+        if (!snapshot.taken()) throw;  // not reached: without a snapshot no decision is left open
+        count(&CertifiedStats::certified_planes);
+        count(&CertifiedStats::replays);
+        cleaner.reset();  // its arrays go before the plane runs again
+        snapshot.restore();
+    }
 #endif
-    for (const auto& [k, value] : nonFinite) residual[k] = value;
-    return result;
+    return new_cleaner().run();
 }
 
 // Whether one of the n items of `a` is not finite or of magnitude 2^64 or
@@ -3050,7 +2743,7 @@ AspResult clean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask
 // top bit of the word. An and, an add and an or per item, which vectorise;
 // `threads` share the items.
 template <typename T>
-bool any_wild(Unaligned<T> a, std::size_t n, std::size_t threads) {
+bool any_wild(const T* a, std::size_t n, std::size_t threads) {
     static_assert(std::numeric_limits<T>::is_iec559 && (sizeof(T) == 4 || sizeof(T) == 8));
     using U = std::conditional_t<sizeof(T) == 8, std::uint64_t, std::uint32_t>;
     constexpr int kExponentBits = sizeof(T) == 8 ? 11 : 8;
@@ -3063,7 +2756,7 @@ bool any_wild(Unaligned<T> a, std::size_t n, std::size_t threads) {
         U any = 0;
         for (std::size_t k = b; k < e; ++k) {
             U bits;
-            std::memcpy(&bits, a.bytes + k * sizeof(T), sizeof(T));
+            std::memcpy(&bits, reinterpret_cast<const unsigned char*>(a) + k * sizeof(T), sizeof(T));
             any |= (bits & kExponent) + kCarry;
         }
         if (any >> (8 * sizeof(U) - 1)) wild.store(true, std::memory_order_relaxed);
@@ -3093,12 +2786,11 @@ namespace {
 // reads: a value that is not finite outside the search region is zero during
 // the model update (clean_plane), as in the reference.
 template <typename T>
-bool residual_needs_reference(Unaligned<T> residual, Unaligned<T> mask, std::size_t n, std::size_t threads) {
+bool residual_needs_reference(const T* residual, const CleanMask<T>& mask, std::size_t n, std::size_t threads) {
     if (!any_wild(residual, n, threads)) return false;
     for (std::size_t k = 0; k < n; ++k) {
-        const double r = static_cast<double>(residual[k]);
-        if (std::isfinite(r) ? !(std::fabs(r) < 0x1p64)
-                             : (!mask || static_cast<double>(mask[k]) > kMaskThreshold))
+        const double r = static_cast<double>(scalar_load(residual, k));
+        if (std::isfinite(r) ? !(std::fabs(r) < 0x1p64) : mask.at(k) > kMaskThreshold)
             return true;
     }
     return false;
@@ -3107,33 +2799,32 @@ bool residual_needs_reference(Unaligned<T> residual, Unaligned<T> mask, std::siz
 }  // namespace
 
 template <typename T>
-bool needs_reference(Unaligned<T> residual, Unaligned<T> model, Unaligned<T> psf, Unaligned<T> mask,
-                     std::size_t n, std::size_t npsf, int threads) {
+bool needs_reference(const T* residual, const T* model, const T* psf, const CleanMask<T>& mask, std::size_t n,
+                     std::size_t npsf, int threads) {
     const std::size_t nt = static_cast<std::size_t>(std::max(1, threads));
     return any_wild(psf, npsf, nt) || any_wild(model, n, nt) || residual_needs_reference(residual, mask, n, nt);
 }
 
 template <typename T>
-int planes_needing_reference(Unaligned<T> residual, Unaligned<T> model, Unaligned<T> psf, Unaligned<T> mask, int nt,
-                             int nf, int np_img, int np_psf, std::size_t plane, int threads,
-                             unsigned char* declined) {
+int planes_needing_reference(const T* residual, const T* model, const T* psf, const CleanMask<T>& mask, int nt, int nf,
+                             int np_img, int np_psf, std::size_t plane, int threads, unsigned char* declined) {
     const std::size_t nth = static_cast<std::size_t>(std::max(1, threads));
     const int npsf = std::max(0, nt * nf * np_psf), nplanes = std::max(0, nt * nf * np_img);
     std::vector<unsigned char> psfWild(static_cast<std::size_t>(npsf));
-    for (int q = 0; q < npsf; ++q) psfWild[q] = any_wild(psf.at(static_cast<std::size_t>(q) * plane), plane, nth);
+    for (int q = 0; q < npsf; ++q) psfWild[q] = any_wild(psf + static_cast<std::size_t>(q) * plane, plane, nth);
     int count = 0;
     for (int p = 0; p < nplanes; ++p) {
         const int q = p / np_img * np_psf + (np_psf == 1 ? 0 : p % np_img);  // its PSF plane
         const std::size_t off = static_cast<std::size_t>(p) * plane;
-        declined[p] = psfWild[q] || any_wild(model.at(off), plane, nth) ||
-                      residual_needs_reference(residual.at(off), mask.at(off), plane, nth);
+        declined[p] = psfWild[q] || any_wild(model + off, plane, nth) ||
+                      residual_needs_reference(residual + off, mask.plane(off), plane, nth);
         count += declined[p];
     }
     return count;
 }
 
 template <typename T>
-AspResult aspclean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
+AspResult aspclean_plane(T* residual, T* model, const T* psf, const CleanMask<T>& mask, int nx, int ny, double gain,
                          double threshold_per_cycle, int max_iter_per_cycle_updated, double asp_fused_threshold,
                          double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
                          int asp_scale_normalization_method, bool asp_stop_after_hogbom_run, bool verbose,
@@ -3141,14 +2832,14 @@ AspResult aspclean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> m
                          const AspOptions& options) {
     check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
                    options.asp_min_mask_coverage);
-    return clean_plane<T>(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
-                          asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
-                          asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
-                          FftThreads{std::max(1, fft_threads), nullptr}, options);
+    return clean_plane<T>(residual, model, psf, mask, nullptr, nx, ny, gain, threshold_per_cycle,
+                          max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width, asp_largest_scale,
+                          asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose,
+                          divergence, FftThreads{std::max(1, fft_threads), nullptr}, options);
 }
 
 template <typename T>
-void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nt, int nf, int np_img,
+void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask, int nt, int nf, int np_img,
                    int np_psf, int nx, int ny, double gain, const double* threshold_per_cycle,
                    const int* max_iter_per_cycle_updated, double asp_fused_threshold, double asp_psf_width,
                    int asp_largest_scale, int asp_stop_point_mode, int asp_scale_normalization_method,
@@ -3163,6 +2854,10 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
     const int nthreads = std::max(1, std::min(processing_function_threads, nplanes));
     std::atomic<int> active(nthreads);
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
+    const std::size_t npsf = plane * nt * nf * np_psf, nimg = plane * nplanes;
+    aspclean::CubePsfSpectra<T> spectra(
+        psf, nt, nf, np_img, np_psf, nx, ny,
+        aspclean::overlap(psf, npsf, residual, nimg) || aspclean::overlap(psf, npsf, model, nimg));
     std::atomic<int> next(0);
     CertifiedCall* const call = certified_call();  // lane U1, tests only: the caller's knobs and counts
 #if ASP_DEVICE
@@ -3180,7 +2875,8 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
             // A plane that needs the reference, with the threads that the
             // reference's driver gives the transforms of a plane at its start.
             if (reference.declined && reference.declined[p]) {
-                results[p] = reference.run(p, static_cast<int>(fft_threads.get()));
+                results[p] = reference.run(p, fft_threads.get());
+                spectra.done(p);
                 continue;
             }
             const int tt = p / (nf * np_img);
@@ -3189,12 +2885,12 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
             const int pidx = (np_psf == 1) ? 0 : pp;
             const std::size_t img_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_img + pp) * plane;
             const std::size_t psf_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_psf + pidx) * plane;
-            results[p] = clean_plane<T>(residual + img_off, model + img_off, psf.at(psf_off), mask.at(img_off), nx,
-                                        ny, gain, threshold_per_cycle[p], max_iter_per_cycle_updated[p],
-                                        asp_fused_threshold,
-                                        asp_psf_width, asp_largest_scale, asp_stop_point_mode,
-                                        asp_scale_normalization_method, asp_stop_after_hogbom_run, false, divergence,
-                                        fft_threads, options);
+            results[p] = clean_plane<T>(residual + img_off, model + img_off, psf + psf_off, mask.plane(img_off),
+                                        spectra.of(p), nx, ny, gain, threshold_per_cycle[p],
+                                        max_iter_per_cycle_updated[p], asp_fused_threshold, asp_psf_width,
+                                        asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
+                                        asp_stop_after_hogbom_run, false, divergence, fft_threads, options);
+            spectra.done(p);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };
@@ -3214,8 +2910,8 @@ aspdev::SetupProbe probe_setup(T* residual, T* model, const T* psf, const T* mas
     const FftThreads threads{std::max(1, o.threads), nullptr};
     const bool attached = table != nullptr;
     aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
-    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
-                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, 0.0, 100, 0.0,
+    PsfSpectra<T> spectra(psf, nx, ny);
+    Cleaner<T> cleaner(residual, model, psf, CleanMask<T>{mask, nullptr}, nx, ny, spectra, 0.1, 0.0, 100, 0.0,
                        o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
     if (attached) cleaner.attach(&device);
     return cleaner.probeSetup();
@@ -3238,8 +2934,8 @@ aspdev::UpdateProbe probe_update(T* residual, T* model, const T* psf, const T* m
     const FftThreads threads{std::max(1, o.threads), nullptr};
     const bool attached = table != nullptr;
     aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
-    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
-                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, 0.0, 100, 0.0,
+    PsfSpectra<T> spectra(psf, nx, ny);
+    Cleaner<T> cleaner(residual, model, psf, CleanMask<T>{mask, nullptr}, nx, ny, spectra, 0.1, 0.0, 100, 0.0,
                        o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
     if (attached) cleaner.attach(&device);
     return cleaner.probeUpdate(components);
@@ -3266,8 +2962,8 @@ aspdev::PhaseProbe probe_phase(T* residual, T* model, const T* psf, const T* mas
     const FftThreads threads{std::max(1, o.threads), nullptr};
     const bool attached = table != nullptr;
     aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
-    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
-                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, o.threshold,
+    PsfSpectra<T> spectra(psf, nx, ny);
+    Cleaner<T> cleaner(residual, model, psf, CleanMask<T>{mask, nullptr}, nx, ny, spectra, 0.1, o.threshold,
                        o.maxIter, 0.0, o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
     if (attached) cleaner.attach(&device);
     return cleaner.probePhase();
@@ -3290,8 +2986,8 @@ aspdev::ObjectiveProbe probe_objective(T* residual, T* model, const T* psf, cons
     const FftThreads threads{std::max(1, o.threads), nullptr};
     const bool attached = table != nullptr;
     aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
-    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
-                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, o.threshold,
+    PsfSpectra<T> spectra(psf, nx, ny);
+    Cleaner<T> cleaner(residual, model, psf, CleanMask<T>{mask, nullptr}, nx, ny, spectra, 0.1, o.threshold,
                        o.maxIter, 0.0, o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
     if (attached) cleaner.attach(&device);
     return cleaner.probeObjective(points);
@@ -3305,49 +3001,42 @@ template aspdev::ObjectiveProbe probe_objective<double>(double*, double*, const 
                                                         std::shared_ptr<aspdev::DeviceTable>,
                                                         const std::vector<std::array<double, 2>>&);
 #endif
-template bool needs_reference<float>(Unaligned<float>, Unaligned<float>, Unaligned<float>, Unaligned<float>,
+template bool needs_reference<float>(const float*, const float*, const float*, const CleanMask<float>&, std::size_t,
+                                     std::size_t, int);
+template bool needs_reference<double>(const double*, const double*, const double*, const CleanMask<double>&,
                                       std::size_t, std::size_t, int);
-template bool needs_reference<double>(Unaligned<double>, Unaligned<double>, Unaligned<double>, Unaligned<double>,
-                                       std::size_t, std::size_t, int);
-template int planes_needing_reference<float>(Unaligned<float>, Unaligned<float>, Unaligned<float>, Unaligned<float>,
+template int planes_needing_reference<float>(const float*, const float*, const float*, const CleanMask<float>&, int,
+                                             int, int, int, std::size_t, int, unsigned char*);
+template int planes_needing_reference<double>(const double*, const double*, const double*, const CleanMask<double>&,
                                               int, int, int, int, std::size_t, int, unsigned char*);
-template int planes_needing_reference<double>(Unaligned<double>, Unaligned<double>, Unaligned<double>,
-                                               Unaligned<double>, int, int, int, int, std::size_t, int, unsigned char*);
-template AspResult aspclean_plane<float>(float*, float*, Unaligned<float>, Unaligned<float>, int, int, double, double,
-                                         int, double, double, int, int, int, bool, bool,
+template AspResult aspclean_plane<float>(float*, float*, const float*, const CleanMask<float>&, int, int, double,
+                                         double, int, double, double, int, int, int, bool, bool,
                                          const deconvolvers::DivergenceControl<double>&, int, const AspOptions&);
-template AspResult aspclean_plane<double>(double*, double*, Unaligned<double>, Unaligned<double>, int, int, double,
+template AspResult aspclean_plane<double>(double*, double*, const double*, const CleanMask<double>&, int, int, double,
                                           double, int, double, double, int, int, int, bool, bool,
                                           const deconvolvers::DivergenceControl<double>&, int, const AspOptions&);
-template void aspclean_cube<float>(float*, float*, Unaligned<float>, Unaligned<float>, int, int, int, int, int, int,
+template void aspclean_cube<float>(float*, float*, const float*, const CleanMask<float>&, int, int, int, int, int, int,
                                    double, const double*, const int*, double, double, int, int, int, bool, int,
                                    const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                    const ReferencePlanes&);
-template void aspclean_cube<double>(double*, double*, Unaligned<double>, Unaligned<double>, int, int, int, int, int,
+template void aspclean_cube<double>(double*, double*, const double*, const CleanMask<double>&, int, int, int, int, int,
                                     int, double, const double*, const int*, double, double, int, int, int, bool, int,
                                     const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                     const ReferencePlanes&);
 
 // Lane U1, tests only (_aspclean_fast_ext._pass_check): the box pass on given values, beside the reference's serial
 // lines on them (peakResidualMasked's loop over the bounding box, then find_max_abs_mask_box's serial scan), so T5u
-// can compare the two bit for bit and check the radius; with `useBytes`, the box pass reads the mask as
-// bytes (U1.2), which needs a mask of 1.0 and +0.0 in the box.
+// can compare the two bit for bit and check the radius.
 template <typename T>
-PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, const int box[4], const int bbox[4],
-                     int threads, bool useBytes) {
-    Mat w(nx, ny);
-    std::copy(mask0, mask0 + static_cast<std::size_t>(nx) * ny, w.d.begin());
+PassCheck pass_check(const T* residual, const bool* mask0, int nx, int ny, const int box[4], const int bbox[4],
+                     int threads) {
+    Buf<ScaleBits> masks(static_cast<std::size_t>(nx) * ny);
+    for (std::size_t k = 0; k < masks.size(); ++k) masks[k] = scalar_load(mask0, k);
     const Box b{box[0], box[1], box[2], box[3]};
     std::vector<RowExtrema> rows;
     std::vector<double> sums;
     const std::size_t nt = static_cast<std::size_t>(std::max(1, threads));
-    ByteMask bm;
-    if (useBytes && !byte_mask(w, b, bm))
-        throw std::invalid_argument("_pass_check: byte_mask=True needs a mask of 1.0 and +0.0 in the box");
-    const BoxPass p =
-        useBytes ? box_pass(residual, [&](int j) { return bm.row(j); }, nx, ny, b, nt, rows, sums)
-              : box_pass(residual, [&](int j) { return w.d.data() + static_cast<std::size_t>(j) * nx; }, nx, ny, b, nt,
-                         rows, sums);
+    const BoxPass p = box_pass(residual, masks.data(), nx, ny, b, nt, rows, sums);
     PassCheck out;
     out.peak = std::max(std::fabs(p.maxVal), std::fabs(p.minVal));
     out.peak_signed = std::fabs(p.maxVal) >= std::fabs(p.minVal) ? p.maxVal : p.minVal;
@@ -3362,12 +3051,12 @@ PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, con
     for (int j = bbox[1]; j <= bbox[3]; ++j) {
         const bool inRows = (j >= b.j0 && j <= b.j1);
         const T* drow = residual + static_cast<std::size_t>(j) * nx;
-        const double* mrow = w.d.data() + static_cast<std::size_t>(j) * nx;
+        const ScaleBits* bits = masks.data() + static_cast<std::size_t>(j) * nx;
         for (int i = bbox[0]; i <= bbox[2]; ++i) {
             const double d = static_cast<double>(drow[i]);
             bboxSumSquares += d * d;
             if (inRows && i >= b.i0 && i <= b.i1) {
-                const double v = d * mrow[i];
+                const double v = d * weight(bits[i], 0);
                 sumSquares += v * v;
                 if (v > maxVal) maxVal = v;
                 if (v < minVal) minVal = v;
@@ -3378,13 +3067,12 @@ PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, con
     out.serial_peak_signed = std::fabs(maxVal) >= std::fabs(minVal) ? maxVal : minVal;
     out.serial_sum = sumSquares;
     out.serial_bbox_sum = bboxSumSquares;
-    std::vector<RowExtrema> scratch;
-    find_max_abs_mask_box(residual, w, b, out.serial_search, out.serial_search_i, out.serial_search_j, 1, scratch);
+    find_max_abs_mask_box(residual, masks.data(), nx, ny, b, out.serial_search, out.serial_search_i,
+                          out.serial_search_j, 1, rows);
     return out;
 }
 
-template PassCheck pass_check<float>(const float*, const double*, int, int, const int[4], const int[4], int, bool);
-template PassCheck pass_check<double>(const double*, const double*, int, int, const int[4], const int[4], int,
-                                     bool);
+template PassCheck pass_check<float>(const float*, const bool*, int, int, const int[4], const int[4], int);
+template PassCheck pass_check<double>(const double*, const bool*, int, int, const int[4], const int[4], int);
 
 }  // namespace aspclean_fast

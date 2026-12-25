@@ -21,8 +21,8 @@ pass. The outputs stay the reference's bits at every thread count.
   its cached searches and its restores at run ends, the same at every thread
   count; stops inside runs, the divergence test on box-pass sums included.
 * T7u: the forced fallbacks (bind's test option ``_force``: ``radius_scale``,
-  ``replay_at``), the double mask rows (``byte_mask``), and the refused knobs,
-  by ``impl("asp", entry, "fast", _force=...)`` and by ``_with_force``.
+  ``replay_at``) and the refused knobs, by
+  ``impl("asp", entry, "fast", _force=...)`` and by ``_with_force``.
 * T8u: planes that keep the serial bookkeeping (the history, the stop after a
   Hogbom run, no Hogbom runs, the model as the residual, no budget, no search
   region, another floating-point state, a snapshot that cannot be allocated)
@@ -70,6 +70,7 @@ DEVICE_FILES = (
     "dev_exports.map",
     "include/asp_gpu_exec.hpp",
     "src/asp_gpu_exec.cpp",
+    "include/asp_fft.hpp",
     "include/pocketfft_plans.hpp",
     "python/pocketfft_entries.hpp",
 )
@@ -78,7 +79,6 @@ NOTICE_START = "// Derived from pocketfft"
 STATS = (
     "planes",
     "certified_planes",
-    "byte_mask_planes",
     "snapshots",
     "box_passes",
     "cached_searches",
@@ -297,26 +297,22 @@ def test_the_box_pass_is_the_serial_scans(shape, dtype, kind):
     column, row) are the bits of the reference's serial lines (the fast's
     copy of them and NumPy), the serial sum of squares lies within the radius
     of the box pass's sum, and every output is the same at threads 1, 3, 6, 0
-    and -1, with the mask read as doubles or as bytes (U1.2)."""
+    and -1."""
     rng = np.random.default_rng(
         zlib.crc32(f"{shape} {np.dtype(dtype).name} {kind}".encode())
     )
     residual = _values(kind, shape, dtype, rng)
-    mask0 = (rng.random(shape) < 0.85).astype(np.float64)
+    mask0 = rng.random(shape) < 0.85
     for name, (box, bbox) in _box_cases(*shape).items():
         mask0_box = mask0.copy()
         if name == "whole":
-            mask0_box[0, 0] = 1.0
-        # the mask as doubles, and as bytes (U1.2: the mask holds only 1.0 and +0.0)
-        runs = [(t, byte_mask) for byte_mask in (False, True) for t in THREADS]
+            mask0_box[0, 0] = True
         outs = [
-            ext._pass_check(
-                residual, mask0_box, list(box), list(bbox), threads=t, byte_mask=b
-            )
-            for t, b in runs
+            ext._pass_check(residual, mask0_box, list(box), list(bbox), threads=t)
+            for t in THREADS
         ]
         first = outs[0]
-        for t, out in zip(runs, outs, strict=True):
+        for t, out in zip(THREADS, outs, strict=True):
             assert json.dumps(out, default=repr) == json.dumps(first, default=repr), (
                 name,
                 t,
@@ -334,7 +330,9 @@ def test_the_box_pass_is_the_serial_scans(shape, dtype, kind):
         assert first["terms"] == max(0, box[2] - box[0] + 1) * max(
             0, box[3] - box[1] + 1
         )
-        peak, signed, search, serial = _oracle(residual, mask0_box, box)
+        peak, signed, search, serial = _oracle(
+            residual, mask0_box.astype(np.float64), box
+        )
         assert _bits(first["serial_peak"]) == _bits(peak), where
         assert _bits(first["serial_peak_signed"]) == _bits(signed), where
         assert (_bits(s_value), s_i, s_j) == (_bits(search[0]), search[1], search[2]), (
@@ -351,19 +349,11 @@ def test_the_box_pass_is_the_serial_scans(shape, dtype, kind):
 
 def test_the_pass_check_refuses_bad_boxes():
     residual = np.zeros((8, 9))
-    mask0 = np.ones((8, 9))
+    mask0 = np.ones((8, 9), dtype=bool)
     with pytest.raises(ValueError, match="box in bbox"):
         ext._pass_check(residual, mask0, [0, 0, 9, 7], [0, 0, 8, 7])
     with pytest.raises(ValueError, match="mask0 must be"):
-        ext._pass_check(residual, mask0.astype(np.float32), [0, 0, 8, 7], [0, 0, 8, 7])
-    with pytest.raises(ValueError, match="byte_mask=True needs a mask of 1.0 and"):
-        ext._pass_check(
-            residual, 0.5 * mask0, [0, 0, 8, 7], [0, 0, 8, 7], byte_mask=True
-        )
-    with pytest.raises(ValueError, match="byte_mask=True needs a mask of 1.0 and"):
-        ext._pass_check(
-            residual, -0.0 * mask0, [0, 0, 8, 7], [0, 0, 8, 7], byte_mask=True
-        )
+        ext._pass_check(residual, mask0.astype(np.float64), [0, 0, 8, 7], [0, 0, 8, 7])
 
 
 # ---------------------------------------------------------------- T6u
@@ -673,8 +663,7 @@ def test_wide_radii_with_a_factor_of_one_are_the_references(scale, replays):
         ({"replay_at": 2**63}, f"replay_at={2**63}: expected an int >= 0"),
         ({"radius_scale": 10**400}, "radius_scale=10{400}: expected a finite number"),
         ({"snapshot_fails": 1}, "snapshot_fails=1: expected True or False"),
-        ({"byte_mask": 0}, "byte_mask=0: expected True or False"),
-        ({"byte_mask": None}, "byte_mask=None: expected True or False"),
+        ({"byte_mask": True}, "unknown knob 'byte_mask'"),
         ({1: 2}, "keys are knob names"),
     ],
 )
@@ -706,10 +695,9 @@ def test_bind_takes_force_as_its_test_option(monkeypatch):
         "radius_scale": 1.0,
         "replay_at": 0,
         "snapshot_fails": False,
-        "byte_mask": True,
     }
     assert ext._parse_force({}) == defaults
-    knobs = {"radius_scale": 4, "replay_at": 3, "byte_mask": False}
+    knobs = {"radius_scale": 4, "replay_at": 3}
     parsed = ext._parse_force(knobs)
     assert parsed == defaults | knobs and type(parsed["radius_scale"]) is float
     calls = []
@@ -741,26 +729,6 @@ def test_bind_takes_force_as_its_test_option(monkeypatch):
     with pytest.raises(ValueError, match="'dispatch' is not an entry of"):
         fast_aspclean.bind("dispatch", _force={})
     assert not calls
-
-
-@pytest.mark.parametrize("entry", ["clean", "clean_cube"])
-def test_the_double_mask_rows_are_the_references(entry):
-    """T7u: ``byte_mask=False`` keeps every box pass on the scale-0 mask's
-    double rows, which no production plane reads (its scale-0 mask holds only
-    1.0 and +0.0, so the box pass reads it as bytes, U1.2): the reference's
-    bits at threads 1, 3, 6, 0 and -1, no certified plane on the bytes; by
-    default every one, with the same other counts."""
-    if entry == "clean":
-        inputs, fused = _scene(128, "disk", 120, seed=1)
-        options, planes = PRODUCTION | {"asp_fused_threshold": fused}, 1
-    else:
-        inputs, fused = _cube()
-        options, planes = fast_suite.CORAL | {"asp_fused_threshold": fused}, 3
-    _, doubles = _check(inputs, entry, force={"byte_mask": False}, **options)
-    assert doubles["certified_planes"] == planes and doubles["box_passes"] > 0, doubles
-    assert doubles["byte_mask_planes"] == 0, doubles
-    _, default = _check(inputs, entry, threads=(1,), **options)
-    assert default == doubles | {"byte_mask_planes": planes}, (default, doubles)
 
 
 # ---------------------------------------------------------------- T8u

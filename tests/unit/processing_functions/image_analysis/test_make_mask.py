@@ -12,8 +12,8 @@ def _build_img_xds(shape=(1, 1, 1, 64, 64), pb_var="PRIMARY_BEAM", mask_var=None
     """Build a minimal image Dataset with a Gaussian primary beam, an
     optional pre-existing boolean mask, and a ``data_groups`` attribute
     referencing them under the ``"image"`` group."""
-    l = np.linspace(-0.05, 0.05, shape[4])
-    m = np.linspace(-0.05, 0.05, shape[3])
+    l = np.linspace(-0.05, 0.05, shape[3])
+    m = np.linspace(-0.05, 0.05, shape[4])
     L, M = np.meshgrid(l, m, indexing="ij")
     sigma = 0.02
     pb_plane = np.exp(-((L**2 + M**2) / (2 * sigma**2)))
@@ -180,6 +180,24 @@ def test_make_mask_handles_nan_in_primary_beam():
     make_mask(img_xds, primary_beam_limit=primary_beam_limit)
 
     np.testing.assert_array_equal(img_xds["MASK"].values, expected)
+
+
+@pytest.mark.parametrize("limit", [0.5, 0.0])
+def test_make_mask_at_the_limit_and_where_the_primary_beam_is_zero(limit):
+    """A pixel at the limit is in the mask, one whose primary beam is 0 never is. The
+    mask has the attributes of the primary beam."""
+    img_xds = _build_img_xds(shape=(1, 1, 1, 4, 5))
+    primary_beam = img_xds["PRIMARY_BEAM"]
+    primary_beam.attrs["units"] = "1"
+    primary_beam.values[...] = 0.25
+    primary_beam.values[0, 0, 0, 1, :3] = 1.0, 0.5, 0.0
+    expected = np.full((4, 5), limit == 0)
+    expected[1, :3] = True, True, False
+
+    make_mask(img_xds, primary_beam_limit=limit)
+
+    np.testing.assert_array_equal(img_xds["MASK"].values[0, 0, 0], expected)
+    assert img_xds["MASK"].attrs == {"units": "1"}
 
 
 def test_make_mask_description_appends_on_repeat_call():

@@ -21,7 +21,9 @@ __all__ = [
     "ifft2",
     "rfft2",
     "irfft2",
+    "fft",
     "ifft",
+    "rfft",
     "irfft",
     "set_workers",
     "fftshift",
@@ -599,6 +601,54 @@ def irfft2(
     )
 
 
+def fft(
+    x,
+    n=None,
+    axis=-1,
+    norm=None,
+    overwrite_x=False,
+    processing_function_threads=None,
+    *,
+    fft_backend,
+):
+    """One-dimensional FFT in the library ``fft_backend`` names.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Input array.
+    n, axis, norm, overwrite_x
+        As ``scipy.fft.fft``.
+    processing_function_threads : int, optional
+        As ``fft2``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library.
+
+    Returns
+    -------
+    numpy.ndarray
+        The transform; with ``overwrite_x`` it may be held in the memory of ``x``.
+
+    Raises
+    ------
+    ValueError
+        ``fft_backend`` is not one of the three names.
+    ImportError
+        The library is not installed.
+    """
+    library = _library(fft_backend)
+    if fft_backend == "numpy":
+        return library.fft(x, n=n, axis=axis, norm=norm)
+    return library.fft(
+        x,
+        n=n,
+        axis=axis,
+        norm=norm,
+        overwrite_x=overwrite_x,
+        workers=processing_function_threads,
+    )
+
+
 def ifft(
     x,
     n=None,
@@ -665,6 +715,54 @@ def ifft(
         ).execute()
         return x
     return library.ifft(
+        x,
+        n=n,
+        axis=axis,
+        norm=norm,
+        overwrite_x=overwrite_x,
+        workers=processing_function_threads,
+    )
+
+
+def rfft(
+    x,
+    n=None,
+    axis=-1,
+    norm=None,
+    overwrite_x=False,
+    processing_function_threads=None,
+    *,
+    fft_backend,
+):
+    """One-dimensional FFT of a real array in the library ``fft_backend`` names.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Real input array.
+    n, axis, norm, overwrite_x
+        As ``scipy.fft.rfft``.
+    processing_function_threads : int, optional
+        As ``fft2``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library.
+
+    Returns
+    -------
+    numpy.ndarray
+        The half spectrum, complex in the precision of ``x``.
+
+    Raises
+    ------
+    ValueError
+        ``fft_backend`` is not one of the three names.
+    ImportError
+        The library is not installed.
+    """
+    library = _library(fft_backend)
+    if fft_backend == "numpy":
+        return library.rfft(x, n=n, axis=axis, norm=norm)
+    return library.rfft(
         x,
         n=n,
         axis=axis,

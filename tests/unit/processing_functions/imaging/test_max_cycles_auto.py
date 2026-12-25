@@ -656,7 +656,17 @@ STOKES_I, STOKES_Q = Key(time=0, pol=0, chan=0), Key(time=0, pol=1, chan=0)
 class TestFftBackend:
     """The processing function hands its fft_backend to the FFT module."""
 
-    FUNCTIONS = ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft", "set_workers")
+    FUNCTIONS = (
+        "fft2",
+        "ifft2",
+        "rfft2",
+        "irfft2",
+        "fft",
+        "ifft",
+        "rfft",
+        "irfft",
+        "set_workers",
+    )
 
     @classmethod
     def backends(cls, monkeypatch, fft_backend, **arguments):
@@ -701,7 +711,7 @@ class TestFftBackend:
             "make_auto_mask",
         }
         mask = {name for caller, name, _ in seen if caller == "make_auto_mask"}
-        assert mask == {"set_workers", "rfft2", "irfft2"}
+        assert mask == {"set_workers", "rfft", "fft", "ifft", "irfft"}
 
 
 class TestAutoMaskFlag:

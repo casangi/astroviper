@@ -1615,12 +1615,11 @@ def asp_clean(
         (``processing_function_threads // n_planes`` per plane), so a
         single-channel model update uses them too. Default 1.
     mask_cube : numpy.ndarray, optional
-        5-D mask array with the same shape as ``residual_cube``. Unlike
-        the Hogbom binding (which takes a ``bool`` mask), the Asp binding
-        takes a numeric mask of the same dtype as the images (it is
-        convolved with each scale internally). A ``bool`` mask is
-        converted to that dtype (the only place a copy may be made).
-        ``None`` cleans the whole image.
+        5-D mask array with the same shape as ``residual_cube``, which is
+        convolved with each scale internally. A C-contiguous ``bool`` mask is
+        read where it lies; a mask of numbers is converted to the dtype of the
+        images, a copy where it has another one. ``None`` cleans the whole
+        image.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -1687,14 +1686,15 @@ def asp_clean(
         f"Running Asp CLEAN on cube with processing_function_threads={processing_function_threads}"
     )
 
-    # The Asp binding takes a numeric mask matching the image dtype (it is
-    # convolved with each scale). Convert if needed; an empty array means
-    # "clean everywhere". ``ascontiguousarray`` is a no-op when the mask is
-    # already the right dtype and layout.
-    if mask_cube is not None:
-        mask_arg = np.ascontiguousarray(mask_cube, dtype=residual_cube.dtype)
-    else:
+    # The Asp binding takes a bool mask, one byte per pixel, or one of the
+    # images' dtype; an empty array means "clean everywhere".
+    # ``ascontiguousarray`` is a no-op when the mask is already the right dtype
+    # and layout.
+    if mask_cube is None:
         mask_arg = np.array([], dtype=residual_cube.dtype)
+    else:
+        mask_dtype = bool if mask_cube.dtype == bool else residual_cube.dtype
+        mask_arg = np.ascontiguousarray(mask_cube, dtype=mask_dtype)
 
     # Per-plane iteration control: each (time, frequency, polarization) plane
     # is cleaned with its own iteration limit and threshold_per_cycle. Asp uses a
@@ -1704,8 +1704,11 @@ def asp_clean(
     )
     # A plane whose search region (mask above the kernel's 0.99) holds a pixel
     # that is not a number gets no iterations, as with the Hogbom kernels.
-    search = None if mask_cube is None else mask_cube > 0.99
+    search = mask_cube
+    if mask_cube is not None and mask_cube.dtype != bool:
+        search = mask_cube > 0.99
     start_peak = _hogbom_peak_cube(residual_cube, search, (-1, -1, -1, -1))
+    del search
     max_iter_per_cycle_updated = np.where(
         np.isnan(start_peak), 0, max_iter_per_cycle_updated
     ).astype(max_iter_per_cycle_updated.dtype)

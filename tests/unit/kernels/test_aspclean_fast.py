@@ -693,6 +693,20 @@ def test_float32(scene):
         _check(inputs, **KERNEL, **RECORD, asp_min_mask_coverage=coverage)
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_a_bool_mask(entry, dtype):
+    """A bool mask is the mask of zeros and ones, with which the reference runs."""
+    inputs = _plane(*_tight(holes=True), dtype) if entry == "clean" else _cube(dtype)
+    of_bool = inputs | {"mask": inputs["mask"] > 0.99}
+    inputs = inputs | {"mask": of_bool["mask"].astype(dtype)}
+    options = CORAL | {"record_iteration_history": True}
+    expected = _call(REFERENCE[entry], inputs, REFERENCE_THREADS, options)
+    assert np.any(expected[1])
+    for function in (REFERENCE[entry], FAST[entry]):
+        _assert_same(_call(function, of_bool, 3, options), expected, entry)
+
+
 def test_float32_mask_at_the_search_threshold():
     """0.99 in float32 is above 0.99 (in the search region), the float below
     it is not."""
@@ -798,7 +812,7 @@ def test_any_thread_count(threads):
 
 def test_mapped_work_buffers():
     """A 768^2 plane, whose work buffers of 4 MB or more are mapped from the
-    system and unmapped when they are freed (``asp_fft2.hpp``), twice in a
+    system and unmapped when they are freed (``work_buffer.hpp``), twice in a
     row."""
     n = 768
     psf = _psf(n, n, 3.0)
@@ -810,13 +824,10 @@ def test_mapped_work_buffers():
         _check(inputs, threads=(1, 6), **CORAL, **RECORD)
 
 
-def test_unfused_scale_convolutions():
-    """A 480 x 8192 plane whose mask box covers every row: the rows of the
-    four scale convolutions of its mask (4 x 480 x 4097 complex values, 126 MB)
-    and those of its search exceed the 96 MiB one fused column pass may hold,
-    so each scale makes its own passes (convolveScalesRows)."""
+def test_a_wide_plane_whose_mask_box_covers_every_row():
+    """A 480 x 8192 plane: rows much longer than columns, no row that a transform
+    can leave out."""
     ny, nx = 480, 8192
-    assert 4 * ny * (nx // 2 + 1) * 16 > 96 << 20
     rng = np.random.default_rng(ny)
     dirty = _gauss(ny, nx, 240, 3200, 12.0, 2e-3) + 2e-5 * rng.standard_normal((ny, nx))
     dirty += _gauss(ny, nx, 230, 3150, 2.0, 4e-3) + _gauss(ny, nx, 250, 3260, 2.0, 3e-3)
@@ -1236,7 +1247,7 @@ def _function(path, signature):
 
 
 def test_psf_gaussian_width_is_a_verbatim_copy_of_the_reference():
-    signature = "double psf_gaussian_width(const double* psf, int nx, int ny) {"
+    signature = "double psf_gaussian_width(const T* psf, int nx, int ny) {"
     reference = _function(
         "src/astroviper/processing_functions/imaging/model_update/deconvolvers/aspclean/src/asp_clean.cpp",
         signature,
@@ -1514,29 +1525,35 @@ def test_misaligned_arrays_copy_only_the_residual_and_the_model(run_python):
 def test_arguments_that_are_the_residual(alias, shifted):
     """One array passed as the residual and as the model, the PSF or the mask:
     the kernel sees the updates of it, as the reference does (given an aligned
-    array: it reads a misaligned one in place, which is undefined). As a mask,
-    the residual has a value that is not finite outside its search region,
-    which the model update sets aside: zero, then its value again."""
-    psf, dirty, threshold = _scene("holes")["psf"], _scene("holes")["residual"], 1e-3
+    array: it reads a misaligned one in place, which is undefined). As a PSF or
+    a mask, the residual has a value that is not finite outside its search region,
+    which the model update sets aside: zero, then its value again. The PSF is
+    that of the start, with the zero."""
+    scene, threshold = _scene("holes"), 1e-3
     scale = 1000.0 if alias == "mask" else 1.0
-    dirty = scale * np.array(dirty)
-    if alias == "mask":
+    dirty = scale * np.array(scene["residual"])
+    if alias != "model":
         dirty[2, 3] = np.nan
-    options = KERNEL | RECORD
+    # The residual-shaped components are subtracted with all pixels of the PSF.
+    options = (CORAL if alias == "psf" else KERNEL) | RECORD
 
-    def run(function, array):
+    def run(function, array, **others):
         arguments = {
-            "psf": psf,
+            "psf": scene["psf"],
             "model": np.zeros_like(array),
-            "mask": np.array([]),
+            "mask": scene["mask"] if alias == "psf" else np.array([]),
             "threshold_per_cycle": scale * threshold,
             "max_iter_per_cycle_updated": 40,
         }
-        arguments |= {"residual": array, alias: array}
+        arguments |= {"residual": array, alias: array} | others
         result = function(**arguments, processing_function_threads=3, **options)
         return np.array(array), np.array(arguments["model"]), result
 
     expected = run(REFERENCE["clean"], dirty.copy())
+    if alias == "psf":
+        assert scene["mask"][2, 3] == 0
+        two_arrays = run(REFERENCE["clean"], dirty.copy(), psf=np.nan_to_num(dirty))
+        _assert_same(expected, two_arrays, "the reference with a PSF of its own")
     array = _misaligned(dirty) if shifted else dirty.copy()
     _assert_same(run(FAST["clean"], array), expected, alias)
 
@@ -1759,10 +1776,9 @@ print("RESULT", json.dumps({f"{s} {k} {e} {t}": run(k, e, t, v) for s, v in stat
 def test_floating_point_state_of_the_calling_thread(run_python):
     """Flush-to-zero and denormals-are-zero, or rounding toward zero, set on
     the calling thread after the pools have started (whose threads keep the
-    default): the pool's tasks run in the calling thread's state, so the bits
-    do not depend on the thread count; with FTZ and DAZ they are the
-    reference's at 1 thread and here at 4 too (its transforms, on its pool,
-    see no subnormal number)."""
+    default): the tasks of both pools run in the calling thread's state, so the
+    bits do not depend on the thread count; with FTZ and DAZ they are the
+    reference's."""
     r = json.loads(run_python("-c", FP_STATE).rpartition("RESULT ")[2])
     runs = (("fast", 1), ("fast", 4), ("ref", 1), ("ref", 4))
     for entry in ENTRIES:
@@ -1773,7 +1789,8 @@ def test_floating_point_state_of_the_calling_thread(run_python):
         assert len(bits["default"]) == 1, entry
         assert len(bits["ftz_daz"]) == 1, entry
         assert bits["ftz_daz"] != bits["default"], f"{entry}: no subnormal number"
-        assert r[f"toward_zero fast {entry} 1"] == r[f"toward_zero fast {entry} 4"]
+        for k in ("fast", "ref"):
+            assert r[f"toward_zero {k} {entry} 1"] == r[f"toward_zero {k} {entry} 4"]
 
 
 # ---------------------------------------------------------------- the switch

@@ -1414,7 +1414,7 @@ def _fft_backends_seen(monkeypatch):
     from astroviper.processing_functions import fft
 
     seen = []
-    for name in ("rfft2", "irfft2", "ifft", "irfft", "set_workers"):
+    for name in ("rfft2", "irfft2", "fft", "ifft", "rfft", "irfft", "set_workers"):
         real = getattr(fft, name)
 
         def spy(*args, _real=real, _name=name, **kwargs):

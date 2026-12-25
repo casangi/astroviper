@@ -2,10 +2,11 @@
 // CASA synthesis/MeasurementEquations/AspMatrixCleaner.cc (the active "gold"
 // objective path) and synthesis/ImagerObjects/SDAlgorithmAAspClean.cc.
 //
-// casacore types are replaced with the small `Mat` double-precision matrix
-// below and raw pointers into the caller's (Python-owned) buffers; FFTServer
-// is replaced by processing_functions/include/fft.hpp (pocketfft) and ALGLIB
-// by asp_lbfgs.hpp.
+// casacore types are replaced with row-major [ny][nx] arrays (pixel (i, j) at
+// j * nx + i, i the fast "x" axis, as a casacore Matrix of shape (nx, ny)) and
+// raw pointers into the caller's (Python-owned) buffers; FFTServer is replaced
+// by processing_functions/include/fft.hpp (pocketfft) and ALGLIB by
+// asp_lbfgs.hpp.
 //
 // The algorithm is CASA's, but the convolutions are not computed the same way:
 //  * CASA convolves on the image grid with circular FFTs, so the PSF response
@@ -15,12 +16,15 @@
 //    objective convolves the Aspen's box with the PSF exactly on a grid of
 //    two box sizes (or on the same padded grid, whichever is smaller).
 //  * The Aspen and the scale images are separable, so their spectra are outer
-//    products of 1-D transforms; every image is real, so every 2-D transform
-//    is a real one on half spectra, and the work buffers are reused instead of
-//    allocated per transform.
+//    products of 1-D transforms, and every image is real, so every 2-D
+//    transform is a real one on half spectra. Its rows are used as they come
+//    out: no smoothed residual or PSF response is stored as an image, and rows
+//    that nothing reads are not computed.
 //  * Point components (scale 0, and every Hogbom iteration) need no transform:
 //    the residual loses the shifted PSF directly.
 //  * The peak searches scan only the box where their mask can be nonzero.
+//  * The masks of the scales are one bit each of one byte per pixel, and planes
+//    with the same PSF share its spectra.
 // None of this changes what is computed beyond rounding.
 
 #include "../include/asp_clean.hpp"
@@ -39,14 +43,13 @@
 #include <utility>
 #include <vector>
 
-#include "fft.hpp"
+#include "fft_passes.hpp"
 #include "../include/asp_lbfgs.hpp"
+#include "../include/asp_storage.hpp"
 
 namespace aspclean {
 
 namespace {
-
-using cd = std::complex<double>;
 
 // Complex product without the NaN recovery of std::complex's operator*
 // (the operands here are always finite).
@@ -56,29 +59,6 @@ inline cd mul(const cd& a, const cd& b) {
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kSqrtTwoPi = 2.5066282746310002;
-// A pixel belongs to the search region where the mask is above this value.
-constexpr double kMaskThreshold = 0.99;
-
-// ---------------------------------------------------------------------------
-// Lightweight column-compatible 2-D matrix of doubles.
-//
-// Element (i, j) lives at d[j*nx + i] with i the fast ("x") axis. This matches
-// both a C-contiguous numpy array of shape (ny, nx) and a casacore
-// Matrix<Float> of shape (nx, ny), so the ported index expressions are
-// unchanged from the original source.
-// ---------------------------------------------------------------------------
-struct Mat {
-    int nx = 0, ny = 0;
-    std::vector<double> d;
-
-    Mat() = default;
-    Mat(int nx_, int ny_) : nx(nx_), ny(ny_), d(static_cast<std::size_t>(nx_) * ny_, 0.0) {}
-
-    double& operator()(int i, int j) { return d[static_cast<std::size_t>(j) * nx + i]; }
-    double operator()(int i, int j) const { return d[static_cast<std::size_t>(j) * nx + i]; }
-    void zero() { std::fill(d.begin(), d.end(), 0.0); }
-    std::size_t size() const { return d.size(); }
-};
 
 // Recentre (fftshift) a real image so the corner-origin convolution result is
 // moved back to the image centre: out(i,j) = in((i+cx)%nx, (j+cy)%ny).
@@ -107,42 +87,45 @@ void conv_from_spectra(const std::vector<cd>& xfrA, const std::vector<cd>& xfrB,
     flip_inplace(out, nx, ny);
 }
 
-// Inclusive pixel box [i0, i1] x [j0, j1]; empty when i1 < i0.
-struct Box {
-    int i0 = 0, j0 = 0, i1 = -1, j1 = -1;
-};
-
 // findMaxAbsMask (casacore minMaxMasked, then the larger in absolute value,
-// signed value returned) of (array * weight), for an [ny][nx] array `a`
-// (of the residual's type, or double) whose product with the weight is zero
-// outside `box`: the same value and position as the scan of the whole image,
-// from the box alone. The whole-image scan starts from pixel (0, 0) and keeps
-// the first pixel (in scan order) that reaches the extreme value; a nonzero
-// extreme lies in the box, and a zero one is reported at (0, 0) as the
+// signed value returned) of (image * mask of scale s) for an [ny][nx] image
+// whose product with the mask is zero outside `box`: the same value and
+// position as the scan of the whole image, from the rows of the box alone,
+// given one after the other. The whole-image scan starts from pixel (0, 0) and
+// keeps the first pixel (in scan order) that reaches the extreme value; a
+// nonzero extreme lies in the box, and a zero one is reported at (0, 0) as the
 // whole-image scan does whenever it matters (both extremes zero). The cleaner
 // always runs with a mask present (CASA's driver always supplies a mask
 // image, all-ones when "clean everywhere"), so only the masked finder is
 // needed.
-template <typename V>
-void find_max_abs_mask_box(const V* a, const Mat& w, const Box& box, double& maxAbs,
-                           int& posI, int& posJ) {
-    const int nx = w.nx, ny = w.ny;
-    double mn = 0.0, mx = 0.0;
-    int mnI = 0, mnJ = 0, mxI = 0, mxJ = 0;
-    if (box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1)
-        mn = mx = static_cast<double>(astroviper::scalar_load(a, 0)) * w(0, 0);
-    for (int j = box.j0; j <= box.j1; ++j) {
-        const V* arow = a + static_cast<std::size_t>(j) * nx;
-        const double* wrow = w.d.data() + static_cast<std::size_t>(j) * nx;
-        for (int i = box.i0; i <= box.i1; ++i) {
-            const double v = static_cast<double>(astroviper::scalar_load(arow, i)) * astroviper::scalar_load(wrow, i);
-            if (v > mx) { mx = v; mxI = i; mxJ = j; }
-            if (v < mn) { mn = v; mnI = i; mnJ = j; }
+class PeakSearch {
+public:
+    PeakSearch(const Box& box, int nx, int ny, int s)
+        : box_(box), wholeImage_(box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1), s_(s) {}
+
+    // Row j of the box: the nx values of the image and the mask bits there.
+    template <typename V>
+    void row(int j, const V* values, const ScaleBits* bits) {
+        if (wholeImage_ && j == 0) mn_ = mx_ = static_cast<double>(astroviper::scalar_load(values, 0)) * weight(bits[0], s_);
+        for (int i = box_.i0; i <= box_.i1; ++i) {
+            const double v = static_cast<double>(astroviper::scalar_load(values, i)) * weight(bits[i], s_);
+            if (v > mx_) { mx_ = v; mxI_ = i; mxJ_ = j; }
+            if (v < mn_) { mn_ = v; mnI_ = i; mnJ_ = j; }
         }
     }
-    maxAbs = mx; posI = mxI; posJ = mxJ;
-    if (std::abs(mn) > std::abs(mx)) { maxAbs = mn; posI = mnI; posJ = mnJ; }
-}
+
+    void result(double& maxAbs, int& posI, int& posJ) const {
+        maxAbs = mx_; posI = mxI_; posJ = mxJ_;
+        if (std::abs(mn_) > std::abs(mx_)) { maxAbs = mn_; posI = mnI_; posJ = mnJ_; }
+    }
+
+private:
+    Box box_;
+    bool wholeImage_;
+    int s_;
+    double mn_ = 0.0, mx_ = 0.0;
+    int mnI_ = 0, mnJ_ = 0, mxI_ = 0, mxJ_ = 0;
+};
 
 // Clamp a box [blc, trc] (inclusive) into the image, keeping blc <= trc
 // (casacore LCBox::verify equivalent for our 2-D use).
@@ -186,70 +169,6 @@ double lap(std::chrono::steady_clock::time_point& start) {
     return dt;
 }
 
-// Smallest FFT length >= n that pocketfft transforms fast (2, 3, 5, 7, 11).
-int good_fft_size(int n) {
-    return static_cast<int>(pocketfft::detail::util::good_size_cmplx(static_cast<std::size_t>(std::max(n, 1))));
-}
-
-// Threads of the 2-D transforms of a plane: `total` shared evenly by the
-// planes still being cleaned (`active`; none for a plane cleaned alone), so
-// the planes that run longest get the threads of those that have finished.
-struct FftThreads {
-    int total = 1;
-    const std::atomic<int>* active = nullptr;
-
-    int get() const {
-        const int n = active ? std::max(1, active->load(std::memory_order_relaxed)) : 1;
-        return std::max(1, total / n);
-    }
-};
-
-// Half spectrum of the PSF cutout the objective's local convolution needs, on
-// an lx x ly grid: the PSF at offsets |d| <= (lx - 1) / 2 along x (and
-// (ly - 1) / 2 along y) from its centre (nx/2, ny/2), zero beyond the PSF
-// image, offset d at grid index d mod lx. An Aspen box of bx <= (lx + 1) / 2
-// pixels at grid indices [0, bx) then convolves with the cutout without
-// wrap-around onto [0, bx): every product lands at an index in
-// [-(lx - 1) / 2, bx - 1 + (lx - 1) / 2], which is never [0, bx) shifted by a
-// multiple of lx. The cutout depends on the grid only, so one spectrum serves
-// every box size (and Aspen scale) that maps to the same FFT length.
-struct PsfCutoutSpectra {
-    const double* psf;
-    int nx, ny;
-    const FftThreads* threads;
-    std::vector<std::pair<std::pair<int, int>, std::vector<cd>>> cache;
-
-    const std::vector<cd>& get(int lx, int ly) {
-        for (auto& entry : cache)
-            if (entry.first.first == lx && entry.first.second == ly) return entry.second;
-        std::vector<double> grid(static_cast<std::size_t>(lx) * ly, 0.0);
-        const int cx = nx / 2, cy = ny / 2;
-        const int hx = (lx - 1) / 2, hy = (ly - 1) / 2;
-        for (int dj = -hy; dj <= hy; ++dj) {
-            const int pj = cy + dj;
-            if (pj < 0 || pj >= ny) continue;
-            const std::size_t row = static_cast<std::size_t>((dj + ly) % ly) * lx;
-            for (int di = -hx; di <= hx; ++di) {
-                const int pi = cx + di;
-                if (pi < 0 || pi >= nx) continue;
-                grid[row + static_cast<std::size_t>((di + lx) % lx)] =
-                    astroviper::scalar_load(psf, static_cast<std::size_t>(pj) * nx + pi);
-            }
-        }
-        if (cache.size() >= 8) cache.erase(cache.begin());
-        cache.emplace_back(std::make_pair(lx, ly), astroviper::fft::rfft2_half(grid.data(), lx, ly, threads->get()));
-        return cache.back().second;
-    }
-};
-
-// Work buffers reused across iterations and objective evaluations: a large
-// std::vector gets fresh pages from the operating system on every
-// allocation, and faulting them in costs about as much as the transform.
-struct Workspace {
-    std::vector<cd> specA, specD;
-    std::vector<double> convA, convD;
-};
-
 // ---------------------------------------------------------------------------
 // Objective for the per-Aspen (amplitude, scale) optimization. This is the
 // "gold" objfunc_alglib for a single active Aspen (AspLen == 1): minimize
@@ -264,21 +183,23 @@ struct Workspace {
 // (dAspen/dscale (*) psf) are obtained: the truncated Gaussian is separable
 // and its scale derivative is a sum of three separable terms, so both spectra
 // come from four 1-D transforms, and each convolution is one inverse real
-// transform of a half spectrum.
+// transform of a half spectrum. The first convolution is stored on the pixels
+// of the sums, the second goes into them row by row.
 // ---------------------------------------------------------------------------
 template <typename T>
 struct AspObjective {
     const T* dirty;                // current residual, [ny][nx]
-    PsfCutoutSpectra& psfCutouts;  // PSF cutout spectra, cached per grid
-    const std::vector<cd>& psfXfrPad;  // PSF half spectrum on the padded image grid, centre at 0
-    int padNx, padNy;
+    PsfSpectra<T>& psfSpectra;
+    int padNx, padNy;              // the padded grid of the residual update
     int nx, ny;
     int cx, cy;                    // Aspen centre (positionOptimum)
     double inv_rescale;            // 1 / itsRescale
     const FftThreads& threads;     // FFT threads
-    Workspace& ws;
+    Buf<cd>& work;
+    Spectrum psfFT = nullptr;      // of the PSF on the grid of the last evaluation
+    int psfNx = 0, psfNy = 0;
 
-    double operator()(const std::vector<double>& x, std::vector<double>& grad) const {
+    double operator()(const std::vector<double>& x, std::vector<double>& grad) {
         const double amp = x[0];
         double asc = std::fabs(x[1]);
         if (!std::isfinite(amp) || asc < 1e-3) asc = 1e-3;  // keep finite
@@ -288,12 +209,19 @@ struct AspObjective {
         const int maxI = std::min(nx - 1, static_cast<int>(cx + sigma5));
         const int minJ = std::max(0, static_cast<int>(cy - sigma5));
         const int maxJ = std::min(ny - 1, static_cast<int>(cy + sigma5));
-        const int bx = maxI - minI + 1, by = maxJ - minJ + 1;
+        // The sums run over the pixels [minI, maxI) x [minJ, maxJ): none for a scale that
+        // has run away beyond the range of int.
+        if (maxI <= minI || maxJ <= minJ) {
+            grad[0] = grad[1] = 0.0;
+            return 0.0;
+        }
+        const int cols = maxI - minI, rows = maxJ - minJ;
+        const int bx = cols + 1, by = rows + 1;
 
         // The objective needs (Aspen (*) psf) only on the box, and the Aspen
         // is zero outside it, so the convolution is the exact linear one of
-        // the box with the PSF cutout, computed on a grid of at least two box
-        // sizes - 1 (see PsfCutoutSpectra). CASA convolves on the whole image
+        // the box with the PSF, computed on a grid of at least two box
+        // sizes - 1 (see PsfSpectra). CASA convolves on the whole image
         // with a circular FFT, which for an Aspen near an edge folds in the
         // PSF response from the opposite side.
         int lx = good_fft_size(2 * bx - 1), ly = good_fft_size(2 * by - 1);
@@ -312,7 +240,14 @@ struct AspObjective {
             px = minI;
             py = minJ;
         }
-        const std::vector<cd>& psfFT = padded ? psfXfrPad : psfCutouts.get(lx, ly);
+        const int nthreads = threads.get();
+        if (lx != psfNx || ly != psfNy) {
+            psfFT.reset();  // before the next one is made
+            psfFT = psfSpectra.on_grid(lx, ly, nthreads);
+            psfNx = lx;
+            psfNy = ly;
+        }
+        const cd* psfSpec = psfFT->data();
         const int hx = lx / 2 + 1;
 
         // Separable factors on the truncation box: g(d) = exp(-d^2 / 2 s^2)
@@ -342,46 +277,40 @@ struct AspObjective {
 
         const double norm = 1.0 / (kSqrtTwoPi * asc);
         const double dnorm = norm / asc;
-        std::vector<cd>& specA = ws.specA;
-        std::vector<cd>& specD = ws.specD;
-        specA.resize(static_cast<std::size_t>(hx) * ly);
-        specD.resize(specA.size());
-        for (int ky = 0; ky < ly; ++ky) {
-            const cd gyk = Gy[static_cast<std::size_t>(ky)];
-            const cd hyk = Hy[static_cast<std::size_t>(ky)];
-            const std::size_t base = static_cast<std::size_t>(ky) * hx;
-            for (int kx = 0; kx < hx; ++kx) {
-                const cd gxk = Gx[static_cast<std::size_t>(kx)];
-                const cd hxk = Hx[static_cast<std::size_t>(kx)];
-                const cd p = psfFT[base + kx];
-                const cd gg = mul(gxk, gyk);
-                specA[base + kx] = mul(gg, p) * norm;
-                specD[base + kx] =
-                    mul(mul(hxk, gyk) + mul(gxk, hyk) - gg, p) * dnorm;
-            }
-        }
-        std::vector<double>& convA = ws.convA;
-        std::vector<double>& convD = ws.convD;
-        convA.resize(static_cast<std::size_t>(lx) * ly);
-        convD.resize(convA.size());
-        const int nthreads = threads.get();
-        astroviper::fft::irfft2_half(specA.data(), lx, ly, convA.data(), nthreads);
-        astroviper::fft::irfft2_half(specD.data(), lx, ly, convD.data(), nthreads);
-
+        const std::size_t nSpec = static_cast<std::size_t>(hx) * rows;
+        work.resize(nSpec + (static_cast<std::size_t>(cols) * rows + 1) / 2);
+        double* aspConvPsf = reinterpret_cast<double*>(work.data() + nSpec);
+        // The rows of the sums of the inverse transform of the spectrum
+        // value(kx, ky), handed to use(j - minJ, row) one after the other.
+        auto inverse = [&](auto value, auto use) {
+            astroviper::fft::irfft_columns<double>(hx, ly, minJ + oy, rows, work.data(), nthreads, value);
+            astroviper::fft::irfft_rows_in_order(work.data(), lx, rows,
+                                                 1.0 / (static_cast<double>(lx) * static_cast<double>(ly)), nthreads, use);
+        };
+        inverse(
+            [&](int kx, int ky) {
+                return mul(mul(Gx[kx], Gy[ky]), psfSpec[static_cast<std::size_t>(ky) * hx + kx]) * norm;
+            },
+            [&](int j, const double* row) {
+                std::copy_n(row + minI + ox, cols, aspConvPsf + static_cast<std::size_t>(j) * cols);
+            });
         double func = 0.0, dA = 0.0, dS = 0.0;
-        for (int j = minJ; j < maxJ; ++j) {
-            const std::size_t row = static_cast<std::size_t>(j + oy) * lx;
-            const T* drow = dirty + static_cast<std::size_t>(j) * nx;
-            for (int i = minI; i < maxI; ++i) {
-                const std::size_t k = row + static_cast<std::size_t>(i + ox);
-                const double aspConvPsf = convA[k];
-                const double dAspConvPsf = convD[k];
-                const double res = static_cast<double>(astroviper::scalar_load(drow, i)) * inv_rescale - amp * aspConvPsf;
-                func += res * res;
-                dA += -2.0 * res * aspConvPsf;
-                dS += -2.0 * amp * res * dAspConvPsf;
-            }
-        }
+        inverse(
+            [&](int kx, int ky) {
+                const cd gxk = Gx[kx], hxk = Hx[kx], gyk = Gy[ky], hyk = Hy[ky];
+                return mul(mul(hxk, gyk) + mul(gxk, hyk) - mul(gxk, gyk), psfSpec[static_cast<std::size_t>(ky) * hx + kx]) *
+                       dnorm;
+            },
+            [&](int j, const double* dAspConvPsf) {
+                const T* drow = dirty + static_cast<std::size_t>(j + minJ) * nx + minI;
+                const double* arow = aspConvPsf + static_cast<std::size_t>(j) * cols;
+                for (int i = 0; i < cols; ++i) {
+                    const double res = static_cast<double>(astroviper::scalar_load(drow, i)) * inv_rescale - amp * arow[i];
+                    func += res * res;
+                    dA += -2.0 * res * arow[i];
+                    dS += -2.0 * amp * res * dAspConvPsf[minI + ox + i];
+                }
+            });
         grad[0] = dA;
         grad[1] = dS;
         return func;
@@ -389,21 +318,27 @@ struct AspObjective {
 };
 
 // ---------------------------------------------------------------------------
-// The Asp cleaner. Owns its internal work buffers; the residual and model are
-// referenced through raw pointers into the caller's arrays (never copied).
+// The Asp cleaner. The residual, the model, the PSF and the mask are referenced
+// through raw pointers into the caller's arrays (never copied). Its own arrays,
+// in bytes per pixel of the image: 1 for the masks of the scales, and either
+//  * for searches, fits and updates 16 to 20 for work_, 18 for the PSF on the padded
+//    grid and up to 18 for its spectra on the grids of the fits (PsfSpectra), or
+//  * for the residual-shaped components 80 per pixel of the mask's box (four
+//    arrays, the transform of one and the spectrum of the PSF): the first ones are
+//    given back before.
 // ---------------------------------------------------------------------------
 template <typename T>
 class Cleaner {
 public:
-    Cleaner(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
-            double gain, double threshold, int max_iter_per_cycle_updated,
+    Cleaner(T* residual, T* model, const T* psf, const CleanMask<T>& mask, int nx, int ny,
+            PsfSpectra<T>& psf_spectra, double gain, double threshold, int max_iter_per_cycle_updated,
             double asp_fused_threshold, double asp_psf_width, int asp_largest_scale,
             int asp_stop_point_mode, int asp_scale_normalization_method,
             bool asp_stop_after_hogbom_run, bool verbose,
             const deconvolvers::DivergenceControl<double>& divergence, const FftThreads& fft_threads,
             const AspOptions& options = AspOptions{})
         : residual_(residual), model_(model), psf_(psf), mask_(mask),
-          nx_(nx), ny_(ny), gain_(gain), threshold_(threshold),
+          nx_(nx), ny_(ny), psfSpectra_(psf_spectra), gain_(gain), threshold_(threshold),
           maxNiter_(max_iter_per_cycle_updated), fusedThreshold_(asp_fused_threshold),
           userLargestScale_(static_cast<double>(asp_largest_scale)),
           stopPointMode_(asp_stop_point_mode),
@@ -446,8 +381,9 @@ private:
     T* residual_;
     T* model_;
     const T* psf_;
-    const T* mask_;
+    CleanMask<T> mask_;
     int nx_, ny_;
+    PsfSpectra<T>& psfSpectra_;
 
     // --- control parameters ---
     double gain_, threshold_;
@@ -468,21 +404,18 @@ private:
 
     // --- derived / state ---
     double psfWidth_ = 0.0;
-    std::vector<double> psfd_;               // the PSF in double precision
     int padNx_ = 0, padNy_ = 0;              // grid of the exact residual update
-    std::vector<cd> psfXfrPad_;              // PSF half spectrum on that grid, centre at 0
-    PsfCutoutSpectra psfCutouts_{nullptr, 0, 0, nullptr, {}};
+    Spectrum psfPadded_;                     // of the PSF on that grid, made at its first use
     std::vector<double> initScaleSizes_;     // itsInitScaleSizes
     int nInitScales_ = 5;
     // itsInitScaleXfrs, kept separable: the spectrum of initial scale s is
     // initScaleXfrX_[s](kx) * initScaleXfrY_[s](ky) (half spectrum along x).
     std::vector<std::vector<cd>> initScaleXfrX_, initScaleXfrY_;
-    std::vector<Mat> initScaleMasks_;        // itsInitScaleMasks
+    Buf<ScaleBits> scaleMasks_;              // itsInitScaleMasks, [ny][nx]
     std::vector<Box> initScaleMaskBoxes_;    // where each scale mask can be nonzero
-    std::vector<Mat> dirtyConvInitScales_;   // itsDirtyConvInitScales (scale 0: the residual)
-    Workspace work_;                         // reused transform buffers
-    std::vector<cd> dirtyFT_;                // residual half spectrum of the search
-    Mat maskMat_;                            // itsMask (always present)
+    // The spectra of the searches, fits and updates. It stays between them: fresh
+    // pages from the system cost about as much as a transform.
+    Buf<cd> work_;
     double maskThreshold_ = kMaskThreshold;
     bool noClean_ = false;
     int blc0_ = 0, blc1_ = 0, trc0_ = 0, trc1_ = 0;  // blcDirty/trcDirty bbox
@@ -533,6 +466,8 @@ private:
         return s;
     }
 
+    const ScaleBits* scaleMaskRow(int j) const { return scaleMasks_.data() + static_cast<std::size_t>(j) * nx_; }
+
     double computeThreshold() const { return std::max(0.0 * maximumResidual_, threshold_); }
 
     // -----------------------------------------------------------------------
@@ -547,30 +482,14 @@ private:
         // where the response of an off-centre component wraps around to the
         // opposite edge, and cuts most of it off with a box around the
         // component.
-        psfd_.resize(static_cast<std::size_t>(nx_) * ny_);
-        for (std::size_t k = 0; k < psfd_.size(); ++k) psfd_[k] = static_cast<double>(astroviper::scalar_load(psf_, k));
-        padNx_ = good_fft_size((3 * nx_ + 1) / 2);
-        padNy_ = good_fft_size((3 * ny_ + 1) / 2);
-        {
-            // PSF centre (nx/2, ny/2) at the origin of the padded grid.
-            std::vector<double> grid(static_cast<std::size_t>(padNx_) * padNy_, 0.0);
-            for (int j = 0; j < ny_; ++j) {
-                const int pj = ((j - ny_ / 2) % padNy_ + padNy_) % padNy_;
-                for (int i = 0; i < nx_; ++i) {
-                    const int pi = ((i - nx_ / 2) % padNx_ + padNx_) % padNx_;
-                    grid[static_cast<std::size_t>(pj) * padNx_ + pi] =
-                        psfd_[static_cast<std::size_t>(j) * nx_ + i];
-                }
-            }
-            psfXfrPad_ = astroviper::fft::rfft2_half(grid.data(), padNx_, padNy_, fftThreads_.get());
-        }
-        psfCutouts_ = PsfCutoutSpectra{psfd_.data(), nx_, ny_, &fftThreads_, {}};
+        padNx_ = PsfSpectra<T>::padded(nx_);
+        padNy_ = PsfSpectra<T>::padded(ny_);
 
         // getPsfGaussianWidth (or use the supplied width).
         if (psfWidthInput_ > 0.0) {
             psfWidth_ = psfWidthInput_;
         } else {
-            psfWidth_ = psf_gaussian_width(psfd_.data(), nx_, ny_);
+            psfWidth_ = psf_gaussian_width(psf_, nx_, ny_);
         }
         if (psfWidth_ < 1.0) psfWidth_ = 1.0;
 
@@ -594,24 +513,30 @@ private:
     void estimateScaleNoise() {
         const int ns = static_cast<int>(initScaleSizes_.size());
         noiseScale_.assign(ns, std::numeric_limits<double>::infinity());
-        std::vector<double> dirtyd(static_cast<std::size_t>(nx_) * ny_);
-        for (std::size_t k = 0; k < dirtyd.size(); ++k) dirtyd[k] = static_cast<double>(astroviper::scalar_load(residual_, k));
-        std::vector<cd> spec;
-        if (ns > 1) astroviper::fft::rfft2_half(dirtyd.data(), nx_, ny_, spec, fftThreads_.get());
-        std::vector<double> conv;
+        if (ns > 1) residualSpectrum();
         const std::size_t n_all = static_cast<std::size_t>(nx_) * ny_;
         const std::size_t stride = std::max<std::size_t>(1, n_all / 400000);
         for (int s = 0; s < ns; ++s) {
-            const std::vector<double>* img = &dirtyd;
-            if (s > 0) { convolveInitScale(spec, s, conv); img = &conv; }
-            const int border = static_cast<int>(3.0 * initScaleSizes_[s]) + 1;
+            // A scale can be wider than any int (a PSF much wider than the image): then no
+            // pixel is inside the border.
+            const double width = 3.0 * initScaleSizes_[s];
+            const int border = width < nx_ + ny_ ? static_cast<int>(width) + 1 : nx_ + ny_;
             std::vector<double> vals;
-            for (std::size_t k = 0; k < n_all; k += stride) {
-                const int i = static_cast<int>(k % nx_), j = static_cast<int>(k / nx_);
-                if (i < border || j < border || i >= nx_ - border || j >= ny_ - border) continue;
-                if (maskMat_(i, j) > 1e-6) continue;
-                vals.push_back((*img)[k]);
-            }
+            vals.reserve(n_all / stride + 1);
+            // Every stride-th pixel of the image that lies in row j.
+            auto sampleRow = [&](int j, const auto* row) {
+                const std::size_t begin = static_cast<std::size_t>(j) * nx_;
+                for (std::size_t k = (begin + stride - 1) / stride * stride; k < begin + nx_; k += stride) {
+                    const int i = static_cast<int>(k - begin);
+                    if (i < border || i >= nx_ - border) continue;
+                    if (mask_.at(k) > 1e-6) continue;
+                    vals.push_back(static_cast<double>(astroviper::scalar_load(row, i)));
+                }
+            };
+            if (s > 0)
+                convolveInitScale(s, border, ny_ - 1 - border, sampleRow);
+            else
+                for (int j = border; j < ny_ - border; ++j) sampleRow(j, residual_ + static_cast<std::size_t>(j) * nx_);
             if (vals.size() < 100) continue;
             auto mid = vals.begin() + static_cast<std::ptrdiff_t>(vals.size() / 2);
             std::nth_element(vals.begin(), mid, vals.end());
@@ -622,26 +547,36 @@ private:
         }
     }
 
-    // Exact linear convolution with the PSF (or its adjoint) of an
-    // image held on a box, evaluated on the box: the box at the origin of an
-    // lx x ly grid with the PSF cutout of PsfCutoutSpectra (lx >= 2 bx - 1).
-    void boxConvolve(const std::vector<cd>& psfFT, int bx, int by, int lx, int ly,
-                     const std::vector<double>& in, std::vector<double>& out, bool adjoint,
-                     std::vector<double>& grid, std::vector<cd>& spec) {
-        grid.assign(static_cast<std::size_t>(lx) * ly, 0.0);
-        for (int j = 0; j < by; ++j)
-            std::copy(in.begin() + static_cast<std::ptrdiff_t>(j) * bx,
-                      in.begin() + static_cast<std::ptrdiff_t>(j + 1) * bx,
-                      grid.begin() + static_cast<std::ptrdiff_t>(j) * lx);
-        astroviper::fft::rfft2_half(grid.data(), lx, ly, spec, fftThreads_.get());
-        for (std::size_t k = 0; k < spec.size(); ++k)
-            astroviper::scalar_store(spec, k, mul(astroviper::scalar_load(spec, k), adjoint ? std::conj(psfFT[k]) : psfFT[k]));
-        astroviper::fft::irfft2_half(spec.data(), lx, ly, grid.data(), fftThreads_.get());
-        out.resize(static_cast<std::size_t>(bx) * by);
-        for (int j = 0; j < by; ++j)
-            std::copy(grid.begin() + static_cast<std::ptrdiff_t>(j) * lx,
-                      grid.begin() + static_cast<std::ptrdiff_t>(j) * lx + bx,
-                      out.begin() + static_cast<std::ptrdiff_t>(j) * bx);
+    // The column passes of a convolution with the PSF on an lx x ly grid, in place on
+    // work_ ([kept][lx / 2 + 1]): it holds the row transforms of the grid rows
+    // [first, first + rows), all others are rows of zeros, and gets those of rows
+    // [0, kept) of the convolution.
+    void convolveColumns(const cd* psfFT, int lx, int ly, int first, int rows, int kept) {
+        const int hx = lx / 2 + 1;
+        const std::vector<cd> zeroRow = astroviper::fft::rfft1d_half(std::vector<double>(static_cast<std::size_t>(lx), 0.0), 1);
+        astroviper::fft::column_blocks<double>(hx, ly, fftThreads_.get(), [&](int k0, int count, cd* block) {
+            for (int ky = 0; ky < ly; ++ky) {
+                const bool zero = ky < first || ky >= first + rows;
+                std::copy_n((zero ? zeroRow.data() : work_.data() + static_cast<std::size_t>(ky) * hx) + k0, count,
+                            block + static_cast<std::size_t>(ky) * count);
+            }
+            astroviper::fft::fft_columns(block, ly, count, true);
+            for (int ky = 0; ky < ly; ++ky) {
+                cd* row = block + static_cast<std::size_t>(ky) * count;
+                const cd* prow = psfFT + static_cast<std::size_t>(ky) * hx + k0;
+                for (int k = 0; k < count; ++k) row[k] = mul(row[k], prow[k]);
+            }
+            astroviper::fft::fft_columns(block, ly, count, false);
+            astroviper::fft::copy_rows<cd>(block, count, work_.data() + k0, hx, kept, count);
+        });
+    }
+
+    // Rows of an inverse transform on an lx x ly grid from their transforms in work_.
+    template <typename Use>
+    void inverseRows(int lx, int ly, int rows, Use use) {
+        astroviper::fft::irfft_rows_in_order(work_.data(), lx, rows,
+                                             1.0 / (static_cast<double>(lx) * static_cast<double>(ly)),
+                                             fftThreads_.get(), use);
     }
 
     // The residual-shaped component phase (AspOptions). Works on
@@ -655,17 +590,20 @@ private:
         if (box.i1 < box.i0) return deconvolvers::STOP_NONE;
         const int bx = box.i1 - box.i0 + 1, by = box.j1 - box.j0 + 1;
         const int lx = good_fft_size(2 * bx - 1), ly = good_fft_size(2 * by - 1);
-        const std::vector<cd> psfFT = psfCutouts_.get(lx, ly);  // a copy: the cache may evict it
         const std::size_t nb = static_cast<std::size_t>(bx) * by;
-        std::vector<double> R(nb), inMask(nb), acc(nb, 0.0), C(nb), dCdT(nb), dCde(nb), CP(nb), r(nb), adj(nb);
-        std::vector<double> grid;
-        std::vector<cd> spec;
-        for (int j = 0; j < by; ++j)
-            for (int i = 0; i < bx; ++i) {
-                const std::size_t k = static_cast<std::size_t>(j) * bx + i;
-                R[k] = dirtyAt(box.i0 + i, box.j0 + j);
-                inMask[k] = initScaleMasks_[0](box.i0 + i, box.j0 + j) != 0.0 ? 1.0 : 0.0;
-            }
+        // The arrays of this phase are the largest of a model update whose mask is
+        // wide, so what the searches keep is given back first.
+        work_.release();
+        psfPadded_.reset();
+        psfSpectra_.release();
+        Spectrum psfFT = psfSpectra_.on_grid(lx, ly, fftThreads_.get());
+        Buf<double> R(nb), acc(nb), CP(nb), J1(nb);  // residual, components, C (*) psf, d(residual)/dfrac
+        auto rowOf = [&](Buf<double>& a, int j) { return a.data() + static_cast<std::size_t>(j) * bx; };
+        auto bitsOf = [&](int j) { return scaleMaskRow(box.j0 + j) + box.i0; };
+        for (int j = 0; j < by; ++j) {
+            std::fill_n(rowOf(acc, j), bx, 0.0);
+            for (int i = 0; i < bx; ++i) rowOf(R, j)[i] = dirtyAt(box.i0 + i, box.j0 + j);
+        }
         double floor = (!noiseScale_.empty() && std::isfinite(noiseScale_[0]))
                            ? options_.asp_residual_component_noise_floor * noiseScale_[0] : 0.0;
         // A component takes no pixel below the threshold of the model update.
@@ -678,18 +616,21 @@ private:
         // Levenberg-Marquardt on the masked residual vector, warm started from
         // the last component's.
         const double llo = std::log(elo), lhi = std::log(ehi);
-        std::vector<double> J1(nb), J2(nb);
         double frac = std::min(std::max(0.7, flo), fhi);
         double logEps = std::min(std::max(std::log(1.0), llo), lhi);
         int status = deconvolvers::STOP_NONE;
         while (iteration_ < maxNiter_) {
             double A = 0.0, peak = 0.0, sumSquares = 0.0;
             std::size_t kPeak = 0;
-            for (std::size_t k = 0; k < nb; ++k) {
-                if (inMask[k] == 0.0) continue;
-                sumSquares += R[k] * R[k];
-                const double v = options_.asp_residual_component_positive_only ? R[k] : std::fabs(R[k]);
-                if (v > A) { A = v; peak = R[k]; kPeak = k; }
+            for (int j = 0; j < by; ++j) {
+                const double* Rrow = rowOf(R, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    if (weight(bits[i], 0) == 0.0) continue;
+                    sumSquares += Rrow[i] * Rrow[i];
+                    const double v = options_.asp_residual_component_positive_only ? Rrow[i] : std::fabs(Rrow[i]);
+                    if (v > A) { A = v; peak = Rrow[i]; kPeak = static_cast<std::size_t>(j) * bx + i; }
+                }
             }
             if (A <= options_.asp_residual_component_switch_factor * threshold_) break;
             if (stopTest_.check_divergence(A, sumSquares, divergence_) != deconvolvers::STOP_NONE) {
@@ -697,50 +638,75 @@ private:
                 break;
             }
             const double s = peak > 0 ? 1.0 : -1.0;
-            // C (and dC/dT, dC/deps) of (frac, eps_frac)
-            auto component = [&](double fr, double epsf, bool derivatives, bool& floorActive) {
-                const double T0 = fr * A;
-                floorActive = floor > T0;
-                const double level = std::max(T0, floor), eps = epsf * A;
-                for (std::size_t k = 0; k < nb; ++k) {
-                    const double sR = s * R[k];
-                    if (inMask[k] == 0.0 || sR < level) {
-                        C[k] = 0.0;
-                        if (derivatives) { dCdT[k] = 0.0; dCde[k] = 0.0; }
+            // Row j of the component C of (frac, eps_frac), or of its derivative by
+            // the level T or by the width eps. It is made where it is used: C and
+            // both derivatives go into a convolution row by row.
+            enum Part { VALUE, BY_LEVEL, BY_WIDTH };
+            auto component = [&](double fr, double epsf, Part part, int j, double* out) {
+                const double level = std::max(fr * A, floor), eps = epsf * A;
+                const double* Rrow = rowOf(R, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    const double sR = s * Rrow[i];
+                    if (weight(bits[i], 0) == 0.0 || sR < level) {
+                        out[i] = 0.0;
                         continue;
                     }
                     const double u = (sR - level) / eps;
                     const double th = std::tanh(u);
-                    C[k] = R[k] * th;
-                    if (derivatives) {
-                        const double sech2 = 1.0 - th * th;
-                        dCdT[k] = -R[k] * sech2 / eps;
-                        dCde[k] = -R[k] * sech2 * u / eps;
-                    }
+                    const double sech2 = 1.0 - th * th;
+                    out[i] = part == VALUE ? Rrow[i] * th : part == BY_LEVEL ? -Rrow[i] * sech2 / eps : -Rrow[i] * sech2 * u / eps;
                 }
             };
-            // misfit f = sum_mask (R - C (*) psf)^2 at (fr, le); with jacobian
-            // the columns J1 = d(residual)/dfrac, J2 = d(residual)/dlog eps_frac.
+            // use(j, row) gets the rows of (component (*) psf) on the box: the box at the
+            // origin of the lx x ly grid (see PsfSpectra).
+            auto convolve = [&](double fr, double epsf, Part part, auto use) {
+                work_.resize(static_cast<std::size_t>(lx / 2 + 1) * by);
+                astroviper::fft::rfft_rows(lx, by, work_.data(), fftThreads_.get(), [&](int j, double* row) {
+                    component(fr, epsf, part, j, row);
+                    std::fill(row + bx, row + lx, 0.0);
+                });
+                convolveColumns(psfFT->data(), lx, ly, 0, by, by);
+                inverseRows(lx, ly, by, use);
+            };
+            auto store = [&](Buf<double>& to) {
+                return [&](int j, const double* row) { std::copy_n(row, bx, rowOf(to, j)); };
+            };
+            // misfit f = sum_mask r^2, r = R - C (*) psf on the mask, at (fr, le); with
+            // jacobian also the normal equations of r and its derivatives
+            // J1 = dr/dfrac and J2 = dr/dlog eps_frac.
+            double a11 = 0, a12 = 0, a22 = 0, g1 = 0, g2 = 0;
             auto misfit = [&](double fr, double le, bool jacobian) {
-                bool floorActive = false;
                 const double epsf = std::exp(le);
-                component(fr, epsf, jacobian, floorActive);
-                boxConvolve(psfFT, bx, by, lx, ly, C, CP, false, grid, spec);
                 double f = 0.0;
-                for (std::size_t k = 0; k < nb; ++k) {
-                    r[k] = inMask[k] * (R[k] - CP[k]);
-                    f += r[k] * r[k];
-                }
+                convolve(fr, epsf, VALUE, [&](int j, const double* conv) {
+                    if (jacobian) store(CP)(j, conv);
+                    const double* Rrow = rowOf(R, j);
+                    const ScaleBits* bits = bitsOf(j);
+                    for (int i = 0; i < bx; ++i) {
+                        const double r = weight(bits[i], 0) * (Rrow[i] - conv[i]);
+                        f += r * r;
+                    }
+                });
                 if (jacobian) {
                     // dC/dfrac = dC/dT * A (0 when the floor sets T);
                     // dC/dlog eps_frac = dC/deps * eps = dC/deps * epsf * A
-                    boxConvolve(psfFT, bx, by, lx, ly, dCdT, J1, false, grid, spec);
-                    boxConvolve(psfFT, bx, by, lx, ly, dCde, J2, false, grid, spec);
-                    const double c1 = floorActive ? 0.0 : -A, c2 = -epsf * A;
-                    for (std::size_t k = 0; k < nb; ++k) {
-                        J1[k] = inMask[k] * c1 * J1[k];
-                        J2[k] = inMask[k] * c2 * J2[k];
-                    }
+                    const double c1 = floor > fr * A ? 0.0 : -A, c2 = -epsf * A;
+                    convolve(fr, epsf, BY_LEVEL, [&](int j, const double* conv) {
+                        const ScaleBits* bits = bitsOf(j);
+                        for (int i = 0; i < bx; ++i) rowOf(J1, j)[i] = weight(bits[i], 0) * c1 * conv[i];
+                    });
+                    a11 = a12 = a22 = g1 = g2 = 0;
+                    convolve(fr, epsf, BY_WIDTH, [&](int j, const double* conv) {
+                        const double *Rrow = rowOf(R, j), *Crow = rowOf(CP, j), *j1 = rowOf(J1, j);
+                        const ScaleBits* bits = bitsOf(j);
+                        for (int i = 0; i < bx; ++i) {
+                            const double w = weight(bits[i], 0);
+                            const double r = w * (Rrow[i] - Crow[i]), j2 = w * c2 * conv[i];
+                            a11 += j1[i] * j1[i]; a12 += j1[i] * j2; a22 += j2 * j2;
+                            g1 += j1[i] * r; g2 += j2 * r;
+                        }
+                    });
                 }
                 ++timing_.n_residual_fit_evaluations;
                 return f;
@@ -749,11 +715,6 @@ private:
             double lambda = 1e-3;
             const int fitIterations = options_.asp_residual_component_fit_iterations;
             for (int it = 0; it < fitIterations; ++it) {
-                double a11 = 0, a12 = 0, a22 = 0, g1 = 0, g2 = 0;
-                for (std::size_t k = 0; k < nb; ++k) {
-                    a11 += J1[k] * J1[k]; a12 += J1[k] * J2[k]; a22 += J2[k] * J2[k];
-                    g1 += J1[k] * r[k]; g2 += J2[k] * r[k];
-                }
                 bool accepted = false;
                 for (int tries = 0; tries < 8 && !accepted; ++tries) {
                     const double m11 = a11 * (1 + lambda) + 1e-30, m22 = a22 * (1 + lambda) + 1e-30;
@@ -775,29 +736,39 @@ private:
                 if (!accepted) break;
                 if (it + 1 < fitIterations) f = misfit(frac, logEps, true);
             }
+            const double epsFrac = std::exp(logEps);
             if (options_.record_components) {
-                const double rec[6] = {peak, frac, std::exp(logEps), 0.0, 0.0, f};
+                const double rec[6] = {peak, frac, epsFrac, 0.0, 0.0, f};
                 timing_.residual_fits.insert(timing_.residual_fits.end(), rec, rec + 6);
             }
             // No progress: the fit cannot lower the misfit any more (its best
             // component is no better than none), so the Asp iterations take over.
-            bool floorActive = false;
-            component(frac, std::exp(logEps), false, floorActive);
-            boxConvolve(psfFT, bx, by, lx, ly, C, CP, false, grid, spec);
+            convolve(frac, epsFrac, VALUE, store(CP));
             double fNone = 0.0, fComp = 0.0;
-            for (std::size_t k = 0; k < nb; ++k) {
-                if (inMask[k] == 0.0) continue;
-                fNone += R[k] * R[k];
-                const double d = R[k] - gain_ * CP[k];
-                fComp += d * d;
+            for (int j = 0; j < by; ++j) {
+                const double *Rrow = rowOf(R, j), *Crow = rowOf(CP, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    if (weight(bits[i], 0) == 0.0) continue;
+                    fNone += Rrow[i] * Rrow[i];
+                    const double d = Rrow[i] - gain_ * Crow[i];
+                    fComp += d * d;
+                }
             }
             if (!(fComp < fNone * (1.0 - 1e-6))) break;
             double flux = 0.0, sumSquaresAfter = 0.0;
-            for (std::size_t k = 0; k < nb; ++k) {
-                acc[k] += gain_ * C[k];
-                flux += gain_ * C[k];
-                R[k] -= gain_ * CP[k];
-                sumSquaresAfter += inMask[k] * R[k] * R[k];
+            std::vector<double> C(static_cast<std::size_t>(bx));
+            for (int j = 0; j < by; ++j) {
+                component(frac, epsFrac, VALUE, j, C.data());  // of the residual before this row changes
+                double *Rrow = rowOf(R, j), *arow = rowOf(acc, j);
+                const double* Crow = rowOf(CP, j);
+                const ScaleBits* bits = bitsOf(j);
+                for (int i = 0; i < bx; ++i) {
+                    arow[i] += gain_ * C[i];
+                    flux += gain_ * C[i];
+                    Rrow[i] -= gain_ * Crow[i];
+                    sumSquaresAfter += weight(bits[i], 0) * Rrow[i] * Rrow[i];
+                }
             }
             recordComponent(peak, nMasked_ > 0 ? std::sqrt(sumSquaresAfter / nMasked_) : 0.0,
                             box.i0 + static_cast<int>(kPeak % bx), box.j0 + static_cast<int>(kPeak / bx),
@@ -805,28 +776,38 @@ private:
             ++iteration_;
             ++timing_.n_residual_components;
         }
+        R.release();
+        CP.release();
+        J1.release();
+        psfFT.reset();
+        psfSpectra_.release();
+        astroviper::give_back_free_memory(static_cast<std::size_t>(nx_) * ny_ * sizeof(cd));  // of a small box
         // The components on the whole image: model, and the residual with the
         // exact convolution on the padded grid.
-        bool any = false;
-        for (double v : acc) any = any || v != 0.0;
-        if (any) {
-            std::vector<double> padded(static_cast<std::size_t>(padNx_) * padNy_, 0.0);
+        if (std::any_of(acc.data(), acc.data() + nb, [](double v) { return v != 0.0; })) {
+            const std::size_t hx = padNx_ / 2 + 1;
+            work_.resize(hx * ny_);
+            astroviper::fft::rfft_rows(padNx_, by, work_.data() + box.j0 * hx, fftThreads_.get(), [&](int j, double* row) {
+                std::fill_n(row, padNx_, 0.0);
+                std::copy_n(rowOf(acc, j), bx, row + box.i0);
+            });
             for (int j = 0; j < by; ++j)
-                for (int i = 0; i < bx; ++i) {
-                    const double v = acc[static_cast<std::size_t>(j) * bx + i];
-                    padded[static_cast<std::size_t>(box.j0 + j) * padNx_ + box.i0 + i] = v;
-                    modelAdd(box.i0 + i, box.j0 + j, v);
-                }
-            std::vector<cd>& pspec = work_.specA;
-            astroviper::fft::rfft2_half(padded.data(), padNx_, padNy_, pspec, fftThreads_.get());
-            for (std::size_t k = 0; k < pspec.size(); ++k) pspec[k] = mul(pspec[k], psfXfrPad_[k]);
-            astroviper::fft::irfft2_half(pspec.data(), padNx_, padNy_, padded.data(), fftThreads_.get());
-            for (int j = 0; j < ny_; ++j)
-                for (int i = 0; i < nx_; ++i)
-                    dirtySet(i, j, dirtyAt(i, j) - padded[static_cast<std::size_t>(j) * padNx_ + i]);
+                for (int i = 0; i < bx; ++i) modelAdd(box.i0 + i, box.j0 + j, rowOf(acc, j)[i]);
+            acc.release();
+            convolveColumns(psfOnPaddedGrid(), padNx_, padNy_, box.j0, by, ny_);
+            inverseRows(padNx_, padNy_, ny_, [&](int j, const double* row) {
+                for (int i = 0; i < nx_; ++i) dirtySet(i, j, dirtyAt(i, j) - row[i]);
+            });
         }
         timing_.t_residual_components += lap(clock);
         return status;
+    }
+
+    // The PSF's half spectrum on the grid of the residual update, held until the
+    // next phase of residual-shaped components or the end.
+    const cd* psfOnPaddedGrid() {
+        if (!psfPadded_) psfPadded_ = psfSpectra_.on_grid(padNx_, padNy_, fftThreads_.get());
+        return psfPadded_->data();
     }
 
     // A noise the test of significance can divide by: finite and positive.
@@ -924,22 +905,35 @@ private:
         }
     }
 
-    // ifft2(spec * scale_s spectrum) into `out` (the circular convolution of
-    // the image whose half spectrum is `spec` with initial scale s).
-    void convolveInitScale(const std::vector<cd>& spec, int s, std::vector<double>& out) {
+    // Half spectrum on the image grid of the image whose rows load(j, row) writes,
+    // for convolveInitScale(): the first half of work_.
+    template <typename Load>
+    void imageSpectrum(Load load) {
         const int hx = nx_ / 2 + 1;
-        std::vector<cd>& prod = work_.specA;
-        prod.resize(spec.size());
-        const std::vector<cd>& X = initScaleXfrX_[s];
-        const std::vector<cd>& Y = initScaleXfrY_[s];
-        for (int ky = 0; ky < ny_; ++ky) {
-            const cd yk = Y[static_cast<std::size_t>(ky)];
-            const std::size_t base = static_cast<std::size_t>(ky) * hx;
-            for (int kx = 0; kx < hx; ++kx)
-                prod[base + kx] = mul(astroviper::scalar_load(spec, base + kx), mul(X[static_cast<std::size_t>(kx)], yk));
-        }
-        out.resize(static_cast<std::size_t>(nx_) * ny_);
-        astroviper::fft::irfft2_half(prod.data(), nx_, ny_, out.data(), fftThreads_.get());
+        work_.resize(2 * static_cast<std::size_t>(hx) * ny_);
+        astroviper::fft::rfft_rows(nx_, ny_, work_.data(), fftThreads_.get(), load);
+        astroviper::fft::rfft_columns(work_.data(), hx, ny_, fftThreads_.get());
+    }
+    void residualSpectrum() {
+        imageSpectrum([&](int j, double* row) {
+            for (int i = 0; i < nx_; ++i) row[i] = dirtyAt(i, j);
+        });
+    }
+
+    // Rows [j0, j1] of the circular convolution of the image of the last
+    // imageSpectrum() with initial scale s, handed to use(j, row) one after the other.
+    template <typename Use>
+    void convolveInitScale(int s, int j0, int j1, Use use) {
+        const int hx = nx_ / 2 + 1, rows = j1 - j0 + 1;
+        const cd* spec = work_.data();
+        cd* prod = work_.data() + static_cast<std::size_t>(hx) * ny_;
+        const cd *X = initScaleXfrX_[s].data(), *Y = initScaleXfrY_[s].data();
+        astroviper::fft::irfft_columns(hx, ny_, j0, rows, prod, fftThreads_.get(), [&](int kx, int ky) {
+            return mul(spec[static_cast<std::size_t>(ky) * hx + kx], mul(X[kx], Y[ky]));
+        });
+        astroviper::fft::irfft_rows_in_order(prod, nx_, rows,
+                                             1.0 / (static_cast<double>(nx_) * static_cast<double>(ny_)),
+                                             fftThreads_.get(), [&](int r, const double* row) { use(j0 + r, row); });
     }
 
     // Share of the flux of the Gaussian at (ci, cj) on the mask.
@@ -950,7 +944,7 @@ private:
         for (int j = blc1_; j <= trc1_; ++j) {
             double row = 0.0;
             for (int i = blc0_; i <= trc0_; ++i)
-                row += maskMat_(i, j) * rx[static_cast<std::size_t>(i)];
+                row += mask_.at(static_cast<std::size_t>(j) * nx_ + i) * rx[static_cast<std::size_t>(i)];
             onMask += ry[static_cast<std::size_t>(j)] * row;
         }
         return onMask / (std::accumulate(rx.begin(), rx.end(), 0.0) *
@@ -962,49 +956,43 @@ private:
     // scale) over the sum of the scale), with a scale-dependent border zeroed.
     // An absent mask is treated as all ones.
     void setInitScaleMasks() {
-        maskMat_ = Mat(nx_, ny_);
+        const std::size_t n_all = static_cast<std::size_t>(nx_) * ny_;
         double maxMask = -1e30;
-        for (int j = 0; j < ny_; ++j)
-            for (int i = 0; i < nx_; ++i) {
-                const double v = mask_
-                    ? static_cast<double>(astroviper::scalar_load(mask_, static_cast<std::size_t>(j) * nx_ + i))
-                    : 1.0;
-                maskMat_(i, j) = v;
-                if (v > maxMask) maxMask = v;
-            }
+        for (std::size_t k = 0; k < n_all; ++k) maxMask = std::max(maxMask, mask_.at(k));
         noClean_ = (maxMask < maskThreshold_);
         if (noClean_) return;
 
-        std::vector<cd> maskFT;
-        if (nInitScales_ > 1) maskFT = astroviper::fft::rfft2_half(maskMat_.d.data(), nx_, ny_, fftThreads_.get());
-        initScaleMasks_.assign(nInitScales_, Mat(nx_, ny_));
+        scaleMasks_.resize(n_all);
+        std::fill_n(scaleMasks_.data(), n_all, ScaleBits(0));
+        if (nInitScales_ > 1)
+            imageSpectrum([&](int j, double* row) {
+                for (int i = 0; i < nx_; ++i) row[i] = mask_.at(static_cast<std::size_t>(j) * nx_ + i);
+            });
         for (int s = 0; s < nInitScales_; ++s) {
-            initScaleMasks_[s] = Mat(nx_, ny_);
-            std::vector<double> conv;
-            if (s == 0)
-                conv = maskMat_.d;  // mask (*) delta
-            else
-                convolveInitScale(maskFT, s, conv);
             const double scaleSum =
                 s == 0 ? 1.0 : initScaleXfrX_[s][0].real() * initScaleXfrY_[s][0].real();
             const double least = s == 0 ? maskThreshold_ : options_.asp_min_mask_coverage;
-            for (int j = 0; j < ny_; ++j)
-                for (int i = 0; i < nx_; ++i) {
-                    double v = conv[static_cast<std::size_t>(j) * nx_ + i];
-                    if (maskThreshold_ > 0)
-                        v = (v / scaleSum > least && maskMat_(i, j) > maskThreshold_) ? 1.0 : 0.0;
-                    initScaleMasks_[s](i, j) = v;
-                }
+            // Row j of (mask (*) scale); value(i) reads it.
+            auto setRow = [&](int j, auto value) {
+                const std::size_t begin = static_cast<std::size_t>(j) * nx_;
+                for (int i = 0; i < nx_; ++i)
+                    if (value(i) / scaleSum > least && mask_.at(begin + i) > maskThreshold_)
+                        scaleMasks_[begin + i] |= static_cast<ScaleBits>(1 << s);
+            };
+            if (s == 0)  // mask (*) delta
+                for (int j = 0; j < ny_; ++j) setRow(j, [&](int i) { return mask_.at(static_cast<std::size_t>(j) * nx_ + i); });
+            else
+                convolveInitScale(s, 0, ny_ - 1, [&](int j, const double* row) { setRow(j, [row](int i) { return row[i]; }); });
         }
 
         // Zero a border of width 1.5*scaleSize around each scale mask.
         for (int s = 0; s < nInitScales_; ++s) {
             const int border = static_cast<int>(initScaleSizes_[s] * 1.5);
-            Mat& m = initScaleMasks_[s];
             auto zeroBox = [&](int b0, int b1, int t0, int t1) {
                 verify_box(b0, b1, t0, t1, nx_, ny_);
                 for (int j = b1; j <= t1; ++j)
-                    for (int i = b0; i <= t0; ++i) m(i, j) = 0.0;
+                    for (int i = b0; i <= t0; ++i)
+                        scaleMasks_[static_cast<std::size_t>(j) * nx_ + i] &= static_cast<ScaleBits>(~(1 << s));
             };
             if (border > 0) {
                 zeroBox(0, 0, nx_ - 1, border);                       // bottom
@@ -1020,7 +1008,7 @@ private:
         bool any = false;
         for (int j = 0; j < ny_; ++j)
             for (int i = 0; i < nx_; ++i)
-                if (maskMat_(i, j) > 0.000001) {
+                if (mask_.at(static_cast<std::size_t>(j) * nx_ + i) > 0.000001) {
                     any = true;
                     xbeg = std::min(xbeg, i); ybeg = std::min(ybeg, j);
                     xend = std::max(xend, i); yend = std::max(yend, j);
@@ -1036,7 +1024,7 @@ private:
             Box box{nx_, ny_, -1, -1};
             for (int j = blc1_; j <= trc1_; ++j)
                 for (int i = blc0_; i <= trc0_; ++i)
-                    if (initScaleMasks_[s](i, j) != 0.0) {
+                    if (weight(scaleMaskRow(j)[i], s) != 0.0) {
                         box.i0 = std::min(box.i0, i); box.j0 = std::min(box.j0, j);
                         box.i1 = std::max(box.i1, i); box.j1 = std::max(box.j1, j);
                     }
@@ -1067,17 +1055,22 @@ private:
         std::vector<double> maxima(nInitScales_, 0.0);
         std::vector<int> posMaxI(nInitScales_, 0), posMaxJ(nInitScales_, 0);
 
+        // Scale 0 is a delta: dirty (*) scale_0 is the residual itself and needs
+        // no transform (in Hogbom mode it is the only scale, so a Hogbom iteration
+        // does no FFT at all). The others are convolved from the residual's
+        // spectrum.
+        if (nInitScales_ > 1) residualSpectrum();
         for (int s = 0; s < nInitScales_; ++s) {
             // CASA searches a copy of dirty (*) scale s that is zero outside
             // [blc, trc]; the scale mask box lies inside [blc, trc].
-            // Scale 0 is the residual itself.
-            double mx; int pi, pj;
+            const Box& box = initScaleMaskBoxes_[s];
+            PeakSearch search(box, nx_, ny_, s);
             if (s == 0)
-                find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], mx, pi, pj);
+                for (int j = box.j0; j <= box.j1; ++j)
+                    search.row(j, residual_ + static_cast<std::size_t>(j) * nx_, scaleMaskRow(j));
             else
-                find_max_abs_mask_box(dirtyConvInitScales_[s].d.data(), initScaleMasks_[s],
-                                      initScaleMaskBoxes_[s], mx, pi, pj);
-            maxima[s] = mx; posMaxI[s] = pi; posMaxJ[s] = pj;
+                convolveInitScale(s, box.j0, box.j1, [&](int j, const double* row) { search.row(j, row, scaleMaskRow(j)); });
+            search.result(maxima[s], posMaxI[s], posMaxJ[s]);
 
             if (normMethod_ == 2 && s > 0) {
                 const double normalization = std::sqrt(kTwoPi * initScaleSizes_[s]);
@@ -1136,24 +1129,6 @@ private:
         nInitScales_ = switchedToHogbom_ ? 1 : static_cast<int>(initScaleSizes_.size());
         auto clock = std::chrono::steady_clock::now();
 
-        // Dirty (*) initial scales. Scale 0 is a delta: dirty (*) scale_0 is
-        // the residual itself and needs no transform, nor a copy (in Hogbom
-        // mode it is the only scale, so a Hogbom iteration does no FFT at
-        // all). The others are convolved from the residual's spectrum.
-        if (nInitScales_ > 1) {
-            if (static_cast<int>(dirtyConvInitScales_.size()) < nInitScales_)
-                dirtyConvInitScales_.resize(nInitScales_);
-            std::vector<double>& dirtyd = work_.convD;
-            dirtyd.resize(static_cast<std::size_t>(nx_) * ny_);
-            for (std::size_t k = 0; k < dirtyd.size(); ++k) dirtyd[k] = static_cast<double>(astroviper::scalar_load(residual_, k));
-            astroviper::fft::rfft2_half(dirtyd.data(), nx_, ny_, dirtyFT_, fftThreads_.get());
-            for (int s = 1; s < nInitScales_; ++s) {
-                dirtyConvInitScales_[s].nx = nx_;
-                dirtyConvInitScales_[s].ny = ny_;
-                convolveInitScale(dirtyFT_, s, dirtyConvInitScales_[s].d);
-            }
-        }
-
         double strengthOptimum = 0.0;
         int optimumScale = 0, posI = 0, posJ = 0;
         goodAspActiveSet_.clear();
@@ -1175,7 +1150,7 @@ private:
         // scales s = (|strength| / rescale, scaleSize) = (psfWidth, scaleSize).
         double rescale = std::fabs(strengthOptimum / psfWidth_);
         if (!(rescale > 0.0) || !std::isfinite(rescale)) rescale = 1.0;
-        AspObjective<T> obj{residual_, psfCutouts_, psfXfrPad_, padNx_, padNy_, nx_, ny_,
+        AspObjective<T> obj{residual_, psfSpectra_, padNx_, padNy_, nx_, ny_,
                             posI, posJ, 1.0 / rescale, fftThreads_, work_};
         std::vector<double> x = {strengthOptimum / rescale, initScaleSizes_[optimumScale]};
         std::vector<double> sc = {std::fabs(strengthOptimum) / rescale, initScaleSizes_[optimumScale]};
@@ -1239,11 +1214,12 @@ private:
         const Box& box = initScaleMaskBoxes_[0];
         for (int j = blc1_; j <= trc1_; ++j) {
             const bool inRows = (j >= box.j0 && j <= box.j1);
+            const ScaleBits* bits = scaleMaskRow(j);
             for (int i = blc0_; i <= trc0_; ++i) {
                 const double d = dirtyAt(i, j);
                 bboxSumSquares_ += d * d;
                 if (inRows && i >= box.i0 && i <= box.i1) {
-                    const double v = d * initScaleMasks_[0](i, j);
+                    const double v = d * weight(bits[i], 0);
                     sumSquares_ += v * v;
                     if (v > maxVal) maxVal = v;
                     if (v < minVal) minVal = v;
@@ -1279,7 +1255,7 @@ private:
         if (options_.record_iteration_history) {
             const Box& box = initScaleMaskBoxes_[0];
             for (int j = box.j0; j <= box.j1; ++j)
-                for (int i = box.i0; i <= box.i1; ++i) nMasked_ += initScaleMasks_[0](i, j) != 0.0;
+                for (int i = box.i0; i <= box.i1; ++i) nMasked_ += weight(scaleMaskRow(j)[i], 0) != 0.0;
         }
         if (options_.asp_residual_components) {
             // Residual-shaped components down to the threshold,
@@ -1431,9 +1407,9 @@ private:
                 const int i0 = std::max(0, -di), i1 = std::min(nx_, nx_ - di);
                 const int j0 = std::max(0, -dj), j1 = std::min(ny_, ny_ - dj);
                 for (int j = j0; j < j1; ++j) {
-                    const double* prow = psfd_.data() + static_cast<std::size_t>(j + dj) * nx_;
+                    const T* prow = psf_ + static_cast<std::size_t>(j + dj) * nx_;
                     for (int i = i0; i < i1; ++i)
-                        dirtySet(i, j, dirtyAt(i, j) - scaleFactor * astroviper::scalar_load(prow, i + di));
+                        dirtySet(i, j, dirtyAt(i, j) - scaleFactor * static_cast<double>(astroviper::scalar_load(prow, i + di)));
                 }
                 timing_.t_update_point += lap(clock);
                 timing_.n_point_components += 1;
@@ -1453,26 +1429,18 @@ private:
                 componentFlux = scaleFactor * norm * std::accumulate(rx.begin(), rx.end(), 0.0) *
                                 std::accumulate(ry.begin(), ry.end(), 0.0);
                 const int hx = padNx_ / 2 + 1;
-                std::vector<cd>& spec = work_.specA;
-                spec.resize(static_cast<std::size_t>(hx) * padNy_);
-                for (int ky = 0; ky < padNy_; ++ky) {
-                    const cd ay = norm * Y[static_cast<std::size_t>(ky)];
-                    const std::size_t base = static_cast<std::size_t>(ky) * hx;
-                    for (int kx = 0; kx < hx; ++kx)
-                        astroviper::scalar_store(spec, base + kx, mul(mul(ay, X[static_cast<std::size_t>(kx)]),
-                                                      psfXfrPad_[base + kx]));
-                }
-                std::vector<double>& conv = work_.convA;
-                conv.resize(static_cast<std::size_t>(padNx_) * padNy_);
-                astroviper::fft::irfft2_half(spec.data(), padNx_, padNy_, conv.data(), fftThreads_.get());
-                for (int j = 0; j < ny_; ++j) {
+                const cd* psfFT = psfOnPaddedGrid();
+                work_.resize(static_cast<std::size_t>(hx) * ny_);
+                astroviper::fft::irfft_columns(hx, padNy_, 0, ny_, work_.data(), fftThreads_.get(), [&](int kx, int ky) {
+                    return mul(mul(norm * Y[ky], X[kx]), psfFT[static_cast<std::size_t>(ky) * hx + kx]);
+                });
+                inverseRows(padNx_, padNy_, ny_, [&](int j, const double* conv) {
                     const double gyj = norm * ry[static_cast<std::size_t>(j)];
-                    const double* crow = conv.data() + static_cast<std::size_t>(j) * padNx_;
                     for (int i = 0; i < nx_; ++i) {
                         modelAdd(i, j, scaleFactor * (gyj * rx[static_cast<std::size_t>(i)]));
-                        dirtySet(i, j, dirtyAt(i, j) - scaleFactor * astroviper::scalar_load(crow, i));
+                        dirtySet(i, j, dirtyAt(i, j) - scaleFactor * conv[i]);
                     }
-                }
+                });
                 timing_.t_update_scale += lap(clock);
                 timing_.n_scale_components += 1;
             }
@@ -1544,16 +1512,20 @@ void convolve_centered(const double* a, const double* b, int nx, int ny,
     for (std::size_t i = 0; i < res.size(); ++i) astroviper::scalar_store(out, i, res[i]);
 }
 
-double psf_gaussian_width(const double* psf, int nx, int ny) {
+template <typename T>
+double psf_gaussian_width(const T* psf, int nx, int ny) {
+    auto at = [&](int i, int j) {
+        return static_cast<double>(astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i));
+    };
     // Locate the PSF peak (expected near the centre, value ~ 1).
     int px = nx / 2, py = ny / 2;
-    double peak = astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + px);
+    double peak = at(px, py);
     for (int j = 0; j < ny; ++j)
         for (int i = 0; i < nx; ++i) {
-            const double v = astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i);
+            const double v = at(i, j);
             if (v > peak) { peak = v; px = i; py = j; }
         }
-    if (peak <= 0.0) return std::max(1.0, 2.5 * std::abs(astroviper::scalar_load(psf, 0)) + 1.0);
+    if (peak <= 0.0) return std::max(1.0, 2.5 * std::abs(at(0, 0)) + 1.0);
 
     // Quadratic-in-log least-squares fit of the main lobe:
     //   ln(psf/peak) ~ a0 + a1 dx + a2 dy + a3 dx^2 + a4 dx dy + a5 dy^2
@@ -1567,7 +1539,7 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
         for (int di = -win; di <= win; ++di) {
             const int i = px + di;
             if (i < 0 || i >= nx) continue;
-            const double val = astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i) / peak;
+            const double val = at(i, j) / peak;
             if (val <= cutoff) continue;
             const double dx = di, dy = dj;
             const double basis[6] = {1.0, dx, dy, dx * dx, dx * dy, dy * dy};
@@ -1583,10 +1555,10 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
     auto fwhm_fallback = [&]() {
         // Count main-lobe pixels above half maximum along the peak row/column.
         int wx = 1, wy = 1;
-        for (int i = px + 1; i < nx && astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + i) / peak > 0.5; ++i) ++wx;
-        for (int i = px - 1; i >= 0 && astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + i) / peak > 0.5; --i) ++wx;
-        for (int j = py + 1; j < ny && astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + px) / peak > 0.5; ++j) ++wy;
-        for (int j = py - 1; j >= 0 && astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + px) / peak > 0.5; --j) ++wy;
+        for (int i = px + 1; i < nx && at(i, py) / peak > 0.5; ++i) ++wx;
+        for (int i = px - 1; i >= 0 && at(i, py) / peak > 0.5; --i) ++wx;
+        for (int j = py + 1; j < ny && at(px, j) / peak > 0.5; ++j) ++wy;
+        for (int j = py - 1; j >= 0 && at(px, j) / peak > 0.5; --j) ++wy;
         return std::ceil((wx + wy) / 2.0);
     };
 
@@ -1647,41 +1619,34 @@ void check_controls(double asp_psf_width, int asp_largest_scale, int asp_stop_po
         throw std::invalid_argument("asp_min_mask_coverage must be at least 0 and below 1");
 }
 
+// Cleans one plane. `shared`: the spectra of `psf` that other planes use too, or
+// nullptr for a plane that makes its own.
 template <typename T>
-AspResult clean_plane(T* residual, T* model, const T* psf, const T* mask,
-                         int nx, int ny, double gain, double threshold_per_cycle,
-                         int max_iter_per_cycle_updated, double asp_fused_threshold,
-                         double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
-                         int asp_scale_normalization_method, bool asp_stop_after_hogbom_run,
-                         bool verbose,
-                         const deconvolvers::DivergenceControl<double>& divergence,
-                         const FftThreads& fft_threads, const AspOptions& options = AspOptions{}) {
-    // A pixel outside the search region that is not finite would spread over
-    // the plane through the scale convolutions and the fit: it is zero during
-    // the model update and gets its value back afterwards.
-    std::vector<std::pair<std::size_t, T>> nonFinite;
-    if (mask != nullptr) {
-        const std::size_t n = static_cast<std::size_t>(nx) * ny;
-        for (std::size_t k = 0; k < n; ++k)
-            if (!(static_cast<double>(astroviper::scalar_load(mask, k)) > kMaskThreshold) &&
-                !std::isfinite(astroviper::scalar_load(residual, k))) {
-                nonFinite.emplace_back(k, astroviper::scalar_load(residual, k));
-                astroviper::scalar_store(residual, k, T(0));
-            }
-    }
-    Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle,
-                       max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
+AspResult clean_plane(T* residual, T* model, const T* psf, const CleanMask<T>& mask,
+                      PsfSpectra<T>* shared, int nx, int ny, double gain, double threshold_per_cycle,
+                      int max_iter_per_cycle_updated, double asp_fused_threshold,
+                      double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
+                      int asp_scale_normalization_method, bool asp_stop_after_hogbom_run,
+                      bool verbose,
+                      const deconvolvers::DivergenceControl<double>& divergence,
+                      const FftThreads& fft_threads, const AspOptions& options) {
+    const std::size_t n = static_cast<std::size_t>(nx) * ny;
+    astroviper::give_back_free_memory(n * sizeof(cd));  // of the steps before, for the arrays of the plane
+    const NonFiniteOutside<T> outside(residual, mask, n);
+    const PlaneInputs<T> inputs(psf, mask, residual, model, n);
+    if (inputs.psf() != psf) shared = nullptr;
+    PsfSpectra<T> own(inputs.psf(), nx, ny);
+    Cleaner<T> cleaner(residual, model, inputs.psf(), inputs.mask(), nx, ny, shared != nullptr ? *shared : own, gain,
+                       threshold_per_cycle, max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
                        asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
                        asp_stop_after_hogbom_run, verbose, divergence, fft_threads, options);
-    const AspResult result = cleaner.run();
-    for (const auto& [k, value] : nonFinite) astroviper::scalar_store(residual, k, value);
-    return result;
+    return cleaner.run();
 }
 
 }  // namespace
 
 template <typename T>
-AspResult aspclean_plane(T* residual, T* model, const T* psf, const T* mask,
+AspResult aspclean_plane(T* residual, T* model, const T* psf, const CleanMask<T>& mask,
                          int nx, int ny, double gain, double threshold_per_cycle,
                          int max_iter_per_cycle_updated, double asp_fused_threshold,
                          double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
@@ -1691,7 +1656,7 @@ AspResult aspclean_plane(T* residual, T* model, const T* psf, const T* mask,
                          int processing_function_threads, const AspOptions& options) {
     check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode,
                    asp_scale_normalization_method, options.asp_min_mask_coverage);
-    return clean_plane<T>(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle,
+    return clean_plane<T>(residual, model, psf, mask, nullptr, nx, ny, gain, threshold_per_cycle,
                           max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
                           asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
                           asp_stop_after_hogbom_run, verbose, divergence,
@@ -1699,7 +1664,7 @@ AspResult aspclean_plane(T* residual, T* model, const T* psf, const T* mask,
 }
 
 template <typename T>
-void aspclean_cube(T* residual, T* model, const T* psf, const T* mask, int nt,
+void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask, int nt,
                    int nf, int np_img, int np_psf, int nx, int ny, double gain,
                    const double* threshold_per_cycle,
                    const int* max_iter_per_cycle_updated, double asp_fused_threshold,
@@ -1722,6 +1687,10 @@ void aspclean_cube(T* residual, T* model, const T* psf, const T* mask, int nt,
     std::atomic<int> active(nthreads);
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
 
+    const std::size_t npsf = plane * nt * nf * np_psf, nimg = plane * nplanes;
+    CubePsfSpectra<T> spectra(psf, nt, nf, np_img, np_psf, nx, ny,
+                              overlap(psf, npsf, residual, nimg) || overlap(psf, npsf, model, nimg));
+
     std::atomic<int> next(0);
     auto worker = [&]() {
         int p;
@@ -1734,16 +1703,16 @@ void aspclean_cube(T* residual, T* model, const T* psf, const T* mask, int nt,
                 ((static_cast<std::size_t>(tt) * nf + nn) * np_img + pp) * plane;
             const std::size_t psf_off =
                 ((static_cast<std::size_t>(tt) * nf + nn) * np_psf + pidx) * plane;
-            const T* maskp = mask ? mask + img_off : nullptr;
             // Iteration control is independent per plane: each (t, f, p)
             // plane uses its own threshold and iteration limit.
             results[p] = clean_plane<T>(residual + img_off, model + img_off,
-                                           psf + psf_off, maskp, nx, ny, gain,
+                                           psf + psf_off, mask.plane(img_off), spectra.of(p), nx, ny, gain,
                                            astroviper::scalar_load(threshold_per_cycle, p), astroviper::scalar_load(max_iter_per_cycle_updated, p),
                                            asp_fused_threshold, asp_psf_width, asp_largest_scale,
                                            asp_stop_point_mode, asp_scale_normalization_method,
                                            asp_stop_after_hogbom_run, false, divergence,
                                            fft_threads, options);
+            spectra.done(p);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };
@@ -1752,22 +1721,24 @@ void aspclean_cube(T* residual, T* model, const T* psf, const T* mask, int nt,
 }
 
 // Explicit instantiations for float and double image buffers.
-template AspResult aspclean_plane<float>(float*, float*, const float*, const float*,
+template double psf_gaussian_width<float>(const float*, int, int);
+template double psf_gaussian_width<double>(const double*, int, int);
+template AspResult aspclean_plane<float>(float*, float*, const float*, const CleanMask<float>&,
                                          int, int, double, double, int, double,
                                          double, int, int, int, bool, bool,
                                          const deconvolvers::DivergenceControl<double>&, int,
                                          const AspOptions&);
-template AspResult aspclean_plane<double>(double*, double*, const double*, const double*,
+template AspResult aspclean_plane<double>(double*, double*, const double*, const CleanMask<double>&,
                                           int, int, double, double, int, double,
                                           double, int, int, int, bool, bool,
                                           const deconvolvers::DivergenceControl<double>&, int,
                                           const AspOptions&);
-template void aspclean_cube<float>(float*, float*, const float*, const float*, int,
+template void aspclean_cube<float>(float*, float*, const float*, const CleanMask<float>&, int,
                                    int, int, int, int, int, double, const double*,
                                    const int*, double, double, int, int, int, bool, int,
                                    const deconvolvers::DivergenceControl<double>&,
                                    AspResult*, const AspOptions&);
-template void aspclean_cube<double>(double*, double*, const double*, const double*,
+template void aspclean_cube<double>(double*, double*, const double*, const CleanMask<double>&,
                                     int, int, int, int, int, int, double,
                                     const double*, const int*, double, double, int,
                                     int, int, bool, int,

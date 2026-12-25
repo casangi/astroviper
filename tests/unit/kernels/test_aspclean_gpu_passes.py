@@ -626,9 +626,9 @@ def _check_arms(r, record, psf=True, masks=True):
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
 @pytest.mark.parametrize("shape", PSF_SHAPES, ids=lambda s: f"{s[0]}x{s[1]}")
 def test_t16_the_padded_psf_spectrum_is_the_hosts(attached, shape, dtype, record):
-    """T16 psf: setup()'s psfXfrPad_ made on the device (and copied to the host
-    by the setup's own consumers or the probe) is the host's bit for bit; the
-    host keeps the scale masks."""
+    """T16 psf: setup()'s padded PSF spectrum made on the device (and copied to
+    the host by the setup's own consumers or the probe) is the host's bit for
+    bit; the host keeps the scale masks."""
     residual, psf = _plane_inputs(*shape, dtype, 64)
     r = dev._pass_check("psf", residual, psf)
     host, device = r["host"], r["device"]
@@ -1426,8 +1426,9 @@ def test_t16_the_objective_on_the_device_makes_no_host_padded_spectrum(
 ):
     """L6b review r1 R3: with psf and objective on the device, the padded
     branch's evaluations read the psf pass's spectrum on the device and the
-    host makes no psfXfrPad_ (decided before the host's PSF spectrum is taken);
-    with the objective on the host, its padded branch needs the host's copy."""
+    host makes no padded PSF spectrum (decided before the host's PSF spectrum
+    is taken); with the objective on the host, its padded branch needs the
+    host's copy."""
     residual, psf, mask, options = _phase_inputs("two_boxes", np.float64)
     points = _objective_points(min(residual.shape))
     r = dev._objective_check(["psf", "objective"], residual, psf, mask, options, points)

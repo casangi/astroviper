@@ -36,8 +36,7 @@ pocketfft's own plans: the bits of the header the reference transforms with)
 driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
 
 ``"psf"``
-    The padded PSF spectrum of the setup (``psfXfrPad_``: rfft2_half of the
-    padded grid, good_fft_size((3 n + 1) / 2) a side, that holds the PSF at its
+    The padded PSF spectrum of the setup (rfft2_half of the padded grid, good_fft_size((3 n + 1) / 2) a side, that holds the PSF at its
     origin), kept in the slot; the host's copy is made only when a host pass
     reads it (a scale update, the residual phase's write-back, the objective's
     padded branch).
@@ -45,8 +44,8 @@ driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
     The scale masks s >= 1 of the setup (the convolution of the mask with each
     initial scale on the mask's rows, its threshold, the borders and each
     scale's box), kept in the slot as bytes; the host makes the scale-0 mask
-    (their mask test) and makes its Mats of the others (0.0 and 1.0) only when
-    its search of the scales reads them.
+    (their mask test), and those of the other scales only when its search of
+    the scales reads them.
 
 and the passes on the residual, which run on the residual's device copy in the
 slot (uploaded when that copy is stale; the PSF goes up at the plane's first
@@ -851,6 +850,7 @@ def _placement(place):
 
 _INT_MAX = 2**31 - 1
 _INT32 = np.dtype(np.intc)
+_BOOL = np.dtype(bool)
 _ARRAY = "array"
 _CONVERT = {int: _int, float: _float, bool: _bool}
 #: The reference binding's parameters of each entry, in order, with their
@@ -1029,7 +1029,9 @@ def _bind(entry, args, kwargs):
     if mask is not None:
         if mask.size == 0:
             mask = None
-        elif not _array(mask, dtype, shape, False):
+        elif mask.dtype not in (dtype, _BOOL) or not _array(
+            mask, mask.dtype, shape, False
+        ):
             return None
         else:
             arrays.append(mask)
@@ -1066,7 +1068,9 @@ def _boxes(call):
         if call.mask is None:
             boxes.append((ny, ny * nx, nx))
             continue
-        search = np.greater(call.mask[p], np.float64(0.99))
+        search = call.mask[p]
+        if search.dtype != _BOOL:
+            search = np.greater(search, np.float64(0.99))
         rows = np.flatnonzero(search.any(axis=1))
         if rows.size == 0:
             continue
