@@ -31,10 +31,15 @@ from astroviper.processing_functions.imaging.config_check.common import (
 )
 from astroviper.processing_functions.imaging.config_check.gridding import check_gridder
 from astroviper.processing_functions.imaging.config_check.mosaic import (
+    channels_with_data,
     find_times_that_reach_image,
 )
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_primary_beam_limit,
+)
+from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+    uv_grid_of_image,
+    wavelengths_on_uv_grid,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
@@ -458,6 +463,7 @@ def check_wide_field_data(
     config,
     *,
     largest_w=None,
+    uv_wavelengths=None,
     reaches_image=None,
     log_warnings=True,
     mode=CUBE_SINGLE_FIELD,
@@ -487,8 +493,8 @@ def check_wide_field_data(
     config : mapping
         The parameters of the caller: ``beam_models`` in memory, ``beam_params``,
         ``visibility_prediction_params``, ``gridder``, ``gridding_kernel_params``,
-        ``instrument_polarization_basis``, ``clean_mask`` (an array or ``None``),
-        ``sky_components``, ``processing_set_data_group_name``,
+        ``image_params``, ``instrument_polarization_basis``, ``clean_mask`` (an array or
+        ``None``), ``sky_components``, ``processing_set_data_group_name``,
         ``processing_function_threads``, and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     largest_w : dict of float, optional
@@ -496,6 +502,11 @@ def check_wide_field_data(
         mosaic that of the baselines from
         :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.tangent_plane_uvw`.
         ``None`` (default): from ``uvw``, which is then in memory.
+    uv_wavelengths : dict of numpy.ndarray, [n_time, 2], optional
+        With ``largest_w``: at which wavelengths the samples of the same baselines are on
+        the uv grid, for the integrations that count, from
+        :func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.wavelengths_on_uv_grid`.
+        The uv grid is not checked without them.
     reaches_image : dict of xarray.DataArray, optional
         For a mosaic, from
         :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`.
@@ -543,9 +554,10 @@ def check_wide_field_data(
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
         As for :func:`observation_geometries`, if no beam of a mosaic reaches the image in
-        one of its channels, if a beam model or ``instrument_polarization_basis`` has
-        other receptors than the data, for a known source that is not valid, and if the
-        gridder leaves out a w term that is too large.
+        one of its channels, if ``cell_size`` is so large that a channel has no sample on
+        the uv grid, if a beam model or ``instrument_polarization_basis`` has other
+        receptors than the data, for a known source that is not valid, and if the gridder
+        leaves out a w term that is too large.
         Also if there can be no beam for a gridder that applies one, or no table of the
         Jones matrices for it or for the degridder that ``visibility_prediction_params``
         ask for: for a beam model that depends on the elevation, for one that ends with an
@@ -595,18 +607,41 @@ def check_wide_field_data(
     clean_mask = config.get("clean_mask")
     gridder = config.get("gridder", "anti_alias")
     if largest_w is None:
+        uv_grid = uv_grid_of_image(
+            config["image_params"],
+            config.get("gridder", "anti_alias"),
+            config.get("gridding_kernel_params"),
+        )
         group = config.get("processing_set_data_group_name", "corrected")
-        largest_w = {}
+        largest_w, uv_wavelengths = {}, {}
         for ms_name, xds in geometry.items():
             ms_xdt = ps_xdt[ms_name]
             data_group = ms_xdt.attrs["data_groups"][group]
             uvw = ms_xdt[data_group.get("uvw_phase_center", data_group["uvw"])]
+            uvw = uvw.transpose("time", "baseline_id", "uvw_label")
             if is_mosaic:
-                uvw = uvw.transpose("time", ...).isel(time=is_used[ms_name])
+                uvw = uvw.isel(time=is_used[ms_name])
                 uvw, _ = tangent_plane_uvw(
                     uvw.values, xds.PHASE_CENTER_RA_DEC.values, reference[0]
                 )
-            largest_w[ms_name] = largest_abs_w(np.asarray(uvw))
+            uvw = np.asarray(uvw)
+            largest_w[ms_name] = largest_abs_w(uvw)
+            if uv_grid is not None:
+                antenna1, antenna2 = baseline_antennas(ms_xdt)
+                uv_wavelengths[ms_name] = wavelengths_on_uv_grid(
+                    uvw[:, antenna1 != antenna2], **uv_grid
+                )
+    if uv_wavelengths:
+        _check_uv_grid(
+            img_xds,
+            uv_wavelengths,
+            {
+                ms_name: reaches_image[ms_name].values[is_used[ms_name]]
+                if is_mosaic
+                else channels_with_data(img_xds, ps_xdt[ms_name])
+                for ms_name in uv_wavelengths
+            },
+        )
     antennas = _observing_antennas(ps_xdt, geometry, len(beam_models))
     pointing_offset = max(of_ms["pointing_offset"] for of_ms in antennas.values())
     used_radius, w_phase = _used_radius_and_w_phase(
@@ -784,6 +819,37 @@ def _distance(center, ra_dec):
     offset = direction_offset(center, ra_dec)
     distance = np.hypot(offset[..., 0], offset[..., 1])
     return np.where(offset[..., 2] <= -1.0, 1.0, distance)
+
+
+def _check_uv_grid(img_xds, uv_wavelengths, is_used):
+    """Refuse cells that are so large that a channel has no sample on the uv grid.
+
+    ``uv_wavelengths`` are those of :func:`check_wide_field_data`. ``is_used``, ``[n_time or
+    1, n_frequency]``, tells which channels of the image use the same integrations.
+    """
+    wavelength = SPEED_OF_LIGHT / img_xds.frequency.values
+    first = np.min(
+        [
+            np.min(np.where(is_used[ms_name], of_time[:, :1], np.inf), axis=0)
+            for ms_name, of_time in uv_wavelengths.items()
+        ],
+        axis=0,
+    )
+    beyond = np.isfinite(first) & (first >= wavelength)
+    if not beyond.any():
+        return
+    shortest = wavelength[beyond].min()
+    cell = np.array([np.diff(img_xds[name].values[:2])[0] for name in ("l", "m")])
+    # A little less, because the text rounds it.
+    largest = 0.999 * np.abs(cell).min() * shortest
+    largest /= max(of_time[:, 1].max() for of_time in uv_wavelengths.values())
+    to_arcsec = np.degrees(3600.0)
+    raise ValueError(
+        "image_params['cell_size'] is too large for these data: at "
+        f"{SPEED_OF_LIGHT / shortest / 1e9:.4g} GHz no sample is on the uv grid of cells "
+        f"of {np.abs(cell).max() * to_arcsec:.4g} arcsec. With cells of at most "
+        f"{largest:.4g} rad ({largest * to_arcsec:.4g} arcsec) all samples are."
+    )
 
 
 def _farthest_pixel(img_xds, clean_mask):

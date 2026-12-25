@@ -791,8 +791,10 @@ def image_cube_single_field(
         processing functions need them with their geometry, from
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
         which the node task calls. A sample counts as flagged if in one correlation its
-        weight is not positive or its visibility not finite, or if its ``uvw`` is not
-        finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
+        weight is not positive or its visibility not finite, if its ``uvw`` is not finite,
+        or if it is beyond the uv grid because the cells of the image are too large. A
+        channel without a sample on the grid is refused.
+        ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
         ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
         applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam

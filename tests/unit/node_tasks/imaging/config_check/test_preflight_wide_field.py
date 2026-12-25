@@ -94,6 +94,7 @@ def preflight(
             "beam_model_map": {name: int(name.startswith("N")) for name in names},
             "gridder": "w_projection",
             "processing_set_data_group_name": "base",
+            "image_params": field.image_params(center, frequency),
             "cycle_control_params": complete_cycle_control_params({}, wide_field=True),
             **config,
         },

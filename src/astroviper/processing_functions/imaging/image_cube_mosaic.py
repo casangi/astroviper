@@ -678,10 +678,11 @@ def image_cube_mosaic(
         which is north at its centre: so do the thresholds, the automatic masks and the
         record of the cycles in these two planes.
         The visibilities must be corrected for the parallactic angle of each antenna
-        at the phase centre of the time. A sample with a weight that is not positive
-        in one correlation counts as flagged. The attribute ``measurement_equation``
-        of the image tells what was assumed, how far the beams were used, how many
-        integrations do not reach the image
+        at the phase centre of the time. A sample counts as flagged if its weight is not
+        positive in one correlation, or if it is beyond the uv grid because the cells of
+        the image are too large. A channel without a sample on the grid is refused.
+        The attribute ``measurement_equation`` of the image tells what was assumed, how
+        far the beams were used, how many integrations do not reach the image
         (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`),
         and the size (``psf_region_size``, rad) and the number (``n_psf_region``) of the
         regions that have a PSF.

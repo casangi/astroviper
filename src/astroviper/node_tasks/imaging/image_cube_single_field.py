@@ -666,23 +666,16 @@ UV_GRID_COLUMNS = {
 def _uv_grid(image_params, gridding_kernel_params, gridder, totals):
     """The uv grid of the task's gridding and its counts of the samples beyond
     it (see :func:`_add_uv_grid_coverage`); None for a gridder without a
-    gridding kernel, which has no grid. For a gridder with a beam it is the grid of
-    its point spread function: its own one ends at nearly the same place."""
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.utils.fft_sizing import (
-        padded_grid_size,
+    gridding kernel, which has no grid."""
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        uv_grid_of_image,
     )
 
-    params = GRIDDERS[gridder].resolve_gridding_kernel_params(gridding_kernel_params)
-    if params is None:
+    uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
+    if uv_grid is None:
         return None
-    n_uv = padded_grid_size(image_params["image_size"], image_params["fft_padding"])
     return {
-        "cell_size": tuple(float(cell) for cell in image_params["cell_size"]),
-        "n_uv": tuple(int(n) for n in n_uv),
-        "support": int(params["support"]),
+        **uv_grid,
         "totals": totals,
         "extremes": {},
         "n_samples": 0,
@@ -693,13 +686,17 @@ def _uv_grid(image_params, gridding_kernel_params, gridder, totals):
     }
 
 
-def _add_uv_grid_coverage(uv_grid, ps_chan, data_group_name):
+def _add_uv_grid_coverage(uv_grid, ps_chan, data_group_name, weight_of_data):
     """Add the samples of one image channel beyond the uv grid
     (:func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.uv_grid_coverage`
     of the imaging weights the science function left in ``ps_chan``) to the
     counts of ``uv_grid``. With ``uv_grid["totals"]`` every sample is counted
     (a report shows the share); otherwise a channel whose samples all lie on
-    the grid is passed on the extremes of its uvw alone."""
+    the grid is passed on the extremes of its uvw alone.
+
+    ``weight_of_data`` is None without beam models. With them the science
+    function has taken the weight of these samples away, and
+    ``weight_of_data[ms_name]`` are the weights before that."""
     import numpy as np
 
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
@@ -711,7 +708,13 @@ def _add_uv_grid_coverage(uv_grid, ps_chan, data_group_name):
     for ms_name, ms_chan in ps_chan.items():
         group = ms_chan.attrs["data_groups"][data_group_name]
         uvw = ms_chan[group["uvw"]].values
-        weight = ms_chan[group.get("weight_imaging") or group["weight"]].values
+        if weight_of_data is None:
+            weight = ms_chan[group.get("weight_imaging") or group["weight"]].values
+        else:
+            # A sample with a flag in one correlation has no weight in all of them.
+            weight = weight_of_data[ms_name]
+            is_used = (weight > 0) & (ms_chan[group["flag"]] == 0)
+            weight = weight.where(is_used.all("polarization")).values
         # The channels of a task share the loaded uvw: its extremes once.
         key = (ms_name, uvw.__array_interface__["data"][0], uvw.shape)
         if key not in uv_grid["extremes"]:
@@ -1727,8 +1730,10 @@ def image_cube_single_field(
         processing functions need them with their geometry, from
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
         which the node task calls. A sample counts as flagged if in one correlation its
-        weight is not positive or its visibility not finite, or if its ``uvw`` is not
-        finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
+        weight is not positive or its visibility not finite, if its ``uvw`` is not finite,
+        or if it is beyond the uv grid because the cells of the image are too large. A
+        channel without a sample on the grid is refused.
+        ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
         ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
         applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
@@ -2307,6 +2312,16 @@ def run_cube_imaging_task(
             accumulator = _ImageChunkAccumulator(
                 img_xds, chan_index, min(chunk_channels, n_chan - chan_index)
             )
+        weight_of_data = None
+        if beam_models is not None:
+            weight_of_data = {
+                ms_name: ms_chan[
+                    ms_chan.attrs["data_groups"][processing_set_data_group_name][
+                        "weight"
+                    ]
+                ]
+                for ms_name, ms_chan in ps_chan.items()
+            }
         T_channel_bookkeeping += time.time() - start
 
         timing_chan, imaging_dict_chan = image_channel(
@@ -2348,7 +2363,9 @@ def run_cube_imaging_task(
         start = time.time()
         if uv_grid is not None and not use_whole_chunk:
             try:
-                _add_uv_grid_coverage(uv_grid, ps_chan, gridded_group_name)
+                _add_uv_grid_coverage(
+                    uv_grid, ps_chan, gridded_group_name, weight_of_data
+                )
             except Exception as exc:  # a count never costs the run its images
                 logger.debug(
                     f"The samples beyond the uv grid were not counted: {exc!r}"
@@ -2370,6 +2387,7 @@ def run_cube_imaging_task(
         # measurement set, with its model and residual visibilities and
         # imaging weights, alive through the statistics and the write.
         ms_chan = None
+        weight_of_data = None
         img_chan = None
         ps_chan = None
         if chan_index == n_chan - 1:

@@ -173,7 +173,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     config : mapping
         The parameters of the run: ``beam_models`` (also paths), ``beam_model_map``,
         ``beam_params``, ``pointing``, ``parallactic_angle_site``, ``gridder``,
-        ``gridding_kernel_params``, ``visibility_prediction_params``,
+        ``gridding_kernel_params``, ``visibility_prediction_params``, ``image_params``,
         ``processing_function_threads``, ``processing_set_data_group_name``,
         ``clean_mask`` as an array, and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
@@ -231,6 +231,9 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     from astroviper.processing_functions.imaging.config_check.wide_field import (
         check_wide_field_data,
         resolve_imaging_beam_params,
+    )
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        uv_grid_of_image,
     )
     from astroviper.processing_functions.visibility_prediction.image_point_sources import (
         image_reference_direction,
@@ -296,7 +299,10 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         )
         phase_centers = describe_phase_centers(ps_xdt, reaches_image)
 
-    largest_w = {}
+    uv_grid = uv_grid_of_image(
+        config["image_params"], config["gridder"], config.get("gridding_kernel_params")
+    )
+    largest_w, uv_wavelengths = {}, {}
     for ms_name, ms_xdt in ps_xdt.items():
         geometry_xds = ms_xdt["observation_geometry_xds"].dataset
         antenna_xds = ms_xdt["antenna_xds"].dataset
@@ -329,16 +335,22 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
             packed_models,
             beam_model_map,
         )
-        largest_w[ms_name] = _read_largest_w(
+        antenna1, antenna2 = baseline_antennas(ms_xdt)
+        largest_w[ms_name], wavelengths = _read_uvw(
             uvw,
+            antenna1 != antenna2,
             geometry_xds.PHASE_CENTER_RA_DEC.values if is_mosaic else None,
             direction,
+            uv_grid,
         )
+        if uv_grid is not None:
+            uv_wavelengths[ms_name] = wavelengths
     measurement_equation = check_wide_field_data(
         ps_xdt,
         img_xds,
         {**config, "beam_models": beam_models},
         largest_w=largest_w,
+        uv_wavelengths=uv_wavelengths,
         reaches_image=reaches_image,
         mode=mode,
     )
@@ -356,23 +368,36 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     return measurement_equation, phase_centers
 
 
-def _read_largest_w(uvw, phase_center, tangent_point):
-    """Largest ``|w|`` (m) of a lazy ``uvw`` ([time, baseline_id, uvw_label]), read in
-    blocks of times. With the ``phase_center`` of each time ([n_time, 2], rad; else ``None``)
-    that of an image that all of them share, whose centre is ``tangent_point`` ([2], rad)."""
+def _read_uvw(uvw, is_cross, phase_center, tangent_point, uv_grid):
+    """The largest ``|w|`` (m) of a lazy ``uvw`` ([time, baseline_id, uvw_label]), read in
+    blocks of times, and ``[n_time, 2]`` the wavelengths (m) at which the samples of the
+    baselines ``is_cross`` are on ``uv_grid``
+    (:func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.wavelengths_on_uv_grid`),
+    ``None`` without a grid.
+
+    With the ``phase_center`` of each time ([n_time, 2], rad; else ``None``) those of an
+    image that all of them share, whose centre is ``tangent_point`` ([2], rad)."""
+    import numpy as np
+
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         tangent_plane_uvw,
     )
     from astroviper.processing_functions.imaging.config_check.wide_field import (
         largest_abs_w,
     )
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        wavelengths_on_uv_grid,
+    )
 
+    uvw = uvw.transpose("time", "baseline_id", "uvw_label")
     n_time = max(1, UVW_ROWS_PER_BLOCK // uvw.sizes["baseline_id"])
-    largest = 0.0
+    largest, wavelengths = 0.0, []
     for start in range(0, uvw.sizes["time"], n_time):
         block = slice(start, start + n_time)
         values = uvw.isel(time=block).values
         if phase_center is not None:
             values, _ = tangent_plane_uvw(values, phase_center[block], tangent_point)
         largest = max(largest, largest_abs_w(values))
-    return largest
+        if uv_grid is not None:
+            wavelengths.append(wavelengths_on_uv_grid(values[:, is_cross], **uv_grid))
+    return largest, np.concatenate(wavelengths) if wavelengths else None

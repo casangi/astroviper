@@ -303,6 +303,25 @@ def write_small_field(folder, models=BEAM_MODELS):
     return application_arguments(folder, ps_store, beam_model_map, models=models)
 
 
+def image_params(
+    center=CENTER,
+    frequency=(FREQUENCY,),
+    stokes="IQUV",
+    image_size=IMAGE_SIZE,
+    cell=CELL,
+):
+    """The parameter ``image_params`` for the images of the field."""
+    return {
+        "image_size": image_size,
+        "cell_size": np.array([-cell, cell]),
+        "phase_direction": np.array(center),
+        "polarization_coords": list(stokes),
+        "frequency_coords": np.array(frequency),
+        "time_coords": [0],
+        "fft_padding": 1.2,
+    }
+
+
 def application_arguments(
     folder,
     ps_store,
@@ -332,15 +351,9 @@ def application_arguments(
                 "ra_dec": source_ra_dec(VLA_CENTER, pixel, image_size),
             }
         ],
-        "image_params": {
-            "image_size": image_size,
-            "cell_size": np.array([-CELL, CELL]),
-            "phase_direction": np.array(VLA_CENTER),
-            "polarization_coords": list("IQUV"),
-            "frequency_coords": STORED_FREQUENCY,
-            "time_coords": [0],
-            "fft_padding": 1.2,
-        },
+        "image_params": image_params(
+            VLA_CENTER, STORED_FREQUENCY, image_size=image_size
+        ),
         "imaging_weights_params": {"weighting": "natural"},
         "cycle_control_params": CYCLE_CONTROLS,
         "instrument_polarization_basis": "circular",
@@ -497,12 +510,13 @@ def empty_image(
     frequency=(FREQUENCY,),
     direction_reference="icrs",
     image_size=IMAGE_SIZE,
+    cell=CELL,
 ):
     """The image of the small field before the imaging, in correlations."""
     return make_empty_sky_image(
         phase_center=np.array(center),
         image_size=image_size,
-        cell_size=np.array([-CELL, CELL]),
+        cell_size=np.array([-cell, cell]),
         frequency_coords=np.array(frequency),
         pol_coords=polarization,
         time_coords=[0],
@@ -519,6 +533,7 @@ def image_arguments(
     cycle_controls=None,
     weighting=None,
     image_size=IMAGE_SIZE,
+    cell=CELL,
     **options,
 ):
     """The arguments of ``image_cube_single_field`` for copies of Measurement Sets, with the
@@ -543,16 +558,9 @@ def image_arguments(
             center,
             frequency,
             image_size=image_size,
+            cell=cell,
         ),
-        {
-            "image_size": image_size,
-            "cell_size": np.array([-CELL, CELL]),
-            "phase_direction": np.array(center),
-            "polarization_coords": list(stokes),
-            "frequency_coords": np.array(frequency),
-            "time_coords": [0],
-            "fft_padding": 1.2,
-        },
+        image_params(center, frequency, stokes, image_size, cell),
         weighting or {"weighting": "natural"},
         {**CYCLE_CONTROLS, **(cycle_controls or {})},
     )

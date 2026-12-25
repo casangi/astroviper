@@ -967,8 +967,10 @@ def imaging_setup_single_field(
         processing functions need them with their geometry, from
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
         which the node task calls. A sample counts as flagged if in one correlation its
-        weight is not positive or its visibility not finite, or if its ``uvw`` is not
-        finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
+        weight is not positive or its visibility not finite, if its ``uvw`` is not finite,
+        or if it is beyond the uv grid because the cells of the image are too large. A
+        channel without a sample on the grid is refused.
+        ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
         ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
         applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
@@ -1035,6 +1037,7 @@ def imaging_setup_single_field(
 
     import numpy as np
     import toolviper.utils.logger as logger
+    import xarray as xr
 
     from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
         point_spread_function_gaussian_fit,
@@ -1058,6 +1061,10 @@ def imaging_setup_single_field(
         complete_primary_beam_params,
         make_primary_beam_single_field,
         resolve_primary_beam_model,
+    )
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        samples_on_uv_grid,
+        uv_grid_of_image,
     )
 
     if image_data_variables_keep is None:
@@ -1083,19 +1090,30 @@ def imaging_setup_single_field(
         # positive and finite weight, a finite visibility or a finite uvw counts as
         # flagged, in all correlations: the gridders look at the visibility, at uvw and at
         # the imaging weight, which comes from the parallel hands alone, and the weight
-        # matrix looks at the weights.
+        # matrix looks at the weights. So does a sample beyond the uv grid: the PSF does
+        # not have it.
+        uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
         for ms_xdt in ps_xdt.values():
             data_group = ms_xdt.attrs["data_groups"][ps_data_group_name]
             visibility, weight, uvw = (
                 ms_xdt[data_group[role]]
                 for role in ("correlated_data", "weight", "uvw")
             )
-            ms_xdt[data_group["weight"]] = weight.where(
+            is_used = (
                 (weight > 0)
                 & np.isfinite(weight)
                 & np.isfinite(visibility)
                 & np.isfinite(uvw).all("uvw_label")
             )
+            if uv_grid is not None:
+                sample = ("time", "baseline_id")
+                on_grid = samples_on_uv_grid(
+                    uvw.transpose(*sample, "uvw_label").values,
+                    ms_xdt.frequency.values,
+                    **uv_grid,
+                )
+                is_used = is_used & xr.DataArray(on_grid, dims=(*sample, "frequency"))
+            ms_xdt[data_group["weight"]] = weight.where(is_used)
 
     # Imaging weights are computed once, on the unmasked data (the auto-
     # correlations are only dropped while gridding the UV-sampling grid below).

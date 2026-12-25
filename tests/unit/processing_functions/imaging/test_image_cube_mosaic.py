@@ -31,6 +31,10 @@ from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_data_group,
 )
+from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+    samples_on_uv_grid,
+    uv_grid_of_image,
+)
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
@@ -352,20 +356,18 @@ def test_the_automatic_mask_of_an_image_with_regions(region_psfs_made_once):
         assert fields["max_psf_sidelobe"] == level[plane.pol]
 
 
-def _setup(imager, measurement_sets, *args, **kwargs):
+def _setup(imager, measurement_sets, *args, gridder="aw_projection", **kwargs):
     """The setup of an imager, with the arguments of :func:`field.image_arguments`.
 
     Returns the Measurement Sets, the image, the ``normalization_xds``, and a function
     that makes the residual image of the data, ``[frequency, polarization, l, m]``.
     """
-    arguments, options = field.image_arguments(
-        measurement_sets, *args, gridder="aw_projection", **kwargs
-    )
+    arguments, options = field.image_arguments(measurement_sets, *args, **kwargs)
     ps_xdt, img_xds, image_params, weighting, _ = arguments
     shared = {
         "processing_set_data_group_name": "base",
         "single_precision_image": False,
-        "gridder": "aw_projection",
+        "gridder": gridder,
     }
     _, products = IMAGERS[imager].imaging_setup(
         ps_xdt,
@@ -404,6 +406,37 @@ def test_one_pointing_gives_the_images_of_the_imager_of_one_field():
         found.append([weights, psf, primary_beam, sensitivity, residual_image()])
     for of_one_field, of_mosaic in zip(*found, strict=True):
         np.testing.assert_allclose(of_mosaic, of_one_field, rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "imager, gridder",
+    [("cube_single_field", "w_projection"), ("cube_mosaic", "aw_projection")],
+)
+def test_a_sample_beyond_the_uv_grid_counts_nowhere(imager, gridder):
+    """The PSF does not have it, so nothing else can. A flag gives the same images."""
+    cell, image_size = 5 * field.CELL, [64, 64]
+    ms_xdt = field.observe(n_time=6)
+    params = field.image_params(image_size=image_size, cell=cell)
+    grid = uv_grid_of_image(params, gridder, None)
+    beyond = ~samples_on_uv_grid(ms_xdt.UVW.values, ms_xdt.frequency.values, **grid)
+    assert 0.2 < beyond.mean() < 0.8
+    found = []
+    for flags in (False, True):
+        ms_xdt.FLAG.values[beyond] = flags
+        ps_xdt, img_xds, normalization_xds, residual_image = _setup(
+            imager, [ms_xdt], image_size=image_size, cell=cell, gridder=gridder
+        )
+        found.append(
+            {
+                "residual": residual_image(),
+                "noise": normalization_xds.SENSITIVITY.values,
+                "primary beam": img_xds.PRIMARY_BEAM.values,
+                "PSF": img_xds.POINT_SPREAD_FUNCTION.values,
+                "weights": ps_xdt["ms_0"].WEIGHT_IMAGING.values,
+            }
+        )
+    for name, of_all in found[0].items():
+        np.testing.assert_array_equal(of_all, found[1][name], err_msg=name)
 
 
 def test_the_noise_is_flat_and_has_the_sensitivity_of_the_setup():

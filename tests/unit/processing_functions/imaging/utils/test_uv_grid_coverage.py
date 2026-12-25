@@ -12,9 +12,12 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid
 from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     SPEED_OF_LIGHT,
     largest_cell,
+    samples_on_uv_grid,
     uv_extremes,
     uv_grid_coverage,
     uv_grid_limit,
+    uv_grid_of_image,
+    wavelengths_on_uv_grid,
 )
 
 ARCSEC = np.pi / (180 * 3600)
@@ -106,6 +109,8 @@ def test_the_coverage_is_the_reference_gridders():
             "n_outside": int((~kept).sum()),
             "weight_outside": pytest.approx(float((~kept).sum())),
         }
+        on_grid = samples_on_uv_grid(uvw[:, None, :], [frequency], CELL, N_UV, support)
+        np.testing.assert_array_equal(on_grid[:, 0, 0], kept)
 
 
 def test_samples_on_the_grid_are_passed_on_the_extremes():
@@ -144,3 +149,26 @@ def test_uv_grid_limit():
     for n_uv in ((30, 40), (40, 30)):
         cell = largest_cell(5e4, n_uv, 7)
         assert cell == pytest.approx((15 - 3 - 0.5) / (30 * 5e4))
+
+
+def test_the_wavelengths_tell_when_an_integration_is_on_the_grid():
+    """Two integrations: one with NaN, and one with a sample far out along v."""
+    grid = uv_grid_of_image(
+        {"cell_size": CELL, "image_size": [24, 24], "fft_padding": 1.2},
+        "anti_alias",
+        None,
+    )
+    assert grid["cell_size"] == CELL and grid["n_uv"] == N_UV
+    uvw = np.array(
+        [[[90.0, -40.0, 0.0], [np.nan] * 3], [[30.0, 0.0, 9.0], [0.0, -5e3, 0.0]]]
+    )
+    first, last = wavelengths_on_uv_grid(uvw, **grid).T
+    limit = uv_grid_limit(**grid)[0]
+    np.testing.assert_allclose(first, [90.0 / limit, 30.0 / limit])
+    np.testing.assert_allclose(last, [90.0 / limit, 5e3 / limit])
+    frequency = SPEED_OF_LIGHT / (1.001 * np.array([first[0], first[1], last[1]]))
+    on_grid = samples_on_uv_grid(uvw, frequency, **grid)
+    np.testing.assert_array_equal(
+        on_grid, [[[1, 0, 1], [0, 0, 0]], [[1, 1, 1], [0, 0, 1]]]
+    )
+    assert uv_grid_of_image({}, "direct_fourier_transform", None) is None

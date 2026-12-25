@@ -397,6 +397,48 @@ def test_a_node_task_alone(run, small_mosaic, tmp_path):
         node_tasks.image_cube_mosaic(**{**arguments, **task, "gridder": "w_projection"})
 
 
+def test_the_samples_beyond_the_uv_grid_are_counted(
+    run, small_mosaic, tmp_path, monkeypatch
+):
+    """Three times as large cells. The samples on the grid are those with a weight in the
+    images; the first two sets are used, without their last two integrations."""
+    original, on_grid = pf.imaging.image_cube_mosaic, []
+
+    @functools.wraps(original)
+    def image_channel(ps_xdt, *args, **kwargs):
+        result = original(ps_xdt, *args, **kwargs)
+        for ms_xdt in ps_xdt.values():
+            has_weight = np.isfinite(ms_xdt.WEIGHT_IMAGING).all("polarization")
+            on_grid.append(int(has_weight.sum()))
+        return result
+
+    monkeypatch.setattr(pf.imaging, "image_cube_mosaic", image_channel)
+    _, _, (_, arguments) = run
+    image_params = arguments["image_params"]
+    result = node_tasks.image_cube_mosaic(
+        **{
+            **arguments,
+            "image_params": {
+                **image_params,
+                "cell_size": 3 * image_params["cell_size"],
+            },
+            "cycle_control_params": {**field.CYCLE_CONTROLS, "max_cycles": 0},
+            "image_store": str(tmp_path / "large_cells.img.zarr"),
+            "graph_mode": False,
+            "report_statistics": True,
+        }
+    )
+    row = result["timing_node_tasks"].iloc[0]
+    stored = open_processing_set(small_mosaic["ps_store"])
+    n_sample = sum(
+        int((~stored[name].FLAG[:18, :, channel]).all("polarization").sum())
+        for name, channel in (("first", 1), ("second", 2))
+    )
+    assert row.uv_grid_samples == n_sample
+    assert row.uv_grid_samples - row.uv_grid_samples_outside == sum(on_grid)
+    assert 0.2 < row.uv_grid_weight_outside / row.uv_grid_weight < 0.8
+
+
 def test_a_report_can_be_made_later(run):
     path = pathlib.Path(make_report(run[1]))
     assert path.name == "mosaic_report.html"

@@ -307,7 +307,7 @@ def test_the_primary_beam_of_antennas_with_other_diameters():
 
 def test_the_setup_gives_the_gridder_its_parameters(monkeypatch):
     """The recipe of its kernel and the padding of the uv grid."""
-    recipe, calls = {"a_key": 1}, []
+    recipe, calls = {"support": 5}, []
 
     class Gridder(GridderPointingImages):
         resolve_gridding_kernel_params = staticmethod(dict)
@@ -318,11 +318,11 @@ def test_the_setup_gives_the_gridder_its_parameters(monkeypatch):
 
     monkeypatch.setitem(GRIDDERS, "pointing_images", Gridder)
     ms_xdt = field.observe(n_time=1, sources=field.SOURCES[:1])
-    ps_xdt, img_xds, *_ = field.image_arguments([ms_xdt])[0]
+    ps_xdt, img_xds, image_params, *_ = field.image_arguments([ms_xdt])[0]
     ImagerCubeSingleField.imaging_setup(
         ps_xdt,
         img_xds,
-        {"fft_padding": 1.35},
+        {**image_params, "fft_padding": 1.35},
         {"weighting": "natural"},
         None,
         "base",

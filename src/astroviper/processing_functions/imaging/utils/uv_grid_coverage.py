@@ -23,11 +23,57 @@ from __future__ import annotations
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-__all__ = ["largest_cell", "uv_extremes", "uv_grid_coverage", "uv_grid_limit"]
+__all__ = [
+    "largest_cell",
+    "samples_on_uv_grid",
+    "uv_extremes",
+    "uv_grid_coverage",
+    "uv_grid_limit",
+    "uv_grid_of_image",
+    "wavelengths_on_uv_grid",
+]
 
 
 # Elements (times x baselines x channels) of the blocks of uv_grid_coverage.
 _BLOCK_ELEMENTS = 2**18
+
+
+def uv_grid_of_image(image_params, gridder, gridding_kernel_params):
+    """The uv grid on which the point spread function of an image is made.
+
+    It is that of the images, too, but a gridder with the beams of the antennas has a grid
+    of its own for them.
+
+    Parameters
+    ----------
+    image_params : dict
+        With ``cell_size``, ``image_size`` and ``fft_padding``.
+    gridder : str
+    gridding_kernel_params : dict or None
+        As for the imager.
+
+    Returns
+    -------
+    dict or None
+        ``cell_size``, ``n_uv`` and ``support`` for the functions of this module; ``None``
+        for a gridder without a gridding kernel, which has no uv grid.
+    """
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.utils.fft_sizing import (
+        padded_grid_size,
+    )
+
+    params = GRIDDERS[gridder].resolve_gridding_kernel_params(gridding_kernel_params)
+    if params is None:
+        return None
+    n_uv = padded_grid_size(image_params["image_size"], image_params["fft_padding"])
+    return {
+        "cell_size": tuple(float(cell) for cell in image_params["cell_size"]),
+        "n_uv": tuple(int(n) for n in n_uv),
+        "support": int(params["support"]),
+    }
 
 
 def uv_grid_limit(cell_size, n_uv, support):
@@ -89,6 +135,56 @@ def _off_grid(coordinate, scale, n, half):
     """Whether the cell centre of each sample leaves its kernel off the grid."""
     centre = np.floor(coordinate * scale + (int(n) // 2) + 0.5)
     return (centre + half >= n) | (centre - half < 0)
+
+
+def samples_on_uv_grid(uvw, frequency, cell_size, n_uv, support):
+    """Tell which samples the gridders keep.
+
+    Parameters
+    ----------
+    uvw : numpy.ndarray, [n_time, n_baseline, 3], m
+    frequency : array_like, [n_frequency], Hz
+    cell_size, n_uv, support
+        As for :func:`uv_grid_coverage`.
+
+    Returns
+    -------
+    numpy.ndarray of bool, [n_time, n_baseline, n_frequency]
+        ``False`` for a sample beyond the uv grid, and for one without a finite ``(u, v)``.
+    """
+    on_grid = np.isfinite(uvw[..., :2]).all(axis=-1)[..., None]
+    scales = _scales(frequency, cell_size, n_uv)
+    for axis, (scale, n) in enumerate(zip(scales, n_uv, strict=True)):
+        outside = _off_grid(uvw[..., axis, None], scale, n, int(support) // 2)
+        on_grid = on_grid & ~outside
+    return on_grid
+
+
+def wavelengths_on_uv_grid(uvw, cell_size, n_uv, support):
+    """The wavelengths at which the samples of each integration are on the uv grid.
+
+    Parameters
+    ----------
+    uvw : numpy.ndarray, [n_time, n_baseline, 3], m
+        Without the autocorrelations, which are always on the grid. A NaN is ignored.
+    cell_size, n_uv, support
+        As for :func:`uv_grid_coverage`.
+
+    Returns
+    -------
+    numpy.ndarray, [n_time, 2], m
+        At a longer wavelength than the first one, the integration has a sample on the
+        grid, and at a longer one than the second all its samples are there.
+    """
+    u_limit, v_limit = uv_grid_limit(cell_size, n_uv, support)
+    needed = np.maximum(np.abs(uvw[..., 0]) / u_limit, np.abs(uvw[..., 1]) / v_limit)
+    return np.stack(
+        [
+            np.fmin.reduce(needed, axis=1, initial=np.inf),
+            np.fmax.reduce(needed, axis=1, initial=0.0),
+        ],
+        axis=1,
+    )
 
 
 def uv_grid_coverage(

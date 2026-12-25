@@ -32,6 +32,7 @@ from astroviper.processing_functions.imaging.gridders.gridder_registry import GR
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     imaging_setup_single_field,
 )
+from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import mosaic_test_data as data
 from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
     GridderPointingImages,
@@ -196,6 +197,7 @@ def check(
         {
             "beam_models": [AIRY, AIRY],
             "gridder": "pointing_images",
+            "image_params": field.image_params(),
             "cycle_control_params": {
                 "primary_beam_limit": primary_beam_limit,
                 "polarization_threshold_fraction": 0.5,

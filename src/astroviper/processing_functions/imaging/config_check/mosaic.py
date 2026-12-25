@@ -236,7 +236,7 @@ def find_times_that_reach_image(
         for ms_xdt in ps_xdt.values()
     ]
     has_data = np.array(
-        [_channels_with_data(img_xds, ms_xdt) for ms_xdt in ps_xdt.values()]
+        [channels_with_data(img_xds, ms_xdt) for ms_xdt in ps_xdt.values()]
     )
     radius, nearest = np.zeros(frequency.size), np.full(frequency.size, np.inf)
     # The channels with data of the same Measurement Sets have one mean elevation.
@@ -292,7 +292,7 @@ def _distance_from_image(ms_xdt, direction, half_width):
     )
 
 
-def _channels_with_data(img_xds, ms_xdt):
+def channels_with_data(img_xds, ms_xdt):
     """``[n_frequency_image]`` bool, the image channels with channels of an MSv4."""
     n_channel = img_xds.sizes["frequency"]
     # The caller has selected the data: a single channel of the image takes them all.

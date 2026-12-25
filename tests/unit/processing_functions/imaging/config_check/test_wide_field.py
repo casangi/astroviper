@@ -169,6 +169,7 @@ def check(observed):
             field.empty_image(ms_xdt.polarization.values, **(image or {})),
             {
                 "beam_models": [AIRY, AIRY],
+                "image_params": field.image_params(),
                 "cycle_control_params": complete_cycle_control_params(
                     cycle_control_params or {}, wide_field=True
                 ),
@@ -275,6 +276,23 @@ def test_the_record_tells_how_the_sky_model_is_predicted(
     with diagnostic_warnings(match=f"predicts all pixels .* up to 3072, .*{why}"):
         record = check(beam_models=models, **predict_with(n_dft_pixels=3071))
     assert record["prediction"] == summed["prediction"]
+
+
+def test_cells_without_a_sample_on_the_uv_grid_are_refused(check, observed):
+    """The text tells the largest cells with which all samples are on the grid."""
+    farther = np.abs(observed.UVW.values[..., :2]).max(axis=-1)
+    # Half of the uv grid of 80 x 80 cells, without the kernel, which has 9 cells.
+    edge = (40 - 4.5) / 80 * speed_of_light / field.FREQUENCY
+
+    def with_cells(cell):
+        params = {"image_size": [64, 64], "cell": cell}
+        return check(image=params, image_params=field.image_params(**params))
+
+    with_cells(0.99 * edge / farther.min())
+    with pytest.raises(ValueError, match="at 3 GHz no sample is on the uv") as error:
+        with_cells(1.01 * edge / farther.min())
+    largest = float(re.search(r"at most (\S+) rad", str(error.value))[1])
+    assert largest == pytest.approx(edge / farther.max(), rel=2e-3)
 
 
 def test_a_phase_center_close_to_the_centre_of_the_image_is_accepted(check):
