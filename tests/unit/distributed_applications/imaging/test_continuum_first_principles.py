@@ -213,6 +213,7 @@ def _simulate_alma_point_source(
         # analytic extended component's centre-sampled antenna response.
         sky = make_empty_sky_image(
             phase_center=phase_center,
+            direction_reference="icrs",
             image_size=list(ALMA_FIELD_IMAGE_SIZE),
             cell_size=np.array([-ALMA_CELL_ARCSEC, ALMA_CELL_ARCSEC])
             * np.pi
