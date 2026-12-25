@@ -130,23 +130,20 @@ _CONTINUUM_DECONVOLVER_DOC = (
 )
 
 _CONTINUUM_MODE_DOC = (
-    "Top-level workflow selection; do not place it inside ``image_params``.\n"
-    'The default is ``"mvc"``.\n'
-    '``"mfs"`` grids Taylor-weighted\n'
-    "visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe\n"
-    "the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains\n"
-    "both the intrinsic source spectral index and the primary-beam spectral\n"
-    "index. Wideband primary-beam correction fits the beam in the same Taylor\n"
-    "basis and divides the apparent-sky polynomial by the beam polynomial\n"
-    "before restoration, removing that contribution from corrected spectral\n"
-    "products.\n"
-    '``"mvc"`` forms\n'
-    "channel images and common-beam Taylor equations, and predicts\n"
-    "``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe\n"
-    "the intrinsic spectrum under the common-beam convention, so\n"
-    "``tt1 / tt0`` excludes the primary-beam spectral index. These conventions\n"
-    "match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two\n"
-    'parallel hands only; ``["I", "Q", "U", "V"]`` is refused.'
+    'Top-level workflow selection. The default is ``"mvc"``. Both modes publish\n'
+    "``SKY_MODEL`` and ``SKY_RESIDUAL`` as flat-sky Taylor coefficients about the\n"
+    "reference frequency, even when restoration is disabled. Within the beam\n"
+    "support, the published model coefficients describe the intrinsic source\n"
+    "spectrum. For a power-law source with nonzero ``tt0``, ``tt1 / tt0``\n"
+    "estimates its spectral index when at least two terms are fitted.\n"
+    '``"mfs"`` grids Taylor-weighted visibilities directly and solves for the\n'
+    "apparent sky. Finalization divides the model and residual Taylor series\n"
+    "by the fitted primary-beam polynomial.\n"
+    '``"mvc"`` forms channel images and solves the Taylor equations with a\n'
+    "common primary beam. For prediction it scales the working model by the\n"
+    "ratio of the channel beam to the common beam. Finalization divides the\n"
+    "model and residual coefficients by the common beam. MVC images only the\n"
+    'two parallel hands and rejects full-Stokes ``["I", "Q", "U", "V"]`` imaging.'
 )
 
 _FIELD_NAME_DOC = (

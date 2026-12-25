@@ -2324,23 +2324,20 @@ def image_continuum_single_field(
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
     continuum_mode : {"mfs", "mvc"}
-        Top-level workflow selection; do not place it inside ``image_params``.
-        The default is ``"mvc"``.
-        ``"mfs"`` grids Taylor-weighted
-        visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
-        the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
-        both the intrinsic source spectral index and the primary-beam spectral
-        index. Wideband primary-beam correction fits the beam in the same Taylor
-        basis and divides the apparent-sky polynomial by the beam polynomial
-        before restoration, removing that contribution from corrected spectral
-        products.
-        ``"mvc"`` forms
-        channel images and common-beam Taylor equations, and predicts
-        ``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe
-        the intrinsic spectrum under the common-beam convention, so
-        ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
-        match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
-        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+        Top-level workflow selection. The default is ``"mvc"``. Both modes publish
+        ``SKY_MODEL`` and ``SKY_RESIDUAL`` as flat-sky Taylor coefficients about the
+        reference frequency, even when restoration is disabled. Within the beam
+        support, the published model coefficients describe the intrinsic source
+        spectrum. For a power-law source with nonzero ``tt0``, ``tt1 / tt0``
+        estimates its spectral index when at least two terms are fitted.
+        ``"mfs"`` grids Taylor-weighted visibilities directly and solves for the
+        apparent sky. Finalization divides the model and residual Taylor series
+        by the fitted primary-beam polynomial.
+        ``"mvc"`` forms channel images and solves the Taylor equations with a
+        common primary beam. For prediction it scales the working model by the
+        ratio of the channel beam to the common beam. Finalization divides the
+        model and residual coefficients by the common beam. MVC images only the
+        two parallel hands and rejects full-Stokes ``["I", "Q", "U", "V"]`` imaging.
     mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
         MVC approximation used to construct the Taylor residuals and PSFs.
         The default ``"local_beam_moments"`` is the least-squares-consistent
