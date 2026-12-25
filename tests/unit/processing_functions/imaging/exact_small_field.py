@@ -484,6 +484,7 @@ def image_arguments(
         "restoration_output": "both",
         **options,
     }
+    of_data = measurement_sets[0].polarization.values
     arguments = (
         xr.DataTree.from_dict(
             {
@@ -491,7 +492,11 @@ def image_arguments(
                 for i, ms_xdt in enumerate(measurement_sets)
             }
         ),
-        empty_image(measurement_sets[0].polarization.values, center, frequency),
+        empty_image(
+            [label for label in CORRELATIONS[basis] if label in of_data],
+            center,
+            frequency,
+        ),
         {
             "image_size": IMAGE_SIZE,
             "cell_size": np.array([-CELL, CELL]),

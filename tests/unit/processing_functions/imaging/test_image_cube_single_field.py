@@ -268,25 +268,35 @@ def test_measurement_sets_that_differ(gridder, options):
     assert error["restored"] < 2e-6, error
 
 
-def test_the_order_of_the_correlations_without_beam_models():
-    """It does not change the images."""
-    measurement_sets = [field.observe(n_time=6), field.observe(n_time=6, seed=2)]
-    other_order = measurement_sets[1].copy()
-    other_order.dataset = other_order.dataset.isel(polarization=[2, 0, 3, 1])
-    images = [
-        field.image(
-            [measurement_sets[0], second],
-            gridder="direct_fourier_transform",
-            cycle_controls={"max_cycles": 2},
-            beam_models=None,
-            primary_beam_params={
+@pytest.mark.parametrize("with_beam_models", [True, False])
+def test_the_order_of_the_correlations(with_beam_models):
+    """The images are the same if one Measurement Set has another order, or both."""
+    options = (
+        {}
+        if with_beam_models
+        else {
+            "beam_models": None,
+            "primary_beam_params": {
                 "effective_dish_diameter": 25.0,
                 "blockage_diameter": 2.36,
             },
+        }
+    )
+    usual = [field.observe(n_time=6), field.observe(n_time=6, seed=2)]
+    other = [ms_xdt.copy() for ms_xdt in usual]
+    for ms_xdt in other:
+        ms_xdt.dataset = ms_xdt.dataset.isel(polarization=[3, 1, 0, 2])
+    expected, *images = (
+        field.image(
+            measurement_sets,
+            gridder="direct_fourier_transform",
+            cycle_controls={"max_cycles": 2},
+            **options,
         )[0]
-        for second in (measurement_sets[1], other_order)
-    ]
-    xr.testing.assert_allclose(*images, rtol=1e-9, atol=1e-12)
+        for measurement_sets in (usual, [usual[0], other[1]], other)
+    )
+    for img_xds in images:
+        xr.testing.assert_allclose(img_xds, expected, rtol=1e-9, atol=1e-12)
 
 
 @pytest.mark.parametrize("basis, stokes", [("circular", "IV"), ("linear", "IQ")])
