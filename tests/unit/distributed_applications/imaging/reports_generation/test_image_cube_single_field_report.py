@@ -154,6 +154,7 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     assert "brightest local maxima of the restored image" in text
     assert "Every imaging cycle of the deconvolved planes" in text
     assert "The first residual, which is the dirty image" in text
+    assert "of the record refer to the axis m" not in text  # no beam models
     assert "Making this report took" in text
     # the return dict and the stores
     for heading in ("Input", "Output image dataset"):
@@ -775,7 +776,7 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
         },
         beam_models=[airy_disk_model("vla_nvss")],
         pointing="phase_center",
-        cycle_control_params={**CYCLE_CONTROL_PARAMS, "max_iter": 0},
+        cycle_control_params={**CYCLE_CONTROL_PARAMS, "max_cycles": 1},
         image_data_variables_keep=["sky_residual"],
         restore=False,
         restoration_output="apparent",
@@ -785,6 +786,11 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     assert "the direct sum over the pixels of the sky model" in text
     assert "What the imaging with the beam models assumed" in text
     assert result["measurement_equation"]["primary_beam"] in text
+    # The captions of two figures and two tables with the record of the cycles end so.
+    axes = (
+        "Q and U of the record refer to the axis m of the image, those of the images "
+    )
+    assert text.count(axes + "and of the statistics to north at the pixel.</") == 4
     assert float(re.search(r'([\d.e-]+)" from it', text)[1]) < 1e-6
     coordinates = xr.open_zarr(tmp_path / "beam_models.img.zarr").coordinate_system_info
     assert coordinates["reference_direction"]["attrs"]["frame"] == "fk5"

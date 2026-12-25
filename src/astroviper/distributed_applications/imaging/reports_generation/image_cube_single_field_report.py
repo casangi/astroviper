@@ -1882,9 +1882,16 @@ def _plane_threshold(threshold, row, stokes):
         return None
 
 
-def _add_convergence(document, record, threshold, stokes):
+# Of a run with beam models: the end of the captions of the record of the cycles.
+_AXES_OF_THE_RECORD = (
+    " Q and U of the record refer to the axis m of the image, those of the images "
+    "and of the statistics to north at the pixel."
+)
+
+
+def _add_convergence(document, record, threshold, stokes, axes=""):
     """The peak residual, the thresholds, the iterations and the model flux of
-    every imaging cycle of the deconvolved planes."""
+    every imaging cycle of the deconvolved planes. ``axes`` ends the caption."""
     from astroviper.distributed_applications.reports.report_plots import (
         plot_cycle_convergence,
     )
@@ -1923,7 +1930,7 @@ def _add_convergence(document, record, threshold, stokes):
             "model update (cycle 0: the dirty image) and of the final residual, "
             "the threshold of each model update (dashed steps) and the run's "
             "threshold (dotted); the iterations of each model update and the model "
-            "flux after it.",
+            "flux after it." + axes,
         )
     if idle:
         document.note(
@@ -1948,9 +1955,9 @@ _FIRST_RESIDUAL_COLUMNS = (
 )
 
 
-def _add_first_residual(document, record):
+def _add_first_residual(document, record, axes=""):
     """The statistics of the first residual (the dirty image) next to those
-    of the final residual, plane by plane."""
+    of the final residual, plane by plane. ``axes`` ends the caption."""
     import pandas as pd
 
     record = _spread(record, MAX_FIRST_RESIDUAL_PLANES)
@@ -1975,7 +1982,8 @@ def _add_first_residual(document, record):
             if record["chan"].nunique() > 1
             else ""
         )
-        + ".",
+        + "."
+        + axes,
         float_format="{:.6g}",
     )
 
@@ -2000,13 +2008,13 @@ def _stop_text(description, code, descriptions):
         return ""
 
 
-def _add_record(document, return_dict, record):
+def _add_record(document, return_dict, record, axes=""):
     """The deconvolution record (``return_dict["deconvolution"]``): a row per
     plane (at most :data:`MAX_RECORD_TABLE_PLANES`, else the worst and the
     median plane of every Stokes plane) and the planes as
     :func:`~astroviper.processing_functions.imaging.utils.print_imaging_dict`
     prints them (all of at most :data:`MAX_RECORD_PRINTED_PLANES`, else the
-    worst and the median)."""
+    worst and the median). ``axes`` ends the caption of the table."""
     import pandas as pd
 
     from astroviper.processing_functions.imaging.utils import format_imaging_dict
@@ -2066,7 +2074,7 @@ def _add_record(document, return_dict, record):
         "mask at the start of the first model update and at the end, and of the "
         "whole final residual (peakres_nomask: outside the mask too), the pixels "
         "of the mask, the final model flux with its positive and negative parts, "
-        "and the stop code with its meaning.",
+        "and the stop code with its meaning." + axes,
         float_format="{:.6g}",
     )
     keys = set(zip(selected["pol"], selected["channel"], strict=True))
@@ -2214,6 +2222,8 @@ def _add_deconvolution(document, return_dict, parameters=None):
     if threshold is not None and not np.any(np.isfinite(per_channel["threshold"])):
         # The record holds the threshold of each model update only.
         per_channel = {**per_channel, "threshold": threshold}
+    with_beam_models = return_dict.get("measurement_equation") is not None
+    axes = _AXES_OF_THE_RECORD if with_beam_models and "Q" in stokes else ""
     document.figure(
         plot_deconvolution_summary(
             **per_channel,
@@ -2227,7 +2237,7 @@ def _add_deconvolution(document, return_dict, parameters=None):
         "residual inside the clean mask at the start of the first model update "
         "and of the final residual with the run's threshold (dashed; a peak of 0 "
         "is marked on the axis floor), and the entropy and RMS of the final "
-        "residual. Shaded: channels never deconvolved.",
+        "residual. Shaded: channels never deconvolved." + axes,
     )
     if not any(
         "model_update_stop_code" in fields
@@ -2249,8 +2259,18 @@ def _add_deconvolution(document, return_dict, parameters=None):
             record,
             threshold,
             stokes,
+            axes,
         )
-        _guarded(document, "The first residual table", _add_first_residual, record)
-        _guarded(document, "The deconvolution record", _add_record, return_dict, record)
+        _guarded(
+            document, "The first residual table", _add_first_residual, record, axes
+        )
+        _guarded(
+            document,
+            "The deconvolution record",
+            _add_record,
+            return_dict,
+            record,
+            axes,
+        )
         if "n_residual_components" in record:
             _guarded(document, "The Asp section", _add_asp, parameters, record)
