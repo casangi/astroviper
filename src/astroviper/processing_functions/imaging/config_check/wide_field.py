@@ -48,6 +48,9 @@ W_PHASE_LIMIT = 0.16
 # The sky model has no flux where PRIMARY_BEAM is smaller: there the cycles make false
 # sources of the errors of the image and of its noise, which grow without an end.
 SMALLEST_PRIMARY_BEAM_LIMIT = 5e-3
+# With a gridder that applies a beam PRIMARY_BEAM is 3.2e-3 where no beam reaches, the root
+# of the 1e-5 that the weight matrix has on its diagonal.
+_SMALLEST_LIMIT_OF_A_GRIDDER_WITH_BEAM = 6e-3
 
 # Largest distance (rad) of the edge of an image from its centre. The sky ends at 1, and an
 # image of all of it can be a little larger.
@@ -263,11 +266,21 @@ def check_wide_field_params(config):
     limit = (config.get("cycle_control_params") or {}).get("primary_beam_limit")
     if limit is not None:
         check_primary_beam_limit(limit)
-        if limit < SMALLEST_PRIMARY_BEAM_LIMIT:
+        smallest, owner, advice = SMALLEST_PRIMARY_BEAM_LIMIT, "beam_models", ""
+        gridder = config.get("gridder", "anti_alias")
+        if check_gridder(gridder).applies_beam:
+            smallest = _SMALLEST_LIMIT_OF_A_GRIDDER_WITH_BEAM
+            owner = f"gridder={gridder!r}"
+            advice = (
+                " With a round beam the gridder does not see sources beyond the first "
+                "minimum of the beams: subtract them from the data before the imaging "
+                "(sky_components)."
+            )
+        if limit < smallest:
             raise ValueError(
-                "cycle_control_params['primary_beam_limit'] must be at least "
-                f"{SMALLEST_PRIMARY_BEAM_LIMIT} with beam_models, got {limit}: where the "
-                "beams are weaker, the sky model gets false sources."
+                f"cycle_control_params['primary_beam_limit'] must be at least {smallest} "
+                f"with {owner}, got {limit}: where the beams are weaker, the sky model "
+                f"gets false sources.{advice}"
             )
 
     # --- Frame of the image ---

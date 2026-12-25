@@ -32,7 +32,7 @@ CONFIG = {
     "image_params": {"polarization_coords": ["I", "Q", "U", "V"]},
     "imaging_weights_params": {"weighting": "natural"},
     "deconvolver": "hogbom",
-    "cycle_control_params": {"max_iter": 10},
+    "cycle_control_params": {"max_iter": 10, "primary_beam_limit": 0.006},
 }
 TANGENT_POINT = (1.0, 0.2)
 CELL = ARCMIN / 3
@@ -68,6 +68,8 @@ def gridders_with_a_beam(monkeypatch):
             for name in ("uniform", "briggs", "briggs_abs")
         ),
         ({"cycle_control_params": {"exact_psf_subtraction": True}}, ValueError, "exact_psf_subtraction"),
+        # Without a beam in the gridder 0.005 is enough.
+        ({"cycle_control_params": {"primary_beam_limit": 0.005}}, ValueError, "at least 0.006 .*sky_components"),
         ({"find_continuum_first_round": True}, NotImplementedError, "find_continuum_first_round"),
     ],
 )  # fmt: skip

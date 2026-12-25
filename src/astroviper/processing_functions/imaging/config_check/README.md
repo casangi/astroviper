@@ -154,10 +154,11 @@ merges them without changing the caller's dictionary.
   only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
   `sky_components` and `visibility_prediction_params` need `beam_models`.
   `primary_beam_params` cannot stand beside them, `primary_beam_limit` must be at
-  least 0.005, and `mueller_selection` must have the elements that take each
-  correlation of the image to itself. A node task needs `direction_reference`,
-  because it makes its image before it loads the data. The image must not be larger
-  than the sky, which finds a `cell_size` in degrees.
+  least 0.005 (0.006 with a gridder that applies a beam), and `mueller_selection`
+  must have the elements that take each correlation of the image to itself. A node
+  task needs `direction_reference`, because it makes its image before it loads the
+  data. The image must not be larger than the sky, which finds a `cell_size` in
+  degrees.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
