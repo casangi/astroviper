@@ -805,7 +805,9 @@ def test_report_of_an_asp_run_with_a_clean_mask(processing_set, tmp_path):
         assert f"The {title} section could not be made" not in text, title
 
 
-def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
+def _known_sky(
+    path, n, cell, *, direction_reference, frequencies=(1e11,), labels=("I",), flux=2.0
+):
     """A known sky store: ``flux`` Jy in the centre pixel of an ``n x n`` grid."""
     from xradio.image import make_empty_sky_image
 
@@ -813,6 +815,7 @@ def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
 
     known = make_empty_sky_image(
         phase_center=PC,
+        direction_reference=direction_reference,
         image_size=[n, n],
         cell_size=np.array([-cell, cell]) * ARCSEC,
         frequency_coords=list(frequencies),
@@ -848,6 +851,7 @@ def _known_sky_section(
     img_xds = make_empty_sky_image(
         phase_center=PC,
         image_size=[16, 16],
+        direction_reference=PHASE_CENTER.frame.name,
         cell_size=np.array([-1.0, 1.0]) * ARCSEC,
         frequency_coords=1e11 + 1e7 * np.arange(2),
         pol_coords=["I", "Q"],
@@ -889,7 +893,12 @@ def _known_sky_section(
         store,
         "zarr",
         available,
-        _known_sky(tmp_path / "known.img.zarr", n, 1.0),
+        _known_sky(
+            tmp_path / "known.img.zarr",
+            n,
+            1.0,
+            direction_reference=PHASE_CENTER.frame.name,
+        ),
         fft_backend,
         processing_function_threads,
     )
@@ -970,13 +979,30 @@ def test_known_sky_on_another_grid_is_noted(tmp_path):
 def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
     """report_known_sky_image reaches the report: the 1 Jy point source the
     processing set was simulated from, on the image grid."""
-    known = _known_sky(tmp_path / "known.img.zarr", 64, 8.0, flux=1.0)
+    fields = open_processing_set(
+        processing_set
+    ).xr_ps.get_combined_field_and_source_xds("base")
+    frame = fields.FIELD_PHASE_CENTER_DIRECTION.attrs["frame"]
+    known = _known_sky(
+        tmp_path / "known.img.zarr", 64, 8.0, direction_reference=frame, flux=1.0
+    )
+    cube_store = str(tmp_path / "cube.img.zarr")
     result = _image(
         processing_set,
-        str(tmp_path / "cube.img.zarr"),
+        cube_store,
         report="html",
         report_known_sky_image=known,
     )
+    with xr.open_zarr(known) as reference, xr.open_zarr(cube_store) as cube:
+        reference_direction = reference.attrs["coordinate_system_info"][
+            "reference_direction"
+        ]
+        cube_direction = cube.attrs["coordinate_system_info"]["reference_direction"]
+        assert (
+            reference_direction["attrs"]["frame"]
+            == cube_direction["attrs"]["frame"]
+            == frame
+        )
     import html
 
     text = html.unescape(_text(result["report"]))
