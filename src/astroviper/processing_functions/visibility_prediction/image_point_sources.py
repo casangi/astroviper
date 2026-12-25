@@ -1,0 +1,310 @@
+"""The pixels of an image as point sources.
+
+A pixel holds a flux density and is a point source at its centre. Q and U refer to
+north at the pixel.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+
+import numpy as np
+import xarray as xr
+
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    DIRECTION_FRAMES,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+    meridian_convergence,
+)
+from astroviper.utils.polarization_labels import polarization_basis
+from astroviper.utils.value_checks import require_shape
+
+STOKES = ("I", "Q", "U", "V")
+# Memory of the arrays for one block of pixels, here and in the kernel.
+PIXEL_BLOCK_BYTES = 32 << 20
+
+
+def image_reference_direction(
+    img_xds: xr.Dataset,
+) -> tuple[np.ndarray, str] | None:
+    """Direction of ``l = m = 0`` and its frame, from ``coordinate_system_info``.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+
+    Returns
+    -------
+    tuple or None
+        The right ascension and declination, ``numpy.ndarray`` ``[2]`` in rad, and
+        the frame, ``"icrs"`` or ``"fk5"``. ``None`` for an image without
+        ``coordinate_system_info``.
+
+    Raises
+    ------
+    ValueError
+        For another projection than SIN, a rotation, or another frame.
+    """
+    info = img_xds.attrs.get("coordinate_system_info")
+    if info is None:
+        return None
+    projection = str(info.get("projection", "SIN"))
+    parameters = np.asarray(info.get("projection_parameters", [0.0, 0.0]))
+    matrix = np.asarray(info.get("pixel_coordinate_transformation_matrix", np.eye(2)))
+    # The angle of the pole of the projection (LONPOLE) turns the image, too.
+    pole = info.get("native_pole_direction", {"data": [np.pi, 0.0]})["data"][0]
+    if (
+        projection != "SIN"
+        or np.any(parameters != 0)
+        or np.any(matrix != np.eye(2))
+        or abs(np.exp(1j * pole) + 1.0) > 1e-12
+    ):
+        raise ValueError(
+            "The image must have a SIN projection without parameters and without a "
+            f"rotation, got {projection!r}, {parameters.tolist()}, {matrix.tolist()} and "
+            f"a native pole at {pole} rad."
+        )
+    reference = info["reference_direction"]
+    frame = str(reference["attrs"]["frame"]).lower()
+    equinox = str(reference["attrs"].get("equinox", "j2000")).lower()
+    if frame not in DIRECTION_FRAMES or not equinox.startswith("j2000"):
+        raise ValueError(
+            f"The image must have a direction in one of the frames {DIRECTION_FRAMES} "
+            f"(equinox J2000), got {frame!r} and {equinox!r}."
+        )
+    return np.asarray(reference["data"], dtype=np.float64).reshape(2), frame
+
+
+def stokes_labels(labels: Sequence[str]) -> list[str]:
+    """The Stokes parameters of the planes of an image, from its polarization labels.
+
+    Raises
+    ------
+    ValueError
+        For another label than ``I, Q, U, V``, or one that is there twice.
+    """
+    stokes = [str(label) for label in labels]
+    if not set(stokes) <= set(STOKES) or len(set(stokes)) != len(stokes):
+        raise ValueError(f"The image must have planes of {STOKES}, got {stokes}.")
+    return stokes
+
+
+def turn_of_north(
+    l: np.ndarray,  # noqa: E741
+    m: np.ndarray,
+    reference_direction: np.ndarray,
+) -> np.ndarray:
+    """Angle from north at each pixel to the axis ``m``.
+
+    Parameters
+    ----------
+    l, m : numpy.ndarray, [n_l], [n_m]
+        Direction cosines of the pixels.
+    reference_direction : numpy.ndarray, [2], rad
+        Right ascension and declination of ``l = m = 0``.
+
+    Returns
+    -------
+    numpy.ndarray, [n_l, n_m], rad
+        Through east. 0 outside of the celestial sphere.
+    """
+    l, m = (np.asarray(axis, dtype=np.float64) for axis in (l, m))  # noqa: E741
+    lm = np.stack(np.meshgrid(l, m, indexing="ij"), axis=-1)
+    lm[1.0 - lm[..., 0] ** 2 - lm[..., 1] ** 2 <= 0.0] = 0.0
+    return meridian_convergence(
+        reference_direction, inverse_sin_project(reference_direction, lm)
+    )
+
+
+def brightest_pixels(planes: np.ndarray, n_pixels: int) -> np.ndarray:
+    """The pixels with the largest absolute value in any plane.
+
+    Parameters
+    ----------
+    planes : numpy.ndarray, [n_stokes, n_l, n_m]
+        Finite values.
+    n_pixels : int
+
+    Returns
+    -------
+    numpy.ndarray, [n_l, n_m] bool
+        True for ``n_pixels`` pixels, or for all that are not 0 if there are
+        fewer. Of equal pixels the first ones are taken.
+
+    Raises
+    ------
+    ValueError
+        If ``n_pixels`` is negative or a pixel is not finite.
+    """
+    if n_pixels < 0:
+        raise ValueError(f"n_pixels must be at least 0, got {n_pixels}.")
+    peak = np.zeros(planes.shape[1:], dtype=planes.dtype)
+    for plane in planes:
+        np.maximum(peak, np.abs(plane), out=peak)
+    not_finite = np.count_nonzero(~np.isfinite(peak))
+    if not_finite:
+        raise ValueError(f"planes is not finite at {not_finite} pixels.")
+    peak = peak.ravel()
+    candidates = np.flatnonzero(peak)
+    order = np.argsort(-peak[candidates], kind="stable")
+    selected = np.zeros(peak.size, dtype=bool)
+    selected[candidates[order[:n_pixels]]] = True
+    return selected.reshape(planes.shape[1:])
+
+
+def _pixels_with_flux(planes, l, m, image_channels, primary_beam, selection):  # noqa: E741
+    """Numbers ``i_l, i_m`` of the selected pixels that are not 0 in one of
+    ``image_channels``. Refuses pixels without a flux density or a direction."""
+    has_flux, not_finite, without_beam = np.zeros((3, l.size, m.size), dtype=bool)
+    for i in image_channels:
+        in_channel = np.any(planes[i] != 0, axis=0)
+        if selection is not None:
+            in_channel &= np.asarray(selection, dtype=bool)
+        has_flux |= in_channel
+        not_finite |= in_channel & ~np.isfinite(planes[i]).all(axis=0)
+        if primary_beam is not None:
+            beam = primary_beam[i]
+            without_beam |= in_channel & (~np.isfinite(beam) | (beam == 0))
+    outside = has_flux & (1.0 - l[:, None] ** 2 - m**2 <= 0.0)
+    for problem, pixels in (
+        ("planes is not finite", not_finite),
+        ("primary_beam is 0 or not finite", without_beam),
+        ("l**2 + m**2 is 1 or more, outside of the celestial sphere,", outside),
+    ):
+        if pixels.any():
+            raise ValueError(
+                f"{problem} at {np.count_nonzero(pixels)} of the "
+                f"{np.count_nonzero(has_flux)} pixels with flux."
+            )
+    return np.nonzero(has_flux)
+
+
+def image_point_sources(
+    planes: np.ndarray,
+    stokes: Sequence[str],
+    l: np.ndarray,  # noqa: E741
+    m: np.ndarray,
+    reference_direction: np.ndarray,
+    polarization: Sequence[str],
+    image_channel: np.ndarray,
+    primary_beam: np.ndarray | None = None,
+    selection: np.ndarray | None = None,
+    frame: str = "icrs",
+    direction_frame: str = "icrs",
+    n_phase_center: int = 1,
+    block_bytes: int = PIXEL_BLOCK_BYTES,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """The pixels of an image that are not 0 as point sources, block by block.
+
+    Parameters
+    ----------
+    planes : numpy.ndarray, [n_image_channel, n_stokes, n_l, n_m], Jy/pixel
+        Q and U refer to north at each pixel.
+    stokes : sequence of str
+        Stokes parameters of the planes. One that is not there is zero.
+    l, m : numpy.ndarray, [n_l], [n_m]
+        Direction cosines of the pixels in a SIN projection.
+    reference_direction : numpy.ndarray, [2], rad
+        Right ascension and declination of ``l = m = 0`` in ``frame``.
+    polarization : sequence of str
+        Correlations of the data, which tell the kind of the receptors.
+    image_channel : numpy.ndarray, [n_frequency] int
+        Channel of the image for each channel of the data.
+    primary_beam : numpy.ndarray, [n_image_channel, n_l, n_m], optional
+        The flux is the image divided by it. The image is not copied. The beam is not
+        used where the image is 0: it can be 0 in an empty channel.
+    selection : numpy.ndarray, [n_l, n_m] bool, optional
+        Pixels to take. ``None``: all.
+    frame, direction_frame : {"icrs", "fk5"}
+        Frames of the image and of the result.
+    n_phase_center : int, optional
+        Rows of ``phase_center_ra_dec`` of the antenna response
+        (:func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`).
+        The directions of the pixels from each of them take memory.
+    block_bytes : int, optional
+        Memory of the arrays for one block, here and in the kernel.
+
+    Yields
+    ------
+    flux : numpy.ndarray, [n_pixel, 1, n_frequency | 1, 4] complex128, Jy
+        In the four correlations. One channel if all channels of the data have the
+        same one of the image.
+    ra_dec : numpy.ndarray, [1, n_pixel, 2], rad
+        Directions of the pixels in ``direction_frame``.
+
+    Raises
+    ------
+    ValueError
+        Before the first block: for a wrong shape, a label or a channel that does not
+        exist, or a selected pixel without a flux density or a direction. Its value is
+        not finite, its primary beam is 0 or not finite in a channel where the image is
+        not 0, or it is outside of the celestial sphere.
+    """
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        select_transform_matrix,
+    )
+
+    stokes = stokes_labels(stokes)
+    l, m, reference_direction = (  # noqa: E741
+        np.asarray(values, dtype=np.float64) for values in (l, m, reference_direction)
+    )
+    channel = np.asarray(image_channel)
+    sizes = {
+        "n_image_channel": len(planes),
+        "n_stokes": len(stokes),
+        "n_l": l.size,
+        "n_m": m.size,
+        "n_frequency": channel.size,
+    }
+    for name, values, axes in (
+        ("l", l, "n_l"),
+        ("m", m, "n_m"),
+        ("reference_direction", reference_direction, "2"),
+        ("image_channel", channel, "n_frequency"),
+        ("planes", planes, "n_image_channel, n_stokes, n_l, n_m"),
+        ("primary_beam", primary_beam, "n_image_channel, n_l, n_m"),
+        ("selection", selection, "n_l, n_m"),
+    ):
+        if values is not None:
+            require_shape(name, values, axes, **sizes)
+    if not np.isin(channel, np.arange(len(planes))).all():
+        raise ValueError(
+            f"image_channel must hold numbers 0 .. {len(planes) - 1} of the channels of "
+            f"the image, got {channel}."
+        )
+    used = np.unique(channel)
+    if used.size == 1:
+        channel = used
+    i_l, i_m = _pixels_with_flux(planes, l, m, used, primary_beam, selection)
+    basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
+    matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
+    matrix = matrix[:, [STOKES.index(label) for label in stokes]]
+    # A pixel takes about 100 bytes for its direction, 100 for each phase centre
+    # and 200 for the flux in each channel.
+    n_block = max(1, block_bytes // (100 * (1 + n_phase_center + 2 * channel.size)))
+    for start in range(0, i_l.size, n_block):
+        block_l, block_m = i_l[start : start + n_block], i_m[start : start + n_block]
+        ra_dec = inverse_sin_project(
+            reference_direction, np.stack([l[block_l], m[block_m]], axis=-1)
+        )
+        if frame != direction_frame:
+            from astropy.coordinates import SkyCoord
+
+            converted = SkyCoord(*ra_dec.T, unit="rad", frame=frame).transform_to(
+                direction_frame
+            )
+            ra_dec = np.stack([converted.ra.rad, converted.dec.rad], axis=-1)
+        pixels = planes[channel[:, None], :, block_l, block_m]
+        if primary_beam is not None:
+            beam = primary_beam[channel[:, None], block_l, block_m]
+            pixels = np.divide(
+                pixels,
+                beam[..., None],
+                out=np.zeros(pixels.shape),
+                where=pixels != 0,
+                dtype=np.float64,
+            )
+        flux = np.einsum("ps,cis->icp", matrix, pixels)
+        yield flux[:, None], ra_dec[None]

@@ -154,7 +154,8 @@ def pack_beam_models(
         From :func:`~astroviper.processing_functions.antenna_beams.aperture_models.pack_aperture_model`
         or :func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.pack_symmetric_beam_model`,
         in the order of ``beam_models``. Row ``i`` of each array over the
-        frequency belongs to channel ``i``.
+        frequency belongs to channel ``i``, and ``frequency`` holds the channels. An
+        analytic model has neither: it holds for every frequency.
     """
     return [
         pack_aperture_model(model, frequency, frequency_interpolation)
@@ -288,11 +289,11 @@ def make_jones_beam(
     """Image of the Jones matrix of an antenna with an altitude azimuth mount.
 
     The matrix is the one that
-    :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`
+    :func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.add_point_source_visibilities`
     applies for an antenna that points at the centre of the image: from the
     polarization of the sky to data that are corrected for the parallactic angle.
     The polarization axes of the sky are north and east at the centre of the
-    image, carried along great circles; those of the simulator are north and
+    image, carried along great circles; those of that function are north and
     east at the source, which differ by
     :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.meridian_convergence`.
 
@@ -308,7 +309,7 @@ def make_jones_beam(
         ``XX, XY, YX, YY``.
     parallactic_angle : np.ndarray, [n_parallactic_angle] or a scalar, rad
     antenna_receptor_angle : float, rad
-        As ``antenna_receptor_angle`` of the simulator.
+        As for :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`.
     elevation : float, rad, optional
         Needed for an aperture model that depends on the elevation.
     frequency_interpolation : {"linear", "nearest"}
@@ -316,8 +317,8 @@ def make_jones_beam(
     processing_function_threads : int
         Threads of the C++ kernel (the NumPy implementation does not use it).
     implementation : {"cpp", "numpy"}
-        The kernel of the simulator or :func:`sample_jones`, with the same
-        result to rounding.
+        The C++ function of the visibility kernel or :func:`sample_jones`, with
+        the same result to rounding.
 
     Returns
     -------

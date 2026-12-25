@@ -12,9 +12,6 @@ import numpy as np
 from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
     packed_model_for_cpp,
 )
-from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    direction_offset,
-)
 
 
 def cpp_kernel_available() -> bool:
@@ -29,26 +26,27 @@ def cpp_kernel_available() -> bool:
 
 
 def calculate_visibilities_cpp(
+    visibility,
     uvw,
     antenna1,
     antenna2,
     frequency,
     correlation_index,
     point_source_flux,
+    direction_offset,
     point_source_ra_dec,
-    phase_center,
-    pointing,
+    pointing_ra_dec,
     beam_model_map,
-    packed_beam_models,
+    beam_models,
     parallactic_angle,
     elevation,
     receptor_position_angle,
     corrected_angle,
-    basis,
+    circular_receptors,
     mueller_selection,
     processing_function_threads: int = 1,
-) -> np.ndarray:
-    """Visibilities of point sources from the C++ kernel.
+) -> None:
+    """Add the visibilities of point sources with the C++ kernel.
 
     Same parameters as the NumPy implementation
     (:func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.calculate_visibilities_numpy`)
@@ -66,36 +64,24 @@ def calculate_visibilities_cpp(
     def integers(values):
         return np.ascontiguousarray(values, dtype=np.int64)
 
-    uvw = floats(uvw)
-    frequency = floats(frequency)
-    correlation_index = integers(correlation_index)
-    beam_model_map = integers(beam_model_map)
-    source_ra_dec = floats(point_source_ra_dec)
-    n_time, n_baseline, _ = uvw.shape
-    of_antennas = (n_time, beam_model_map.size)
-    visibility = np.zeros(
-        (n_time, n_baseline, frequency.size, correlation_index.size),
-        dtype=np.complex128,
-    )
     _kernel(
         visibility,
-        uvw,
+        floats(uvw),
         integers(antenna1),
         integers(antenna2),
-        frequency,
-        correlation_index,
+        floats(frequency),
+        integers(correlation_index),
         np.ascontiguousarray(point_source_flux, dtype=np.complex128),
-        floats(direction_offset(phase_center[:, None], source_ra_dec)),
-        source_ra_dec,
-        floats(pointing),
-        beam_model_map,
-        [packed_model_for_cpp(m) for m in packed_beam_models],
-        floats(np.broadcast_to(parallactic_angle, of_antennas)),
-        floats(np.broadcast_to(elevation, of_antennas)),
-        floats(np.broadcast_to(receptor_position_angle, of_antennas)),
-        floats(np.broadcast_to(corrected_angle, of_antennas)),
-        basis == ("R", "L"),
+        floats(direction_offset),
+        floats(point_source_ra_dec),
+        floats(pointing_ra_dec),
+        integers(beam_model_map),
+        [packed_model_for_cpp(model) for model in beam_models],
+        floats(parallactic_angle),
+        floats(elevation),
+        floats(receptor_position_angle),
+        floats(corrected_angle),
+        circular_receptors,
         integers(mueller_selection),
         int(processing_function_threads),
     )
-    return visibility

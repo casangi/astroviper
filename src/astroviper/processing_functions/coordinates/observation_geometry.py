@@ -6,6 +6,7 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    DIRECTION_FRAMES,
     antenna_receptor_angles,
     azimuth_axis_positions,
     calculate_zenith_directions,
@@ -22,8 +23,7 @@ from astroviper.processing_functions.coordinates.observatories import (
 )
 from astroviper.utils.param_docs import shares_param_docs
 
-_DIRECTION_FRAMES = ("icrs", "fk5")
-_POINTING_FRAMES = (*_DIRECTION_FRAMES, "altaz")
+_POINTING_FRAMES = (*DIRECTION_FRAMES, "altaz")
 _POINTINGS = ("pointing_table", "phase_center")
 _MOUNTS = ("ALT-AZ", "EQUATORIAL")
 
@@ -139,7 +139,7 @@ def calculate_observation_geometry(
     the data needs no pointing and gets the phase centre, but its position and
     mount must be known.
     """
-    if direction_frame not in _DIRECTION_FRAMES:
+    if direction_frame not in DIRECTION_FRAMES:
         raise ValueError(
             f"direction_frame must be 'icrs' or 'fk5', got {direction_frame!r}."
         )
@@ -243,7 +243,7 @@ def _positions_of_names(wanted, names, where):
     return np.array([positions[name] for name in wanted_names], np.int64)
 
 
-def _read_angles(direction, label_dimension, name, frames=_DIRECTION_FRAMES):
+def _read_angles(direction, label_dimension, name, frames=DIRECTION_FRAMES):
     """``[..., 2]`` angles (rad) of a direction variable and their frame, one of
     ``frames``: right ascension and declination, or azimuth and elevation (altaz)."""
     units, frame = direction.attrs.get("units"), direction.attrs.get("frame")

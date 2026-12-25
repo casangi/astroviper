@@ -1,16 +1,22 @@
 """Exact visibilities of point sources through the beams of the antennas.
 
-The simulator predicts its visibilities with this package, which does not import
-the simulator or the imagers.
+For the simulator and the imagers. This package imports neither of them.
 
-* :mod:`.point_source_visibilities` has the equation and its NumPy implementation;
+* :mod:`.antenna_response` makes the beams, pointings and angles of the antennas
+  of a Measurement Set ready, once for all sources;
+* :mod:`.point_source_visibilities` has the equation, adds the visibilities of
+  sources, and holds the NumPy implementation;
 * :mod:`.calculate_visibilities_cpp` calls the C++ kernel of
   :mod:`.visibility_kernel_cpp`;
+* :mod:`.image_point_sources` gives the pixels of an image as point sources;
 * :mod:`.component_flux` checks the flux and the direction of sources.
 """
 
-from astroviper.processing_functions.visibility_prediction.component_flux import (
-    as_correlation_flux,
+from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    make_antenna_response,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
+    add_point_source_visibilities,
 )
 
-__all__ = ["as_correlation_flux"]
+__all__ = ["add_point_source_visibilities", "make_antenna_response"]

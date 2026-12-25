@@ -28,28 +28,19 @@ from __future__ import annotations
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-from astroviper.processing_functions.antenna_beams.jones_beams import (
-    check_beam_model_map,
-    check_receptors,
-    mueller_elements,
-)
-from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
-    calculate_elevations,
-    calculate_parallactic_angles,
-)
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     calculate_uvw_rotation,
+)
+from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    make_antenna_response,
 )
 from astroviper.processing_functions.visibility_prediction.component_flux import (
     as_correlation_flux,
 )
 from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
-    calculate_visibilities_numpy,
+    add_point_source_visibilities,
 )
-from astroviper.utils.polarization_labels import (
-    polarization_basis,
-    polarization_index,
-)
+from astroviper.utils.value_checks import require_shape
 
 
 def source_frame_uvw(uvw, frequency, phase_center_ra_dec, source_ra_dec):
@@ -226,80 +217,41 @@ def calculate_visibilities(
     n_time = uvw.shape[0]
     n_frequency = frequency.shape[0]
 
-    basis = polarization_basis(polarization)
-    correlation_index = polarization_index(polarization)
-    beam_model_map = check_beam_model_map(
-        beam_model_map, len(packed_beam_models), np.size(beam_model_map)
+    require_shape(
+        "zenith_direction",
+        zenith_direction,
+        "n_time, n_antenna, 3",
+        n_time=n_time,
+        n_antenna=np.size(beam_model_map),
     )
-    mueller_selection = np.unique(mueller_elements(mueller_selection))
-    for i_model in np.unique(beam_model_map):
-        check_receptors(packed_beam_models[i_model], basis)
-    phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64).reshape(-1, 2)
-    pointing = (
-        phase_center[:, None]
-        if pointing_ra_dec is None
-        else np.asarray(pointing_ra_dec, dtype=np.float64)
+    antenna_response = make_antenna_response(
+        polarization,
+        phase_center_ra_dec,
+        pointing_ra_dec,
+        zenith_direction,
+        beam_model_map,
+        packed_beam_models,
+        mueller_selection,
+        antenna_receptor_angle,
     )
-    n_antenna = beam_model_map.size
-    if np.shape(zenith_direction) != (n_time, n_antenna, 3):
-        raise ValueError(
-            "zenith_direction must have shape [n_time, n_antenna, 3] = "
-            f"[{n_time}, {n_antenna}, 3], got {np.shape(zenith_direction)}."
-        )
-    if phase_center.shape[0] not in (1, n_time):
-        raise ValueError(
-            f"phase_center_ra_dec must have shape [n_time | 1, 2] = [{n_time} | 1, 2], "
-            f"got {np.shape(phase_center_ra_dec)}."
-        )
-    if (
-        pointing.ndim != 3
-        or pointing.shape[0] not in (1, n_time)
-        or pointing.shape[1] not in (1, n_antenna)
-        or pointing.shape[2] != 2
-    ):
-        raise ValueError(
-            "pointing_ra_dec must have shape [n_time | 1, n_antenna | 1, 2] = "
-            f"[{n_time} | 1, {n_antenna} | 1, 2], got {pointing.shape}."
-        )
-    if antenna_receptor_angle is None:
-        antenna_receptor_angle = np.zeros(n_antenna)
-    if np.shape(antenna_receptor_angle) != (n_antenna,):
-        raise ValueError(
-            f"antenna_receptor_angle must have shape [n_antenna] = [{n_antenna}], "
-            f"got {np.shape(antenna_receptor_angle)}."
-        )
-    # [n_time, n_antenna] each, in the direction in which the antenna points
-    parallactic_angle = calculate_parallactic_angles(zenith_direction, pointing)
-    elevation = calculate_elevations(zenith_direction, pointing)
-    # the position angles of the receptors there, and at the phase centre
-    receptor_position_angle = parallactic_angle + antenna_receptor_angle
-    corrected_angle = (
-        calculate_parallactic_angles(zenith_direction, phase_center[:, None])
-        + antenna_receptor_angle
-    )
+    visibility_shape = (n_time, uvw.shape[1], n_frequency, len(polarization))
 
     def kernel(flux, ra_dec):
-        return _calculate_point_source_visibilities(
+        """The sum over a group of point sources, in an array of its own."""
+        visibility = np.zeros(visibility_shape, dtype=np.complex128)
+        add_point_source_visibilities(
+            visibility,
             uvw,
             antenna1,
             antenna2,
             frequency,
-            correlation_index,
             flux,
             ra_dec,
-            phase_center,
-            pointing,
-            beam_model_map,
-            packed_beam_models,
-            parallactic_angle,
-            elevation,
-            receptor_position_angle,
-            corrected_angle,
-            basis,
-            mueller_selection,
+            antenna_response,
             processing_function_threads=processing_function_threads,
             implementation=implementation,
         )
+        return visibility
 
     # All sources as one normalised component list: the bulk arrays are converted
     # (points are kept as bulk groups so the kernel sees them in one call).
@@ -342,10 +294,7 @@ def calculate_visibilities(
             )
         )
 
-    n_baseline = uvw.shape[1]
-    visibility = np.zeros(
-        (n_time, n_baseline, n_frequency, correlation_index.size), dtype=np.complex128
-    )
+    visibility = np.zeros(visibility_shape, dtype=np.complex128)
     for flux, ra_dec in point_groups:
         visibility += kernel(flux, ra_dec)
 
@@ -361,20 +310,3 @@ def calculate_visibilities(
         visibility += source_visibility
 
     return visibility
-
-
-def _calculate_point_source_visibilities(
-    *arguments, processing_function_threads, implementation
-):
-    """Dispatch one point-source kernel evaluation (numpy or C++)."""
-    if implementation == "numpy":
-        return calculate_visibilities_numpy(*arguments)
-    if implementation == "cpp":
-        from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
-            calculate_visibilities_cpp,
-        )
-
-        return calculate_visibilities_cpp(*arguments, processing_function_threads)
-    raise ValueError(
-        f"implementation must be 'numpy' or 'cpp', got {implementation!r}."
-    )

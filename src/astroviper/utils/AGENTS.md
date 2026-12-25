@@ -14,7 +14,7 @@ in `processing_functions/`. A function that makes a figure is in
 | `polarization_labels.py` | Names and order of correlations |
 | `task_records.py` | Timing, identity and memory of a graph node |
 | `timing.py` | Tables of times |
-| `value_checks.py` | Checks of numbers |
+| `value_checks.py` | Checks of numbers and of shapes |
 | `io/image_store.py` | Variables, chunks and data groups of the image store |
 | `io/chunk_io/` | Direct reads and writes of Zarr chunks and FITS blocks |
 | `io/continuum_cache.py` | Caches of the continuum imager |

@@ -28,19 +28,19 @@ import numpy as np
 import xarray as xr
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    inverse_sin_project,
-    meridian_convergence,
+from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+    PIXEL_BLOCK_BYTES,
+    STOKES,
+    image_point_sources,
+    image_reference_direction,
+    stokes_labels,
+    turn_of_north,
 )
 from astroviper.utils.polarization_labels import polarization_basis, polarization_index
 
 SKY_IMAGE_PREDICTIONS = ("dft", "gridded")
 
-_STOKES = ("I", "Q", "U", "V")
-_DIRECTION_FRAMES = ("icrs", "fk5")
-# Memory of the arrays for one block of pixels, here and in the kernel, and for one
-# block of channels in the imager's prediction functions.
-PIXEL_BLOCK_BYTES = 32 << 20
+# Memory for one block of channels in the imager's prediction functions.
 CHANNEL_BLOCK_BYTES = 256 << 20
 # The centre of an image is at the phase centre within the rounding of the angles in
 # an image header, 12 decimals of a degree (rad).
@@ -139,7 +139,7 @@ def resolve_sky_image_prediction(
         raise ValueError(
             f"The sky image must have one time plane, got {sky_image.sizes.get('time')}."
         )
-    _stokes_labels(sky_image)
+    stokes_labels(sky_image.polarization.values)
     _image_channel(sky_image, frequency)
     if predict == "gridded":
         for axis in ("l", "m"):
@@ -151,7 +151,7 @@ def resolve_sky_image_prediction(
                 )
 
     phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64).reshape(-1, 2)
-    reference = _reference_direction(sky_image)
+    reference = image_reference_direction(sky_image)
     if reference is None:
         if _largest_difference(phase_center, phase_center[0]) > _CENTER_ROUNDING:
             raise ValueError(
@@ -241,46 +241,6 @@ def _is_fft_axis(coordinate):
     step = (coordinate[-1] - coordinate[0]) / (n - 1)
     error = coordinate - (np.arange(n) - n // 2) * step
     return bool(np.all(np.abs(error) <= 1e-6 * abs(step)))
-
-
-def _reference_direction(sky_image):
-    """``([ra, dec], frame)`` of ``l = m = 0``, or ``None`` for an image without it."""
-    info = sky_image.attrs.get("coordinate_system_info")
-    if info is None:
-        return None
-    projection = str(info.get("projection", "SIN"))
-    parameters = np.asarray(info.get("projection_parameters", [0.0, 0.0]))
-    matrix = np.asarray(info.get("pixel_coordinate_transformation_matrix", np.eye(2)))
-    # The angle of the pole of the projection (LONPOLE) turns the image, too.
-    pole = info.get("native_pole_direction", {"data": [np.pi, 0.0]})["data"][0]
-    if (
-        projection != "SIN"
-        or np.any(parameters != 0)
-        or np.any(matrix != np.eye(2))
-        or abs(np.exp(1j * pole) + 1.0) > 1e-12
-    ):
-        raise ValueError(
-            "The sky image must have a SIN projection without parameters and without a "
-            f"rotation, got {projection!r}, {parameters.tolist()}, {matrix.tolist()} and "
-            f"a native pole at {pole} rad."
-        )
-    reference = info["reference_direction"]
-    frame = str(reference["attrs"]["frame"]).lower()
-    equinox = str(reference["attrs"].get("equinox", "j2000")).lower()
-    if frame not in _DIRECTION_FRAMES or not equinox.startswith("j2000"):
-        raise ValueError(
-            f"The sky image must have a direction in one of the frames {_DIRECTION_FRAMES} "
-            f"(equinox J2000), got {frame!r} and {equinox!r}."
-        )
-    return np.asarray(reference["data"], dtype=np.float64).reshape(2), frame
-
-
-def _stokes_labels(sky_image):
-    """The Stokes parameters of the planes of a sky image."""
-    stokes = [str(label) for label in sky_image.polarization.values]
-    if not set(stokes) <= set(_STOKES) or len(set(stokes)) != len(stokes):
-        raise ValueError(f"The sky image must have planes of {_STOKES}, got {stokes}.")
-    return stokes
 
 
 def _image_channel(sky_image, frequency):
@@ -407,71 +367,45 @@ def sky_image_point_sources(
     n_phase_center: int = 1,
     block_bytes: int = PIXEL_BLOCK_BYTES,
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """The non-zero pixels of a sky image as point sources, block by block.
+    """The pixels of a sky image as point sources, block by block.
+
+    Gives the arrays of the image to
+    :func:`~astroviper.processing_functions.visibility_prediction.image_point_sources.image_point_sources`.
 
     Parameters
     ----------
     sky_image : xarray.Dataset
         As for :func:`resolve_sky_image_prediction`. Every channel takes the image
-        channel in which it lies, and an image of one channel holds for all. A
-        Stokes plane that the image does not have is zero.
-    reference_direction : numpy.ndarray
-        ``[2]`` right ascension and declination of ``l = m = 0`` in ``frame``, in
-        radians.
-    frame, direction_frame : {"icrs", "fk5"}
-        Frames of the image and of the result.
+        channel in which it lies, and an image of one channel holds for all.
     frequency : numpy.ndarray
         ``[n_frequency]`` channel frequencies in Hz.
-    polarization : list of str
-        Simulated correlations.
-    n_phase_center : int, optional
-        Number of phase centres, for each of which the kernel holds the
-        directions of the pixels.
-    block_bytes : int, optional
-        Memory of the arrays for one block, here and in the kernel.
+    reference_direction, frame, direction_frame, polarization, n_phase_center, block_bytes
+        As for that function.
 
-    Yields
+    Returns
+    -------
+    iterator
+        Blocks of point sources, ``(flux, ra_dec)`` of that function.
+
+    Raises
     ------
-    flux : numpy.ndarray
-        ``complex128`` ``[n_pixel, 1, n_frequency | 1, 4]`` flux density in the
-        four correlations, with Q and U relative to north at the pixel.
-    ra_dec : numpy.ndarray
-        ``[1, n_pixel, 2]`` directions of the pixels in ``direction_frame``.
+    ValueError
+        For an image that :func:`check_sky_pixels` refuses.
     """
-    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
-        select_transform_matrix,
-    )
-
     planes, _ = _sky_planes(sky_image)
-    channel = _image_channel(sky_image, frequency)
-    if np.all(channel == channel[0]):
-        channel = channel[:1]
-    has_flux = [np.any(planes[i] != 0, axis=0) for i in np.unique(channel)]
-    i_l, i_m = np.nonzero(np.any(has_flux, axis=0))
-    basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
-    matrix, _, _ = select_transform_matrix(frozenset(_STOKES), basis)
-    matrix = matrix[:, [_STOKES.index(label) for label in _stokes_labels(sky_image)]]
-    # A pixel takes about 100 bytes for its direction, 100 for each phase centre
-    # and 200 for the flux in each channel.
-    n_block = max(1, block_bytes // (100 * (1 + n_phase_center + 2 * channel.size)))
-    for start in range(0, i_l.size, n_block):
-        block_l, block_m = i_l[start : start + n_block], i_m[start : start + n_block]
-        ra_dec = inverse_sin_project(
-            reference_direction,
-            np.stack(
-                [sky_image.l.values[block_l], sky_image.m.values[block_m]], axis=-1
-            ),
-        )
-        if frame != direction_frame:
-            from astropy.coordinates import SkyCoord
-
-            converted = SkyCoord(*ra_dec.T, unit="rad", frame=frame).transform_to(
-                direction_frame
-            )
-            ra_dec = np.stack([converted.ra.rad, converted.dec.rad], axis=-1)
-        pixels = planes[channel[:, None], :, block_l, block_m]
-        flux = np.einsum("ps,cis->icp", matrix, pixels)
-        yield flux[:, None], ra_dec[None]
+    return image_point_sources(
+        planes,
+        sky_image.polarization.values,
+        sky_image.l.values,
+        sky_image.m.values,
+        reference_direction,
+        polarization,
+        _image_channel(sky_image, frequency),
+        frame=frame,
+        direction_frame=direction_frame,
+        n_phase_center=n_phase_center,
+        block_bytes=block_bytes,
+    )
 
 
 def sky_image_visibilities(
@@ -559,16 +493,18 @@ def sky_image_visibilities(
 
     image_planes, n = _sky_planes(sky_image)
     channel = _image_channel(sky_image, frequency)
-    available = _stokes_labels(sky_image)
+    available = stokes_labels(sky_image.polarization.values)
     if set(polarization_index(polarization).tolist()) <= {0, 3}:
         stokes = ["I", "V"] if basis == "circular" else ["I", "Q"]
     else:
-        stokes = list(_STOKES)
+        stokes = list(STOKES)
     matrix, _, correlations = select_transform_matrix(frozenset(stokes), basis)
     matrix = matrix[[correlations.index(p) for p in polarization]]
     has_linear = "Q" in stokes and bool({"Q", "U"} & set(available))
     if has_linear:
-        turn = 2.0 * _turn_of_north(sky_image, n, reference_direction)
+        turn = 2.0 * turn_of_north(
+            sky_image.l.values, sky_image.m.values, reference_direction
+        )
         cos_turn, sin_turn = np.cos(turn), np.sin(turn)
         del turn
 
@@ -631,15 +567,6 @@ def sky_image_visibilities(
             kernels=kernels,
         )
     return visibility
-
-
-def _turn_of_north(sky_image, n, reference_direction):
-    """``[n_l, n_m]`` angle (rad) from north at each pixel to the axis ``m``."""
-    l, m = np.meshgrid(sky_image.l.values, sky_image.m.values, indexing="ij")
-    lm = np.where((n > 0)[..., None], np.stack([l, m], axis=-1), 0.0)
-    return meridian_convergence(
-        reference_direction, inverse_sin_project(reference_direction, lm)
-    )
 
 
 def _predict(

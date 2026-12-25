@@ -237,7 +237,8 @@ def pack_aperture_model(
     Returns
     -------
     dict
-        ``kind`` (``"aperture"``), ``radial_order[n_coefficient]`` and
+        ``kind`` (``"aperture"``), ``frequency[n_frequency]`` (Hz, of the
+        channels), ``radial_order[n_coefficient]`` and
         ``azimuthal_frequency[n_coefficient]`` of the polynomials,
         ``coefficients[n_elevation, n_frequency, n_coefficient, 4]`` times the
         constant factor of the transform
@@ -336,6 +337,7 @@ def pack_aperture_model(
     max_radius = beam_model.attrs["max_radius_1ghz"]  # a dict or a DataArray
     return {
         "kind": "aperture",
+        "frequency": frequency,
         "radial_order": radial_order,
         "azimuthal_frequency": azimuthal_frequency,
         "coefficients": np.ascontiguousarray(

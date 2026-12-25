@@ -44,3 +44,38 @@ def require_finite_real(name, value, *, positive=False, scalar=False):
     if positive and np.any(values <= 0):
         raise ValueError(f"{name} must be strictly positive.")
     return values
+
+
+def require_shape(name, values, axes, **sizes):
+    """Refuse an array with other axes than those it must have.
+
+    Parameters
+    ----------
+    name : str
+        Name of the array in the error message.
+    values : array-like
+    axes : str
+        The axes, for example ``"n_source, n_time | 1, 4"``: names of ``sizes``, or
+        numbers. An axis with ``| 1`` can also have one element.
+    **sizes : int
+        Length of each named axis.
+
+    Raises
+    ------
+    ValueError
+        With the names and the lengths of the axes, and the shape of ``values``.
+    """
+    import numpy as np
+
+    lengths = [
+        [str(sizes.get(size, size)) for size in axis.split(" | ")]
+        for axis in axes.split(", ")
+    ]
+    shape = np.shape(values)
+    if len(shape) != len(lengths) or any(
+        str(n) not in allowed for n, allowed in zip(shape, lengths, strict=True)
+    ):
+        expected = ", ".join(" | ".join(allowed) for allowed in lengths)
+        raise ValueError(
+            f"{name} must have shape [{axes}] = [{expected}], got {shape}."
+        )

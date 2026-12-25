@@ -39,9 +39,9 @@ its visibility has no factor ``1 / n``: that factor belongs to a brightness per
 scales the offsets from the phase centre that an antenna sees by up to 1e-4, is
 left out, as it is in imaging.
 
-This module holds the vectorised NumPy implementation, the reference of the tests.
-:mod:`~astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp`
-calls the multithreaded C++ kernel.
+The multithreaded C++ kernel
+(:mod:`~astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp`)
+and the vectorised NumPy implementation here, the reference of the tests, evaluate it.
 """
 
 from __future__ import annotations
@@ -61,6 +61,135 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     meridian_convergence,
     sin_project,
 )
+from astroviper.utils.value_checks import require_shape
+
+
+def add_point_source_visibilities(
+    visibility: np.ndarray,
+    uvw: np.ndarray,
+    antenna1: np.ndarray,
+    antenna2: np.ndarray,
+    frequency: np.ndarray,
+    point_source_flux: np.ndarray,
+    point_source_ra_dec: np.ndarray,
+    antenna_response: dict,
+    processing_function_threads: int = 1,
+    implementation: str = "cpp",
+) -> None:
+    """Add the visibilities of point sources, by the equation of the module docstring.
+
+    The visibilities of several calls add up, so the sources can come in blocks.
+
+    Parameters
+    ----------
+    visibility : np.ndarray, [n_time, n_baseline, n_frequency, n_correlation], Jy
+        Changed in place: the visibilities of the sources are added. ``complex64``
+        or ``complex128``; the sum over the sources has double precision.
+    uvw : np.ndarray, [n_time, n_baseline, 3], m
+        About the phase centre of each time.
+    antenna1, antenna2 : np.ndarray, [n_baseline] int
+    frequency : np.ndarray, [n_frequency], Hz
+    point_source_flux : np.ndarray, [n_source, n_time | 1, n_frequency | 1, 4], Jy
+        Flux of each source in the four instrumental correlations, with Q and U
+        relative to north at the source.
+    point_source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], rad
+    antenna_response : dict
+        From :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`,
+        for the same times, antennas, channels and correlations.
+    processing_function_threads : int
+        Threads of the C++ kernel. The NumPy implementation has one.
+    implementation : {"cpp", "numpy"}
+
+    Raises
+    ------
+    ValueError
+        For another implementation, a wrong dtype or shape, an antenna that
+        ``antenna_response`` does not have, or a beam model that was packed for other
+        channels. ``visibility`` is then unchanged.
+    """
+    if implementation not in ("numpy", "cpp"):
+        raise ValueError(
+            f"implementation must be 'numpy' or 'cpp', got {implementation!r}."
+        )
+    if (
+        not isinstance(visibility, np.ndarray)
+        or visibility.dtype not in (np.complex64, np.complex128)
+        or not visibility.flags.writeable
+    ):
+        raise ValueError(
+            "visibility must be a writeable array of complex64 or complex128, got "
+            f"{type(visibility).__name__} of {getattr(visibility, 'dtype', None)}."
+        )
+    uvw, frequency, ra_dec = (
+        np.asarray(values, dtype=np.float64)
+        for values in (uvw, frequency, point_source_ra_dec)
+    )
+    n_time, n_antenna = antenna_response["parallactic_angle"].shape
+    sizes = {
+        "n_time": n_time,
+        "n_baseline": np.size(antenna1),
+        "n_frequency": frequency.size,
+        "n_correlation": antenna_response["correlation_index"].size,
+        "n_source": len(point_source_flux),
+    }
+    for name, values, axes in (
+        ("uvw", uvw, "n_time, n_baseline, 3"),
+        ("antenna1", antenna1, "n_baseline"),
+        ("antenna2", antenna2, "n_baseline"),
+        ("frequency", frequency, "n_frequency"),
+        (
+            "point_source_flux",
+            point_source_flux,
+            "n_source, n_time | 1, n_frequency | 1, 4",
+        ),
+        ("point_source_ra_dec", ra_dec, "n_time | 1, n_source, 2"),
+        # Last, because callers make it with the shapes of the others.
+        ("visibility", visibility, "n_time, n_baseline, n_frequency, n_correlation"),
+    ):
+        require_shape(name, values, axes, **sizes)
+    if not np.isin([antenna1, antenna2], np.arange(n_antenna)).all():
+        raise ValueError(
+            f"antenna1 and antenna2 must be numbers 0 .. {n_antenna - 1} of the "
+            f"{n_antenna} antennas of antenna_response."
+        )
+    for model in antenna_response["beam_models"]:
+        # An analytic model holds for every frequency.
+        packed_for = model.get("frequency", frequency)
+        if not np.array_equal(packed_for, frequency):
+            raise ValueError(
+                "antenna_response has a beam model for the frequencies "
+                f"{np.array2string(packed_for, threshold=6)} Hz, but frequency is "
+                f"{np.array2string(frequency, threshold=6)} Hz."
+            )
+    if sizes["n_source"] == 0:
+        return
+    of_antennas = dict(antenna_response)
+    phase_center = of_antennas.pop("phase_center_ra_dec")
+    arguments = {
+        "uvw": uvw,
+        "antenna1": antenna1,
+        "antenna2": antenna2,
+        "frequency": frequency,
+        "point_source_flux": point_source_flux,
+        "direction_offset": direction_offset(phase_center[:, None], ra_dec),
+        "point_source_ra_dec": ra_dec,
+        **of_antennas,
+    }
+    # The kernel adds to contiguous complex128 only; otherwise its sum is made apart.
+    in_place = visibility.dtype == np.complex128 and visibility.flags.c_contiguous
+    total = visibility if in_place else np.zeros(visibility.shape, np.complex128)
+    if implementation == "numpy":
+        calculate_visibilities_numpy(total, **arguments)
+    else:
+        from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
+            calculate_visibilities_cpp,
+        )
+
+        calculate_visibilities_cpp(
+            total, **arguments, processing_function_threads=processing_function_threads
+        )
+    if not in_place:
+        visibility += total
 
 
 def _broadcast_index(n: int, size: int) -> int:
@@ -69,32 +198,31 @@ def _broadcast_index(n: int, size: int) -> int:
 
 
 def calculate_visibilities_numpy(
+    visibility,
     uvw,
     antenna1,
     antenna2,
     frequency,
     correlation_index,
     point_source_flux,
+    direction_offset,
     point_source_ra_dec,
-    phase_center,
-    pointing,
+    pointing_ra_dec,
     beam_model_map,
-    packed_beam_models,
+    beam_models,
     parallactic_angle,
     elevation,
     receptor_position_angle,
     corrected_angle,
-    basis,
+    circular_receptors,
     mueller_selection,
-):
-    """The equation of the module docstring for point sources.
+) -> None:
+    """Add the visibilities of point sources with NumPy.
 
-    The arguments are those of
-    :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`,
-    with the index (0..3) of each correlation, the pointing
-    ``[n_time | 1, n_antenna | 1, 2]`` and, for each time and antenna, the
-    parallactic angle and the elevation in the direction in which the antenna
-    points and the position angle of its receptors there and at the phase centre.
+    The arguments are those of the C++ kernel, in its order: those of
+    :func:`add_point_source_visibilities`, the ``(l, m, n - 1)`` of the sources
+    from the phase centre, ``[n_time | 1, n_source, 3]``, and the contents of
+    ``antenna_response``. ``visibility`` (``complex128``) is changed in place.
     """
     antenna1 = np.asarray(antenna1, dtype=np.int64)
     antenna2 = np.asarray(antenna2, dtype=np.int64)
@@ -102,34 +230,29 @@ def calculate_visibilities_numpy(
     source_ra_dec = np.asarray(point_source_ra_dec, dtype=np.float64)
     mueller_selection = np.asarray(mueller_selection, dtype=np.int64)
 
-    n_time, n_baseline, _ = uvw.shape
+    n_time = uvw.shape[0]
     n_chan = frequency.shape[0]
     n_antenna = beam_model_map.shape[0]
     n_source = source_ra_dec.shape[1]
-    if flux.shape[0] != n_source or flux.shape[3] != 4:
-        raise ValueError(
-            "point_source_flux must have shape [n_source, n_time | 1, n_frequency | 1, 4]."
-        )
+    basis = ("R", "L") if circular_receptors else ("X", "Y")
 
     f_src_time = _broadcast_index(n_time, source_ra_dec.shape[0])
     f_flux_time = _broadcast_index(n_time, flux.shape[1])
     f_flux_chan = _broadcast_index(n_chan, flux.shape[2])
-    f_pt_time = _broadcast_index(n_time, pointing.shape[0])
+    f_pt_time = _broadcast_index(n_time, pointing_ra_dec.shape[0])
 
     chan_index = np.arange(n_chan) // f_flux_chan
-    visibility = np.zeros(
-        (n_time, n_baseline, n_chan, correlation_index.size), dtype=np.complex128
-    )
     jones = np.empty((n_antenna, n_chan, 4), dtype=np.complex128)
-    k = direction_offset(phase_center[:, None], source_ra_dec)
-    k = np.broadcast_to(k, (n_time, n_source, 3))
+    k = np.broadcast_to(direction_offset, (n_time, n_source, 3))
     antennas_of_model = [
-        (packed_beam_models[i_model], np.flatnonzero(beam_model_map == i_model))
+        (beam_models[i_model], np.flatnonzero(beam_model_map == i_model))
         for i_model in np.unique(beam_model_map)
     ]
 
     for i_time in range(n_time):
-        pointing_t = np.broadcast_to(pointing[i_time // f_pt_time], (n_antenna, 2))
+        pointing_t = np.broadcast_to(
+            pointing_ra_dec[i_time // f_pt_time], (n_antenna, 2)
+        )
         correction = receptor_rotation(-corrected_angle[i_time], basis)
         for i_source in range(n_source):
             ra_dec = source_ra_dec[i_time // f_src_time, i_source]
@@ -171,4 +294,3 @@ def calculate_visibilities_numpy(
             visibility[i_time] += (
                 flux_scaled[:, :, correlation_index] * fringe[:, :, None]
             )
-    return visibility

@@ -12,6 +12,8 @@ from astroviper.utils.polarization_labels import polarization_basis
 
 EARTH_ROTATION_RATE = 7.292115e-5  # rad/s
 NORTH_POLE = (0.0, 0.0, 6356752.3142)  # ITRF, on the WGS84 ellipsoid (m)
+# Frames of a right ascension and declination, the values of a direction_frame.
+DIRECTION_FRAMES = ("icrs", "fk5")
 
 
 def azimuth_axis_positions(
