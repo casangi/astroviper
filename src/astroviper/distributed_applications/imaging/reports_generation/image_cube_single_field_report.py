@@ -4,76 +4,14 @@ from __future__ import annotations
 
 import os
 
-import numpy as np
-
-# The maximum over frequency of these image variables is drawn, in this order:
-# (image variable key, description). The apparent restored image takes the
-# place of the primary beam corrected one when only it was kept.
-_MOMENT_MAXIMUM_VARIABLES = (
-    ("sky_residual", "residual"),
-    ("sky_model", "model"),
-    ("sky_restored_primary_beam_corrected", "primary beam corrected restored image"),
+# The value of these images that is farthest from 0 over the channels is drawn for an image
+# with many channels. The apparent restored image takes the place of the corrected one when
+# only it was kept.
+_IMAGES_OVER_THE_CHANNELS = (
+    ("sky_restored_primary_beam_corrected", "sky_restored"),
+    ("sky_residual",),
+    ("sky_model",),
 )
-
-# The step labels of the node task timing for a gridder that makes the images
-# itself, its FFTs included: {timing key: label}.
-_IMAGE_STEP_LABELS = {
-    "T_prep_uv_sampling_grid": "image of the uv sampling (PSF)",
-    "T_prep_fft_norm": "normalize (PSF)",
-    "T_degrid": "predict (model->vis)",
-    "T_fft_degrid": "fft (degrid; part of predict)",
-    "T_uv_sampling_grid": "uv-sampling grid (not used)",
-    "T_vis_grid": "image (vis->image)",
-    "T_fft_grid": "normalize (image)",
-}
-# The same for the direct Fourier transform, which has no kernel and no FFT.
-_DFT_STEP_LABELS = {
-    "T_prep_gcf": "gcf kernel (not used by the DFT)",
-    "T_prep_uv_sampling_grid": "DFT of the uv sampling (PSF)",
-    "T_prep_fft_norm": "normalize (PSF)",
-    "T_gcf": "gcf kernel (not used by the DFT)",
-    "T_degrid": "DFT predict (model->vis)",
-    "T_fft_degrid": "fft (degrid; not used by the DFT)",
-    "T_uv_sampling_grid": "uv-sampling grid (not used by the DFT)",
-    "T_vis_grid": "DFT image (vis->image)",
-    "T_fft_grid": "normalize (image)",
-}
-
-# The sources section: at most MAX_SOURCES local maxima of the restored image
-# (the model without one) of at least SOURCE_FRACTION of its peak, at least a
-# beam apart, each with a zoom of ZOOM_HALF_WIDTH_BEAMS beams (major axis, at
-# least ZOOM_MIN_HALF_PIXELS pixels) on either side.
-MAX_SOURCES = 8
-SOURCE_FRACTION = 0.05
-ZOOM_HALF_WIDTH_BEAMS = 3.0
-ZOOM_MIN_HALF_PIXELS = 8
-
-# At most this many MSv4s in the input summary, rows of the clean beam table
-# (beyond it, the statistics over the channels) and planes whose image statistics
-# are tables (beyond it, figures per channel).
-MAX_SUMMARY_ROWS = 50
-MAX_BEAM_ROWS = 32
-MAX_STATISTICS_TABLE_PLANES = 8
-# At most this many channels: what belongs to a channel is a table, not a figure.
-MAX_CHANNELS_IN_TABLES = 2
-
-_ARCSEC = 180.0 / np.pi * 3600.0
-
-# The images of the zooms: {image variable: (title, quantity, unit, stretch, signed)}.
-_ZOOM_PANELS = {
-    "sky_restored": ("Restored image", "Brightness", "Jy/beam", "linear", None),
-    "sky_restored_primary_beam_corrected": (
-        "Restored image, corrected",
-        "Brightness",
-        "Jy/beam",
-        "linear",
-        None,
-    ),
-    "sky_model": ("Model", "Flux", "Jy/pixel", "asinh", None),
-    "sky_residual": ("Residual", "Brightness", "Jy/beam", "linear", True),
-}
-# The sources (or regions of the mask) of one figure of zooms.
-SOURCES_PER_FIGURE = 4
 
 
 def image_cube_single_field_report(
@@ -97,41 +35,29 @@ def image_cube_single_field_report(
 ):
     """Make the report of an ``image_cube_single_field`` or ``image_cube_mosaic`` run.
 
-    With ``known_sky_image`` the report starts with the comparison of the restored image
-    with this sky
-    (:func:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.add_known_sky_comparison`).
-    The run section gives the parameters of the call
-    (:func:`~astroviper.distributed_applications.reports.report.add_parameters_section`, with the image
-    grid, the imaging transform, the w term and the uv grid worked out from
-    them) and the kernels that ran
-    (:func:`~astroviper.distributed_applications.reports.report.add_kernels_section`). The processing
-    section is the one of every distributed application
-    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`), its node task
-    timing and phase times grouped by the phases of the imaging node task
-    (``IMAGING_TIMING_PHASES``, its gridding steps named after the transforms
-    of a gridder that makes the images itself). The
-    results section holds the cross sections of the point spread function
-    (Stokes I, centre channel) along the major axis, the minor axis and the
-    diagonal between them with the fitted Gaussian, the pixels across its
-    beam and the samples beyond the uv grid, which the gridders leave out;
-    the restoring beam of a run with ``restoring_beam``, the axes of the PSF
-    fit of every channel against it, the ratios of its axes to them and the
-    channels whose residual was left unconvolved and unscaled; the maximum
-    over frequency (the ``"maximum"`` moment of
-    :func:`~astroviper.distributed_applications.image_analysis.moments.moments`)
-    of the residual, the model and the primary beam corrected restored image
-    (the apparent one when only it was kept) per Stokes plane; the brightest
-    sources of the restored image of the centre channel (Stokes I) with
-    their values in the restored images, the model and the residual, and
-    zooms on them; every per-plane statistic of the residual, the model and
-    the restored images, their sums over the pixels as fluxes in Jy; per
-    channel the cycle control stop codes, the occurrences of the model
-    update stop codes, the iterations, the imaging cycles, the peak residual
-    at the start of the first model update and at the end with the
-    threshold, the final residual entropy and the residual RMS; the peak
-    residual, the thresholds, the iterations and the model flux of every
-    imaging cycle; and the statistics of the first residual (the dirty
-    image) against the final one. It ends with the time the report took.
+    The results come first. The sections are:
+
+    1. a summary: a picture and a table of what was imaged, how, with which result and
+       with how much work;
+    2. with ``known_sky_image``, the comparison of the restored image with this sky
+       (:func:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.add_known_sky_comparison`);
+    3. the images: restored image, residual and model of each Stokes plane, in each channel
+       of a cube with at most 4 channels, else in the channel with the most flux with the
+       value of each pixel that is farthest from 0 over the channels; the primary beam; and
+       the brightest sources with their places, brightness, polarization, cut-outs and,
+       for more than 3 channels, spectra;
+    4. their quality: the pixels of the residual against the noise, the point spread
+       function, the beams, the coverage of the uv plane, the samples beyond the uv grid,
+       which the gridders leave out, and the statistics of the images;
+    5. the convergence of the deconvolution: why each plane ended, its iterations, imaging
+       cycles, mask and model, the first residual (the dirty image) against the last one,
+       the clean mask and the components of Asp;
+    6. how the image was made: the parameters of the call with what follows from them, the
+       kernels that ran and the input;
+    7. the processing section of every distributed application
+       (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`);
+    8. the output image dataset and the time that the report took.
+
     What the run did not write or record is left out with a note.
 
     Parameters
@@ -155,7 +81,7 @@ def image_cube_single_field_report(
         Passed to ``moments``.
     restoring_beam : list of float, optional
         The run's ``restoring_beam``; ``None`` (default) for a run without one,
-        whose planes were each restored with their own PSF fit.
+        whose channels were each restored with their own PSF fit.
     planes_without_fit : dict, optional
         FITS output: which planes ``(frequency, polarization)`` of the file of
         each image variable had no beam fit before the run filled its
@@ -203,36 +129,48 @@ def image_cube_single_field_report(
     str or None
         The path of the report written (``<name>_report.html`` or ``.pdf``
         next to ``image_store``); ``None`` for ``"notebook"``. The moment maps
-        are kept in ``<name>_report_files`` next to ``image_store``.
+        of a cube with many channels are kept in ``<name>_report_files`` next to
+        ``image_store``.
     """
     import datetime
 
     from astroviper.distributed_applications.imaging.image_cube_single_field import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
-    from astroviper.distributed_applications.imaging.reports_generation.convergence_report import (
-        add_deconvolution,
+    from astroviper.distributed_applications.imaging.reports_generation.run_report import (
+        RunReport,
     )
     from astroviper.distributed_applications.reports.report import (
         Report,
-        add_kernels_section,
-        add_parameters_section,
-        add_processing_section,
         add_report_time,
-        add_tree,
         guarded,
         report_files_directory,
         report_path,
     )
 
     path = report_path(image_store, report)
-    files_directory = report_files_directory(image_store)
     available = _available_variables(
         image_store, output_image_format, image_data_variables_keep
     )
-    if kernels is None and parameters is not None:
-        kernels = parameters.get("kernels")
-    grid = _grid(parameters)
+    images = _images_of_run(
+        return_dict,
+        _open_images(image_store, output_image_format, available, planes_without_fit),
+        parameters,
+    )
+    run = RunReport(return_dict, parameters, images, restoring_beam)
+    if known_sky_image is not None:
+        run.compare_with(known_sky_image, fft_backend, processing_function_threads)
+    run.read_input()
+
+    def extremes():
+        return _extremes_over_the_channels(
+            image_store,
+            output_image_format,
+            available,
+            report_files_directory(image_store),
+            thread_info,
+        )
+
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     with Report(
         f"{application_name} report",
@@ -240,110 +178,15 @@ def image_cube_single_field_report(
         path,
         subtitle=f"Image store {image_store}, report made {stamp}.",
     ) as document:
-        if known_sky_image is not None:
-            guarded(
-                document,
-                "The comparison with the true sky",
-                _add_known_sky,
-                return_dict,
-                image_store,
-                output_image_format,
-                available,
-                planes_without_fit,
-                parameters,
-                known_sky_image,
-                fft_backend,
-                processing_function_threads,
-            )
-        document.section("Run")
-        add_parameters_section(
-            document,
-            parameters,
-            defaults=parameter_defaults,
-            derived=_derived_parameters(parameters, grid),
+        run.add_summary(document)
+        run.add_comparison(document)
+        run.add_images(document, extremes)
+        run.add_quality(document)
+        run.add_convergence(document)
+        run.add_method(document, kernels, parameter_defaults, kernel_selection)
+        run.add_processing(
+            document, DISTRIBUTED_APPLICATION_TIMING_PHASES, "frequency chunk"
         )
-        if return_dict.get("measurement_equation") is not None:
-            add_tree(
-                document,
-                return_dict["measurement_equation"],
-                caption="What the imaging with the beam models assumed, and how far "
-                "it used them (return_dict['measurement_equation']).",
-            )
-        add_kernels_section(document, kernels, return_dict, kernel_selection)
-        guarded(
-            document,
-            "The input section",
-            _add_input,
-            parameters,
-            image_store,
-            output_image_format,
-            available,
-        )
-        add_processing_section(
-            document,
-            return_dict,
-            DISTRIBUTED_APPLICATION_TIMING_PHASES,
-            task_name="frequency chunk",
-            node_task_timing_phases=_node_task_timing_phases(grid),
-        )
-        document.section("Results")
-        _add_point_spread_function(
-            document, image_store, output_image_format, available, planes_without_fit
-        )
-        guarded(
-            document,
-            "The clean beam table",
-            _add_clean_beams,
-            image_store,
-            output_image_format,
-            available,
-            planes_without_fit,
-        )
-        _add_uv_grid_coverage(document, return_dict, grid)
-        _add_restoring_beam(
-            document,
-            image_store,
-            output_image_format,
-            available,
-            restoring_beam,
-            planes_without_fit,
-        )
-        _add_moment_maximum(
-            document,
-            image_store,
-            output_image_format,
-            available,
-            files_directory,
-            thread_info,
-        )
-        guarded(
-            document,
-            "The clean mask section",
-            _add_mask,
-            image_store,
-            output_image_format,
-            available,
-            parameters,
-            planes_without_fit,
-        )
-        guarded(
-            document,
-            "The sources section",
-            _add_sources,
-            image_store,
-            output_image_format,
-            available,
-            planes_without_fit,
-        )
-        try:
-            beam_areas = _beam_areas(
-                image_store, output_image_format, available, planes_without_fit
-            )
-        except Exception as error:  # the statistics are drawn without fluxes
-            document.note(f"The beam areas could not be read: {error!r}")
-            beam_areas = {}
-        _add_image_statistics(document, return_dict, beam_areas)
-        add_deconvolution(document, return_dict, parameters)
         guarded(
             document,
             "The output image section",
@@ -356,141 +199,21 @@ def image_cube_single_field_report(
     return path
 
 
-def _add_input(document, parameters, image_store, output_image_format, available):
-    """The input processing set: its summary, the data groups of its MSv4s,
-    and the field and phase direction against the image's."""
-    from astropy.coordinates import SkyCoord
-    from xradio.measurement_set import open_processing_set
-
-    from astroviper.distributed_applications.reports.report import add_tree
-    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
-        image_reference_direction,
+def _images_of_run(return_dict, img_xds, parameters):
+    """The images of the run with their noise
+    (:class:`~astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages`)."""
+    from astroviper.distributed_applications.imaging.reports_generation.method_report import (
+        primary_beam_limit,
     )
-    from astroviper.utils.data_tree import release_data_tree
-    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
-
-    document.subsection("Input")
-    if parameters is None:
-        document.note("The input was not given to the report (no parameters).")
-        return
-    ps_store = parameters["ps_store"]
-    if is_measurement_set_v2(ps_store):
-        document.note(
-            f"The input is a Measurement Set v2 ({ps_store}), read through XRADIO's "
-            "engine: its processing set summary is not made here."
-        )
-        return
-    group = parameters.get("processing_set_data_group_name")
-    ps_xdt = open_processing_set(ps_store, scan_intents=parameters.get("scan_intents"))
-    try:
-        summary = ps_xdt.xr_ps.summary(data_group_name=group)
-        document.table(
-            summary.head(MAX_SUMMARY_ROWS).set_index("name"),
-            caption=f"The processing set {ps_store} as the run selected it "
-            f"(scan_intents {parameters.get('scan_intents')!r}): "
-            "ps_xdt.xr_ps.summary() of the data group "
-            f"{group!r}"
-            + (
-                f", the first {MAX_SUMMARY_ROWS} of {len(summary)} MSv4s"
-                if len(summary) > MAX_SUMMARY_ROWS
-                else ""
-            )
-            + ".",
-        )
-        names = list(ps_xdt.keys())
-        add_tree(
-            document,
-            {
-                name: dict(ps_xdt[name].attrs.get("data_groups", {}))
-                for name in names[:MAX_SUMMARY_ROWS]
-            },
-            caption=f"The data groups of the MSv4s (the run imaged {group!r}).",
-        )
-        combined = ps_xdt.xr_ps.get_combined_field_and_source_xds(group)
-        centre = combined.attrs.get("center_field_name")
-        direction = combined.FIELD_PHASE_CENTER_DIRECTION
-        frame = str(direction.attrs.get("frame", "icrs")).lower()
-        field = SkyCoord(
-            *direction.sel(field_name=centre).values, unit="rad", frame=frame
-        )
-        text = (
-            f"The centre field {centre} (of {combined.sizes.get('field_name', 1)}) has "
-            f"its phase centre at {field.to_string('hmsdms', precision=3)} ({frame})"
-        )
-        if available:
-            # The beams of a FITS image are in the file of the image.
-            name = min(
-                key for key in available if not key.startswith("beam_fit_params")
-            )
-            img_xds = _open_variable(image_store, output_image_format, name)
-            direction, image_frame = image_reference_direction(img_xds)
-            image = SkyCoord(*direction, unit="rad", frame=image_frame)
-            text += (
-                f"; the image's phase direction is "
-                f"{image.to_string('hmsdms', precision=3)} ({image_frame}), "
-                f'{field.separation(image).arcsec:.4g}" from it'
-            )
-        document.text(text + ".")
-    finally:
-        release_data_tree(ps_xdt)
-
-
-def _add_clean_beams(
-    document, image_store, output_image_format, available, planes_without_fit=None
-):
-    """The PSF fit (the clean beam) of every channel and Stokes plane, in
-    arcseconds and degrees."""
-    import pandas as pd
-
-    beams = _open_beam_fit_params(
-        image_store,
-        output_image_format,
-        available,
-        "beam_fit_params_point_spread_function",
-        planes_without_fit,
+    from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+        RunImages,
     )
-    if beams is None:
-        return
-    beams = beams.isel(time=0).transpose(
-        "frequency", "polarization", "beam_params_label"
-    )
-    values = np.asarray(beams.values, dtype=np.float64)
-    frequency = beams["frequency"].values
-    stokes = [str(label) for label in beams["polarization"].values]
-    rows = [
-        (channel, frequency[channel] / 1e9, label, *beam)
-        for channel in range(values.shape[0])
-        for label, beam in zip(stokes, values[channel], strict=True)
-    ]
-    frame = pd.DataFrame(
-        rows,
-        columns=["channel", "frequency (GHz)", "Stokes", "major", "minor", "pa"],
-    )
-    frame["major"] *= _ARCSEC
-    frame["minor"] *= _ARCSEC
-    frame["pa"] = np.degrees(frame["pa"])
-    frame = frame.rename(
-        columns={
-            "major": 'major (")',
-            "minor": 'minor (")',
-            "pa": "position angle (deg)",
-        }
-    ).set_index(["channel", "Stokes"])
-    if len(frame) > MAX_BEAM_ROWS:
-        described = frame.drop(columns="frequency (GHz)").groupby(level="Stokes")
-        document.table(
-            described.describe().T,
-            caption="The clean beam (the PSF fit, BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION) "
-            f"of the {values.shape[0]} channels: its statistics per Stokes plane.",
-            float_format="{:.6g}",
-        )
-        return
-    document.table(
-        frame,
-        caption="The clean beam (the PSF fit, BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION) "
-        "of every channel and Stokes plane: FWHM of the major and minor axes and "
-        "position angle.",
-        float_format="{:.6g}",
+
+    residual = (return_dict.get("image_statistics") or {}).get("sky_residual")
+    return RunImages(
+        img_xds,
+        primary_beam_limit=primary_beam_limit(parameters),
+        noise=None if residual is None else residual.get("mad_sigma"),
     )
 
 
@@ -574,136 +297,21 @@ def _add_output_image(document, image_store, output_image_format, available):
         "reference direction with its frame and equinox, the projection and its "
         "parameters, the native pole and the pixel transformation matrix).",
     )
-    for name, variable in img_xds.data_vars.items():
-        if variable.attrs.get("type") == "sky":
-            add_tree(
-                document,
-                {name: dict(variable.attrs)},
-                caption=f"The attributes of {name} (type, units, telescope, observer, "
-                "obsdate, pointing centre, object name, sub_type, beam_fit_params).",
-            )
+    add_tree(
+        document,
+        {
+            name: dict(variable.attrs)
+            for name, variable in img_xds.data_vars.items()
+            if variable.attrs.get("type") == "sky"
+        },
+        caption="The attributes of the images of the sky (type, units, telescope, "
+        "observer, obsdate, pointing centre, object name, sub_type, beam_fit_params).",
+    )
     document.text(
         f"Schema version {img_xds.attrs.get('schema_version')} (this XRADIO's "
         f"{getattr(xradio.image.schema, 'IMAGE_SCHEMA_VERSION', '?')})."
     )
     add_schema_check(document, xradio.image.check_image(img_xds), "The image dataset")
-
-
-def _grid(parameters):
-    """What the report needs of the run's imaging transform, from its
-    parameters: ``{"gridder", "kernel", "dft": bool, "cell_size", "n_uv",
-    "support"}`` (the gridder's class; the last three for a gridded run with an
-    image grid), or None without them."""
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.utils.fft_sizing import (
-        padded_grid_size,
-    )
-
-    if parameters is None:
-        return None
-    gridder = GRIDDERS[parameters.get("gridder", "anti_alias")]
-    kernel = gridder.resolve_gridding_kernel_params(
-        parameters.get("gridding_kernel_params")
-    )
-    grid = {"gridder": gridder, "dft": kernel is None, "kernel": kernel}
-    image_params = parameters.get("image_params") or {}
-    if not grid["dft"] and {"image_size", "cell_size"} <= set(image_params):
-        grid["cell_size"] = tuple(
-            float(cell) for cell in np.ravel(image_params["cell_size"])
-        )
-        grid["n_uv"] = tuple(
-            int(n)
-            for n in padded_grid_size(
-                np.ravel(image_params["image_size"]),
-                image_params.get("fft_padding", 1.2),
-            )
-        )
-        grid["support"] = int(kernel["support"])
-    return grid
-
-
-def _derived_parameters(parameters, grid):
-    """The image grid, the imaging transform, the w term, the uv grid and the model
-    visibilities of the run, worked out from its parameters."""
-    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
-        uv_grid_limit,
-    )
-
-    if parameters is None:
-        return None
-    derived = {}
-    image_params = parameters.get("image_params") or {}
-    if {"image_size", "cell_size"} <= set(image_params):
-        size = [int(n) for n in np.ravel(image_params["image_size"])]
-        cell = np.abs(np.asarray(image_params["cell_size"], dtype=np.float64).ravel())
-        derived["image"] = (
-            f'{size[0]} x {size[1]} pixels of {cell[0] * _ARCSEC:.6g}" x '
-            f"{cell[1] * _ARCSEC:.6g}\", {size[0] * cell[0] * _ARCSEC / 60:.4g}' x "
-            f"{size[1] * cell[1] * _ARCSEC / 60:.4g}'"
-        )
-    if grid["dft"]:
-        derived["imaging transform"] = (
-            "the direct Fourier transform (gridder 'direct_fourier_transform'): "
-            "every sample, no uv grid"
-        )
-        derived["w term"] = "applied (the exact transform)"
-    else:
-        has_beam = grid["gridder"].applies_beam
-        if has_beam:
-            elements = grid["kernel"]["mueller_selection"]
-            transform = "which gives the data " + (
-                "the mean round power beam of the antennas"
-                if elements is None
-                else f"the elements {elements} of the Mueller matrix of their beams"
-            )
-        else:
-            transform = "with the gridding kernel " + ", ".join(
-                f"{key} {value}" for key, value in grid["kernel"].items()
-            )
-        derived["imaging transform"] = f"the {grid['gridder'].name} gridder {transform}"
-        derived["w term"] = (
-            "applied, to the error of the gridding kernel"
-            if grid["gridder"].applies_w_term
-            else "not corrected (the gridder takes no w term)"
-        )
-        if "n_uv" in grid:
-            u_limit, v_limit = uv_grid_limit(
-                grid["cell_size"], grid["n_uv"], grid["support"]
-            )
-            derived["uv grid"] = (
-                f"{grid['n_uv'][0]} x {grid['n_uv'][1]} cells (fft_padding "
-                f"{image_params.get('fft_padding', 1.2)}); the samples within "
-                f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} kilo "
-                "wavelengths are gridded"
-                + (" for the point spread function" if has_beam else "")
-            )
-    if parameters.get("beam_models") is not None:
-        derived["model visibilities"] = (
-            "through the beam models of the antennas, with the w term: the direct sum over "
-            "the pixels of the sky model, or for its faint pixels the degridder "
-            "(visibility_prediction_params)"
-        )
-    return derived
-
-
-def _node_task_timing_phases(grid):
-    """The phase layout of the node task timing: the imaging node task's,
-    with the steps of a gridder that makes the images itself named as such."""
-    from astroviper.processing_functions.imaging.utils import IMAGING_TIMING_PHASES
-
-    if grid is None or "sky" not in grid["gridder"].grid_roles:
-        return IMAGING_TIMING_PHASES
-    labels = _DFT_STEP_LABELS if grid["dft"] else _IMAGE_STEP_LABELS
-    return [
-        (
-            title,
-            total_key,
-            [(labels.get(key, label), key) for label, key in steps],
-        )
-        for title, total_key, steps in IMAGING_TIMING_PHASES
-    ]
 
 
 def _available_variables(image_store, output_image_format, image_data_variables_keep):
@@ -739,128 +347,6 @@ def _open_variable(image_store, output_image_format, key, planes_without_fit=Non
             )
         return img_xds
     return xr.open_zarr(image_store)
-
-
-def _add_point_spread_function(
-    document, image_store, output_image_format, available, planes_without_fit=None
-):
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_point_spread_function,
-    )
-
-    document.subsection("Point spread function")
-    if "point_spread_function" not in available:
-        document.note("The point spread function was not kept (point_spread_function).")
-        return
-    img_xds = _open_variable(
-        image_store, output_image_format, "point_spread_function", planes_without_fit
-    )
-    beam_name = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
-    if beam_name not in img_xds:
-        document.note(
-            "The beam fit of the point spread function was not kept "
-            "(beam_fit_params_point_spread_function)."
-        )
-        return
-    channel = img_xds.sizes["frequency"] // 2
-    polarization = [str(stokes) for stokes in img_xds["polarization"].values]
-    plane = {
-        "time": 0,
-        "frequency": channel,
-        "polarization": polarization.index("I"),
-    }
-    psf = img_xds["POINT_SPREAD_FUNCTION"].isel(plane).transpose("l", "m")
-    beam = np.asarray(img_xds[beam_name].isel(plane).values, dtype=np.float64).ravel()
-    if beam.size != 3 or not np.all(np.isfinite(beam)) or np.any(beam[:2] <= 0):
-        document.note(f"The beam fit of the centre channel failed ({beam}).")
-        return
-    cell_size = (
-        float(psf["l"].values[1] - psf["l"].values[0]),
-        float(psf["m"].values[1] - psf["m"].values[0]),
-    )
-    frequency = float(img_xds["frequency"].values[channel])
-    document.figure(
-        plot_point_spread_function(
-            psf.values,
-            psf["l"].values,
-            psf["m"].values,
-            beam,
-            subtitle=f"Stokes I, channel {channel} ({frequency / 1e9:.6g} GHz)",
-        ),
-        "point_spread_function",
-    )
-    cell = np.sqrt(abs(cell_size[0] * cell_size[1]))
-    document.text(
-        f"The beam spans {beam[0] / cell:.3g} x {beam[1] / cell:.3g} pixels (the "
-        f'FWHM of its axes over the cell of {cell * _ARCSEC:.4g}").'
-    )
-    if beam[1] / cell < 4.0:
-        document.note(
-            "Fewer than 4 pixels across the minor axis: the Gaussian is fitted to "
-            "few pixels of the main lobe, and the fit changes with the cell."
-        )
-
-
-def _add_uv_grid_coverage(document, return_dict, grid):
-    """The samples beyond the uv grid, which the gridders leave out (the
-    ``uv_grid_*`` columns of the node task timing of a run with a report)."""
-    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
-        largest_cell,
-        uv_grid_limit,
-    )
-
-    document.subsection("uv grid")
-    if grid is not None and grid["dft"]:
-        document.text(
-            "The direct Fourier transform images every sample: no uv grid "
-            "leaves samples out."
-        )
-        return
-    frame = return_dict.get("timing_node_tasks")
-    columns = [
-        "uv_grid_samples",
-        "uv_grid_samples_outside",
-        "uv_grid_weight",
-        "uv_grid_weight_outside",
-    ]
-    if frame is None or not set(columns) <= set(frame.columns):
-        document.note(
-            "The samples beyond the uv grid were not counted (the node tasks "
-            "count them for a report)."
-        )
-        return
-    samples, outside, weight, weight_outside = frame[columns].sum().to_numpy(float)
-    limit = ""
-    if grid is not None and "n_uv" in grid:
-        u_limit, v_limit = uv_grid_limit(
-            grid["cell_size"], grid["n_uv"], grid["support"]
-        )
-        limit = (
-            f" (|u| < {u_limit / 1e3:.6g}, |v| < {v_limit / 1e3:.6g} kilo "
-            "wavelengths at this cell)"
-        )
-    if not outside:
-        document.text(
-            f"Every one of the {int(samples)} samples lies on the uv grid{limit}."
-        )
-        return
-    text = (
-        f"{int(outside)} of {int(samples)} samples ({outside / samples:.3%}), "
-        f"{weight_outside / weight:.3%} of the imaging weight, lie beyond the uv "
-        f"grid{limit} and were left out of the image and the point spread "
-        "function: the beam is broader than the data's."
-    )
-    uv_max = (
-        frame["uv_grid_uv_max"].max() if "uv_grid_uv_max" in frame.columns else None
-    )
-    if uv_max and grid is not None and "n_uv" in grid:
-        # The cell at which the farthest sample is gridded (same grid size).
-        keep = largest_cell(uv_max, grid["n_uv"], grid["support"])
-        text += (
-            f" The samples reach {uv_max / 1e3:.6g} kilo wavelengths: a cell of at "
-            f'most {keep * _ARCSEC:.4g}" keeps them all.'
-        )
-    document.note(text)
 
 
 def _open_beam_fit_params(
@@ -907,136 +393,6 @@ def _open_beam_fit_params(
     return img_xds["BEAM_FIT_PARAMS_" + image_keys[0].upper()]
 
 
-def _add_restoring_beam(
-    document,
-    image_store,
-    output_image_format,
-    available,
-    restoring_beam,
-    planes_without_fit=None,
-):
-    import pandas as pd
-
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_restoring_beam_axes,
-    )
-    from astroviper.processing_functions.image_analysis.common_beam import (
-        correcting_covariance,
-        growth_factor,
-    )
-
-    document.subsection("Restoring beam")
-    restored_beam = _open_beam_fit_params(
-        image_store, output_image_format, available, "beam_fit_params_sky_restored"
-    )
-    if restored_beam is None:
-        document.note(
-            "No restoring beam: "
-            + (
-                "no restored FITS image has a header beam (it needs restore=True "
-                "and a restoring_beam)."
-                if output_image_format == "fits"
-                else "beam_fit_params_sky_restored was not written (it needs "
-                "restore=True)."
-            )
-        )
-        return
-    # A target is in every plane, but a plane of a skipped task holds none.
-    planes = np.asarray(restored_beam.values, dtype=np.float64).reshape(-1, 3)
-    planes = planes[
-        np.isfinite(planes).all(axis=1) & (planes[:, 0] > 0.0) & (planes[:, 1] > 0.0)
-    ]
-    if not len(planes):
-        document.note(
-            "No restoring beam: beam_fit_params_sky_restored holds no beam (no "
-            "task wrote it, or no plane has a PSF fit)."
-        )
-        return
-    if restoring_beam is None:
-        document.note(
-            "No restoring beam: every plane was restored with the PSF fit of its "
-            "first Stokes plane, as beam_fit_params_sky_restored records."
-        )
-        return
-    target = planes[0]
-    arcsec = 180.0 / np.pi * 3600.0
-    document.text(
-        f'Every plane was restored to the beam {target[0] * arcsec:.4g}" x '
-        f'{target[1] * arcsec:.4g}", position angle {np.degrees(target[2]):.1f} deg.'
-    )
-    psf_beam = _open_beam_fit_params(
-        image_store,
-        output_image_format,
-        available,
-        "beam_fit_params_point_spread_function",
-        planes_without_fit,
-    )
-    if psf_beam is None:
-        document.note(
-            "The beam fit of the point spread function was not kept "
-            "(beam_fit_params_point_spread_function)"
-            + (
-                ", or no FITS file carries it: FITS output holds it in the BEAMS "
-                "tables of the point spread function, residual, model and "
-                "deconvolved images, found with the list of the kept variables."
-                if output_image_format == "fits"
-                else "."
-            )
-        )
-        return
-    # The restore applies the beam of the first polarization to every plane.
-    psf_beam = psf_beam.isel(time=0, polarization=0).transpose(
-        "frequency", "beam_params_label"
-    )
-    beams = np.asarray(psf_beam.values, dtype=np.float64)
-    frequency = psf_beam["frequency"].values
-    _, _, state = correcting_covariance(beams, target)
-    no_fit = state == "no fit"
-    not_contained = state == "not contained"
-    if len(frequency) > MAX_CHANNELS_IN_TABLES:  # else the table of the clean beams
-        document.figure(
-            plot_restoring_beam_axes(
-                frequency,
-                beams,
-                target,
-                not_contained,
-                subtitle="Fits of the first Stokes plane, whose beam is used for all "
-                "planes",
-            ),
-            "beams_of_the_channels",
-        )
-    if not no_fit.all():
-        ratios = target[:2] / beams[~no_fit, :2]
-        document.text(
-            "The restoring beam's axes are "
-            f"{ratios[:, 0].min():.4f} to {ratios[:, 0].max():.4f} times the "
-            "major axes and "
-            f"{ratios[:, 1].min():.4f} to {ratios[:, 1].max():.4f} times the "
-            "minor axes of the PSF fits."
-        )
-    uncorrected = no_fit | not_contained
-    if not uncorrected.any():
-        document.text("The restoring beam contains the PSF beam of every channel.")
-        return
-    growth = np.full(len(beams), np.nan)
-    growth[not_contained] = growth_factor(beams[not_contained], target)
-    document.table(
-        pd.DataFrame(
-            {
-                "frequency (GHz)": frequency[uncorrected] / 1e9,
-                "PSF beam": np.where(no_fit[uncorrected], "no fit", "not contained"),
-                "growth factor": growth[uncorrected],
-            },
-            index=pd.Index(np.flatnonzero(uncorrected), name="channel"),
-        ),
-        caption="The channels whose residual was left unconvolved and "
-        "unscaled: without a PSF fit, or with a PSF beam the restoring beam "
-        "does not contain; the restoring beam would have to grow by the growth "
-        "factor to contain it.",
-        float_format="{:.10g}",
-    )
-
-
 def _moment_input(image_store, output_image_format, key):
     """``(input_image_store, image_data_group_in_name, image_data_group_in_role)``
     of ``moments`` for the image variable ``key``."""
@@ -1048,67 +404,58 @@ def _moment_input(image_store, output_image_format, key):
     return image_store, group, role
 
 
-def _add_moment_maximum(
-    document, image_store, output_image_format, available, files_directory, thread_info
+def _extremes_over_the_channels(
+    image_store, output_image_format, available, files_directory, thread_info
 ):
+    """The value of each pixel that is farthest from 0 over the channels, with its sign.
+
+    :func:`~astroviper.distributed_applications.image_analysis.moments.moments` makes the
+    maps of the largest and of the smallest value, which are kept in ``files_directory``.
+
+    Returns
+    -------
+    extremes : dict
+        ``{image variable: planes (polarization, l, m)}``.
+    caption : str
+        Where the maps are.
+    """
     import xarray as xr
 
     from astroviper.distributed_applications.image_analysis.moments import moments
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_stokes_images,
-    )
 
-    document.subsection("Maximum over frequency")
-    variables = list(_MOMENT_MAXIMUM_VARIABLES)
-    if "sky_restored_primary_beam_corrected" not in available and (
-        "sky_restored" in available
-    ):
-        variables[-1] = ("sky_restored", "restored image")
-    for key, description in variables:
-        if key not in available:
-            document.note(
-                f"No {description}: {key} was not written"
-                + (
-                    " (it needs restore=True and restoration_output='primary_beam_corrected' or 'both')."
-                    if key == "sky_restored_primary_beam_corrected"
-                    else "."
-                )
-            )
+    extremes, stores = {}, []
+    for keys in _IMAGES_OVER_THE_CHANNELS:
+        key = next((key for key in keys if key in available), None)
+        if key is None:
             continue
         input_image_store, group, role = _moment_input(
             image_store, output_image_format, key
         )
         # A store name ending in .img.zarr is the store written.
-        moments_image_store = os.path.join(
-            files_directory, f"moment_maximum_{key}.img.zarr"
-        )
+        store = os.path.join(files_directory, f"extremes_of_{key}.img.zarr")
         moments(
             input_image_store=input_image_store,
-            moments_image_store=moments_image_store,
-            moments=["maximum"],
+            moments_image_store=store,
+            moments=["maximum", "minimum"],
             moment_axis="frequency",
             image_data_group_in_name=group,
             image_data_group_in_role=role,
             thread_info=thread_info,
             overwrite=True,
         )
-        maximum = (
-            xr.open_zarr(moments_image_store)["SKY_MOMENT_MAXIMUM"]
-            .isel(time=0, frequency=0)
-            .load()
-        )
-        document.figure(
-            plot_stokes_images(
-                maximum,
-                f"{description[0].upper()}{description[1:]}: largest value over "
-                "the channels",
-                unit="Jy/pixel" if key == "sky_model" else "Jy/beam",
-                quantity="Flux" if key == "sky_model" else "Brightness",
-                stretch="asinh" if key == "sky_model" else "linear",
-            ),
-            f"maximum_of_the_{key.removeprefix('sky_')}",
-            caption=f"The map is kept in {moments_image_store}.",
-        )
+        maps = xr.open_zarr(store).isel(time=0, frequency=0, drop=True)
+        largest = maps["SKY_MOMENT_MAXIMUM"].load()
+        smallest = maps["SKY_MOMENT_MINIMUM"].load()
+        extremes[key.upper()] = xr.where(-smallest > largest, smallest, largest)
+        stores.append(store)
+    if not extremes:
+        return None
+    return (
+        {name: planes.transpose(..., "l", "m") for name, planes in extremes.items()},
+        "The maps of the largest and of the smallest value over the channels are kept in "
+        + ", ".join(stores)
+        + ".",
+    )
 
 
 def _open_images(image_store, output_image_format, available, planes_without_fit=None):
@@ -1122,11 +469,12 @@ def _open_images(image_store, output_image_format, available, planes_without_fit
     for key in sorted(available):
         name = key.upper()
         if os.path.exists(os.path.join(image_store, name + ".fits")):
-            images.append(
-                _open_variable(
-                    image_store, output_image_format, key, planes_without_fit
-                )[[name]]
+            image = _open_variable(
+                image_store, output_image_format, key, planes_without_fit
             )
+            beams = "BEAM_FIT_PARAMS_" + name
+            of_file = [beams] if key == "point_spread_function" else []
+            images.append(image[[name, *(b for b in of_file if b in image)]])
     for key in (
         "beam_fit_params_sky_restored",
         "beam_fit_params_point_spread_function",
@@ -1139,607 +487,3 @@ def _open_images(image_store, output_image_format, available, planes_without_fit
     return xr.merge(
         images, join="override", compat="override", combine_attrs="override"
     )
-
-
-def _primary_beam_limit(parameters):
-    """The level of the primary beam down to which the run images the sky."""
-    from astroviper.processing_functions.imaging.utils.cycle_control import (
-        complete_cycle_control_params,
-    )
-
-    parameters = parameters or {}
-    controls = complete_cycle_control_params(
-        parameters.get("cycle_control_params") or {},
-        wide_field=parameters.get("beam_models") is not None,
-    )
-    # The imager takes 0.2 for the corrected image if there is no limit.
-    return float(controls.get("primary_beam_limit") or 0.2)
-
-
-def _shortest_baseline(parameters):
-    """The shortest projected baseline of the input in metres, or None if the input is
-    not a processing set that is still there."""
-    from xradio.measurement_set import open_processing_set
-
-    from astroviper.utils.data_tree import release_data_tree
-    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
-
-    ps_store = (parameters or {}).get("ps_store")
-    if ps_store is None or not os.path.isdir(ps_store):
-        return None
-    if is_measurement_set_v2(ps_store):
-        return None
-    group = parameters.get("processing_set_data_group_name")
-    ps_xdt = open_processing_set(ps_store, scan_intents=parameters.get("scan_intents"))
-    shortest = np.inf
-    try:
-        for ms_xdt in ps_xdt.values():
-            uvw = ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]]
-            distance = np.hypot(*uvw.transpose("uvw_label", ...).values[:2])
-            # Not those of an antenna with itself, nor of data that are missing.
-            shortest = min(shortest, np.min(distance[distance > 0], initial=np.inf))
-    finally:
-        release_data_tree(ps_xdt)
-    return float(shortest) if np.isfinite(shortest) else None
-
-
-def _add_known_sky(
-    document,
-    return_dict,
-    image_store,
-    output_image_format,
-    available,
-    planes_without_fit,
-    parameters,
-    known_sky_image,
-    fft_backend,
-    processing_function_threads,
-):
-    """The images of the run against the known sky
-    (:mod:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report`)."""
-    from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
-        KnownSkyComparison,
-        add_known_sky_comparison,
-    )
-
-    residual = (return_dict.get("image_statistics") or {}).get("sky_residual")
-    comparison = KnownSkyComparison(
-        _open_images(image_store, output_image_format, available, planes_without_fit),
-        known_sky_image,
-        primary_beam_limit=_primary_beam_limit(parameters),
-        noise=None if residual is None else residual.get("mad_sigma"),
-        turned_to_north=return_dict.get("measurement_equation") is not None,
-        fft_backend=fft_backend,
-        processing_function_threads=processing_function_threads,
-    )
-    try:
-        shortest_baseline, problem = _shortest_baseline(parameters), None
-    except Exception as error:  # the comparison does not need it
-        shortest_baseline, problem = None, error
-    add_known_sky_comparison(document, comparison, shortest_baseline)
-    if problem is not None:
-        document.note(
-            "The figure of the angular scales has no mark for the shortest baseline, "
-            "which was not found in the input: "
-            f"{type(problem).__name__}: {problem}."
-        )
-
-
-def _plane(image_store, output_image_format, key, channel, planes_without_fit=None):
-    """The Stokes I plane ``[n_l, n_m]`` (lazy) of the image variable ``key``
-    at ``channel``, or None without Stokes I."""
-    data = _open_variable(image_store, output_image_format, key, planes_without_fit)[
-        key.upper()
-    ]
-    if "I" not in [str(label) for label in data["polarization"].values]:
-        return None
-    return (
-        data.isel(time=0, frequency=channel).sel(polarization="I").transpose("l", "m")
-    )
-
-
-def _beam_of_channel(
-    image_store, output_image_format, available, channel, planes_without_fit=None
-):
-    """``(major, minor, position angle)`` in radians of the restoring beam of
-    ``channel`` (the PSF fit without one), or None."""
-    for key in (
-        "beam_fit_params_sky_restored",
-        "beam_fit_params_point_spread_function",
-    ):
-        beams = _open_beam_fit_params(
-            image_store, output_image_format, available, key, planes_without_fit
-        )
-        if beams is None:
-            continue
-        beam = np.asarray(
-            beams.isel(time=0, frequency=channel, polarization=0).values,
-            dtype=np.float64,
-        ).ravel()
-        if beam.size == 3 and np.all(np.isfinite(beam)) and np.all(beam[:2] > 0):
-            return beam
-    return None
-
-
-def _add_sources(
-    document, image_store, output_image_format, available, planes_without_fit=None
-):
-    """The brightest local maxima of the restored image of the centre channel
-    (Stokes I; the model without a restored image), with their values in the
-    restored images, the model and the residual, and zooms on them."""
-    import pandas as pd
-    from scipy.ndimage import maximum_filter
-
-    from astroviper.distributed_applications.reports.figure_style import place_text
-    from astroviper.distributed_applications.reports.report_plots import plot_sources
-
-    document.subsection("Sources")
-    candidates = (
-        ("sky_restored", "restored"),
-        ("sky_restored_primary_beam_corrected", "primary beam corrected"),
-        ("sky_model", "model"),
-    )
-    found = [entry for entry in candidates if entry[0] in available]
-    if not found:
-        document.note("No restored image or model was written to find sources in.")
-        return
-    key, description = found[0]
-    data = _open_variable(image_store, output_image_format, key, planes_without_fit)[
-        key.upper()
-    ]
-    channel = data.sizes["frequency"] // 2
-    plane = _plane(image_store, output_image_format, key, channel, planes_without_fit)
-    if plane is None:
-        document.note(f"The {description} image has no Stokes I plane.")
-        return
-    l_axis = np.asarray(plane["l"].values, dtype=np.float64)
-    m_axis = np.asarray(plane["m"].values, dtype=np.float64)
-    cell = abs(float(l_axis[1] - l_axis[0])) if l_axis.size > 1 else 1.0
-    beam = _beam_of_channel(
-        image_store, output_image_format, available, channel, planes_without_fit
-    )
-    beam_pixels = 2.0 if beam is None else max(2.0, beam[0] / cell)
-    values = np.asarray(plane.values, dtype=np.float64)
-    values = np.where(np.isfinite(values), values, -np.inf)
-    peak = values.max()
-    if not np.isfinite(peak) or peak <= 0:
-        document.note(f"The {description} image has no positive pixel.")
-        return
-    radius = int(np.ceil(beam_pixels))
-    is_peak = (
-        values == maximum_filter(values, size=2 * radius + 1, mode="nearest")
-    ) & (values >= SOURCE_FRACTION * peak)
-    places = np.argwhere(is_peak)
-    places = places[np.argsort(-values[tuple(places.T)], kind="stable")][:MAX_SOURCES]
-    values = None
-    half = max(ZOOM_MIN_HALF_PIXELS, int(np.ceil(ZOOM_HALF_WIDTH_BEAMS * beam_pixels)))
-    window = 2 * radius  # the pixels on either side summed and searched
-    columns = {
-        variable: label
-        for variable, label in (
-            ("sky_restored", "restored (Jy/beam)"),
-            ("sky_restored_primary_beam_corrected", "primary beam corrected (Jy/beam)"),
-            ("sky_model", f"model flux within +-{window} pixels (Jy)"),
-            (
-                "sky_residual",
-                f"residual max |value| within +-{window} pixels (Jy/beam)",
-            ),
-        )
-        if variable in available
-    }
-    zoomed = [
-        variable
-        for variable in (
-            "sky_restored_primary_beam_corrected"
-            if "sky_restored_primary_beam_corrected" in available
-            else "sky_restored",
-            "sky_model",
-            "sky_residual",
-        )
-        if variable in available
-    ]
-    table = [
-        {
-            "l offset (arcsec)": l_axis[i] * _ARCSEC,
-            "m offset (arcsec)": m_axis[j] * _ARCSEC,
-            "pixel (l, m)": f"({i}, {j})",
-        }
-        for i, j in places
-    ]
-    panels = [{} for _ in places]
-    # One plane in memory at a time.
-    for variable in dict.fromkeys([*columns, *zoomed]):
-        plane = _plane(
-            image_store, output_image_format, variable, channel, planes_without_fit
-        )
-        if plane is None:
-            continue
-        values = np.asarray(plane.values, dtype=np.float64)
-        for number, (i, j) in enumerate(places):
-            if variable in columns:
-                near = values[
-                    max(0, i - window) : i + window + 1,
-                    max(0, j - window) : j + window + 1,
-                ]
-                table[number][columns[variable]] = (
-                    float(np.nansum(near))
-                    if variable == "sky_model"
-                    else float(np.nanmax(np.abs(near)))
-                    if variable == "sky_residual"
-                    else float(values[i, j])
-                )
-            if variable in zoomed:
-                cut_l = slice(max(0, i - half), i + half + 1)
-                cut_m = slice(max(0, j - half), j + half + 1)
-                panels[number][variable] = _zoom_panel(
-                    variable, values[cut_l, cut_m].copy()
-                )
-        values = None
-    sources = [
-        {
-            "title": f"Source {number}, {place_text(l_axis[i], m_axis[j])}",
-            "l": l_axis[max(0, i - half) : i + half + 1],
-            "m": m_axis[max(0, j - half) : j + half + 1],
-            "centre": (l_axis[i], m_axis[j]),
-            "panels": [row[variable] for variable in zoomed if variable in row],
-        }
-        for number, ((i, j), row) in enumerate(zip(places, panels, strict=True), 1)
-    ]
-    frame = pd.DataFrame(table, index=pd.RangeIndex(1, len(table) + 1, name="source"))
-    frequency = float(data["frequency"].values[channel])
-    document.table(
-        frame,
-        caption=f"The brightest local maxima (at most {MAX_SOURCES}) of the "
-        f"{description} image (Stokes I, channel {channel}, "
-        f"{frequency / 1e9:.6g} GHz) of at least "
-        f"{SOURCE_FRACTION:.0%} of its peak, at least a beam apart; offsets from "
-        "the phase centre (direction cosines), and the values of the other "
-        "images at the source or near it.",
-        float_format="{:.6g}",
-    )
-    for start in range(0, len(sources), SOURCES_PER_FIGURE):
-        shown = sources[start : start + SOURCES_PER_FIGURE]
-        document.figure(
-            plot_sources(
-                shown,
-                "The brightest sources",
-                f"Stokes I, channel {channel} ({frequency / 1e9:.6g} GHz)",
-                beam=beam,
-            ),
-            f"sources_from_{start + 1}",
-        )
-
-
-def _zoom_panel(variable, plane, mask=None):
-    """The panel of :func:`~astroviper.distributed_applications.reports.report_plots.plot_sources`
-    with a cut-out of an image variable, and the edge of the clean mask on it."""
-    title, quantity, unit, stretch, signed = _ZOOM_PANELS[variable]
-    return {
-        "plane": plane,
-        "title": title,
-        "quantity": quantity,
-        "unit": unit,
-        "stretch": stretch,
-        "signed": signed,
-        "contours": [] if mask is None else [(mask, (0.5,), "-")],
-    }
-
-
-def _clean_mask_plane(
-    image_store, output_image_format, available, parameters, channel, shape
-):
-    """The clean mask of ``channel`` as a bool plane ``[n_l, n_m]``: the run's
-    ``clean_mask`` file, else its kept ``MASK`` (first Stokes plane); with
-    where it came from. ``(None, None)`` without one."""
-    from astroviper.distributed_applications.imaging.driver_steps import (
-        load_clean_mask,
-    )
-
-    clean_mask = (parameters or {}).get("clean_mask")
-    if clean_mask is not None:
-        return load_clean_mask(clean_mask, shape), f"clean_mask {clean_mask}"
-    if "mask" in available:
-        data = _open_variable(image_store, output_image_format, "mask")["MASK"]
-        plane = data.isel(time=0, frequency=channel, polarization=0).transpose("l", "m")
-        return np.asarray(plane.values) > 0.5, "the MASK the run kept"
-    return None, None
-
-
-def _add_mask(
-    document,
-    image_store,
-    output_image_format,
-    available,
-    parameters,
-    planes_without_fit=None,
-):
-    """The clean mask over the restored image of the centre channel (Stokes
-    I), its pixel count, the final peak residual inside and outside it, and
-    zooms on its regions."""
-    from scipy.ndimage import find_objects, label
-
-    from astroviper.distributed_applications.reports.figure_style import (
-        count_text,
-        place_text,
-    )
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_mask,
-        plot_sources,
-    )
-
-    document.subsection("Clean mask")
-    shown = next(
-        (
-            key
-            for key in (
-                "sky_restored_primary_beam_corrected",
-                "sky_restored",
-                "sky_residual",
-            )
-            if key in available
-        ),
-        None,
-    )
-    if shown is None:
-        document.note("No restored image or residual was written to draw the mask on.")
-        return
-    data = _open_variable(image_store, output_image_format, shown, planes_without_fit)[
-        shown.upper()
-    ]
-    channel = data.sizes["frequency"] // 2
-    plane = _plane(image_store, output_image_format, shown, channel, planes_without_fit)
-    if plane is None:
-        document.note(f"{shown} has no Stokes I plane.")
-        return
-    mask, source = _clean_mask_plane(
-        image_store, output_image_format, available, parameters, channel, plane.shape
-    )
-    if mask is None:
-        document.note(
-            "No clean mask: the deconvolver searched, and the statistics' masked "
-            "values are taken, where the primary beam is at or above primary_beam_limit."
-        )
-        return
-    l_axis = np.asarray(plane["l"].values, dtype=np.float64)
-    m_axis = np.asarray(plane["m"].values, dtype=np.float64)
-    image = np.asarray(plane.values, dtype=np.float64)
-    where = f"Stokes I, channel {channel} ({data['frequency'].values[channel] / 1e9:.6g} GHz)"
-    regions, n_regions = label(mask)
-    document.figure(
-        plot_mask(
-            image,
-            mask,
-            l_axis,
-            m_axis,
-            "The clean mask over the "
-            + ("residual" if shown == "sky_residual" else "restored image"),
-            f"{where}, {count_text(int(mask.sum()), 'pixels')} in "
-            f"{count_text(n_regions, 'regions')}",
-        ),
-        "clean_mask",
-        caption=f"The mask is {source}, the image is {shown}.",
-    )
-    residual = (
-        _plane(
-            image_store,
-            output_image_format,
-            "sky_residual",
-            channel,
-            planes_without_fit,
-        )
-        if "sky_residual" in available
-        else None
-    )
-    if residual is not None:
-        values = np.abs(np.asarray(residual.values, dtype=np.float64))
-        inside = np.nanmax(np.where(mask, values, np.nan)) if mask.any() else np.nan
-        outside = np.nanmax(np.where(mask, np.nan, values)) if (~mask).any() else np.nan
-        document.text(
-            f"The final residual (channel {channel}, Stokes I): |peak| {inside:.4g} "
-            f"Jy/beam inside the mask, {outside:.4g} Jy/beam outside it."
-        )
-        values = None
-    # Zooms on the largest regions of the mask.
-    slices = find_objects(regions)
-    sizes = np.bincount(regions.ravel())[1:]
-    order = np.argsort(-sizes, kind="stable")[:MAX_SOURCES]
-    zoomed = list(
-        dict.fromkeys(
-            key for key in (shown, "sky_model", "sky_residual") if key in available
-        )
-    )
-    pad = ZOOM_MIN_HALF_PIXELS
-    boxes = []
-    for index in order:
-        box_l, box_m = slices[index]
-        boxes.append(
-            (
-                slice(max(0, box_l.start - pad), box_l.stop + pad),
-                slice(max(0, box_m.start - pad), box_m.stop + pad),
-            )
-        )
-    rows = [[] for _ in boxes]
-    for key in zoomed:
-        cut = (
-            plane
-            if key == shown
-            else _plane(
-                image_store, output_image_format, key, channel, planes_without_fit
-            )
-        )
-        if cut is None:
-            continue
-        values = np.asarray(cut.values, dtype=np.float64)
-        for number, (box_l, box_m) in enumerate(boxes):
-            rows[number].append(
-                _zoom_panel(key, values[box_l, box_m].copy(), mask[box_l, box_m])
-            )
-        values = None
-    sources = []
-    for number, ((box_l, box_m), panels) in enumerate(zip(boxes, rows, strict=True), 1):
-        centre = (float(l_axis[box_l].mean()), float(m_axis[box_m].mean()))
-        sources.append(
-            {
-                "title": f"Region {number}, {place_text(*centre)}",
-                "l": l_axis[box_l],
-                "m": m_axis[box_m],
-                "centre": centre,
-                "panels": panels,
-            }
-        )
-    for start in range(0, len(sources), SOURCES_PER_FIGURE):
-        document.figure(
-            plot_sources(
-                sources[start : start + SOURCES_PER_FIGURE],
-                "The largest regions of the clean mask",
-                where,
-                "Line: edge of the mask.",
-            ),
-            f"mask_regions_from_{start + 1}",
-        )
-
-
-def _beam_areas(image_store, output_image_format, available, planes_without_fit=None):
-    """``{image variable: [n_frequency] pixels per beam}`` of the images in
-    Jy/beam: the restored images' restoring beam, the residual's PSF fit
-    (of the first Stokes plane); a channel without a beam is NaN."""
-    areas = {}
-    for keys, beam_key in (
-        (
-            ("sky_restored", "sky_restored_primary_beam_corrected"),
-            "beam_fit_params_sky_restored",
-        ),
-        (("sky_residual",), "beam_fit_params_point_spread_function"),
-    ):
-        beams = _open_beam_fit_params(
-            image_store, output_image_format, available, beam_key, planes_without_fit
-        )
-        variable = next((key for key in keys if key in available), None)
-        if beams is None or variable is None:
-            continue
-        plane = _open_variable(image_store, output_image_format, variable)[
-            variable.upper()
-        ]
-        cell = abs(
-            float(plane["l"].values[1] - plane["l"].values[0])
-            * float(plane["m"].values[1] - plane["m"].values[0])
-        )
-        beams = np.asarray(
-            beams.isel(time=0, polarization=0)
-            .transpose("frequency", "beam_params_label")
-            .values,
-            dtype=np.float64,
-        )
-        area = np.pi / (4.0 * np.log(2.0)) * beams[:, 0] * beams[:, 1] / cell
-        area[~(area > 0)] = np.nan
-        for key in keys:
-            areas[key] = area
-    return areas
-
-
-# The statistics of the figures. Those left out repeat them: the value farthest from 0 is
-# the maximum or the minimum, the mean is the sum divided by the number of the pixels, and
-# the standard deviation follows from the rms and the mean.
-_DRAWN_STATISTICS = ("max", "min", "rms", "mad_sigma", "median", "sum")
-
-# The image statistics drawn, in this order: (image variable key, description).
-_IMAGE_STATISTICS_VARIABLES = (
-    ("sky_residual", "residual"),
-    ("sky_model", "model"),
-    ("sky_restored", "restored image"),
-    ("sky_restored_primary_beam_corrected", "primary beam corrected restored image"),
-)
-
-
-def _statistics_table(statistics, area=None, model=False):
-    """Every statistic of every plane (columns: channel and Stokes plane), the
-    sum also as a flux in Jy."""
-    import pandas as pd
-
-    planes = statistics.isel(time=0).transpose("frequency", "polarization")
-    stokes = [str(label) for label in planes["polarization"].values]
-    columns = [
-        f"channel {channel}, {label}"
-        for channel in range(planes.sizes["frequency"])
-        for label in stokes
-    ]
-    rows = {}
-    for name in planes.data_vars:
-        values = np.asarray(planes[name].values, dtype=np.float64).ravel()
-        rows[str(name)] = values
-        if str(name) in ("sum", "sum_masked"):
-            if model:
-                rows[f"{name}: total cleaned flux (Jy)"] = values
-            elif area is not None:
-                flux = values / np.repeat(
-                    np.asarray(area, dtype=np.float64), len(stokes)
-                )
-                rows[f"{name} / beam area: flux (Jy)"] = flux
-    return pd.DataFrame.from_dict(rows, orient="index", columns=columns).rename_axis(
-        "statistic"
-    )
-
-
-def _add_image_statistics(document, return_dict, beam_areas=None):
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_image_statistics,
-    )
-
-    document.subsection("Image statistics")
-    image_statistics = return_dict.get("image_statistics") or {}
-    beam_areas = beam_areas or {}
-    descriptions = dict(_IMAGE_STATISTICS_VARIABLES)
-    keys = [key for key, _ in _IMAGE_STATISTICS_VARIABLES if key in image_statistics]
-    keys += [key for key in image_statistics if key not in descriptions]
-    if not keys:
-        document.note(
-            "No image statistics of the residual, the model or the restored images "
-            "were recorded."
-        )
-    for key in keys:
-        description = descriptions.get(key, key)
-        statistics = image_statistics[key]
-        model = key == "sky_model"
-        area = beam_areas.get(key)
-        mask_source = statistics.attrs.get("mask_source")
-        n_planes = statistics.sizes.get("frequency", 1) * statistics.sizes.get(
-            "polarization", 1
-        )
-        caption = (
-            f"Every per-plane statistic of the {description} over (l, m), per "
-            "channel and Stokes plane, over the image and inside the mask "
-            f"(_masked; the mask: {mask_source}), from the image statistics of the "
-            "run (time 0)"
-            + (
-                "; the sum of the model is the total cleaned flux (Jy)."
-                if model
-                else "; the flux is the sum over the pixels divided by the pixels a "
-                "beam covers ("
-                + ("the PSF fit" if key == "sky_residual" else "the restoring beam")
-                + ")."
-                if area is not None
-                else "."
-            )
-        )
-        if n_planes <= MAX_STATISTICS_TABLE_PLANES:
-            document.table(
-                _statistics_table(statistics, area, model),
-                caption=caption,
-                float_format="{:.6g}",
-            )
-            continue
-        figure = plot_image_statistics(
-            return_dict,
-            image_variable=key,
-            statistics=_DRAWN_STATISTICS,
-            unit="Jy/pixel" if model else "Jy/beam",
-            beam_area_pixels=area,
-        )
-        if figure is None:
-            document.note(f"The statistics of {key} are all NaN.")
-            continue
-        document.figure(
-            figure,
-            f"statistics_of_the_{key.removeprefix('sky_')}",
-            caption=f"The mask of the statistics: {mask_source}.",
-        )

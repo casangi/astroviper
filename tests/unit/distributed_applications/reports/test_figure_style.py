@@ -204,24 +204,52 @@ def test_east_is_on_the_left_and_north_is_up():
         )
 
 
+@pytest.mark.parametrize("length, is_horizontal", [(1.05, False), (1.6, True)])
+def test_an_axis_of_offsets_has_three_numbers(length, is_horizontal):
+    """At least three round numbers for any field in the smallest panels, with room
+    between them."""
+    rng = np.random.default_rng(5)
+    for span in 10 ** rng.uniform(-1, 3.3, 300):
+        low = -span * rng.uniform(0, 1)
+        ticks = style._offset_ticks(low, low + span, length, is_horizontal)
+        assert 3 <= len(ticks) <= 6, (low, span, ticks)
+        assert low <= ticks[0] and ticks[-1] <= low + span
+        np.testing.assert_allclose(np.diff(ticks), ticks[1] - ticks[0])
+        assert (ticks[1] - ticks[0]) / span * length >= 0.2
+
+
 def test_the_beam_is_drawn_with_its_size_and_position_angle():
     """The ends of the major axis lie from north through east (to the left)."""
     ax, frame, *_ = _image()
     angle = np.radians(30.0)
-    style.draw_beam(ax, [8 * ARCSEC, 2 * ARCSEC, angle], frame)
-    (ellipse,) = ax.patches
-    ends = ellipse.get_patch_transform().transform([(0.0, 1.0), (0.0, -1.0)])
-    major = (ends[0] - ends[1]) / frame.factor / ARCSEC
-    np.testing.assert_allclose(np.hypot(*major), 8.0)
-    np.testing.assert_allclose(major, [8 * np.sin(angle), 8 * np.cos(angle)])
-    # it lies inside of the image
-    box = ellipse.get_patch_transform().transform(
-        [(np.cos(t), np.sin(t)) for t in np.linspace(0, 2 * np.pi, 100)]
-    )
     left, right = ax.get_xlim()
     bottom, top = ax.get_ylim()
-    assert (box[:, 0] < left).all() and (box[:, 0] > right).all()
-    assert (box[:, 1] > bottom).all() and (box[:, 1] < top).all()
+    # The second one is large beside the image: an outline, black with a white core.
+    for size, n_ellipses in ((4.0, 1), (12.0, 2)):
+        assert style.draw_beam(ax, [size * ARCSEC, 2 * ARCSEC, angle], frame, width=3.0)
+        ellipses = list(ax.patches)
+        assert len(ellipses) == n_ellipses
+        opaque = {float(ellipse.get_facecolor()[3]) for ellipse in ellipses}
+        assert opaque == {1.0 if n_ellipses == 1 else 0.0}
+        for ellipse in ellipses:
+            transform = ellipse.get_patch_transform()
+            ends = transform.transform([(0.0, 1.0), (0.0, -1.0)])
+            major = (ends[0] - ends[1]) / frame.factor / ARCSEC
+            np.testing.assert_allclose(np.hypot(*major), size)
+            np.testing.assert_allclose(
+                major, [size * np.sin(angle), size * np.cos(angle)]
+            )
+            # it lies inside of the image
+            box = transform.transform(
+                [(np.cos(t), np.sin(t)) for t in np.linspace(0, 2 * np.pi, 100)]
+            )
+            assert (box[:, 0] < left).all() and (box[:, 0] > right).all()
+            assert (box[:, 1] > bottom).all() and (box[:, 1] < top).all()
+            ellipse.remove()
+    # one that is not seen, and none
+    for beam in ([0.1 * ARCSEC, 0.1 * ARCSEC, 0.0], [np.nan] * 3):
+        assert not style.draw_beam(ax, beam, frame, width=3.0)
+    assert not ax.patches
 
 
 @pytest.mark.parametrize("degrees", [0.0, 30.0, 90.0, 150.0])
@@ -430,6 +458,10 @@ def test_numbers_and_places_in_words():
         "4 arcsec east and 12.5 arcsec south of the centre"
     )
     assert style.place_text(-600 * ARCSEC, 0.0) == "10 arcmin west of the centre"
+    offsets = np.arange(-600, 600) * ARCSEC  # an image with axes in arcmin
+    frame = style.sky_frame(-offsets, offsets)
+    text = style.place_text(0.0, 30 * ARCSEC, frame)
+    assert text == "0.5 arcmin north of the centre"
     # 1000 x 100 pixels drawn 6 inches wide and 1 inch high
     frame = style.sky_frame(-np.arange(1000) * ARCSEC, np.arange(100) * ARCSEC)
     assert style.stretch_text(frame, style.image_aspect(frame, 6.0, 1.0)) == (
@@ -451,6 +483,21 @@ def test_numbers_and_places_in_words():
 )
 def test_round_numbers_of_a_logarithmic_axis(low, high, expected):
     np.testing.assert_allclose(style.round_numbers(low, high), expected)
+
+
+@pytest.mark.parametrize(
+    "limits, labels",
+    [
+        ((0.5, 2e4), ["1", "10", "100", "1000", "10000"]),
+        ((0.5, 2e6), ["1", "100", "10⁴", "10⁶"]),
+        ((5e-6, 20), ["10⁻⁴", "10⁻²", "1"]),
+    ],
+)
+def test_powers_at_a_logarithmic_axis_are_written_alike(limits, labels):
+    _, axes = style.page_figure(2.0)
+    axes[0, 0].set_ylim(*limits)
+    style.logarithmic_axis(axes[0, 0])
+    assert [text.get_text() for text in axes[0, 0].get_yticklabels()] == labels
 
 
 def test_almost_equal_values_on_a_logarithmic_axis():

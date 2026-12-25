@@ -1,0 +1,314 @@
+"""How an imaging run was made, for its report: the grid, the w term and the limit of the
+primary beam that follow from its parameters, and the samples beyond the uv grid."""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+_ARCSEC = 180.0 / np.pi * 3600.0
+# At most so many beam models are named in the summary.
+_MAX_NAMES = 4
+_DECONVOLVER_NAMES = {
+    "hogbom": "Högbom CLEAN (hogbom)",
+    "hogbom_many_threads": "Högbom CLEAN (hogbom_many_threads)",
+}
+_GRIDDER_NAMES = {
+    "anti_alias": "gridding with an anti-aliasing kernel",
+    "w_projection": "w projection",
+    "direct_fourier_transform": "direct Fourier transform, without a grid",
+}
+
+
+# The step labels of the node task timing for a gridder that makes the images
+# itself, its FFTs included: {timing key: label}.
+_IMAGE_STEP_LABELS = {
+    "T_prep_uv_sampling_grid": "image of the uv sampling (PSF)",
+    "T_prep_fft_norm": "normalize (PSF)",
+    "T_degrid": "predict (model->vis)",
+    "T_fft_degrid": "fft (degrid; part of predict)",
+    "T_uv_sampling_grid": "uv-sampling grid (not used)",
+    "T_vis_grid": "image (vis->image)",
+    "T_fft_grid": "normalize (image)",
+}
+# The same for the direct Fourier transform, which has no kernel and no FFT.
+_DFT_STEP_LABELS = {
+    "T_prep_gcf": "gcf kernel (not used by the DFT)",
+    "T_prep_uv_sampling_grid": "DFT of the uv sampling (PSF)",
+    "T_prep_fft_norm": "normalize (PSF)",
+    "T_gcf": "gcf kernel (not used by the DFT)",
+    "T_degrid": "DFT predict (model->vis)",
+    "T_fft_degrid": "fft (degrid; not used by the DFT)",
+    "T_uv_sampling_grid": "uv-sampling grid (not used by the DFT)",
+    "T_vis_grid": "DFT image (vis->image)",
+    "T_fft_grid": "normalize (image)",
+}
+
+
+def grid_of_run(parameters):
+    """What the report needs of the run's imaging transform, from its
+    parameters: ``{"gridder", "kernel", "dft": bool, "cell_size", "n_uv",
+    "support"}`` (the gridder's class; the last three for a gridded run with an
+    image grid), or None without them."""
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.utils.fft_sizing import (
+        padded_grid_size,
+    )
+
+    if parameters is None:
+        return None
+    gridder = GRIDDERS[parameters.get("gridder", "anti_alias")]
+    kernel = gridder.resolve_gridding_kernel_params(
+        parameters.get("gridding_kernel_params")
+    )
+    grid = {"gridder": gridder, "dft": kernel is None, "kernel": kernel}
+    image_params = parameters.get("image_params") or {}
+    if not grid["dft"] and {"image_size", "cell_size"} <= set(image_params):
+        grid["cell_size"] = tuple(
+            float(cell) for cell in np.ravel(image_params["cell_size"])
+        )
+        grid["n_uv"] = tuple(
+            int(n)
+            for n in padded_grid_size(
+                np.ravel(image_params["image_size"]),
+                image_params.get("fft_padding", 1.2),
+            )
+        )
+        grid["support"] = int(kernel["support"])
+    return grid
+
+
+def derived_parameters(parameters, grid):
+    """The image grid, the imaging transform, the w term, the uv grid and the model
+    visibilities of the run, worked out from its parameters."""
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        uv_grid_limit,
+    )
+
+    if parameters is None:
+        return None
+    derived = {}
+    image_params = parameters.get("image_params") or {}
+    if {"image_size", "cell_size"} <= set(image_params):
+        size = [int(n) for n in np.ravel(image_params["image_size"])]
+        cell = np.abs(np.asarray(image_params["cell_size"], dtype=np.float64).ravel())
+        derived["image"] = (
+            f'{size[0]} x {size[1]} pixels of {cell[0] * _ARCSEC:.6g}" x '
+            f"{cell[1] * _ARCSEC:.6g}\", {size[0] * cell[0] * _ARCSEC / 60:.4g}' x "
+            f"{size[1] * cell[1] * _ARCSEC / 60:.4g}'"
+        )
+    if grid["dft"]:
+        derived["imaging transform"] = (
+            "the direct Fourier transform (gridder 'direct_fourier_transform'): "
+            "every sample, no uv grid"
+        )
+        derived["w term"] = "applied (the exact transform)"
+    else:
+        has_beam = grid["gridder"].applies_beam
+        if has_beam:
+            elements = grid["kernel"]["mueller_selection"]
+            transform = "which gives the data " + (
+                "the mean round power beam of the antennas"
+                if elements is None
+                else f"the elements {elements} of the Mueller matrix of their beams"
+            )
+        else:
+            transform = "with the gridding kernel " + ", ".join(
+                f"{key} {value}" for key, value in grid["kernel"].items()
+            )
+        derived["imaging transform"] = f"the {grid['gridder'].name} gridder {transform}"
+        derived["w term"] = (
+            "applied, to the error of the gridding kernel"
+            if grid["gridder"].applies_w_term
+            else "not corrected (the gridder takes no w term)"
+        )
+        if "n_uv" in grid:
+            u_limit, v_limit = uv_grid_limit(
+                grid["cell_size"], grid["n_uv"], grid["support"]
+            )
+            derived["uv grid"] = (
+                f"{grid['n_uv'][0]} x {grid['n_uv'][1]} cells (fft_padding "
+                f"{image_params.get('fft_padding', 1.2)}); the samples within "
+                f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} kilo "
+                "wavelengths are gridded"
+                + (" for the point spread function" if has_beam else "")
+            )
+    if parameters.get("beam_models") is not None:
+        derived["model visibilities"] = (
+            "through the beam models of the antennas, with the w term: the direct sum over "
+            "the pixels of the sky model, or for its faint pixels the degridder "
+            "(visibility_prediction_params)"
+        )
+    return derived
+
+
+def node_task_timing_phases(grid):
+    """The phase layout of the node task timing: the imaging node task's,
+    with the steps of a gridder that makes the images itself named as such."""
+    from astroviper.processing_functions.imaging.utils import IMAGING_TIMING_PHASES
+
+    if grid is None or "sky" not in grid["gridder"].grid_roles:
+        return IMAGING_TIMING_PHASES
+    labels = _DFT_STEP_LABELS if grid["dft"] else _IMAGE_STEP_LABELS
+    return [
+        (
+            title,
+            total_key,
+            [(labels.get(key, label), key) for label, key in steps],
+        )
+        for title, total_key, steps in IMAGING_TIMING_PHASES
+    ]
+
+
+def deconvolver_text(parameters):
+    """The deconvolver in words, as ``"Asp (Coral)"``."""
+    deconvolver = parameters.get("deconvolver", "hogbom")
+    if deconvolver == "asp":
+        controls = parameters.get("cycle_control_params") or {}
+        # Coral takes components with the shape of the residual, too.
+        return "Asp (Coral)" if controls.get("asp_residual_components", True) else "Asp"
+    return _DECONVOLVER_NAMES.get(deconvolver, str(deconvolver))
+
+
+def method_rows(images, parameters, grid):
+    """How the image was made, for the table of
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
+
+    Parameters
+    ----------
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    parameters : dict
+        The arguments of the run.
+    grid : dict
+        Of :func:`grid_of_run`.
+    """
+    applies_w_term = grid["dft"] or grid["gridder"].applies_w_term
+    gridder = parameters.get("gridder", "anti_alias")
+    weights = parameters.get("imaging_weights_params") or {}
+    weighting = str(weights.get("weighting", "natural"))
+    if weighting.startswith("briggs"):
+        weighting = weighting.replace("briggs", "Briggs", 1)
+        if "robust" in weights:
+            weighting = f"{weighting}, robust {weights['robust']:g}"
+    beam_models = parameters.get("beam_models")
+    if beam_models is not None:
+        names = [_model_name(model) for model in beam_models[:_MAX_NAMES]]
+        if len(beam_models) > _MAX_NAMES:
+            names.append(f"{len(beam_models) - _MAX_NAMES} others")
+        beams = (
+            "corrected in the visibilities, with a beam model for each antenna "
+            f"({', '.join(names)})"
+        )
+    else:
+        beams = "one beam for all antennas, not corrected in the visibilities"
+    if images.corrected:
+        beams += "; the restored image is divided by the primary beam"
+    if parameters.get("clean_mask") is not None:
+        mask = f"given: {parameters['clean_mask']}"
+    elif parameters.get("auto_mask_params") is not None:
+        mask = "automatic (auto_mask_params)"
+    else:
+        mask = f"none: where the primary beam is above {images.primary_beam_limit:g}"
+    if applies_w_term:
+        w_term = "corrected"
+    elif beam_models is not None:
+        w_term = "corrected in the visibilities of the model, not in the gridding"
+    else:
+        w_term = "not corrected"
+    return [
+        ("Transform", _GRIDDER_NAMES.get(gridder, str(gridder))),
+        ("w term", w_term),
+        ("Primary beam", beams),
+        ("Weights", weighting),
+        ("Deconvolver", deconvolver_text(parameters)),
+        ("Clean mask", mask),
+    ]
+
+
+def _model_name(model):
+    """The name of a beam model: its store without the folders above it, or what it is."""
+    if not isinstance(model, (str, os.PathLike)):
+        return type(model).__name__
+    parts = str(model).split("/")
+    stores = [number for number, part in enumerate(parts) if ".zarr" in part]
+    return "/".join(parts[stores[0] if stores else -1 :])
+
+
+def primary_beam_limit(parameters):
+    """The level of the primary beam down to which the run images the sky."""
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        complete_cycle_control_params,
+    )
+
+    parameters = parameters or {}
+    controls = complete_cycle_control_params(
+        parameters.get("cycle_control_params") or {},
+        wide_field=parameters.get("beam_models") is not None,
+    )
+    # The imager takes 0.2 for the corrected image if there is no limit.
+    return float(controls.get("primary_beam_limit") or 0.2)
+
+
+def add_uv_grid_coverage(document, return_dict, grid):
+    """The samples beyond the uv grid, which the gridders leave out (the
+    ``uv_grid_*`` columns of the node task timing of a run with a report)."""
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        largest_cell,
+        uv_grid_limit,
+    )
+
+    document.subsection("uv grid")
+    if grid is not None and grid["dft"]:
+        document.text(
+            "The direct Fourier transform images every sample: no uv grid "
+            "leaves samples out."
+        )
+        return
+    frame = return_dict.get("timing_node_tasks")
+    columns = [
+        "uv_grid_samples",
+        "uv_grid_samples_outside",
+        "uv_grid_weight",
+        "uv_grid_weight_outside",
+    ]
+    if frame is None or not set(columns) <= set(frame.columns):
+        document.note(
+            "The samples beyond the uv grid were not counted (the node tasks "
+            "count them for a report)."
+        )
+        return
+    samples, outside, weight, weight_outside = frame[columns].sum().to_numpy(float)
+    limit = ""
+    if grid is not None and "n_uv" in grid:
+        u_limit, v_limit = uv_grid_limit(
+            grid["cell_size"], grid["n_uv"], grid["support"]
+        )
+        limit = (
+            f" (|u| < {u_limit / 1e3:.6g}, |v| < {v_limit / 1e3:.6g} kilo "
+            "wavelengths at this cell)"
+        )
+    if not outside:
+        document.text(
+            f"Every one of the {int(samples):,} samples lies on the uv grid{limit}."
+        )
+        return
+    text = (
+        f"{int(outside):,} of {int(samples):,} samples ({outside / samples:.3%}), "
+        f"{weight_outside / weight:.3%} of the imaging weight, lie beyond the uv "
+        f"grid{limit} and were left out of the image and the point spread "
+        "function: the beam is broader than the data's."
+    )
+    uv_max = (
+        frame["uv_grid_uv_max"].max() if "uv_grid_uv_max" in frame.columns else None
+    )
+    if uv_max and grid is not None and "n_uv" in grid:
+        # The cell at which the farthest sample is gridded (same grid size).
+        keep = largest_cell(uv_max, grid["n_uv"], grid["support"])
+        text += (
+            f" The samples reach {uv_max / 1e3:.6g} kilo wavelengths: a cell of at "
+            f'most {keep * _ARCSEC:.4g}" keeps them all.'
+        )
+    document.note(text)

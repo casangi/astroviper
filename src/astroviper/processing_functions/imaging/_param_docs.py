@@ -957,10 +957,10 @@ _REPORT_DOC = (
     "``<name>_report_files/figures``. The report is made after\n"
     "the output is written: a failure while making it is logged and leaves\n"
     "the results intact. The reports of ``image_cube_single_field``,\n"
-    "``image_cube_mosaic`` and ``simulate_processing_set`` start with the\n"
-    "parameters of the call and the kernels that ran: for them a ``kernels``\n"
-    'selection without a ``"trace"`` is traced into\n'
-    "``<name>_report_files/kernels_trace`` (the results do not change)."
+    "``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters\n"
+    "of the call and the kernels that ran: for them a ``kernels`` selection\n"
+    'without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``\n'
+    "(the results do not change)."
 )
 
 IMAGING_PARAM_DOCS = {

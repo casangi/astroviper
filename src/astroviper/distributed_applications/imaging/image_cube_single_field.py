@@ -1126,10 +1126,10 @@ def image_cube_single_field(
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. The reports of ``image_cube_single_field``,
-        ``image_cube_mosaic`` and ``simulate_processing_set`` start with the
-        parameters of the call and the kernels that ran: for them a ``kernels``
-        selection without a ``"trace"`` is traced into
-        ``<name>_report_files/kernels_trace`` (the results do not change).
+        ``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters
+        of the call and the kernels that ran: for them a ``kernels`` selection
+        without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``
+        (the results do not change).
         The report of a finished run can also be made later, from the dict
         it returns, with
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
@@ -1580,23 +1580,20 @@ def image_cube_single_field(
     -----
     The report (made by :func:`make_report`, see
     :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`)
-    starts with the parameters of the call and the kernels that ran; its
-    results section: cross sections of the point spread function (Stokes I,
-    centre channel) with the fitted Gaussian and the pixels across its beam;
-    the samples beyond the uv grid, which the gridders leave out (a run with
-    a report counts them in its node task timing, ``uv_grid_*``; every run
-    logs a warning about them); with a ``restoring_beam``, that beam, the
-    axes of the PSF fit of every channel against it and the channels whose
-    residual was left unconvolved and unscaled; the maximum over frequency
-    (``moments``) of the residual, the model and the primary beam corrected
-    restored image per Stokes plane; the brightest sources with zooms; every
-    per-plane statistic of the residual, the model and the restored images,
-    and per channel the cycle control stop codes, the occurrences of the
-    model update stop codes, the iterations, the imaging cycles, the peak
-    residual at the start of the first model update and at the end, the
-    final residual entropy and the residual RMS; every imaging cycle; and
-    the first residual (the dirty image) against the final one. With a
-    report and a kept
+    starts with the results. The sections are: a summary (a picture and a table of what
+    was imaged, how, with which result and with how much work); with
+    ``report_known_sky_image``, the comparison with this sky; the images and the
+    brightest sources; the quality of the images (the noise, the point spread function,
+    the beams, the coverage of the uv plane, the statistics); the convergence of the
+    deconvolution; how the image was made (the parameters, the kernels, the input); and
+    the time and the resources of the run. Give ``image_data_variables_keep`` the
+    residual, the model, the primary beam and the point spread function for a complete
+    report: what was not kept is left out with a note.
+
+    A run with a report also counts the samples beyond the uv grid, which the gridders
+    leave out (in its node task timing, ``uv_grid_*``; every run logs a warning about
+    them), and works out the entropy of the final residual and the noise that the
+    weights give. With a report and a kept
     ``point_spread_function``, or a report and a ``restoring_beam``,
     ``beam_fit_params_point_spread_function`` is kept too. With
     ``restore=True``, ``beam_fit_params_sky_restored`` is kept: the beams the
@@ -2504,8 +2501,8 @@ def make_report(
         ``report`` writes it, or ``"notebook"``, displayed in the calling
         Jupyter notebook.
     thread_info : dict, optional
-        Thread information for the maximum over frequency, which the report
-        makes with
+        Thread information for the largest and the smallest value over the channels,
+        which the report of a cube with more than 4 channels makes with
         :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
         as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
         it. ``None`` (default): ``moments`` queries the cluster. The run
@@ -2522,9 +2519,9 @@ def make_report(
     str or None
         The path of the report written, ``<name>_report.html`` or
         ``<name>_report.pdf`` next to the image store (``cube.img.zarr``
-        gives ``cube_report.html``), replacing a report there; the maps it
-        makes are kept in ``<name>_report_files``. ``None`` for
-        ``"notebook"``.
+        gives ``cube_report.html``), replacing a report there; its figures as
+        files, and the maps that it makes, are in ``<name>_report_files``.
+        ``None`` for ``"notebook"``.
 
     Raises
     ------
@@ -2553,13 +2550,12 @@ def make_report(
       columns of ``timing_node_tasks`` are counted only for a report);
     - the entropy of the final residual, and the noise calculated from the
       weights;
-    - what reads ``beam_fit_params_point_spread_function`` (the cross
-      sections of the point spread function, the clean beams, the PSF beams
-      against the restoring beam and the fluxes of the residual in Jy): a
-      run keeps it for a report with ``point_spread_function`` or a restore
-      to a ``restoring_beam``, otherwise only when
-      ``image_data_variables_keep`` names it or ``find_continuum_first_round``
-      is set;
+    - what reads ``beam_fit_params_point_spread_function`` (the point spread
+      function with its beam, the beams of the channels and, without a restored
+      image, the brightest sources): a run keeps it for a report with
+      ``point_spread_function`` or a restore to a ``restoring_beam``, otherwise
+      only when ``image_data_variables_keep`` names it or
+      ``find_continuum_first_round`` is set;
     - the kernel trace of a ``kernels`` selection without a ``"trace"``: the
       kernels section then shows the selection, not what ran.
 

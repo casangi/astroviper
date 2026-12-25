@@ -542,17 +542,36 @@ def known_sky_error_statistics(comparison_xds):
         model, ``LARGEST_MODEL_ERROR`` and ``RMS_MODEL_ERROR``, as parts of the peak. All
         are taken over the compared pixels.
     """
-    compared = comparison_xds["COMPARED"]
-    numbers = {}
-    for name, key in (("KNOWN_SKY", "PEAK_KNOWN_SKY"), ("RESTORED", "PEAK_RESTORED")):
-        planes = linear_polarization(comparison_xds[name].where(compared))
-        numbers[key] = np.abs(planes).max(("l", "m"))
+    stokes = [str(label) for label in comparison_xds["polarization"].values]
+
+    def planes(name):
+        """One plane after the other: copies of all of them would take several times the
+        memory of the comparison."""
+        images = comparison_xds[name]
+        for label in stokes:
+            yield images.sel(polarization=[label]).where(comparison_xds["COMPARED"])
+        if {"Q", "U"} <= set(stokes):
+            vectors = images.sel(polarization=["Q", "U"])
+            length = linear_polarization(vectors).isel(polarization=[-1])
+            yield length.where(comparison_xds["COMPARED"])
+
+    def of_each_plane(name, number):
+        return xr.concat([number(plane) for plane in planes(name)], "polarization")
+
+    def largest(plane):
+        return np.abs(plane).max(("l", "m"))
+
+    def rms(plane):
+        return np.sqrt((plane.astype(np.float64) ** 2).mean(("l", "m")))
+
+    numbers = {
+        "PEAK_KNOWN_SKY": of_each_plane("KNOWN_SKY", largest),
+        "PEAK_RESTORED": of_each_plane("RESTORED", largest),
+    }
     for name in ("ERROR", "MODEL_ERROR"):
         if name in comparison_xds:
-            planes = linear_polarization(comparison_xds[name])
-            numbers[f"LARGEST_{name}"] = np.abs(planes).max(("l", "m"))
-            squares = planes.astype(np.float64) ** 2
-            numbers[f"RMS_{name}"] = np.sqrt(squares.mean(("l", "m")))
+            numbers[f"LARGEST_{name}"] = of_each_plane(name, largest)
+            numbers[f"RMS_{name}"] = of_each_plane(name, rms)
     return xr.Dataset(numbers)
 
 

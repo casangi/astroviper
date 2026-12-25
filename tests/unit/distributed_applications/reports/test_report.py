@@ -217,6 +217,33 @@ def test_wide_tables_of_a_pdf_keep_all_their_cells():
     assert {f"{1.5 * i:.4g}" for i in range(9)} <= set(words)
 
 
+def test_long_lines_of_a_pdf_stay_on_the_page(tmp_path, monkeypatch):
+    """The letters get smaller, but never too small to read: then a line is broken."""
+    from matplotlib.backends.backend_pdf import PdfPages
+    from matplotlib.textpath import text_to_path
+
+    pages = []
+    monkeypatch.setattr(
+        PdfPages, "savefig", lambda _, page, **options: pages.append(page)
+    )
+    lines = ["short  line", "a line of 140 letters ".ljust(140, "x"), "words " * 60]
+    with Report("PDF", "pdf", str(tmp_path / "run_report.pdf")) as document:
+        for line in lines:
+            document.preformatted(line)
+    (page,) = pages
+    _, *texts = page.texts  # without the title
+    for text in texts:
+        width, _, _ = text_to_path.get_text_width_height_descent(
+            text.get_text(), text.get_fontproperties(), ismath=False
+        )
+        left = text.get_position()[0] * page.get_figwidth()
+        assert left + width / 72 < page.get_figwidth() - 0.5
+    assert [text.get_text() for text in texts[:2]] == lines[:2]
+    assert " ".join(text.get_text() for text in texts[2:]).split() == ["words"] * 60
+    sizes = [text.get_fontsize() for text in texts]
+    assert sizes[0] == 7 > sizes[1] > sizes[2] >= 5.5
+
+
 def test_unfinished_pdf_is_removed(tmp_path):
     path = tmp_path / "run_report.pdf"
     with pytest.raises(RuntimeError), Report("PDF", "pdf", str(path)) as document:
@@ -476,8 +503,9 @@ def test_performance_measures_table_keeps_the_finite_rows():
 
 
 def test_parameters_section_parts_the_call_from_the_defaults():
-    """The parameters the call set, those at their defaults and the derived
-    values, each value a short text (arrays and data sets summarised)."""
+    """The parameters the call set, the derived values and those at their defaults, each
+    value a short text (arrays and data sets summarised). A dict has a row for each key,
+    one with many keys and few values a row for each value."""
     import astropy.units as u
     import xarray as xr
 
@@ -489,24 +517,32 @@ def test_parameters_section_parts_the_call_from_the_defaults():
     document = RecordedReport()
     add_parameters_section(
         document,
-        {"a": np.arange(100.0), "b": 2, "c": {"threshold": [1e-3, 1.0]}, "d": "x"},
+        {
+            "a": np.arange(100.0),
+            "b": 2,
+            "c": {"threshold": [1e-3, 1.0], "gain": 0.1},
+            "d": "x",
+            "models": {f"ea{number:02d}": number % 2 for number in range(1, 17)},
+        },
         defaults={"b": 2, "c": None, "d": "x", "kernels": None},
         derived={"cell (arcsec)": 0.25},
     )
     tables = [args[0] for args in document.arguments("table")]
-    assert [table.index.name for table in tables] == [
-        "parameter",
-        "parameter (default)",
-        "derived from the parameters",
-        "c",  # a dict the call set, key by key
+    given, derived, at_default = tables
+    even = ", ".join(f"ea{number:02d}" for number in range(2, 17, 2))
+    odd = ", ".join(f"ea{number:02d}" for number in range(1, 17, 2))
+    assert list(given.index.names) == ["parameter", "key"]
+    assert given.reset_index().to_numpy().tolist() == [
+        ["a", "", "array (100,) float64, 0 to 99"],
+        ["c", "threshold", "[0.001, 1]"],
+        ["", "gain", "0.1"],
+        ["models", "0", even],
+        ["", "1", odd],
     ]
-    assert tables[3].loc["threshold", "value"] == "[0.001, 1]"
-    assert list(tables[0].index) == ["a", "c"]
-    assert tables[0].loc["a", "value"] == "array (100,) float64, 0 to 99"
-    assert tables[0].loc["c", "value"] == "{threshold: [0.001, 1]}"
-    assert list(tables[1].index) == ["b", "d"]
-    assert tables[1].loc["d", "value"] == "'x'"
-    assert tables[2].loc["cell (arcsec)", "value"] == "0.25"
+    assert derived.index.name == "derived from the parameters"
+    assert derived.loc["cell (arcsec)", "value"] == "0.25"
+    assert at_default.index.name == "parameter (default)"
+    assert at_default["value"].to_dict() == {"b": "2", "d": "'x'"}
     dataset = xr.Dataset(coords={"antenna_name": np.arange(148)})
     assert parameter_text(dataset) == "Dataset (antenna_name: 148)"
     assert parameter_text(list(range(20))) == "20 items [0, 1, 2, ..., 19]"

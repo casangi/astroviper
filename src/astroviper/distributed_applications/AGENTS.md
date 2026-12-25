@@ -61,12 +61,18 @@ There are two levels: the tasks of the graph, and the threads of one task.
   processing section), `figure_style.py` (the size, texts, colors, units and axes
   of the figures), `report_plots.py` (images, spectra, convergence),
   `resource_plots.py` (tasks and resources) and `plotting.py`.
-  The results section of an application is in `<application>_report.py`, for
-  `imaging/` in `reports_generation/`. There, `known_sky_report.py` and
-  `convergence_report.py` have sections that the imaging applications share. A
-  section takes the images as a dataset
-  with the names and dimensions of a cube's image store, and does not know the
-  application.
+  The report of an application is in `<application>_report.py`, for
+  `imaging/` in `reports_generation/`.
+- The imaging applications share the sections of their reports. They do not know the
+  application: they take the images as a dataset with the names and dimensions of a
+  cube's image store (`frequency` or `taylor_term`), and the return dict.
+  `run_report.py` (`RunReport`) puts the sections in their order. The sections are in
+  `imaging_report.py` (summary, images, sources, quality), `known_sky_report.py`,
+  `convergence_report.py`, `method_report.py` and `input_report.py`; `run_images.py`
+  reads the images. The file of an application opens its files, and adds only what no
+  other application has.
+- The results come first and the technique last. Leave out what a run did not record,
+  with a note.
 - The comparison of an image with the sky that was simulated is a section too
   (`add_known_sky_comparison`): `make_report(return_dict, known_sky_image=...)`
   adds it to the report of a finished run. Its numbers come from

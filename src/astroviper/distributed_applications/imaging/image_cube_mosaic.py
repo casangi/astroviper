@@ -901,10 +901,10 @@ def image_cube_mosaic(
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. The reports of ``image_cube_single_field``,
-        ``image_cube_mosaic`` and ``simulate_processing_set`` start with the
-        parameters of the call and the kernels that ran: for them a ``kernels``
-        selection without a ``"trace"`` is traced into
-        ``<name>_report_files/kernels_trace`` (the results do not change).
+        ``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters
+        of the call and the kernels that ran: for them a ``kernels`` selection
+        without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``
+        (the results do not change).
         The report of a finished run can also be made later, from the dict
         it returns, with
         :func:`~astroviper.distributed_applications.imaging.image_cube_mosaic.make_report`
@@ -1354,8 +1354,8 @@ def make_report(
         ``report`` writes it, or ``"notebook"``, displayed in the calling
         Jupyter notebook.
     thread_info : dict, optional
-        Thread information for the maximum over frequency, which the report
-        makes with
+        Thread information for the largest and the smallest value over the channels,
+        which the report of a cube with more than 4 channels makes with
         :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
         as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
         it. ``None`` (default): ``moments`` queries the cluster. The run

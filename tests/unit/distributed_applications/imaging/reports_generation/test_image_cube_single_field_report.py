@@ -2,6 +2,7 @@
 small simulated processing set."""
 
 import os
+import re
 
 import numpy as np
 import pytest
@@ -15,7 +16,7 @@ from astroviper.processing_functions.imaging.utils import imaging_dict_to_datafr
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
-from tests.utils.reports import RecordedReport
+from tests.utils.reports import RecordedReport, html_tables
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
@@ -38,7 +39,7 @@ CYCLE_CONTROL_PARAMS = {
 @pytest.fixture(scope="module")
 def processing_set(tmp_path_factory):
     """1 Jy unpolarised point source at the phase centre, 8 VLA antennas,
-    2 channels, linear feeds (a FITS Stokes axis holds I and Q, not I and V)."""
+    6 channels, linear feeds (a FITS Stokes axis holds I and Q, not I and V)."""
     work_dir = tmp_path_factory.mktemp("report")
     result = distributed_applications.simulation.simulate_processing_set(
         ps_store=str(work_dir / "point.ps.zarr"),
@@ -55,7 +56,7 @@ def processing_set(tmp_path_factory):
         frequency_params={
             "freq_start": 3e9,
             "freq_delta": 0.4e9,
-            "n_channels": 2,
+            "n_channels": 6,
             "channel_width": 1e7,
         },
         polarization=["XX", "YY"],
@@ -71,7 +72,7 @@ def processing_set(tmp_path_factory):
     return result["ps_store"]
 
 
-def _image(processing_set, image_store, **kwargs):
+def _image(processing_set, image_store, n_channels=2, **kwargs):
     ps_xdt = open_processing_set(processing_set)
     arguments = {
         "ps_store": processing_set,
@@ -80,7 +81,7 @@ def _image(processing_set, image_store, **kwargs):
             "image_size": [64, 64],
             "cell_size": np.array([-8.0, 8.0]) * ARCSEC,
             "phase_direction": PC,
-            "frequency_coords": ps_xdt.xr_ps.get_freq_axis().values,
+            "frequency_coords": ps_xdt.xr_ps.get_freq_axis().values[:n_channels],
             "polarization_coords": ["I", "Q"],
             "time_coords": [0],
             "fft_padding": 1.2,
@@ -135,8 +136,6 @@ def _write_known_sky(path, n_pixels, flux):
 def _peaks(path):
     """The peaks of Stokes I in the first table of the comparison: the true sky with the
     beam and the restored image, in Jy/beam."""
-    from tests.utils.reports import html_tables
-
     table = next(
         table
         for table in html_tables(path)
@@ -152,8 +151,8 @@ def test_html_report_of_a_monitored_single_task_run(
     processing_set, tmp_path, report_figures
 ):
     """One map task: the monitor's series reach the timing frame without a
-    reduce node; the report has every section, the moment maps are kept and
-    the residual statistics hold the final entropy."""
+    reduce node; the report has every section, the results first, and the residual
+    statistics hold the final entropy and the noise of the weights."""
     pytest.importorskip("psutil")
     image_store = str(tmp_path / "cube.img.zarr")
     result = _image(
@@ -165,61 +164,71 @@ def test_html_report_of_a_monitored_single_task_run(
     )
     assert result["report"] == str(tmp_path / "cube_report.html")
     text = _text(result["report"])
-    for heading in (
-        "Run",
+    headings = re.findall(r"<h[23]>(.*?)</h[23]>", text)
+    assert headings == [
+        "Summary",
+        "Images",
+        "The brightest sources",
+        "Quality of the images",
+        "Noise",
+        "Point spread function",
+        "Beams",
+        "uv grid",
+        "Statistics of the images",
+        "Convergence",
+        "Clean mask",
+        "How it was run",
         "Parameters",
         "Kernels",
+        "Input",
         "Processing",
         "Performance",
         "Timing",
         "Task stream",
         "Task times",
         "Resources",
-        "Results",
-        "Point spread function",
-        "uv grid",
-        "Restoring beam",
-        "Maximum over frequency",
-        "Sources",
-        "Image statistics",
-        "Deconvolution",
+        "Output image dataset",
         "This report",
-    ):
-        assert f">{heading}</h" in text, heading
+    ]
     assert "kernels=None: every kernel call ran the reference" in text
-    assert "<th>cycle_control_params</th>" in text  # set by the call
+    assert "<th>cycle_control_params</th><th>max_iter</th>" in text
     assert "the anti_alias gridder with the gridding kernel" in text
     assert "w term</th>" in text and "not corrected" in text
-    assert "The beam spans" in text and "pixels" in text
+    assert "The fitted beam is" in text and "pixels wide" in text
     assert "samples lies on the uv grid" in text or "lie beyond the uv grid" in text
-    assert "The brightest local maxima (at most 8) of the restored image" in text
-    assert "The deconvolution of each plane." in text
     assert "The first residual, which is the dirty image" in text
     assert "of the record refer to the axis m" not in text  # no beam models
     assert "Making this report took" in text
     # the return dict and the stores
-    for heading in ("Input", "Output image dataset"):
-        assert f">{heading}</h" in text, heading
-    assert "ps_xdt.xr_ps.summary()" in text and "The data groups of the MSv4s" in text
+    assert "ps_xdt.xr_ps.summary()" in text and "The data groups (the run" in text
     assert "The centre field" in text and "from it" in text
-    assert "<th>image_params</th>" in text  # the dict as passed, key by key
     assert "The node task timing frame" in text
-    assert "The clean beam (the PSF fit" in text
-    assert "The deconvolution record (return_dict" in text
+    assert "The beam: the Gaussian fitted to the point spread function" in text
+    assert "The record of every plane (return_dict" in text
     assert "as print_imaging_dict prints it" in text
-    assert "Every per-plane statistic of the model" in text
+    assert "All statistics of the model" in text and "sensitivity" in text
     assert "The data groups of the image dataset" in text
     assert "coordinate_system_info" in text and "SKY_RESIDUAL" in text
     assert "XRADIO schema" in text and "Schema version" in text
     assert "parallelism p" in text and "compute resources" in text
     assert "grouped by phase" in text and "(outside the phases)" in text
     assert "PREPARATION (once per chunk)" in text
-    assert "No restoring beam: every plane was restored with the PSF fit" in text
+    assert "Each channel was restored with the Gaussian that was fitted" in text
     # One task has no distribution of its time; the counters of the I/O exist on Linux
     # only. What belongs to a channel is a table for two channels.
     frame = result["timing_node_tasks"]
     io = "read_chars" in frame and bool(frame["read_chars"].notna().any())
     assert list(report_figures) == [
+        "summary",
+        "images_channel_0",
+        "images_channel_1",
+        "primary_beam",
+        "sources_from_1",
+        "residual_against_noise",
+        "point_spread_function",
+        "uv_coverage",
+        "imaging_cycles_channel_0",
+        "imaging_cycles_channel_1",
         "task_stream",
         "task_steps",
         *(
@@ -227,20 +236,24 @@ def test_html_report_of_a_monitored_single_task_run(
             for name in ("all_tasks", "worker_slots", "single_tasks")
             for quantity in ("cpu", "memory", "io")[: 2 + io]
         ),
-        "point_spread_function",
-        "maximum_of_the_residual",
-        "maximum_of_the_model",
-        "maximum_of_the_restored_primary_beam_corrected",
-        "sources_from_1",
-        "imaging_cycles",
     ]
     assert text.count("data:image/png;base64,") == len(report_figures)
-    files = tmp_path / "cube_report_files"
+    figures = tmp_path / "cube_report_files" / "figures"
     for number, name in enumerate(report_figures, 1):
         for ending in ("png", "pdf"):
-            assert (files / f"figures/{number:02d}_{name}.{ending}").exists()
-    for key in ("sky_residual", "sky_model", "sky_restored_primary_beam_corrected"):
-        assert (files / f"moment_maximum_{key}.img.zarr").exists(), key
+            assert (figures / f"{number:02d}_{name}.{ending}").exists()
+
+    # The summary tells in words what was done.
+    (summary, *_) = html_tables(result["report"])
+    summary = dict(zip(summary["quantity"], summary["value"], strict=True))
+    record = imaging_dict_to_dataframe(result["deconvolution"])
+    total = int(record["iter_total"].sum())
+    assert summary["Telescope"] == f"VLA, {N_ANTENNA} antennas"
+    assert summary["Planes of the image"] == "2 channels at 3 and 3.4 GHz; Stokes I, Q"
+    assert summary["Deconvolver"] == "Högbom CLEAN (hogbom)"
+    assert summary["Clean mask"] == "none: where the primary beam is above 0.2"
+    assert summary["Imaging cycles"] == "3 in each of the 2 channels, 6 in all"
+    assert summary["Iterations"].endswith(f"; together {total}")
 
     assert "cpu_percent" in result["timing_node_tasks"]
     assert len(result["timing_node_tasks"]) == 1
@@ -253,24 +266,67 @@ def test_html_report_of_a_monitored_single_task_run(
     # I and Q are half of the sum and of the difference of XX and YY.
     (ms_xdt,) = open_processing_set(processing_set).values()
     weight = ms_xdt["WEIGHT"].sum(("time", "baseline_id"), dtype=np.float64)
-    noise = 0.5 * np.sqrt((1.0 / weight).sum("polarization")).values
+    noise = 0.5 * np.sqrt((1.0 / weight).sum("polarization")).values[:2]
     np.testing.assert_allclose(
         residual["sensitivity"].values[0], np.stack([noise, noise], axis=1), rtol=1e-6
     )
     # the report keeps the beam fit with the point spread function
     assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in xr.open_zarr(image_store)
-    record = imaging_dict_to_dataframe(result["deconvolution"])
     for codes, n_cycles in zip(
         record["model_update_stop_code"], record["n_cycles"], strict=True
     ):
         assert len(codes) == n_cycles  # one code per model update
-    # the moment map of the residual is the maximum over the channels
-    maximum = xr.open_zarr(files / "moment_maximum_sky_residual.img.zarr")
-    np.testing.assert_allclose(
-        maximum["SKY_MOMENT_MAXIMUM"].values[:, 0],
-        xr.open_zarr(image_store)["SKY_RESIDUAL"].max(dim="frequency").values,
-        rtol=1e-6,
+
+
+def test_report_of_a_cube_of_many_channels(processing_set, tmp_path, report_figures):
+    """More channels than pictures: the channel with the most flux, the values that are
+    farthest from 0 over the channels, and curves against the frequency. The model is not
+    kept, and the maps of the extremes stay beside the report."""
+    image_store = str(tmp_path / "cube.img.zarr")
+    result = _image(
+        processing_set,
+        image_store,
+        n_channels=6,
+        image_data_variables_keep=["sky_residual", "primary_beam"],
+        restoring_beam=[250 * ARCSEC, 250 * ARCSEC, 0.0],
+        report="html",
     )
+    names = list(report_figures)
+    assert names[: names.index("task_stream")] == [
+        "summary",
+        "images_channel_0",
+        "largest_value_over_the_channels",
+        "primary_beam",
+        "sources_from_1",
+        "spectra_of_the_sources",
+        "residual_against_noise",
+        "beams_of_the_channels",
+        "uv_coverage",
+        "statistics_of_the_residual",
+        "statistics_of_the_restored",
+        "statistics_of_the_restored_primary_beam_corrected",
+        "deconvolution_of_the_channels",
+        "imaging_cycles",
+    ]
+    assert "The run did not keep the model (sky_model)." in _text(result["report"])
+    assert "in 6 channels, with its sign" in " ".join(
+        report_figures["largest_value_over_the_channels"][1].split()
+    )
+    stored = xr.open_zarr(image_store).isel(time=0)
+    for name in ("SKY_RESIDUAL", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"):
+        maps = xr.open_zarr(
+            tmp_path / f"cube_report_files/extremes_of_{name.lower()}.img.zarr"
+        )
+        np.testing.assert_allclose(
+            maps["SKY_MOMENT_MAXIMUM"].values[0, 0],
+            stored[name].max("frequency").values,
+            rtol=1e-6,
+        )
+        np.testing.assert_allclose(
+            maps["SKY_MOMENT_MINIMUM"].values[0, 0],
+            stored[name].min("frequency").values,
+            rtol=1e-6,
+        )
 
 
 def test_no_report(processing_set, tmp_path):
@@ -299,7 +355,7 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
         report_known_sky_image=_write_known_sky(tmp_path / "sky.img.zarr", 64, 1.0),
     )
     assert result["report"] is None
-    assert len(shown) == 1 and "Deconvolution" in shown[0].data
+    assert len(shown) == 1 and "Convergence</h2>" in shown[0].data
     assert "Comparison with the true sky</h2>" in shown[0].data
 
     def failing(*args, **kwargs):
@@ -314,10 +370,9 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
         make_report(result)
 
 
-def test_pdf_report_of_fits_output(processing_set, tmp_path):
-    """FITS output: the comparison with the known sky and the moment maps read the
-    FITS files of the run, and the report lists the files with their main header
-    keys."""
+def test_pdf_report_of_fits_output(processing_set, tmp_path, report_figures):
+    """FITS output: the images of the run and the comparison with the known sky read the
+    FITS files of the run."""
     result = _image(
         processing_set,
         str(tmp_path / "cube.img.fits"),
@@ -329,10 +384,9 @@ def test_pdf_report_of_fits_output(processing_set, tmp_path):
     assert result["report"] == str(tmp_path / "cube_report.pdf")
     with open(result["report"], "rb") as file:
         assert file.read(4) == b"%PDF"
-    files = tmp_path / "cube_report_files"
-    for key in ("sky_residual", "sky_model", "sky_restored_primary_beam_corrected"):
-        assert (files / f"moment_maximum_{key}.img.zarr").exists(), key
-    assert (files / "figures" / "01_true_sky_comparison.pdf").exists()
+    figures = tmp_path / "cube_report_files" / "figures"
+    for name in ("01_summary", "02_true_sky_comparison"):
+        assert (figures / f"{name}.pdf").exists()
 
 
 def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
@@ -363,8 +417,8 @@ def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
     )
     psf_major = stored["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, :, 0, 0]
     assert psf_major[0] > restoring_beam[0] > psf_major[1]
-    text = html.unescape(_text(result["report"]))
-    assert 'Every plane was restored to the beam 250" x 250"' in text
+    text = html.unescape(_text(result["report"])).replace("\N{NO-BREAK SPACE}", " ")
+    assert "the beam that was given to the run: 250 arcsec, round." in text
     assert text.count("<td>not contained</td>") == 1
     assert f">{psf_major[0] / restoring_beam[0]:.10g}</td>" in text
 
@@ -406,13 +460,14 @@ def test_report_after_the_run(processing_set, tmp_path):
     assert "The parameters the call set." in text
     assert "The samples beyond the uv grid were not counted" in text
     assert "The point spread function was not kept" in text
-    assert "No restoring beam: beam_fit_params_sky_restored was not written" in text
-    assert "No model: sky_model was not written." in text
-    assert "it needs restore=True and restoration_output=" in text
+    assert "No restoring beam was written: that needs restore=True" in text
+    assert "restored image (that needs restore=True) and the model (sky_model)" in text
+    assert "The primary beam was not kept (primary_beam)." in text
+    assert "The noise that the weights give was not recorded" in text
     # the stop test of the dirty image is recorded; the entropy only with a report
-    assert "The deconvolution of each plane." in text
-    assert "The final residual entropy is not a number for every plane" in text
-    assert "Every per-plane statistic of the residual" in text
+    assert "why it ended" in text
+    assert "The entropy of the final residual is not a number for every plane" in text
+    assert "All statistics of the residual" in text
 
 
 def test_unknown_report_format_is_refused(processing_set, tmp_path):
@@ -475,36 +530,34 @@ def _beam_store(tmp_path, output_image_format, psf_beams, restoring_beam):
     return store, keep
 
 
-def _restoring_beam_section(
-    tmp_path,
-    store,
-    output_image_format,
-    available,
-    restoring_beam,
-    planes_without_fit=None,
-):
+def _beams_section(tmp_path, img_xds, restoring_beam):
+    """The text of the section on the beams of some images."""
     import html
 
-    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
-        _add_restoring_beam,
+    from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
+        add_beams,
+    )
+    from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+        RunImages,
     )
     from astroviper.distributed_applications.reports.report import Report
 
     path = str(tmp_path / "section.html")
-    with Report("restoring beam", "html", path) as document:
-        _add_restoring_beam(
-            document,
-            store,
-            output_image_format,
-            available,
-            restoring_beam,
-            planes_without_fit,
-        )
-    return html.unescape(_text(path))
+    with Report("beams", "html", path) as document:
+        add_beams(document, RunImages(img_xds, primary_beam_limit=0.2), restoring_beam)
+    return html.unescape(_text(path)).replace("\N{NO-BREAK SPACE}", " ")
+
+
+def _open(store, output_image_format, available, planes_without_fit=None):
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        _open_images,
+    )
+
+    return _open_images(store, output_image_format, available, planes_without_fit)
 
 
 @pytest.mark.parametrize("output_image_format", ["zarr", "fits"])
-def test_restoring_beam_section(tmp_path, output_image_format):
+def test_beams_section(tmp_path, output_image_format):
     """The restoring beam, the ratios of its axes to those of the PSF fits, and
     the channels whose residual was left uncorrected: one without a fit, and
     one whose 2" x 1" beam the 1.5" circle does not contain (it would have to
@@ -515,11 +568,11 @@ def test_restoring_beam_section(tmp_path, output_image_format):
     psf_beams[:, :2] *= ARCSEC
     target = [1.5 * ARCSEC, 1.5 * ARCSEC, 0.0]
     store, keep = _beam_store(tmp_path, output_image_format, psf_beams, target)
-    text = _restoring_beam_section(
-        tmp_path, store, output_image_format, set(keep), target
+    text = _beams_section(
+        tmp_path, _open(store, output_image_format, set(keep)), target
     )
-    assert ">Restoring beam</h3>" in text
-    assert 'restored to the beam 1.5" x 1.5", position angle 0.0 deg' in text
+    assert ">Beams</h3>" in text
+    assert "with the beam that was given to the run: 1.5 arcsec, round." in text
     assert "0.7500 to 1.2500 times the major axes" in text
     assert "1.3636 to 1.5000 times the minor axes" in text
     assert text.count("data:image/png;base64,") == 1
@@ -532,67 +585,55 @@ def test_restoring_beam_section(tmp_path, output_image_format):
     assert f">{major / (1.5 * ARCSEC):.10g}</td>" in text
 
 
-def test_restoring_beam_section_without_uncorrected_channels(tmp_path):
+def test_beams_section_without_uncorrected_channels(tmp_path):
     psf_beams = np.array([[1.2, 1.0, 0.3], [1.4, 1.1, 1.0]])
     psf_beams[:, :2] *= ARCSEC
     target = [2 * ARCSEC, 2 * ARCSEC, 0]
-    store, keep = _beam_store(tmp_path, "zarr", psf_beams, target)
-    text = _restoring_beam_section(tmp_path, store, "zarr", set(keep), target)
-    assert "The restoring beam contains the PSF beam of every channel." in text
-    assert "<table" not in text
-    # without the PSF fits only the restoring beam is shown
-    available = set(keep) - {"beam_fit_params_point_spread_function"}
-    text = _restoring_beam_section(tmp_path, store, "zarr", available, target)
-    assert 'restored to the beam 2" x 2"' in text
-    assert "The beam fit of the point spread function was not kept" in text
-
-
-def test_restoring_beam_section_without_a_restoring_beam(tmp_path):
-    """Without a restoring beam the restored beams are the PSF fits, the null
-    fit of a flagged channel among them: no restoring beam, nothing drawn."""
-    psf_beams = np.array([[1.2, 1.0, 0.3], [0.0, 0.0, 0.0], [1.4, 1.1, 1.0]])
-    psf_beams[:, :2] *= ARCSEC
-    psf = np.repeat(psf_beams[None, :, None], 2, axis=2)
-    store, keep = _beam_store(tmp_path, "zarr", psf_beams, psf)
-    text = _restoring_beam_section(tmp_path, store, "zarr", set(keep), None)
-    assert (
-        "No restoring beam: every plane was restored with the PSF fit of its "
-        "first Stokes plane" in text
-    )
+    img_xds = _open(*_beam_store(tmp_path, "zarr", psf_beams, target), None)
+    text = _beams_section(tmp_path, img_xds, target)
+    assert "It contains the fitted beam of every channel." in text
+    assert text.count("<table") == 1  # the fits; two channels need no figure
     assert "data:image/png;base64," not in text
-    assert "<table" not in text
+    # without the PSF fits only the restoring beam is told
+    img_xds = img_xds.drop_vars("BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION")
+    text = _beams_section(tmp_path, img_xds, target)
+    assert "given to the run: 2 arcsec, round." in text and "<table" not in text
+    assert "The beam fits of the point spread function were not kept" in text
 
 
-def test_restoring_beam_section_of_one_channel_without_a_restoring_beam(tmp_path):
-    """The restored beams of one channel restored without a target are all
-    equal, as a target would be."""
-    psf_beams = np.array([[1.2 * ARCSEC, 1.0 * ARCSEC, 0.3]])
-    store, keep = _beam_store(tmp_path, "zarr", psf_beams, psf_beams[0])
-    text = _restoring_beam_section(tmp_path, store, "zarr", set(keep), None)
-    assert (
-        "No restoring beam: every plane was restored with the PSF fit of its "
-        "first Stokes plane" in text
-    )
-    assert "Every plane was restored to the beam" not in text
+@pytest.mark.parametrize("n_channels", [1, 3])
+def test_beams_section_without_a_restoring_beam(tmp_path, n_channels):
+    """Without a restoring beam the restored beams are the PSF fits, the null
+    fit of a flagged channel among them: no restoring beam, nothing drawn. Those of one
+    channel are all equal, as a given beam would be."""
+    psf_beams = np.array([[1.2, 1.0, 0.3], [0.0, 0.0, 0.0], [1.4, 1.1, 1.0]])
+    psf_beams = psf_beams[:n_channels] * [ARCSEC, ARCSEC, 1.0]
+    psf = np.repeat(psf_beams[None, :, None], 2, axis=2)
+    img_xds = _open(*_beam_store(tmp_path, "zarr", psf_beams, psf), None)
+    text = _beams_section(tmp_path, img_xds, None)
+    assert "Each channel was restored with the Gaussian that was fitted to its" in text
+    assert "given to the run" not in text
+    assert "data:image/png;base64," not in text
+    # the row of a channel without a fit has no beam
+    assert text.count('<td class="number"></td>') == (3 if n_channels == 3 else 0)
 
 
-def test_restoring_beam_section_of_fits_output_without_the_kept_variables(tmp_path):
+def test_beams_section_of_fits_output_without_the_kept_variables(tmp_path):
     """The restoring beam is the header beam of the restored FITS image; the
     PSF beams of the BEAMS tables are found only with the kept variables."""
     psf_beams = np.array([[1.2, 1.0, 0.3], [1.4, 1.1, 1.0]])
     psf_beams[:, :2] *= ARCSEC
     target = [2 * ARCSEC, 2 * ARCSEC, 0]
     store, _ = _beam_store(tmp_path, "fits", psf_beams, target)
-    available = {"sky_residual", "sky_restored"}  # the FITS files
-    text = _restoring_beam_section(tmp_path, store, "fits", available, target)
-    assert 'restored to the beam 2" x 2", position angle 0.0 deg' in text
-    assert "or no FITS file carries it" in text
-    available = {"sky_residual"}
-    text = _restoring_beam_section(tmp_path, store, "fits", available, target)
-    assert "No restoring beam: no restored FITS image has a header beam" in text
+    img_xds = _open(store, "fits", {"sky_residual", "sky_restored"})  # the files
+    text = _beams_section(tmp_path, img_xds, target)
+    assert "given to the run: 2 arcsec, round." in text
+    assert "or no FITS file holds them" in text
+    text = _beams_section(tmp_path, _open(store, "fits", {"sky_residual"}), target)
+    assert "No restoring beam was written: that needs restore=True" in text
 
 
-def test_restoring_beam_section_of_fits_output_with_filled_rows(tmp_path):
+def test_beams_section_of_fits_output_with_filled_rows(tmp_path):
     """Once the run has filled the BEAMS rows of a channel without a fit, the
     report knows the channel from the planes the fill returned."""
     from astroviper.utils.io.chunk_io.fits_blocks import (
@@ -608,78 +649,30 @@ def test_restoring_beam_section_of_fits_output_with_filled_rows(tmp_path):
         planes_without_fit["sky_residual"],
         [[False, False], [True, True], [False, False]],
     )
-    text = _restoring_beam_section(
-        tmp_path, store, "fits", set(keep), target, planes_without_fit
-    )
+    img_xds = _open(store, "fits", set(keep), planes_without_fit)
+    text = _beams_section(tmp_path, img_xds, target)
     assert text.count("<td>no fit</td>") == 1
     # The filled rows alone hold a fit.
-    text = _restoring_beam_section(tmp_path, store, "fits", set(keep), target)
+    text = _beams_section(tmp_path, _open(store, "fits", set(keep)), target)
     assert "<td>no fit</td>" not in text
 
 
-def test_restoring_beam_section_after_a_skipped_first_task(tmp_path):
+def test_beams_section_after_a_skipped_first_task(tmp_path):
     """The channels of a skipped task keep the store's NaN: the restoring beam
     comes from the first plane that holds it, those channels have no fit."""
-    import zarr
-
     psf_beams = np.array([[1.2, 1.0, 0.3], [2.0, 1.0, 0.0], [1.4, 1.1, 1.0]])
     psf_beams[:, :2] *= ARCSEC
     target = [1.5 * ARCSEC, 1.5 * ARCSEC, 0.0]
-    store, keep = _beam_store(tmp_path, "zarr", psf_beams, target)
-    group = zarr.open_group(store, mode="r+")
+    img_xds = _open(*_beam_store(tmp_path, "zarr", psf_beams, target), None).load()
     for name in (
         "BEAM_FIT_PARAMS_SKY_RESTORED",
         "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
     ):
-        group[name][:, 0] = np.nan
-    text = _restoring_beam_section(tmp_path, store, "zarr", set(keep), target)
-    assert 'restored to the beam 1.5" x 1.5", position angle 0.0 deg' in text
+        img_xds[name][:, 0] = np.nan
+    text = _beams_section(tmp_path, img_xds, target)
+    assert "given to the run: 1.5 arcsec, round." in text
     assert text.count("<td>no fit</td>") == 1
     assert text.count("<td>not contained</td>") == 1
-
-
-def test_results_notes_without_statistics_or_record():
-    from astroviper.distributed_applications.imaging.reports_generation.convergence_report import (
-        add_deconvolution,
-    )
-    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
-        _add_image_statistics,
-    )
-
-    document = RecordedReport()
-    _add_image_statistics(document, {"image_statistics": {}})
-    add_deconvolution(document, {"image_statistics": {}})
-    assert [call[0] for call in document.calls] == [
-        "subsection",
-        "note",
-        "subsection",
-        "note",
-    ]
-    (of_the_images,), (of_the_residual,) = document.arguments("note")
-    assert "of the residual, the model or the restored images" in of_the_images
-    assert of_the_residual == "No image statistics of the residual were recorded."
-
-    statistics = xr.Dataset(
-        {"rms": (("time", "frequency", "polarization"), np.ones((1, 2, 1)))},
-        coords={"time": [0.0], "frequency": [1e9, 2e9], "polarization": ["I"]},
-    )
-    return_dict = {
-        "image_statistics": {"sky_residual": statistics, "sky_model": statistics},
-        "deconvolution": {},
-    }
-    document = RecordedReport()
-    _add_image_statistics(document, return_dict)
-    add_deconvolution(document, return_dict)
-    kinds = [call[0] for call in document.calls]
-    # two planes each: tables of every statistic, the model's sum as its flux
-    assert kinds == ["subsection", "table", "table", "subsection", "note"]
-    model = document.arguments("table")[1][0]
-    assert list(model.columns) == ["channel 0, I", "channel 1, I"]
-    assert "sum: total cleaned flux (Jy)" not in model.index  # no sum recorded
-    assert model.loc["rms"].tolist() == [1.0, 1.0]
-    caption = document.calls[2][2]["caption"]
-    assert "the sum of the model is the total cleaned flux" in caption
-    assert document.arguments("note")[0][0].startswith("No deconvolution (max_iter=0")
 
 
 def _fast_is_built():
@@ -723,9 +716,7 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(
         "image_size": [32, 32],
         "cell_size": np.array([-120.0, 120.0]) * ARCSEC,
         "phase_direction": PC,
-        "frequency_coords": open_processing_set(processing_set)
-        .xr_ps.get_freq_axis()
-        .values,
+        "frequency_coords": [3e9, 3.4e9],
         "polarization_coords": ["I", "Q"],
         "time_coords": [0],
         "fft_padding": 1.2,
@@ -746,7 +737,7 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(
     assert frame["uv_grid_uv_max"].max() > 0
     assert "lie beyond the uv grid" in logged
     text = html.unescape(_text(result["report"]))
-    assert f"{outside} of {samples} samples" in text
+    assert f"{outside:,} of {samples:,} samples" in text
     assert "lie beyond the uv grid" in text and "keeps them all" in text
     trace = tmp_path / "coarse_report_files" / "kernels_trace"
     assert any(trace.glob("kernels-*.jsonl"))
@@ -844,11 +835,11 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     assert "the direct sum over the pixels of the sky model" in text
     assert "What the imaging with the beam models assumed" in text
     assert result["measurement_equation"]["primary_beam"] in text
-    # The captions of two figures and two tables with the record of the cycles end so.
     axes = (
-        "Q and U of the record refer to the axis m of the image, those of the images "
+        "Q and U of the record of the deconvolution refer to the axis m of the image, "
+        "those of the images and of their statistics to north at each pixel."
     )
-    assert text.count(axes + "and of the statistics to north at the pixel.</") == 4
+    assert text.count(axes) == 1
     assert float(re.search(r'([\d.e-]+)" from it', text)[1]) < 1e-6
     coordinates = xr.open_zarr(tmp_path / "beam_models.img.zarr").coordinate_system_info
     assert coordinates["reference_direction"]["attrs"]["frame"] == "fk5"
@@ -876,9 +867,8 @@ def test_report_of_an_asp_run_with_a_clean_mask(
     processing_set, tmp_path, report_figures
 ):
     """Asp with a clean box: the report draws the mask with its pixel count,
-    gives the final peak residual inside and outside it, zooms on its region
-    and shows the Asp options and components per model update, and the model
-    flux with its positive and negative parts."""
+    gives the largest residual inside and outside of it, zooms on its region
+    and shows the Asp options and the components."""
     import html
 
     mask = np.zeros((64, 64))
@@ -895,15 +885,17 @@ def test_report_of_an_asp_run_with_a_clean_mask(
     )
     text = html.unescape(_text(result["report"]))
     assert ">Clean mask</h3>" in text and ">Asp</h3>" in text
+    (summary, *_) = html_tables(result["report"])
+    summary = dict(zip(summary["quantity"], summary["value"], strict=True))
+    assert summary["Deconvolver"].startswith("Asp (Coral)")
+    assert summary["Clean mask"].startswith("given")
     assert f"The mask is clean_mask {mask_path}" in text
-    assert "inside the mask" in text and "outside it." in text
+    assert "inside of the mask and" in text and "outside of it." in text
     assert {"clean_mask", "mask_regions_from_1"} <= set(report_figures)
     assert "96 pixels in 1 region" in report_figures["clean_mask"][1]
     assert "<th>asp_largest_scale</th>" in text
-    assert "Per model update: the components Asp subtracted" in text
-    assert "negative (Jy)" in text and "|peak| final, whole image" in text
-    for title in ("clean mask", "sources", "Asp", "deconvolution record"):
-        assert f"The {title} section could not be made" not in text, title
+    assert "The components that Asp subtracted, of every kind" in text
+    assert "The same for each model update, with the flux of the model" in text
 
 
 def test_report_compares_the_run_with_the_known_sky(
@@ -922,9 +914,13 @@ def test_report_compares_the_run_with_the_known_sky(
         processing_set, image_store, report="html", report_known_sky_image=known
     )
     text = _text(result["report"])
-    assert text.index("Comparison with the true sky</h2>") < text.index(">Run</h2>")
+    assert re.findall("<h2>(.*?)</h2>", text)[:3] == [
+        "Summary",
+        "Comparison with the true sky",
+        "Images",
+    ]
     files = tmp_path / "cube_report_files" / "figures"
-    assert (files / "01_true_sky_comparison.png").exists()
+    assert (files / "02_true_sky_comparison.png").exists()
     peaks = _peaks(result["report"])
     assert peaks[0] == pytest.approx(1.0, abs=1e-6)
     restored = xr.open_zarr(image_store)["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"]
@@ -954,11 +950,47 @@ if __name__ == "__main__":
     assert result["report_arguments"]["known_sky_image"] == known
 
 
-def test_comparison_without_the_shortest_baseline(tmp_path):
-    """The shortest baseline is only a mark in one figure: it is left out if the input is
-    not there any more, and an input that cannot be read is told."""
-    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
-        _add_known_sky,
+@pytest.mark.parametrize("most_read", [5_000_000, 100])
+def test_what_a_report_tells_of_the_input(processing_set, monkeypatch, most_read):
+    """The numbers of the simulation and the shortest of the stored baselines. Of more
+    visibilities than a report reads, it takes some of the times."""
+    from astropy.time import Time
+
+    from astroviper.distributed_applications.imaging.reports_generation import (
+        input_report,
+    )
+
+    monkeypatch.setattr(input_report, "_MAX_UVW_READ", most_read)
+    run_input = input_report.read_input(
+        {"ps_store": processing_set, "processing_set_data_group_name": "base"}
+    )
+    assert (run_input.telescope, run_input.n_antennas) == ("VLA", N_ANTENNA)
+    start = Time("2019-10-03T19:00:00", scale="utc").unix
+    middles = start + 1800.0 * (np.arange(4) + 0.5)  # of the samples
+    np.testing.assert_allclose(run_input.time_range, middles[[0, -1]], atol=1e-3)
+    np.testing.assert_allclose(run_input.spectral_windows, [(3e9, 5e9, 6, 1e7)])
+    ps_xdt = open_processing_set(processing_set)
+    uvw = np.stack([ps_xdt[name]["UVW"].values for name in ps_xdt])
+    if most_read == 100:  # of 4 times with 28 baselines
+        uvw = uvw[:, ::2]
+    length = np.hypot(uvw[..., 0], uvw[..., 1])
+    assert run_input.shortest_baseline == length[length > 0].min()
+    np.testing.assert_array_equal(run_input.uvw, uvw.reshape(-1, 3))
+    # The names of the fields of a mosaic do not fill the page.
+    cell = input_report._cell_text([f"field_{number}" for number in range(400)])
+    assert cell == "400 entries: field_0, field_1, field_2, ..., field_399"
+    assert input_report._cell_text((3.0, ["a", "b"])) == "3, a, b"
+
+
+def test_report_without_the_input(processing_set, tmp_path):
+    """The input is not there any more, or cannot be read: this is told, and what needs it
+    is left out, here the mark of the shortest baseline and the coverage of the uv
+    plane."""
+    from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+        RunImages,
+    )
+    from astroviper.distributed_applications.imaging.reports_generation.run_report import (
+        RunReport,
     )
 
     known = _write_known_sky(tmp_path / "sky.img.zarr", 64, 1.0)
@@ -970,26 +1002,29 @@ def test_comparison_without_the_shortest_baseline(tmp_path):
         ("time", "frequency", "polarization", "beam_params_label"),
         np.array([40.0 * ARCSEC, 40.0 * ARCSEC, 0.0])[None, None, None],
     )
-    image_store = str(tmp_path / "cube.img.zarr")
-    img_xds.drop_vars("SKY").to_zarr(image_store)
     no_input = tmp_path / "empty.ps.zarr"
     no_input.mkdir()
-    for ps_store, is_told in ((tmp_path / "gone.ps.zarr", False), (no_input, True)):
+    for ps_store, told in (
+        (tmp_path / "gone.ps.zarr", "is not there any more"),
+        (no_input, "The input could not"),
+    ):
         document = RecordedReport()
-        _add_known_sky(
-            document,
+        run = RunReport(
             {},
-            image_store,
-            "zarr",
-            {"sky_restored"},
-            None,
             {"ps_store": str(ps_store)},
-            known,
-            "scipy",
-            1,
+            RunImages(img_xds.drop_vars("SKY"), primary_beam_limit=0.2),
         )
+        run.compare_with(known, "scipy", 1)
+        run.read_input()
+        run.add_summary(document)
+        run.add_comparison(document)
+        run.add_quality(document)
+        run.add_method(document)
         names = [name for _, name, _ in document.arguments("figure")]
-        assert names == ["true_sky_comparison", "true_sky_comparison_scales"]
+        assert names == [
+            "summary",
+            "true_sky_comparison",
+            "true_sky_comparison_scales",
+        ]
         notes = [note for (note,) in document.arguments("note")]
-        told = [note for note in notes if "no mark for the shortest baseline" in note]
-        assert len(told) == is_told
+        assert any(told in note for note in notes), (told, notes[-3:])

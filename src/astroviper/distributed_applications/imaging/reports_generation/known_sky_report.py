@@ -1,11 +1,4 @@
-"""The section of a report that compares the images of a run with the known sky.
-
-It takes the images as one dataset with the dimensions ``(time, frequency, polarization,
-l, m)`` and the names of the variables of a cube's image store (``SKY_RESTORED``,
-``PRIMARY_BEAM``, ``BEAM_FIT_PARAMS_SKY_RESTORED``, ...). It may be opened lazily: the
-planes of one channel are in memory at a time. The section does not know the application,
-which opens its images.
-"""
+"""The section of a report that compares the images of a run with the known sky."""
 
 from __future__ import annotations
 
@@ -13,15 +6,15 @@ from typing import NamedTuple
 
 import numpy as np
 
-# The restored images in the order in which they are taken, and what they are.
-_RESTORED_IMAGES = {
-    "SKY_RESTORED_PRIMARY_BEAM_CORRECTED": "corrected for the primary beam",
-    "SKY_RESTORED": "not corrected for the primary beam",
-}
-_BEAMS = (
-    "BEAM_FIT_PARAMS_SKY_RESTORED",
-    "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+    RunImages,
+    channel_with_the_most,
+    plane_name,
+    ranges_text,
+    rms,
+    sentence,
 )
+
 # The angle of the linear polarization is compared where the known sky with the beam is
 # brighter than so many times the noise, and the channel with the largest error is sought
 # among those with such a peak: F of a fainter channel tells only the noise.
@@ -42,39 +35,7 @@ MAX_CIRCLED_SOURCES = 20
 MIN_CHANNELS_IN_FIGURES = 3
 
 
-def channel_text(channel, frequency):
-    """``"Channel 3 (of 0 to 11), 3.05 GHz"``, or ``"3.05 GHz"`` for the only one.
-
-    Parameters
-    ----------
-    channel : int
-        From 0 on, as in the image.
-    frequency : array_like, [n_frequency]
-        Of the channels in Hz.
-    """
-    place = f"{frequency[channel] / 1e9:.6g} GHz"
-    if len(frequency) == 1:
-        return place
-    return f"Channel {channel} (of 0 to {len(frequency) - 1}), {place}"
-
-
-def ranges_text(numbers):
-    """``"0 to 40, 77, 160 to 199"`` for sorted whole numbers."""
-    numbers = np.asarray(numbers)
-    runs = np.split(numbers, np.flatnonzero(np.diff(numbers) > 1) + 1)
-    return ", ".join(
-        str(run[0]) if len(run) == 1 else f"{run[0]} to {run[-1]}" for run in runs
-    )
-
-
-def _rms(values):
-    """The rms of the finite values, NaN without any."""
-    values = np.atleast_1d(np.asarray(values, dtype=np.float64))
-    values = values[np.isfinite(values)]
-    return float(np.sqrt(np.mean(values**2))) if values.size else np.nan
-
-
-class KnownSkyComparison:
+class KnownSkyComparison(RunImages):
     """The channels of an image against the known sky.
 
     The numbers of all channels are made at the start, with the planes of one channel in
@@ -83,7 +44,9 @@ class KnownSkyComparison:
     Parameters
     ----------
     img_xds : xarray.Dataset
-        The images; see the text of the module.
+        The images, as for
+        :class:`~astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages`,
+        with a ``frequency`` axis.
     known_sky_image : str
         Image of the known sky in Jy/pixel, as
         :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
@@ -129,24 +92,15 @@ class KnownSkyComparison:
     ):
         import xarray as xr
 
+        super().__init__(img_xds, primary_beam_limit=primary_beam_limit, noise=noise)
         self.known_sky_image = known_sky_image
-        self.primary_beam_limit = primary_beam_limit
-        self.noise = noise
         self.turned_to_north = turned_to_north
         self.fft = {
             "fft_backend": fft_backend,
             "processing_function_threads": processing_function_threads,
         }
         self.notes, self.statistics = [], None
-        self.stokes = [str(label) for label in img_xds["polarization"].values]
-        self.frequency = np.asarray(img_xds["frequency"].values, dtype=np.float64)
-        self.l, self.m = img_xds["l"].values, img_xds["m"].values
-        self.cell_size = abs(float(self.l[1] - self.l[0]))
-        self.restored = next(
-            (name for name in _RESTORED_IMAGES if name in img_xds), "SKY_RESTORED"
-        )
-        self.corrected = self.restored.endswith("CORRECTED")
-        if not self._open_known_sky(img_xds) or not self._choose_images(img_xds):
+        if not self._open_known_sky(img_xds) or not self._choose_images():
             return
         numbers, left_out = {}, {}
         for channel in range(len(self.frequency)):
@@ -156,6 +110,7 @@ class KnownSkyComparison:
                 left_out.setdefault(str(error), []).append(channel)
                 continue
             numbers[channel] = self._numbers(channel, comparison)
+            del comparison  # before the images of the next channel are read
         for reason, channels in left_out.items():
             self.notes.append(
                 f"Not compared: channel {ranges_text(channels)}. {reason}"
@@ -168,6 +123,12 @@ class KnownSkyComparison:
         self._choose_channels()
         self._note_flux_that_is_not_compared()
 
+    @property
+    def restored_name(self):
+        """What the image is that is compared, in words."""
+        made = "The restored image is the model with the beam plus the residual"
+        return super().restored_name or made
+
     def _open_known_sky(self, img_xds):
         """Open the known sky, and check that it belongs to the image."""
         from xradio.image import open_image
@@ -177,6 +138,12 @@ class KnownSkyComparison:
         )
 
         known_sky_xds = open_image(self.known_sky_image, do_sky_coords=False)
+        if "SKY" not in known_sky_xds:
+            self.notes.append(
+                f"No comparison with the true sky: {self.known_sky_image} has no variable "
+                "SKY, the sky in Jy/pixel, as simulate_processing_set takes and writes it."
+            )
+            return False
         self.known_sky = known_sky_xds["SKY"].isel(time=0)
         labels = [str(label) for label in known_sky_xds["polarization"].values]
         if not set(labels) & set(self.stokes):
@@ -242,13 +209,12 @@ class KnownSkyComparison:
             f"{params}{frame}."
         )
 
-    def _choose_images(self, img_xds):
+    def _choose_images(self):
         """Choose the variables to compare."""
         names = [self.restored, "SKY_MODEL", "PRIMARY_BEAM"]
-        if self.restored not in img_xds:
+        if self.restored not in self.images:
             names.append("SKY_RESIDUAL")
-        self.beams = next((name for name in _BEAMS if name in img_xds), None)
-        names = [name for name in names if name in img_xds]
+        names = [name for name in names if name in self.images]
         missing = None
         if self.beams is None:
             missing = "the restoring beam was"
@@ -269,15 +235,8 @@ class KnownSkyComparison:
             self.notes.append(
                 "The model was not kept: its own error is not in the table."
             )
-        self.images = img_xds[[*names, self.beams]].isel(time=0)
+        self.images = self.images[[*names, self.beams]]
         return True
-
-    @property
-    def restored_name(self):
-        """What the restored image is, in words."""
-        if self.restored in self.images:
-            return f"The restored image is {_RESTORED_IMAGES[self.restored]}"
-        return "The restored image is the model with the beam plus the residual"
 
     def known_sky_plane(self, channel, stokes=None):
         """The known sky (Jy/pixel) on the pixels of the image, in one channel."""
@@ -307,25 +266,6 @@ class KnownSkyComparison:
             **self.fft,
         )
 
-    def beam(self, channel):
-        """The restoring beam of a channel, ``[major, minor, position angle]`` in rad."""
-        beams = self.images[self.beams].isel(frequency=channel, polarization=0)
-        return np.asarray(beams.values, dtype=np.float64)
-
-    def beam_width(self, channel):
-        """The mean full width at half maximum of the restoring beam in radians."""
-        return float(np.sqrt(np.prod(self.beam(channel)[:2])))
-
-    def beams_in_a_pixel(self, channel):
-        """The area of a pixel divided by that of the restoring beam."""
-        area = np.pi / (4.0 * np.log(2.0)) * self.beam_width(channel) ** 2
-        return self.cell_size**2 / area
-
-    def flux(self, planes, channel):
-        """The sum of images in Jy/beam as a flux in Jy, for each plane."""
-        flux = planes.sum(("l", "m"), dtype=np.float64)
-        return flux * self.beams_in_a_pixel(channel)
-
     def noise_of_flux(self, channel, stokes, region, compared):
         """The noise in Jy of the flux in the ``compared`` pixels of a ``region``, for a
         noise that is independent from beam to beam."""
@@ -335,36 +275,6 @@ class KnownSkyComparison:
         else:
             variance = noise**2 * int(compared.sum())
         return np.sqrt(variance * self.beams_in_a_pixel(channel))
-
-    def noise_of(self, channel, stokes):
-        """The noise of the restored image in Jy/beam, at the pixels of the image.
-
-        Parameters
-        ----------
-        channel : int
-        stokes : list of str
-            The rms of the noise of these planes is given.
-
-        Returns
-        -------
-        float or xarray.DataArray
-            A number, or a plane for an image corrected for the primary beam; NaN if the
-            noise is not known.
-        """
-        if self.noise is None:
-            return np.nan
-        noise = _rms(
-            self.noise.isel(time=0, frequency=channel).sel(polarization=stokes)
-        )
-        if self.corrected and "PRIMARY_BEAM" in self.images:
-            return noise / self._primary_beam(channel)
-        return noise
-
-    def _primary_beam(self, channel):
-        """The primary beam of a channel where it is not below the limit, else NaN."""
-        level = self.images["PRIMARY_BEAM"].isel(frequency=channel, polarization=0)
-        level = level.drop_vars("polarization").load()
-        return level.where(level >= self.primary_beam_limit)
 
     def level_of_known_sky(self, channel):
         """The primary beam that multiplies the known sky in the comparison of a channel,
@@ -384,31 +294,25 @@ class KnownSkyComparison:
         )
 
         numbers = known_sky_error_statistics(comparison)
-        first = comparison["KNOWN_SKY"].isel(polarization=self._first_plane)
+        first = comparison["KNOWN_SKY"].isel(polarization=self.first_plane)
         numbers["FLUX"] = (
             first.where(comparison["COMPARED"])
             .sum(dtype=np.float64)
             .drop_vars("polarization")
         )
         numbers["PEAK"] = comparison["PEAK"]
-        noise = [_rms(self.noise_of(channel, [label])) for label in self.stokes]
+        noise = [rms(self.noise_of(channel, [label])) for label in self.stokes]
         numbers["NOISE"] = xr.DataArray(
             noise, dims="polarization", coords={"polarization": self.stokes}
         ).reindex(polarization=numbers["polarization"])
         return numbers
 
-    @property
-    def _first_plane(self):
-        return self.stokes.index("I") if "I" in self.stokes else 0
-
     def _choose_channels(self):
         """Choose the channels of the figures."""
         channels = self.statistics["channel"].values
         flux = self.statistics["FLUX"].values
-        # Of channels with nearly the same flux that in the middle.
-        most = channels[flux >= flux.max() - 1e-3 * abs(flux.max())]
-        self.brightest = int(most[len(most) // 2])
-        noise = self.statistics["NOISE"].isel(polarization=self._first_plane)
+        self.brightest = int(channels[channel_with_the_most(flux)])
+        noise = self.statistics["NOISE"].isel(polarization=self.first_plane)
         faint = (self.statistics["PEAK"].values < BRIGHT_TIMES_NOISE * noise.values) & (
             channels != self.brightest
         )
@@ -426,7 +330,7 @@ class KnownSkyComparison:
         """Tell which part of the flux lies outside of the compared pixels."""
         plane = self.known_sky.isel(frequency=self.known_plane[self.brightest])
         labels = [str(label) for label in plane["polarization"].values]
-        stokes = self.stokes[self._first_plane]
+        stokes = self.stokes[self.first_plane]
         if stokes not in labels:
             return
         total = float(plane.isel(polarization=labels.index(stokes)).sum())
@@ -434,7 +338,7 @@ class KnownSkyComparison:
         inside = float(on_image.sum())
         reached = inside
         if "PRIMARY_BEAM" in self.images:
-            level = self._primary_beam(self.brightest)
+            level = self.primary_beam(self.brightest)
             reached = float(on_image.drop_vars("polarization").where(level > 0).sum())
         if not total:
             return
@@ -497,11 +401,11 @@ def add_known_sky_comparison(document, comparison, shortest_baseline=None):
         views = _views(comparison, planes, channel)
         for view in views:
             if len(views) > 1 or len(channels) > 1:
-                where = channel_text(channel, comparison.frequency)
+                where = comparison.channel_text(channel)
                 document.subsection(
                     view.title
                     if len(channels) == 1
-                    else f"{where}: {_lower(view.title)}"
+                    else f"{sentence(where)}: {_lower(view.title)}"
                 )
             _add_view(document, comparison, planes, channel, view, views, sources)
         if channel == comparison.brightest:
@@ -511,21 +415,55 @@ def add_known_sky_comparison(document, comparison, shortest_baseline=None):
                 document, comparison, planes, channel, source, shortest_baseline
             )
             _add_source_fluxes(document, comparison, planes, channel, sources)
+        del planes  # before the images of the next channel are read
     _add_known_sky_channels(document, comparison)
     for note in comparison.notes:
         document.note(note)
+
+
+def _errors_of_all_channels(comparison):
+    """The largest and the rms F of each Stokes plane, over the channels that are bright
+    enough."""
+    statistics = comparison.statistics.sel(polarization=comparison.stokes)
+    statistics = statistics.isel(frequency=np.flatnonzero(comparison.bright))
+    largest = statistics["LARGEST_ERROR"].max("frequency").values
+    return largest, np.sqrt((statistics["RMS_ERROR"] ** 2).mean("frequency")).values
+
+
+def known_sky_rows(comparison):
+    """The errors against the known sky, for the table of
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
+    """
+    from astroviper.distributed_applications.reports.figure_style import part_text
+
+    if comparison.statistics is None:
+        return [("Error of the image", "not compared")]
+    return [
+        (
+            quantity,
+            ", ".join(
+                f"{label} {part_text(error)}"
+                for label, error in zip(comparison.stokes, errors, strict=True)
+            ),
+        )
+        for quantity, errors in zip(
+            (
+                f"Largest |F|, parts of the peak in {_peak_name(comparison)}",
+                "The rms of F",
+            ),
+            _errors_of_all_channels(comparison),
+            strict=True,
+        )
+    ]
 
 
 def _known_sky_summary(comparison):
     """What was compared, and the largest errors, in words."""
     from astroviper.distributed_applications.reports.figure_style import part_text
 
-    statistics = comparison.statistics.sel(polarization=comparison.stokes)
-    statistics = statistics.isel(frequency=np.flatnonzero(comparison.bright))
-    largest = statistics["LARGEST_ERROR"].max("frequency").values
-    rms = np.sqrt((statistics["RMS_ERROR"] ** 2).mean("frequency")).values
+    largest, rms = _errors_of_all_channels(comparison)
     errors = "; ".join(
-        f"{_plane_name(label)} {part_text(a)} (rms {part_text(b)})"
+        f"{plane_name(label)} {part_text(a)} (rms {part_text(b)})"
         for label, a, b in zip(comparison.stokes, largest, rms, strict=True)
     )
     brought = (
@@ -541,11 +479,6 @@ def _known_sky_summary(comparison):
         f"true sky with the beam in {_peak_name(comparison)} as the peak. Largest |F|: "
         f"{errors}."
     )
-
-
-def _plane_name(label):
-    """``"Stokes Q"``, or the label if it is not that of a Stokes plane."""
-    return f"Stokes {label}" if label in ("I", "Q", "U", "V") else str(label)
 
 
 def _peak_name(comparison):
@@ -642,7 +575,7 @@ def _extended_source(comparison, planes, channel):
         brightest_extended_source,
     )
 
-    stokes = comparison.stokes[comparison._first_plane]
+    stokes = comparison.stokes[comparison.first_plane]
     faintest = FAINTEST_EXTENDED_SOURCE * float(planes["PEAK"])
     noise = _smallest(comparison.noise_of(channel, [stokes]))
     if noise is not None:
@@ -665,7 +598,7 @@ def _compact_sources(comparison, planes, channel):
         brightest_compact_sources,
     )
 
-    stokes = comparison.stokes[comparison._first_plane]
+    stokes = comparison.stokes[comparison.first_plane]
     return brightest_compact_sources(
         comparison.known_sky_plane(channel, [stokes]).values[0],
         planes["KNOWN_SKY"].sel(polarization=stokes).values,
@@ -755,7 +688,7 @@ def _add_view(document, comparison, planes, channel, view, views, sources):
     )
 
     stokes = comparison.stokes
-    subtitle = channel_text(channel, comparison.frequency)
+    subtitle = sentence(comparison.channel_text(channel))
     if comparison.brightest != comparison.worst:
         subtitle += (
             ", the channel with the most flux"
@@ -891,7 +824,7 @@ def _draw_known_sky(
     names = {"I": "Total intensity"} if has_field else {}
     rows = [
         {
-            "name": names.get(label, _plane_name(label)),
+            "name": names.get(label, plane_name(label)),
             "known_sky": known_sky.sel(polarization=label).values,
             "restored": restored.sel(polarization=label).values,
             "error": error.sel(polarization=label).values,
@@ -979,18 +912,15 @@ def _add_error_of_scales(
         )
         for axis, pixels in view.region.items()
     }
-    part = planes.isel(region)
-    compared = part["COMPARED"]
-    known_sky = part["KNOWN_SKY"].where(compared)
-    difference = (part["RESTORED"] - part["KNOWN_SKY"]).where(compared)
     curves = []
     for label in comparison.stokes:
-        plane = known_sky.sel(polarization=label).values
-        if not np.nanmax(np.abs(plane), initial=0.0) > 1e-6 * float(planes["PEAK"]):
+        part = planes.isel(region).sel(polarization=label)
+        known_sky = part["KNOWN_SKY"].where(part["COMPARED"]).values
+        if not np.nanmax(np.abs(known_sky), initial=0.0) > 1e-6 * float(planes["PEAK"]):
             continue
         scale, ratio = error_of_angular_scales(
-            difference.sel(polarization=label).values,
-            plane,
+            part["RESTORED"].values - known_sky,
+            known_sky,
             comparison.cell_size,
             0.8 * comparison.beam_width(channel),
             **comparison.fft,
@@ -1003,7 +933,7 @@ def _add_error_of_scales(
             curves,
             "Error of the restored image at each angular scale"
             + (f": {_lower(view.title)}" if view.name else ""),
-            f"{channel_text(channel, comparison.frequency)}. {comparison.restored_name}.",
+            f"{sentence(comparison.channel_text(channel))}. {comparison.restored_name}.",
             "Rms of the difference (restored image \N{MINUS SIGN} true sky with the beam) "
             "divided by the rms of the true sky with the beam, in rings of the uv plane; "
             "the angular scale is one over the distance from the centre of the uv plane "
@@ -1032,7 +962,7 @@ def _add_source_fluxes(document, comparison, planes, channel, places):
 
     if not len(places):
         return
-    stokes = comparison.stokes[comparison._first_plane]
+    stokes = comparison.stokes[comparison.first_plane]
     known, restored = (
         planes[name].sel(polarization=stokes).values
         for name in ("KNOWN_SKY", "RESTORED")
@@ -1041,8 +971,8 @@ def _add_source_fluxes(document, comparison, planes, channel, places):
     noise = comparison.noise_of(channel, [stokes])
     noise = noise.values[pixels] if np.ndim(noise) else np.full(len(places), noise)
     true, measured = known[pixels].astype(float), restored[pixels].astype(float)
-    where = channel_text(channel, comparison.frequency)
-    subtitle = f"{_plane_name(stokes)}. {where}. {comparison.restored_name}."
+    where = comparison.channel_text(channel)
+    subtitle = f"{plane_name(stokes)}, {where}. {comparison.restored_name}."
     if len(places) >= 3:
         document.figure(
             plot_source_fluxes(
@@ -1115,7 +1045,7 @@ def _add_known_sky_tables(document, comparison, planes, part, channel, view):
     statistics = known_sky_error_statistics(planes)
     names = [str(name) for name in statistics["polarization"].values]
     index = pd.Index(names, name="plane")
-    where = f"{channel_text(channel, comparison.frequency)}."
+    where = f"{sentence(comparison.channel_text(channel))}."
     peak = float(planes["PEAK"])
 
     def noise_of(labels):
@@ -1139,7 +1069,7 @@ def _add_known_sky_tables(document, comparison, planes, part, channel, view):
         f"peak of the restored image ({unit})": factor
         * statistics["PEAK_RESTORED"].values,
     }
-    noise = [_rms(noise_of([label])) for label in comparison.stokes]
+    noise = [rms(noise_of([label])) for label in comparison.stokes]
     n_more = len(names) - len(noise)
     parts = {
         "largest |F|": statistics["LARGEST_ERROR"].values,

@@ -2,15 +2,15 @@
 
 A distributed application called with ``report="html"``, ``"pdf"`` or
 ``"notebook"`` makes a compact report of its run once its output is written.
-Every report starts with the run's parameters and the kernels that ran
-(:func:`add_parameters_section`, :func:`add_kernels_section`), has a
-processing section common to all distributed applications
+A report has the results of the application, assembled from text, tables and
+figures with :class:`Report`; the run's parameters and the kernels that ran
+(:func:`add_parameters_section`, :func:`add_kernels_section`); a processing
+section common to all distributed applications
 (:func:`add_processing_section`: the performance measures, the timing of the
 application's steps and of its node tasks, the task stream, the task times
 and, for a monitored run, the CPU, memory and I/O of the cluster, of every
-worker slot and of the tasks) and a results section of the application's own,
-assembled from text, tables and figures with :class:`Report`, and ends with
-the time the report itself took (:func:`add_report_time`).
+worker slot and of the tasks); and at its end the time the report itself took
+(:func:`add_report_time`).
 
 The report of an output store ``cube.img.zarr`` is ``cube_report.html`` (or
 ``.pdf``) next to it, and the products a report makes with other distributed
@@ -353,7 +353,7 @@ class Report:
         self._html.append(_html_table(columns))
         if self._pdf is not None:
             self._pdf.text(
-                _text_table(columns, self._pdf.letters(5.5)),
+                _text_table(columns, self._pdf.letters(_SMALLEST_PDF_LETTERS)),
                 size=7,
                 family="monospace",
                 wrap=False,
@@ -395,6 +395,8 @@ class Report:
         described = caption or figure.get_suptitle() or name.replace("_", " ")
         try:
             png = _saved_figure(figure, "png")
+            # The other file has all parts at the places that they have in the picture.
+            figure.set_layout_engine("none")
             if self.figures_directory is not None:
                 os.makedirs(self._new_figures, exist_ok=True)
                 stem = os.path.join(self._new_figures, f"{self._n_figures:02d}_{name}")
@@ -536,9 +538,12 @@ def _table_columns(frame, float_format):
     import numpy as np
     import pandas as pd
 
-    def text(value):
+    def text(value, is_index):
         if isinstance(value, (float, np.floating)):
             return "" if np.isnan(value) else float_format(value)
+        is_count = isinstance(value, (int, np.integer)) and not is_index
+        if is_count and abs(value) >= 10_000:
+            return f"{value:,}"
         return "" if value is None or value is pd.NA else str(value)
 
     index = frame.index.to_frame(index=False)
@@ -546,7 +551,7 @@ def _table_columns(frame, float_format):
     return [
         (
             str(name),
-            [text(value) for value in values],
+            [text(value, part is index) for value in values],
             pd.api.types.is_numeric_dtype(values),
             part is index,
         )
@@ -646,6 +651,10 @@ def _first_heading(fragments):
     return "AstroVIPER report"
 
 
+# The smallest letters of the tables and the monospace blocks of a PDF, in points.
+_SMALLEST_PDF_LETTERS = 5.5
+
+
 class _PdfFlow:
     """Letter pages on which text lines and images flow from top to bottom."""
 
@@ -704,13 +713,24 @@ class _PdfFlow:
     def _layout(self, text, size, family, wrap, weight="normal"):
         """The lines, font size and line height of ``text``: wrapped to the
         page width, or for ``wrap=False`` (tables, monospace blocks) shrunk
-        until its longest line fits."""
+        until its longest line fits, down to :data:`_SMALLEST_PDF_LETTERS`; only
+        still longer lines are wrapped."""
         import textwrap
 
         lines = text.splitlines() or [""]
         if not wrap:
+            most = self.letters(_SMALLEST_PDF_LETTERS)
+            lines = [
+                part
+                for line in lines
+                for part in (
+                    textwrap.wrap(line, most, subsequent_indent="    ")
+                    if len(line) > most
+                    else [line]
+                )
+            ]
             longest = max(len(line) for line in lines + ["-"])
-            size = max(4.0, min(size, self.letters(1.0) / longest))
+            size = min(size, self.letters(1.0) / longest)
         elif family == "monospace":
             lines = [
                 wrapped
@@ -948,6 +968,9 @@ _RESOURCE_FIGURES = {
 
 # Longest text of a parameter value in the parameters tables.
 _PARAMETER_TEXT_LIMIT = 300
+# A dict with more keys than this, and at least so many keys for each value, is written the
+# other way round.
+_KEYS_OF_A_VALUE = 8
 
 
 def _value_text(value):
@@ -1029,10 +1052,53 @@ def _is_default(value, default):
     return bool(equal) if isinstance(equal, (bool, np.bool_)) else False
 
 
+def _by_value(dictionary):
+    """A dict with many keys and few values, such as the beam model of each antenna, the
+    other way round: ``{value: "key, key, ..."}``. Any other dict as it is."""
+    values = [
+        None if isinstance(value, (dict, list, tuple)) else _value_text(value)
+        for value in dictionary.values()
+    ]
+    few = max(1, len(values) // _KEYS_OF_A_VALUE)
+    if len(values) <= _KEYS_OF_A_VALUE or None in values or len(set(values)) > few:
+        return dictionary
+    keys = {}
+    for key, value in sorted(
+        zip(dictionary, values, strict=True), key=lambda item: item[1]
+    ):
+        keys.setdefault(value, []).append(str(key))
+    return {value: ", ".join(names) for value, names in keys.items()}
+
+
+def _parameters_table(parameters, name):
+    """A table of parameters. A dict has a row for each of its keys."""
+    import pandas as pd
+
+    rows = []
+    for parameter, value in parameters.items():
+        if not (isinstance(value, dict) and value):
+            rows.append((parameter, "", parameter_text(value)))
+            continue
+        entries = _by_value(value)
+        rows += [
+            (
+                "" if number else parameter,
+                str(key),
+                parameter_text(item) if entries is value else item,
+            )
+            for number, (key, item) in enumerate(entries.items())
+        ]
+    frame = pd.DataFrame(rows, columns=[name, "key", "value"])
+    has_keys = any(frame["key"])
+    return frame.set_index([name, "key"] if has_keys else name)[["value"]]
+
+
 def add_parameters_section(document, parameters, defaults=None, derived=None):
     """Add the parameters of the run: a subsection with the parameters the
-    call set, those it left at their defaults and the values derived from
-    them.
+    call set, the values derived from them and those left at their defaults.
+
+    A dict has a row for each of its keys. One with many keys and few values, such as the
+    beam model of each antenna, has a row for each value with its keys.
 
     Parameters
     ----------
@@ -1046,7 +1112,7 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
         parameter equal to its default is listed with the defaults.
     derived : dict, optional
         ``{label: value}`` worked out from the parameters (e.g. the cell in
-        arcseconds), listed in a third table.
+        arcseconds), listed in a table of its own. A text is shown as it is.
     """
     import inspect
 
@@ -1060,41 +1126,28 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
     for name, value in parameters.items():
         default = (defaults or {}).get(name, inspect.Parameter.empty)
         (at_default if _is_default(value, default) else given)[name] = value
-    for rows, name, caption in (
-        (given, "parameter", "The parameters the call set."),
-        (at_default, "parameter (default)", "The parameters left at their defaults."),
-        (
-            derived or {},
-            "derived from the parameters",
-            "Values worked out from the parameters.",
-        ),
-    ):
-        if rows:
-            document.table(
-                pd.DataFrame(
-                    {
-                        "value": [
-                            # a derived text is shown as it is
-                            value
-                            if isinstance(value, str) and rows is derived
-                            else parameter_text(value)
-                            for value in rows.values()
-                        ]
-                    },
-                    index=pd.Index(list(rows), name=name),
-                ),
-                caption=caption,
-            )
-    # Every dict the call set, key by key, as it was passed.
-    for name, value in given.items():
-        if isinstance(value, dict) and value:
-            document.table(
-                pd.DataFrame(
-                    {"value": [parameter_text(item) for item in value.values()]},
-                    index=pd.Index([str(key) for key in value], name=name),
-                ),
-                caption=f"{name}, as passed.",
-            )
+    if given:
+        document.table(
+            _parameters_table(given, "parameter"),
+            caption="The parameters the call set.",
+        )
+    if derived:
+        texts = [
+            value if isinstance(value, str) else parameter_text(value)
+            for value in derived.values()
+        ]
+        document.table(
+            pd.DataFrame(
+                {"value": texts},
+                index=pd.Index(list(derived), name="derived from the parameters"),
+            ),
+            caption="Values worked out from the parameters.",
+        )
+    if at_default:
+        document.table(
+            _parameters_table(at_default, "parameter (default)"),
+            caption="The parameters left at their defaults.",
+        )
 
 
 def _kernel_trace_summary(directory, start=None, end=None):
@@ -1295,9 +1348,15 @@ _TREE_VALUE_LIMIT = 500
 def _tree_leaves(dictionary):
     """A copy of a nested dict whose keys and leaves are escaped HTML text
     (a string as it is, other values as :func:`_value_text` writes them), cut
-    to :data:`_TREE_VALUE_LIMIT` characters."""
+    to :data:`_TREE_VALUE_LIMIT` characters. A list of dicts is a dict of them."""
     leaves = {}
-    for key, value in dictionary.items():
+    for key, value in _by_value(dictionary).items():
+        if (
+            isinstance(value, (list, tuple))
+            and value
+            and all(isinstance(item, dict) for item in value)
+        ):
+            value = dict(enumerate(value))
         if isinstance(value, dict):
             leaves[html.escape(str(key))] = _tree_leaves(value)
             continue
@@ -1331,7 +1390,8 @@ def add_tree(document, dictionary, caption=None):
     document : Report
         The report.
     dictionary : dict
-        The dict; its values are written as text.
+        The dict; its values are written as text. A dict with many keys and few values
+        is written the other way round, ``value: key, key, ...``.
     caption : str, optional
         A caption under it.
     """

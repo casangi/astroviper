@@ -10,6 +10,8 @@ import xarray as xr
 from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
     KnownSkyComparison,
     add_known_sky_comparison,
+)
+from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     channel_text,
     ranges_text,
 )
@@ -252,6 +254,10 @@ def test_true_sky_that_does_not_belong_to_the_image(tmp_path):
         "sky_image_params = {'image_store': 'sky.img.zarr', 'image_size': [96, 96]"
         in note
     )
+    # A restored image is no known sky.
+    path = write_zarr_image_store(img_xds, str(tmp_path / "restored.img.zarr"))
+    ((note,),) = _noted(img_xds, path)
+    assert "has no variable SKY, the sky in Jy/pixel" in note
     # A run writes FK5 for data in ICRS unless it is told the frame.
     path = _write_known_sky(
         tmp_path / "frame.img.zarr", 32, FREQUENCY, SOURCES[:1], frame="fk5"
@@ -412,4 +418,4 @@ def test_channels_of_a_line(tmp_path):
 def test_words():
     assert ranges_text([0, 1, 2, 7, 9, 10]) == "0 to 2, 7, 9 to 10"
     assert channel_text(0, [3e9]) == "3 GHz"
-    assert channel_text(1, [3e9, 3.05e9]) == "Channel 1 (of 0 to 1), 3.05 GHz"
+    assert channel_text(1, [3e9, 3.05e9]) == "channel 1 (of 0 to 1), 3.05 GHz"

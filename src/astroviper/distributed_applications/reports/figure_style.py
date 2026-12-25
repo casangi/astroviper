@@ -114,6 +114,8 @@ _FAINTEST_PART = (
     1e-6  # of the end of an asinh scale: the least width of its linear part
 )
 _EDGE = 0.08
+# Inches of a beam that is still seen beside an image.
+_SMALLEST_BEAM = 0.025
 _GAP = 0.05
 _LINE_SPACING = 1.25
 
@@ -169,15 +171,17 @@ def number_text(value, digits=4):
 
 
 def count_text(n, nouns):
-    """``"1 channel"``, ``"2 channels"``: a count with its noun, given as the plural."""
-    return f"{n} {nouns[:-1] if str(n) == '1' else nouns}"
+    """``"1 channel"``, ``"20,480 pixels"``: a count with its noun, given as the
+    plural."""
+    number = f"{n:,}" if isinstance(n, (int, np.integer)) and n >= 10_000 else str(n)
+    return f"{number} {nouns[:-1] if number == '1' else nouns}"
 
 
-def power_text(value):
+def power_text(value, plain=(1e-3, 1e5)):
     """A round number for an axis: as :func:`number_text`, but with a power of ten below
-    0.001 and from 100000 on."""
+    the first and from the second value of ``plain`` on."""
     value = float(value)
-    if value == 0 or 1e-3 <= abs(value) < 1e5:
+    if value == 0 or plain[0] <= abs(value) < plain[1]:
         return number_text(value)
     digits, exponent = f"{value:.2e}".split("e")
     exponent = int(exponent)
@@ -388,9 +392,26 @@ def _height_of_the_panels(figure, renderer):
     """Inches that the panels take. Images that fill the width of the figure may be lower
     than the room that they were given."""
     figure.get_layout_engine().execute(figure)
+    if _break_labels_of_images(figure):
+        figure.get_layout_engine().execute(figure)
     boxes = [ax.get_tightbbox(renderer) for ax in figure.axes if ax.get_visible()]
     top, bottom = max(box.y1 for box in boxes), min(box.y0 for box in boxes)
     return (top - bottom) / figure.dpi + 0.06  # the h_pad of page_figure on both sides
+
+
+def _break_labels_of_images(figure):
+    """Break the labels below images that the layout made narrower than planned: labels
+    beside each other must not touch. Returns whether one was broken."""
+    is_broken = False
+    for ax in figure.axes:
+        if ax.get_aspect() == "auto" or not ax.get_xlabel():
+            continue
+        ax.apply_aspect()
+        width = ax.get_position().width * figure.get_size_inches()[0]
+        label = wrap_text(ax.get_xlabel(), label_width(width))
+        is_broken |= label != ax.get_xlabel()
+        ax.set_xlabel(label)
+    return is_broken
 
 
 def keep_on_page(figure, texts):
@@ -632,7 +653,7 @@ def beam_text(beam):
     return f"{size}, position angle\N{NO-BREAK SPACE}{turned}"
 
 
-def place_text(l, m):  # noqa: E741
+def place_text(l, m, frame=None):  # noqa: E741
     """A place in an image in words, as ``"4 arcsec east and 12 arcsec south of the
     centre"``.
 
@@ -640,8 +661,13 @@ def place_text(l, m):  # noqa: E741
     ----------
     l, m : float
         Offsets from the centre to the east and to the north in radians.
+    frame : SkyFrame, optional
+        Of the image whose unit the offsets get. ``None`` (default): the unit in which
+        they are short numbers.
     """
     unit, factor = angle_unit(max(abs(l), abs(m)), beam=True)
+    if frame is not None:
+        unit, factor = frame.unit, frame.factor
     parts = [
         f"{number_text(abs(offset) * factor, 3)} {unit} {below if offset < 0 else above}"
         for offset, above, below in ((l, "east", "west"), (m, "north", "south"))
@@ -780,7 +806,11 @@ def _write_ticks(ax, name, ticks):
 
     limits = getattr(ax, f"get_{name}lim")()
     axis = getattr(ax, f"{name}axis")
-    axis.set_ticks(ticks, labels=[power_text(tick) for tick in ticks])
+    labels = [power_text(tick) for tick in ticks]
+    if labels != [number_text(tick) for tick in ticks]:
+        # With a power of ten among them all are powers: 10⁴ beside 10⁶, not 10000.
+        labels = [power_text(tick, (0.099, 1e3)) for tick in ticks]
+    axis.set_ticks(ticks, labels=labels)
     axis.set_minor_formatter(NullFormatter())
     getattr(ax, f"set_{name}lim")(limits)
 
@@ -1101,23 +1131,34 @@ def _offset_ticks(low, high, length, is_horizontal):
 
     Numbers beside each other (``is_horizontal``) take their width and two spaces, numbers
     above each other the height of three lines. The steps are 1, 2 or 5 times a power of
-    ten, or 4 if these give fewer than three numbers.
+    ten. If these give fewer than three numbers, other steps, 6 numbers and less room
+    follow.
     """
     inch = length / (high - low)
-    room = 0.33
     power = 10.0 ** np.floor(np.log10(high - low))
+    usual = (10, 5, 2, 1, 0.5, 0.2, 0.1)
+    others = (8, 6, 4, 3, 2.5, 1.5, 0.8, 0.6, 0.4, 0.3, 0.25, 0.15)
+    wide, narrow = (0.07, 0.045) if is_horizontal else (0.33, 0.2)
     chosen = np.array([])
-    for multiples in ((10, 5, 2, 1, 0.5, 0.2, 0.1), (4, 0.4)):
+    for most, multiples, space in (
+        (5, usual, wide),
+        (5, (4, 0.4), wide),
+        (5, (3, 0.3), wide),
+        (6, usual, wide),
+        (5, usual, narrow),
+        (5, others, narrow),
+    ):
         if len(chosen) >= 3:
             break
         for step in np.multiply(multiples, power):
             ticks = np.arange(np.ceil(low / step), np.floor(high / step) + 1)
             ticks = step * ticks + 0.0  # no -0
-            if len(ticks) > 5:
+            if len(ticks) > most:
                 break
+            room = space
             if is_horizontal and len(ticks) > 1:
                 widths = np.array([text_width(number_text(tick)) for tick in ticks])
-                room = 0.07 + 0.5 * np.max(widths[1:] + widths[:-1])
+                room += 0.5 * np.max(widths[1:] + widths[:-1])
             if len(ticks) > 1 and step * inch < room:
                 break
             if len(ticks) > len(chosen):
@@ -1152,11 +1193,19 @@ def label_sky_axes(axes, frame, size):
                         if frame.origin == (0.0, 0.0)
                         else f"{direction.capitalize()} of the middle"
                     )
-                    write(wrap_text(f"{label} ({frame.unit})", max(1.05 * length, 0.9)))
+                    write(wrap_text(f"{label} ({frame.unit})", label_width(length)))
 
 
-def draw_beam(ax, beam, frame):
-    """Draw the restoring beam in the lower left corner of an image, at its true size.
+def label_width(length):
+    """Inches that the label of an axis of ``length`` inches may take: a little more than
+    the axis (images beside each other are 0.1 inch apart), and never less than its longest
+    word needs."""
+    return max(length + 0.08, 0.9)
+
+
+def draw_beam(ax, beam, frame, width):
+    """Draw the restoring beam in the lower left corner of an image, at its true size. One
+    that is large beside the image is only an outline.
 
     Parameters
     ----------
@@ -1165,15 +1214,24 @@ def draw_beam(ax, beam, frame):
     beam : array_like, [3]
         As for :func:`beam_text`.
     frame : SkyFrame
+    width : float
+        Of the image in inches.
+
+    Returns
+    -------
+    bool
+        Whether it is drawn: no beam, or one smaller than a dot, is not.
     """
     from matplotlib.patches import Ellipse
 
     major, minor, angle = (float(value) for value in beam)
     if not np.isfinite([major, minor, angle]).all() or minor <= 0:
-        return
+        return False
     major, minor = major * frame.factor, minor * frame.factor
     left, right = ax.get_xlim()
     bottom, top = ax.get_ylim()
+    if major * width / (left - right) < _SMALLEST_BEAM:
+        return False
     half_l, half_m = (
         0.5 * np.hypot(major * along, minor * across)
         for along, across in (
@@ -1181,22 +1239,29 @@ def draw_beam(ax, beam, frame):
             (np.cos(angle), np.sin(angle)),
         )
     )
-    # l grows to the left: the major axis points along (l, m) = (sin, cos) of the angle.
-    ax.add_patch(
-        Ellipse(
-            (
-                left - 0.04 * (left - right) - half_l,
-                bottom + 0.04 * (top - bottom) + half_m,
-            ),
-            minor,
-            major,
-            angle=-angle * RADIANS_TO_DEGREES,
-            facecolor="white",
-            edgecolor="black",
-            linewidth=0.7,
-            zorder=5,
+    looks = [{"facecolor": "white", "edgecolor": "black", "linewidth": 0.7}]
+    if max(half_l / (left - right), half_m / (top - bottom)) > 0.125:
+        looks = [
+            {"facecolor": "none", "edgecolor": color, "linewidth": line_width}
+            for color, line_width in (("black", 2.2), ("white", 1.0))
+        ]
+    for look in looks:
+        # l grows to the left: the major axis points along (l, m) = (sin, cos) of the
+        # angle.
+        ax.add_patch(
+            Ellipse(
+                (
+                    left - 0.04 * (left - right) - half_l,
+                    bottom + 0.04 * (top - bottom) + half_m,
+                ),
+                minor,
+                major,
+                angle=-angle * RADIANS_TO_DEGREES,
+                zorder=5,
+                **look,
+            )
         )
-    )
+    return True
 
 
 def draw_electric_field(ax, stokes_q, stokes_u, where, frame, size):
@@ -1292,7 +1357,7 @@ def add_color_bar(figure, image, axes, label, height):
     axes : matplotlib.axes.Axes or list of them
         The images that share the color bar.
     label : str
-        The quantity and its unit.
+        The quantity and its unit. ``" per "`` is written as ``"/"`` beside a small image.
     height : float
         Of the images in inches, for the number of the ticks.
 
@@ -1309,7 +1374,9 @@ def add_color_bar(figure, image, axes, label, height):
     bar = figure.colorbar(
         image, ax=axes, pad=0.02, aspect=22, extend="min" if below else "neither"
     )
-    bar.set_label(wrap_text(label, max(1.1 * height, 0.8)), size=TEXT_SIZE, color=INK)
+    if text_width(label) > height:
+        label = label.replace(" per ", "/")
+    bar.set_label(wrap_text(label, max(1.05 * height, 0.8)), size=TEXT_SIZE, color=INK)
     bar.outline.set_linewidth(0.6)
     style_axes(bar.ax)
     if isinstance(norm, AsinhNorm):
@@ -1327,18 +1394,23 @@ def add_color_bar(figure, image, axes, label, height):
             for tick in locator.tick_values(norm.vmin, norm.vmax)
             if norm.vmin <= tick <= norm.vmax
         ]
-    bar.set_ticks(ticks, labels=[number_text(tick, 6) for tick in ticks])
+    labels = [
+        power_text(tick) if 0 < abs(tick) < 0.99e-4 else number_text(tick, 6)
+        for tick in ticks
+    ]
+    bar.set_ticks(ticks, labels=labels)
     bar.ax.minorticks_off()
     return bar
 
 
 def _asinh_ticks(norm, distance):
-    """0 and the round numbers 1, 3, 10, 30, ... of both signs, or powers of ten alone
-    where the scale has little room, at least ``distance`` apart as a part of the color
-    bar."""
+    """0 and the round numbers 1, 3, 10, 30, ... of both signs, at least ``distance`` apart
+    as a part of the color bar; powers of ten alone where the scale has little room or
+    more than four decades."""
     limit = max(abs(norm.vmin), abs(norm.vmax))
     decade = float(norm(limit) - norm(0.1 * limit))
-    digits = (1, 3) if decade >= 2 * distance else (1,)
+    is_long = limit > 1e4 * norm.linear_width
+    digits = (1, 3) if decade >= 2 * distance and not is_long else (1,)
     step = max(1, int(np.ceil(distance / decade)))
     highest = int(np.floor(np.log10(limit)))
     round_numbers = [
