@@ -85,6 +85,8 @@ complex64, which the reference refuses, with an error below 1e-6 Jy for a
 source of 1 Jy out to 10 degrees from the phase centre. ``vis=gpu``
 (``_kernels.gpu.vis``) has the same bound for complex64, and hands complex128,
 in which the simulator and the weight matrix calculate, over to ``vis=fast``.
+Both also take the phase centres as ``direction_offset`` and calculate the offsets
+of the sources from them, so that a mosaic needs no array of times x sources.
 The ``aw`` entries (one w layer of the gridder with the beams of the antennas, and
 its adjoint) are those of ``gridders/aw_projection/aw_projection_grid_cpp``.
 ``aw=fast`` (``_kernels.fast.aw``) agrees with the reference to 1e-6 of the largest

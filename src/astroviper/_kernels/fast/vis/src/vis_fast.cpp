@@ -68,6 +68,18 @@ SkyFrame sky_frame(double ra, double dec) {
             {-sin_dec * cos_ra, -sin_dec * sin_ra, cos_dec}};
 }
 
+// offset[3] = (l, m, n - 1) of the direction with the unit vector `toward` from that of `center`. Near
+// the center n - 1 comes from l and m, because the difference of n and 1 would be rounded there.
+void set_direction_offset(const SkyFrame& center, const double* toward, double* offset) {
+    const auto along = [toward](const double* axis) {
+        return axis[0] * toward[0] + axis[1] * toward[1] + axis[2] * toward[2];
+    };
+    const double l = along(center.east), m = along(center.north), n = along(center.toward);
+    offset[0] = l;
+    offset[1] = m;
+    offset[2] = n > 0.0 ? -(l * l + m * m) / (1.0 + n) : n - 1.0;
+}
+
 // What the threads of a call share: its arguments in the form that the blocks take.
 struct Plan {
     // The polynomials of a beam model as AntennaGroup has them, empty for a model without a table.
@@ -166,6 +178,7 @@ private:
     std::vector<double> uvw_;          // [n_baseline, 3]
     std::vector<double> antenna_uvw_;  // [n_antenna, 3], for complex64
     double uvw_difference_ = 0.0;      // m, between these two, from AntennaUvw::solve()
+    SkyFrame phase_center_;            // for a call with the phase centres
     Aligned<Sources> sources_ = allocate<Sources>(1);
     Aligned<double> first_, second_;   // as in Block
     std::vector<double> work_;         // of sample_jones()
@@ -228,6 +241,11 @@ void Worker::set_time(i64 time) {
             if (group_of_antenna_[a] == g) *next++ = a;
     }
 
+    if (call_.phase_center_ra_dec != nullptr) {
+        const i64 center = 2 * (call_.n_offset_time == 1 ? 0 : time);
+        phase_center_ = sky_frame(scalar_load(call_.phase_center_ra_dec, center),
+                                  scalar_load(call_.phase_center_ra_dec, center + 1));
+    }
     std::memcpy(uvw_.data(), call_.uvw + time * call_.n_baseline * 3, uvw_.size() * sizeof(double));
     if (call_.single) uvw_difference_ = plan_.antenna_uvw.solve(uvw_.data(), antenna_uvw_.data());
 }
@@ -303,15 +321,20 @@ i64 Worker::set_sources(i64 time, i64 channel, i64 begin, i64 end) {
     const auto* const all_flux = reinterpret_cast<const double*>(call_.flux);
     for (i64 i = 0; i < n_filled; ++i) {
         const i64 s = begin + std::min(i, n - 1);
-        const i64 position = 2 * (position_row + s), offset = 3 * (offset_row + s);
+        const i64 position = 2 * (position_row + s);
         const i64 flux = 8 * ((s * call_.n_flux_time + flux_time) * call_.n_flux_frequency + flux_channel);
         const SkyFrame frame = sky_frame(scalar_load(call_.source_ra_dec, position),
                                          scalar_load(call_.source_ra_dec, position + 1));
+        double offset[3];
+        if (call_.phase_center_ra_dec != nullptr)
+            set_direction_offset(phase_center_, frame.toward, offset);
+        else
+            for (i64 x = 0; x < 3; ++x) offset[x] = scalar_load(call_.direction_offset, 3 * (offset_row + s) + x);
         for (i64 x = 0; x < 3; ++x) {
             sources.toward[x][i] = frame.toward[x];
             sources.east[x][i] = frame.east[x];
             sources.north[x][i] = frame.north[x];
-            sources.offset[x][i] = scalar_load(call_.direction_offset, offset + x);
+            sources.offset[x][i] = offset[x];
         }
         for (i64 x = 0; x < 8; ++x) sources.flux[x][i] = i < n ? scalar_load(all_flux, flux + x) : 0.0;
     }

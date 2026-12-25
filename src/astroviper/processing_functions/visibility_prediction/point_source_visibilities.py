@@ -183,14 +183,18 @@ def add_point_source_visibilities(
     if sizes["n_source"] == 0:
         return
     of_antennas = dict(antenna_response)
-    phase_center = of_antennas.pop("phase_center_ra_dec")
+    offset = of_antennas.pop("phase_center_ra_dec")
+    if implementation == "numpy" or not kernel_makes_direction_offsets(
+        visibility.dtype, kernels
+    ):
+        offset = direction_offset(offset[:, None], ra_dec)
     arguments = {
         "uvw": uvw,
         "antenna1": antenna1,
         "antenna2": antenna2,
         "frequency": frequency,
         "point_source_flux": point_source_flux,
-        "direction_offset": direction_offset(phase_center[:, None], ra_dec),
+        "direction_offset": offset,
         "point_source_ra_dec": ra_dec,
         **of_antennas,
     }
@@ -215,6 +219,34 @@ def add_point_source_visibilities(
         )
     if not in_place:
         visibility += total
+
+
+def kernel_makes_direction_offsets(dtype, kernels: str | dict | None) -> bool:
+    """Whether the kernel calculates the offsets of the sources from the phase centres.
+
+    ``vis=fast`` and ``vis=gpu`` do this for ``complex64`` visibilities, for one time after
+    the other. In the other cases :func:`add_point_source_visibilities` makes an array of
+    phase centres x sources. In double precision both ways would differ by the rounding of
+    the offsets, 1e-10 rad in the phase of a long baseline, but there ``vis=fast`` agrees with
+    the reference to 1e-12.
+
+    Parameters
+    ----------
+    dtype : numpy.dtype or type
+        Of the visibilities.
+    kernels : str, dict or None
+        As :func:`add_point_source_visibilities` takes them.
+
+    Returns
+    -------
+    bool
+    """
+    kernel = "ref"
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        kernel = parse_kernels(kernels).selection["vis"]
+    return kernel != "ref" and np.dtype(dtype) == np.complex64
 
 
 def _broadcast_index(n: int, size: int) -> int:

@@ -44,6 +44,7 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 )
 from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
     add_point_source_visibilities,
+    kernel_makes_direction_offsets,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -344,7 +345,9 @@ def add_direct_sum(
         pixels,
         frame=sky_model.frame,
         direction_frame=sky_model.frame,
-        n_phase_center=len(data.antenna_response["phase_center_ra_dec"]),
+        n_phase_center=1
+        if kernel_makes_direction_offsets(visibility.dtype, kernels)
+        else len(data.antenna_response["phase_center_ra_dec"]),
         polarization_frame="image_axes",
     ):
         add_point_source_visibilities(

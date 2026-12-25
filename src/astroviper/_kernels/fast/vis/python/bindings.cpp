@@ -2,8 +2,9 @@
 // the reference (visibility_kernel_cpp) after the instruction set. It returns "fast", or, with
 // nothing written, "declined" for a call that the reference shall judge, which __init__.py then
 // calls. Only a complex64 visibility, which the reference does not take, is judged here, with the
-// errors that the reference has for a complex128 one. Without an instruction set it only judges
-// the call, for the version on the GPU (gpu/vis.py), which takes the same calls.
+// errors that the reference has for a complex128 one. direction_offset can also be the phase centres
+// (see __init__.py). Without an instruction set it only judges the call, for the version on the GPU
+// (gpu/vis.py), which takes the same calls.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -102,7 +103,9 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
         !take(frequency, {call.n_frequency}, out, call.frequency) ||
         !take(correlation_index, {call.n_polarization}, out, call.correlation_index) ||
         !take(flux, {call.n_source, call.n_flux_time, call.n_flux_frequency, 4}, out, call.flux) ||
-        !take(direction_offset, {call.n_offset_time, call.n_source, 3}, out, call.direction_offset) ||
+        !(direction_offset.ndim() == 2
+              ? take(direction_offset, {call.n_offset_time, 2}, out, call.phase_center_ra_dec)
+              : take(direction_offset, {call.n_offset_time, call.n_source, 3}, out, call.direction_offset)) ||
         !take(source_ra_dec, {call.n_source_time, call.n_source, 2}, out, call.source_ra_dec) ||
         !take(pointing_ra_dec, {call.n_pointing_time, call.n_pointing_antenna, 2}, out, call.pointing_ra_dec) ||
         !take(beam_model_map, {call.n_antenna}, out, call.beam_model_map) ||

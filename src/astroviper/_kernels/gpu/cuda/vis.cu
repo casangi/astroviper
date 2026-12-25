@@ -161,6 +161,24 @@ __global__ void source_frames(const double2* __restrict__ ra_dec, i64 n, double*
     }
 }
 
+// offset[n_time, n_source, 3]: (l, m, n - 1) of each source from the phase centre of each time. The frames are those of
+// source_frames(): [n_frame_time, n_source, 8] of the sources and [n_center_time, 8] of the phase centres.
+__global__ void direction_offsets(const double* __restrict__ sources, i64 n_frame_time,
+                                  const double* __restrict__ centers, i64 n_center_time, i64 n_time, i64 n_source,
+                                  double* __restrict__ offset) {
+    for (i64 i = blockIdx.x * (i64)blockDim.x + threadIdx.x; i < n_time * n_source; i += gridDim.x * (i64)blockDim.x) {
+        const i64 time = i / n_source, s = i % n_source;
+        const double* const toward = sources + 8 * ((n_frame_time == 1 ? 0 : time) * n_source + s);
+        const double* const center = centers + 8 * (n_center_time == 1 ? 0 : time);
+        const double l = fma(center[3], toward[0], center[4] * toward[1]);
+        const double m = dot(center + 5, toward), n = dot(center, toward);
+        offset[3 * i] = l;
+        offset[3 * i + 1] = m;
+        // Near the phase centre the difference of n and 1 would be rounded.
+        offset[3 * i + 2] = n > 0.0 ? -fma(l, l, m * m) / (1.0 + n) : n - 1.0;
+    }
+}
+
 // second[pair, source, antenna, 2]: E_0j and E_1j, each with j = 0 and 1 in a float4.
 // first[pair, source, antenna, Rows]: Rows sums F_pj, each with j = 0 and 1. Of the sum g launch.selection has the p
 // (bit 5 g) and whether it has the elements (i, j) = (0, 0), (0, 1), (1, 0) and (1, 1) (the next four bits).

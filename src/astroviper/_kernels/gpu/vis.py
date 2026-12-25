@@ -17,6 +17,9 @@ for equal sources at one place, whose errors are the same). The bits do not depe
 the device memory that a call may use. For the symmetric beam models a NaN in a
 parallactic angle does not reach the same visibilities as in the reference.
 
+As for ``vis=fast``, ``direction_offset`` can also be the phase centres,
+``[n_time | 1, 2]`` in rad. Then the offsets of the sources are made on the device.
+
 How it works:
 
 * The Jones matrices and the phases are calculated for antennas; what remains for a
@@ -520,6 +523,9 @@ class _Prediction:
             for name in ("point_source_ra_dec", "direction_offset", "point_source_flux")
         )
         n_pair, n_sum = n_time * n_frequency, 1 - (-n_source // _PART)
+        n_offset, n_center = min(offset[0], n_time), 0
+        if len(offset) == 2:  # the phase centres
+            n_offset, n_center = min(max(offset[0], ra_dec[0]), n_time), n_offset
         fast = _fast()
         n_interval = int(fast.RADIAL_END * fast.RADIAL_INTERVALS_PER_UNIT)
         return (
@@ -528,7 +534,8 @@ class _Prediction:
             + 16 * (len(self.codes) + 2) * self.n_antenna * n_pair * n_source
             + 32 * len(self.codes) * self.n_baseline * n_pair * n_sum
             + (16 + 64) * min(ra_dec[0], n_time) * n_source  # with the frames
-            + 24 * min(offset[0], n_time) * n_source
+            + 24 * n_offset * n_source
+            + (16 + 64) * n_center
             + 32 * min(flux[1], n_time) * min(flux[2], n_frequency) * n_source
             + 16 * _runtime.POOL_UNIT  # as the pool rounds the arrays up
         )
@@ -556,7 +563,8 @@ class _Prediction:
         lock. ``stats`` receives the times for the trace line."""
         cp, n_code = device.cp, len(self.codes)
         start = time.perf_counter()
-        names = ("source_frames", f"fields<{n_code}>", f"sums<{n_code}>", "add_parts")
+        names = ("source_frames", "direction_offsets", f"fields<{n_code}>")
+        names += (f"sums<{n_code}>", "add_parts")
         kernels = device.module("vis", names)
         kernels = [kernels[name] for name in names]
         begin = time.perf_counter()
@@ -605,11 +613,29 @@ class _Prediction:
             """Launches a short kernel over n items."""
             kernel((-(-n // _THREADS),), (_THREADS,), args)
 
-        source_frames, fields, sums, add_parts = kernels
+        def frames_of(ra_dec):
+            """The frames of directions, ``[..., 8]``."""
+            n = ra_dec.size // 2
+            frames = cp.empty((*ra_dec.shape[:-1], 8))
+            cover(source_frames, n, ra_dec, np.int64(n), frames)
+            return frames
+
+        source_frames, direction_offsets, fields, sums, add_parts = kernels
         ra_dec = upload("point_source_ra_dec", np.float64, times, sources)
-        offset = upload("direction_offset", np.float64, times, sources)
+        frames = frames_of(ra_dec)
         flux = upload("point_source_flux", np.complex64, sources, times, channels)
         n_source, n_channel = ra_dec.shape[1], channels.stop - channels.start
+        if self.call["direction_offset"].ndim == 3:
+            offset = upload("direction_offset", np.float64, times, sources)
+        else:
+            centers = frames_of(upload("direction_offset", np.float64, times))
+            shape = (max(len(centers), len(frames)), n_source)
+            offset = cp.empty((*shape, 3))
+            sizes = [np.int64(n) for n in (len(frames), len(centers), *shape)]
+            cover(
+                direction_offsets, shape[0] * n_source,
+                frames, sizes[0], centers, *sizes[1:], offset,
+            )  # fmt: skip
         launch = np.array(
             (self.n_antenna, self.n_baseline, n_source, n_channel)
             + (channels.start, self.n_frequency, len(ra_dec), len(offset))
@@ -618,8 +644,6 @@ class _Prediction:
             + (self.call["circular_receptors"], self.selection),
             _LAUNCH,
         )
-        frames = cp.empty((ra_dec.size // 2, 8))
-        cover(source_frames, len(frames), ra_dec, np.int64(len(frames)), frames)
         n_part, n_pair = -(-n_source // _PART), (times.stop - times.start) * n_channel
         fields(
             (n_part, self.n_antenna, n_pair),
@@ -643,13 +667,17 @@ class _Prediction:
 # -------------------------------------------------------------------------- the prewarm
 def _prewarm(limit=None):
     """Compiles the kernels and runs them on a small call, with all Mueller elements and
-    with those of the diagonal; ``RuntimeError`` if the GPU does not run it."""
+    with those of the diagonal, and with offsets of the sources and with a phase centre;
+    ``RuntimeError`` if the GPU does not run it."""
     n_time, n_antenna, n_source = 2, 3, 300
     antenna1, antenna2 = np.triu_indices(n_antenna, 1)
     angles = np.zeros((n_time, n_antenna))
     beam = {"kind": "analytic", "func": "airy", "max_rad_1GHz": 0.8 * np.pi / 180}
     beam |= {"dish_diameter": 25.0, "blockage_diameter": 0.0}
-    for mueller_selection in (np.arange(16), np.array([0, 5, 10, 15])):
+    for mueller_selection, direction_offset in (
+        (np.arange(16), np.zeros((1, n_source, 3))),
+        (np.array([0, 5, 10, 15]), np.zeros((1, 2))),
+    ):
         call = {
             "visibility": np.zeros((n_time, antenna1.size, 1, 4), np.complex64),
             "uvw": np.zeros((n_time, antenna1.size, 3)),
@@ -658,7 +686,7 @@ def _prewarm(limit=None):
             "frequency": np.array([3e9]),
             "correlation_index": np.arange(4),
             "point_source_flux": np.ones((n_source, 1, 1, 4), complex),
-            "direction_offset": np.zeros((1, n_source, 3)),
+            "direction_offset": direction_offset,
             "point_source_ra_dec": np.zeros((1, n_source, 2)),
             "pointing_ra_dec": np.zeros((1, 1, 2)),
             "beam_model_map": np.zeros(n_antenna, int),

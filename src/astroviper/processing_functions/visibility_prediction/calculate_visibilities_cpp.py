@@ -55,7 +55,8 @@ def calculate_visibilities_cpp(
     and the same result to rounding: the kernel evaluates the phase as the direct
     Fourier transform does (``cos_sin_of_turns``), the NumPy implementation with
     ``np.exp``. With ``vis=fast`` or ``vis=gpu``, ``visibility`` can also be
-    ``complex64``. In addition:
+    ``complex64``, and ``direction_offset`` the phase centres, ``[n_time | 1, 2]`` in
+    rad. In addition:
 
     Parameters
     ----------

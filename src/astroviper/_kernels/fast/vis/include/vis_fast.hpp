@@ -24,7 +24,10 @@ struct Call {
     const double* frequency = nullptr;                // [n_frequency], Hz
     const i64* correlation_index = nullptr;           // [n_polarization], 0..3 in the order pp, pq, qp, qq
     const std::complex<double>* flux = nullptr;       // [n_source, n_flux_time, n_flux_frequency, 4], Jy
-    const double* direction_offset = nullptr;         // [n_offset_time, n_source, 3], (l, m, n - 1)
+    // The offsets (l, m, n - 1) of the sources from the phase centre, [n_offset_time, n_source, 3], or
+    // null and the phase centres, [n_offset_time, 2], rad.
+    const double* direction_offset = nullptr;
+    const double* phase_center_ra_dec = nullptr;
     const double* source_ra_dec = nullptr;            // [n_source_time, n_source, 2], rad
     const double* pointing_ra_dec = nullptr;          // [n_pointing_time, n_pointing_antenna, 2], rad
     const i64* beam_model_map = nullptr;              // [n_antenna]

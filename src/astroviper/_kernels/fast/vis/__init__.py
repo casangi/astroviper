@@ -22,6 +22,11 @@ Precision. It follows the dtype of ``visibility``:
 The bits of a visibility do not depend on ``processing_function_threads``, on the
 instruction set or on the other times and channels of the call.
 
+``direction_offset`` can also be the phase centres, ``[n_time | 1, 2]`` in rad. Then the
+offsets of the sources are calculated for one time and 128 sources after the other, and
+there is no array of times x sources, which for a mosaic takes longer to make than the
+sum. They agree with ``direction_offset()`` of ``coordinate_transforms`` to 4e-16.
+
 What makes it fast:
 
 * The Jones matrices and the phases are calculated for antennas, not for baselines.
@@ -121,6 +126,7 @@ def _run(isa, visibility, args, kwargs):
     if path != DECLINED:
         return
     report_path("vis", DECLINED)
+    args, kwargs = _with_offsets(args, kwargs)
     reference = impl("vis", "calculate_visibilities", "ref")
     if getattr(visibility, "dtype", None) != np.complex64:
         reference(visibility, *args, **kwargs)
@@ -129,3 +135,22 @@ def _run(isa, visibility, args, kwargs):
     total = np.zeros(visibility.shape, np.complex128)
     reference(total, *args, **kwargs)
     visibility += total
+
+
+def _with_offsets(args, kwargs):
+    """The arguments after ``visibility`` for the reference: it takes the offsets of the
+    sources, not the phase centres."""
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        direction_offset,
+    )
+
+    names = ("direction_offset", "point_source_ra_dec")
+    place = 6  # of the first one of the two
+    of_call = dict(zip(names, args[place:], strict=False)) | kwargs
+    phase_center = of_call.get("direction_offset")
+    if np.shape(phase_center)[1:] != (2,):
+        return args, kwargs
+    offset = direction_offset(phase_center[:, None], of_call["point_source_ra_dec"])
+    if "direction_offset" in kwargs:
+        return args, kwargs | {"direction_offset": offset}
+    return (*args[:place], offset, *args[place + 1 :]), kwargs

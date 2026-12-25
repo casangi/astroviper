@@ -208,7 +208,9 @@ FFTs and the factor of the layer.
   Its setup also makes the PSFs of the regions, and its model updates clean with them.
 - The prediction needs the baselines about the phase centre of each time. The group
   `tangent_plane` has them under the role `uvw_phase_center`.
-- The prediction holds the direction of each pixel from each phase centre.
+- The prediction holds the direction of each pixel from each phase centre, except in
+  single precision with `vis=fast` or `vis=gpu`: these calculate it themselves
+  (`kernel_makes_direction_offsets`).
   `image_point_sources` gets the number of phase centres (`n_phase_center`) and makes
   its blocks of pixels small enough: 32 MB for each.
 - The PSF of a mosaic is that of the weights times the overlap of two round beams
