@@ -11,10 +11,12 @@ import xarray as xr
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 
+from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
     baseline_antennas,
     calculate_observation_geometry,
+    drop_times_outside_image,
     phase_center_frame,
 )
 from astroviper.processing_functions.simulation.measurement_set_layout import (
@@ -27,7 +29,20 @@ from astroviper.processing_functions.simulation.measurement_set_layout import (
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
-from tests.unit.processing_functions.simulation.exact_interferometer import unit_vector
+from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    make_antenna_response,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
+    add_point_source_visibilities,
+)
+from tests.unit.processing_functions.simulation.exact_interferometer import (
+    mueller_terms,
+    unit_vector,
+)
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
 
 N_TIME, N_ANTENNA, STEP = 5, 4, 0.9  # STEP in s
 TIME = make_time_coordinate(
@@ -512,3 +527,92 @@ def test_a_refused_processing_set_is_not_changed():
         xds = ms_xdt["observation_geometry_xds"].dataset
         difference = xds.POINTING_RA_DEC - xds.PHASE_CENTER_RA_DEC
         assert "pointing_xds" not in ms_xdt.children and not difference.any()
+
+
+# ----------------------------------------------------------------------------
+# a mosaic for a small image
+# ----------------------------------------------------------------------------
+def mosaic():
+    """The VLA, with all antennas at the antipode of the field "east" at the time 3; ALMA,
+    with one antenna at this field at the time 2; and two times that do not see it."""
+    ps_xdt = processing_set()
+    keep_geometry(ps_xdt, direction_frame="fk5")
+    ps_xdt["other"] = ps_xdt["vla"].isel(time=[2, 3]).copy(deep=True)
+    antipode = FIELD_RA_DEC[1] * [1, -1] + [np.pi, 0]
+    ps_xdt["vla/observation_geometry_xds/POINTING_RA_DEC"][3] = antipode
+    ps_xdt["alma/observation_geometry_xds/POINTING_RA_DEC"][2, 1] = FIELD_RA_DEC[1]
+    return ps_xdt
+
+
+def test_times_whose_beams_do_not_reach_the_image_are_dropped():
+    """The other fields are 0.01 rad to the north and to the south. A beam ends 0.007 rad
+    from the middle of the image in this direction, and farther to the east and west."""
+    ps_xdt = mosaic()
+    time = ps_xdt["vla"].time.values
+    n_dropped = drop_times_outside_image(ps_xdt, FIELD_RA_DEC[1], [0.02, 2e-3], 5e-3)
+    assert n_dropped == 2 + 1 + 2
+    assert set(ps_xdt.children) == {"vla", "alma"}
+    np.testing.assert_array_equal(ps_xdt["alma"].time, time[[0, 1, 2, 4]])
+    # Only the antipode, with the same l and m as the field, is outside of a larger image.
+    of_larger = mosaic()
+    n_dropped = drop_times_outside_image(of_larger, FIELD_RA_DEC[1], [0.02, 9e-3], 5e-3)
+    assert n_dropped == 1 and "other" in of_larger.children
+    np.testing.assert_array_equal(of_larger["vla"].time, time[[0, 1, 2, 4]])
+
+    # What is left still belongs together: visibilities against the exact interferometer.
+    kept = [0, 1, 4]
+    ms_xdt = ps_xdt["vla"]
+    np.testing.assert_array_equal(ms_xdt.time, time[kept])
+    geometry = ms_xdt["observation_geometry_xds"]
+    models = [aperture_model(seed, (0.4, 1.5)) for seed in (1, 2, 3)]
+    labels = ["XX", "XY", "YX", "YY"]
+    antenna1, antenna2 = baseline_antennas(ms_xdt)
+    uvw = np.random.default_rng(6).uniform(-90, 90, (N_TIME, 2, 3))
+    flux = np.array([[0.7, 0.2j, -0.2j, 0.4]])
+    source_ra_dec = FIELD_RA_DEC[1:2] + 3e-3
+    visibility = np.zeros((3, 2, 1, 4), complex)
+    add_point_source_visibilities(
+        visibility,
+        uvw[kept],
+        antenna1,
+        antenna2,
+        [1.1e9],
+        flux[:, None, None],
+        source_ra_dec[None],
+        make_antenna_response(
+            labels,
+            geometry.PHASE_CENTER_RA_DEC.values,
+            geometry.POINTING_RA_DEC.values,
+            geometry.ZENITH_DIRECTION.values,
+            geometry.BEAM_MODEL_MAP.values,
+            pack_beam_models([as_dataset(model, labels) for model in models], [1.1e9]),
+            np.arange(16),
+            geometry.ANTENNA_RECEPTOR_ANGLE.values,
+        ),
+    )
+    geometry = calculate_observation_geometry(measurement_set(), "base", "fk5")
+    expected = mueller_terms(
+        uvw=uvw,
+        antenna1=[1, 0],
+        antenna2=[3, 2],
+        frequency=[1.1e9],
+        circular=False,
+        flux=flux,
+        source_ra_dec=source_ra_dec,
+        phase_center_ra_dec=FIELD_RA_DEC[FIELD_OF_TIME],
+        pointing_ra_dec=POINTING,
+        zenith=geometry["zenith_direction"],
+        receptor_angle=RECEPTOR_ANGLE,
+        models=models,
+        beam_model_map=[1, 0, 2, 1],
+    ).sum(axis=-1)[kept]
+    assert np.abs(expected).max() > 0.1
+    np.testing.assert_allclose(visibility, expected, rtol=0, atol=1e-10)
+
+
+def test_no_time_is_dropped_without_a_geometry():
+    ps_xdt = mosaic()
+    del ps_xdt["alma"]["observation_geometry_xds"]
+    with pytest.raises(KeyError, match="'alma' has no observation_geometry_xds"):
+        drop_times_outside_image(ps_xdt, FIELD_RA_DEC[1], [0.02, 2e-3], 5e-3)
+    assert [ms_xdt.sizes["time"] for ms_xdt in ps_xdt.values()] == [5, 5, 2]

@@ -1,8 +1,12 @@
-"""Unit tests for :func:`next_fft_friendly_size`."""
+"""Unit tests for :func:`next_fft_friendly_size` and :func:`beam_grid_size`."""
+
+import numpy as np
 
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
+    beam_grid_size,
     next_fft_friendly_size,
 )
+from tests.unit.processing_functions.imaging.mosaic_test_data import make_image
 
 
 def _is_five_smooth(n):
@@ -61,3 +65,24 @@ class TestNextFftFriendlySize:
             assert next_fft_friendly_size(target, even=True) == 1
         assert next_fft_friendly_size(9830.9) == 10000
         assert next_fft_friendly_size(1001.5, even=True) == 1024
+
+
+def test_no_copy_of_a_beam_reaches_the_image():
+    """And with the next smaller size one does. The image is a window beside l = m = 0."""
+    n_pixels, cell, radius = np.array([40, 26]), 1e-3, 0.017
+    center = np.array([0.03, -0.01])
+    img_xds = make_image([1.0, 0.7], *n_pixels, cell, center=center)
+    # Two pointings that reach it, and two that do not: one of them beyond a corner.
+    offset = np.array([[0.036, 0.0], [-0.03, -0.022], [0.036, 0.029], [0.0, -0.3]])
+
+    def copies_are_outside(n, axis):
+        distance = np.abs(offset[:2, axis]) + radius + n_pixels[axis] * cell / 2
+        return np.all(distance <= n * cell)
+
+    size = beam_grid_size(img_xds, (center + offset).reshape(2, 2, 2), radius)
+    for axis, n in enumerate(size):
+        assert copies_are_outside(n, axis) and n % 2 == 0
+        smaller = [k for k in range(2, n, 2) if next_fft_friendly_size(k) == k]
+        assert not copies_are_outside(smaller[-1], axis)
+    # A grid is never smaller than the image.
+    assert beam_grid_size(img_xds, center + [[0.0, 0.0]], 1e-4) == (40, 30)

@@ -19,6 +19,7 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     sin_pixel_to_celestial_coord,
     sin_project,
     tan_project,
+    tangent_plane_uvw,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 
@@ -235,3 +236,54 @@ def test_meridian_convergence_is_the_turn_of_north():
     np.testing.assert_allclose(
         meridian_convergence(center, center + step), 1e-6 * np.sin(1.1), rtol=1e-6
     )
+
+
+def test_tangent_plane_uvw_keeps_the_phases_of_the_exact_interferometer():
+    """Sources around a tangent point that is 0.4 and 0.6 degrees from the phase centres,
+    with baselines up to 10 km at 3 GHz: 6e5 rad for each radian on the sky. The beam of
+    the antennas is much wider."""
+    tangent_point = np.array([0.02, 1.3])
+    degree = np.pi / 180
+    ra_dec = {
+        "phase_center": tangent_point + np.array([[2.0, 0.1], [-1.5, -0.4]]) * degree,
+        "source": tangent_point
+        + np.array([[1.8, 0.0], [0.1, -0.5], [0.0, 0.0]]) * degree,
+    }
+    uvw = np.random.default_rng(3).uniform(-1e4, 1e4, (2, 5, 3))
+    dish = {"dish_diameter": 0.1, "blockage_diameter": 0.0, "max_radius_1ghz": 9.0}
+    frequency = 3e9
+    result, phase_center_lm = tangent_plane_uvw(
+        uvw, ra_dec["phase_center"], tangent_point
+    )
+    assert uvw.shape == result.shape and phase_center_lm.shape == (2, 2)
+
+    start = exact.unit_vector(tangent_point)
+    north, east = exact.north_and_east(start)
+    for source_ra_dec in ra_dec["source"]:
+        arguments = {
+            "antenna1": np.zeros(5, int),
+            "antenna2": np.zeros(5, int),
+            "frequency": [frequency],
+            "circular": False,
+            "flux": np.array([[1.0, 0.0, 0.0, 0.0]]),
+            "source_ra_dec": source_ra_dec[None],
+            "phase_center_ra_dec": ra_dec["phase_center"],
+            "pointing_ra_dec": ra_dec["phase_center"][:, None],
+            "zenith": np.tile(exact.unit_vector([0.4, 0.6]), (2, 1, 1)),
+            "receptor_angle": [0.0],
+            "models": [dish],
+            "beam_model_map": [0],
+        }
+        with_phase, without = (
+            exact.mueller_terms(baselines, **arguments)[:, :, 0, 0, 0]
+            for baselines in (uvw, np.zeros_like(uvw))
+        )
+        source = exact.unit_vector(source_ra_dec)
+        l_and_m = np.array([source @ east, source @ north])
+        chord = source - exact.unit_vector(ra_dec["phase_center"])
+        cos_minus_one = -np.sum(chord**2, axis=1) / 2
+        path = np.einsum("tbi,ti->tb", result[..., :2], l_and_m - phase_center_lm)
+        path += result[..., 2] * cos_minus_one[:, None]
+        phase = 2 * np.pi * path * frequency / exact.SPEED_OF_LIGHT
+        error = np.angle(with_phase / without * np.exp(-1j * phase))
+        np.testing.assert_allclose(error, 0.0, atol=1e-8)

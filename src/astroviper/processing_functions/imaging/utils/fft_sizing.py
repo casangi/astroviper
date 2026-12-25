@@ -89,3 +89,46 @@ def padded_grid_size(image_lm, fft_padding):
         f"= [{raw_u:.1f}, {raw_v:.1f}] -> FFT-friendly [{n_u}, {n_v}]"
     )
     return np.array([n_u, n_v], dtype=int)
+
+
+def beam_grid_size(img_xds, pointing_lm, beam_radius):
+    """Size of the uv grid of a gridder that applies the beams of the antennas.
+
+    The FFT repeats the beam of each pointing with the width of the grid as period. This
+    width is chosen so that no copy reaches the image: it is at least half of the image,
+    plus the distance of the farthest pointing from the centre of the image, plus the
+    radius of the beam.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image, or a window of it, with the axes ``l`` and ``m`` in equal steps. Its centre
+        is the pixel ``n // 2`` of each axis.
+    pointing_lm : numpy.ndarray, [..., 2]
+        Direction cosines ``(l, m)`` in which the antennas point. Those whose beam does not
+        reach the image do not count. Do not grid their visibilities: a copy of the beam
+        could reach the image.
+    beam_radius : float, rad
+        Radius beyond which the beam is zero.
+
+    Returns
+    -------
+    tuple of int
+        ``(n_u, n_v)``, even sizes from :func:`next_fft_friendly_size`, at least the size of
+        the image.
+    """
+    import numpy as np
+
+    n_pixels = np.array([img_xds.sizes["l"], img_xds.sizes["m"]])
+    axes = [img_xds.l.values, img_xds.m.values]
+    cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
+    center = np.array([axis[len(axis) // 2] for axis in axes])
+    half_width = 0.5 * n_pixels * cell
+    distance = np.abs(np.reshape(pointing_lm, (-1, 2)) - center)
+    beyond = np.maximum(distance - half_width, 0.0)
+    distance = distance[np.hypot(*beyond.T) < beam_radius]
+    width = half_width + distance.max(axis=0, initial=0.0) + beam_radius
+    return tuple(
+        next_fft_friendly_size(max(np.ceil(w / c), n), even=True)
+        for w, c, n in zip(width, cell, n_pixels, strict=True)
+    )

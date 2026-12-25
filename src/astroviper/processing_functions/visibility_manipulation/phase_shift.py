@@ -7,6 +7,7 @@ from scipy.constants import speed_of_light
 
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     calculate_uvw_rotation,
+    tangent_plane_uvw,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -85,19 +86,19 @@ def phase_shift_visibilities(
             f"{phase_center.sizes['field_name']}."
         )
     new_phase_center = np.asarray(new_phase_center, dtype=np.float64)
-    uvw_rotation, direction = calculate_uvw_rotation(
-        phase_center.values[0], new_phase_center
-    )
-
     uvw = ms_xdt[data_group_in["uvw"]]
-    shifted_uvw = uvw.values @ uvw_rotation
     if common_tangent_reprojection:
-        # direction is (-l, -m, 1 - n) of the old phase centre at the new one
-        n = 1.0 - direction[2]
-        shifted_uvw[..., :2] += shifted_uvw[..., 2:] * direction[:2] / n
-        shifted_uvw[..., 2] /= n
-        path = shifted_uvw[..., :2] @ direction[:2]
+        shifted_uvw, phase_center_lm = tangent_plane_uvw(
+            uvw.values,
+            np.broadcast_to(phase_center.values, (len(uvw), 2)),
+            new_phase_center,
+        )
+        path = shifted_uvw[..., :2] @ -phase_center_lm[0]
     else:
+        uvw_rotation, direction = calculate_uvw_rotation(
+            phase_center.values[0], new_phase_center
+        )
+        shifted_uvw = uvw.values @ uvw_rotation
         path = shifted_uvw @ direction
     phase_per_metre = -2j * np.pi * ms_xdt.frequency.values / speed_of_light
     phasor = np.exp(path[..., np.newaxis] * phase_per_metre)

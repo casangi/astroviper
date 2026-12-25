@@ -8,7 +8,7 @@ cube image through the code.
 | Place | Contents |
 | --- | --- |
 | `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
-| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam |
+| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry of a mosaic |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
 | `model_update/` | Clean mask, deconvolution, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
@@ -144,6 +144,29 @@ and parallactic angle.
   `primary_beam_limit`. A run logs each of these warnings once, for all its channels.
 - A small residual does not prove that the model is right. Tests compare the
   model and the restored image with the true sky (`exact_small_field.py`).
+
+## Several pointings in one image
+
+All pointings of a mosaic share the tangent plane of the image, so one uv grid
+is enough. A gridder that applies the beams multiplies the image of each
+visibility by the beam at its pointing.
+
+- `add_tangent_plane_data_group` makes the data group `tangent_plane`, with the
+  baselines for this plane. `add_tangent_plane_geometry` keeps the phase
+  centres, the pointings and the axes of the antennas in the sub-dataset
+  `tangent_plane_geometry_xds`. All directions there are in the axes `l` and `m`
+  of the tangent point.
+- North has another direction at each pointing. So this gridder turns Q and U
+  into the axes of the tangent plane before it adds the pointings.
+  `apply_flat_noise_matrix` turns them to north at the pixel.
+- `make_weight_sums(..., round_beam=...)` needs the beam that the gridder
+  applies. The beam only sets the weight of each pointing: the normalization
+  takes it out again. So one round beam for all antennas (`make_round_beam`)
+  makes the image less sensitive, but not wrong.
+- `beam_grid_size` gives the size of the uv grid. Leave out the times whose
+  beams do not reach the image first.
+- The reference is `GridderPointingImages` in `tests/`, a direct sum. It is
+  checked against a calculation with vectors.
 
 ## Configuration checks
 

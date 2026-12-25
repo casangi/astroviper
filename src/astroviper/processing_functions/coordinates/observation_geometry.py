@@ -17,6 +17,7 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
     calculate_zenith_directions,
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    direction_offset,
     directional_cosines,
 )
 from astroviper.processing_functions.coordinates.direction_frame_conversion import (
@@ -346,6 +347,64 @@ def add_observation_geometry(
         ms_xdt["observation_geometry_xds"] = xr.DataTree(xds)
         if "pointing_xds" in ms_xdt.children:
             del ms_xdt["pointing_xds"]
+
+
+def drop_times_outside_image(
+    ps_xdt: xr.DataTree | dict[str, xr.DataTree],
+    image_center_ra_dec: np.ndarray,
+    image_half_width: np.ndarray,
+    radius: float,
+) -> int:
+    """Leave out the integrations of a mosaic whose beams do not reach the image.
+
+    Parameters
+    ----------
+    ps_xdt : xr.DataTree or dict of xr.DataTree
+        Measurement Sets v4 by name, with the ``observation_geometry_xds`` of
+        :func:`add_observation_geometry`. Changed in place: a time in which no antenna
+        points at a place within ``radius`` of the image is taken out, of the
+        sub-datasets, too. A Measurement Set without a time that is left goes out.
+    image_center_ra_dec : np.ndarray, [2], rad
+        Right ascension and declination of the centre of the image, in the frame of
+        ``observation_geometry_xds``. It is the tangent point of the image, too: ``l``
+        and ``m`` are direction cosines at it.
+    image_half_width : np.ndarray, [2], rad
+        Half of the width of the image along ``l`` and along ``m``.
+    radius : float, rad
+        Radius of the beam at the lowest frequency of the data that are imaged.
+
+    Returns
+    -------
+    int
+        Number of the times that were taken out, over all Measurement Sets.
+
+    Raises
+    ------
+    KeyError
+        If a Measurement Set has no ``observation_geometry_xds``. Then nothing is changed.
+    """
+    kept = {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        if "observation_geometry_xds" not in ms_xdt.children:
+            raise KeyError(
+                f"The Measurement Set {ms_name!r} has no observation_geometry_xds."
+            )
+        offset = direction_offset(
+            image_center_ra_dec,
+            ms_xdt["observation_geometry_xds"].POINTING_RA_DEC.values,
+        )
+        beyond = np.maximum(np.abs(offset[..., :2]) - image_half_width, 0.0)
+        # The other half of the sky has the same (l, m), with n below 0.
+        reaches = (np.hypot(*np.moveaxis(beyond, -1, 0)) <= radius) & (
+            offset[..., 2] > -1.0
+        )
+        kept[ms_name] = reaches.any(axis=1)
+    for ms_name, is_kept in kept.items():
+        if not is_kept.any():
+            del ps_xdt[ms_name]
+        elif not is_kept.all():
+            ps_xdt[ms_name] = ps_xdt[ms_name].isel(time=np.flatnonzero(is_kept))
+    return int(sum(np.count_nonzero(~is_kept) for is_kept in kept.values()))
 
 
 def _make_geometry_xds(

@@ -1,18 +1,19 @@
 """The weight matrix of an image: from the weighted sum of the data to flat noise and flat sky.
 
 The data see a source through the beams of the antennas: away from the pointing its
-Stokes parameters are weaker, and mixed. A gridder without a beam leaves this in the
-image. One matrix for each direction takes it out, once, after the gridding.
+Stokes parameters are weaker, and mixed. A gridder leaves this in the image. One matrix
+for each direction takes it out, once, after the gridding.
 
 For a direction with ``n = sqrt(1 - l**2 - m**2)``, ``S`` are the Stokes parameters of a
 source, and ``T`` takes them to the correlations. ``V_k`` is a visibility, ``M_k`` its
 Mueller matrix, ``W_k`` its imaging weight and ``w_k`` its weight, ``1 / sigma**2`` of the
-real part. ``a`` is the power of ``n`` that the gridder leaves in the image of a source
+real part. ``G_k`` is the beam that the gridder applies to the visibility, 1 for a gridder
+without one. ``a`` is the power of ``n`` that the gridder leaves in the image of a source
 (``n_power``). Each correlation has its own sums::
 
-    I_W = n^a Re T^-1 [sum_k W_k V_k exp(-2 pi i phase_k)] / sum_k W_k  image of the gridder
-    D   = n^a Re T^-1 [sum_k W_k M_k T] / sum_k W_k                     I_W = D S at a source
-    N   = n^(2 a) Re T^-1 [sum_k W_k^2 / w_k] T^-H / (sum_k W_k)^2      covariance of the noise
+    I_W = n^a Re T^-1 [sum_k G_k^H W_k V_k exp(-2 pi i phase_k)] / sum_k W_k     image of the gridder
+    D   = n^a Re T^-1 [sum_k G_k^H W_k M_k T] / sum_k W_k                    I_W = D S at a source
+    N   = n^(2 a) Re T^-1 [sum_k G_k^H W_k^2 / w_k G_k] T^-H / (sum_k W_k)^2 covariance of the noise
 
     sigma_I = sqrt([D^-1 N D^-T]_II)     noise of Stokes I in D^-1 I_W
     P       = min(sigma_I) / sigma_I     effective primary beam
@@ -71,6 +72,7 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     directional_cosines,
     inverse_sin_project,
+    meridian_convergence,
     sin_project,
 )
 from astroviper.processing_functions.coordinates.observation_geometry import (
@@ -100,6 +102,7 @@ from astroviper.processing_functions.visibility_prediction.point_source_visibili
 )
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.polarization_labels import polarization_index
+from astroviper.utils.value_checks import require_shape
 
 # Step of the raster of the sums, in units of wavelength / diameter of the largest
 # aperture. The beam of an aperture has no finer structure than this ratio: the splines have
@@ -146,6 +149,7 @@ def make_weight_sums(
     ms_data_group_in_name,
     processing_function_threads=1,
     *,
+    round_beam=None,
     kernels: str | dict | None = None,
 ):
     """Sum the weights and the Mueller matrices of the data at the nodes of a raster.
@@ -164,7 +168,8 @@ def make_weight_sums(
         ``weight_imaging`` and ``flag`` in the data group, and with ``antenna_xds``. The
         samples count that the gridders take: those of
         :func:`~astroviper.processing_functions.imaging.weight_statistics.valid_sample_mask`
-        without autocorrelations.
+        without autocorrelations. A gridder also leaves out a sample whose visibility or
+        ``u``, ``v``, ``w`` is not finite: its imaging weight must be ``NaN``.
     img_xds : xarray.Dataset
         Image with one time. The planes are correlations or Stokes parameters.
     antenna_responses : dict
@@ -191,6 +196,13 @@ def make_weight_sums(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
+    round_beam : tuple of numpy.ndarray, optional
+        ``(radius, power_beam)`` from
+        :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
+        for the frequencies of the image: the beam that the gridder applies to the
+        image of each pointing. For data beside the frequency of their image channel
+        it is narrower or wider by the ratio of the two frequencies. ``None``
+        (default): not a round beam.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -225,10 +237,11 @@ def make_weight_sums(
     -------
     xarray.Dataset
         ``WEIGHT_MATRIX_SUM`` ``(time, frequency, correlation, stokes, l_raster,
-        m_raster)`` complex128, ``sum W M T``; ``NOISE_MATRIX_SUM`` ``(time, frequency,
-        correlation, correlation_in, l_raster, m_raster)`` complex128, ``sum W^2 / w``;
-        ``SUM_OF_WEIGHTS`` ``(time, frequency, correlation)`` float64. The scalar
-        coordinate ``raster_step`` (rad) is the distance of the nodes.
+        m_raster)`` complex128, ``sum G^H W M T``; ``NOISE_MATRIX_SUM`` ``(time,
+        frequency, correlation, correlation_in, l_raster, m_raster)`` complex128,
+        ``sum G^H W^2 / w G``; ``SUM_OF_WEIGHTS`` ``(time, frequency, correlation)``
+        float64, ``sum W``. The scalar coordinate ``raster_step`` (rad) is the distance
+        of the nodes.
 
     Raises
     ------
@@ -239,8 +252,15 @@ def make_weight_sums(
         or correlations than its Measurement Set, not the Mueller elements that take each
         correlation to itself, or directions or angles that are not finite for an antenna
         with data, if the correlations of two Measurement Sets differ, if times,
-        correlations or frequencies do not fit the image, or if the image has no
-        reference direction.
+        correlations or frequencies do not fit the image, if the round beam does not have
+        the frequencies of the image, or if the image has no reference direction.
+
+    Notes
+    -----
+    A gridder with a beam also turns the data from north at the phase centre into the axes
+    of the image, because Q and U of different pointings have different axes. So here the
+    receptors have their angle from the axis ``m`` as the angle that is corrected. Data
+    with XX and YY only cannot be turned.
     """
     if not ps_xdt:
         raise ValueError("ps_xdt has no Measurement Set.")
@@ -280,6 +300,15 @@ def make_weight_sums(
                 f"{diagonal.tolist()} for the correlations {labels[name]}, got the "
                 f"mueller_selection {np.array(selection).tolist()}."
             )
+    if round_beam is not None:
+        radius, power_beam = round_beam
+        require_shape(
+            "power_beam",
+            power_beam,
+            "n_frequency, n_radius",
+            n_frequency=img_xds.sizes["frequency"],
+            n_radius=len(radius),
+        )
     reference_direction = _reference_direction(img_xds)
     _, correlations, stokes = select_transform_matrix(
         frozenset(next(iter(labels.values()))), "stokes"
@@ -295,10 +324,9 @@ def make_weight_sums(
 
     raster = (len(l_raster), len(m_raster))
     plane = (img_xds.sizes["frequency"], len(correlations))
-    matrix_sum = np.zeros(
-        (raster[0] * raster[1], *plane, len(stokes)), dtype=np.complex128
-    )
-    noise_sum, sum_of_weights = np.zeros(plane), np.zeros(plane)
+    n_node = raster[0] * raster[1]
+    matrix_sum = np.zeros((n_node, *plane, len(stokes)), dtype=np.complex128)
+    noise_sum, sum_of_weights = np.zeros((n_node, *plane)), np.zeros(plane)
     for name, ms_xdt in ps_xdt.items():
         # From here on the correlations have the order of the matrix.
         response = {
@@ -317,9 +345,14 @@ def make_weight_sums(
         )
         if not pair_weight.any():
             continue
-        np.add.at(noise_sum, image_channel[name], noise)
         np.add.at(sum_of_weights, image_channel[name], pair_weight.sum(axis=(0, 1)))
         antenna_weight = antenna_weight.sum(axis=-1)
+        if round_beam is not None and (
+            response["circular_receptors"] or len(correlations) == 4
+        ):
+            response["corrected_angle"] = response[
+                "receptor_position_angle"
+            ] - meridian_convergence(reference_direction, response["pointing_ra_dec"])
         mean_response = mean_antenna_response(response, antenna_weight)
         if not all(np.isfinite(mean_response[key]).all() for key in _PER_INTEGRATION):
             raise ValueError(
@@ -329,21 +362,38 @@ def make_weight_sums(
         group = _integration_groups(
             mean_response, antenna_weight.any(axis=1), resolution
         )
+        first = np.unique(group, return_index=True)[1]
+        frequency = ms_xdt.frequency.values
+        beam_of_gridder = None
+        if round_beam is not None:
+            # The gridder takes the mean pointing of the two antennas of a baseline: over
+            # all baselines this is the mean of the antennas.
+            of_all = {**response, "beam_model_map": 0 * response["beam_model_map"]}
+            pointing = mean_antenna_response(of_all, antenna_weight, group)
+            beam_of_gridder = _round_beam_at_nodes(
+                round_beam,
+                image_channel[name],
+                frequency / img_xds.frequency.values[image_channel[name]],
+                sin_project(reference_direction, pointing["pointing_ra_dec"][:, 0]),
+                l_raster,
+                m_raster,
+            )
         _add_mueller_matrices(
             matrix_sum,
+            noise_sum,
             image_channel[name],
             sources,
             mean_antenna_response(response, antenna_weight, group),
             pairs,
-            np.add.reduceat(pair_weight, np.unique(group, return_index=True)[1]),
-            ms_xdt.frequency.values,
+            np.add.reduceat(pair_weight, first),
+            np.add.reduceat(noise, first),
+            frequency,
+            beam_of_gridder,
             processing_function_threads,
             kernels=kernels,
         )
 
-    noise_matrix = np.einsum(
-        "fc,cd,lm->fcdlm", noise_sum, np.eye(plane[1]), np.ones(raster)
-    )
+    noise_matrix = np.einsum("nfc,cd->fcdn", noise_sum, np.eye(plane[1]))
     planes = ("time", "frequency", "correlation")
     return xr.Dataset(
         {
@@ -353,7 +403,9 @@ def make_weight_sums(
             ),
             "NOISE_MATRIX_SUM": (
                 (*planes, "correlation_in", "l_raster", "m_raster"),
-                noise_matrix[None].astype(np.complex128),
+                noise_matrix.reshape(1, *plane, plane[1], *raster).astype(
+                    np.complex128
+                ),
             ),
             "SUM_OF_WEIGHTS": (planes, sum_of_weights[None]),
         },
@@ -430,6 +482,7 @@ def make_normalization(weight_sums_xds, n_power=0):
     sum_of_weights = weight_sums_xds.SUM_OF_WEIGHTS.values[:, :, None]
     has_data = np.all(sum_of_weights > 0, axis=-1, keepdims=True)
     to_stokes = to_stokes / np.where(has_data, sum_of_weights, np.inf)
+    # At the nodes, [time, frequency, stokes, stokes_in, l_raster, m_raster].
     weight_matrix = np.einsum(
         "tfsc,tfcqlm->tfsqlm", to_stokes, weight_sums_xds.WEIGHT_MATRIX_SUM.values
     ).real
@@ -439,25 +492,34 @@ def make_normalization(weight_sums_xds, n_power=0):
         weight_sums_xds.NOISE_MATRIX_SUM.values,
         to_stokes.conj(),
     ).real
+    # Behind the end of a beam the splines of N swing below 0. The square of the splines of
+    # its root cannot, but it is less exact where N is small: half of it is the limit.
+    least = 1e-12 * noise_matrix.max(axis=(2, 3, 4, 5), keepdims=True)
+    noise_root = np.linalg.cholesky(
+        np.moveaxis(noise_matrix, (2, 3), (-2, -1))
+        + (least + np.finfo(float).tiny) * np.eye(len(stokes))
+    )
+    noise_root = np.moveaxis(noise_root, (-2, -1), (2, 3))
     # On the fine raster, [time, frequency, l_raster, m_raster, stokes, stokes_in].
-    weight_matrix = np.moveaxis(
-        on_fine_raster(weight_matrix) * n_factor, (2, 3), (-2, -1)
+    weight_matrix, noise_matrix, noise_root = (
+        np.moveaxis(on_fine_raster(matrix) * n_factor**power, (2, 3), (-2, -1))
+        for matrix, power in ((weight_matrix, 1), (noise_matrix, 2), (noise_root, 1))
     )
-    noise_matrix = np.moveaxis(
-        on_fine_raster(noise_matrix) * n_factor**2, (2, 3), (-2, -1)
-    )
-    empty = weight_matrix[..., 0, 0].max(axis=(2, 3)) <= 0
-    for matrix in (weight_matrix, noise_matrix):
+    noise_limit = 0.5 * noise_root @ np.swapaxes(noise_root, -1, -2)
+    empty = ~(weight_matrix[..., 0, 0].max(axis=(2, 3)) > 0)
+    for matrix in (weight_matrix, noise_matrix, noise_limit):
         matrix[empty] = np.eye(len(stokes))
         largest = matrix[..., 0, 0].max(axis=(2, 3), keepdims=True)
         matrix += _REGULARIZATION * largest[..., None, None] * np.eye(len(stokes))
 
     to_flat_sky = np.linalg.inv(weight_matrix)
-    sigma = np.sqrt(
-        np.einsum("...ij,...jk,...ik->...i", to_flat_sky, noise_matrix, to_flat_sky)
+    variance, variance_limit = (
+        np.einsum("...ij,...jk,...ik->...i", to_flat_sky, matrix, to_flat_sky)
+        for matrix in (noise_matrix, noise_limit)
     )
-    primary_beam = sigma[..., 0].min(axis=(2, 3), keepdims=True) / sigma[..., 0]
-    sensitivity = np.max(sigma * (primary_beam == 1.0)[..., None], axis=(2, 3))
+    noise = np.sqrt(np.maximum(variance, variance_limit))
+    primary_beam = noise[..., 0].min(axis=(2, 3), keepdims=True) / noise[..., 0]
+    sensitivity = np.max(noise * (primary_beam == 1.0)[..., None], axis=(2, 3))
     primary_beam[empty] = 0.0
     sensitivity[empty] = np.inf
     flat_noise_matrix = primary_beam[..., None, None] * to_flat_sky
@@ -731,8 +793,8 @@ def _sum_weights(ms_xdt, data_group, order, beam_model_map):
 
     ``order`` are the numbers of the correlations. Returns the pairs of beam models, [2,
     n_pair]; ``sum W`` of each pair, [n_time, n_pair, n_frequency, n_correlation], and of
-    each antenna, [n_time, n_antenna, n_frequency]; and ``sum W^2 / w``, [n_frequency,
-    n_correlation].
+    each antenna, [n_time, n_antenna, n_frequency]; and ``sum W^2 / w``, [n_time,
+    n_frequency, n_correlation].
     """
     antennas = np.array(baseline_antennas(ms_xdt))
     cross = antennas[0] != antennas[1]
@@ -743,7 +805,7 @@ def _sum_weights(ms_xdt, data_group, order, beam_model_map):
     plane = (ms_xdt.sizes["frequency"], len(order))
     pair_weight = np.zeros((n_time, pairs.shape[1], *plane))
     antenna_weight = np.zeros((n_time, len(model), plane[0]))
-    noise = np.zeros(plane)
+    noise = np.zeros((n_time, *plane))
     # The arrays here take about 40 bytes for a sample.
     n_block = max(1, _BLOCK_BYTES // max(1, 40 * pair.size * plane[0] * plane[1]))
     for start in range(0, n_time, n_block):
@@ -757,7 +819,7 @@ def _sum_weights(ms_xdt, data_group, order, beam_model_map):
         )
         valid = valid_sample_mask(weight, weight_imaging, flag)
         weight_imaging = np.where(valid, weight_imaging, 0.0).astype(np.float64)
-        noise += np.sum(weight_imaging**2 / np.where(valid, weight, 1.0), axis=(0, 1))
+        noise[times] = np.sum(weight_imaging**2 / np.where(valid, weight, 1.0), axis=1)
         time = np.arange(n_time)[times, None]
         np.add.at(pair_weight, (time, pair), weight_imaging)
         for antenna in antennas:
@@ -968,24 +1030,60 @@ def _part_that_sees(pixels, view):
     return np.einsum("tp,tp->p", first, second) - itself
 
 
+def _round_beam_at_nodes(
+    round_beam, image_channel, frequency_ratio, pointing_lm, l_raster, m_raster
+):
+    """The power beam that the gridder applies, as a function of the numbers of
+    integrations and of nodes, [n_item] each, with the result [n_item, n_frequency].
+
+    The beam of an image channel gets narrower with the frequency of the data, by
+    ``frequency_ratio``. ``pointing_lm`` is [n_time, 2].
+    """
+    radius, power_beam = round_beam
+    node_lm = np.stack(np.meshgrid(l_raster, m_raster, indexing="ij"), axis=-1)
+    node_lm = node_lm.reshape(-1, 2)
+
+    def beam(time, node):
+        pointing = pointing_lm[time]
+        offset = node_lm[node] - pointing
+        # The gridder has the same distance: on the celestial sphere, to first order.
+        along = np.sum(offset * pointing, axis=-1)
+        n_squared = 1.0 - np.sum(pointing**2, axis=-1)
+        distance = np.sqrt(np.sum(offset**2, axis=-1) + along**2 / n_squared)
+        return np.stack(
+            [
+                np.interp(distance * ratio, radius, power_beam[channel], right=0.0)
+                for ratio, channel in zip(frequency_ratio, image_channel, strict=True)
+            ],
+            axis=-1,
+        )
+
+    return beam
+
+
 def _add_mueller_matrices(
     matrix_sum,
+    noise_sum,
     image_channel,
     sources,
     antenna_response,
     pairs,
     pair_weight,
+    noise,
     frequency,
+    beam_of_gridder,
     processing_function_threads,
     *,
     kernels: str | dict | None = None,
 ):
-    """Add ``sum W M T`` of an MSv4 to ``matrix_sum``, [n_node, n_image_channel,
-    n_correlation, n_stokes], in place.
+    """Add ``sum G^H W M T`` of an MSv4 to ``matrix_sum``, [n_node, n_image_channel,
+    n_correlation, n_stokes], and ``sum G^H W^2 / w G`` to ``noise_sum``, [n_node,
+    n_image_channel, n_correlation], in place.
 
     The weights, [n_time, n_pair, n_frequency, n_correlation], have the times and the
-    pairs of antennas of the antenna response. The prediction adds up its sources, so
-    each node with each Stokes parameter at each time is there a time of its own.
+    pairs of antennas of the antenna response; ``noise``, [n_time, n_frequency,
+    n_correlation], is ``sum W^2 / w``. The prediction adds up its sources, so each node
+    with each Stokes parameter at each time is there a time of its own.
     ``kernels`` is that of :func:`make_weight_sums`.
     """
     flux, ra_dec = sources
@@ -993,11 +1091,23 @@ def _add_mueller_matrices(
     n_time, n_pair, *plane = pair_weight.shape
     # Visibility and uvw of a pair, direction and angles of an antenna, and the source.
     n_bytes = n_pair * (16 * plane[0] * plane[1] + 24)
-    n_bytes += 64 * len(antenna_response["beam_models"]) + 128
+    n_bytes += 64 * len(antenna_response["beam_models"]) + 64 * plane[0] + 64
     n_block = max(1, _BLOCK_BYTES // (n_stokes * n_bytes))
     for start in range(0, n_time * n_node, n_block):
         item = np.arange(start, min(start + n_block, n_time * n_node))
         time, node = np.divmod(item, n_node)
+        beam = np.ones((len(item), 1))
+        if beam_of_gridder is not None:
+            beam = beam_of_gridder(time, node)
+            inside = beam.any(axis=1)
+            time, node, beam = time[inside], node[inside], beam[inside]
+            if not len(time):
+                continue
+        np.add.at(
+            noise_sum,
+            (node[:, None], image_channel),
+            beam[..., None] ** 2 * noise[time],
+        )
         of_item = np.repeat(time, n_stokes)
         visibility = np.zeros((len(of_item), n_pair, *plane), np.complex128)
         response = dict(antenna_response)
@@ -1008,13 +1118,15 @@ def _add_mueller_matrices(
             np.zeros((len(of_item), n_pair, 3)),
             *pairs,
             frequency,
-            flux[node].reshape(1, -1, 1, 4),
+            (flux[node][:, :, None] * beam[:, None, :, None]).reshape(
+                1, len(of_item), -1, 4
+            ),
             np.repeat(ra_dec[node], n_stokes, axis=0)[:, None],
             response,
             processing_function_threads,
             kernels=kernels,
         )
-        visibility = visibility.reshape(len(item), n_stokes, n_pair, *plane)
+        visibility = visibility.reshape(len(time), n_stokes, n_pair, *plane)
         np.add.at(
             matrix_sum,
             (node[:, None], image_channel),

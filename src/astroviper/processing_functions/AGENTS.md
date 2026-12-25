@@ -19,7 +19,7 @@ Use these. Do not write a second version.
 | Module | Contents |
 | --- | --- |
 | `fft.py` | All FFTs in Python: transforms, shifts, frequencies, `next_fast_len` |
-| `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, aperture fits, checks of the models against the data |
+| `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, the round beam of an array, aperture fits, checks of the models against the data |
 | `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles, positions of observatories, geometry of an observation |
 | `visibility_prediction/` | Exact visibilities of point sources and pixels through the beams of the antennas (`make_antenna_response`, `mean_antenna_response`, `add_point_source_visibilities`, `image_point_sources`) |
 | `image_analysis/gaussian_math.py` | Values of a Gaussian, conversions of its parameters |
@@ -44,7 +44,8 @@ Use these. Do not write a second version.
   of the memory. The sub-dataset stays right when channels or baselines are
   selected; `baseline_antennas` gives the antennas of the baselines that are
   left. Select times with `ps_xdt[name] = ps_xdt[name].isel(time=...)`: it cuts
-  the sub-dataset, too.
+  the sub-dataset, too. `drop_times_outside_image` does this for a mosaic: it
+  leaves out the times whose beams do not reach the image.
 
 ## C++ kernels
 

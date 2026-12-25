@@ -14,6 +14,7 @@ or a fit to holography maps (:func:`fit_aperture_polynomial_coefficients`).
   the Mueller matrix of two antennas;
 * :func:`pack_beam_models` prepares a list of models for the exact visibilities
   (:mod:`~astroviper.processing_functions.visibility_prediction`);
+* :mod:`.round_beam` makes one round power beam for all antennas of an array;
 * :mod:`.beam_checks` finds the model of each antenna and checks the models against
   the data.
 """

@@ -14,10 +14,15 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
     pack_beam_models,
     sample_jones,
 )
+from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     transform_polarization_basis,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+    add_tangent_plane_data_group,
+    add_tangent_plane_geometry,
+)
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
     apply_flat_noise_matrix,
@@ -36,6 +41,15 @@ from astroviper.processing_functions.visibility_prediction.antenna_response impo
     make_antenna_response,
 )
 from tests.unit.kernels.vis_cases import needs_fast_kernel
+from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
+    GridderPointingImages,
+)
+from tests.unit.processing_functions.imaging.mosaic_test_data import (
+    direction_at,
+    exact_visibilities,
+    make_image,
+    make_mosaic,
+)
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
     aperture_model,
@@ -301,16 +315,15 @@ def test_fast_kernel_gives_the_same_sums(tmp_path):
     xr.testing.assert_allclose(sums, expected, rtol=1e-12, atol=1e-12 * scale)
 
 
-def _normalization(observation, img_xds, n_power=0):
+def _normalization(observation, img_xds, n_power=0, round_beam=None):
     ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
-    sums = make_weight_sums(ps_xdt, img_xds, responses, "base")
+    sums = make_weight_sums(ps_xdt, img_xds, responses, "base", round_beam=round_beam)
     return sums, make_normalization(sums, n_power)
 
 
 def _image_a_source(observation, img_xds, direction, stokes):
     """The image, in Stokes parameters, of the data of a source by the direct Fourier
     transform."""
-    gridder = "direct_fourier_transform"
     uvw = np.random.default_rng(3).uniform(-90, 90, observation.truth["uvw"].shape)
     ms_xds = observation.ms_xdt.to_dataset().assign(
         VISIBILITY=(DIMS, _response(observation, direction, uvw) @ stokes),
@@ -329,9 +342,21 @@ def _image_a_source(observation, img_xds, direction, stokes):
         polarization=ms_xds.polarization.values
     )
     img_xds.attrs = {**img_xds.attrs, "data_groups": {"residual": {}}}
-    ps_xdt = {"a": xr.DataTree(ms_xds)}
+    _grid(img_xds, xr.DataTree(ms_xds), None, "base", "direct_fourier_transform")
+    return img_xds
+
+
+def _grid(img_xds, ms_xdt, gcf_xds, ms_data_group_in_name, gridder):
+    """Give an image with the correlations of the data the variable ``SKY_RESIDUAL``, and
+    turn it into Stokes parameters."""
     make_undeconvolved_image_single_field(
-        ps_xdt, img_xds, {}, None, "base", "residual", gridder=gridder
+        {"a": ms_xdt},
+        img_xds,
+        {},
+        gcf_xds,
+        ms_data_group_in_name,
+        "residual",
+        gridder=gridder,
     )
     GRIDDERS[gridder].uv_to_image(
         img_xds,
@@ -347,7 +372,6 @@ def _image_a_source(observation, img_xds, direction, stokes):
         complex_dtype=np.complex128,
     )
     transform_polarization_basis(img_xds, "stokes", overwrite=True)
-    return img_xds
 
 
 @pytest.mark.parametrize(
@@ -630,6 +654,10 @@ def test_integrations_that_see_the_same_beam_are_one(
         expected,
         atol=tolerance * observation.weight_imaging.sum((0, 1, 2)).max(),
     )
+    noise = (observation.weight_imaging**2 / observation.weight).sum((0, 1, 2))
+    np.testing.assert_allclose(
+        sums.NOISE_MATRIX_SUM[0, 0, ..., 4, -3], np.diag(noise), rtol=1e-12
+    )
 
 
 @pytest.mark.parametrize(
@@ -690,6 +718,11 @@ def test_integrations_that_see_the_same_beam_are_one(
             ValueError,
             "reference direction",
         ),
+        (
+            lambda a: a.update(round_beam=(np.zeros(5), np.zeros((2, 5)))),
+            ValueError,
+            r"power_beam must have shape .* = \[1, 5\], got \(2, 5\)",
+        ),
     ],
 )
 def test_data_that_do_not_fit_are_refused(change, error, message):
@@ -723,3 +756,168 @@ def test_an_image_that_does_not_fit_stays_as_it_is(image, message):
     with pytest.raises(ValueError, match=message):
         apply_flat_noise_matrix(img_xds, normalization)
     assert (img_xds.SKY_RESIDUAL == 1.0).all()
+
+
+# ----------------------------------------------------------------------------
+# a mosaic, with a gridder that applies a round beam
+# ----------------------------------------------------------------------------
+FREQUENCY = (1.0e9, 1.1e9)
+
+
+def _mosaic(
+    basis, declination, middle, monkeypatch, polarization=STOKES, **observation
+):
+    """3 x 3 phase centres, half a resolution of the antennas apart, each at three hour
+    angles, with pointing errors of 1/50 of the resolution. The image has the channels of
+    ``FREQUENCY`` and 24 x 26 pixels around ``middle``, ``(l, m)`` in the axes of the
+    tangent point.
+
+    Returns the mosaic, the image, the normalization, and a function that makes the flat
+    noise image, ``[frequency, polarization, l, m]``, of visibilities on the pixels of
+    another image."""
+    monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
+    tangent_point = np.array([1.0, np.radians(declination)])
+    offset = 0.01 * np.array([[i, j] for i in (1, 0, -1) for j in (-1, 0, 1)])
+    mosaic = make_mosaic(
+        basis, tangent_point, middle + offset, pointing_error=4e-4, **observation
+    )
+    field = make_image(tangent_point, 24, 26, 3e-3, FREQUENCY, polarization, middle)
+    models = [
+        as_dataset(model, CORRELATIONS[basis]) for model in mosaic.truth["models"]
+    ]
+    round_beam = make_round_beam(
+        pack_beam_models(models, field.frequency.values),
+        mosaic.truth["beam_model_map"],
+        field.frequency.values,
+        mosaic.response["elevation"].mean(),
+    )
+    gcf_xds = xr.Dataset(
+        {"ROUND_BEAM": (("frequency", "radius"), round_beam[1])},
+        coords={"radius": round_beam[0]},
+    )
+    ps_xdt, responses = {"a": mosaic.ms_xdt}, {"a": mosaic.response}
+    add_tangent_plane_data_group(ps_xdt, field)
+    add_tangent_plane_geometry(ps_xdt, field, responses)
+    normalization = make_normalization(
+        make_weight_sums(
+            ps_xdt, field, responses, "tangent_plane", 2, round_beam=round_beam
+        )
+    )
+
+    def flat_noise_image(visibility, image):
+        mosaic.ms_xdt.VISIBILITY[:] = visibility
+        image = image.assign_coords(polarization=mosaic.ms_xdt.polarization.values)
+        image.attrs = {**image.attrs, "data_groups": {"residual": {}}}
+        _grid(image, mosaic.ms_xdt, gcf_xds, "tangent_plane", "pointing_images")
+        apply_flat_noise_matrix(image, normalization)
+        return image.SKY_RESIDUAL.values[0]
+
+    return mosaic, field, normalization, flat_noise_image
+
+
+@pytest.mark.parametrize(
+    "basis, declination, middle, order, frequency, stokes",
+    [
+        ("circular", -20, (0, 0), [0, 1, 2, 3], (1.09e9, 1.11e9), [1, 0.3, -0.5, 0.2]),
+        ("linear", -20, (-0.2, 0.1), [3, 1, 2, 0], FREQUENCY, [0.8, -0.4, 0.2, -0.1]),
+        ("circular", 75, (0.1, -0.2), [0, 1, 2, 3], (1.1e9,), [0.8, -0.4, 0.2, -0.1]),
+        ("linear", 75, (0, 0), [0, 1, 2, 3], (1.09e9, 1.11e9), [1, 0.3, -0.5, 0.2]),
+        ("linear", 75, (0, 0), [0, 3], (1.1e9,), [1.0, 0.0, 0.0, 0.0]),
+    ],
+)
+def test_a_source_in_a_mosaic_gets_its_flux_times_the_primary_beam(
+    basis, declination, middle, order, frequency, stokes, monkeypatch
+):
+    """Each source alone in the data, with Q and U relative to the axis m. The data have a
+    channel for each of the image, or one or two for the second of the image. Far from the
+    tangent point the projection makes the beams narrower, by 2.5 %."""
+    mosaic, field, normalization, flat_noise_image = _mosaic(
+        basis,
+        declination,
+        np.array(middle),
+        monkeypatch,
+        STOKES if len(order) == 4 else STOKES[:2],
+        order=order,
+        frequency=frequency,
+        beam_model_map=(0, 1, 1),
+    )
+    tangent_point = field.coordinate_system_info["reference_direction"]["data"]
+    in_mosaic = []
+    for offset in [(0.003, -0.006), (-0.021, 0.012), (-0.006, 0.024)]:
+        place = np.add(middle, offset)
+        window = make_image(tangent_point, 3, 2, 3e-3, FREQUENCY, center=place)
+        window = window.sel(polarization=field.polarization)
+        direction = direction_at(tangent_point, place)
+        flux = _axis_to_north(tangent_point, direction) @ stokes
+        visibility = exact_visibilities(mosaic, [direction], [flux])
+        found = flat_noise_image(visibility, window)[..., 1, 1]
+        primary_beam = effective_primary_beam(normalization, window)[:, 1, 1]
+        expected = np.outer(primary_beam, stokes[: found.shape[1]])
+        # The mean pointing of the antennas has the weights of all channels together. For
+        # three baselines with random weights this is most of the error.
+        np.testing.assert_allclose(found, expected, rtol=0, atol=6e-4)
+        in_mosaic.append(primary_beam)
+    in_mosaic = np.array(in_mosaic)
+    assert in_mosaic[0, 1] > 0.8 and 0.1 < in_mosaic[:, 1].min() < 0.35
+    assert in_mosaic[:, 0].any() == (FREQUENCY[0] in frequency)
+
+
+def test_the_noise_of_a_mosaic_is_flat(monkeypatch):
+    """The mean of ten images of noise alone, over all pixels that a beam reaches. It has
+    a scatter of 1 %."""
+    mosaic, field, normalization, flat_noise_image = _mosaic(
+        "circular",
+        75,
+        np.zeros(2),
+        monkeypatch,
+        beam_model_map=(0, 1, 1, 0, 1, 0, 0),
+        baseline_length=120.0,
+    )
+    tangent_point = field.coordinate_system_info["reference_direction"]["data"]
+    image = make_image(tangent_point, 44, 48, 1.6e-3, FREQUENCY)
+    inside = effective_primary_beam(normalization, image)[1] > 0.1
+    sigma = mosaic.ms_xdt.WEIGHT.values**-0.5
+    rng = np.random.default_rng(4)
+    variance = 0.0
+    for _ in range(10):
+        noise = rng.normal(size=sigma.shape) + 1j * rng.normal(size=sigma.shape)
+        pixels = flat_noise_image(sigma * noise, image)[1, 0, inside]
+        variance += np.mean(pixels**2) / 10
+    np.testing.assert_allclose(
+        np.sqrt(variance), normalization.SENSITIVITY[1, 0], rtol=0.03
+    )
+
+
+@pytest.mark.parametrize("max_rad_1GHz, power_at_end", [(0.0132, 0.008), (0.009, 0.2)])
+def test_a_beam_that_ends_before_its_first_minimum(max_rad_1GHz, power_at_end):
+    """For one pointing the effective primary beam is the power of the antennas, whatever
+    the beam of the gridder. Beside the end of the beam its error is as large as the power
+    there. The splines of the noise are below 0 in places, the noise is not."""
+    dish = {"dish_diameter": 25.0, "blockage_diameter": 2.0}
+    packed = pack_beam_models(
+        [{"func": "airy", "max_rad_1GHz": max_rad_1GHz, **dish}], [1.1e9]
+    )
+    observation = _observation("circular", -0.35, [0, 0], 0.0)
+    observation.response["beam_models"] = packed
+    field = _image(CENTER, 120, 3, 2.4e-4)
+    round_beam = make_round_beam(packed, [0], field.frequency.values)
+    _, normalization = _normalization(observation, field, round_beam=round_beam)
+    primary_beam = effective_primary_beam(normalization, field)[0]
+
+    model = {**dish, "max_radius_1ghz": max_rad_1GHz}
+    distance, power = np.zeros((2, 120, 3))
+    for i, j in np.ndindex(120, 3):
+        l, m = field.l.values[i], field.m.values[j]  # noqa: E741
+        distance[i, j] = np.hypot(l, m)
+        power[i, j] = abs(exact.jones_matrix(model, l, m, 1.1e9, 0.0)[0, 0]) ** 2
+    inner = distance < 0.8 * round_beam[0][-1]
+    np.testing.assert_allclose(primary_beam[inner], power[inner], atol=3e-3)
+    np.testing.assert_allclose(primary_beam, power, atol=1.1 * power_at_end + 5e-3)
+
+    weight_imaging = observation.weight_imaging
+    variance = (weight_imaging**2 / observation.weight).sum((0, 1, 2))
+    variance /= weight_imaging.sum((0, 1, 2)) ** 2
+    i_v, q_u = np.sqrt((variance[[0, 1]] + variance[[3, 2]]) / 4.0)
+    np.testing.assert_allclose(
+        normalization.SENSITIVITY[0], [i_v, q_u, q_u, i_v], rtol=3e-3
+    )

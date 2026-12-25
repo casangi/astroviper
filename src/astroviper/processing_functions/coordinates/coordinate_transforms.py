@@ -315,3 +315,50 @@ def meridian_convergence(ra_dec_center: np.ndarray, ra_dec: np.ndarray) -> np.nd
         np.sin(half_ra) * np.sin(0.5 * (dec_o + dec)),
         np.cos(half_ra) * np.cos(0.5 * (dec_o - dec)),
     )
+
+
+def tangent_plane_uvw(
+    uvw: np.ndarray, phase_center_ra_dec: np.ndarray, tangent_point_ra_dec: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Baselines of several phase centres for an image that all of them share.
+
+    With ``(l_0, m_0, n_0)`` the direction cosines of the phase centre at the tangent
+    point, and ``(u_1, v_1, w_1)`` a baseline in the axes of the tangent point, the result
+    is ``(u_1 - w_1 l_0 / n_0, v_1 - w_1 m_0 / n_0, w_1 / n_0)``. The phase of a source at
+    ``(l, m)`` and at the angle ``theta`` from the phase centre is then exactly::
+
+        2 pi (u (l - l_0) + v (m - m_0) + w (cos(theta) - 1)) frequency / c
+
+    so that near its phase centre a field has no term with ``w``.
+
+    Parameters
+    ----------
+    uvw : np.ndarray, [n_time, n_baseline, 3], m
+        About the phase centre of its time.
+    phase_center_ra_dec : np.ndarray, [n_time, 2], rad
+    tangent_point_ra_dec : np.ndarray, [2], rad
+        Right ascension and declination of ``l = m = 0`` of the image.
+
+    Returns
+    -------
+    uvw_tangent_plane : np.ndarray, [n_time, n_baseline, 3] float64, m
+    phase_center_lm : np.ndarray, [n_time, 2]
+        ``(l_0, m_0)`` of each time.
+    """
+    centers, center_of_time = np.unique(
+        phase_center_ra_dec, axis=0, return_inverse=True
+    )
+    rotations = [
+        calculate_uvw_rotation(center, tangent_point_ra_dec) for center in centers
+    ]
+    uvw_rotation, direction = (
+        np.stack(values)[center_of_time] for values in zip(*rotations, strict=True)
+    )
+    # direction is (-l_0, -m_0, 1 - n_0)
+    n = 1.0 - direction[:, None, 2:]
+    uvw_tangent_plane = uvw @ uvw_rotation
+    uvw_tangent_plane[..., :2] += (
+        uvw_tangent_plane[..., 2:] * direction[:, None, :2] / n
+    )
+    uvw_tangent_plane[..., 2:] /= n
+    return uvw_tangent_plane, -direction[:, :2]

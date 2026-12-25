@@ -949,6 +949,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         ":func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`\n"
         "for a bare table of CASA's prolate spheroidal kernel of support 7."
     ),
+    "round_beam": (
+        "``(radius, power_beam)`` from\n"
+        ":func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,\n"
+        "for the frequencies of the image: the beam that the gridder applies to the\n"
+        "image of each pointing. For data beside the frequency of their image channel\n"
+        "it is narrower or wider by the ratio of the two frequencies. ``None``\n"
+        "(default): not a round beam."
+    ),
     "primary_beam_params": (
         "The primary beam of the imager, the power pattern that gives the clean\n"
         "mask and the primary beam correction. ``None`` is the textbook obscured\n"

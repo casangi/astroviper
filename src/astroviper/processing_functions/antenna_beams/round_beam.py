@@ -1,0 +1,146 @@
+"""One round power beam for all antennas of an array.
+
+This is the simplest beam for a gridder that applies a beam to each visibility: it does
+not turn with the antennas, has no leakage, and is the same for all of them. It does not
+have to be exact. The beam of the gridder only sets the weight of a pointing at each
+place of the sky, and the normalization of the image takes it out again
+(:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
+
+from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
+    sample_jones_cpp,
+)
+
+# Steps of the radius in wavelength / diameter of the largest dish: with linear
+# interpolation the beam has an error of 2e-5. The beam has no finer structure in the
+# position angle than 1 / 16 of a turn.
+_STEPS_PER_RESOLUTION = 200
+_N_POSITION_ANGLE = 32
+# The first minimum is searched up to here, in wavelength / diameter of the smallest dish.
+_SEARCH_RADIUS = 2.0
+# Steps of the autocorrelation in one radius of the beam.
+_OVERLAP_STEPS = 100
+
+
+def make_round_beam(
+    packed_beam_models: list[dict],
+    beam_model_map: np.ndarray,
+    frequency: np.ndarray,
+    elevation: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The mean power beam of the antennas, made round and cut at its first minimum.
+
+    The power beam of a receptor is what it gets from unpolarized radiation. The mean is
+    over the antennas, their two receptors and the position angle. The beam ends at its
+    first minimum, or earlier if a beam model is not valid out to the minimum.
+
+    There it falls to zero without a step and without a slope: the value at the end is
+    subtracted, and the beam is multiplied by ``1 - (r / r_end)**4``. The noise of an
+    image has the square of this beam, which the normalization interpolates with splines.
+    Behind an end with a slope, which the beam polynomials have at their first zero, the
+    splines would swing far below zero.
+
+    Parameters
+    ----------
+    packed_beam_models : list of dict
+        From :func:`~astroviper.processing_functions.antenna_beams.jones_beams.pack_beam_models`,
+        for the same ``frequency``.
+    beam_model_map : np.ndarray, [n_antenna] int
+        Index into ``packed_beam_models`` for each antenna.
+    frequency : np.ndarray, [n_frequency], Hz
+    elevation : float, rad, optional
+        Elevation of the antennas, for example the mean of the data. Needed for an
+        aperture model that depends on it.
+
+    Returns
+    -------
+    radius : np.ndarray, [n_radius], rad
+        Distance from the pointing, in direction cosines, with equal steps from 0.
+    power_beam : np.ndarray, [n_frequency, n_radius]
+        1 at the radius 0, and 0 from its end on. Between the radii the beam is
+        interpolated linearly, and beyond the last one it is 0.
+
+    Raises
+    ------
+    ValueError
+        If a model needs the elevation, or if the beam does not fall from its centre.
+    """
+    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
+    used, n_antenna = np.unique(beam_model_map, return_counts=True)
+    models = [packed_beam_models[i_model] for i_model in used]
+    if elevation is None:
+        if any(np.size(model.get("elevation", 0.0)) > 1 for model in models):
+            raise ValueError(
+                "elevation must be given: an aperture model depends on the elevation."
+            )
+        elevation = np.pi / 2
+    diameter = [
+        2.0 * np.min(model["radius"] * np.minimum(model["axis_ratio"], 1.0))
+        if model["kind"] == "aperture"
+        else model["dish_diameter"]
+        for model in models
+    ]
+    wavelength = SPEED_OF_LIGHT / frequency
+    step = wavelength.min() / max(diameter) / _STEPS_PER_RESOLUTION
+    n_radius = int(_SEARCH_RADIUS * wavelength.max() / min(diameter) / step) + 1
+    radius = step * np.arange(n_radius)
+    angle = 2.0 * np.pi * np.arange(_N_POSITION_ANGLE) / _N_POSITION_ANGLE
+    lm = np.stack([np.outer(radius, f(angle)) for f in (np.cos, np.sin)], axis=-1)
+
+    power = np.zeros((frequency.size, n_radius))
+    for model, n in zip(models, n_antenna, strict=True):
+        jones = sample_jones_cpp(model, lm.reshape(-1, 2), frequency, elevation)
+        of_direction = np.sum(np.abs(jones) ** 2, axis=-1)
+        power += n * of_direction.reshape(*lm.shape[:2], -1).mean(axis=1).T
+    power /= power[:, :1]
+    valid_radius = min(model["max_rad_1GHz"] for model in models) / (frequency / 1e9)
+    falls = (np.diff(power) < 0) & (radius[1:] < valid_radius[:, None])
+    end = np.where(falls.all(axis=1), n_radius - 1, np.argmin(falls, axis=1))
+    if not end.all():
+        raise ValueError(
+            f"The beam of the models {used.tolist()} does not fall from its centre at "
+            f"{frequency[end == 0]} Hz."
+        )
+    minimum = np.take_along_axis(power, end[:, None], axis=1)
+    power_beam = (power - minimum) / (1.0 - minimum)
+    power_beam *= 1.0 - (radius / radius[end][:, None]) ** 4
+    power_beam[np.arange(n_radius) >= end[:, None]] = 0.0
+    return radius[: end.max() + 1], power_beam[:, : end.max() + 1]
+
+
+def round_beam_overlap(
+    radius: np.ndarray, power_beam: np.ndarray, distance: np.ndarray
+) -> np.ndarray:
+    """Overlap of two equal round beams with a distance between their centres.
+
+    In a mosaic with many pointings this is the factor by which the side lobes of a source
+    get weaker with the distance from it: only pointings that see both places contribute.
+
+    Parameters
+    ----------
+    radius : np.ndarray, [n_radius], rad
+    power_beam : np.ndarray, [n_radius]
+        The beam of one frequency, from :func:`make_round_beam`.
+    distance : np.ndarray, rad
+
+    Returns
+    -------
+    np.ndarray, with the shape of ``distance``
+        The integral over the product of the two beams, 1 at the distance 0 and 0 beyond
+        two radii of the beam.
+    """
+    from scipy.interpolate import CubicSpline
+
+    n = _OVERLAP_STEPS
+    x = radius[-1] / n * np.arange(-n, n + 1)
+    beam = np.interp(np.hypot(x[:, None], x), radius, power_beam, right=0.0)
+    shift = np.arange(2 * n + 1)
+    overlap = np.array([np.vdot(beam[: 2 * n + 1 - k], beam[k:]) for k in shift])
+    spline = CubicSpline(radius[-1] / n * shift, overlap / overlap[0])
+    distance = np.asarray(distance, dtype=np.float64)
+    return np.where(distance < 2.0 * radius[-1], spline(distance), 0.0)
