@@ -339,11 +339,19 @@ _VISIBILITY_PREDICTION_PARAMS_DOC = (
     "as ``gridded_prediction_error`` (NaN: not measured), and as\n"
     "``gridded_model_flux`` the flux that went through the degridder."
 )
-_IMAGERS_WITH_BEAM_MODELS = (
-    "image_cube_single_field",
-    "imaging_cycle",
-    "imaging_setup_single_field",
+# For the functions that image one field or a mosaic.
+_IMAGER_OF_BOTH_BEAM_MODELS_DOC = (
+    _IMAGER_BEAM_MODELS_DOC
+    + "\nA mosaic needs beam models and a gridder that applies a beam\n"
+    "(:class:`~astroviper.processing_functions.imaging.imager_cube_mosaic.ImagerCubeMosaic`).\n"
+    "Each time of the data has its own phase centre there, and the weighting must be\n"
+    "natural."
 )
+_IMAGERS_WITH_BEAM_MODELS = {
+    "image_cube_single_field": _IMAGER_BEAM_MODELS_DOC,
+    "imaging_cycle": _IMAGER_OF_BOTH_BEAM_MODELS_DOC,
+    "imaging_setup_single_field": _IMAGER_OF_BOTH_BEAM_MODELS_DOC,
+}
 
 # The parameters of find_continuum.
 _FIND_CONTINUUM_PARAM_DOCS = {
@@ -880,7 +888,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "imaging_cycle.imager": (
         "Registry name of the imager (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
-        'whose methods run the stages: ``"cube_single_field"``.'
+        'whose methods run the stages: ``"cube_single_field"`` or\n'
+        '``"cube_mosaic"``, for several pointings in one image.'
     ),
     "prepare_continuum_setup.continuum_mode": (
         "The ``continuum_mode`` of the imager, which the metadata records."
@@ -891,8 +900,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``continuum_mode`` attributes of the result."
     ),
     **{
-        f"{function}.beam_models": _IMAGER_BEAM_MODELS_DOC
-        for function in _IMAGERS_WITH_BEAM_MODELS
+        f"{function}.beam_models": text
+        for function, text in _IMAGERS_WITH_BEAM_MODELS.items()
     },
     **{
         f"{function}.beam_params": _IMAGER_BEAM_PARAMS_DOC

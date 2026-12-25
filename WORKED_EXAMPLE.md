@@ -228,6 +228,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   (`distributed_applications/imaging/image_continuum_single_field.py`) and
   its node tasks call the methods of the continuum imagers directly.
 - **Imager methods** — `imager_cube_single_field.py`,
+  `imager_cube_mosaic.py` (several pointings in one image),
   `imager_continuum_single_field.py` (MFS) and
   `imager_continuum_mvc_single_field.py` (MVC): static methods of an
   interface class, without state (AGENTS.md). The base class of each family
@@ -313,9 +314,9 @@ The layers, the stages and the cycles are the same. What is different:
 - **Loop and imagers**: `imaging_cycle.py` (`imaging_cycle`);
   `imager_registry.py` (`IMAGERS`, `imager_name`); `imager_base.py`
   (`Imager`), `imager_cube_base.py` (`ImagerCube`),
-  `imager_cube_single_field.py`, `imager_continuum_base.py`
-  (`ImagerContinuum`), `imager_continuum_single_field.py`,
-  `imager_continuum_mvc_single_field.py`.
+  `imager_cube_single_field.py`, `imager_cube_mosaic.py`,
+  `imager_continuum_base.py` (`ImagerContinuum`),
+  `imager_continuum_single_field.py`, `imager_continuum_mvc_single_field.py`.
 - **Setup**:
   - Weighting: `imaging_setup/imaging_weighting/calculate_imaging_weights.py`
     (`"natural"`, `"uniform"`, `"briggs"`, `"briggs_abs"`).

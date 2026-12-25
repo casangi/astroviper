@@ -9,6 +9,7 @@ from astroviper.processing_functions.imaging.config_check.check_config import (
 )
 from astroviper.processing_functions.imaging.config_check.common import (
     CONTINUUM_SINGLE_FIELD,
+    CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
     ImagingMode,
 )
@@ -43,6 +44,7 @@ from astroviper.processing_functions.imaging.config_check.param_check_residual_u
 __all__ = [
     "ImagingMode",
     "CUBE_SINGLE_FIELD",
+    "CUBE_MOSAIC",
     "CONTINUUM_SINGLE_FIELD",
     "check_config",
     "check_feather_combination",

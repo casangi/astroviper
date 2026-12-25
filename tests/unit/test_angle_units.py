@@ -24,6 +24,9 @@ EXCEPTIONS = {
     "processing_functions/antenna_beams/beam_models.py": (
         "converts the arcmin of the model files and CASA's constants, in degrees"
     ),
+    "processing_functions/imaging/config_check/mosaic.py": (
+        "gives the distances of the pointings in its error in arcmin"
+    ),
     "processing_functions/imaging/config_check/wide_field.py": (
         "gives the radii of the beams in its warning in arcmin"
     ),

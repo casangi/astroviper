@@ -655,6 +655,7 @@ def imaging_setup_single_field(
     gridder="anti_alias",
     beam_models=None,
     beam_params=None,
+    psf_beam_overlap: bool = False,
 ):
     """Perform the once-per-chunk imaging setup before the imaging cycle loop.
 
@@ -975,6 +976,10 @@ def imaging_setup_single_field(
         (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
         The gridders ``"aw_projection"`` and ``"a_projection"`` (``gridder``) give the
         data the beams, too, to image many pointings together.
+        A mosaic needs beam models and a gridder that applies a beam
+        (:class:`~astroviper.processing_functions.imaging.imager_cube_mosaic.ImagerCubeMosaic`).
+        Each time of the data has its own phase centre there, and the weighting must be
+        natural.
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
@@ -987,6 +992,12 @@ def imaging_setup_single_field(
         there (the attribute ``measurement_equation`` of the image tells how far it
         was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
         models and beam polynomials always end at their own radius.
+    psf_beam_overlap : bool, optional
+        Multiply the PSF by the overlap of the beams of two pointings before the
+        restoring beam is fitted to it, for an image of many pointings
+        (:func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.apply_beam_overlap`).
+        Only for a gridder that applies a beam. ``False`` (default): the PSF of the
+        weights, for an image of one pointing.
 
     Returns
     -------
@@ -1023,6 +1034,9 @@ def imaging_setup_single_field(
     )
     from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
         make_point_spread_function_single_field,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+        apply_beam_overlap,
     )
     from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
         make_wide_field_products,
@@ -1149,6 +1163,10 @@ def imaging_setup_single_field(
     T_transform_pol = time.time() - start
 
     start = time.time()
+    if psf_beam_overlap:
+        apply_beam_overlap(
+            img_xds, wide_field_products["gcf_xds"], image_data_group_out_name
+        )
     point_spread_function_gaussian_fit(
         img_xds,
         image_data_group_in_name=image_data_group_out_name,

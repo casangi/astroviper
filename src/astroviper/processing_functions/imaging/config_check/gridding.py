@@ -86,6 +86,10 @@ def check_beam_of_gridder(config):
                 f"gridder={gridder!r} needs {' and '.join(missing)}: imaging_setup with the "
                 "same gridder makes them."
             )
+    if config.get("psf_beam_overlap") and not applies_beam:
+        raise ValueError(
+            f"psf_beam_overlap=True needs a gridder that applies a beam, got {gridder!r}."
+        )
 
 
 def check_gridding_kernel_parameters(params):

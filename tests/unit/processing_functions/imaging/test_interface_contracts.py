@@ -466,6 +466,24 @@ NOT_FORWARDED = {
             "image_data_variables_keep": "read",
         },
     },
+    "cube_mosaic": {
+        "imaging_setup": {
+            "cycle_control_params": "unused",
+            "processing_set_data_group_name": "as ms_data_group_in_name",
+        },
+        "residual_update": {
+            "model_exists": "read",
+            "processing_set_data_group_name": "unused",
+            "single_precision_image": "read",
+            "input_checked": "read",
+        },
+        "imaging_conclude": {
+            "cycle_control_params": "read",
+            "model_exists": "read",
+            "restore": "read",
+            "image_data_variables_keep": "read",
+        },
+    },
     "continuum_single_field": {
         "imaging_setup": {"single_precision_image": "read"},
         "residual_update": {
@@ -589,6 +607,7 @@ SETUP = f"{IMAGING}.imaging_setup.imaging_setup"
 PSF = f"{IMAGING}.imaging_setup.make_point_spread_function"
 VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
 SKY_MODEL_PREDICTION = f"{IMAGING}.residual_update.predict_sky_model"
+TANGENT_PLANE = f"{IMAGING}.imaging_setup.tangent_plane_geometry"
 WEIGHT_MATRIX = f"{IMAGING}.normalization.weight_matrix"
 RESIDUAL_VISIBILITIES = f"{IMAGING}.residual_update.calculate_residual_visibilities"
 UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
@@ -839,6 +858,48 @@ def _cube_residual_update(stages, beam_models=False):
 
 def _cube_residual_update_with_beam_models(stages):
     return _cube_residual_update(stages, beam_models=True)
+
+
+def _mosaic_imaging_setup(stages):
+    setup_df = pd.DataFrame({"T_wide_field_products": [2.0]})
+    responses = _Token("antenna responses")
+    stages.replace(TANGENT_PLANE, "add_tangent_plane_data_group", None)
+    stages.replace(
+        SETUP,
+        "imaging_setup_single_field",
+        (setup_df, {"antenna_responses": responses}),
+    )
+
+    def check(result):
+        timing_df, setup_products = _tuple(result, 2)
+        assert timing_df is setup_df and timing_df.T_wide_field_products[0] >= 2.0
+        assert setup_products == {
+            "deconvolve_params": {},
+            "antenna_responses": responses,
+        }
+        add_group, setup = stages.calls
+        assert add_group["ms_data_group_out_name"] == "tangent_plane"
+        assert setup["processing_set_data_group_name"] == "tangent_plane"
+        assert setup["psf_beam_overlap"] is True
+
+    return Case(check, {}, {})
+
+
+def _mosaic_residual_update(stages):
+    case = _cube_residual_update(stages, beam_models=True)
+
+    def check(timing_df):
+        case.check(timing_df)
+        groups = [
+            call[name]
+            for call in stages.calls
+            for name in ("ms_data_group_in_name", "ms_data_group_in_observed")
+            if name in call
+        ]
+        assert groups == ["tangent_plane", "tangent_plane", "residual"]
+
+    # A mosaic always has beam models.
+    return case._replace(check=check, forwarded=())
 
 
 def _cube_imaging_conclude(stages, beam_models=False):
@@ -1212,6 +1273,8 @@ BUILDERS = {
         MODEL_UPDATE, "model_update_cube_single_field"
     ),
     ("cube_single_field", "imaging_conclude"): _cube_imaging_conclude,
+    ("cube_mosaic", "imaging_setup"): _mosaic_imaging_setup,
+    ("cube_mosaic", "residual_update"): _mosaic_residual_update,
     ("continuum_single_field", "imaging_setup"): _mfs_imaging_setup,
     ("continuum_single_field", "residual_update"): _mfs_residual_update,
     ("continuum_single_field", "prepare_combine"): _mfs_prepare_combine,
@@ -1237,6 +1300,14 @@ BUILDERS = {
     ("continuum_mvc_single_field", "prepare_model_uv"): _mvc_prepare_model_uv,
     ("continuum_mvc_single_field", "imaging_conclude"): _mvc_imaging_conclude,
 }
+# The methods that the imager of a mosaic inherits.
+for _name in (
+    "auto_mask",
+    "residual_imaging_dict",
+    "model_update",
+    "imaging_conclude",
+):
+    BUILDERS["cube_mosaic", _name] = BUILDERS["cube_single_field", _name]
 # The methods that ImagerContinuum implements for every continuum imager.
 for _name in ("continuum_single_field", "continuum_mvc_single_field"):
     BUILDERS.update(

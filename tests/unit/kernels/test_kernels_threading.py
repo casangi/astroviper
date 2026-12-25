@@ -239,6 +239,8 @@ CHAIN = {
         f"{IM}/imager_cube_single_field.py",
         "ImagerCubeSingleField.model_update",
     ): KEYWORD,
+    (f"{IM}/imager_cube_mosaic.py", "ImagerCubeMosaic.imaging_setup"): KEYWORD,
+    (f"{IM}/imager_cube_mosaic.py", "ImagerCubeMosaic.residual_update"): KEYWORD,
     (
         f"{IM}/imager_continuum_single_field.py",
         "ImagerContinuumSingleField.imaging_setup",

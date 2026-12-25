@@ -19,15 +19,18 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     direction_offset,
     sin_project,
+    tangent_plane_uvw,
 )
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
 from astroviper.processing_functions.imaging.config_check.common import (
+    CUBE_SINGLE_FIELD,
     require_integer,
     require_mapping,
 )
 from astroviper.processing_functions.imaging.config_check.gridding import check_gridder
+from astroviper.processing_functions.imaging.config_check.mosaic import check_pointings
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_primary_beam_limit,
 )
@@ -435,14 +438,23 @@ def observation_geometries(ps_xdt, img_xds, one_phase_center=True):
 
 
 def check_wide_field_data(
-    ps_xdt, img_xds, config, *, largest_w=None, log_warnings=True
+    ps_xdt,
+    img_xds,
+    config,
+    *,
+    largest_w=None,
+    log_warnings=True,
+    mode=CUBE_SINGLE_FIELD,
 ):
-    """Check that the data of one field fit the image, the beam models and the gridder.
+    """Check that the data fit the image, the beam models and the gridder.
 
     Nothing is changed. The radius up to which the image uses the beams, and with it the
     phase of the w term, are estimates: from the largest ``|w|`` of all samples, also
     flagged ones, and the power beam of the widest beam model of each Measurement Set. A
     part of the data does not get larger values than all.
+
+    In a mosaic the integrations whose beams do not reach the image at its lowest frequency
+    add nothing to it. They do not count here.
 
     A warning is about what can be meant so, but is often a mistake: a gridder without the
     w term, a beam model that is used beyond the radius for which it was made, that has
@@ -464,10 +476,14 @@ def check_wide_field_data(
         ``processing_function_threads``, and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     largest_w : dict of float, optional
-        The largest ``|w|`` (m) of each Measurement Set (:func:`largest_abs_w`). ``None``
-        (default): from ``uvw``, which is then in memory.
+        The largest ``|w|`` (m) of each Measurement Set (:func:`largest_abs_w`), in a
+        mosaic that of the baselines from
+        :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.tangent_plane_uvw`.
+        ``None`` (default): from ``uvw``, which is then in memory.
     log_warnings : bool, optional
         False for a function that sees only one channel of many. Its image has the record.
+    mode : ImagingMode, optional
+        One field (the default) or a mosaic.
 
     Returns
     -------
@@ -491,39 +507,76 @@ def check_wide_field_data(
           ``extrapolated``. Both radii are in rad at 1 GHz, from the direction in which
           the antenna points,
         - ``largest_w_phase``: ``|w| (1 - n)`` at the farthest pixel that the sky model
-          can use, in turns,
+          can use, in turns. In a mosaic: at the distance from a phase centre at which the
+          beam of a pointing falls to the limit of the primary beam,
         - ``sky_components``, if the caller has this parameter: the known sources that are
           subtracted from the data, with ``kind``, ``name``, ``ra_dec`` (rad) and
           ``largest_flux``, the largest Stokes I of a channel (Jy).
+
+        In a mosaic also ``tangent_point_ra_dec`` (rad) and ``tangent_point_frame``, the
+        number of different phase centres, ``n_phase_center``, and that of the
+        integrations that do not reach the image, ``n_time_outside_image``.
 
     Raises
     ------
     KeyError
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
-        As for :func:`observation_geometries`, if a beam model or
-        ``instrument_polarization_basis`` has other receptors than the data, for a known
-        source that is not valid, and if the gridder leaves out a w term that is too large.
+        As for :func:`observation_geometries`, if no beam of a mosaic reaches the image at
+        its highest frequency, if a beam model or ``instrument_polarization_basis`` has
+        other receptors than the data, for a known source that is not valid, and if the
+        gridder leaves out a w term that is too large.
         Also if there can be no beam for a gridder that applies one, or no table of the
         Jones matrices for it or for the degridder that ``visibility_prediction_params``
         ask for: for a beam model that depends on the elevation, for one that ends with an
         edge, and for too many.
     """
-    geometry = observation_geometries(ps_xdt, img_xds)
+    is_mosaic = mode.field_layout == "mosaic"
+    geometry = observation_geometries(ps_xdt, img_xds, one_phase_center=not is_mosaic)
+    reference = image_reference_direction(img_xds)
     beam_models = config["beam_models"]
     beam_params = resolve_imaging_beam_params(config.get("beam_params"))
     controls = config["cycle_control_params"]
     limit = controls["primary_beam_limit"]
+    if is_mosaic:
+        reaches = check_pointings(
+            ps_xdt, geometry, img_xds, reference, beam_models, beam_params
+        )
+        geometry = {
+            ms_name: geometry[ms_name].isel(time=of_times)
+            for ms_name, of_times in reaches.items()
+            if of_times.any()
+        }
+        # The other Measurement Sets are not imaged.
+        ps_xdt = {ms_name: ps_xdt[ms_name] for ms_name in geometry}
+    phase_center_ra_dec = np.concatenate(
+        [xds.PHASE_CENTER_RA_DEC.values for xds in geometry.values()]
+    )
+    phase_center_lm = sin_project(reference[0], phase_center_ra_dec)
+    centers, farthest_phase_center, of_mosaic = reference[0][None], 0.0, {}
+    if is_mosaic:
+        centers = np.unique(phase_center_ra_dec, axis=0)
+        farthest_phase_center = float(np.max(np.hypot(*phase_center_lm.T)))
+        of_mosaic = {
+            "tangent_point_ra_dec": reference[0].tolist(),
+            "tangent_point_frame": reference[1],
+            "n_phase_center": len(centers),
+            "n_time_outside_image": int(sum(np.sum(~of) for of in reaches.values())),
+        }
     clean_mask = config.get("clean_mask")
     gridder = config.get("gridder", "anti_alias")
     if largest_w is None:
         group = config.get("processing_set_data_group_name", "corrected")
-        largest_w = {
-            ms_name: largest_abs_w(
-                ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]].values
-            )
-            for ms_name, ms_xdt in ps_xdt.items()
-        }
+        largest_w = {}
+        for ms_name, xds in geometry.items():
+            ms_xdt = ps_xdt[ms_name]
+            uvw = ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]]
+            if is_mosaic:
+                uvw = uvw.transpose("time", ...).isel(time=reaches[ms_name])
+                uvw, _ = tangent_plane_uvw(
+                    uvw.values, xds.PHASE_CENTER_RA_DEC.values, reference[0]
+                )
+            largest_w[ms_name] = largest_abs_w(np.asarray(uvw))
     antennas = _observing_antennas(ps_xdt, geometry, len(beam_models))
     pointing_offset = max(of_ms["pointing_offset"] for of_ms in antennas.values())
     used_radius, w_phase = _used_radius_and_w_phase(
@@ -535,6 +588,7 @@ def check_wide_field_data(
         limit if clean_mask is None else SMALLEST_PRIMARY_BEAM_LIMIT,
         _farthest_pixel(img_xds, clean_mask),
         largest_w,
+        farthest_phase_center,
     )
     # A beam is smallest at the highest frequency. Packed without parameters, a model has
     # its own valid radius.
@@ -555,20 +609,14 @@ def check_wide_field_data(
         antenna_responses,
         frequency,
         img_xds,
-        np.concatenate(
-            [
-                sin_project(
-                    image_reference_direction(img_xds)[0],
-                    xds.PHASE_CENTER_RA_DEC.values,
-                )
-                for xds in geometry.values()
-            ]
-        ),
+        phase_center_lm,
         np.prod(img_xds.l.shape + img_xds.m.shape)
         if clean_mask is None
         else np.count_nonzero(clean_mask),
     )
-    sky_components, distance = _known_sources(config.get("sky_components"), img_xds)
+    sky_components, distance = _known_sources(
+        config.get("sky_components"), img_xds, centers
+    )
     distance_1ghz = (distance + pointing_offset) * frequency / 1e9
     of_beam_models = []
     for i_model, radius in sorted(used_radius.items()):
@@ -578,8 +626,9 @@ def check_wide_field_data(
             packed_model["kind"] == "aperture"
             and beam_params["beyond_valid_radius"] == "extrapolate"
         )
-        of_sources = float(np.max(distance_1ghz, initial=0.0))
-        radius = max(radius, of_sources if goes_on else min(of_sources, valid_radius))
+        radius = max(radius, float(np.max(distance_1ghz, initial=0.0)))
+        if not goes_on:
+            radius = min(radius, valid_radius)
         of_beam_models.append(
             {
                 "number": i_model,
@@ -604,7 +653,7 @@ def check_wide_field_data(
 
         for model in of_beam_models:
             messages += _end_of_the_beam(
-                model, frequency, sky_components, distance_1ghz
+                model, frequency, sky_components, distance_1ghz[:, 0]
             )
         if img_xds.sizes["polarization"] == 2:
             messages += _leakage(
@@ -616,6 +665,12 @@ def check_wide_field_data(
         messages += _pointing_elsewhere(ps_xdt, antennas, beam_models, beam_params)
         for message in messages:
             logger.warning(message)
+        if of_mosaic.get("n_time_outside_image"):
+            logger.info(
+                f"The beams of {of_mosaic['n_time_outside_image']} of the "
+                f"{sum(of.size for of in reaches.values())} integrations do not reach the "
+                "image and add nothing to it. drop_times_outside_image leaves them out."
+            )
     record = {
         "prediction": prediction,
         "gridder": gridder,
@@ -643,6 +698,7 @@ def check_wide_field_data(
             controls["polarization_threshold_fraction"]
         ),
         "largest_w_phase": float(f"{w_phase:.3g}"),
+        **of_mosaic,
     }
     if "sky_components" in config:
         record["sky_components"] = [
@@ -762,31 +818,45 @@ def _antennas_of_model(antennas, i_model):
     }
 
 
-def _known_sources(sky_components, img_xds):
-    """The checked ``sky_components``, and their distances (rad) from the centre of the
-    image, which is the phase centre."""
+def _known_sources(sky_components, img_xds, phase_center_ra_dec):
+    """The checked ``sky_components``, and the distances (rad) of each one from the nearest
+    and from the farthest of the phase centres, ``[n_component, 2]``."""
     # The simulator uses this module.
     from astroviper.processing_functions.simulation.sky_components import (
         normalize_sky_components,
     )
 
-    direction, frame = image_reference_direction(img_xds)
+    _, frame = image_reference_direction(img_xds)
     components = normalize_sky_components(
         sky_components, 1, img_xds.sizes["frequency"], frame
     )
-    ra_dec = np.array([component["ra_dec"][0] for component in components])
-    return components, _distance(direction, ra_dec.reshape(-1, 2))
+    distance = np.empty((len(components), 2))
+    for i, component in enumerate(components):
+        of_centers = _distance(phase_center_ra_dec, component["ra_dec"][0])
+        distance[i] = of_centers.min(), of_centers.max()
+    return components, distance
 
 
 def _used_radius_and_w_phase(
-    ps_xdt, antennas, beam_models, beam_params, limit, farthest, largest_w
+    ps_xdt,
+    antennas,
+    beam_models,
+    beam_params,
+    limit,
+    farthest,
+    largest_w,
+    farthest_phase_center,
 ):
     """The largest radius (rad at 1 GHz) that the image uses of each beam model that an
     antenna has, by its number, and the largest ``|w| (1 - n)`` (turns).
 
     ``antennas`` come from :func:`_observing_antennas`. ``limit`` is that of the primary
-    beam and ``farthest`` (rad) the farthest pixel.
+    beam, and ``farthest`` and ``farthest_phase_center`` (rad) are the distances of the
+    farthest pixel and phase centre from the centre of the image. In a mosaic the image
+    also uses the beam of a pointing where only another one sees the primary beam above its
+    limit.
     """
+    farthest = farthest + farthest_phase_center
     farthest_from_pointing = farthest + max(
         of_ms["pointing_offset"] for of_ms in antennas.values()
     )
@@ -816,11 +886,12 @@ def _used_radius_and_w_phase(
         for i_model in np.unique(of_ms["beam_model"]).tolist():
             of_model = np.array([beam_radius(i_model, step) for step in steps])
             of_model = (of_model * np.exp(_FREQUENCY_STEP * steps))[step_of_channel]
-            of_model = np.minimum(of_model / frequency, farthest + offset)
+            of_model = of_model / frequency
+            used = np.minimum(of_model + 2.0 * farthest_phase_center, farthest + offset)
             used_radius[i_model] = max(
-                used_radius.get(i_model, 0.0), float(np.max(of_model * frequency / 1e9))
+                used_radius.get(i_model, 0.0), float(np.max(used * frequency / 1e9))
             )
-            radius = np.maximum(radius, of_model)
+            radius = np.maximum(radius, np.minimum(of_model, farthest + offset))
         radius = np.minimum(radius + offset, min(farthest, 1.0))
         turns = largest_w[ms_name] * frequency / SPEED_OF_LIGHT
         turns = turns * (1.0 - np.sqrt(1.0 - radius**2))
@@ -899,8 +970,8 @@ def _end_of_the_beam(model, frequency, sky_components, distance_1ghz):
     that ends before a known source.
 
     ``model`` is its entry in the record, and ``distance_1ghz`` has the distances of
-    ``sky_components`` from the pointing, in rad at 1 GHz. The radii of the text are those
-    at ``frequency`` (Hz).
+    ``sky_components`` from the nearest pointing, in rad at 1 GHz. The radii of the text
+    are those at ``frequency`` (Hz).
     """
     if model["max_rad_1GHz"] is None:
         return []

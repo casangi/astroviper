@@ -34,7 +34,7 @@ def imaging_cycle(
     visibility_prediction_params=None,
     log_warnings=True,
 ):
-    """Run the imaging cycle loop of one single-field image chunk.
+    """Run the imaging cycle loop of one chunk of a cube image.
 
     The loop of
     :func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`,
@@ -57,7 +57,8 @@ def imaging_cycle(
     imager : str
         Registry name of the imager (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stages: ``"cube_single_field"``.
+        whose methods run the stages: ``"cube_single_field"`` or
+        ``"cube_mosaic"``, for several pointings in one image.
     ps_xdt : xarray.DataTree
         Visibility data for this chunk.
     img_xds : xarray.Dataset
@@ -756,6 +757,10 @@ def imaging_cycle(
         (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
         The gridders ``"aw_projection"`` and ``"a_projection"`` (``gridder``) give the
         data the beams, too, to image many pointings together.
+        A mosaic needs beam models and a gridder that applies a beam
+        (:class:`~astroviper.processing_functions.imaging.imager_cube_mosaic.ImagerCubeMosaic`).
+        Each time of the data has its own phase centre there, and the weighting must be
+        natural.
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
@@ -914,7 +919,7 @@ def imaging_cycle(
         )
 
         img_xds.attrs["measurement_equation"] = check_wide_field_data(
-            ps_xdt, img_xds, locals(), log_warnings=log_warnings
+            ps_xdt, img_xds, locals(), log_warnings=log_warnings, mode=mode
         )
         smallest_primary_beam = SMALLEST_PRIMARY_BEAM_LIMIT
     combined_imaging_dict = {}

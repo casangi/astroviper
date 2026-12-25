@@ -52,14 +52,14 @@ def check_model_update(config, *, mode, require_complete=False):
     ValueError
         If the deconvolver, Taylor order, or thresholds are invalid.
     NotImplementedError
-        If mosaic imaging is requested.
+        If no imager has the mode (a continuum mosaic).
     """
     # ========================================================================
     # 1. Validation context
     # ========================================================================
 
     # --- Supported imaging mode ---
-    # Reject mosaic requests until their model-update path is implemented.
+    # Reject a mode that no imager has.
     mode.require_supported()
     require_mapping("config", config)
 
@@ -1324,8 +1324,8 @@ def check_deconvolver_capability(deconvolver, name, value, *, mode=None):
     value : bool
         Whether the option is requested.
     mode : ImagingMode or None, optional
-        Workflow context; continuum does not provide a double-sized subtraction
-        PSF.
+        Workflow context; continuum and mosaics do not provide a double-sized
+        subtraction PSF.
     """
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
@@ -1344,6 +1344,16 @@ def check_deconvolver_capability(deconvolver, name, value, *, mode=None):
             "exact_psf_subtraction is not supported by continuum imaging "
             f"(deconvolver={deconvolver!r}): the continuum graph makes no PSF "
             "of twice the image size."
+        )
+    # In a mosaic each source has its own PSF.
+    if (
+        name == "exact_psf_subtraction"
+        and mode is not None
+        and mode.field_layout == "mosaic"
+    ):
+        raise ValueError(
+            "exact_psf_subtraction is not supported by mosaic imaging: no PSF is "
+            "exact for all sources, whatever its size."
         )
     capability = {
         "record_iteration_history": "records_iteration_history",

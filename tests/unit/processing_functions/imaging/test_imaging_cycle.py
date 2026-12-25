@@ -3,9 +3,10 @@
 A recording imager registered for the test calls the cube imager's methods on
 the 48 x 48 imaging cycle loop of ``test_max_cycles_auto``: one setup, then
 every residual update followed by the record of the stop test, a model update
-after each but the last, and the conclusion last. The cycle takes the imaging mode from the imager, so that the recording imager
-declares another field layout. An imager of another imaging kind, or a name
-that is not registered, is refused before any imaging.
+after each but the last, and the conclusion last. The cycle takes the imaging
+mode from the imager: that of a mosaic is refused without ``beam_models``. An
+imager of another imaging kind, or a name that is not registered, is refused
+before any imaging.
 """
 
 import numpy as np
@@ -36,7 +37,7 @@ CALLS = []
 
 class _RecordingImager(ImagerCube):
     name = "recording"
-    field_layout = "mosaic"
+    field_layout = "single_field"
 
     @staticmethod
     def imaging_setup(*args, **kwargs):
@@ -116,4 +117,11 @@ def test_an_imager_of_another_mode_or_unknown_is_refused(monkeypatch, imager):
     monkeypatch.setitem(IMAGERS, "continuum_test", _ContinuumImager)
     with pytest.raises(ValueError) as error:
         imaging_cycle(imager, None, None, IMAGE_PARAMS, None, None)
-    assert str(error.value) == "imager must be one of ('cube_single_field',)."
+    assert str(error.value) == (
+        "imager must be one of ('cube_single_field', 'cube_mosaic')."
+    )
+
+
+def test_the_checks_are_those_of_the_mode_of_the_imager():
+    with pytest.raises(ValueError, match="beam_models must be given for a mosaic"):
+        imaging_cycle("cube_mosaic", None, None, IMAGE_PARAMS, {}, dict(CONTROLS))

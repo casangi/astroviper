@@ -21,15 +21,16 @@ module, inserts defaults, or modifies supplied configuration or arrays.
 | --- | --- | --- |
 | `cube` | `single_field` | Supported |
 | `continuum` | `single_field` | Supported |
-| `cube` | `mosaic` | Raises `NotImplementedError` |
+| `cube` | `mosaic` | Supported, with `beam_models` |
 | `continuum` | `mosaic` | Raises `NotImplementedError` |
 
 Every validator takes `ImagingMode(imaging_kind, field_layout)`. Continuum
 `mvc`/`mfs` specifies how continuum products are formed, independently of these
 axes. The default of the continuum entry points is `mvc`. The checks have no
 default: a configuration without `continuum_mode` and `imager`, as that of a
-function that both modes use, gets no check of a mode. Future mosaic requirements
-belong in each of the three validators.
+function that both modes use, gets no check of a mode. What a mosaic needs is
+checked by the validator that owns the parameter, after a look at
+`mode.field_layout`.
 
 ## Configuration boundaries
 
@@ -64,7 +65,7 @@ Python entry points that have no schema decorator. These non-mutating checks
 use `require_*` predicates. The three validators cover geometry, frequencies,
 weighting, algorithm compatibility, scales, gain, stopping controls, memory
 policies, backend capabilities, restoration, and output compatibility.
-Unsupported requested features raise, including mosaic execution,
+Unsupported requested features raise, including the continuum of a mosaic,
 continuum MPI, continuum graph visualization, and cube global
 weighting. The cube Dask graph visualization and cube MPI setup remain supported.
 `field_name` is retained as a string or `None` in all driver interfaces. Delphi
@@ -174,6 +175,18 @@ none, and `None` takes the exact sum there. The second check also computes how l
 the table would be, with the beams at the lowest frequency of the image. If the model
 can have more than `n_dft_pixels` and there can be no table, a warning says why. The
 record says which prediction it is (`prediction`).
+
+A mosaic (`mosaic.py`, called from the two parts) has other rules:
+
+- `beam_models` must be given, the gridder must apply a beam and the weighting must
+  be natural. `exact_psf_subtraction` is refused, because each source has its own PSF,
+  and so is `find_continuum_first_round`.
+- The phase centres can be anywhere. But the beam of at least one pointing must reach
+  the image at its highest frequency, or `phase_direction` is wrong. Integrations that
+  reach it at no frequency are only counted: `drop_times_outside_image` removes them
+  before the imaging. They add nothing to the image, so the check leaves them out.
+- The w term is that of the baselines about the tangent point, at the distance from a
+  phase centre.
 
 `check_input_storage` refuses to switch off the pointing table of a Measurement Set v2
 (`msv2_open_options`) that is to be used.

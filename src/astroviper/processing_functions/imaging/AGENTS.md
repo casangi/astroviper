@@ -8,7 +8,7 @@ cube image through the code.
 | Place | Contents |
 | --- | --- |
 | `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
-| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry of a mosaic |
+| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry and PSF of a mosaic |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
 | `model_update/` | Clean mask, deconvolution, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
@@ -168,6 +168,16 @@ without the w term, `a_projection`. They share the functions of
 `gridders/aw_projection/aw_projection_image.py`: for each w layer the kernel, the
 FFTs and the factor of the layer.
 
+- `ImagerCubeMosaic` runs the stages of one field and has two methods of its own. Its
+  setup first makes the data group `tangent_plane`, from the group of the user, and its
+  residual updates grid this group. So the data group of the user keeps its variables.
+- The prediction needs the baselines about the phase centre of each time. The group
+  `tangent_plane` has them under the role `uvw_phase_center`.
+- The PSF of a mosaic is that of the weights times the overlap of two round beams
+  (`mosaic_beam.py::apply_beam_overlap`): the side lobes of a source end where no
+  pointing sees both places. The setup does this before it fits the restoring beam. It
+  is the PSF of the middle of an even mosaic. Each source has its own, so no PSF is exact
+  and the residual updates must correct the difference.
 - `make_wide_field_products` makes what `grid` reads beside the data, from
   `beam_models`: `tangent_plane_geometry_xds` in each Measurement Set, and
   `gcf_xds` in the products. That is the dataset of the gridder's own
@@ -243,7 +253,8 @@ FFTs and the factor of the layer.
   it calls. Pass it only with parameters that did not change.
 - `input_checked` is for the configuration only. Checks of data, shapes and
   results always run.
-- Mosaic modes have their place in the checks and raise `NotImplementedError`.
+- The mode of a continuum mosaic has its place in the checks and raises
+  `NotImplementedError`.
 
 ## Names in the loop
 

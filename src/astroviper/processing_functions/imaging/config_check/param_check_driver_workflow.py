@@ -42,16 +42,24 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         If memory mode, backend, output policy, FFT library or restoring beam is
         invalid.
     NotImplementedError
-        If mosaic imaging is requested.
+        If no imager has the mode (a continuum mosaic), or for the first round of
+        ``find_continuum`` in a mosaic.
     """
     # ========================================================================
     # 1. Supported workflows and restoration
     # ========================================================================
 
     # --- Supported imaging mode ---
-    # Reject mosaic requests before creating outputs or constructing a graph.
+    # Reject a mode that no imager has before creating outputs or a graph.
     mode.require_supported()
     require_mapping("config", config)
+
+    # --- First round of find_continuum ---
+    # Its statistics are those of an image of one field.
+    if mode.field_layout == "mosaic" and config.get("find_continuum_first_round"):
+        raise NotImplementedError(
+            "find_continuum_first_round is not implemented for a mosaic."
+        )
 
     # --- Processing-set memory mode ---
     # Both current imaging workflows require the general in-memory path.

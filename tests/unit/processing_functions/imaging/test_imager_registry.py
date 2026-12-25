@@ -9,6 +9,7 @@ import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
+    CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
 )
 from astroviper.processing_functions.imaging.imager_base import Imager
@@ -22,6 +23,9 @@ from astroviper.processing_functions.imaging.imager_continuum_single_field impor
     ImagerContinuumSingleField,
 )
 from astroviper.processing_functions.imaging.imager_cube_base import ImagerCube
+from astroviper.processing_functions.imaging.imager_cube_mosaic import (
+    ImagerCubeMosaic,
+)
 from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
 )
@@ -48,6 +52,7 @@ METHODS = (
 # (imaging_kind, field_layout, continuum_mode, images_channels) of each imager.
 CONSTANTS = {
     "cube_single_field": ("cube", "single_field", None, True),
+    "cube_mosaic": ("cube", "mosaic", None, True),
     "continuum_single_field": ("continuum", "single_field", "mfs", False),
     "continuum_mvc_single_field": ("continuum", "single_field", "mvc", True),
 }
@@ -84,6 +89,7 @@ DEFINED = {
         "model_update",
         "imaging_conclude",
     ),
+    "cube_mosaic": ("imaging_setup", "residual_update"),
     "continuum_single_field": (
         "imaging_setup",
         "residual_update",
@@ -121,6 +127,7 @@ CONTINUUM_DEFINED = (
 def test_registry_maps_the_names_to_the_imagers():
     assert list(IMAGERS.items()) == [
         ("cube_single_field", ImagerCubeSingleField),
+        ("cube_mosaic", ImagerCubeMosaic),
         ("continuum_single_field", ImagerContinuumSingleField),
         ("continuum_mvc_single_field", ImagerContinuumMvcSingleField),
     ]
@@ -161,7 +168,7 @@ def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
 @pytest.mark.parametrize(
     "base, names",
     [
-        (ImagerCube, ["cube_single_field"]),
+        (ImagerCube, ["cube_single_field", "cube_mosaic"]),
         (ImagerContinuum, ["continuum_single_field", "continuum_mvc_single_field"]),
     ],
 )
@@ -178,12 +185,13 @@ def test_each_family_of_imagers_shares_an_unregistered_base(base, names):
     "mode, continuum_mode, name",
     [
         (CUBE_SINGLE_FIELD, None, "cube_single_field"),
+        (CUBE_MOSAIC, None, "cube_mosaic"),
         (CONTINUUM_SINGLE_FIELD, "mfs", "continuum_single_field"),
         (CONTINUUM_SINGLE_FIELD, "mvc", "continuum_mvc_single_field"),
         (CONTINUUM_SINGLE_FIELD, np.str_("mvc"), "continuum_mvc_single_field"),
         (CONTINUUM_SINGLE_FIELD, np.str_("mfs"), "continuum_single_field"),
     ],
-    ids=["cube", "mfs", "mvc", "numpy_str", "numpy_str_mfs"],
+    ids=["cube", "cube_mosaic", "mfs", "mvc", "numpy_str", "numpy_str_mfs"],
 )
 def test_imager_name_finds_the_imager_of_the_mode(mode, continuum_mode, name):
     assert imager_name(mode, continuum_mode) == name

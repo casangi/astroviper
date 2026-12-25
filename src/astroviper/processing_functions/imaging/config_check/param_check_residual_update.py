@@ -48,16 +48,26 @@ def check_residual_update(config, *, mode, require_complete=False):
     ValueError
         If frequencies, continuum mode, or weighting scope are invalid.
     NotImplementedError
-        If mosaic imaging is requested.
+        If no imager has the mode (a continuum mosaic), or if a cube mosaic has
+        another weighting than natural.
     """
     # ========================================================================
     # 1. Supported execution choices
     # ========================================================================
 
     # --- Supported imaging mode ---
-    # Reject mosaic requests until their residual-update path is implemented.
+    # Reject a mode that no imager has.
     mode.require_supported()
     require_mapping("config", config)
+
+    # --- Several pointings in one image ---
+    # A mosaic needs the beams of the antennas and a gridder that applies them.
+    if mode.field_layout == "mosaic":
+        from astroviper.processing_functions.imaging.config_check.mosaic import (
+            check_mosaic_params,
+        )
+
+        check_mosaic_params(config)
 
     # --- FFT implementation ---
     # Fail before allocating grids if the requested transform is unavailable.

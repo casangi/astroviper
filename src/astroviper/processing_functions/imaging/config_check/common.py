@@ -38,6 +38,7 @@ class ImagingMode:
 
 
 CUBE_SINGLE_FIELD = ImagingMode("cube", "single_field")
+CUBE_MOSAIC = ImagingMode("cube", "mosaic")
 CONTINUUM_SINGLE_FIELD = ImagingMode("continuum", "single_field")
 
 

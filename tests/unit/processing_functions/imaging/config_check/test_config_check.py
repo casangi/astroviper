@@ -9,6 +9,7 @@ import xarray as xr
 
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
+    CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
     ImagingMode,
     check_config,
@@ -26,10 +27,9 @@ CHECKS = [
 
 
 @pytest.mark.parametrize("check", CHECKS)
-@pytest.mark.parametrize("kind", ["cube", "continuum"])
-def test_each_validator_reserves_both_mosaic_modes(check, kind):
-    with pytest.raises(NotImplementedError, match=f"{kind} mosaic"):
-        check({}, mode=ImagingMode(kind, "mosaic"))
+def test_each_validator_refuses_a_continuum_mosaic(check):
+    with pytest.raises(NotImplementedError, match="continuum mosaic"):
+        check({}, mode=ImagingMode("continuum", "mosaic"))
 
 
 @pytest.mark.parametrize(
@@ -42,7 +42,9 @@ def test_unknown_mode_axes_are_not_normalized(kind, layout, message):
 
 
 @pytest.mark.parametrize("check", CHECKS)
-@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+@pytest.mark.parametrize(
+    "mode", [CUBE_SINGLE_FIELD, CUBE_MOSAIC, CONTINUUM_SINGLE_FIELD]
+)
 def test_validators_accept_read_only_config_and_preserve_values(check, mode):
     frequency = np.array([1e9, 1.1e9])
     frequency.flags.writeable = False

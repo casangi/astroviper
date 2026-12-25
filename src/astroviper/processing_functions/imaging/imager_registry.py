@@ -7,13 +7,19 @@ from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field i
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
     ImagerContinuumSingleField,
 )
+from astroviper.processing_functions.imaging.imager_cube_mosaic import (
+    ImagerCubeMosaic,
+)
 from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
 )
 from astroviper.utils.interface import make_registry
 
 IMAGERS = make_registry(
-    ImagerCubeSingleField, ImagerContinuumSingleField, ImagerContinuumMvcSingleField
+    ImagerCubeSingleField,
+    ImagerCubeMosaic,
+    ImagerContinuumSingleField,
+    ImagerContinuumMvcSingleField,
 )
 
 

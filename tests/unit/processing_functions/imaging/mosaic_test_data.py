@@ -142,7 +142,11 @@ def make_mosaic(
                 "ANTENNA_RECEPTOR_ANGLE": ("antenna_name", receptor_angle),
                 "BEAM_MODEL_MAP": ("antenna_name", beam_model_map),
             },
-            attrs={"frame": "icrs"},
+            attrs={
+                "frame": "icrs",
+                "pointing": "pointing_table",
+                "parallactic_angle_site": "antenna",
+            },
         )
     )
     response = make_antenna_response(
