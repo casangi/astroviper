@@ -458,23 +458,43 @@ def test_a_beam_without_end_has_no_step(model):
         np.testing.assert_allclose(without_end[2:], own[1], atol=0.03)
 
 
+def test_a_beam_without_end_stops_at_the_next_minimum():
+    """CASA's Airy disk ends for the 12 m dishes of ALMA just before its first null, and for
+    the 7 m dishes behind it, where the power grows."""
+    large, small = pack_beam_models(
+        [airy_disk_model(name, "casa_airy") for name in ("alma", "aca")], [1e11]
+    )
+    goes_on = beam_without_end(large)
+    end = goes_on["max_rad_1GHz"]
+    assert 1.05 * large["max_rad_1GHz"] < end < 1.15 * large["max_rad_1GHz"]
+    voltage = sample_jones(
+        goes_on, end / 100.0 * np.array([[0.95, 0.0], [0.999, 0.0]]), [1e11], 0.0
+    )[:, 0, 0].real
+    assert 0.02 < voltage[0] < 0.05 and abs(voltage[1]) < 0.01
+    assert beam_without_end(small) == small
+
+
 def test_a_polynomial_without_end_stops_before_it_grows():
     """One channel has the smallest power, 0.1, at the radius 0.03**0.5, and the other one
     falls through 0."""
     packed = {
         "kind": "polynomial",
-        "frequency": np.array([1.0e9, 2.0e9]),
+        "frequency": np.array([1.0e9, 1.1e9]),
         "coefficients": np.array([[1.0, -60.0, 1000.0], [1.0, -80.0, 0.0]]),
-        "dish_diameter": 25.0,
+        "dish_diameter": 2.5,
         "max_rad_1GHz": 0.1,
         "n_sample": None,
     }
-    assert beam_without_end(packed)["max_rad_1GHz"] == pytest.approx(0.03**0.5, 5e-3)
-    # The power of 0 does not grow, and a polynomial that never grows gets another end.
-    packed["coefficients"] = packed["coefficients"][1:]
-    assert beam_without_end(packed)["max_rad_1GHz"] == pytest.approx(0.3)
-    grows_at_its_end = {**packed, "coefficients": np.array([[1.0, -60.0, 4000.0]])}
-    assert beam_without_end(grows_at_its_end)["max_rad_1GHz"] == 0.1
+    assert beam_without_end(packed)["max_rad_1GHz"] == pytest.approx(0.03**0.5, 2e-2)
+    # The power of 0 does not grow. This beam goes on by two wavelengths / diameter.
+    never_grows = {
+        **packed,
+        "frequency": packed["frequency"][1:],
+        "coefficients": packed["coefficients"][1:],
+    }
+    assert beam_without_end(never_grows)["max_rad_1GHz"] == pytest.approx(0.33983, 1e-4)
+    grows_at_its_end = {**never_grows, "coefficients": np.array([[1.0, -60.0, 4e3]])}
+    assert beam_without_end(grows_at_its_end)["max_rad_1GHz"] == pytest.approx(0.1)
 
 
 # ----------------------------------------------------------------------------

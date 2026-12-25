@@ -455,6 +455,113 @@ def test_beams_that_end_where_they_have_power(
     )
 
 
+def _around(sources):
+    mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
+    for (i_l, i_m), _ in sources:
+        mask[i_l - 2 : i_l + 3, i_m - 2 : i_m + 3] = True
+    return mask
+
+
+def test_dishes_of_two_sizes():
+    """The beams of the 42 m dishes end just before their first null. The last source is
+    farther out: only the 10 baselines between two 25 m dishes see it. They are a quarter of
+    the baselines, but have most of the response there."""
+    dishes = [
+        {
+            "dish_diameter": diameter,
+            "blockage_diameter": 2.0,
+            "max_radius_1ghz": 3.0 * end * field.ARCMIN,
+        }
+        for diameter, end in ((42.0, 8.0), (25.0, 20.0))
+    ]
+    pixel, flux = (24, 4), np.array([0.6, 0.05, 0.02, 0.01])
+    sources = [
+        ((21, 38), (1.0, 0.1, -0.06, 0.02)),
+        ((31, 20), (0.5, -0.04, 0.1, -0.03)),
+        (pixel, flux),
+    ]
+
+    def image(sources, **options):
+        beam_model_map = (1, 0, 1, 0, 1, 0, 1, 0, 1)
+        observation = field.observe(
+            sources=sources,
+            n_time=16,
+            beam_model_map=beam_model_map,
+            models=dishes,
+        )
+        beam_models = [
+            {"func": "airy", "max_rad_1GHz": dish.pop("max_radius_1ghz"), **dish}
+            for dish in map(dict, dishes)
+        ]
+        return field.image(
+            [observation],
+            gridder="direct_fourier_transform",
+            beam_models=beam_models,
+            **options,
+        )[0]
+
+    img_xds = image(
+        sources,
+        cycle_controls={"primary_beam_limit": 0.02},
+        clean_mask=_around(sources),
+    )
+    error = _largest(field.errors(img_xds, sources))
+    assert max(error.values()) < 1e-6, error
+    found = img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values[0, 0, :, *pixel]
+    np.testing.assert_allclose(found, flux, atol=1e-6)
+    # Before the cycles, the image of the source alone is its flux times the primary beam.
+    dirty = image(sources[2:], cycle_controls={"max_cycles": 0})
+    np.testing.assert_allclose(
+        dirty.SKY_RESIDUAL.values[0, 0, :, *pixel],
+        dirty.PRIMARY_BEAM.values[0, 0, :, *pixel] * flux,
+        rtol=0.03,
+    )
+
+
+def test_measurement_sets_whose_beams_end_at_different_places():
+    """The antennas of the first set do not see the last source. Those of the second set do,
+    but have fewer data and none for the second channel."""
+    models, options = _beams_that_end((5.0, 9.0))
+    pixel = (24, 10)
+    sources = [
+        ((30, 38), (1.0, 0.1, -0.06, 0.02)),
+        ((15, 32), (0.5, -0.04, 0.1, -0.03)),
+        (pixel, (0.8, 0.05, 0.02, 0.01)),
+    ]
+    frequency = (3.0e9, 3.05e9)
+    first, second = (
+        field.observe(
+            sources=sources,
+            models=models,
+            beam_model_map=(number,) * 9,
+            frequency=frequency[: 2 - number],
+            n_time=n_time,
+            seed=number + 1,
+        )
+        for number, n_time in enumerate((24, 8))
+    )
+    img_xds, timing_df, _ = field.image(
+        [first, second],
+        frequency=frequency,
+        cycle_controls={"max_cycles": 20},
+        clean_mask=_around(sources),
+        **options,
+    )
+    for channel, seen in enumerate((sources, sources[:2])):
+        error = _largest(field.errors(img_xds.isel(frequency=[channel]), seen))
+        assert max(error.values()) < 1e-6, error
+    assert timing_df.n_cycles.max() < 20
+    assert not img_xds.SKY_MODEL.values[0, 1, :, *pixel].any()
+
+    first.dataset = first.dataset.isel(frequency=[1])
+    alone = field.image(
+        [first], frequency=frequency[1:], cycle_controls={"max_cycles": 0}, **options
+    )[0]
+    beams = img_xds.PRIMARY_BEAM.values[0, 1], alone.PRIMARY_BEAM.values[0, 0]
+    np.testing.assert_allclose(*beams, atol=1e-3)
+    np.testing.assert_array_equal(beams[0] > 0.0, beams[1] > 0.0)
+
+
 def test_an_end_outside_of_the_image_changes_nothing():
     images = []
     for beyond_valid_radius in ("extrapolate", "zero"):
@@ -463,13 +570,6 @@ def test_an_end_outside_of_the_image_changes_nothing():
         options["cycle_controls"] = {"max_cycles": 2}
         images.append(field.image([_observation("circular")], **options)[0])
     xr.testing.assert_equal(*images)
-
-
-def _around_the_sources():
-    mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
-    for (i_l, i_m), _ in field.SOURCES:
-        mask[i_l - 2 : i_l + 3, i_m - 2 : i_m + 3] = True
-    return mask
 
 
 BEAMS_WITH_AN_END = {
@@ -493,7 +593,7 @@ BEAMS_WITH_AN_END = {
             },
         },
         {"cycle_controls": {"max_cycles": "auto", "threshold": 0.0}},
-        {"weighting": {"weighting": "uniform"}, "clean_mask": _around_the_sources()},
+        {"weighting": {"weighting": "uniform"}, "clean_mask": _around(field.SOURCES)},
         BEAMS_WITH_AN_END,
         {**BEAMS_WITH_AN_END, "clean_mask": np.ones(field.IMAGE_SIZE, dtype=bool)},
     ],

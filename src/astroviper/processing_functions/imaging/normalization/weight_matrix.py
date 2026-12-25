@@ -30,12 +30,17 @@ values ``P S`` then only if the other two Stokes parameters, which the data do n
 0 or do not leak into these.
 
 A beam model can end where it still has power, and ``D`` has a step there. The splines below
-cannot follow a step. So the sums take the beams without their ends
+cannot follow a step. So the sums take beams that go on
 (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.beam_without_end`), and
-:func:`cut_primary_beam` multiplies ``P`` at the pixels by ``c``, the part of the data whose
-two antennas have a beam there. If the beams are equal, the data have ``c D`` and ``F`` does
-not change. Where ``P`` is 0 no antenna sees the sky: nothing is cleaned there, and the flat
-sky image is NaN.
+:func:`cut_primary_beam` multiplies ``P`` at the pixels by the part of the response in Stokes
+I that is left with the ends::
+
+    c = sum_k W_k M_k,II (both antennas of k have a beam there) / sum_k W_k M_k,II
+
+The noise is the same with and without ends, so ``c P`` is the effective primary beam of the
+data. ``F I_W`` has the value ``c P S`` at a source, apart from leakage between the Stokes
+parameters if the beams of the antennas differ. Where ``P`` is 0 no baseline sees the sky:
+nothing is cleaned there, and the flat sky image is NaN.
 
 :func:`make_weight_sums` makes the sums at the nodes of a raster and
 :func:`make_normalization` makes ``F`` and ``P`` from them, on a finer raster. Between the
@@ -51,13 +56,18 @@ turns the images to north at the pixel after the cycles.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 import numpy as np
 import xarray as xr
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.interpolate import BSpline, CubicSpline, make_interp_spline
 
-from astroviper.processing_functions.antenna_beams.jones_beams import beam_without_end
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    aperture_diameter,
+    beam_without_end,
+    sample_jones_on_rings,
+)
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     directional_cosines,
     inverse_sin_project,
@@ -107,15 +117,23 @@ _REGULARIZATION = 1e-5
 # first order, up to 3e-3, if the flags of a correlation change between them.
 _SAME_POINTING = 0.01
 _SAME_ANGLE = 0.1
-# Integrations look at one place of the sky if the pointings differ by less than this part of
-# wavelength / diameter. At most so many of them tell which part of the baselines sees a
-# pixel, and a smaller part than the last number counts as none.
-_ONE_PLACE = 0.1
-_N_INTEGRATIONS = 16
+# Integrations look at one place of the sky if the mean pointings of the array differ by less
+# than this part of wavelength / diameter. Channels have one end of the beam if their
+# frequencies differ by less than about this part, and beam models are of one kind if their
+# ends and their diameters do.
+_ONE_PLACE = 0.25
+_ONE_END = 0.02
+_ONE_KIND = 0.1
+# About so many directions of antennas at one place tell which part of the baselines sees a
+# pixel. A part of the response below the last number is not known well enough and counts as
+# none.
+_N_DIRECTIONS = 128
 _SMALLEST_PART = 0.01
-# Memory of the arrays for one block of data, and pixels in one block of the image.
+# Memory of the arrays for one block of data, pixels in one block of the image, and numbers in
+# one block of pixels and antennas, which stays in the cache of a core.
 _BLOCK_BYTES = 32 << 20
 _BLOCK_PIXELS = 1 << 16
+_BLOCK_ANTENNAS = 1 << 17
 # The parts of an antenna response with an axis of integrations.
 _PER_INTEGRATION = (*ANTENNA_ANGLES, "pointing_ra_dec", "phase_center_ra_dec")
 
@@ -301,6 +319,7 @@ def make_weight_sums(
             continue
         np.add.at(noise_sum, image_channel[name], noise)
         np.add.at(sum_of_weights, image_channel[name], pair_weight.sum(axis=(0, 1)))
+        antenna_weight = antenna_weight.sum(axis=-1)
         mean_response = mean_antenna_response(response, antenna_weight)
         if not all(np.isfinite(mean_response[key]).all() for key in _PER_INTEGRATION):
             raise ValueError(
@@ -508,20 +527,25 @@ def cut_primary_beam(
     ms_data_group_in_name,
     processing_function_threads=1,
 ):
-    """Multiply the primary beam by the part of the data that sees each pixel, in place.
+    """Multiply the primary beam by the part of the response that is left with the ends of
+    the beams, in place.
 
-    A baseline sees a pixel if both of its antennas have a beam there. The part is taken
-    from the integrations of a Measurement Set that look at one place of the sky, at the
-    lowest of their frequencies in a channel of the image. If the data look at several
-    places, or have several Measurement Sets, the largest part counts: a ``P`` that is
-    too large makes the imaging cycles slow, and one that is less than half of the right
-    one lets them grow.
+    This is ``c`` of the module docstring, with sums over all Measurement Sets, channels,
+    pairs of beam models and places of the sky. Beam models with nearly the same diameter
+    and end get one response, but each keeps its own end.
+
+    If the antennas of one beam model point to directions that differ, only some of their
+    baselines see a pixel near the end of the beam. This part has errors of up to 0.1: it
+    comes from about 128 of the directions at a place, and the weight of a baseline is there
+    the product of those of its antennas. The errors change the speed of the imaging cycles,
+    not their result. A ``P`` that is too large makes the cycles slow, but one that is less
+    than half of the right one lets them grow.
 
     Parameters
     ----------
     primary_beam : numpy.ndarray, [n_frequency, n_l, n_m]
-        From :func:`effective_primary_beam`. It becomes 0 where less than one of a
-        hundred baselines has a beam, and does not change if no beam model has an end.
+        From :func:`effective_primary_beam`. It becomes 0 where less than a hundredth of
+        the response is left, and does not change if no beam model has an end.
     ps_xdt : xarray.DataTree or dict
         The Measurement Sets of :func:`make_weight_sums`.
     img_xds : xarray.Dataset
@@ -531,7 +555,7 @@ def cut_primary_beam(
     ms_data_group_in_name : str
         Data group of the Measurement Sets that is imaged.
     processing_function_threads : int, optional
-        Number of threads, each of which changes another block of rows. A count
+        Number of threads, each of which changes another block of pixels. A count
         below 1 runs one thread.
     """
     if all(
@@ -540,29 +564,34 @@ def cut_primary_beam(
         for model in response["beam_models"]
     ):
         return
+    l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
     reference_direction = _reference_direction(img_xds)
     resolution = _beam_resolution(img_xds, antenna_responses)
-    views = []
+    views = [[] for _ in primary_beam]
     for name, ms_xdt in ps_xdt.items():
-        views += _views_of_the_sky(
+        for channel, view in _views_of_the_sky(
             ms_xdt,
             ms_xdt.attrs["data_groups"][ms_data_group_in_name],
             antenna_responses[name],
             get_frequency_map(img_xds, ms_xdt),
             reference_direction,
             resolution,
-        )
-    l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
+            _unit_vectors(l[[0, -1]], m[[0, -1]]),
+        ):
+            views[channel].append(view)
 
-    def cut(rows):
-        pixels = np.stack(np.broadcast_arrays(l[rows, None], m, 0.0), axis=-1)
-        pixels[..., 2] = np.sqrt(np.maximum(1.0 - np.sum(pixels**2, axis=-1), 0.0))
-        for channel, plane in enumerate(primary_beam):
-            part = _part_that_sees(pixels.reshape(-1, 3), views, channel)
-            plane[rows] *= part.reshape(pixels.shape[:2])
+    def cut(block):
+        pixels = _unit_vectors(l[block[0]], m[block[1]])
+        for plane, of_channel in zip(primary_beam, views, strict=True):
+            part = _part_of_the_response(pixels, of_channel)
+            plane[block] *= part.reshape(plane[block].shape)
 
-    n_rows = max(1, _BLOCK_PIXELS // len(m))
-    blocks = [slice(row, row + n_rows) for row in range(0, len(l), n_rows)]
+    n_side = int(_BLOCK_PIXELS**0.5)
+    blocks = [
+        np.s_[row : row + n_side, column : column + n_side]
+        for row in range(0, len(l), n_side)
+        for column in range(0, len(m), n_side)
+    ]
     with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
         # The list raises the error of a block here.
         list(pool.map(cut, blocks))
@@ -643,12 +672,16 @@ def _reference_direction(img_xds):
     return reference[0]
 
 
+def _unit_vectors(l, m):  # noqa: E741
+    """``(l, m, n)`` at the points of a grid, [3, n_l * n_m]."""
+    l, m = (axis.ravel() for axis in np.meshgrid(l, m, indexing="ij"))  # noqa: E741
+    return np.stack([l, m, np.sqrt(np.maximum(1.0 - l**2 - m**2, 0.0))])
+
+
 def _beam_resolution(img_xds, antenna_responses):
     """Wavelength / diameter (rad) of the largest aperture, at the highest frequency."""
     diameter = max(
-        2.0 * np.max(model["radius"] * np.maximum(model["axis_ratio"], 1.0))
-        if model["kind"] == "aperture"
-        else model["dish_diameter"]
+        aperture_diameter(model)
         for response in antenna_responses.values()
         for model in response["beam_models"]
     )
@@ -698,7 +731,8 @@ def _sum_weights(ms_xdt, data_group, order, beam_model_map):
 
     ``order`` are the numbers of the correlations. Returns the pairs of beam models, [2,
     n_pair]; ``sum W`` of each pair, [n_time, n_pair, n_frequency, n_correlation], and of
-    each antenna, [n_time, n_antenna]; and ``sum W^2 / w``, [n_frequency, n_correlation].
+    each antenna, [n_time, n_antenna, n_frequency]; and ``sum W^2 / w``, [n_frequency,
+    n_correlation].
     """
     antennas = np.array(baseline_antennas(ms_xdt))
     cross = antennas[0] != antennas[1]
@@ -708,7 +742,7 @@ def _sum_weights(ms_xdt, data_group, order, beam_model_map):
     n_time = ms_xdt.sizes["time"]
     plane = (ms_xdt.sizes["frequency"], len(order))
     pair_weight = np.zeros((n_time, pairs.shape[1], *plane))
-    antenna_weight = np.zeros((n_time, len(model)))
+    antenna_weight = np.zeros((n_time, len(model), plane[0]))
     noise = np.zeros(plane)
     # The arrays here take about 40 bytes for a sample.
     n_block = max(1, _BLOCK_BYTES // max(1, 40 * pair.size * plane[0] * plane[1]))
@@ -727,7 +761,7 @@ def _sum_weights(ms_xdt, data_group, order, beam_model_map):
         time = np.arange(n_time)[times, None]
         np.add.at(pair_weight, (time, pair), weight_imaging)
         for antenna in antennas:
-            np.add.at(antenna_weight, (time, antenna), weight_imaging.sum(axis=(2, 3)))
+            np.add.at(antenna_weight, (time, antenna), weight_imaging.sum(axis=3))
     return pairs, pair_weight, antenna_weight, noise
 
 
@@ -754,100 +788,184 @@ def _integration_groups(
     return group
 
 
-def _views_of_the_sky(
-    ms_xdt, data_group, antenna_response, image_channel, reference_direction, resolution
-):
-    """The places of the sky that the antennas of an MSv4 look at, one after the other.
+class _View(NamedTuple):
+    """Baselines between two kinds of antennas that look at one place of the sky.
 
-    A list of ``(direction, weight, radius)``: the unit vectors of the pointings in the
-    frame ``(l, m, n)`` of the image, [n_time, n_antenna, 3]; the weights of the antennas,
-    [n_time, n_antenna], whose products are the weights of the baselines; and for each
-    channel of the image that has data the radius (sine of the angle) at which the beam
-    of each antenna ends, ``{channel: [n_antenna]}``.
+    The directions are unit vectors in the frame ``(l, m, n)`` of the image, and an angle is
+    given by its cosine.
     """
-    beam_model_map = antenna_response["beam_model_map"]
-    correlations = np.arange(ms_xdt.sizes["polarization"])
-    weight = _sum_weights(ms_xdt, data_group, correlations, beam_model_map)[2]
-    has_data = weight.any(axis=1)
-    if not has_data.any():
-        return []
-    group = _integration_groups(
-        mean_antenna_response(antenna_response, weight),
-        has_data,
+
+    center: np.ndarray  # [3], the mean of the directions
+    angle: np.ndarray  # [n_node], from the centre
+    response: np.ndarray  # [n_node], sum W M_II there, for beams that go on
+    reach: float  # angle beyond which this response is 0
+    direction: np.ndarray  # [n_time, n_antenna, 3]
+    end: np.ndarray  # [n_antenna], angle at which the beam ends
+    # [n_time, n_antenna], weight as the first and as the second antenna of a baseline: the
+    # products of all pairs of different antennas have the sum 1.
+    first: np.ndarray
+    second: np.ndarray
+    all_see: float  # angle within which all baselines see the sky
+    none_sees: float  # angle beyond which none does
+
+
+def _views_of_the_sky(
+    ms_xdt,
+    data_group,
+    antenna_response,
+    image_channel,
+    reference_direction,
+    resolution,
+    corners,
+):
+    """Yield the data of an MSv4 as ``(channel of the image, _View)``.
+
+    ``corners``, [3, n_corner], are the unit vectors to the corners of the image.
+    """
+    numbers, model = np.unique(antenna_response["beam_model_map"], return_inverse=True)
+    models = [antenna_response["beam_models"][number] for number in numbers]
+    ends = np.array([packed["max_rad_1GHz"] for packed in models])
+    sizes = np.log([ends, [aperture_diameter(packed) for packed in models]])
+    _, first_of_kind, kind = np.unique(
+        np.round(sizes / _ONE_KIND), axis=1, return_index=True, return_inverse=True
+    )
+    kind = kind[model]  # of each antenna
+    parallel_hands = np.isin(polarization_index(ms_xdt.polarization.values), (0, 3))
+    pairs, pair_weight, antenna_weight, _ = _sum_weights(
+        ms_xdt, data_group, np.flatnonzero(parallel_hands), kind
+    )
+    pair_weight = pair_weight.sum(axis=-1)
+    used = antenna_weight.any(axis=-1)
+    if not used.any():
+        return
+    array = {**antenna_response, "beam_model_map": np.zeros_like(model)}
+    place = _integration_groups(
+        mean_antenna_response(array, antenna_weight.sum(axis=-1)),
+        used.any(axis=1),
         resolution,
         _ONE_PLACE,
         np.inf,
     )
-    ends = np.array(
-        [model["max_rad_1GHz"] for model in antenna_response["beam_models"]]
-    )
-    frequency = ms_xdt.frequency.values
-    radius = {
-        channel: ends[beam_model_map]
-        / (frequency[image_channel == channel].min() / 1e9)
-        for channel in np.unique(image_channel)
-    }
-    ra_dec = np.broadcast_to(antenna_response["pointing_ra_dec"], (*weight.shape, 2))
+    ra_dec = np.broadcast_to(antenna_response["pointing_ra_dec"], (*used.shape, 2))
     towards_center = np.sum(
         directional_cosines(ra_dec) * directional_cosines(reference_direction), axis=-1
     )
     direction = np.concatenate(
         [sin_project(reference_direction, ra_dec), towards_center[..., None]], axis=-1
     )
-    views = []
-    for number in np.unique(group[has_data]):
-        times = np.flatnonzero(has_data & (group == number))
-        times = times[:: -(-len(times) // _N_INTEGRATIONS)]
-        of_times = weight[times]
-        of_times = of_times / np.sqrt(of_times.sum(axis=1, keepdims=True))
-        views.append((direction[times], of_times, radius))
-    return views
 
-
-def _part_that_sees(pixels, views, channel):
-    """Part of the baselines whose two antennas have a beam at each pixel, [n_pixel].
-
-    ``pixels``, [n_pixel, 3], are unit vectors like the pointings of ``views``, from
-    :func:`_views_of_the_sky`. The largest part of all views counts. There are no products
-    of dense matrices, as in :func:`apply_flat_noise_matrix`.
-    """
-    part = np.zeros(len(pixels))
-    rims = []
-    for direction, weight, radius in views:
-        if channel not in radius:
-            continue
-        # The cosine of the angle at which a beam ends, at most 90 degrees.
-        edge = np.sqrt(np.maximum(1.0 - radius[channel] ** 2, 0.0))
-        used = weight > 0
-        center = np.sum(np.where(used[..., None], direction, 0.0), axis=(0, 1))
-        center /= np.linalg.norm(center)
-        distance, offset = (
-            np.arccos(np.clip(np.einsum("...i,i->...", vectors, center), -1.0, 1.0))
-            for vectors in (pixels, direction)
+    # The response of each kind is the mean around the beam axis, up to the farthest corner
+    # of the image. It tells how much the kinds and the places count.
+    frequency = ms_xdt.frequency.values
+    corner = np.min(np.einsum("ui,ic->uc", direction[used], corners))
+    farthest = np.sqrt(1.0 - max(corner, 0.0) ** 2)
+    sine = np.linspace(farthest, 0.0, int(farthest / (0.05 * resolution)) + 2)
+    elevation = np.mean(antenna_response["elevation"], where=used)
+    jones = [
+        sample_jones_on_rings(
+            beam_without_end(models[number]), sine, frequency, elevation
         )
-        nearest = np.min(np.arccos(edge) - offset, initial=np.inf, where=used)
-        farthest = np.max(np.arccos(edge) + offset, initial=0.0, where=used)
-        # All antennas see a pixel around the centre. The angles are rounded by 1e-8.
-        part[distance < nearest - 1e-7] = 1.0
-        rims.append((distance < farthest + 1e-7, direction, weight, edge))
+        for number in first_of_kind
+    ]
+    end = np.sqrt(1.0 - np.minimum(ends[model] / (frequency[:, None] / 1e9), 1.0) ** 2)
 
-    def of_baselines(weight):
-        squares = np.einsum("...a,...a->...", weight, weight)
-        return np.sum(weight.sum(axis=-1) ** 2 - squares, axis=-1)
+    band = np.stack([image_channel, np.round(np.log(frequency) / _ONE_END)])
+    band = np.unique(band, axis=1, return_inverse=True)[1]
+    for pair, weight_of_pair in zip(
+        pairs.T, np.moveaxis(pair_weight, 1, 0), strict=True
+    ):
+        response = np.einsum("rafe,rafe->fr", jones[pair[0]], jones[pair[1]].conj())
+        response = response.real / (2 * jones[0].shape[1])
+        for i_band in np.unique(band[weight_of_pair.any(axis=0)]):
+            channels = np.flatnonzero((band == i_band) & weight_of_pair.any(axis=0))
+            # The beams end farthest out at the lowest frequency.
+            channel = channels[np.argmin(frequency[channels])]
+            weight = weight_of_pair[:, channels].sum(axis=1)
+            of_antenna = antenna_weight[..., channels].sum(axis=-1)
+            for i_place in np.unique(place[weight > 0]):
+                times = np.flatnonzero((weight > 0) & (place == i_place))
+                view = _view(
+                    np.sqrt(1.0 - sine**2),
+                    response[channel],
+                    direction[times],
+                    end[channel],
+                    *(of_antenna[times] * (kind == number) for number in pair),
+                    weight[times],
+                )
+                yield image_channel[channel], view
 
-    for rim, direction, weight, edge in rims:
-        rim = np.flatnonzero(rim & (part < 1.0))
-        n_block = 1 + 32 * rim.size * weight.size // _BLOCK_BYTES
+
+def _view(angle, response, direction, end, first, second, weight):
+    """A :class:`_View` from the sums of weights ``weight``, [n_time], of its baselines, and
+    those of its antennas of the first and of the second kind, [n_time, n_antenna]."""
+    first_node = np.argmax(response != 0.0)
+    reach = angle[first_node - 1] if first_node > 0 else -1.0
+    response = weight.sum() * response
+    antennas = (first + second).any(axis=0)
+    step = -(-len(weight) * np.sum(antennas) // _N_DIRECTIONS)
+    first, second = first[::step, antennas], second[::step, antennas]
+    weight, end = weight[::step], end[antennas]
+    used = first + second > 0.0
+    direction = np.where(used[..., None], direction[::step, antennas], 0.0)
+    products = first.sum(axis=1) * second.sum(axis=1) - np.sum(first * second, axis=1)
+    center = direction.sum(axis=(0, 1))
+    center /= np.linalg.norm(center)
+    offset = np.arccos(np.einsum("tai,i->ta", direction, center).clip(-1.0, 1.0))
+    inner, outer = np.arccos(end) - offset, np.arccos(end) + offset
+    # The angles are rounded by 1e-8.
+    all_see = np.min(inner, initial=np.pi, where=used) - 1e-7
+    none_sees = 1e-7 + min(
+        np.max(outer, initial=0.0, where=weights > 0.0) for weights in (first, second)
+    )
+    return _View(
+        center,
+        angle,
+        response,
+        reach,
+        direction,
+        end,
+        first * (weight / weight.sum() / products)[:, None],
+        second,
+        np.cos(all_see) if all_see > 0.0 else np.inf,
+        np.cos(min(none_sees, np.pi)),
+    )
+
+
+def _part_of_the_response(pixels, views):
+    """``c`` of the module docstring at the pixels, [n_pixel].
+
+    ``pixels``, [3, n_pixel], are unit vectors. There are no products of dense matrices, as
+    in :func:`apply_flat_noise_matrix`.
+    """
+    left, whole = np.zeros((2, pixels.shape[1]))
+    for view in views:
+        angle = np.einsum("ip,i->p", pixels, view.center)
+        if angle.max() <= view.reach:
+            continue
+        part = (angle > view.all_see).astype(np.float64)
+        rim = np.flatnonzero((angle <= view.all_see) & (angle >= view.none_sees))
+        n_block = 1 + rim.size * view.first.size // _BLOCK_ANTENNAS
         for some in np.array_split(rim, n_block):
-            cosine = np.einsum(
-                "pi,ij->pj", pixels[some], direction.reshape(-1, 3).T
-            ).reshape(-1, *weight.shape)
-            seen = np.multiply(cosine > edge, weight, out=cosine)
-            part[some] = np.maximum(
-                part[some], of_baselines(seen) / of_baselines(weight)
-            )
-    part[part < _SMALLEST_PART] = 0.0
-    return part
+            part[some] = _part_that_sees(pixels[:, some], view)
+        response = np.interp(angle, view.angle, view.response)
+        left += response * part
+        whole += response
+    with np.errstate(divide="ignore", invalid="ignore"):
+        left /= whole
+    # NaN: the response of the beams that go on is 0.
+    left[~(left >= _SMALLEST_PART)] = 0.0
+    return np.minimum(left, 1.0)
+
+
+def _part_that_sees(pixels, view):
+    """Part of the baselines of a view whose two antennas have a beam at each pixel."""
+    seen = np.einsum("tai,ip->tap", view.direction, pixels) > view.end[:, None]
+    seen = seen.astype(np.float64)
+    first = np.einsum("tap,ta->tp", seen, view.first)
+    second = np.einsum("tap,ta->tp", seen, view.second)
+    # An antenna and itself are no baseline.
+    itself = np.einsum("tap,ta->p", seen, view.first * view.second)
+    return np.einsum("tp,tp->p", first, second) - itself
 
 
 def _add_mueller_matrices(

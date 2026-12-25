@@ -4,10 +4,12 @@ Beam models are described in
 :mod:`astroviper.processing_functions.antenna_beams.beam_models`.
 
 * :func:`pack_beam_models` flattens a list of models into the plain arrays that
-  the visibility kernels take, resolved to the channels of the data, and
-  :func:`beam_without_end` takes the end from such a model;
+  the visibility kernels take, resolved to the channels of the data;
+  :func:`beam_without_end` takes the end from such a model, and
+  :func:`aperture_diameter` is its diameter;
 * :func:`sample_jones` gives the Jones matrix of a packed model in the basis of
-  the receptors, at directions in the frame of the antenna;
+  the receptors, at directions in the frame of the antenna, and
+  :func:`sample_jones_on_rings` around its axis;
 * :func:`receptor_rotation` turns the polarization of the sky into the basis of
   the receptors, and :func:`apply_mueller` applies the selected elements of the
   Mueller matrix of two antennas to a flux;
@@ -27,6 +29,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.aperture_models import (
     FREQUENCY_INTERPOLATIONS,
@@ -34,6 +37,9 @@ from astroviper.processing_functions.antenna_beams.aperture_models import (
     pack_aperture_model,
 )
 from astroviper.processing_functions.antenna_beams.beam_models import beam_model_kind
+from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
+    sample_jones_cpp,
+)
 from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     outside_beam_cut,
     pack_symmetric_beam_model,
@@ -189,13 +195,31 @@ def pack_beam_models(
     return packed_models
 
 
+def aperture_diameter(packed_model: dict) -> float:
+    """Largest diameter (m) of the aperture of an antenna.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+
+    Returns
+    -------
+    float
+    """
+    if packed_model["kind"] != "aperture":
+        return packed_model["dish_diameter"]
+    longer_axis = np.maximum(packed_model["axis_ratio"], 1.0)
+    return float(2.0 * np.max(packed_model["radius"] * longer_axis))
+
+
 def beam_without_end(packed_model: dict) -> dict:
     """A packed beam model that goes on beyond its end, for a beam without a step there.
 
-    An aperture model, an Airy disk and ``"none"`` have a value in every direction. The
-    table of CASA's Airy disk gets twice the radius. A beam polynomial goes on to the
-    radius from which its power grows in one of the channels, at most to three times its
-    own: beyond, it can grow without limit.
+    It goes on until its power, the mean over the directions around the pointing, has a
+    minimum in one of the channels, at most by two wavelengths / diameter. Farther out it
+    would have sidelobes that the antenna does not have, and their voltage is negative. A
+    model that ends in a rising sidelobe keeps its end: the step there is small.
 
     Parameters
     ----------
@@ -205,22 +229,27 @@ def beam_without_end(packed_model: dict) -> dict:
     Returns
     -------
     dict
-        The model with another ``max_rad_1GHz``. Within its own radius the response is the
-        same; only the steps in the table of CASA's Airy disk are twice as long.
+        The model with another ``max_rad_1GHz``, or the same if it has no end. Within its
+        own radius the response is the same, apart from the steps of a sampled beam (CASA's
+        Airy disk, or a polynomial with ``n_sample``): they get longer by the same factor
+        as the radius.
     """
     end = packed_model["max_rad_1GHz"]
-    if packed_model["kind"] == "polynomial":
-        radius = end * np.linspace(1.0, 3.0, 401)
-        power = np.polynomial.polynomial.polyval(
-            radius**2, packed_model["coefficients"].T
-        )
-        grows = np.any(np.diff(np.maximum(power, 0.0)) > 0, axis=0)
-        end = radius[np.argmax(np.append(grows, True))]
-    elif packed_model.get("func") == "casa_airy":
-        end = 2.0 * end
-    else:
-        end = np.inf
-    return {**packed_model, "max_rad_1GHz": end}
+    if np.isinf(end):
+        return packed_model
+    farthest = end + 2.0 * SPEED_OF_LIGHT / 1e9 / aperture_diameter(packed_model)
+    longer = {**packed_model, "max_rad_1GHz": farthest}
+    # The beam of an analytic model has the same shape at every frequency.
+    frequency = packed_model.get("frequency", np.array([1e9]))
+    in_ghz = frequency / 1e9
+    radius = np.linspace(end / in_ghz.max(), farthest / in_ghz.min(), 101)
+    elevation = np.mean(packed_model.get("elevation", 0.0))
+    jones = sample_jones_on_rings(longer, radius, frequency, elevation)
+    power = np.sum(np.abs(jones) ** 2, axis=-1).mean(axis=1)  # [n_radius, n_frequency]
+    at_1ghz = radius[:-1, None] * in_ghz
+    grows = (np.diff(power, axis=0) > 0.0) & (at_1ghz >= end)
+    longer["max_rad_1GHz"] = float(np.min(at_1ghz, initial=farthest, where=grows))
+    return longer
 
 
 def sample_jones(
@@ -259,6 +288,31 @@ def sample_jones(
         jones[..., 3] = jones[..., 0]
     jones[outside_beam_cut(packed_model, l, m, frequency)] = 0.0
     return jones
+
+
+def sample_jones_on_rings(
+    packed_model: dict, radius: np.ndarray, frequency: np.ndarray, elevation: float
+) -> np.ndarray:
+    """Jones matrices of a packed beam model in eight directions around its axis.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`, for the same ``frequency``.
+    radius : np.ndarray, [n_radius]
+        Distances from the direction in which the antenna points (sine of the angle).
+    frequency : np.ndarray, [n_frequency], Hz
+    elevation : float, rad
+
+    Returns
+    -------
+    np.ndarray, [n_radius, 8, n_frequency, 4] complex128
+        As from :func:`sample_jones`.
+    """
+    azimuth = np.pi / 4.0 * np.arange(8)
+    lm = radius[:, None, None] * np.stack([np.cos(azimuth), np.sin(azimuth)], axis=-1)
+    jones = sample_jones_cpp(packed_model, lm.reshape(-1, 2), frequency, elevation)
+    return jones.reshape(len(radius), len(azimuth), *jones.shape[1:])
 
 
 def receptor_rotation(

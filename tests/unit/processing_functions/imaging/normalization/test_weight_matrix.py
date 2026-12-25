@@ -499,49 +499,68 @@ def test_beams_that_are_not_those_of_an_aperture(beam_model):
 
 
 @pytest.mark.parametrize("scan_step", [0.0, 4e-3])
-def test_the_primary_beam_ends_with_the_beams_of_the_antennas(scan_step, monkeypatch):
-    """The beams end where they have 0.7 of their power: a step for the splines. There,
-    pointing errors as large as a pixel hide a source from a part of the baselines, and
-    its flux in the image is smaller by this part. In the second channel the beams end
-    nearer to the pointing.
+@pytest.mark.parametrize("n_beams", [1, 2])
+def test_the_primary_beam_ends_with_the_beams_of_the_antennas(
+    n_beams, scan_step, monkeypatch
+):
+    """The beams end where they have 0.7 of their power, a step for the splines, and those of
+    a second type of antenna farther out. In the second channel all beams end nearer to the
+    pointing, and the second type has no data. Pointing errors as large as a pixel hide a
+    source from a part of the baselines, and in a scan the antennas look at nine places.
 
-    In a scan the antennas look at four places of the sky. Then the part is that of the
-    place whose data see most of the source, and the primary beam is never too small."""
+    The primary beam is the flux of a source in the image, and 0 where nothing sees it."""
     monkeypatch.setattr(weight_matrix, "_BLOCK_PIXELS", 10)
     frequency = (1.1e9, 1.21e9)
-    model = {**MODELS[0], "max_radius_1ghz": 0.0088}
+    labels = CORRELATIONS["circular"]
+    models = [
+        {**model, "max_radius_1ghz": end}
+        for model, end in zip(MODELS, (0.0088, 0.0121), strict=True)
+    ]
+    of_antenna = np.array([0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0]) * (n_beams - 1)
     observation = _observation(
-        "circular", CENTER[1], [0] * 13, 6e-4, frequency=frequency, scan_step=scan_step
+        "circular", CENTER[1], of_antenna, 6e-4, 9, frequency, scan_step=scan_step
     )
-    observation.truth["models"] = [model]
-    observation.response["beam_models"] = pack_beam_models(
-        [as_dataset(model, CORRELATIONS["circular"])], frequency
-    )
+    observation.truth["models"] = models
+    antenna1, antenna2 = observation.truth["antenna1"], observation.truth["antenna2"]
     # The last antenna has no data, and its pointing is not known.
-    of_last = np.any([observation.truth[f"antenna{i}"] == 12 for i in (1, 2)], axis=0)
-    observation.ms_xdt.FLAG[:, of_last] = True
-    observation.used[:, of_last] = False
+    no_data = np.zeros(observation.used.shape, bool)
+    no_data[:, (antenna1 == 12) | (antenna2 == 12)] = True
+    no_data[:, of_antenna[antenna1] + of_antenna[antenna2] > 0, 1] = True
+    observation.ms_xdt.FLAG.values[no_data] = True
+    observation.used[no_data] = False
+    observation.weight_imaging[no_data] = 0.0
     pointing = observation.response["pointing_ra_dec"].copy()
     pointing[:, 12] = np.nan
     observation.response["pointing_ra_dec"] = pointing
-    # The scan is along m, from -16 to -4 mrad.
-    empty = _image(CENTER, 3, 40, 5e-4, frequency)
+    datasets = [as_dataset(model, labels) for model in models]
+    observation.response["beam_models"] = pack_beam_models(datasets, frequency)
+
+    # The scan is along m, from -16 to 16 mrad.
+    empty = _image(CENTER, 3, 40, 1.4e-3 if scan_step else 8e-4, frequency)
     ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
     _, normalization = _normalization(observation, empty, n_power=1)
-    primary_beam = effective_primary_beam(normalization, empty)
-    assert primary_beam.min() > 0.1
-    of_parts = primary_beam.copy()
+    beams_that_go_on = effective_primary_beam(normalization, empty)
+    primary_beam = beams_that_go_on.copy()
     cut_primary_beam(primary_beam, ps_xdt, empty, responses, "base", 2)
     # The same data in a Measurement Set for each channel, and one without a valid sample.
     ps_xdt = {i: observation.ms_xdt.isel(frequency=[i]) for i in (0, 1)}
+    responses = {
+        i: {
+            **observation.response,
+            "beam_models": pack_beam_models(datasets, frequency[i : i + 1]),
+        }
+        for i in (0, 1)
+    }
     ps_xdt["flagged"] = observation.ms_xdt.copy(deep=True)
     ps_xdt["flagged"].FLAG[:] = True
-    responses = dict.fromkeys(ps_xdt, observation.response)
+    responses["flagged"] = observation.response
+    of_parts = beams_that_go_on.copy()
     cut_primary_beam(of_parts, ps_xdt, empty, responses, "base")
-    np.testing.assert_allclose(of_parts, primary_beam, atol=0.02)
+    # In a scan the place of an integration depends a little on the channels.
+    np.testing.assert_allclose(of_parts, primary_beam, atol=5e-3 if scan_step else 1e-6)
 
     stokes = np.array([1.0, 0.3, -0.5, 0.2])  # relative to the axis m
-    pixels = np.arange(2, 8) if scan_step == 0.0 else np.arange(6, 32, 3)
+    pixels = np.arange(0, 40, 2)
     found = []
     for pixel in pixels:
         direction = _direction(CENTER, empty.l.values[1], empty.m.values[pixel])
@@ -551,15 +570,10 @@ def test_the_primary_beam_ends_with_the_beams_of_the_antennas(scan_step, monkeyp
         found.append(img_xds.SKY_RESIDUAL.values[0, :, :, 1, pixel])
     found = np.array(found)
     beam = primary_beam[:, 1, pixels].T
-    end = 0 if scan_step == 0.0 else -1
-    assert not beam[end].any() and not found[end].any()
-    if scan_step == 0.0:
-        assert 0.0 < beam[2, 0] < 0.5 * beam[3, 0] and 0.0 < beam[3, 1] < 0.1
-        np.testing.assert_allclose(found, beam[..., None] * stokes, atol=0.02)
-    else:
-        seen = beam > 0.0
-        part = found[..., 0][seen] / beam[seen]
-        assert part.max() < 1.0 and part.min() > 0.3, part
+    np.testing.assert_allclose(
+        found, beam[..., None] * stokes, atol=0.05 if scan_step else 0.015
+    )
+    np.testing.assert_array_equal(found.any(axis=-1), beam > 0.0)
 
 
 def test_only_sums_with_one_raster_can_be_added():
