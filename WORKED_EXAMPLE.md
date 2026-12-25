@@ -69,7 +69,9 @@ so a configuration or an input that a check refuses leaves no image behind.
    empty image (XRADIO's `make_empty_sky_image`, with the data groups of the
    kept variables); `calculate_mapping_parallelism_for_cube_imaging` decides the
    number of frequency chunks (one node task each) from a per-channel memory
-   estimate and the available threads; `make_frequency_parallel_coords` makes
+   estimate and the available threads (with `beam_models`,
+   `_bytes_of_beam_tables` gives the memory that a task needs once: the tables of
+   the beams and their uv planes); `make_frequency_parallel_coords` makes
    `parallel_coords` (imaging is **parallelized over frequency** for cubes);
    `check_output_layout` checks `image_chunking`/`image_sharding` against
    the tasks. The node tasks' `input_params` carry `input_checked=True`.

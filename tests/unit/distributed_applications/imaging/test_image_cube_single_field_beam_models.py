@@ -14,8 +14,18 @@ from xradio.measurement_set import open_processing_set
 import astroviper.node_tasks.imaging as node_tasks
 import astroviper.processing_functions as pf
 from astroviper.distributed_applications.imaging import image_cube_single_field
+from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    calculate_mapping_parallelism_for_cube_imaging,
+)
+from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
+)
+from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
+    aw_projection_bytes,
+)
+from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
+    degridder_bytes,
 )
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
@@ -154,6 +164,7 @@ def test_the_settings_reach_the_processing_functions(
     and the node task."""
     settings = {"pointing": "phase_center", "parallactic_angle_site": "antenna"}
     beam_params = {"beyond_valid_radius": "zero"}
+    prediction = {"predict": "dft"}
     given = []
 
     def subtract(
@@ -162,7 +173,7 @@ def test_the_settings_reach_the_processing_functions(
         given.append(arguments[0])
 
     def image_channel(ps_xdt, *arguments, **options):
-        given.append(options["beam_params"])
+        given.extend([options["beam_params"], options["visibility_prediction_params"]])
         for ms_xdt in ps_xdt.values():
             attrs = ms_xdt["observation_geometry_xds"].attrs
             given.append({name: attrs[name] for name in settings})
@@ -180,9 +191,10 @@ def test_the_settings_reach_the_processing_functions(
             tmp_path / "none.img.zarr",
             n_mapping_parallelism={"frequency": 1},
             beam_params=beam_params,
+            visibility_prediction_params=prediction,
             **settings,
         )
-    assert given == [beam_params, beam_params, settings, settings]
+    assert given == [beam_params, beam_params, prediction, settings, settings]
 
 
 @pytest.mark.parametrize("stokes, shift", [("IQUV", 0), ("IV", 1)])
@@ -213,6 +225,113 @@ def test_the_parallelism_counts_the_visibilities(
     visibility_bytes = 101 * len(stokes) * (7 * 28 + 5 * 15 * 2)
     image_bytes = 3 * (8 + 4) * len(stokes) * 48 * 64
     assert seen == [pytest.approx(1.2 * (image_bytes + visibility_bytes) / 1024**3)]
+
+
+@pytest.fixture(scope="module")
+def field_of_fixed_beams(tmp_path_factory):
+    """The field with beams that do not depend on the elevation, as the tables with the
+    Jones matrices need it."""
+    return field.write_small_field(
+        tmp_path_factory.mktemp("fixed_beams"), field.FIXED_BEAM_MODELS
+    )
+
+
+@pytest.mark.parametrize(
+    "gridder, mueller_selection, prediction, limit",
+    [
+        ("aw_projection", None, None, 1e-6),
+        # The degridder predicts the faintest of the three sources.
+        (
+            "a_projection",
+            list(range(16)),
+            {"n_dft_pixels": 2, "convolution_function_tolerance": 1e-3},
+            4e-3,
+        ),
+    ],
+)
+def test_the_gridders_with_the_beams(
+    field_of_fixed_beams, tmp_path, gridder, mueller_selection, prediction, limit
+):
+    img_xds, result = image(
+        field_of_fixed_beams,
+        tmp_path / "field.img.zarr",
+        gridder=gridder,
+        gridding_kernel_params={"mueller_selection": mueller_selection},
+        visibility_prediction_params=prediction,
+        cycle_control_params={**field.CYCLE_CONTROLS, "threshold": limit / 10},
+    )
+    for name, error in field.errors(img_xds, SOURCES).items():
+        assert error.max() < limit, name
+    record = result["measurement_equation"]
+    assert record["gridder"] == gridder
+    assert ("degridder" in record["prediction"]) == (prediction is not None)
+    for plane, fields in result["deconvolution"].items():
+        flux = 0.0 if prediction is None else SOURCES[-1][1][plane.pol]
+        found = fields["gridded_model_flux"][-1]
+        assert abs(found) <= abs(flux) and (found == 0.0) == (flux == 0.0)
+
+
+def test_the_parallelism_counts_the_tables_of_the_beams(
+    field_of_fixed_beams, tmp_path, monkeypatch
+):
+    """Once for a task. The first image channel has data at two frequencies. The gridder has
+    no uv planes while the degridder works."""
+    seen = []
+
+    def chunking(*_, constant_memory, **options):
+        seen.append(constant_memory)
+        raise InterruptedError
+
+    monkeypatch.setattr(
+        "astroviper.utils.data_partitioning.calculate_frequency_chunking", chunking
+    )
+    with pytest.raises(InterruptedError):
+        image(
+            field_of_fixed_beams,
+            tmp_path / "none.img.zarr",
+            gridder="aw_projection",
+            gridding_kernel_params={"mueller_selection": [0, 5, 10, 15]},
+            visibility_prediction_params={
+                "n_dft_pixels": 0,
+                "convolution_function_tolerance": 1e-3,
+            },
+            thread_info={"n_threads": 1, "memory_per_thread": 100.0},
+        )
+    lowest = field.STORED_FREQUENCY[:1]
+    img_xds = field.empty_image(field.CORRELATIONS["circular"], frequency=lowest)
+    models = pack_beam_models(
+        [field.beam_dataset(model, "circular") for model in field.FIXED_BEAM_MODELS],
+        lowest,
+        beyond_valid_radius="extrapolate",
+    )
+    center = np.zeros((1, 2))
+    planes, table = aw_projection_bytes(img_xds, center, models, 4, np.complex64, 4)
+    degridder = degridder_bytes(img_xds, center, models, 1e-3, n_table_frequency=2)
+    assert planes < degridder
+    assert seen == [pytest.approx(1.2 * (table + degridder) / 1024**3)]
+
+
+def test_a_degridder_that_does_not_fit_is_no_error(monkeypatch):
+    """A sky model with few pixels needs none: a task then gets one channel."""
+    warnings = []
+    monkeypatch.setattr(logger, "warning", warnings.append)
+    img_xds = field.empty_image(list("IQUV"), frequency=3e9 + 1e6 * np.arange(8))
+
+    def n_task(**memory):
+        return calculate_mapping_parallelism_for_cube_imaging(
+            img_xds,
+            True,
+            None,
+            {"n_threads": 1, "memory_per_thread": 2.0},
+            fft_padding=1.2,
+            **memory,
+        )
+
+    assert n_task() == n_task(degridder_bytes=10**9) == 4 and not warnings
+    assert n_task(degridder_bytes=2 * 10**9) == 8
+    assert "degridder needs up to 2.24 GiB" in warnings[0]
+    with pytest.raises(AssertionError, match="Not enough cluster memory"):
+        n_task(gridder_bytes=2 * 10**9)
 
 
 def test_one_task_that_reads_with_xradio(run, stored_small_field, tmp_path):

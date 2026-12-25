@@ -214,7 +214,8 @@ FFTs and the factor of the layer.
   error, and the prediction takes the exact sum. Never cut a table to make it fit:
   an image shows nothing of the error.
 - `aw_projection_bytes` and `degridder_bytes` give the memory of the uv planes and
-  the tables, for an estimate of the memory of a task.
+  the tables, for an estimate of the memory of a task
+  (`_bytes_of_beam_tables` in the application of the cube).
 - `aw_projection_grid` and `aw_projection_degrid` call the C++ kernel.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are its reference:
   change both together. The docstring of their module has the equations and the

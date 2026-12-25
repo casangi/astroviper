@@ -208,6 +208,7 @@ def image_cube_single_field(
     beam_models: list | None = None,
     beam_model_map: list | dict | None = None,
     beam_params: dict | None = None,
+    visibility_prediction_params: dict | None = None,
     pointing: str = "pointing_table",
     parallactic_angle_site: str | None = None,
     sky_components: list | None = None,
@@ -1160,6 +1161,46 @@ def image_cube_single_field(
         there (the attribute ``measurement_equation`` of the image tells how far it
         was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
         models and beam polynomials always end at their own radius.
+    visibility_prediction_params : dict or None, optional
+        How the visibilities of the sky model are predicted with ``beam_models``;
+        ``None`` without them. ``None`` or a dict with some of these keys:
+
+        - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+          are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+          with the largest absolute value in any Stokes parameter or channel, and a
+          degridder for the others. The degridder is that of
+          ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+          every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+          table of the beams, else ``"dft"``. There is none for a beam model that
+          depends on the elevation, for a ``mueller_selection`` without all 16
+          elements for linear receptors, or with an element ``(ab, cd)`` but not
+          ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+          many beam models, or for a beam that ends with an edge, as beam polynomials
+          do, with a small tolerance.
+        - ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not
+          used. For one channel of the VLASS (303000 visibilities, an image of 7200 x
+          7200 pixels, 4 threads) the sum with its fast kernel takes about as long for
+          this number as the degridder. With the reference kernel this is so for 60000
+          pixels, and in a smaller image for fewer, too. 0: no sum.
+        - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+          of the degridder, rms, in units of the visibilities of its pixels. It sets
+          the steps, the support and the radius of the tables of the beams, and their
+          number: with the default nearly each channel of the data has its own.
+
+        One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+        GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+        of the image after the other, and has at most 2 GiB of them in the memory at a
+        time.
+
+        The degridder takes the mean of the pointings and of the parallactic angles of
+        two antennas. If they differ, its error is larger than the tolerance: for the
+        VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+        more for antennas with different beams. Each prediction measures the error
+        with a part of the data. There is a warning if it is more than 10 times the
+        tolerance in units of the visibilities of all pixels. The record of the
+        deconvolution has the error in units of the visibilities of the faint pixels
+        as ``gridded_prediction_error`` (NaN: not measured), and as
+        ``gridded_model_flux`` the flux that went through the degridder.
     pointing : {"pointing_table", "phase_center"}, optional
         Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
         each antenna points where the pointing table of the data (``pointing_xds``)
@@ -1484,29 +1525,34 @@ def image_cube_single_field(
     # only consulted entry of n_mapping_parallelism is "frequency" (validated
     # above); None auto-determines the count.
     start = time.time()
+    n_frequency_chunks = (
+        None if n_mapping_parallelism is None else n_mapping_parallelism["frequency"]
+    )
+    memory_with_beam_models = {}
+    if beam_models is not None and n_frequency_chunks is None:
+        memory_with_beam_models = {
+            "visibility_bytes": _largest_visibility_bytes(
+                ps_xdt,
+                img_xds.frequency.values,
+                processing_set_data_group_name,
+                correlation_coords,
+            ),
+            **_bytes_of_beam_tables(
+                ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}
+            ),
+        }
     n_frequency_chunks = int(
         calculate_mapping_parallelism_for_cube_imaging(
             img_xds,
             single_precision_image,
-            None
-            if n_mapping_parallelism is None
-            else n_mapping_parallelism["frequency"],
+            n_frequency_chunks,
             thread_info,
             exact_psf_subtraction=cycle_control_params.get(
                 "exact_psf_subtraction", False
             ),
             fft_padding=image_params.get("fft_padding"),
             gridder=gridder,
-            visibility_bytes=(
-                0
-                if beam_models is None
-                else _largest_visibility_bytes(
-                    ps_xdt,
-                    img_xds.frequency.values,
-                    processing_set_data_group_name,
-                    correlation_coords,
-                )
-            ),
+            **memory_with_beam_models,
         )
     )
 
@@ -1574,6 +1620,7 @@ def image_cube_single_field(
     input_params["beam_models"] = beam_models
     input_params["beam_model_map"] = beam_model_map
     input_params["beam_params"] = beam_params
+    input_params["visibility_prediction_params"] = visibility_prediction_params
     input_params["pointing"] = pointing
     input_params["parallactic_angle_site"] = parallactic_angle_site
     input_params["sky_components"] = None
@@ -2230,6 +2277,117 @@ def _largest_visibility_bytes(
     return total.max()
 
 
+def _bytes_of_beam_tables(ps_xdt, img_xds, config):
+    """The memory of the uv planes and the tables of the beams, which a gridder that applies
+    the beams has, and the degridder that can predict the sky model.
+
+    The beams are those at the lowest frequency of the image, where they are widest. The
+    antennas point at the phase centre, which is the centre of the image.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        The processing set. Only its frequencies are read.
+    img_xds : xarray.Dataset
+        The image of the run.
+    config : mapping
+        The parameters of the run: ``beam_models``, ``beam_params``, ``gridder``,
+        ``gridding_kernel_params``, ``visibility_prediction_params``, ``clean_mask`` as an
+        array, ``instrument_polarization_basis``, ``single_precision_image`` and
+        ``processing_function_threads``.
+
+    Returns
+    -------
+    dict of int
+        ``gridder_bytes`` and ``degridder_bytes`` of
+        :func:`calculate_mapping_parallelism_for_cube_imaging`.
+    """
+    import numpy as np
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        pack_beam_models,
+    )
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        resolve_imaging_beam_params,
+        resolve_visibility_prediction_params,
+    )
+    from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
+        aw_projection_bytes,
+    )
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
+        degridder_bytes,
+    )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
+
+    beam_params = resolve_imaging_beam_params(config["beam_params"])
+    models = pack_beam_models(
+        load_beam_models(config["beam_models"]),
+        np.array([np.min(img_xds.frequency.values)]),
+        beam_params["frequency_interpolation"],
+        beam_params["beyond_valid_radius"],
+    )
+    phase_center = np.zeros((1, 2))
+    threads = config["processing_function_threads"]
+    clean_mask = config["clean_mask"]
+    n_pixels = (
+        img_xds.sizes["l"] * img_xds.sizes["m"]
+        if clean_mask is None
+        else np.count_nonzero(clean_mask)
+    )
+    uv_planes = table = of_degridder = 0
+    try:
+        if GRIDDERS[config["gridder"]].applies_beam:
+            elements = (config["gridding_kernel_params"] or {}).get("mueller_selection")
+            uv_planes, table = aw_projection_bytes(
+                img_xds,
+                phase_center,
+                models,
+                img_xds.sizes["polarization"],
+                np.complex64 if config["single_precision_image"] else np.complex128,
+                0 if elements is None else len(elements),
+                processing_function_threads=threads,
+            )
+        prediction = resolve_visibility_prediction_params(
+            config["visibility_prediction_params"],
+            {
+                "": {
+                    "mueller_selection": beam_params["mueller_selection"],
+                    "circular_receptors": config["instrument_polarization_basis"]
+                    == "circular",
+                    "beam_model_map": np.arange(len(models)),
+                    "beam_models": models,
+                }
+            },
+        )
+        if prediction["predict"] == "gridded" and n_pixels > prediction["n_dft_pixels"]:
+            # Each channel of the data in a channel of the image can need its own table.
+            frequency = np.unique(
+                np.concatenate([ms_xdt.frequency.values for ms_xdt in ps_xdt.values()])
+            )
+            channel = map_to_nearest_coordinate(frequency, img_xds.frequency.values)
+            of_degridder = degridder_bytes(
+                img_xds,
+                phase_center,
+                models,
+                prediction["convolution_function_tolerance"],
+                np.bincount(channel[channel >= 0], minlength=1).max(),
+                threads,
+            )
+    except ValueError:
+        # There can be no tables. The checks of the data know the beam models that the
+        # antennas have: they refuse the run, or the exact sum predicts the sky model.
+        pass
+    return {
+        "gridder_bytes": uv_planes + table,
+        # The gridder has no uv planes while the degridder works.
+        "degridder_bytes": max(0, of_degridder - uv_planes),
+    }
+
+
 def _definitions_with_sky_conventions(single_precision_image):
     """The definitions of the stored image variables, in which each image of the sky has
     the attribute ``sky_convention`` that the imager gives it with beam models."""
@@ -2671,6 +2829,8 @@ def calculate_mapping_parallelism_for_cube_imaging(
     fft_padding=None,
     gridder="anti_alias",
     visibility_bytes=0,
+    gridder_bytes=0,
+    degridder_bytes=0,
 ):
     """Determine the mapping parallelism (number of frequency chunks) for cube
     imaging.
@@ -2711,6 +2871,14 @@ def calculate_mapping_parallelism_for_cube_imaging(
         grid. Default ``"anti_alias"``.
     visibility_bytes : float, optional
         Memory of the visibilities of a channel, in bytes. Default 0.
+    gridder_bytes : int, optional
+        Memory of the uv planes and the table of a gridder with the beams of the antennas,
+        in bytes, once for a node task. Default 0.
+    degridder_bytes : int, optional
+        What the degridder for the faint pixels of a sky model needs more, at most, once
+        for a node task. It is used only if the sky model gets many pixels. So if only this
+        does not fit into the memory of a thread, that is a warning and no error, and each
+        task gets one channel. Default 0.
 
     Returns
     -------
@@ -2785,22 +2953,52 @@ def calculate_mapping_parallelism_for_cube_imaging(
             )
             memory_singleton_chunk += fudge_factor * subtraction_bytes / (1024**3)
         memory_singleton_chunk += fudge_factor * visibility_bytes / (1024**3)
+        constant_memory = fudge_factor * gridder_bytes / (1024**3)
+        degridder_memory = fudge_factor * degridder_bytes / (1024**3)
 
         logger.info(
             "Memory required for a single frequency channel: "
-            + str(memory_singleton_chunk)
+            + str(memory_singleton_chunk + constant_memory)
             + " GiB"
+            + (
+                f", and up to {degridder_memory} GiB for the degridder of its sky model"
+                if degridder_bytes
+                else ""
+            )
         )
 
         chunking_dims_sizes = {
             "frequency": img_xds.sizes["frequency"]
         }  # Need to know how many frequency channels there are.
-        from astroviper.utils.data_partitioning import calculate_frequency_chunking
+        from astroviper.utils.data_partitioning import (
+            calculate_frequency_chunking,
+            get_thread_info,
+        )
+
+        if degridder_bytes:
+            if thread_info is None:
+                thread_info = get_thread_info()
+            memory_left = (
+                thread_info["memory_per_thread"]
+                - memory_singleton_chunk
+                - constant_memory
+            )
+            if 0 <= memory_left < degridder_memory:
+                logger.warning(
+                    f"The degridder needs up to {degridder_memory:.3g} GiB, if the sky "
+                    "model gets more pixels than n_dft_pixels of "
+                    "visibility_prediction_params, and a thread has "
+                    f"{memory_left:.3g} GiB left for it. Each task gets one channel. "
+                    "predict='dft' never uses the degridder."
+                )
+                return img_xds.sizes["frequency"]
+            if memory_left > 0:
+                constant_memory += degridder_memory
 
         n_frequency_chunks = calculate_frequency_chunking(
             img_xds.sizes["frequency"],
             memory_singleton_chunk,
-            constant_memory=0,
+            constant_memory=constant_memory,
             n_chunks=None,
             thread_info=thread_info,
             tasks_per_thread=4,

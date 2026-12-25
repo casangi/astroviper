@@ -639,10 +639,19 @@ def _derived_parameters(parameters, grid):
         )
         derived["w term"] = "applied (the exact transform)"
     else:
-        derived["imaging transform"] = (
-            f"the {grid['gridder'].name} gridder with the gridding kernel "
-            + ", ".join(f"{key} {value}" for key, value in grid["kernel"].items())
-        )
+        has_beam = grid["gridder"].applies_beam
+        if has_beam:
+            elements = grid["kernel"]["mueller_selection"]
+            transform = "which gives the data " + (
+                "the mean round power beam of the antennas"
+                if elements is None
+                else f"the elements {elements} of the Mueller matrix of their beams"
+            )
+        else:
+            transform = "with the gridding kernel " + ", ".join(
+                f"{key} {value}" for key, value in grid["kernel"].items()
+            )
+        derived["imaging transform"] = f"the {grid['gridder'].name} gridder {transform}"
         derived["w term"] = (
             "applied, to the error of the gridding kernel"
             if grid["gridder"].applies_w_term
@@ -657,11 +666,13 @@ def _derived_parameters(parameters, grid):
                 f"{image_params.get('fft_padding', 1.2)}); the samples within "
                 f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} kilo "
                 "wavelengths are gridded"
+                + (" for the point spread function" if has_beam else "")
             )
     if parameters.get("beam_models") is not None:
         derived["model visibilities"] = (
-            "the direct sum over the pixels of the sky model, through the beam models "
-            "of the antennas, with the w term"
+            "through the beam models of the antennas, with the w term: the direct sum over "
+            "the pixels of the sky model, or for its faint pixels the degridder "
+            "(visibility_prediction_params)"
         )
     return derived
 

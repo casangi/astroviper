@@ -265,9 +265,9 @@ def observe(
     return ms_xdt
 
 
-def write_small_field(folder):
+def write_small_field(folder, models=BEAM_MODELS):
     """Write the field as the VLA sees it, in two Measurement Sets with different antennas,
-    times and channels, and its beam models.
+    times and channels, and its beam models, :data:`BEAM_MODELS` or two others.
 
     Antennas with an odd number on their arm have the second beam model, another dish
     diameter and turned receptors. A flag in one correlation hides four wrong samples.
@@ -289,10 +289,11 @@ def write_small_field(folder):
             {name: beam_model_map[name] for name in antennas},
             first_channel + 5e7 * np.arange(n_channel),
             n_time,
+            models,
         )
     zarr.consolidate_metadata(ps_store)
     beam_models = []
-    for number, model in enumerate(BEAM_MODELS):
+    for number, model in enumerate(models):
         path = str(folder / f"dish_{number}.arm.zarr")
         beam_dataset(model, "circular").to_zarr(path, group="model", consolidated=False)
         beam_models.append(f"{path}/model")
@@ -327,7 +328,9 @@ def write_small_field(folder):
     }
 
 
-def _write_measurement_set(ps_store, ms_name, beam_model_map, frequency, n_time):
+def _write_measurement_set(
+    ps_store, ms_name, beam_model_map, frequency, n_time, models
+):
     """One Measurement Set v4 of :func:`write_small_field`. ``beam_model_map`` has the names
     of its antennas."""
     antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
@@ -393,7 +396,7 @@ def _write_measurement_set(ps_store, ms_name, beam_model_map, frequency, n_time)
             pointing,
             zenith,
             receptor_angle,
-            BEAM_MODELS,
+            models,
             numbers,
         ).sum(axis=-1)
 

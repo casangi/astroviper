@@ -8,7 +8,13 @@
         "cycle_control_params": { "required": true, "type": ["dict"] },
         "gridder": {
             "type": ["str"],
-            "allowed": ["anti_alias", "w_projection", "direct_fourier_transform"]
+            "allowed": [
+                "anti_alias",
+                "w_projection",
+                "direct_fourier_transform",
+                "aw_projection",
+                "a_projection"
+            ]
         },
         "deconvolver": {
             "type": ["str"],
@@ -49,6 +55,7 @@
         "beam_models": { "type": ["list"], "nullable": true },
         "beam_model_map": { "type": ["list", "ndarray", "dict"], "nullable": true },
         "beam_params": { "type": ["dict"], "nullable": true },
+        "visibility_prediction_params": { "type": ["dict"], "nullable": true },
         "pointing": { "type": ["str"], "allowed": ["pointing_table", "phase_center"] },
         "parallactic_angle_site": {
             "type": ["str"],

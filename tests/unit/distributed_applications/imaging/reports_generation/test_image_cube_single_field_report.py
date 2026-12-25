@@ -774,6 +774,7 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
             "time_coords": [0],
             "fft_padding": 1.2,
         },
+        gridder="aw_projection",
         beam_models=[airy_disk_model("vla_nvss")],
         pointing="phase_center",
         cycle_control_params={**CYCLE_CONTROL_PARAMS, "max_cycles": 1},
@@ -783,6 +784,7 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
         report="html",
     )
     text = html.unescape(_text(result["report"]))
+    assert "the aw_projection gridder which gives the data the mean round" in text
     assert "the direct sum over the pixels of the sky model" in text
     assert "What the imaging with the beam models assumed" in text
     assert result["measurement_equation"]["primary_beam"] in text

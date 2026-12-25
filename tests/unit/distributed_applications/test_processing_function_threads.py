@@ -35,7 +35,6 @@ from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
-from tests.unit.processing_functions.imaging import exact_small_field
 
 PF = "astroviper.processing_functions"
 COUNT = "processing_function_threads"
@@ -156,17 +155,15 @@ REACHED = {
     "R7": {"fft.fft2[scipy]", "fft.ifft2[scipy]"},
     "R8": GRIDDED_IMAGING - {AA_UV_SAMPLING} | {"hogbom.clean_cube"},
     # The FFTs of SciPy are those of the tables of the beams.
-    "R9": {label.replace("scipy", "numpy") for label in RESTORE}
-    | {
+    "R9": {
         "aw_projection_grid_cpp.aw_projection_grid",
         "aw_projection_grid_cpp.aw_projection_degrid",
         "beam_model_cpp.sample_jones",
-        "_psf_gaussian_fit_ext.fit_psf_beam",
         VISIBILITY_KERNEL,
         AA_GRID,
-        "fft.fft2[scipy]",
-        "fft.ifft2[numpy]",
+        IMAGE_FFT2,
         "fft.fft2[numpy]",
+        "fft.ifft2[numpy]",
         "hogbom.clean_cube",
     },
     "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
@@ -323,11 +320,7 @@ def inputs(tmp_path_factory):
         image["BEAM_FIT_PARAMS_SKY"].attrs["units"] = "rad"
         feather_stores[name] = str(root / f"{name}.img.zarr")
         image.to_zarr(feather_stores[name], mode="w")
-    return {
-        "ps": ps_store,
-        "model": model_store,
-        **feather_stores,
-    }
+    return {"ps": ps_store, "model": model_store, **feather_stores}
 
 
 def _sky_components():
@@ -434,7 +427,7 @@ def _cube_with_known_sky(inputs, threads, directory, **kwargs):
     )
 
 
-def _cube_with_beam_models(inputs, threads, directory):
+def _cube_with_beam_models(inputs, threads, directory, gridder=DFT, **kwargs):
     """``_cube`` through the beams of the antennas. The second source is a known one. The
     weight matrix, the prediction and the subtraction hand the count to one kernel."""
     return _cube(
@@ -442,10 +435,11 @@ def _cube_with_beam_models(inputs, threads, directory):
         threads,
         directory,
         primary_beam_limit=0.05,
-        gridder=DFT,
+        gridder=gridder,
         beam_models=[airy_disk_model("alma")],
         pointing="phase_center",
         sky_components=_sky_components()[1:],
+        **kwargs,
     )
 
 
@@ -528,27 +522,6 @@ def _feather(inputs, threads, directory):
     return result, store
 
 
-def _antenna_beams(inputs, threads, directory):
-    """No application has beam models, so this is the processing function of the cube. The
-    degridder predicts all pixels of the sky model. The FFTs of the uv grids are those of
-    NumPy: a call that gets no library runs those of SciPy."""
-    models = exact_small_field.FIXED_BEAM_MODELS
-    exact_small_field.image(
-        [exact_small_field.observe(n_time=2, models=models)],
-        gridder="aw_projection",
-        gridding_kernel_params={"mueller_selection": list(range(16))},
-        beam_models=[exact_small_field.beam_dataset(m, "circular") for m in models],
-        visibility_prediction_params={
-            "n_dft_pixels": 0,
-            "convolution_function_tolerance": 1e-3,
-        },
-        cycle_controls={"max_cycles": 2},
-        processing_function_threads=threads,
-        fft_backend="numpy",
-    )
-    return None, None
-
-
 def _components(inputs, threads, directory):
     store = str(directory / "simulated.ps.zarr")
     return _simulate(store, threads), store
@@ -582,7 +555,17 @@ RUNS = {
     "R6": partial(_simulator, report="html", **GRIDDED_PREDICTION),
     "R7": _feather,
     "R8": partial(_cube, gridder="w_projection"),
-    "R9": _antenna_beams,
+    # The degridder predicts all pixels of the sky model.
+    "R9": partial(
+        _cube_with_beam_models,
+        gridder="aw_projection",
+        gridding_kernel_params={"mueller_selection": list(range(16))},
+        visibility_prediction_params={
+            "n_dft_pixels": 0,
+            "convolution_function_tolerance": 1e-3,
+        },
+        fft_backend="numpy",
+    ),
     "I1": partial(
         _cube,
         weighting=BRIGGS,

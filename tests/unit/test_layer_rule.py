@@ -44,6 +44,10 @@ DIRECT_STAGE_IMPORTS = {
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",
     ): "the continuum's global imaging weights, formed by the application over all tasks",
     (
+        "distributed_applications/imaging/image_cube_single_field.py",
+        "astroviper.processing_functions.imaging.residual_update.degrid_sky_model",
+    ): "the size of the degridder's tables, for the memory estimate of a task",
+    (
         "node_tasks/imaging/image_continuum_single_field.py",
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",
     ): "the graph nodes of the continuum's global imaging weights",
