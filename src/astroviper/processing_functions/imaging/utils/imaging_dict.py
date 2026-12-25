@@ -102,6 +102,7 @@ FIELD_SINGLE_VALUE = {
     "threshold",  # Threshold used (parameter, not measurement)
     "max_cycles_auto",  # Imaging cycles max_cycles="auto" gives the plane
     "gridded_prediction_error",  # Error of the degridder in its last use (part of 1)
+    "model_step",  # Part of its last change that the sky model has kept (beam_models)
 }
 
 

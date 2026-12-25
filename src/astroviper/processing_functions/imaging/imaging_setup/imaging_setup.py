@@ -936,6 +936,9 @@ def imaging_setup_single_field(
         (``visibility_prediction_params``). The gridder makes only the images. So the
         residual is zero where the sky model is right, also with beams that are
         different, turn on the sky or mix the polarizations.
+        A model update can change the sky model too much, most of all where the
+        emission is extended. Of such a change only the best part stays
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have

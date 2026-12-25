@@ -71,6 +71,7 @@ IMAGING_TIMING_PHASES = [
             ("flat noise", "T_flat_noise"),
         ],
     ),
+    ("MODEL STEP (summed over imaging cycles)", "T_model_step", []),
     ("AUTO MASK (summed over residual updates)", "T_auto_mask", []),
     ("STOP TEST (summed over residual updates)", "T_stop_test", []),
     (

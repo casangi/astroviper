@@ -912,7 +912,9 @@ def image_cube_single_field(
           ``max_cycles = N`` performs at most ``N`` model updates and
           ``N + 1`` residual updates: the first makes the dirty image, and
           every model update is followed by a residual update, whose residual
-          the stop test checks; the last one's residual is written.
+          the stop test checks; the last one's residual is written. With
+          ``beam_models`` one more follows if the last change of the sky model
+          was too long.
           ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
           removes the limit. Cube imaging counts this per frequency channel;
           continuum imaging counts it once for the reduced Taylor stack.
@@ -1622,6 +1624,9 @@ def image_cube_single_field(
         (``visibility_prediction_params``). The gridder makes only the images. So the
         residual is zero where the sky model is right, also with beams that are
         different, turn on the sky or mix the polarizations.
+        A model update can change the sky model too much, most of all where the
+        emission is extended. Of such a change only the best part stays
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have

@@ -78,7 +78,7 @@ IMAGING_CONTINUE = 0  # Continue imaging cycles
 IMAGING_MAX_ITER = 1  # Reached total iteration limit (max_iter)
 IMAGING_THRESHOLD = 2  # Peak residual below global threshold
 IMAGING_NO_PROGRESS = 4  # Model updates subtract nothing from the plane
-IMAGING_DIVERGENCE = 5  # Model update or refreshed residual diverged
+IMAGING_DIVERGENCE = 5  # Model update, refreshed residual or model step diverged
 IMAGING_ZERO_MASK = 7  # Zero mask (no valid pixels)
 IMAGING_MAX_CYCLES = 9  # Reached imaging cycle limit (max_cycles)
 IMAGING_ENTROPY = 10  # Entropy of the residual passed its maximum (entropy_stop)
@@ -1724,11 +1724,13 @@ def check_convergence(
        update after the maximum; the model of that last model update is
        kept. For a plane that waits for a brighter polarization plane
        (:func:`record_model_update`) the comparison begins again.
-    5. Divergence (stopcode 5): either the plane's last
-       ``max_cycles_divergence`` model updates all ended diverged, or
+    5. Divergence (stopcode 5): the plane's last
+       ``max_cycles_divergence`` model updates all ended diverged,
        :func:`check_refreshed_residual_divergence` marked its exact
-       refreshed residual as a runaway. The stop is final for the plane:
-       it gets no more iterations and keeps this stop code.
+       refreshed residual as a runaway, or no part of the last change of
+       its sky model was useful (:func:`record_model_step`). The stop is
+       final for the plane: it gets no more iterations and keeps this stop
+       code.
     6. Imaging cycle limit (stopcode 9): max_cycles == 0 (if not -1). A
        ``max_cycles="auto"`` has to be resolved first
        (:func:`resolve_max_cycles`).
@@ -2873,6 +2875,27 @@ def record_gridded_prediction(imaging_dict, setup_products):
         ]
         if error is not None:
             fields["gridded_prediction_error"] = float(error[key.chan])
+
+
+def record_model_step(cycle_control_state, imaging_dict, part):
+    """Record the part of its last change that the sky model of each plane has kept.
+
+    If this is 0, no part of the change was useful, and the next model update would propose
+    the same one. So the plane is stopped as diverged: it gets no more iterations.
+
+    Parameters
+    ----------
+    cycle_control_state : dict
+        Cycle control state with the arrays of its planes. Modified in place.
+    imaging_dict : dict
+        Statistics of the residual after the change
+        (:func:`build_residual_imaging_dict`). Modified in place: ``model_step``.
+    part : numpy.ndarray, [n_time, n_frequency, n_polarization]
+        From :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`.
+    """
+    cycle_control_state["divergence_stopped"][part == 0.0] = True
+    for key, fields in imaging_dict.items():
+        fields["model_step"] = float(part[_key_index(key)])
 
 
 def copy_residual_statistics(imaging_dict, residual_imaging_dict):

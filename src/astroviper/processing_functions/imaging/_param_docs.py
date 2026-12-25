@@ -197,6 +197,11 @@ _UNDECONVOLVED_IMAGE_GRIDDER_DOC = (
     '``image_params["fft_padding"]``.'
 )
 
+_MODEL_STEP_DOC = (
+    "A model update can change the sky model too much, most of all where the\n"
+    "emission is extended. Of such a change only the best part stays\n"
+    "(:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).\n"
+)
 _IMAGER_BEAM_MODELS_DOC = (
     "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
     "(:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic\n"
@@ -214,7 +219,8 @@ _IMAGER_BEAM_MODELS_DOC = (
     "(``visibility_prediction_params``). The gridder makes only the images. So the\n"
     "residual is zero where the sky model is right, also with beams that are\n"
     "different, turn on the sky or mix the polarizations.\n"
-    "``PRIMARY_BEAM`` is then the effective primary beam\n"
+    + _MODEL_STEP_DOC
+    + "``PRIMARY_BEAM`` is then the effective primary beam\n"
     "(:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),\n"
     "the same in all Stokes planes. It is 0 where the beams of the antennas have\n"
     "ended: nothing is cleaned there. The residual, the sky model and the apparent\n"
@@ -357,7 +363,8 @@ _MOSAIC_BEAM_MODELS_DOC = (
     "term about the phase centre of the time. If there are many pixels, a degridder\n"
     "predicts the faint ones (``visibility_prediction_params``). The time of the sum\n"
     "is proportional to the visibilities times the pixels that it takes.\n"
-    "``PRIMARY_BEAM`` is the effective primary beam of all pointings\n"
+    + _MODEL_STEP_DOC
+    + "``PRIMARY_BEAM`` is the effective primary beam of all pointings\n"
     "(:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),\n"
     "the same in all Stokes planes. Q and U of the images refer to north at each\n"
     "pixel. During the imaging cycles they refer to the axis ``m`` of the image,\n"
@@ -1136,7 +1143,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  ``max_cycles = N`` performs at most ``N`` model updates and\n"
         "  ``N + 1`` residual updates: the first makes the dirty image, and\n"
         "  every model update is followed by a residual update, whose residual\n"
-        "  the stop test checks; the last one's residual is written.\n"
+        "  the stop test checks; the last one's residual is written. With\n"
+        "  ``beam_models`` one more follows if the last change of the sky model\n"
+        "  was too long.\n"
         "  ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``\n"
         "  removes the limit. Cube imaging counts this per frequency channel;\n"
         "  continuum imaging counts it once for the reduced Taylor stack.\n"

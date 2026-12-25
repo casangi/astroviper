@@ -31,6 +31,7 @@ def _make_imaging_dict():
                 "max_iter": 5000,
                 "gain": 0.1,
                 "max_psf_sidelobe": 0.35,
+                "model_step": [0.4, 0.9][cycle],
             },
             time=0,
             pol=0,
@@ -76,6 +77,7 @@ def test_flattens_history_and_stop_code():
     assert row0["model_flux_final"] == 0.42
     assert row0["stop_code_imaging"] == 2
     assert row0["iter_done"] == [40, 25]  # history preserved as a list
+    assert row0["model_step"] == 0.9  # a single value: that of the last cycle
     row1 = df[(df.pol == 1) & (df.chan == 1)].iloc[0]
     assert row1["iter_total"] == 0  # the "never deconvolved" marker
     assert row1["stop_description"] == "threshold"

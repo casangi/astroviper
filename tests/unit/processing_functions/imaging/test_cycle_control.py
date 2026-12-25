@@ -425,6 +425,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "threshold",
             "max_cycles_auto",
             "gridded_prediction_error",
+            "model_step",
         }
         self.assertEqual(FIELD_SINGLE_VALUE, expected_fields)
 
@@ -478,6 +479,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
                 "threshold": 0.01,
                 "max_cycles_auto": 7,
                 "gridded_prediction_error": 1e-4,
+                "model_step": 0.4,
             },
             time=0,
             pol=0,

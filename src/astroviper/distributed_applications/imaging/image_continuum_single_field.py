@@ -2582,7 +2582,9 @@ def image_continuum_single_field(
           ``max_cycles = N`` performs at most ``N`` model updates and
           ``N + 1`` residual updates: the first makes the dirty image, and
           every model update is followed by a residual update, whose residual
-          the stop test checks; the last one's residual is written.
+          the stop test checks; the last one's residual is written. With
+          ``beam_models`` one more follows if the last change of the sky model
+          was too long.
           ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
           removes the limit. Cube imaging counts this per frequency channel;
           continuum imaging counts it once for the reduced Taylor stack.

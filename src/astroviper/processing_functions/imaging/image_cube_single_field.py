@@ -40,9 +40,10 @@ def image_cube_single_field(
     cycle control until convergence. The stop test is made after
     every residual update, the first included, on the residual that update has
     just made; the loop ends only there, so ``N`` model updates take ``N + 1``
-    residual updates and the residual written is that of the last one.  Every
-    processing function is timed; the totals are returned as a one-row timing
-    frame.
+    residual updates and the residual written is that of the last one. With
+    ``beam_models`` one more follows if the last change of the sky model was too
+    long.  Every processing function is timed; the totals are returned as a
+    one-row timing frame.
 
     Operates on the full ``(time, frequency, polarization, l, m)`` cube it is
     given: every plane is controlled independently, unless
@@ -123,7 +124,9 @@ def image_cube_single_field(
           ``max_cycles = N`` performs at most ``N`` model updates and
           ``N + 1`` residual updates: the first makes the dirty image, and
           every model update is followed by a residual update, whose residual
-          the stop test checks; the last one's residual is written.
+          the stop test checks; the last one's residual is written. With
+          ``beam_models`` one more follows if the last change of the sky model
+          was too long.
           ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
           removes the limit. Cube imaging counts this per frequency channel;
           continuum imaging counts it once for the reduced Taylor stack.
@@ -716,6 +719,9 @@ def image_cube_single_field(
         (``visibility_prediction_params``). The gridder makes only the images. So the
         residual is zero where the sky model is right, also with beams that are
         different, turn on the sky or mix the polarizations.
+        A model update can change the sky model too much, most of all where the
+        emission is extended. Of such a change only the best part stays
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have
@@ -822,7 +828,9 @@ def image_cube_single_field(
         ``task_id``, ``n_channels`` and ``n_cycles`` (the model updates).
         With ``exact_psf_subtraction`` (and ``max_iter > 0``) it also holds
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
-        size, which ``T_prep`` includes.
+        size, which ``T_prep`` includes. With ``beam_models`` it also holds
+        ``T_prep_wide_field_products`` and ``T_flat_noise``, which ``T_prep`` and
+        ``T_residual_update`` include, and ``T_model_step``.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
@@ -845,6 +853,10 @@ def image_cube_single_field(
         predicted for the plane (the channel's limit is the largest of its
         planes'); with ``beam_models`` it has the fields of
         :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`.
+        With ``beam_models`` and at least one model update it holds
+        ``model_step``, the part of its last change that the sky model of the
+        plane has kept: 1 for the whole change, and 0 if no part of it was
+        useful, which stops the plane as diverged (stop code 5).
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (

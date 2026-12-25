@@ -150,6 +150,13 @@ and parallactic angle.
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
   (`WIDE_FIELD_CYCLE_CONTROL`).
+- For the same reason a change of the model can be too long, most of all where the
+  emission is extended: then the residual grows from cycle to cycle. `imaging_cycle`
+  calls `remember_model_step` before each model update and `take_model_step` after the
+  residual update that follows it. The two residual images tell the best part of the
+  change, for each plane alone. A shortened plane has a residual image that is mixed
+  from the two, and the visibilities of the whole change. So a run that ends with a
+  shortened change makes one more residual update.
 - `config_check/wide_field.py` compares the data with the image, the beam models
   and the gridder before anything changes. The attribute `measurement_equation`
   of the image has its result: what was assumed and how far the beams were used.

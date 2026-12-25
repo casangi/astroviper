@@ -138,7 +138,9 @@ def image_cube_mosaic(
           ``max_cycles = N`` performs at most ``N`` model updates and
           ``N + 1`` residual updates: the first makes the dirty image, and
           every model update is followed by a residual update, whose residual
-          the stop test checks; the last one's residual is written.
+          the stop test checks; the last one's residual is written. With
+          ``beam_models`` one more follows if the last change of the sky model
+          was too long.
           ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
           removes the limit. Cube imaging counts this per frequency channel;
           continuum imaging counts it once for the reduced Taylor stack.
@@ -658,6 +660,9 @@ def image_cube_mosaic(
         term about the phase centre of the time. If there are many pixels, a degridder
         predicts the faint ones (``visibility_prediction_params``). The time of the sum
         is proportional to the visibilities times the pixels that it takes.
+        A model update can change the sky model too much, most of all where the
+        emission is extended. Of such a change only the best part stays
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         ``PRIMARY_BEAM`` is the effective primary beam of all pointings
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. Q and U of the images refer to north at each
