@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from astroviper.distributed_applications.imaging import image_continuum_single_field
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
 )
 from tests.unit.processing_functions.imaging.config_check.test_full_validation import (
@@ -20,13 +20,13 @@ from tests.utils.continuum_images import make_continuum_image
 def test_selector_alone_controls_restored_products(mode, output):
     image = make_continuum_image(continuum_mode=mode)
     residual = image.SKY_RESIDUAL.copy(deep=True)
-    restored, _ = restore_continuum_image(image, restoration_output=output)
-    assert ("SKY_RESTORED" in restored) is (output in {"apparent", "both"})
-    assert ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in restored) is (
+    restore_continuum_image(image, restoration_output=output)
+    assert ("SKY_RESTORED" in image) is (output in {"apparent", "both"})
+    assert ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image) is (
         output in {"primary_beam_corrected", "both"}
     )
-    np.testing.assert_array_equal(restored.SKY_RESIDUAL, residual / 0.5)
-    np.testing.assert_array_equal(image.SKY_RESIDUAL, residual)
+    assert "frequency_polynomial" in image.SKY_RESIDUAL.dims
+    np.testing.assert_array_equal(image.SKY_RESIDUAL, residual / 0.5)
 
 
 def test_continuum_interfaces_expose_only_the_output_selector():

@@ -7,6 +7,9 @@ import pytest
 import xarray as xr
 import zarr
 
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.imager_registry import imager_name
+from astroviper.utils.io.continuum_cache import remove_cache_group
 from tests.utils.continuum_images import make_continuum_image
 
 driver = importlib.import_module(
@@ -16,10 +19,10 @@ node = importlib.import_module(
     "astroviper.node_tasks.imaging.image_continuum_single_field"
 )
 processing = importlib.import_module(
-    "astroviper.processing_functions.imaging.image_continuum_single_field"
+    "astroviper.processing_functions.imaging.imaging_conclude.restore"
 )
 finalization = importlib.import_module(
-    "astroviper.processing_functions.imaging.finalize_image"
+    "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
 )
 
 
@@ -42,7 +45,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     def prepare(data, params, **kwargs):
         calls.append("prepare")
         assert kwargs["initialize_static_products"] is False
-        return data, xr.Dataset(), None
+        return xr.Dataset(), None
 
     original_restore = finalization.restore_finalized_image
 
@@ -55,6 +58,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     result = node.continuum_finalize_node(
         {"image": image},
         {
+            "imager": "continuum_single_field",
             "static_xds": xr.Dataset(),
             "model_xds": model,
             "prepared_continuum_image": prepared,
@@ -68,8 +72,9 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     assert result["image"].SKY_MODEL.attrs["sky_convention"] == "flat_sky"
     assert not np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
     if restore:
-        expected, _ = processing.restore_continuum_image(
-            make_continuum_image(),
+        expected = make_continuum_image()
+        processing.restore_continuum_image(
+            expected,
             restoration_output=restoration_output,
         )
         expected_name = (
@@ -112,7 +117,7 @@ def test_continuum_finalization_exposes_only_the_flat_sky(continuum_mode):
             "model_xds": model,
             "restore": True,
             "restoration_output": "primary_beam_corrected",
-            "continuum_mode": continuum_mode,
+            "imager": imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
         },
     )
 
@@ -191,7 +196,7 @@ def test_image_cache_replacement_and_repeated_cleanup(
             xr.testing.assert_equal(
                 node._load_mfs_visibility_grid_in_place(store), cache
             )
-        remove = driver._remove_mfs_visibility_grid_cache
+        cache_name = "mfs_visibility_grid"
         group = "_MFS_VISIBILITY_GRID_CACHE"
     elif kind == "mvc":
         for value in (1.0, 7.0):
@@ -217,7 +222,7 @@ def test_image_cache_replacement_and_repeated_cleanup(
             assert loaded.VISIBILITY.dtype == (
                 np.complex64 if single_precision else np.complex128
             )
-        remove = driver._remove_mvc_visibility_grid_cache
+        cache_name = "mvc_visibility_grid"
         group = "_MVC_VISIBILITY_GRID_CACHE"
     else:
         for value in (1.0, 7.0):
@@ -237,10 +242,10 @@ def test_image_cache_replacement_and_repeated_cleanup(
                 node._load_wideband_primary_beam_in_place(image, store).PRIMARY_BEAM,
                 value,
             )
-        remove = driver._remove_wideband_primary_beam_cache
+        cache_name = "wideband_primary_beam"
         group = "_WIDEBAND_PRIMARY_BEAM_CACHE"
-    remove(store)
-    remove(store)
+    remove_cache_group(store, cache_name)
+    remove_cache_group(store, cache_name)
     root = zarr.open_group(store, mode="r", use_consolidated=False)
     assert group not in root
     np.testing.assert_array_equal(root["PUBLIC"][:], [42.0])
@@ -297,8 +302,8 @@ def test_weight_cache_activation_replacement_and_cleanup(
                 image_store, mode="r", use_consolidated=consolidated
             )["_CONTINUUM_WEIGHT_CACHE"]["child"]
             np.testing.assert_array_equal(view[name][:], [value, value + 1])
-    driver._remove_continuum_weight_cache(image_store)
-    driver._remove_continuum_weight_cache(image_store)
+    remove_cache_group(image_store, "imaging_weights")
+    remove_cache_group(image_store, "imaging_weights")
     root = zarr.open_group(image_store, mode="r", use_consolidated=False)
     assert "_CONTINUUM_WEIGHT_CACHE" not in root
     for consolidated in (False, True):

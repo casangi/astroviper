@@ -41,15 +41,44 @@ _CONTINUUM_IMAGE_PARAMS_DOC = (
     '``spectral_reference`` sets the spectral frame (default ``"lsrk"``).'
 )
 
-_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
-    'Image geometry. Must contain ``"image_size"`` (``(nx, ny)``) and\n'
-    '``"cell_size"`` (l, m cell sizes in radians). The image centre is derived\n'
-    "internally as ``image_size // 2``; the supplied dictionary is not mutated."
+_PRIMARY_BEAM_TELESCOPE_DOC = (
+    "``telescope`` selects a beam by name and not from the antennas:\n"
+    '``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of\n'
+    ":func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,\n"
+    "of which the diameters and the cut can be replaced;\n"
+    'or ``"vla"``, the EVLA beam polynomial of CASA\'s ``PBMath1DEVLA``,\n'
+    "with the coefficients CASA picks for each channel (of its two 10052 MHz\n"
+    "rows, the first), at the exact radius and zero beyond 58 arcmin at\n"
+    "1 GHz, past the 5 percent power level its polynomials were fitted to; it\n"
+    "refuses the diameters.\n"
+    "``beam_model``, alone, is an analytic dict\n"
+    "or a beam-polynomial dataset as ``simulate_processing_set`` takes it in\n"
+    '``beam_models`` (``"vla"`` is\n'
+    '``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square\n'
+    "of the voltage pattern the simulator applies for the model, computed by\n"
+    "the same function\n"
+    "(:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);\n"
+    'an Airy disk (``func="airy"``) the imager interpolates from a radial\n'
+    "table, within 1e-9 of it.\n"
+    "The CASA variants, to compare with the ``.pb`` of ``tclean``, are such\n"
+    'models: ``airy_disk_model(telescope, func="casa_airy")`` and\n'
+    '``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.\n'
+    "Aperture (Zernike) models are not supported: they are not azimuthally\n"
+    "symmetric and turn on the sky with the parallactic angle."
+)
+
+_PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC = (
+    "The primary beam of the imager. There are no antennas here to look it up\n"
+    "from: give ``effective_dish_diameter`` and ``blockage_diameter`` (metres),\n"
+    "``telescope`` or ``beam_model``. ``max_rad_1GHz`` (radians at 1 GHz, scaled\n"
+    "as 1 / frequency) is a cut, beyond which the beam is zero.\n"
+    + _PRIMARY_BEAM_TELESCOPE_DOC
 )
 
 _PRIMARY_BEAM_IMAGE_DATASET_DOC = (
     "Image dataset with ``time``, ``frequency``, ``polarization``, ``l`` and\n"
-    "``m`` coordinates. Modified in place."
+    "``m`` coordinates. Changed in place: ``PRIMARY_BEAM`` is added, unless\n"
+    "it already exists."
 )
 
 _PRIMARY_BEAM_DATA_GROUP_IN_DOC = (
@@ -60,15 +89,6 @@ _PRIMARY_BEAM_DATA_GROUP_IN_DOC = (
 _PRIMARY_BEAM_DATA_GROUP_OUT_DOC = (
     "Name of the data group under which ``PRIMARY_BEAM`` is registered.\n"
     'Default ``"residual"``.'
-)
-
-_PRIMARY_BEAM_DISH_DIAMETERS_DOC = (
-    "Antenna dish diameters in metres. Defaults to ``numpy.array([10.7])``,\n"
-    "the effective ALMA 12 m diameter used by the reference imaging tests."
-)
-
-_PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC = (
-    "Sub-reflector blockage diameters in metres. Defaults to\n``numpy.array([0.75])``."
 )
 
 _PRIMARY_BEAM_IPOWER_DOC = (
@@ -82,6 +102,13 @@ _PRIMARY_BEAM_FLOAT_DTYPE_DOC = (
 
 _AUTO_MASK_DATA_GROUP_IN_DOC = 'Data group of the residual. Default ``"residual"``.'
 _AUTO_MASK_DATA_GROUP_OUT_DOC = 'Data group that gets the mask. Default ``"residual"``.'
+
+_RESTORE_ARRAYS_TARGET_BEAM_DOC = (
+    "Target beam ``[major, minor, pa]`` in radians; ``None`` restores each\n"
+    "plane with its own beam."
+)
+
+_COMMON_BEAM_TARGET_BEAM_DOC = "The target ``[major, minor, pa]`` in radians."
 
 _CONTINUUM_DECONVOLVER_DOC = (
     'Deconvolution algorithm for the model update. ``"hogbom"`` (C++,\n'
@@ -103,27 +130,32 @@ _CONTINUUM_DECONVOLVER_DOC = (
 )
 
 _CONTINUUM_MODE_DOC = (
-    "Top-level workflow selection; do not place it inside ``image_params``.\n"
-    '``"mfs"`` grids Taylor-weighted\n'
-    "visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe\n"
-    "the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains\n"
-    "both the intrinsic source spectral index and the primary-beam spectral\n"
-    "index. Wideband primary-beam correction fits the beam in the same Taylor\n"
-    "basis and divides the apparent-sky polynomial by the beam polynomial\n"
-    "before restoration, removing that contribution from corrected spectral\n"
-    "products.\n"
-    '``"mvc"`` forms\n'
-    "channel images and common-beam Taylor equations, and predicts\n"
-    "``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe\n"
-    "the intrinsic spectrum under the common-beam convention, so\n"
-    "``tt1 / tt0`` excludes the primary-beam spectral index. These conventions\n"
-    "match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two\n"
-    'parallel hands only; ``["I", "Q", "U", "V"]`` is refused.'
+    'Top-level workflow selection. The default is ``"mvc"``. Both modes publish\n'
+    "``SKY_MODEL`` and ``SKY_RESIDUAL`` as flat-sky Taylor coefficients about the\n"
+    "reference frequency, even when restoration is disabled. Within the beam\n"
+    "support, the published model coefficients describe the intrinsic source\n"
+    "spectrum. For a power-law source with nonzero ``tt0``, ``tt1 / tt0``\n"
+    "estimates its spectral index when at least two terms are fitted.\n"
+    '``"mfs"`` grids Taylor-weighted visibilities directly and solves for the\n'
+    "apparent sky. Finalization divides the model and residual Taylor series\n"
+    "by the fitted primary-beam polynomial.\n"
+    '``"mvc"`` forms channel images and solves the Taylor equations with a\n'
+    "common primary beam. For prediction it scales the working model by the\n"
+    "ratio of the channel beam to the common beam. Finalization divides the\n"
+    "model and residual coefficients by the common beam. MVC images only the\n"
+    'two parallel hands and rejects full-Stokes ``["I", "Q", "U", "V"]`` imaging.'
 )
 
 _FIELD_NAME_DOC = (
     "Reserved field-selection argument, retained for future support. It does\n"
     "not currently filter fields; prepare a single-field input Processing Set."
+)
+
+_UNDECONVOLVED_IMAGE_GRIDDER_DOC = (
+    "Registry name of the gridder (a key of\n"
+    ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
+    '``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,\n'
+    'which uses neither ``gcf_xds`` nor ``image_params["fft_padding"]``.'
 )
 
 # The parameters of find_continuum.
@@ -334,7 +366,10 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
                 "processing section of every distributed application and the results:\n"
                 "the ranges, flags, the spectrum of the last computed round with its\n"
                 "selection, the rounds and the passes. A failure while making it is\n"
-                "logged and leaves the results intact. ``None`` (default): no report."
+                "logged and leaves the results intact. The report of a finished run can\n"
+                "also be made later, from the dict it returns, with\n"
+                ":func:`~astroviper.distributed_applications.imaging.find_continuum_ultra.make_report`.\n"
+                "``None`` (default): no report."
             ),
             "input_checked": (
                 "Skip the configuration checks already done by the calling layer. The\n"
@@ -410,11 +445,11 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
         "whole map if not given."
     ),
     "find_continuum_spectrum_task.regions_store": (
-        "Path of the pass's regions store (:func:`write_region_masks`) with\n"
+        "Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with\n"
         "``MEAN_REGION`` and, with ``scaled_mad``, ``SCALED_MAD_REGION``."
     ),
     "find_continuum_selection_moments_task.regions_store": (
-        "Path of the pass's regions store (:func:`write_region_masks`) with\n"
+        "Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with\n"
         "``NOISE_REGION`` (needed with ``noise``)."
     ),
     # The passes.
@@ -424,7 +459,7 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
         for name, description in {
             "window_xds": "The spectral window, opened lazily.",
             "layout": (
-                "Layout of the window (:func:`plan_find_continuum_ultra_layout`)."
+                "Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`)."
             ),
             "pass_directory": (
                 "New directory of the pass's stores, removed when the pass ends or\n"
@@ -492,13 +527,29 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
     ),
 }
 
+# The report parameter of the distributed applications, without its last
+# sentence ("``None`` (default): no report."), which each text ends with.
+_REPORT_DOC = (
+    'Make a report of the run: ``"html"`` (one self contained file) or\n'
+    '``"pdf"``, written next to the output store as\n'
+    "``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``\n"
+    'gives ``cube_report.html``), or ``"notebook"``, displayed in the\n'
+    "calling Jupyter notebook. The report has a processing section common\n"
+    "to all distributed applications (performance measures, timing, task\n"
+    "stream, task times and, with ``monitor_resources_seconds``, the CPU,\n"
+    "memory and I/O of the cluster, of every worker slot and of the tasks)\n"
+    "and a results section of the application's own; the products it\n"
+    "makes with other distributed applications are kept in\n"
+    "``<name>_report_files`` next to the output store. It is made after\n"
+    "the output is written: a failure while making it is logged and leaves\n"
+    "the results intact. The reports of ``image_cube_single_field`` and\n"
+    "``simulate_processing_set`` start with the parameters of the call and\n"
+    "the kernels that ran: for them a ``kernels`` selection without a\n"
+    '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
+    "results do not change)."
+)
+
 IMAGING_PARAM_DOCS = {
-    "full_image_frequencies": (
-        "Original, unpartitioned image-frequency axis (Hz), retained for legacy\n"
-        "callers. Mapping and boundary checks use this axis, with observations\n"
-        "required to belong to the local image-frequency subset. Precomputed\n"
-        "``frequency_boundaries`` take precedence when supplied."
-    ),
     "observation_frequency_boundaries": (
         "Single-channel image boundaries keyed by observation name, computed\n"
         "from each observation's full frequency axis before selection."
@@ -515,48 +566,51 @@ IMAGING_PARAM_DOCS = {
         "fit the globally reduced beam in the first append node, and keep the\n"
         "fitted diagnostic outside the iterative image and static cache."
     ),
-    "lookup_frequency_max": (
-        "Upper frequency in Hz used to build the physical Airy interpolation\n"
-        "table. Supply the maximum frequency of the complete task when evaluating\n"
-        "its channels separately, preserving the same beam samples as a batched\n"
-        "evaluation. None uses the maximum of freq_chan. The CASA Airy model\n"
-        "uses its own per-channel tables and does not need this bound."
-    ),
     "hessian_cache": (
         "Workflow-owned mutable cache for content-verified PSF/Hessian diagnostics.\n"
         "Reuse requires matching PSF contents, coordinates, precision, Taylor basis,\n"
-        "geometry, scales, scale bias, and cell sampling. Changing-product checks\n"
-        "always run. None disables reuse; input_checked does not control this cache."
+        "geometry, scales, scale bias, cell sampling and FFT library (fft_backend).\n"
+        "Changing-product checks always run. None disables reuse; input_checked does\n"
+        "not control this cache."
     ),
     "image_cube_single_field.field_name": _FIELD_NAME_DOC,
     "image_continuum_single_field.field_name": _FIELD_NAME_DOC,
     "point_spread_function_cube_single_field.field_name": _FIELD_NAME_DOC,
-    "feather.selection": (
-        "``xarray`` ``isel`` selection applied to both input images (e.g. a\n"
-        "frequency channel range or an ``l``/``m`` sub-window). Chunking is determined\n"
-        "from the selected images."
+    "image_cube_single_field.task_time_kill_switch_seconds": (
+        "Watchdog: if a node task's total wall time exceeds this many seconds, it\n"
+        "writes an error log with that task's full timing breakdown and then raises,\n"
+        "aborting the whole distributed computation. Use to fail fast (and capture\n"
+        "the offending task) when a node hits a pathological I/O / compute stall\n"
+        "instead of hanging the run. ``None`` (default) disables the watchdog."
     ),
-    "feather.fft_backend": """FFT backend used by the feather combination (``"scipy"`` or ``"pyfftw"``).""",
-    "require_complete": (
-        "Require all coordinates and cycle controls needed by a distributed driver.\n"
-        "Lower-level entry points check only the configuration they receive."
-    ),
-    "input_checked": (
-        "Skip configuration checks already performed by the calling layer.\n"
-        "Runtime checks on newly created data always remain active. For graph nodes\n"
-        "using an input_params dictionary, its input_checked entry also carries this\n"
-        "flag. Set it only for an unchanged configuration in the same imaging mode."
-    ),
+    "feather.selection": """``xarray`` ``isel`` selection applied to both input images (e.g. a
+frequency channel range or an ``l``/``m`` sub-window). Chunking is determined
+from the selected images.""",
+    "feather.fft_backend": """FFT backend used by the feather combination (``"numpy"``, ``"scipy"`` or ``"pyfftw"``).""",
+    "require_complete": """Require all coordinates and cycle controls needed by a distributed driver.
+Lower-level entry points check only the configuration they receive.""",
+    "input_checked": """Skip configuration checks already performed by the calling layer.
+Runtime checks on newly created data always remain active. For graph nodes
+using an input_params dictionary, its input_checked entry also carries this
+flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_params": _IMAGE_PARAMS_DOC,
-    "make_primary_beam_single_field.image_params": _PRIMARY_BEAM_IMAGE_PARAMS_DOC,
     "make_auto_mask.auto_mask_params": (
-        "Keys of :data:`AUTO_MASK_DEFAULTS`; those left out take these defaults."
+        "Keys of :data:`~astroviper.processing_functions.image_analysis.make_auto_mask.AUTO_MASK_DEFAULTS`; those left out take these defaults."
     ),
     "make_auto_mask_continuum.auto_mask_params": "The automatic mask parameters.",
     "make_auto_mask.image_data_group_in_name": _AUTO_MASK_DATA_GROUP_IN_DOC,
     "make_auto_mask_continuum.image_data_group_in_name": _AUTO_MASK_DATA_GROUP_IN_DOC,
     "make_auto_mask.image_data_group_out_name": _AUTO_MASK_DATA_GROUP_OUT_DOC,
     "make_auto_mask_continuum.image_data_group_out_name": _AUTO_MASK_DATA_GROUP_OUT_DOC,
+    "continuum_clean_support.image_data_group_in_name": (
+        "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
+        "support, broadcast to Taylor term zero of its ``sky``."
+    ),
+    "model_update_native_mtmfs.image_data_group_in_name": (
+        "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
+        "clean support (:func:`~astroviper.processing_functions.imaging.model_update.continuum_clean_mask.continuum_clean_support`); without either, the\n"
+        "support is every non-NaN pixel of Taylor term zero."
+    ),
     "make_primary_beam_single_field.img_xds": _PRIMARY_BEAM_IMAGE_DATASET_DOC,
     "make_continuum_primary_beam_single_field.img_xds": (
         _PRIMARY_BEAM_IMAGE_DATASET_DOC
@@ -573,12 +627,6 @@ IMAGING_PARAM_DOCS = {
     "make_continuum_primary_beam_single_field.image_data_group_out_name": (
         _PRIMARY_BEAM_DATA_GROUP_OUT_DOC
     ),
-    "make_primary_beam_single_field.list_dish_diameters": (
-        _PRIMARY_BEAM_DISH_DIAMETERS_DOC
-    ),
-    "make_primary_beam_single_field.list_blockage_diameters": (
-        _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
-    ),
     "make_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
     "make_primary_beam_single_field.float_dtype": _PRIMARY_BEAM_FLOAT_DTYPE_DOC,
     "make_continuum_primary_beam_single_field.float_dtype": (
@@ -592,37 +640,80 @@ IMAGING_PARAM_DOCS = {
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "degrid_imaging_weights_continuum_node.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
-    "imaging_preparation_continuum_single_field.image_params": (
-        _CONTINUUM_IMAGE_PARAMS_DOC
-    ),
     "prepare_model_uv_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "prepare_model_uv_mvc_single_field.image_params": _CONTINUUM_IMAGE_PARAMS_DOC,
-    "imaging_setup_continuum_single_field.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
-    "make_point_spread_function_mvc_single_field.image_params": (
-        _CONTINUUM_IMAGE_PARAMS_DOC
-    ),
+    "ImagerContinuum.imaging_setup.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
     "make_point_spread_function_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "make_undeconvolved_image_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
-    "make_undeconvolved_image_mvc_single_field.image_params": (
-        _CONTINUUM_IMAGE_PARAMS_DOC
-    ),
-    "residual_cycle_continuum_single_field.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
+    "ImagerContinuum.residual_update.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
     "imaging_weights_params": (
         'Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,\n'
         '``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an\n'
         "explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.\n"
-        '``weighting_scope`` is ``"local"`` for a density per\n'
+        '``weighting_scope`` is ``"local"`` (default) for a density per\n'
         'frequency channel or ``"global"`` for one density across all selected\n'
         "channels in distributed continuum imaging. Natural weighting is\n"
         "independent of this scope."
     ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
+    "imager": (
+        "Registry name of the continuum imager (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
+        'whose methods run the stages: ``"continuum_mvc_single_field"`` (MVC, the\n'
+        'default) or ``"continuum_single_field"`` (MFS). The application\n'
+        "resolves it once from its ``continuum_mode``."
+    ),
+    "imaging_cycle.imager": (
+        "Registry name of the imager (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
+        'whose methods run the stages: ``"cube_single_field"``.'
+    ),
+    "prepare_continuum_setup.continuum_mode": (
+        "The ``continuum_mode`` of the imager, which the metadata records."
+    ),
+    "fit_primary_beam_taylor.continuum_mode": (
+        '``"mfs"`` or ``"mvc"``, the continuum mode of the contributions; it\n'
+        "names the fit in the error messages and in the ``description`` and\n"
+        "``continuum_mode`` attributes of the result."
+    ),
+    "gridder": (
+        "Registry name of the gridder (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
+        '``"anti_alias"`` (the default), convolutional gridding with the\n'
+        "anti-aliasing kernel of ``gridding_kernel_params`` (by default the\n"
+        "``least_misfit`` kernel of support 9, oversampling 300 and linear\n"
+        'lookup), or ``"direct_fourier_transform"``, which replaces the gridding\n'
+        "and the FFTs by the exact direct Fourier transform over the unpadded\n"
+        "image, w term included: with the phase\n"
+        "``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the\n"
+        "model visibilities are ``sum M exp(+i phase) / n`` over the model pixels\n"
+        "and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,\n"
+        "so that a source of flux density ``S`` has the value ``n S``. It uses no\n"
+        "kernel and no ``fft_padding``. Its cost is proportional to the samples\n"
+        "times the image pixels (30 to 40 s per residual update of 451,500\n"
+        "samples, four correlations and 160 x 160 pixels on one core), so give\n"
+        "it several ``processing_function_threads``; its results do not depend\n"
+        "on their number. Its ``VISIBILITY_NORMALIZATION`` and\n"
+        "``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the\n"
+        "anti-alias gridder's that sum times the kernel's stencil sums."
+    ),
+    "make_undeconvolved_image_single_field.gridder": _UNDECONVOLVED_IMAGE_GRIDDER_DOC,
+    "make_undeconvolved_image_continuum_single_field.gridder": (
+        _UNDECONVOLVED_IMAGE_GRIDDER_DOC
+    ),
+    "add_grid_single_field.gridder": (
+        "Registry name of the gridder (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
+        '``"anti_alias"``, convolutional gridding with the kernel of ``gcf_xds``,\n'
+        'or ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
+        "``fft_padding``."
+    ),
     "gridding_kernel_params": (
         "The gridding convolution kernel the gridder and degridder use:\n"
         '``type`` (``"prolate_spheroidal_casa"``, Schwab\'s rational\n'
@@ -658,56 +749,35 @@ IMAGING_PARAM_DOCS = {
         "the image kept (a support too large for the ``fft_padding``, e.g. 17\n"
         "at 1.05) is refused. The kernel of the\n"
         'former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,\n'
-        'not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces\n'
-        "the gridding and the FFTs by the exact direct Fourier transform over the\n"
-        "unpadded image, w term included: with the phase\n"
-        "``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the\n"
-        "model visibilities are ``sum M exp(+i phase) / n`` over the model pixels\n"
-        "and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,\n"
-        "the measurement equation of ``simulate_processing_set``. Its cost is\n"
-        "proportional to the samples times the image pixels (30 to 40 s per\n"
-        "residual update of 451,500 samples, four correlations and 160 x 160\n"
-        "pixels on one core), so give it several\n"
-        "``processing_function_threads``; its results do not depend on their\n"
-        "number. Its ``VISIBILITY_NORMALIZATION`` and\n"
-        "``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the\n"
-        "gridders' that sum times the kernel's stencil sums."
+        'not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``\n'
+        "uses no kernel: ``gridding_kernel_params`` must then be ``None``."
     ),
-    "cgk_1D": (
-        "The gridding kernel\n"
-        "(:class:`~astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel.GriddingKernel`),\n"
-        "or a bare table of CASA's prolate spheroidal kernel of support 7."
+    "gcf_xds": (
+        "The ``gcf_xds`` of the gridding kernel, from\n"
+        ":func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,\n"
+        "or from\n"
+        ":func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`\n"
+        "for a bare table of CASA's prolate spheroidal kernel of support 7."
     ),
     "primary_beam_params": (
         "The primary beam of the imager, the power pattern that gives the clean\n"
-        'mask and the primary beam correction: ``telescope`` (``"alma"``,\n'
-        '``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the\n'
-        "diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no\n"
-        'cut; ``"vla"``, the EVLA beam polynomial of CASA\'s ``PBMath1DEVLA``,\n'
-        "with the coefficients CASA picks for each channel (of its two 10052 MHz\n"
-        "rows, the first), at the exact radius and zero beyond 58 arcmin at\n"
-        "1 GHz, past the 5 percent power level its polynomials were fitted\n"
-        "to), ``effective_dish_diameter`` and\n"
-        '``blockage_diameter`` (metres; refused for ``"vla"``) and\n'
-        "``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond\n"
-        "which the beam is zero; ``None`` is no cut for an Airy disk). Numbers\n"
-        "given with a telescope override that telescope's values;\n"
-        'no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,\n'
-        "0.75 m, no cut). Or ``beam_model`` alone: an analytic dict\n"
-        "or a beam-polynomial dataset as ``simulate_processing_set`` takes it in\n"
-        '``beam_models`` (``"vla"`` is\n'
-        '``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square\n'
-        "of the voltage pattern the simulator applies for the model, computed by\n"
-        "the same function\n"
-        "(:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);\n"
-        'an Airy disk (``func="airy"``) the imager interpolates from a radial\n'
-        "table, within 1e-9 of it.\n"
-        "The CASA variants, to compare with the ``.pb`` of ``tclean``, are such\n"
-        'models: ``airy_disk_model(telescope, func="casa_airy")`` and\n'
-        '``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.\n'
-        "Zernike aperture models and Jones images are not supported: they are\n"
-        "not azimuthally symmetric and depend on the parallactic angle."
+        "mask and the primary beam correction. ``None`` is the textbook obscured\n"
+        "Airy disk of the antennas of the data, without a cut: their dish and\n"
+        "blockage diameters are looked up with\n"
+        ":func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.\n"
+        "``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace\n"
+        "these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as\n"
+        "1 / frequency) is a cut, beyond which the beam is zero.\n"
+        + _PRIMARY_BEAM_TELESCOPE_DOC
     ),
+    "make_continuum_primary_beam_single_field.primary_beam_params": (
+        _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC
+    ),
+    "convert_primary_beam_to_reference_frequency.primary_beam_params": (
+        _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC
+    ),
+    "primary_beam_radius.primary_beam_params": _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC,
+    "field_of_view.primary_beam_params": _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC,
     "cycle_control_params": (
         "CLEAN cycle controls. An **imaging cycle** (below simply a cycle)\n"
         "is one **residual update** (degrid the model, form residual\n"
@@ -918,7 +988,7 @@ IMAGING_PARAM_DOCS = {
         "  leaves on resolved emission in far fewer iterations, and take no\n"
         "  residual below ``threshold_per_cycle``. Further keys\n"
         "  (``asp_residual_component_*``) are described in\n"
-        "  :func:`~astroviper.processing_functions.imaging.deconvolution.asp_clean`.\n"
+        "  :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.\n"
         "  Asp only. Default ``True``. No CASA equivalent.\n"
         "- ``asp_scale_significance`` : If ``True``, Asp measures the noise of\n"
         "  the residual smoothed with each of its initial scales and, once the\n"
@@ -955,6 +1025,9 @@ IMAGING_PARAM_DOCS = {
     "processing_set_data_group_name": (
         'Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).'
     ),
+    "stored_data_group.processing_set_data_group_name": (
+        "Name of the data group, a key of the MSv4's ``data_groups`` attribute."
+    ),
     "deconvolver": (
         "Deconvolution algorithm for the model update. One of ``"
         '"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``\n'
@@ -964,7 +1037,7 @@ IMAGING_PARAM_DOCS = {
     "image_continuum_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "check_continuum_model_products.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "residual_update_continuum_single_field.deconvolver": (_CONTINUUM_DECONVOLVER_DOC),
-    "model_update_mtmfs_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
+    "model_update_continuum_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "instrument_polarization_basis": (
         "Correlation (instrument) polarization basis the gridding is performed in:\n"
         '``"linear"`` or ``"circular"``. The residual update grids and degrids the\n'
@@ -1016,6 +1089,12 @@ IMAGING_PARAM_DOCS = {
         "That request also retains MVC's frequency-independent COMMON_PRIMARY_BEAM.\n"
         "Channel-beam cache policies are disabled."
     ),
+    "imager_params": (
+        "Options that only the selected imager reads, keyed by name (its\n"
+        "``own_params``). ``continuum_mvc_single_field`` has\n"
+        '``mvc_model_update_approximation``, ``"local_beam_moments"`` when\n'
+        "left out. ``None`` takes every default."
+    ),
     "mvc_model_update_approximation": (
         "MVC approximation used to construct the Taylor residuals and PSFs.\n"
         'The default ``"local_beam_moments"`` is the least-squares-consistent\n'
@@ -1032,16 +1111,42 @@ IMAGING_PARAM_DOCS = {
     "io_engine": (
         'I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk\n'
         "blobs (and FITS data blocks) directly by byte offset\n"
-        '(:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO\'s\n'
+        '(:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO\'s\n'
         "loaders and xarray and writes with zarr-python. A Measurement Set v2\n"
         "and CASA or FITS images are read through XRADIO by both. Default\n"
         '``"chunk"``.'
     ),
+    "open_metadata.io_engine": (
+        "I/O engine of an on-disk image, passed to\n"
+        ":func:`~astroviper.node_tasks.load_data.open_image`; not used for an\n"
+        "in-memory ``image``."
+    ),
     "processing_function_threads": (
-        "Number of threads handed to the per-processing-function (C++ / FFT)\nkernels."
+        "Number of threads handed to the per-processing-function (C++ / FFT)\n"
+        "kernels. A distributed application resolves ``0`` (auto) once, before\n"
+        "its checks, to the CPUs per Dask worker thread of the host with the\n"
+        "fewest, at least 1 (1 where these are not known, as under MPI), and\n"
+        "warns when a host's worker threads times the count exceed its CPUs\n"
+        "(see\n"
+        ":func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).\n"
+        "Node tasks and processing functions do not resolve ``0``; those that\n"
+        "check the count refuse it. Given a count below 1, a C++ kernel and the\n"
+        "PSF fit run one thread, and the Python FFTs pass the count to scipy.fft\n"
+        "and pyfftw, whose scipy interfaces refuse ``0`` and read a negative\n"
+        "``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.\n"
+        'numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one\n'
+        "thread."
+    ),
+    "encode_and_write.processing_function_threads": (
+        "Number of variables in a batch, encoded concurrently by as many threads\n"
+        "(at most ``len(variables)``). With 1, a count below 1 or a single\n"
+        "variable, each variable is encoded and written in turn in the calling\n"
+        "thread."
     ),
     "fft_backend": (
-        'FFT backend used by the gridder normalization (``"pyfftw"`` or\n``"scipy"``).'
+        'FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or\n'
+        '``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++\n'
+        "kernels' FFTs do not use it."
     ),
     "kernels": (
         "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
@@ -1076,13 +1181,27 @@ IMAGING_PARAM_DOCS = {
         "processing functions may retain their working grids in memory."
     ),
     "image_cube_single_field.image_data_variables_keep": (
-        'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
-        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
-        "Model and residual are always retained. Primary beam and PSF are included\n"
-        "by default but are omitted when absent from an explicit keep list.\n"
-        "find_continuum_first_round requires primary_beam in the keep list.\n"
-        "The distributed cube writer does not publish UV grids; standalone\n"
-        "processing functions may retain their working grids in memory."
+        "Logical image-variable keys to retain. The distributed cube writer always\n"
+        'includes ``"sky_model"`` and ``"sky_residual"``. Its default list also\n'
+        'includes ``"point_spread_function"`` and ``"primary_beam"``. With an\n'
+        "explicit list, include each of those two products you want to write.\n"
+        '``find_continuum_first_round=True`` requires ``"primary_beam"`` in the list.\n'
+        "UV grids are available only in memory in standalone processing."
+    ),
+    "uv_to_image.image_data_group_in_name": (
+        "Image data group of the accumulated arrays; not read by a gridder\n"
+        "that accumulates into the images."
+    ),
+    "image_to_uv.image_data_group_in_name": "Image data group of the model images.",
+    "uv_to_image.image_data_variables_keep": (
+        "Roles of the uv grids kept in ``img_xds`` after the transform\n"
+        '(``"visibility"``, ``"uv_sampling"``); the other grids transformed\n'
+        "in this call are deleted from it. ``None`` keeps none."
+    ),
+    "image_to_uv.image_data_variables_keep": (
+        "Roles of the images kept in ``img_xds`` after the transform\n"
+        '(``"sky"``); the other images transformed in this call are deleted\n'
+        "from it. ``None`` keeps none."
     ),
     "restore_continuum_image.continuum_mode": (
         "Continuum construction convention. When omitted, infer it from the\n"
@@ -1097,9 +1216,42 @@ IMAGING_PARAM_DOCS = {
         "beam correction. The public residual is this flat-sky principal residual;\n"
         "the input cycle-control residual is unchanged."
     ),
+    "restore_continuum_image.processing_function_threads": (
+        "Thread count for the restoration FFTs. Pass a positive integer\n"
+        "(default 1). The SciPy and pyFFTW backends use this count. The\n"
+        "NumPy backend runs these transforms with one thread."
+    ),
+    "restore_continuum_image.fft_backend": (
+        'FFT library for the restoring convolution: ``"scipy"`` (default),\n'
+        '``"numpy"`` or ``"pyfftw"``.'
+    ),
+    "clean_beam_kernel_ft.beam_params": (
+        "``[major, minor, pa]`` of the clean beam: FWHM of the major and minor\n"
+        "axes and position angle, in radians."
+    ),
+    "restore_image_arrays.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
+    "imaging_setup_single_field.restoring_beam": (
+        "Optional target beam ``[major, minor, pa]`` in radians. Immediately\n"
+        "after the PSF fit, setup checks that the target contains the fitted\n"
+        "beam of each plane with usable data. A missing fit or an undersized\n"
+        "target on such a plane raises ``ValueError`` before the first model\n"
+        "update. ``None`` skips the target-beam check."
+    ),
+    "restore_taylor_terms.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
+    "correcting_covariance.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
+    "growth_factor.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
+    "restore_taylor_terms.restoration_output": (
+        'Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or\n'
+        '``"both"``.'
+    ),
+    "restore_image.restoration_output": (
+        'Restored products to compute. ``"apparent"`` (default) gives\n'
+        '``SKY_RESTORED``, ``"primary_beam_corrected"`` gives\n'
+        '``SKY_PRIMARY_BEAM_CORRECTED_RESTORED``, and ``"both"`` gives both.'
+    ),
     "restoration_output": (
         'Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``\n'
-        '(flat noise), ``"primary_beam_corrected"`` gives\n'
+        '(flat noise), ``"primary_beam_corrected"`` (default) gives\n'
         '``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.\n'
         "Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space\n"
         "``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens\n"
@@ -1169,7 +1321,7 @@ IMAGING_PARAM_DOCS = {
         'Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:\n'
         "the path of a NumPy ``.npy`` file for the distributed applications and\n"
         "the bool plane loaded from it\n"
-        "(:func:`~astroviper.utils.clean_mask.load_clean_mask`, finite values\n"
+        "(:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values\n"
         "greater than 0.5) for the layers below. It selects the pixels of every\n"
         "residual plane that the model update cleans: in cube imaging in place\n"
         "of the primary-beam mask of ``primary_beam_limit``, in continuum\n"
@@ -1235,24 +1387,28 @@ IMAGING_PARAM_DOCS = {
     ),
     "image_store": "Path/URL of the on-disk Zarr image cube.",
     # Shared by every distributed application that makes a report.
-    "report": (
-        'Make a report of the run: ``"html"`` (one self contained file) or\n'
-        '``"pdf"``, written next to the output store as\n'
-        "``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``\n"
-        'gives ``cube_report.html``), or ``"notebook"``, displayed in the\n'
-        "calling Jupyter notebook. The report has a processing section common\n"
-        "to all distributed applications (performance measures, timing, task\n"
-        "stream, task times and, with ``monitor_resources_seconds``, the CPU,\n"
-        "memory and I/O of the cluster, of every worker slot and of the tasks)\n"
-        "and a results section of the application's own; the products it\n"
-        "makes with other distributed applications are kept in\n"
-        "``<name>_report_files`` next to the output store. It is made after\n"
-        "the output is written: a failure while making it is logged and leaves\n"
-        "the results intact. The reports of ``image_cube_single_field`` and\n"
-        "``simulate_processing_set`` start with the parameters of the call and\n"
-        "the kernels that ran: for them a ``kernels`` selection without a\n"
-        '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
-        "results do not change). ``None`` (default): no report."
+    "report": _REPORT_DOC + " ``None`` (default): no report.",
+    "image_cube_single_field.report": (
+        _REPORT_DOC
+        + "\nThe report of a finished run can also be made later, from the dict\n"
+        "it returns, with\n"
+        ":func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`\n"
+        "(a run without ``report`` records less for it; see its Notes).\n"
+        "``None`` (default): no report."
+    ),
+    # The make_report functions of image_cube_single_field and
+    # find_continuum_ultra.
+    "make_report.return_dict": (
+        "The dict the distributed application returned, with or without\n"
+        "``report`` (also a copy saved with ``pickle``, when everything in its\n"
+        '``"report_arguments"`` pickles): its results and ``"report_arguments"``,\n'
+        "what the report reads besides them. It is not modified."
+    ),
+    "make_report.report": (
+        'The report to make: ``"html"`` (default; one self contained file) or\n'
+        '``"pdf"``, written where a run of the application with this\n'
+        '``report`` writes it, or ``"notebook"``, displayed in the calling\n'
+        "Jupyter notebook."
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
     "task_coords": (
@@ -1284,6 +1440,15 @@ IMAGING_PARAM_DOCS = {
         "updates, caps of 0.7 and 0.9 needed 18 imaging cycles, 0.5 needed 22\n"
         'and ``"none"`` 33; the paper found models oscillating with constant\n'
         "coefficients of 0.7 to 0.9."
+    ),
+    "convert_primary_beam_to_reference_frequency.image_data_group_in_name": (
+        "Image data group that gets the ``primary_beam_reference`` role.\n"
+        'Default ``"residual"``.'
+    ),
+    "add_grid_single_field.image_data_group_in_name": (
+        'Key of the image input data group in ``img_xds.attrs["data_groups"]``;\n'
+        "the output data group takes its roles, with\n"
+        "``image_data_group_out_modified`` on top."
     ),
     **{
         f"find_continuum.{name}": description

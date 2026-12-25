@@ -26,6 +26,12 @@ import threading
 
 import numpy as np
 
+from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_shape import (
+    max_aliasing_error,
+    shape_parameters,
+    table_positions,
+)
+
 # Barnett et al. (2019): beta = 2.30 W, mu = 1/2 for a padding factor of 2
 BARNETT_BETA = 2.30
 BARNETT_MU = 0.5
@@ -93,56 +99,6 @@ def exponential_semicircle_transform(x, support, beta, mu, n_quadrature=None):
     return support * np.sum(np.cos(phase) * w, axis=-1)
 
 
-def aliasing_error(transform, x, n_alias=10):
-    """The aliasing error of a kernel at image positions ``x``.
-
-    The rms over the position of a visibility within a uv cell of the map
-    error function (the gridded response of a unit visibility minus the
-    ideal fringe, in units of the fringe) is
-
-    .. math::
-
-        \\epsilon(x) = \\sqrt{\\sum_{k \\ne 0} \\hat c(x - k)^2} \\, / \\,
-        |\\hat c(x)|,
-
-    the kernel's transform at the aliases of ``x`` (the periodic images of
-    the FFT grid) over its transform at ``x``.
-
-    Parameters
-    ----------
-    transform : callable
-        The kernel's Fourier transform of an array of image coordinates.
-    x : array_like
-        Image coordinates in units of the padded image width.
-    n_alias : int
-        Aliases ``k = 1 .. n_alias`` on either side are summed.
-
-    Returns
-    -------
-    numpy.ndarray
-        float64, the shape of ``x``.
-    """
-    x = np.asarray(x, dtype=np.float64)
-    k = np.arange(-n_alias, n_alias + 1)
-    values = transform(np.add.outer(x, -k.astype(np.float64)))
-    centre = values[..., n_alias]
-    others = np.delete(values, n_alias, axis=-1)
-    return np.sqrt(np.sum(others * others, axis=-1)) / np.abs(centre)
-
-
-# the aliasing error the quadrature of the transform resolves
-ALIASING_ERROR_FLOOR = 1e-12
-
-
-def _max_aliasing_error(params, support, x):
-    beta, mu = params
-
-    def transform(pos):
-        return exponential_semicircle_transform(pos, support, beta, mu)
-
-    return float(np.max(aliasing_error(transform, x)))
-
-
 # one optimisation at a time per process, so that every thread gets the
 # same parameters (see gcf_least_misfit._SOLVE_LOCK)
 _OPTIMIZE_LOCK = threading.Lock()
@@ -169,7 +125,7 @@ def optimize_exponential_semicircle(support, x0, n_x=129):
     -------
     beta, mu, error : float
         The parameters and the largest aliasing error over ``[0, x0]``
-        (not below :data:`ALIASING_ERROR_FLOOR`, which the quadrature of the
+        (not below :data:`~astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_shape.ALIASING_ERROR_FLOOR`, which the quadrature of the
         transform does not resolve).
     """
     with _OPTIMIZE_LOCK:
@@ -185,7 +141,7 @@ def _optimize_exponential_semicircle(support, x0, n_x):
         if not (0.1 <= beta <= 6.0 and 0.25 <= mu <= 1.0):
             return np.log(10.0)
         return np.log(
-            max(_max_aliasing_error(params, support, x), ALIASING_ERROR_FLOOR)
+            max_aliasing_error(exponential_semicircle_transform, params, support, x)
         )
 
     coarse_x = np.linspace(0.0, x0, 17)
@@ -205,8 +161,8 @@ def _optimize_exponential_semicircle(support, x0, n_x):
     )
     beta, mu = (float(v) for v in result.x)
     x = np.linspace(0.0, x0, int(n_x))
-    error = max(_max_aliasing_error((beta, mu), support, x), ALIASING_ERROR_FLOOR)
-    return beta, mu, float(error)
+    error = max_aliasing_error(exponential_semicircle_transform, (beta, mu), support, x)
+    return beta, mu, error
 
 
 # (beta, mu) of optimize_exponential_semicircle for the usual supports and
@@ -268,16 +224,13 @@ def exponential_semicircle_parameters(support, x0):
     -------
     beta, mu, error : float
     """
-    support = int(support)
-    key = (support, round(0.5 / x0, 6))
-    if key in SHAPE_TABLE:
-        beta, mu = SHAPE_TABLE[key]
-    else:
-        beta, mu, _ = optimize_exponential_semicircle(support, float(x0))
-        beta, mu = round(beta, 4), round(mu, 4)
-    x = np.linspace(0.0, x0, 129)
-    error = max(_max_aliasing_error((beta, mu), support, x), ALIASING_ERROR_FLOOR)
-    return beta, mu, float(error)
+    return shape_parameters(
+        support,
+        x0,
+        SHAPE_TABLE,
+        optimize_exponential_semicircle,
+        exponential_semicircle_transform,
+    )
 
 
 def create_exponential_semicircle_kernel_1D(oversampling, support, beta, mu):
@@ -302,6 +255,6 @@ def create_exponential_semicircle_kernel_1D(oversampling, support, beta, mu):
         float64 of ``oversampling * (support // 2 + 1)`` entries.
     """
     support = int(support)
-    oversampling = int(oversampling)
-    cells = np.arange(oversampling * (support // 2 + 1)) / oversampling
-    return exponential_semicircle(2.0 * cells / support, support, beta, mu)
+    return exponential_semicircle(
+        table_positions(oversampling, support), support, beta, mu
+    )

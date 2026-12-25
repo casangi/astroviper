@@ -26,11 +26,15 @@ except (ImportError, OSError):
     )
 
 import astroviper.distributed_applications as distributed_applications  # noqa: E402
-from astroviper.utils.beam_models import airy_disk_model  # noqa: E402
-from astroviper.utils.coordinate_transforms import (  # noqa: E402
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    airy_disk_model,  # noqa: E402
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (  # noqa: E402
     sin_pixel_to_celestial_coord,
 )
-from astroviper.utils.telescope_layout import read_telescope_layout  # noqa: E402
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,  # noqa: E402
+)
 
 ARC = np.pi / (180 * 3600)
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="-40d44m01.5s", frame="icrs")
@@ -106,9 +110,9 @@ def test_gaussian_and_point_source_fluxes_recovered(tmp_path, monkeypatch):
     # The Asp model updates of this healthy clean must not stop as diverged:
     # Aspen subtractions raise its peak by more than the gain while the RMS
     # falls. The graph runs in this process (no Dask client).
-    from astroviper.processing_functions.imaging import deconvolution
+    from astroviper.processing_functions.imaging.model_update import deconvolve
 
-    asp_clean = deconvolution.asp_clean
+    asp_clean = deconvolve.asp_clean
     diverged = []
 
     def recording_asp_clean(*args, **kwargs):
@@ -116,7 +120,7 @@ def test_gaussian_and_point_source_fluxes_recovered(tmp_path, monkeypatch):
         diverged.append(bool(np.any(result["diverged"])))
         return result
 
-    monkeypatch.setattr(deconvolution, "asp_clean", recording_asp_clean)
+    monkeypatch.setattr(deconvolve, "asp_clean", recording_asp_clean)
     distributed_applications.imaging.image_cube_single_field(
         ps_store=ps_store,
         image_store=image_store,

@@ -24,7 +24,7 @@ routing plugin may rebind). Small inputs only (``dft_image_cases``).
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference,
 )
 from tests.unit.kernels import dft_image_cases as cases

@@ -1,0 +1,76 @@
+# Distributed applications
+
+An application checks its parameters, creates the output store, builds one or
+more graphs with GraphVIPER, runs them, and returns a dictionary of results.
+The science is in `processing_functions/`; the nodes are in `node_tasks/`.
+
+## Graphs
+
+1. `make_parallel_coord` divides the dimensions, for example `frequency`, into
+   chunks.
+2. `interpolate_data_coords_onto_parallel_coords` gives the data selection and
+   the coordinates of each task.
+3. `map` applies the node task to each chunk. `reduce` combines the results:
+   `"tree"`, `"tree_n"` or `"single_node"`.
+4. `generate_dask_workflow` and `dask.compute` run the graph.
+
+- **The tasks read their data.** Do not make Dask arrays of the input: Dask
+  then has a node for each variable, and it cannot see the memory of the image
+  that a task holds.
+- Send only small objects through the graph. Pass a class by its registry name.
+- Do all checks before the first write. A refused call leaves an existing
+  output as it was, also with `overwrite=True`.
+
+[GraphVIPER tutorial](https://graphviper.readthedocs.io/en/latest/graph_building_tutorial.html)
+
+## Threads
+
+There are two levels: the tasks of the graph, and the threads of one task.
+
+- `processing_function_threads` is the largest number of threads with which one
+  task computes. It has the same name in each layer, down to the C++ kernels.
+- An application resolves `0` (automatic) one time, with
+  `utils.data_partitioning.resolve_processing_function_threads`: the CPUs per
+  Dask worker thread. The lower layers get the resolved number and do not
+  change it.
+- An application that calls another application calls it in
+  `processing_function_threads_resolved`.
+- `tests/unit/distributed_applications/test_processing_function_threads.py`
+  runs each application and checks that the number reaches each kernel and FFT.
+  Add a new extension module there.
+
+## Parameters
+
+- An application has the decorator
+  `@toolviper.utils.parameter.validate(config_dir=...)`. The schema
+  `<module name>.param.json` is in the package of the module: in
+  `parameter_json/` for the applications of `imaging/`, next to the module for
+  the others.
+- The schema checks types and permitted strings. Numerical limits and
+  conditions between parameters are in Python. For imaging they are in
+  `processing_functions/imaging/config_check/`.
+- `kernels` and `input_checked` are keyword-only and go to each node task.
+
+## Reports
+
+- `report=None | "html" | "pdf" | "notebook"` makes a report after the output
+  is written. `reports.report.make_report` logs a failure of the report; the
+  results of the run stay available.
+- `reports/` has the common part: `report.py` (the `Report` class and the
+  processing section), `report_plots.py`, `resource_plots.py` and `plotting.py`.
+  The results section of an application is in `<application>_report.py`, for
+  `imaging/` in `reports_generation/`.
+- `return_dict["report_arguments"]` holds what `make_report` of the module needs
+  to make the report later.
+- Record `return_dict["compute_resources"]`
+  (`utils.data_partitioning.get_compute_resources`) before the first graph runs.
+  The plots of the resources use it.
+
+## Imaging
+
+- `imaging/driver_steps.py` has the steps that the imaging applications share.
+- `image_cube_single_field` also takes a Measurement Set v2. XRADIO's
+  `xradio_msv2` engine reads it. Run such an input with processes, not threads:
+  python-casacore holds the GIL.
+- `imaging/find_continuum/findContinuum.py` is a copy of ALMA pipeline code. Keep
+  it near its source; Ruff does not format it.

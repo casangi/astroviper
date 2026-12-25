@@ -6,7 +6,7 @@ chunking is sized with."""
 
 import pytest
 
-from astroviper.utils.io import validate_image_chunking_and_sharding
+from astroviper.utils.io.image_store import validate_image_chunking_and_sharding
 
 SHAPE = {"time": 1, "frequency": 8, "polarization": 1, "l": 16, "m": 16}
 
@@ -92,7 +92,7 @@ def test_partial_last_task_chunk_is_allowed():
 
 
 def test_shards_may_span_tasks_and_must_hold_whole_chunks():
-    # 1-channel tasks, 200-channel shards (the Frontera layout): fine.
+    # 1-channel tasks, 200-channel shards: fine.
     validate_image_chunking_and_sharding(
         None, {"frequency": 200}, SHAPE, _parallel_coords([1] * 8)
     )
@@ -130,10 +130,10 @@ class TestValidateNMappingParallelism:
     @staticmethod
     def _validate(value):
         from astroviper.distributed_applications.imaging.image_cube_single_field import (
-            _validate_n_mapping_parallelism,
+            validate_n_mapping_parallelism,
         )
 
-        _validate_n_mapping_parallelism(value)
+        validate_n_mapping_parallelism(value)
 
     def test_frequency_count_passes(self):
         self._validate({"frequency": 500})
@@ -233,7 +233,7 @@ class TestChannelMemoryOfTheMappingParallelism:
     ],
 )
 def test_configuration_layout_uses_actual_image_and_task_extents(chunks, shards, error):
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_output_layout,
     )
 

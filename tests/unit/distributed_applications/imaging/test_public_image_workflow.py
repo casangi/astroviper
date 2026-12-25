@@ -7,8 +7,10 @@ from xradio.image import check_image, load_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as applications
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 CENTER = np.array([5.2336866, 0.7109449])
@@ -16,8 +18,17 @@ CENTER = np.array([5.2336866, 0.7109449])
 
 @pytest.fixture(scope="module")
 def observation(tmp_path_factory):
+    return _simulate_observation(tmp_path_factory, ["R", "L"])
+
+
+@pytest.fixture(scope="module")
+def linear_observation(tmp_path_factory):
+    return _simulate_observation(tmp_path_factory, ["X", "Y"])
+
+
+def _simulate_observation(tmp_path_factory, receptors):
     store = str(tmp_path_factory.mktemp("public_workflow") / "input.ps.zarr")
-    antennas = read_telescope_layout("vla.d")
+    antennas = read_telescope_layout("vla.d", polarization_type=receptors)
     with dask.config.set(scheduler="synchronous"):
         applications.simulation.simulate_processing_set(
             ps_store=store,
@@ -33,7 +44,7 @@ def observation(tmp_path_factory):
                 "n_channels": 4,
                 "channel_width": 5e8,
             },
-            polarization=["RR", "LL"],
+            polarization=[label * 2 for label in receptors],
             sky_components=[
                 {
                     "kind": "point",
@@ -100,6 +111,50 @@ def workflow_arguments(tmp_path, observation, mode, restore):
     return arguments
 
 
+@pytest.mark.parametrize(
+    "gridder,n_terms", [("anti_alias", 2), ("direct_fourier_transform", 3)]
+)
+def test_mfs_writes_visibility_normalization_moments(
+    tmp_path, observation, gridder, n_terms
+):
+    """The reduced MFS moments equal the weighted sums of the cube channels."""
+    keep = ["sky_residual", "visibility_normalization"]
+    cube_args = workflow_arguments(tmp_path, observation, "cube", restore=False)
+    cube_args["image_store"] = str(tmp_path / "channels.img.zarr")
+    cube_args["image_data_variables_keep"] = keep
+    cube_args["cycle_control_params"].update(max_cycles=0, max_iter=0)
+    mfs_args = workflow_arguments(tmp_path, observation, "mfs", restore=False)
+    mfs_args["image_data_variables_keep"] = keep
+    # An off-centre reference makes the signed first moment measurable.
+    reference = 3.1e9
+    mfs_args["image_params"].update(
+        n_taylor_terms=n_terms, reference_frequency=reference
+    )
+    with dask.config.set(scheduler="synchronous"):
+        applications.imaging.image_cube_single_field(gridder=gridder, **cube_args)
+        applications.imaging.image_continuum_single_field(
+            continuum_mode="mfs", deconvolver="mtmfs", gridder=gridder, **mfs_args
+        )
+
+    image = load_image(mfs_args["image_store"])
+    issues = check_image(image)
+    assert not issues, str(issues)
+    moments = image.VISIBILITY_NORMALIZATION
+    axis = "frequency_polynomial_moment"
+    assert moments.dims == ("time", axis, "polarization")
+    assert moments.attrs["type"] == "visibility_normalization_polynomial"
+    orders = np.arange(2 * n_terms - 1)
+    np.testing.assert_array_equal(moments[axis], orders)
+
+    channels = load_image(cube_args["image_store"]).VISIBILITY_NORMALIZATION
+    offsets = (channels.frequency - reference) / reference
+    for order in orders:
+        expected = (channels * offsets**order).sum("frequency")
+        np.testing.assert_allclose(
+            moments.isel({axis: order}), expected, rtol=1e-12, atol=1e-12
+        )
+
+
 @pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
 @pytest.mark.parametrize(
     "restore,target,output",
@@ -117,7 +172,7 @@ def test_off_axis_workflow_public_outputs(
     import importlib
 
     finalizer = importlib.import_module(
-        "astroviper.processing_functions.imaging.finalize_image"
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
     )
     finalize = finalizer.finalize_image_products
     captured = []
@@ -148,6 +203,8 @@ def test_off_axis_workflow_public_outputs(
     monkeypatch.setattr(finalizer, "finalize_image_products", record)
     arguments = workflow_arguments(tmp_path, observation, mode, restore)
     arguments["restoring_beam"] = target
+    if target is not None:
+        arguments["image_data_variables_keep"].append("beam_fit_params_sky_residual")
     arguments["restoration_output"] = output
     with dask.config.set(scheduler="synchronous"):
         if mode == "cube":
@@ -225,18 +282,32 @@ def test_off_axis_workflow_public_outputs(
             image.attrs["data_groups"]["residual"]["beam_fit_params_sky"]
             == "BEAM_FIT_PARAMS_SKY_RESIDUAL"
         )
+        if mode == "cube":
+            from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+                _beam_areas,
+            )
+
+            areas = _beam_areas(
+                arguments["image_store"],
+                "zarr",
+                {key.lower() for key in image.data_vars},
+            )
+            pixels_per_beam = (
+                np.pi * target[0] * target[1] / (4 * np.log(2) * (15 * ARCSEC) ** 2)
+            )
+            np.testing.assert_allclose(areas["sky_residual"], pixels_per_beam)
     if restore and output in ("primary_beam_corrected", "both"):
-        from astroviper.processing_functions.imaging.restore import (
-            _clean_beam_kernel_ft,
-            _convolve_with_clean_beam,
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+            clean_beam_kernel_ft,
+            convolve_with_clean_beam,
         )
 
         beam = image.BEAM_FIT_PARAMS_SKY_RESTORED.values
         for ti, fi, pi in np.ndindex(image.SKY_MODEL.shape[:3]):
             fit = beam[ti, fi if mode == "cube" else 0, pi]
-            kernel = _clean_beam_kernel_ft(fit, 64, 64, 15 * ARCSEC, np.float64, 1)
+            kernel = clean_beam_kernel_ft(fit, 64, 64, 15 * ARCSEC, np.float64, 1)
             expected = (
-                _convolve_with_clean_beam(image.SKY_MODEL.values[ti, fi, pi], kernel, 1)
+                convolve_with_clean_beam(image.SKY_MODEL.values[ti, fi, pi], kernel, 1)
                 + image.SKY_RESIDUAL.values[ti, fi, pi]
             )
             np.testing.assert_allclose(
@@ -459,36 +530,39 @@ def test_impossible_target_stops_at_first_psf_fit(
 ):
     import importlib
 
-    fit_module = importlib.import_module(
-        "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit"
-    )
+    from tests.utils.recording_imager import record_imager_method
+
+    if mode == "cube":
+        fit_module = importlib.import_module(
+            "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit"
+        )
+    else:
+        fit_module = importlib.import_module(
+            "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum"
+        )
     original_fit = fit_module.point_spread_function_gaussian_fit
     fits = []
 
-    def fitted(*args, **kwargs):
-        image = original_fit(*args, **kwargs)
+    def fitted(image, *args, **kwargs):
+        result = original_fit(image, *args, **kwargs)
         fits.append(True)
-        # The exact fitted numbers are irrelevant: force a known native beam
-        # whose minor axis exceeds the target's, despite its smaller area.
         image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = [3e-5, 2e-5, 0.0]
-        return image
+        return result
 
     def unexpected(*args, **kwargs):
-        pytest.fail("An impossible target must stop before residual/model updates")
+        pytest.fail(
+            "An impossible target reached a model update or a cube residual update"
+        )
 
     monkeypatch.setattr(fit_module, "point_spread_function_gaussian_fit", fitted)
-    for module, function in [
-        ("residual_update", "residual_update_cube_single_field"),
-        ("model_update", "model_update_cube_single_field"),
-        ("image_continuum_single_field", "model_update_mtmfs_single_field"),
-    ]:
-        monkeypatch.setattr(
-            importlib.import_module(
-                "astroviper.processing_functions.imaging." + module
-            ),
-            function,
-            unexpected,
-        )
+    name = {
+        "cube": "cube_single_field",
+        "mfs": "continuum_single_field",
+        "mvc": "continuum_mvc_single_field",
+    }[mode]
+    record_imager_method(monkeypatch, name, "model_update", unexpected)
+    if mode == "cube":
+        record_imager_method(monkeypatch, name, "residual_update", unexpected)
     arguments = workflow_arguments(tmp_path, observation, mode, restore=True)
     arguments["restoring_beam"] = [5e-5, 1.5e-5, 0.0]
     with dask.config.set(scheduler="synchronous"), pytest.raises(ValueError):
@@ -591,3 +665,71 @@ def test_global_persistent_weight_failures_clean_staging_and_preserve_input(
         assert not (Path(store) / name / ".WEIGHT_IMAGING.lock").exists()
     image = zarr.open_group(arguments["image_store"], mode="r", use_consolidated=False)
     assert "_CONTINUUM_WEIGHT_CACHE" not in image
+
+
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+def test_continuum_fits_matches_the_finalized_image(tmp_path, linear_observation, mode):
+    from astropy.io import fits
+
+    arguments = workflow_arguments(tmp_path, linear_observation, mode, restore=True)
+    arguments["instrument_polarization_basis"] = "linear"
+    arguments["image_params"]["polarization_coords"] = ["I", "Q"]
+    destination = tmp_path / "continuum_fits"
+    arguments.update(
+        image_store=str(destination), output_image_format="fits", io_engine="chunk"
+    )
+    with dask.config.set(scheduler="synchronous"):
+        result = applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs", continuum_mode=mode, **arguments
+        )
+    image = result["image"]
+    for variable in (
+        "SKY_MODEL",
+        "SKY_RESIDUAL",
+        "SKY_RESTORED",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+        "PRIMARY_BEAM",
+    ):
+        for order in image.frequency_polynomial.values:
+            with fits.open(destination / f"{variable}.tt{order}.fits") as hdus:
+                plane = image[variable].isel(time=0, frequency_polynomial=order)
+                np.testing.assert_allclose(
+                    hdus[0].data.squeeze(),
+                    plane.transpose("polarization", "m", "l"),
+                    rtol=1e-12,
+                    atol=1e-14,
+                )
+    if mode == "mvc":
+        with fits.open(destination / "COMMON_PRIMARY_BEAM.fits") as hdus:
+            plane = image.COMMON_PRIMARY_BEAM.isel(time=0, frequency=0)
+            np.testing.assert_allclose(
+                hdus[0].data.squeeze(), plane.transpose("polarization", "m", "l")
+            )
+            assert not hdus[0].header.get("BUNIT")
+    assert not list(destination.glob("ALPHA*.fits"))
+
+
+def test_cube_fits_report_uses_the_residual_target_beam(tmp_path, linear_observation):
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        _available_variables,
+        _beam_areas,
+    )
+
+    arguments = workflow_arguments(tmp_path, linear_observation, "cube", restore=True)
+    target = [300 * ARCSEC, 300 * ARCSEC, 0.0]
+    destination = str(tmp_path / "cube.img.fits")
+    arguments.update(
+        image_store=destination,
+        io_engine="chunk",
+        output_image_format="fits",
+        instrument_polarization_basis="linear",
+        restoring_beam=target,
+    )
+    arguments["image_params"]["polarization_coords"] = ["I", "Q"]
+    with dask.config.set(scheduler="synchronous"):
+        applications.imaging.image_cube_single_field(deconvolver="hogbom", **arguments)
+    available = _available_variables(destination, "fits", None)
+    areas = _beam_areas(destination, "fits", available)
+    expected = np.pi * target[0] * target[1] / (4 * np.log(2) * (15 * ARCSEC) ** 2)
+    for key in ("sky_residual", "sky_restored", "sky_primary_beam_corrected_restored"):
+        np.testing.assert_allclose(areas[key], expected, rtol=1e-6)

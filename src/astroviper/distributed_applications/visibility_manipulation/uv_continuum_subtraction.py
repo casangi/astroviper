@@ -19,6 +19,7 @@ import os
 import toolviper.utils.parameter
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import gather_timing
 
 _PARAM_CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -94,17 +95,9 @@ def combine_uv_continuum_subtraction_results(input_data, input_params):
     """
     import pandas as pd
 
-    timing, statistics, spectra = [], [], {}
-    for result in input_data:
-        if result is None:
-            continue
-        frame = result["timing_node_tasks"]
-        usage = result.get("resource_usage")
-        if usage is not None:
-            frame = frame.copy()
-            for key, value in usage.items():
-                frame[key] = [value] if isinstance(value, list) else value
-        timing.append(frame)
+    results = [result for result in input_data if result is not None]
+    statistics, spectra = [], {}
+    for result in results:
         statistics.append(result["fit_statistics"])
         for ms_name, sums in result["spectrum_sums"].items():
             if ms_name in spectra:
@@ -114,9 +107,7 @@ def combine_uv_continuum_subtraction_results(input_data, input_params):
             else:
                 spectra[ms_name] = dict(sums)
     return {
-        "timing_node_tasks": (
-            pd.concat(timing, ignore_index=True) if timing else pd.DataFrame()
-        ),
+        "timing_node_tasks": gather_timing(results)[0],
         "fit_statistics": (
             pd.concat(statistics, ignore_index=True) if statistics else pd.DataFrame()
         ),
@@ -309,7 +300,7 @@ def uv_continuum_subtraction(
         get_compute_resources,
         get_thread_info,
     )
-    from astroviper.utils.io import create_empty_data_variables_on_disk
+    from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
     from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
     application_start = _time.time()
@@ -566,16 +557,19 @@ def uv_continuum_subtraction(
         "report": None,
     }
     if report is not None:
+        from astroviper.distributed_applications.reports.report import (
+            make_report,
+            report_name,
+        )
         from astroviper.distributed_applications.visibility_manipulation.uv_continuum_subtraction_report import (
             uv_continuum_subtraction_report,
         )
-        from astroviper.utils.report import _report_name, make_report
 
         result["report"] = make_report(
             uv_continuum_subtraction_report,
             result,
             # One report per spectral window of the processing set.
-            report_store=f"{_report_name(ps_store)}_{spectral_window_name}",
+            report_store=f"{report_name(ps_store)}_{spectral_window_name}",
             report=report,
             fit={
                 "spectral_window_name": spectral_window_name,

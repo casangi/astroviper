@@ -16,8 +16,8 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_continuum_single_field
-from astroviper.processing_functions.imaging.restore import (
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    elliptical_gaussian_kernel,
 )
 
 
@@ -171,7 +171,7 @@ def test_natural_scopes_preserve_cleaned_and_restored_images(
 def _circular_clean_beam_convolution(plane, beam_parameters, cell_size):
     """Independently apply the fitted unit-peak beam on the periodic image grid."""
     major, minor, position_angle = np.asarray(beam_parameters, dtype=float)
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         *plane.shape,
         major / cell_size,
         minor / cell_size,
@@ -184,8 +184,8 @@ def _circular_clean_beam_convolution(plane, beam_parameters, cell_size):
     )
 
 
-def _assert_restoration_values(image, primary_beam_limit=0.2):
-    """Check the PDF identity using an independent clean-beam convolution."""
+def _assert_restoration_values(image):
+    """Check the restored flat sky against the convolved model plus its residual."""
     from astroviper.processing_functions.image_analysis import spectral_products
 
     assert image.SKY_MODEL.attrs["sky_convention"] == "flat_sky"
@@ -269,10 +269,14 @@ def test_continuum_configuration_cache_and_reduction_regression(
     assert "SKY_RESTORED" not in reference
     assert result["n_cycles"] == reference_result["n_cycles"] == 2
     # max_iter is per image plane; the reported total sums polarizations.
-    assert 0 < result["controller"].total_iter_done <= 8 * actual.sizes["polarization"]
     assert (
-        result["controller"].total_iter_done
-        == reference_result["controller"].total_iter_done
+        0
+        < result["cycle_control_state"]["total_iter_done"]
+        <= 8 * actual.sizes["polarization"]
+    )
+    assert (
+        result["cycle_control_state"]["total_iter_done"]
+        == reference_result["cycle_control_state"]["total_iter_done"]
     )
     assert actual.sizes["frequency_polynomial"] == 2
     assert actual.sizes["frequency_polynomial_moment"] == 3
@@ -450,10 +454,10 @@ def test_restoration_state_enters_only_the_final_graph(
 @pytest.mark.parametrize(
     "restoration_output", ["apparent", "primary_beam_corrected", "both"]
 )
-def test_restoration_retains_only_available_spectral_products(
+def test_restoration_writes_requested_images_without_spectral_diagnostics(
     tmp_path, continuum_input, n_taylor_terms, continuum_mode, restoration_output
 ):
-    """The driver writes each promised spectral product and allocates no absent one."""
+    """The driver writes the requested restored stacks at each Taylor order."""
     store, params, _, _ = continuum_input
     params = {**params, "n_taylor_terms": n_taylor_terms}
     output = tmp_path / f"restored_{n_taylor_terms}_terms.img.zarr"
@@ -511,7 +515,7 @@ def test_hogbom_multi_term_rejection_precedes_every_write(
     """H5 rejects before writing input weights, creating output, or overwriting it."""
     from importlib import import_module
 
-    import astroviper.utils.io as image_io
+    import astroviper.utils.io.image_store as image_io
 
     store, params, _, _ = continuum_input
     params = {**params, "n_taylor_terms": n_taylor_terms}
@@ -576,7 +580,7 @@ def test_hessian_reuse_matches_fresh_checks_across_cycles(
 ):
     from importlib import import_module
 
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
 
     checks = import_module(
         "astroviper.processing_functions.imaging.config_check.param_check_model_update"
@@ -669,14 +673,15 @@ def test_automatic_cycles_match_the_resolved_explicit_limit(
     limit = max(
         (
             value
-            for value in automatic["controller"].max_cycles_auto.values()
+            for value in automatic["cycle_control_state"]["max_cycles_auto"].values()
             if value is not None
         ),
         default=1,
     )
     assert isinstance(limit, int) and limit > 0
     assert any(
-        value is not None for value in automatic["controller"].max_cycles_auto.values()
+        value is not None
+        for value in automatic["cycle_control_state"]["max_cycles_auto"].values()
     )
     explicit, explicit_image = _run(
         store,

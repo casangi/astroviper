@@ -2,7 +2,7 @@
 GPU imaging-weight gridder and degridder, selected by ``kernels="weights=gpu"``.
 
 ``grid_imaging_weights`` and ``degrid_imaging_weights`` take the arguments of
-the reference binding (``imaging_weighting/grid_imaging_weights_cpp``) and
+the reference binding (``imaging_setup/imaging_weighting/grid_imaging_weights_cpp``) and
 change its arrays as it does. For every call that the GPU runs, every word of
 ``grid`` and ``sum_weight`` (``imaging_weight``) after the call is bit for bit
 the reference's, NaNs included, whatever ``processing_function_threads`` is;
@@ -28,11 +28,8 @@ device rounds to nearest and keeps subnormals, so a call runs on the GPU only
 when the calling thread does too (the default floating-point environment);
 otherwise it runs on the CPU path, which takes the caller's.
 
-A float32 ``data_weights`` (``data_weight``), which the reference binding
-converts into a float64 copy, is taken as ``weights=fast`` takes it
-(decision D-L7-11, as ``grid=fast`` takes a complex64 ``vis_data``, user
-decision U3): copied to the device as it is, and each value widened exactly
-as it is read, the values of the reference's copy.
+A float32 ``data_weights`` (``data_weight``) is copied to the device as it is,
+and each value widened exactly as it is read.
 
 The GPU needs ``weights=fast``'s extension (``_weights_fast_ext``): its
 checks decide which calls the GPU takes (the same rules as ``weights=fast``'s,
@@ -70,12 +67,8 @@ Each call takes one path, reported to the kernel switch for its trace line:
     ``weights=fast``'s checks decline the call (``reason``: the rule, as
     ``weights=fast`` names it): every call that the reference binding would
     not run exactly as given or to its end (it raises, as on a NaN Briggs
-    factor that it reads, or converts an argument other than a float32
-    ``data_weights`` into a copy), a written array that shares memory
-    with another argument, floating-point exceptions unmasked; and, among
-    the calls that the GPU would run, a float32 ``data_weights`` holding a
-    signalling NaN (``weights=fast``'s rule 4, scanned on the host's
-    threads), whose float64 copy NumPy reports. The reference runs it as
+    factor that it reads), a written array that shares memory with another
+    argument, floating-point exceptions unmasked. The reference runs it as
     given (``cpu_path`` ``"ref"``).
 
 The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE``, 6,000,000 samples:
@@ -185,8 +178,6 @@ _F32, _F64 = np.dtype(np.float32), np.dtype(np.float64)
 _TYPE = {_F32: "float", _F64: "double"}
 #: Whether the host is x86-64, whose NaN results (SSE2's) the device makes.
 _X86_64 = platform.machine().lower() in ("x86_64", "amd64")
-#: weights=fast's rule 4 for a float32 data-weight array with a signalling NaN.
-_SIGNALLING_NAN = "rule 4: signalling NaN weights"
 
 
 def grid_imaging_weights(*args, **kwargs):
@@ -294,21 +285,7 @@ def _call(entry, floor, limit, args, kwargs):
     reason = _routing(entry, call, floor, fast)
     if reason is not None:
         return _on_cpu(entry, args, kwargs, ROUTED, reason)
-    reason = _declines(entry, call, fast)
-    if reason is not None:
-        return _on_cpu(entry, args, kwargs, DECLINED, reason)
     _run(entry, call, args, kwargs, limit)
-    return None
-
-
-def _declines(entry, call, fast):
-    """Rule 4's row that ``_accept`` leaves to weights=fast's drivers, for a
-    call that the GPU would run: a float32 data-weight array holding a
-    signalling NaN (scanned on the host's threads), or None. (A call that
-    ``_routing`` sends to weights=fast is declined there.)"""
-    weights = call["data_weights" if entry == "grid_imaging_weights" else "data_weight"]
-    if weights.dtype == _F32 and fast._signalling_nan(weights):
-        return _SIGNALLING_NAN
     return None
 
 
@@ -1057,7 +1034,7 @@ def _prewarm(limit=None):
     for entry, kwargs in _prewarm_calls():
         reason, call = fast._accept(entry, **kwargs)
         if reason is None:
-            reason = _routing(entry, call, 0, fast) or _declines(entry, call, fast)
+            reason = _routing(entry, call, 0, fast)
         if reason is None:
             path, reason = _run(entry, call, (), kwargs, limit)
         if reason is not None:

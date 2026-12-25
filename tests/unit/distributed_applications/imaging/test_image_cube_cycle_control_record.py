@@ -14,6 +14,7 @@ from astropy.coordinates import SkyCoord
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
 )
@@ -21,8 +22,9 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     ITERATION_HISTORY_FIELDS,
     imaging_dict_to_dataframe,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
@@ -107,13 +109,13 @@ def test_iteration_history_and_auto_max_cycles_reach_the_result(
         point_source_ps, tmp_path / "cube.img.zarr", CYCLE_CONTROL_PARAMS
     )
     record = result["deconvolution"]
-    assert {(key.chan, key.pol) for key in record.data} == {
+    assert {(key.chan, key.pol) for key in record} == {
         (0, 0),
         (0, 1),
         (1, 0),
         (1, 1),
     }
-    for key, entry in record.data.items():
+    for key, entry in record.items():
         for field in ITERATION_HISTORY_FIELDS:
             assert [len(cycle) for cycle in entry[field]] == entry["iter_done"]
         if key.pol == 0:  # Stokes I: cleaned to the threshold within its limit
@@ -144,7 +146,7 @@ def test_iteration_history_and_auto_max_cycles_reach_the_result(
         (
             {"record_iteration_history": False, "exact_psf_subtraction": True},
             "asp",
-            "exact_psf_subtraction is supported only by Hogbom",
+            "exact_psf_subtraction is supported only by the deconvolvers",
         ),
         ({"exact_psf_subtraction": 1}, "hogbom", "must be a bool"),
     ],

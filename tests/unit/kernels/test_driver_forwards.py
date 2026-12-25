@@ -124,6 +124,7 @@ def test_the_simulate_report_forwards_kernels_to_its_psf_driver(monkeypatch, tmp
                 "dask",
                 None,
                 None,
+                "pyfftw",
                 kernels=KERNELS,
             )
         (call,) = calls

@@ -9,9 +9,11 @@ from astroviper.processing_functions.imaging.config_check import (
     check_driver_workflow,
     check_residual_update,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    make_mvc_taylor_normal_equation_contributions,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    make_mvc_taylor_normal_equation_contributions,
 )
 
 
@@ -41,6 +43,21 @@ def test_mvc_approximation_rejected_before_accessing_arrays(value):
             n_taylor_terms=2,
             reference_frequency=1e9,
             mvc_model_update_approximation=value,
+        )
+
+
+@pytest.mark.parametrize(
+    "imager_params, message",
+    [
+        ({"mvc_model_update_approximation": "invalid"}, "must be 'channel_psf'"),
+        ({"model_update_approximation": "channel_psf"}, "Unknown imager_params"),
+    ],
+)
+def test_imager_params_refuse_wrong_names_and_values(imager_params, message):
+    check_residual_update({"imager_params": None}, mode=CONTINUUM_SINGLE_FIELD)
+    with pytest.raises(ValueError, match=message):
+        check_residual_update(
+            {"imager_params": imager_params}, mode=CONTINUUM_SINGLE_FIELD
         )
 
 

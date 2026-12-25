@@ -4,96 +4,63 @@
 #include <cstdint>
 #include <vector>
 
+#include "beam_model.hpp"
+
 namespace visibility_kernel {
 
 /**
- * Flat description of one antenna beam model (see Python pack_beam_models()).
- *
- * kind: 0 = analytic, 1 = polynomial, 2 = Jones image.
- * All pointers refer to Python-owned, C-contiguous, read-only buffers.
+ * The arguments of calculate_visibilities(). All pointers refer to
+ * Python-owned, C-contiguous, read-only buffers, which need not be aligned.
  */
-struct BeamModel {
-    int kind = 0;
-    double max_rad_1GHz = 0.0;
+struct Inputs {
+    const double* uvw = nullptr;                      // [n_time, n_baseline, 3], m
+    const std::int64_t* antenna1 = nullptr;           // [n_baseline]
+    const std::int64_t* antenna2 = nullptr;           // [n_baseline]
+    const double* frequency = nullptr;                // [n_frequency], Hz
+    const std::int64_t* correlation_index = nullptr;  // [n_polarization], 0..3 in the order pp, pq, qp, qq
+    const std::complex<double>* flux = nullptr;       // [n_source, n_flux_time, n_flux_frequency, 4]
+    const double* direction_offset = nullptr;         // [n_offset_time, n_source, 3], (l, m, n - 1) from the phase centre
+    const double* source_ra_dec = nullptr;            // [n_source_time, n_source, 2], rad
+    const double* pointing_ra_dec = nullptr;          // [n_pointing_time, n_pointing_antenna, 2], rad
+    const std::int64_t* beam_model_map = nullptr;     // [n_antenna]
+    // Of each antenna at each time, [n_time, n_antenna], rad:
+    const double* parallactic_angle = nullptr;        // in the direction in which it points
+    const double* elevation = nullptr;                // in which it points
+    const double* receptor_position_angle = nullptr;           // position angle of its receptors, in that direction
+    const double* corrected_angle = nullptr;          // position angle of its receptors, at the phase centre
+    bool circular_receptors = false;                  // R and L; otherwise X and Y
+    const std::int64_t* mueller_selection = nullptr;  // [n_mueller], 0..15
 
-    // analytic: func 0 = none, 1 = casa_airy, 2 = airy
-    int func = 0;
-    double dish_diameter = 0.0;
-    double blockage_diameter = 0.0;
-
-    // polynomial: coefficients[n_frequency, n_coefficient]; radius quantised
-    // to a CASA lookup of poly_n_sample radii out to max_rad_1GHz, or exact if 0
-    const double* poly_frequency = nullptr;
-    const double* poly_coefficients = nullptr;
-    std::int64_t n_poly_frequency = 0;
-    std::int64_t n_poly_coefficient = 0;
-    std::int64_t poly_n_sample = 0;
-
-    // Jones image: jones[n_pa, n_frequency, n_pol, n_l, n_m]
-    const std::complex<double>* jones = nullptr;
-    const double* jones_parallactic_angle = nullptr;
-    const double* jones_frequency = nullptr;
-    const std::int64_t* jones_polarization_index = nullptr;
-    std::int64_t n_pa = 0;
-    std::int64_t n_jones_frequency = 0;
-    std::int64_t n_jones_pol = 0;
-    std::int64_t n_l = 0;
-    std::int64_t n_m = 0;
-    double cell_size_l = 0.0;
-    double cell_size_m = 0.0;
+    std::int64_t n_time = 0;
+    std::int64_t n_baseline = 0;
+    std::int64_t n_frequency = 0;
+    std::int64_t n_polarization = 0;
+    std::int64_t n_source = 0;
+    std::int64_t n_antenna = 0;
+    std::int64_t n_mueller = 0;
+    // 1 or the full size of the axis
+    std::int64_t n_flux_time = 0;
+    std::int64_t n_flux_frequency = 0;
+    std::int64_t n_offset_time = 0;
+    std::int64_t n_source_time = 0;
+    std::int64_t n_pointing_time = 0;
+    std::int64_t n_pointing_antenna = 0;
 };
 
 /**
- * Accumulate point-source visibilities into `visibility` (in place).
+ * Add the visibilities of point sources to
+ * visibility[n_time, n_baseline, n_frequency, n_polarization].
  *
- * visibility[n_time, n_baseline, n_frequency, n_polarization] (complex128, writeable)
- * uvw[n_time, n_baseline, 3]
- * antenna1/antenna2[n_baseline]
- * frequency[n_frequency]
- * polarization_index[n_polarization]            (0..3)
- * flux[n_source, n_flux_time, n_flux_frequency, 4]   (n_flux_* is 1 or the full size)
- * k_vector[n_time, n_source, 3]                 (rotation @ lmn_rot per time/source)
- * inverse_n[n_time, n_source]                   (1 / (1 - lmn_rot[2]))
- * source_ra_dec[n_source_time, n_source, 2]     (n_source_time is 1 or n_time)
- * pointing_ra_dec[n_pointing_time, n_pointing_antenna, 2]  (1 or full along each axis)
- * beam_model_map[n_antenna]
- * parallactic_angle[n_time]
- * mueller_selection[n_mueller]
- *
- * Threads split the baseline range; each thread samples the Jones vectors of
- * all antennas for every (time, source) itself, so no synchronization is needed.
+ * The equation is that of the Python module calculate_visibilities, of which
+ * this is the multithreaded implementation. The Jones matrices of all antennas
+ * are calculated once for each time and source, in blocks of times and sources
+ * that take at most kBlockBytes (or one time and source); the baselines then
+ * share them. Every visibility is summed by one thread in the order of the
+ * sources, so the result does not depend on the number of threads.
  */
-void calculate_visibilities(
-    std::complex<double>* visibility,
-    const double* uvw,
-    const std::int64_t* antenna1,
-    const std::int64_t* antenna2,
-    const double* frequency,
-    const std::int64_t* polarization_index,
-    const std::complex<double>* flux,
-    const double* k_vector,
-    const double* inverse_n,
-    const double* source_ra_dec,
-    const double* pointing_ra_dec,
-    const std::int64_t* beam_model_map,
-    const std::vector<BeamModel>& beam_models,
-    const double* parallactic_angle,
-    const std::int64_t* mueller_selection,
-    std::int64_t n_time,
-    std::int64_t n_baseline,
-    std::int64_t n_frequency,
-    std::int64_t n_polarization,
-    std::int64_t n_source,
-    std::int64_t n_flux_time,
-    std::int64_t n_flux_frequency,
-    std::int64_t n_source_time,
-    std::int64_t n_pointing_time,
-    std::int64_t n_pointing_antenna,
-    std::int64_t n_antenna,
-    std::int64_t n_mueller,
-    int n_threads);
+void calculate_visibilities(std::complex<double>* visibility, const Inputs& inputs,
+                            const std::vector<beam_model::BeamModel>& beam_models, int processing_function_threads);
 
-/** Bessel function of the first kind of order one (Cephes algorithm, as used by SciPy). */
-double bessel_j1(double x);
+inline constexpr std::int64_t kBlockBytes = std::int64_t{16} << 20;
 
 }  // namespace visibility_kernel

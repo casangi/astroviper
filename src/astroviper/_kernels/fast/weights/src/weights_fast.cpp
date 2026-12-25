@@ -48,8 +48,7 @@ void store(void* base, i64 index, T value) {
 }
 
 // Element `index` of a data-weight array as a double: a float64 as stored, a
-// float32 widened exactly (cvtss2sd, as NumPy's cast that makes the
-// reference's float64 copy).
+// float32 widened exactly.
 double load_weight(const void* base, Element type, i64 index) {
     return type == Element::float32 ? static_cast<double>(load<float>(base, index))
                                     : load<double>(base, index);
@@ -312,29 +311,14 @@ public:
         }
     }
 
-    // Whether the call's float32 data weights hold a signalling NaN (then it
-    // wrote nothing): set before the first barrier of the first block.
-    bool signalling_nan() const { return signalling_nan_.load(std::memory_order_relaxed); }
-
-    // A float32 data-weight array: the worker's equal part of it scanned for
-    // a signalling NaN. Then every block in order: phase A on the worker's
-    // part of the block; the first barrier, whose completion cuts the rows
-    // into bands (after which, in the first block, a signalling NaN found by
-    // any worker ends the call: nothing has been written); the tickets of
-    // phase B; the second barrier (none after the last block). One worker
+    // Every block in order: phase A on the worker's part of the block; the
+    // first barrier, whose completion cuts the rows into bands; the tickets
+    // of phase B; the second barrier (none after the last block). One worker
     // runs the block alone, without the barriers.
     void worker(int w) {
         const i64 n = c_.n_time * c_.n_baseline * c_.n_vis_chan;
         const i64 R = p_.block;
         const bool team = p_.threads > 1;
-        if (c_.weights_type == Element::float32) {
-            const i64 t0 = now_ns();
-            const Part part(n * c_.n_pol, w, p_.threads);
-            if (any_signalling_nan(c_.data_weights + 4 * part.first, part.last - part.first))
-                signalling_nan_.store(true, std::memory_order_relaxed);
-            if (w == 0) stats_.scan_ns = now_ns() - t0;
-            if (!team && signalling_nan()) return;
-        }
         for (i64 b0 = 0; b0 < n; b0 += R) {
             const i64 nb = min64(R, n - b0);
             const i64 t0 = now_ns();
@@ -352,8 +336,6 @@ public:
                     if (p_.bands > 1) cut();
                     ticket_.store(0, std::memory_order_relaxed);
                 });
-                // every worker's scan happens-before the barrier's release
-                if (b0 == 0 && signalling_nan()) return;
                 for (;;) {
                     const i64 q = ticket_.fetch_add(1, std::memory_order_relaxed);
                     if (q > p_.bands) break;
@@ -552,21 +534,17 @@ private:
     Scratch& s_;
     Stats& stats_;  // worker 0's
     std::atomic<i64> ticket_{0};
-    std::atomic<bool> signalling_nan_{false};
     Barrier first_, second_;
 };
 
-// The call on its team: false when a thread could not be started, else true
-// with `signalling_nan` set when the call's float32 data weights hold one
-// (nothing written either way).
+// The call on its team: false when a thread could not be started (nothing
+// written).
 template <bool kSingle, bool kTruncate>
 bool run_grid(const GridCall& c, const Plan& plan, Scratch& scratch, const Tuning& tuning,
-              Stats& stats, bool& signalling_nan) {
+              Stats& stats) {
     Gridder<kSingle, kTruncate> gridder(c, plan, scratch, stats);
-    const bool ran = run_team(plan.threads, tuning.fail_thread_start,
-                              [&gridder](int w) { gridder.worker(w); });
-    signalling_nan = gridder.signalling_nan();
-    return ran;
+    return run_team(plan.threads, tuning.fail_thread_start,
+                    [&gridder](int w) { gridder.worker(w); });
 }
 
 // ------------------------------------------------------------------ degrid
@@ -662,26 +640,13 @@ void degrid_range(const DegridCall& c, const Slots& s, i64 s0, i64 s1) {
     }
 }
 
-// The call on its team, as run_grid: a float32 data-weight array is first
-// scanned for a signalling NaN, each worker its equal part, then the team
-// waits at a barrier, so that none writes when any found one.
+// The call on its team, as run_grid.
 template <bool kSingle, bool kTruncate>
 bool run_degrid(const DegridCall& c, const Slots& slots, int threads, int fail_start,
-                Stats& stats, bool& signalling_nan) {
+                Stats& stats) {
     const i64 n = c.n_time * c.n_baseline * c.n_vis_chan;
     std::atomic<i64> next{0};
-    std::atomic<bool> found{false};
-    Barrier scanned(threads);
-    const bool ran = run_team(threads, fail_start, [&](int w) {
-        if (c.weights_type == Element::float32) {
-            const i64 t0 = now_ns();
-            const Part part(n * c.n_pol, w, threads);
-            if (any_signalling_nan(c.data_weight + 4 * part.first, part.last - part.first))
-                found.store(true, std::memory_order_relaxed);
-            if (threads > 1) scanned.wait([] {});
-            if (w == 0) stats.scan_ns = now_ns() - t0;
-            if (found.load(std::memory_order_relaxed)) return;
-        }
+    return run_team(threads, fail_start, [&](int w) {
         const i64 t0 = now_ns();
         for (;;) {
             const i64 first = next.fetch_add(kDegridChunk, std::memory_order_relaxed);
@@ -690,49 +655,16 @@ bool run_degrid(const DegridCall& c, const Slots& slots, int threads, int fail_s
         }
         if (w == 0) stats.phase_b_ns = now_ns() - t0;
     });
-    signalling_nan = found.load(std::memory_order_relaxed);
-    return ran;
 }
 
 }  // namespace
-
-bool any_signalling_nan(const unsigned char* data, i64 n) noexcept {
-    // In steps of 4,096 words (an early end), each a branch-free pass that
-    // the compiler vectorizes: |bits| in [0x7F800001, 0x7FBFFFFF].
-    constexpr i64 kStep = 4096;
-    for (i64 i0 = 0; i0 < n; i0 += kStep) {
-        const i64 i1 = min64(n, i0 + kStep);
-        std::uint32_t found = 0;
-        for (i64 i = i0; i < i1; ++i) {
-            const std::uint32_t magnitude = load<std::uint32_t>(data, i) & 0x7FFFFFFFu;
-            found |= static_cast<std::uint32_t>(magnitude - 0x7F800001u < 0x003FFFFFu);
-        }
-        if (found != 0) return true;
-    }
-    return false;
-}
-
-bool any_signalling_nan_parallel(const unsigned char* data, i64 n) noexcept {
-    const int threads = thread_count(0, n >> 5, true);  // one thread per 2^20 words
-    std::atomic<bool> found{false};
-    const bool ran = run_team(threads, 0, [&](int w) {
-        const Part part(n, w, threads);
-        if (any_signalling_nan(data + 4 * part.first, part.last - part.first))
-            found.store(true, std::memory_order_relaxed);
-    });
-    return ran ? found.load(std::memory_order_relaxed) : any_signalling_nan(data, n);
-}
 
 i64 block_length(i64 n) {
     return min64(n, i64{1} << 16);
 }
 
 int thread_count(int requested, i64 n, bool work_cap) {
-    i64 threads = requested;
-    if (threads <= 0) {
-        const unsigned hardware = std::thread::hardware_concurrency();
-        threads = hardware > 0 ? static_cast<i64>(hardware) : 1;
-    }
+    i64 threads = requested < 1 ? 1 : requested;
     threads = min64(threads, available_cpus());
     if (work_cap) threads = min64(threads, max64(1, n >> 15));
     return static_cast<int>(threads);
@@ -776,16 +708,16 @@ Path grid_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcep
     channels(call.frequency_coord, call.chan_map, call.n_vis_chan, call.delta_l, call.delta_m,
              call.m_u, call.m_v, scratch.scale_u, scratch.scale_v, scratch.plane);
     const bool single = call.grid_type == Element::float32;
-    bool ran, signalling_nan = false;
+    bool ran;
     if (call.truncate) {
-        ran = single ? run_grid<true, true>(call, plan, scratch, tuning, st, signalling_nan)
-                     : run_grid<false, true>(call, plan, scratch, tuning, st, signalling_nan);
+        ran = single ? run_grid<true, true>(call, plan, scratch, tuning, st)
+                     : run_grid<false, true>(call, plan, scratch, tuning, st);
     } else {
-        ran = single ? run_grid<true, false>(call, plan, scratch, tuning, st, signalling_nan)
-                     : run_grid<false, false>(call, plan, scratch, tuning, st, signalling_nan);
+        ran = single ? run_grid<true, false>(call, plan, scratch, tuning, st)
+                     : run_grid<false, false>(call, plan, scratch, tuning, st);
     }
-    if (!ran || signalling_nan) {
-        st.decline = ran ? Decline::signalling_nan : Decline::thread_start;
+    if (!ran) {
+        st.decline = Decline::thread_start;
         return Path::declined;
     }
     return Path::fast;
@@ -802,15 +734,7 @@ Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noe
     st.threads = 1;
     st.block = kDegridChunk;
     const i64 n = call.n_time * call.n_baseline * call.n_vis_chan;
-    if (n <= 0) return Path::fast;  // nothing to write
-    if (call.n_pol_out <= 0) {  // nothing to write, but the reference still copies the weights
-        if (call.weights_type == Element::float32 &&
-            any_signalling_nan(call.data_weight, n * call.n_pol)) {
-            st.decline = Decline::signalling_nan;
-            return Path::declined;
-        }
-        return Path::fast;
-    }
+    if (n <= 0 || call.n_pol_out <= 0) return Path::fast;  // nothing to write
     const int threads = thread_count(call.threads, n, tuning.work_cap);
     st.threads = threads;
     st.blocks = (n + kDegridChunk - 1) / kDegridChunk;
@@ -825,16 +749,16 @@ Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noe
     for (i64 p = 0; p < call.n_pol_out; ++p) slots.pol[p] = load<i64>(call.pol_map, p);
     const bool single = call.grid_type == Element::float32;
     const int fail = tuning.fail_thread_start;
-    bool ran, signalling_nan = false;
+    bool ran;
     if (call.truncate) {
-        ran = single ? run_degrid<true, true>(call, slots, threads, fail, st, signalling_nan)
-                     : run_degrid<false, true>(call, slots, threads, fail, st, signalling_nan);
+        ran = single ? run_degrid<true, true>(call, slots, threads, fail, st)
+                     : run_degrid<false, true>(call, slots, threads, fail, st);
     } else {
-        ran = single ? run_degrid<true, false>(call, slots, threads, fail, st, signalling_nan)
-                     : run_degrid<false, false>(call, slots, threads, fail, st, signalling_nan);
+        ran = single ? run_degrid<true, false>(call, slots, threads, fail, st)
+                     : run_degrid<false, false>(call, slots, threads, fail, st);
     }
-    if (!ran || signalling_nan) {
-        st.decline = ran ? Decline::signalling_nan : Decline::thread_start;
+    if (!ran) {
+        st.decline = Decline::thread_start;
         return Path::declined;
     }
     return Path::fast;

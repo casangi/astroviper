@@ -19,11 +19,10 @@
 //    unknown or given twice, and every parameter without a default given;
 // 2. types the reference takes without a conversion: grid (and the degrid's
 //    vis_data) an ndarray whose dtype is NumPy's native complex64 or
-//    complex128 by identity (the reference's test before main #460, which
-//    compares by equality: an equal copy of the descriptor declines here and
-//    runs on the reference); anti_alias_grid's vis_data complex128 or, by
-//    user decision U3, complex64 (read in place and widened exactly, the bits
-//    of the reference's own complex128 copy); the other arrays of the
+//    complex128 by identity (the reference compares by equality: an equal
+//    copy of the descriptor declines here and runs on the reference); the gridders' vis_data
+//    (complex64 or complex128) and weight (float32 or float64) with any
+//    strides, read in place and widened exactly; the other arrays of the
 //    reference's element type, native and C-contiguous (pybind11's own test,
 //    check_); n_uv and delta_lm as the reference's forcecast caster makes
 //    them; support, oversampling, interpolation and
@@ -41,7 +40,7 @@
 //    (fp_exceptions_masked);
 // 5. memory: the grid entries' grid and normalization aligned (the reference
 //    adds to them with atomic compare-exchange); no written array sharing
-//    memory with another array argument;
+//    memory with another array argument (their byte ranges are compared);
 // 6. resources: the drivers allocate their scratch (std::nothrow) and start
 //    the threads of the call before they write anything, and decline when
 //    they cannot.
@@ -50,10 +49,9 @@
 // any alignment, so that the arrays Dask hands its workers at arbitrary
 // offsets run without copies; a misaligned cgk_1D, which the reference's
 // kernel lookup dereferences, is read through an aligned copy. The drivers
-// run without the GIL, on processing_function_threads threads at most (DESIGN
-// section 4.3: <= 0 is the hardware concurrency; at most the CPUs of the
-// affinity mask and one thread per 2^21 cell updates); the bits do not
-// depend on the thread count.
+// run without the GIL, on processing_function_threads threads at most (one
+// below 1; DESIGN section 4.3: at most the CPUs of the affinity mask and one
+// thread per 2^21 cell updates); the bits do not depend on the thread count.
 //
 // Test entries (private): _grid_blocked(entry, *args, block=0,
 // bands_per_thread=2, work_cap=True, fail_alloc=False, fail_thread_start=0,
@@ -84,10 +82,13 @@
 #include <string>
 #include <utility>
 
+#include "array_dtype.hpp"
 #include "grid_fast.hpp"
+#include "pyaccept.hpp"
 #include "strict_fp.hpp"
 
 namespace py = pybind11;
+namespace pa = astroviper::fast::pyaccept;
 
 using grid_fast::Element;
 using grid_fast::i64;
@@ -121,8 +122,8 @@ constexpr const char* kScratch = "rule 6: scratch";
 constexpr const char* kThreadStart = "rule 6: thread start";
 
 // The parameters of the reference's entries, in order
-// (gridders/anti_alias_grid_cpp/python/bindings.cpp:367-434); the last two of
-// each have defaults (0 and 1).
+// (gridders/anti_alias/anti_alias_grid_cpp/python/bindings.cpp:367-434); the
+// last two of each have defaults (0 and 1).
 constexpr std::array<const char*, 16> kGridParameters = {
     "grid",       "normalization", "vis_data", "uvw",          "frequency_coord",
     "frequency_map", "time_map",   "pol_map",  "weight",       "cgk_1D",
@@ -202,8 +203,7 @@ bool has_flag(const py::array& array, int flag) {
 
 // An argument the reference takes as array_t<T, c_style>, when it reads it as
 // given (pybind11's own test, check_): an ndarray of element type T in native
-// byte order, C-contiguous. Anything else pybind11 converts into a copy, or
-// refuses.
+// byte order, C-contiguous.
 template <typename T>
 std::optional<py::array> typed(py::handle object) {
     if (!object || !py::array_t<T, py::array::c_style>::check_(object)) return std::nullopt;
@@ -299,13 +299,6 @@ bool fp_exceptions_masked() {
 #endif
 }
 
-bool overlaps(const py::array& a, const py::array& b) {
-    const auto* a_begin = static_cast<const char*>(a.data());
-    const auto* b_begin = static_cast<const char*>(b.data());
-    return a.nbytes() > 0 && b.nbytes() > 0 && a_begin < b_begin + b.nbytes() &&
-           b_begin < a_begin + a.nbytes();
-}
-
 double load_double(const py::array& array, i64 index) {
     double value;
     std::memcpy(&value, static_cast<const unsigned char*>(array.data()) + 8 * index, sizeof(value));
@@ -344,11 +337,7 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
     std::optional<py::array> vis;
     Element vis_type = Element::complex128;
     if (entry == Entry::grid) {
-        vis = typed<std::complex<double>>(arg(at.vis));
-        if (!vis) {  // U3: a complex64 vis_data, widened exactly as it is read
-            vis = typed<std::complex<float>>(arg(at.vis));
-            vis_type = Element::complex64;
-        }
+        vis = pa::samples<std::complex<float>, std::complex<double>>(arg(at.vis));
         if (!vis) return kVisType;
     } else if (entry == Entry::degrid) {
         if (!py::isinstance<py::array>(arg(at.vis))) return kVisType;
@@ -360,7 +349,7 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
     std::optional<py::array> normalization, weight;
     if (gridder) {
         normalization = typed<double>(arg(at.normalization));
-        weight = typed<double>(arg(at.weight));
+        weight = pa::samples<float, double>(arg(at.weight));
         if (!normalization || !weight) return kArrayType;
     }
     const auto uvw = typed<double>(arg(at.uvw));
@@ -393,7 +382,8 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
     if (grid.ndim() != 5 || (gridder && normalization->ndim() != 3) || (vis && vis->ndim() != 4) ||
         uvw->ndim() != 3 || uvw->shape(2) != 3 || delta_lm.ndim() != 1 || delta_lm.shape(0) != 2)
         return kDimensions;
-    if (!has_flag(grid, py::array::c_style) || (vis && !has_flag(*vis, py::array::c_style)))
+    if (!has_flag(grid, py::array::c_style) ||
+        (entry == Entry::degrid && !has_flag(*vis, py::array::c_style)))
         return kContiguous;
     if (gridder ? !has_flag(grid, kNpyArrayWriteable) || !has_flag(*normalization, kNpyArrayWriteable)
                 : !has_flag(*vis, kNpyArrayWriteable))
@@ -446,7 +436,7 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
     for (const py::array* output : written) {
         if (output == nullptr) continue;
         for (std::size_t i = 0; i < count; ++i) {
-            if (arrays[i] != output && overlaps(*output, *arrays[i])) return kOverlap;
+            if (arrays[i] != output && pa::overlaps(*output, *arrays[i])) return kOverlap;
         }
     }
     py::array table = *cgk;  // read by the reference's kernel lookup: aligned
@@ -461,7 +451,6 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
     out.entry = entry;
     const auto fill = [&](auto& call) {
         call.grid_type = *grid_type;
-        call.vis_type = vis_type;
         call.uvw = bytes(*uvw);
         call.frequency_coord = bytes(*frequency_coord);
         call.frequency_map = bytes(*frequency_map);
@@ -490,13 +479,15 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
         fill(call);
         call.grid = grid.mutable_data();
         call.normalization = static_cast<double*>(normalization->mutable_data());
-        call.vis = vis ? bytes(*vis) : nullptr;
-        call.weight = bytes(*weight);
+        const std::array<py::ssize_t, 4> samples{n_time, n_baseline, n_chan, n_pol};
+        if (vis) call.vis = astroviper::complex_samples(*vis, samples, "vis_data");
+        call.weight = astroviper::real_samples(*weight, samples, "weight");
     } else {
         grid_fast::DegridCall& call = out.degrid;
         fill(call);
         call.grid = grid.data();
         call.vis = vis->mutable_data();
+        call.vis_type = vis_type;
     }
     out.held = {std::move(n_uv), std::move(delta_lm), std::move(table)};
     return nullptr;

@@ -12,14 +12,21 @@ from __future__ import annotations
 import dask
 import numpy as np
 import pytest
+import xarray as xr
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
+    image_cube_single_field,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import celestial_coord_to_sin_pixel
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    celestial_coord_to_sin_pixel,
+)
+from astroviper.processing_functions.image_analysis import spectral_products
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180.0 * 3600.0)
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
@@ -34,26 +41,28 @@ SOURCE_OFFSET_ARCSEC = 36.0
 def known_truth_processing_sets(tmp_path_factory):
     """Generate the harness phase-centre and off-axis point-source cases."""
     work_dir = tmp_path_factory.mktemp("continuum_known_truth")
-    antenna_xds = read_telescope_layout(
-        "alma.cycle8.1", antenna_selection=list(range(6))
+    off_axis = PHASE_CENTER + np.array(
+        [SOURCE_OFFSET_ARCSEC * ARCSEC / np.cos(PHASE_CENTER[1]), 0.0]
     )
     cases = {
         "phase_center": {
             "position": PHASE_CENTER,
             "spectral_index": -1.0,
+            "n_antennas": 6,
         },
-        "off_axis": {
-            "position": PHASE_CENTER
-            + np.array(
-                [
-                    SOURCE_OFFSET_ARCSEC * ARCSEC / np.cos(PHASE_CENTER[1]),
-                    0.0,
-                ]
-            ),
+        "off_axis": {"position": off_axis, "spectral_index": 0.0, "n_antennas": 6},
+        # The PSF of one channel of 6 antennas has sidelobes of 0.8, which CLEAN
+        # cannot tell from the source; those of 12 antennas are below 0.4.
+        "off_axis_to_clean": {
+            "position": off_axis,
             "spectral_index": 0.0,
+            "n_antennas": 12,
         },
     }
     for name, case in cases.items():
+        antenna_xds = read_telescope_layout(
+            "alma.cycle8.1", antenna_selection=list(range(case["n_antennas"]))
+        )
         spectrum = (FREQUENCIES / REFERENCE_FREQUENCY) ** case["spectral_index"]
         correlation_flux = np.stack(
             [spectrum, np.zeros_like(spectrum), np.zeros_like(spectrum), spectrum],
@@ -251,6 +260,107 @@ def test_off_axis_mvc_default_local_beam_moments_recovers_known_spectral_index(
     )
 
 
+CLEAN_CONTROLS = {
+    "max_iter": 2000,
+    "max_cycles": 10,
+    "threshold": 1e-3,
+    "gain": 0.1,
+    "psf_sidelobe_factor": 1.0,
+    "max_iter_per_cycle": 400,
+    "min_psf_fraction": 0.05,
+    "max_psf_fraction": 0.8,
+}
+
+
+def _assert_corrected_source(corrected, apparent, primary_beam):
+    """The corrected source has 1 Jy, which a division after the restore moves."""
+    peak = np.unravel_index(np.nanargmax(corrected), corrected.shape)
+    assert 0.2 < primary_beam[peak] < 0.6
+    assert corrected[peak] == pytest.approx(1.0, abs=0.01)
+    inside = np.isfinite(corrected)
+    divided = apparent[inside] / primary_beam[inside]
+    assert np.abs(divided - corrected[inside]).max() > 0.03
+    return peak
+
+
+@pytest.mark.parametrize("options", [{}, {"continuum_mode": "mfs"}])
+def test_restored_off_axis_continuum_source_has_its_flux_and_spectral_index(
+    tmp_path, known_truth_processing_sets, options
+):
+    """Clean, divide by the primary beam and restore: with the default mode,
+    weights and beam, and with MFS."""
+    with dask.config.set(scheduler="synchronous"):
+        image = image_continuum_single_field(
+            ps_store=known_truth_processing_sets["off_axis_to_clean"]["store"],
+            image_store=str(tmp_path / "restored.img.zarr"),
+            image_params={
+                "image_size": IMAGE_SIZE,
+                "cell_size": CELL_SIZE,
+                "phase_direction": PHASE_CENTER,
+                "frequency_coords": FREQUENCIES,
+                "polarization_coords": ["I", "Q"],
+                "time_coords": [0],
+                "fft_padding": 1.2,
+                "n_taylor_terms": 2,
+                "reference_frequency": REFERENCE_FREQUENCY,
+            },
+            imaging_weights_params={"weighting": "briggs", "robust": 0.5},
+            cycle_control_params=CLEAN_CONTROLS,
+            deconvolver="mtmfs",
+            restore=True,
+            restoration_output="both",
+            processing_set_data_group_name="base",
+            n_mapping_parallelism={"frequency": 1},
+            overwrite=True,
+            **options,
+        )["image"]
+    alpha = spectral_products(
+        image,
+        image_data_group_in_name="primary_beam_corrected_restored",
+        products=("ALPHA",),
+    ).ALPHA.isel(time=0, frequency=0, polarization=0)
+    image = image.isel(time=0, polarization=0)
+    peak = _assert_corrected_source(
+        image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(frequency_polynomial=0).values,
+        image.SKY_RESTORED.isel(frequency_polynomial=0).values,
+        image.PRIMARY_BEAM.isel(frequency_polynomial=0).values,
+    )
+    assert alpha.values[peak] == pytest.approx(0.0, abs=0.03)
+
+
+def test_restored_off_axis_cube_source_has_its_flux(
+    tmp_path, known_truth_processing_sets
+):
+    store = str(tmp_path / "restored_cube.img.zarr")
+    with dask.config.set(scheduler="synchronous"):
+        image_cube_single_field(
+            ps_store=known_truth_processing_sets["off_axis_to_clean"]["store"],
+            image_store=store,
+            image_params={
+                "image_size": IMAGE_SIZE,
+                "cell_size": CELL_SIZE,
+                "phase_direction": PHASE_CENTER,
+                "frequency_coords": FREQUENCIES,
+                "polarization_coords": ["I", "Q"],
+                "time_coords": [0],
+                "fft_padding": 1.2,
+            },
+            imaging_weights_params={"weighting": "briggs", "robust": 0.5},
+            cycle_control_params=CLEAN_CONTROLS,
+            restore=True,
+            restoration_output="both",
+            processing_set_data_group_name="base",
+            overwrite=True,
+        )
+    image = xr.open_zarr(store).isel(time=0, polarization=0)
+    for channel in range(len(FREQUENCIES)):
+        _assert_corrected_source(
+            image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[channel],
+            image.SKY_RESTORED.values[channel],
+            image.PRIMARY_BEAM.values[channel],
+        )
+
+
 def test_channel_psf_runaway_stops_on_refreshed_taylor_zero_residual(
     tmp_path, sparse_wideband_off_axis_processing_set
 ):
@@ -304,4 +414,4 @@ def test_channel_psf_runaway_stops_on_refreshed_taylor_zero_residual(
         )
 
     assert result["stopcode"].imaging == IMAGING_DIVERGENCE
-    assert result["controller"].refreshed_residual_divergence_stopped.any()
+    assert result["cycle_control_state"]["refreshed_residual_divergence_stopped"].any()

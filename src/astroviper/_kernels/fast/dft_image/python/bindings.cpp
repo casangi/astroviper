@@ -14,7 +14,9 @@
 //
 // * argument names, as pybind11 binds them to the reference's parameters;
 // * types and layouts: an array the reference would convert (another dtype,
-//   a list, a non-contiguous or byte-swapped array) or reject, an image or
+//   a list, a non-contiguous or byte-swapped array) or reject (it takes
+//   vis_data and weight in single or double precision with any strides), an
+//   image or
 //   normalization that is not an ndarray, or a processing_function_threads
 //   that pybind11 cannot convert to int;
 // * the reference binding's checks (check_image, visibility_shape, the weight
@@ -22,10 +24,11 @@
 //   image dtype), as predicates;
 // * an image or normalization sharing memory with the other or with an input.
 //
-// A misaligned input, which the reference reads in place (Dask hands its
-// workers arrays at arbitrary offsets), is read through an aligned copy of its
-// bytes; the image and the normalization are read and written in place at
-// any alignment. The domain's checks of the values and the path are decided
+// vis_data and weight are read in place, in double precision
+// (sample_view.hpp). Another misaligned input, which the reference reads in
+// place (Dask hands its workers arrays at arbitrary offsets), is read through
+// an aligned copy of its bytes; the image and the normalization are read and
+// written in place at any alignment. The domain's checks of the values and the path are decided
 // in C++ (src/dft_image.cpp), without the GIL, before anything is written.
 //
 // The private entries (decide, pack, image_part, image, cos_sin_turns, core)
@@ -42,6 +45,7 @@
 #include <string>
 #include <utility>
 
+#include "array_dtype.hpp"
 #include "dft_image_fast.hpp"
 #include "isa.hpp"
 #include "pyaccept.hpp"
@@ -190,12 +194,11 @@ std::optional<Element> image_element(const py::array& image, Entry entry) {
     return std::nullopt;
 }
 
-// A call as the fast imager runs it: its view, and the arrays it reads (the
-// aligned copies of misaligned ones), held while it runs.
+// A call as the fast imager runs it: its view, and the arrays that may be
+// aligned copies of misaligned ones, held while it runs.
 struct Accepted {
     Call call;
-    std::optional<py::array> vis;
-    std::array<py::array, 8> inputs;  // uvw, frequency_coord, the 3 maps, weight, l, m
+    std::array<py::array, 7> inputs;  // uvw, frequency_coord, the 3 maps, l, m
 };
 
 // The call as the fast imager runs it, or why it declines before the
@@ -215,11 +218,11 @@ std::pair<std::optional<Accepted>, Reason> accept(Entry entry, const py::tuple& 
         return args_declined;
     auto image = py::reinterpret_borrow<py::array>(bound[0]);
     auto normalization = py::reinterpret_borrow<py::array>(bound[1]);
-    // The typed arguments: vis_data, uvw and weight are .noconvert() (the
-    // reference rejects another), the others it would convert into copies.
+    // The typed arguments: uvw is .noconvert() (the reference rejects another),
+    // the others it would convert into copies.
     std::optional<py::array> vis;
     if (image_entry) {
-        vis = pa::typed<std::complex<double>>(bound[2]);
+        vis = pa::samples<std::complex<float>, std::complex<double>>(bound[2]);
         if (!vis) return args_declined;
     }
     const std::optional<py::array> uvw = pa::typed<double>(bound[2 + o]);
@@ -227,7 +230,7 @@ std::pair<std::optional<Accepted>, Reason> accept(Entry entry, const py::tuple& 
     const std::optional<py::array> frequency_map = pa::typed<i64>(bound[4 + o]);
     const std::optional<py::array> time_map = pa::typed<i64>(bound[5 + o]);
     const std::optional<py::array> pol_map = pa::typed<i64>(bound[6 + o]);
-    const std::optional<py::array> weight = pa::typed<double>(bound[7 + o]);
+    const std::optional<py::array> weight = pa::samples<float, double>(bound[7 + o]);
     const std::optional<py::array> l = pa::typed<double>(bound[8 + o]);
     const std::optional<py::array> m = pa::typed<double>(bound[9 + o]);
     if (!uvw || !frequency || !frequency_map || !time_map || !pol_map || !weight || !l || !m)
@@ -265,20 +268,15 @@ std::pair<std::optional<Accepted>, Reason> accept(Entry entry, const py::tuple& 
     if (!element) return args_declined;
 
     // The checks of the values, which are read through aligned arrays.
-    std::array<py::array, 8> inputs = {*uvw,     *frequency, *frequency_map, *time_map,
-                                       *pol_map, *weight,    *l,             *m};
-    std::optional<py::array> vis_in;
-    if (vis) {
-        vis_in = pa::aligned(*vis);
-        if (!vis_in) return args_declined;
-    }
+    std::array<py::array, 7> inputs = {*uvw,     *frequency, *frequency_map, *time_map,
+                                       *pol_map, *l,         *m};
     for (py::array& input : inputs) {
         std::optional<py::array> copy = pa::aligned(input);
         if (!copy) return args_declined;
         input = std::move(*copy);
     }
-    const auto& [uvw_in, frequency_in, frequency_map_in, time_map_in, pol_map_in, weight_in, l_in,
-                 m_in] = inputs;
+    const auto& [uvw_in, frequency_in, frequency_map_in, time_map_in, pol_map_in, l_in, m_in] =
+        inputs;
     if (!pa::valid_map(frequency_map_in, n_vis_chan, m_chan) ||
         !pa::valid_map(time_map_in, n_time, m_time) || !pa::valid_map(pol_map_in, n_pol, m_pol) ||
         !pa::valid_direction_cosines(l_in, m_in, n_l, n_m))
@@ -296,17 +294,19 @@ std::pair<std::optional<Accepted>, Reason> accept(Entry entry, const py::tuple& 
         }
     }
 
+    const std::array<py::ssize_t, 4> samples{n_time, n_baseline, n_vis_chan, n_pol};
     const Call call{entry,
                     *element,
                     image.mutable_data(),
                     normalization.mutable_data(),
-                    vis_in ? static_cast<const double*>(vis_in->data()) : nullptr,
+                    vis ? astroviper::complex_samples(*vis, samples, "vis_data")
+                        : astroviper::ComplexSamples{},
                     static_cast<const double*>(uvw_in.data()),
                     static_cast<const double*>(frequency_in.data()),
                     static_cast<const i64*>(frequency_map_in.data()),
                     static_cast<const i64*>(time_map_in.data()),
                     static_cast<const i64*>(pol_map_in.data()),
-                    static_cast<const double*>(weight_in.data()),
+                    astroviper::real_samples(*weight, samples, "weight"),
                     static_cast<const double*>(l_in.data()),
                     static_cast<const double*>(m_in.data()),
                     m_time,
@@ -319,7 +319,7 @@ std::pair<std::optional<Accepted>, Reason> accept(Entry entry, const py::tuple& 
                     n_vis_chan,
                     n_pol,
                     threads};
-    return {Accepted{call, std::move(vis_in), std::move(inputs)}, Reason::none};
+    return {Accepted{call, std::move(inputs)}, Reason::none};
 }
 
 py::str image_entry(Entry entry, const py::args& args, const std::string& isa,

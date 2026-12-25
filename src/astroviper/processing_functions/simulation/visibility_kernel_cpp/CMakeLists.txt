@@ -11,7 +11,11 @@ endif()
 
 include(AstroviperPybind)
 
+# The Jones matrices come from the beam models of antenna_beams.
+set(_av_beam_model "${CMAKE_CURRENT_SOURCE_DIR}/../../antenna_beams/beam_model_cpp")
 astroviper_add_pybind_module(
     NAME _visibility_kernel_ext
     SOURCES src/visibility_kernel.cpp python/bindings.cpp
+            "${_av_beam_model}/src/beam_model.cpp"
+    INCLUDE_DIRS include "${_av_beam_model}/include"
 )

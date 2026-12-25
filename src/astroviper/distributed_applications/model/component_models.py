@@ -8,8 +8,12 @@ import dask.array as da
 import numpy as np
 import xarray as xr
 
-from astroviper.utils._gaussian_math import normalize_angle as _normalize_theta
-from astroviper.utils._gaussian_math import sigma_from_fwhm as _sigma_from_fwhm
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    normalize_angle as _normalize_theta,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    sigma_from_fwhm as _sigma_from_fwhm,
+)
 
 ArrayLike2D = np.ndarray | da.Array
 OutputKind = Literal["match", "xarray", "numpy", "dask"]
@@ -176,7 +180,7 @@ def _nearest_indices_1d(
         within the closed coordinate range [min(coord_vals), max(coord_vals)].
         If ``return_valid_mask=True``, a boolean mask is returned so callers can
         skip OOR targets. If the mask is not requested, indices are still
-        returned (clipped) to avoid breaking legacy callers.
+        returned, clipped to the axis.
       - ``"ignore_sloppy"``. Half-pixel tolerant ignore. A target is treated as
         valid if it lies within an expanded range that extends the lower edge by
         half the first pixel spacing and the upper edge by half the last pixel
@@ -234,28 +238,20 @@ def _nearest_indices_1d(
         if not (diffs > 0).all():
             raise ValueError("coord_vals must be strictly monotonic")
 
-    val_min = vals[0]
-    val_max = vals[-1]
-
-    if out_of_range == "error":
-        below = targets_arr < val_min
-        above = targets_arr > val_max
-        if np.any(below | above):
-            raise ValueError("One or more targets lie outside the coordinate range.")
-
-    if out_of_range in ("ignore", "clip", "ignore_sloppy"):
-        if out_of_range == "ignore":
-            valid = (targets_arr >= val_min) & (targets_arr <= val_max)
-        elif out_of_range == "ignore_sloppy" and vals.size >= 2:
-            lower_half = 0.5 * abs(vals[1] - vals[0])
-            upper_half = 0.5 * abs(vals[-1] - vals[-2])
-            valid = (targets_arr >= val_min - lower_half) & (
-                targets_arr <= val_max + upper_half
-            )
-        elif out_of_range == "ignore_sloppy" and vals.size == 1:
-            valid = np.isclose(targets_arr, val_min)
+    in_range = (targets_arr >= vals[0]) & (targets_arr <= vals[-1])
+    if out_of_range == "ignore":
+        valid = in_range
+    elif out_of_range == "ignore_sloppy":
+        if vals.size >= 2:
+            lower = vals[0] - 0.5 * abs(vals[1] - vals[0])
+            upper = vals[-1] + 0.5 * abs(vals[-1] - vals[-2])
+            valid = (targets_arr >= lower) & (targets_arr <= upper)
         else:
-            valid = np.ones_like(targets_arr, dtype=bool)
+            valid = np.isclose(targets_arr, vals[0])
+    elif out_of_range in ("clip", "error"):
+        if out_of_range == "error" and not in_range.all():
+            raise ValueError("One or more targets lie outside the coordinate range.")
+        valid = np.ones_like(in_range)
     else:
         raise ValueError(
             "out_of_range must be one of {'ignore', 'ignore_sloppy', 'clip', 'error'}"
@@ -274,19 +270,10 @@ def _nearest_indices_1d(
     if not ascending:
         out = (vals.size - 1) - out
 
-    out = out.astype(np.int64, copy=False)
-
-    if out_of_range == "clip":
-        if return_valid_mask:
-            return out.reshape(targets.shape), np.ones_like(valid, dtype=bool).reshape(
-                targets.shape
-            )
-        return out.reshape(targets.shape)
-
-    if out_of_range in ("ignore", "ignore_sloppy"):
-        if return_valid_mask:
-            return out.reshape(targets.shape), valid.reshape(targets.shape)
-        return out.reshape(targets.shape)
+    out = out.astype(np.int64, copy=False).reshape(np.shape(targets))
+    if return_valid_mask:
+        return out, valid.reshape(np.shape(targets))
+    return out
 
 
 def _infer_handedness(
@@ -358,53 +345,6 @@ def _validate_ab_theta_center(
             raise ValueError(f"{name} must be positive.")
 
 
-def _copy_meta(src: xr.DataArray, dest: xr.DataArray) -> xr.DataArray:
-    """
-    Copy name and attributes from one DataArray to another.
-
-    Parameters
-    ----------
-    src :
-        Source DataArray to copy metadata from.
-    dest :
-        Destination DataArray to copy metadata to.
-
-    Returns
-    -------
-    xarray.DataArray
-        The destination DataArray with updated metadata.
-    """
-    dest = dest.assign_attrs(src.attrs)
-    dest.name = getattr(src, "name", None)
-    return dest
-
-
-def _apply_source_array(
-    xda_in: xr.DataArray, source_array: xr.DataArray, *, add: bool
-) -> xr.DataArray:
-    """
-    Apply a generated source array to an input DataArray.
-
-    Parameters
-    ----------
-    xda_in :
-        The existing DataArray to be modified.
-    source_array :
-        The generated values to insert/add. Must be same shape as xda_in.
-    add :
-        If True, add source_array to xda_in where non-zero.
-        If False, replace values in xda_in where source_array is non-zero.
-
-    Returns
-    -------
-    xarray.DataArray
-        Modified DataArray with source array applied.
-    """
-    if add:
-        return xda_in + source_array
-    return xda_in.where(source_array == 0, other=source_array)
-
-
 def _finalize_output(
     xda_out: xr.DataArray,
     input_obj: xr.DataArray | ArrayLike2D,
@@ -450,6 +390,94 @@ def _finalize_output(
         return da.from_array(np.asarray(data), chunks="auto")
 
     raise ValueError("output must be one of {'match', 'xarray', 'numpy', 'dask'}")
+
+
+def _apply_source(
+    xda_in: xr.DataArray,
+    source: xr.DataArray,
+    input_obj: xr.DataArray | ArrayLike2D,
+    *,
+    add: bool,
+    output: OutputKind,
+) -> ReturnType:
+    """
+    Put a source on the input grid and convert the result to the output kind.
+
+    Parameters
+    ----------
+    xda_in :
+        The input as a DataArray. The result has its name and attributes.
+    source :
+        Values of the source along the x and y dims of ``xda_in``.
+    input_obj :
+        The object that the caller of the generator gave.
+    add :
+        If True, add ``source`` to ``xda_in``.
+        If False, replace the values of ``xda_in`` where ``source`` is non-zero.
+    output :
+        Output kind (see :func:`_finalize_output`).
+
+    Returns
+    -------
+    xarray.DataArray | numpy.ndarray | dask.array.Array
+        The field with the source applied.
+    """
+    if add:
+        xda_out = xda_in + source
+    else:
+        xda_out = xda_in.where(source == 0, other=source)
+    xda_out = xda_out.assign_attrs(xda_in.attrs)
+    xda_out.name = xda_in.name
+    return _finalize_output(xda_out, input_obj, output=output)
+
+
+def _elliptical_radius_squared(
+    data: xr.DataArray | ArrayLike2D,
+    a: float,
+    b: float,
+    theta: float,
+    x0: float,
+    y0: float,
+    *,
+    x_coord: str,
+    y_coord: str,
+    coords: Mapping[str, np.ndarray] | None,
+    dims: tuple[str, str] | None,
+    angle: Literal["auto", "pa", "math"],
+    degrees: bool,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """
+    Check the parameters of an elliptical source and evaluate its radius on the grid.
+
+    Parameters
+    ----------
+    a, b
+        Lengths along the principal axes at which the elliptical radius is 1.
+
+    The other parameters are those of :func:`make_disk`.
+
+    Returns
+    -------
+    (xda_in, radius_squared)
+        ``data`` as a DataArray, and the square of the elliptical radius along its x
+        and y dims.
+    """
+    _validate_ab_theta_center(a, b, theta, x0, y0)
+    xda_in = _coerce_to_xda(
+        data, x_coord=x_coord, y_coord=y_coord, coords=coords, dims=dims
+    )
+    if angle == "auto":
+        handedness = _infer_handedness(xda_in[x_coord].data, xda_in[y_coord].data)
+        angle = "pa" if handedness == "left" else "math"
+    xp, yp = _rotated_coords(
+        xda_in,
+        x_coord=x_coord,
+        y_coord=y_coord,
+        x0=x0,
+        y0=y0,
+        theta=_normalize_theta(np.deg2rad(theta) if degrees else theta, angle=angle),
+    )
+    return xda_in, (xp / a) ** 2 + (yp / b) ** 2
 
 
 def make_disk(
@@ -564,30 +592,22 @@ def make_disk(
     >>> base = xr.DataArray(np.zeros((x.size, y.size)), coords={"x": x, "y": y}, dims=("x", "y"))
     >>> out = make_disk(base, a=3.0, b=1.5, theta=np.deg2rad(30), x0=0.0, y0=0.0, height=2.0)
     """
-    _validate_ab_theta_center(a, b, theta, x0, y0)
-
-    xda_in = _coerce_to_xda(
-        data, x_coord=x_coord, y_coord=y_coord, coords=coords, dims=dims
+    xda_in, radius_squared = _elliptical_radius_squared(
+        data,
+        a,
+        b,
+        theta,
+        x0,
+        y0,
+        x_coord=x_coord,
+        y_coord=y_coord,
+        coords=coords,
+        dims=dims,
+        angle=angle,
+        degrees=degrees,
     )
-    x_vals = np.asarray(xda_in[x_coord].data)
-    y_vals = np.asarray(xda_in[y_coord].data)
-
-    if angle == "auto":
-        handed = _infer_handedness(x_vals, y_vals)
-        angle_mode: Literal["pa", "math"] = "pa" if handed == "left" else "math"
-    else:
-        angle_mode = angle
-
-    theta_eff = _normalize_theta(theta, angle=angle_mode, degrees=degrees)
-
-    xp, yp = _rotated_coords(
-        xda_in, x_coord=x_coord, y_coord=y_coord, x0=x0, y0=y0, theta=theta_eff
-    )
-    mask = (xp / a) ** 2 + (yp / b) ** 2 <= 1.0
-    source_array = xr.where(mask, height, 0)
-    xda_out = _apply_source_array(xda_in, source_array, add=add)
-    xda_out = _copy_meta(xda_in, xda_out)
-    return _finalize_output(xda_out, data, output=output)
+    source = xr.where(radius_squared <= 1.0, height, 0)
+    return _apply_source(xda_in, source, data, add=add, output=output)
 
 
 def make_gauss2d(
@@ -707,33 +727,22 @@ def make_gauss2d(
     >>> base = xr.DataArray(np.zeros((x.size, y.size)), coords={"x": x, "y": y}, dims=("x", "y"))
     >>> g = make_gauss2d(base, a=2.355, b=4.71, theta=np.deg2rad(30), x0=0.0, y0=0.0, peak=10.0)
     """
-    _validate_ab_theta_center(a, b, theta, x0, y0)
-
-    xda_in = _coerce_to_xda(
-        data, x_coord=x_coord, y_coord=y_coord, coords=coords, dims=dims
+    xda_in, radius_squared = _elliptical_radius_squared(
+        data,
+        _sigma_from_fwhm(a),
+        _sigma_from_fwhm(b),
+        theta,
+        x0,
+        y0,
+        x_coord=x_coord,
+        y_coord=y_coord,
+        coords=coords,
+        dims=dims,
+        angle=angle,
+        degrees=degrees,
     )
-    x_vals = np.asarray(xda_in[x_coord].data)
-    y_vals = np.asarray(xda_in[y_coord].data)
-
-    if angle == "auto":
-        handed = _infer_handedness(x_vals, y_vals)
-        angle_mode: Literal["pa", "math"] = "pa" if handed == "left" else "math"
-    else:
-        angle_mode = angle
-
-    theta_eff = _normalize_theta(theta, angle=angle_mode, degrees=degrees)
-
-    xp, yp = _rotated_coords(
-        xda_in, x_coord=x_coord, y_coord=y_coord, x0=x0, y0=y0, theta=theta_eff
-    )
-
-    sigma_x = _sigma_from_fwhm(a)
-    sigma_y = _sigma_from_fwhm(b)
-
-    source_array = peak * np.exp(-0.5 * ((xp / sigma_x) ** 2 + (yp / sigma_y) ** 2))
-    xda_out = _apply_source_array(xda_in, source_array, add=add)
-    xda_out = _copy_meta(xda_in, xda_out)
-    return _finalize_output(xda_out, data, output=output)
+    source = peak * np.exp(-0.5 * radius_squared)
+    return _apply_source(xda_in, source, data, add=add, output=output)
 
 
 def make_pt_sources(
@@ -881,39 +890,29 @@ def make_pt_sources(
         data, x_coord=x_coord, y_coord=y_coord, coords=coords, dims=dims
     )
 
-    x_vals = np.asarray(xda_in[x_coord].data)
-    y_vals = np.asarray(xda_in[y_coord].data)
-
     # Request validity masks so we can truly ignore OOR targets when desired.
     xi, valid_x = _nearest_indices_1d(
-        x_vals, xs_arr, out_of_range=out_of_range, return_valid_mask=True
+        xda_in[x_coord].data,
+        xs_arr,
+        out_of_range=out_of_range,
+        return_valid_mask=True,
     )
     yi, valid_y = _nearest_indices_1d(
-        y_vals, ys_arr, out_of_range=out_of_range, return_valid_mask=True
+        xda_in[y_coord].data,
+        ys_arr,
+        out_of_range=out_of_range,
+        return_valid_mask=True,
     )
 
     # Combine masks.
-    # For "clip", both valid_x and valid_y will be True everywhere.
+    # For "clip" and "error", both valid_x and valid_y are True everywhere.
     # For "ignore" and "ignore_sloppy", only sources within policy range are kept.
     valid = valid_x & valid_y
 
-    data_dtype = getattr(xda_in.data, "dtype", xda_in.dtype)
-
-    # Short-circuit if nothing to add.
-    if not np.any(valid):
-        out_dtype = np.result_type(
-            data_dtype, amps.dtype if hasattr(amps, "dtype") else amps
-        )
-        source_array = xr.zeros_like(xda_in, dtype=out_dtype)
-        xda_out = _apply_source_array(xda_in, source_array, add=add)
-        xda_out = _copy_meta(xda_in, xda_out)
-        return _finalize_output(xda_out, data, output=output)
-
-    xi = np.asarray(xi)[valid]
-    yi = np.asarray(yi)[valid]
+    xi = xi[valid]
+    yi = yi[valid]
     amps_kept = amps[valid]
-
-    out_dtype = np.result_type(data_dtype, amps_kept)
+    out_dtype = np.result_type(xda_in.dtype, amps_kept)
 
     # Public convention in this module is (x, y), so axis 0 follows x.
     width = xda_in.sizes[x_coord]
@@ -951,6 +950,4 @@ def make_pt_sources(
         dims=(x_coord, y_coord),
     )
 
-    xda_out = _apply_source_array(xda_in, source_array, add=add)
-    xda_out = _copy_meta(xda_in, xda_out)
-    return _finalize_output(xda_out, data, output=output)
+    return _apply_source(xda_in, source_array, data, add=add, output=output)

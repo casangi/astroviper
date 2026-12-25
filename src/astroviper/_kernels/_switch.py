@@ -55,40 +55,40 @@ _PYTHON_REFERENCE = ("fft",)
 #: each implementation lands; availability is checked at the first call.
 _REGISTRY = {
     "dft": {
-        "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
-        "._direct_fourier_transform_ext",
+        "ref": f"{_IMAGING}.gridders.direct_fourier_transform"
+        ".direct_fourier_transform_cpp._direct_fourier_transform_ext",
         "fast": "astroviper._kernels.fast.dft",
         "gpu": "astroviper._kernels.gpu.dft",
     },
     "hogbom": {
-        "ref": f"{_IMAGING}.deconvolvers.hogbom._hogbom_ext",
+        "ref": f"{_IMAGING}.model_update.deconvolvers.hogbom._hogbom_ext",
         "fast": "astroviper._kernels.fast.hogbom",
         "gpu": "astroviper._kernels.gpu.hogbom",
     },
     "asp": {
-        "ref": f"{_IMAGING}.deconvolvers.aspclean._aspclean_ext",
+        "ref": f"{_IMAGING}.model_update.deconvolvers.aspclean._aspclean_ext",
         "fast": "astroviper._kernels.fast.aspclean",
         "gpu": "astroviper._kernels.gpu.aspclean",
     },
     "fft": {
-        "ref": f"{_IMAGING}.fft_normalize_anti_alias_gridder",
+        "ref": f"{_IMAGING}.normalization.fourier_transform",
         "gpu": "astroviper._kernels.gpu.fft",
     },
     "grid": {
-        "ref": f"{_IMAGING}.gridders.anti_alias_grid_cpp._anti_alias_grid_ext",
+        "ref": f"{_IMAGING}.gridders.anti_alias.anti_alias_grid_cpp._anti_alias_grid_ext",
         "fast": "astroviper._kernels.fast.grid",
         "gpu": "astroviper._kernels.gpu.grid",
         "ref1": "astroviper._kernels.fast.grid_ref1",
     },
     "weights": {
-        "ref": f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp"
+        "ref": f"{_IMAGING}.imaging_setup.imaging_weighting.grid_imaging_weights_cpp"
         "._grid_imaging_weights_ext",
         "fast": "astroviper._kernels.fast.weights",
         "gpu": "astroviper._kernels.gpu.weights",
     },
     "dft_image": {
-        "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
-        "._direct_fourier_transform_ext",
+        "ref": f"{_IMAGING}.gridders.direct_fourier_transform"
+        ".direct_fourier_transform_cpp._direct_fourier_transform_ext",
         "fast": "astroviper._kernels.fast.dft_image",
         "gpu": "astroviper._kernels.gpu.dft_image",
     },

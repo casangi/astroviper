@@ -9,6 +9,9 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging import config_check
+from astroviper.processing_functions.imaging.imager_cube_single_field import (
+    ImagerCubeSingleField,
+)
 
 
 @pytest.mark.parametrize("kind", ["cube", "continuum"])
@@ -42,20 +45,14 @@ def test_public_driver_rejects_numerics_before_opening_or_writing(
     assert not output.exists()
 
 
-@pytest.mark.parametrize("layer", ["node_tasks", "processing_functions"])
 @pytest.mark.parametrize("kind", ["cube", "continuum"])
-def test_direct_residual_entries_validate_before_reading_data(layer, kind):
-    if kind == "cube" and layer == "processing_functions":
-        path = "astroviper.processing_functions.imaging.residual_update"
-        name = "residual_update_cube_single_field"
+def test_direct_residual_entries_validate_before_reading_data(kind):
+    if kind == "cube":
+        function = ImagerCubeSingleField.residual_update
     else:
-        path = f"astroviper.{layer}.imaging.image_{kind}_single_field"
-        name = (
-            f"image_{kind}_single_field"
-            if kind == "cube"
-            else "residual_update_continuum_single_field"
-        )
-    function = getattr(importlib.import_module(path), name)
+        function = importlib.import_module(
+            "astroviper.processing_functions.imaging.residual_update_continuum_single_field"
+        ).residual_update_continuum_single_field
     # Supply inert values for required data arguments: validation must run first.
     arguments = {
         n: None
@@ -68,6 +65,28 @@ def test_direct_residual_entries_validate_before_reading_data(layer, kind):
     if "cycle_control_params" in arguments:
         arguments["cycle_control_params"] = {}
     with pytest.raises(ValueError, match="frequency_coords"):
+        function(**arguments)
+
+
+@pytest.mark.parametrize("kind", ["cube", "continuum"])
+def test_node_tasks_check_their_workflow_settings_before_reading_data(kind):
+    """A node task checks its workflow and I/O settings before it reads data;
+    its imaging settings are checked by the entry it hands input_checked."""
+    function = getattr(
+        importlib.import_module(
+            f"astroviper.node_tasks.imaging.image_{kind}_single_field"
+        ),
+        f"image_{kind}_single_field"
+        if kind == "cube"
+        else "residual_update_continuum_single_field",
+    )
+    arguments = {
+        n: None
+        for n, p in inspect.signature(function).parameters.items()
+        if p.default is inspect.Parameter.empty
+    }
+    arguments["io_engine"] = "bogus"
+    with pytest.raises(ValueError, match="io_engine"):
         function(**arguments)
 
 
@@ -88,7 +107,7 @@ def test_continuum_gridder_checks_explicit_overrides_before_reading_data(
     options, message
 ):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum"
+        "astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image"
     )
     with pytest.raises((TypeError, ValueError), match=message):
         module.make_undeconvolved_image_continuum_single_field(
@@ -105,7 +124,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
     monkeypatch, checked
 ):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum"
+        "astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image"
     )
     check = Mock(wraps=config_check.check_residual_update)
     monkeypatch.setattr(config_check, "check_residual_update", check)
@@ -117,7 +136,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
     with pytest.raises(RuntimeReached):
         module.make_undeconvolved_image_continuum_single_field(
             {"child": child},
-            None,
+            xr.Dataset(attrs={"data_groups": {}}),
             {"n_taylor_terms": 1, "reference_frequency": 1e9},
             None,
             input_checked=checked,
@@ -129,7 +148,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
 @pytest.mark.parametrize("basis", ["invalid", "LINEAR"])
 def test_continuum_model_preparation_rejects_basis_before_reading_model(basis):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.residual_update.prepare_continuum_model"
     )
     with pytest.raises(ValueError, match="instrument_polarization_basis"):
         module.prepare_model_uv_continuum_single_field(
@@ -141,10 +160,10 @@ def test_continuum_model_preparation_rejects_basis_before_reading_model(basis):
 
 def test_continuum_accumulation_rejects_mode_before_reading_products():
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
-    with pytest.raises(ValueError, match="continuum_mode"):
-        module.accumulate_continuum_model(None, None, continuum_mode="invalid")
+    with pytest.raises(ValueError, match="imager must be one of"):
+        module._prepare_post_update_continuum_model_state(None, {"imager": "invalid"})
 
 
 @pytest.mark.parametrize(
@@ -178,7 +197,7 @@ def test_continuum_nodes_reject_acceleration_before_reading_data(
 @pytest.mark.parametrize("checked", [False, True])
 def test_processing_function_skips_only_config_checks(monkeypatch, checked):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.model_update"
+        "astroviper.processing_functions.imaging.model_update.model_update"
     )
     check = Mock(wraps=config_check.check_model_update)
     monkeypatch.setattr(config_check, "check_model_update", check)
@@ -211,10 +230,11 @@ def test_append_passes_checked_flag_to_model_update_node(monkeypatch, checked):
     monkeypatch.setattr(
         module,
         "_prepare_continuum_image",
-        lambda data, params, **kwargs: (data, xr.Dataset(), None),
+        lambda data, params, **kwargs: (xr.Dataset(), None),
     )
     params = {
         "input_checked": checked,
+        "imager": "continuum_single_field",
         "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
         "deconvolver": "hogbom",
         "cycle_control_params": {},
@@ -237,12 +257,12 @@ def test_model_update_node_checks_once_then_calls_checked_processing(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs"
     )
     check = Mock(wraps=config_check.check_model_update)
     monkeypatch.setattr(config_check, "check_model_update", check)
     native = Mock(side_effect=RuntimeReached)
-    monkeypatch.setattr(processing, "_model_update_native_mtmfs", native)
+    monkeypatch.setattr(processing, "model_update_native_mtmfs", native)
     params = {
         "input_checked": checked,
         "deconvolver": "mtmfs",
@@ -267,13 +287,13 @@ def test_model_update_node_checks_once_then_calls_checked_processing(
 
 def test_checked_processing_call_still_rejects_missing_runtime_products():
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.model_update.model_update"
     )
     image = xr.Dataset(
         {"MAX_SIDELOBE_POINT_SPREAD_FUNCTION": (("time", "polarization"), [[0.1]])},
         attrs={"data_groups": {"residual": {}}},
     )
     with pytest.raises(KeyError, match="SKY_RESIDUAL"):
-        processing.model_update_mtmfs_single_field(
+        processing.model_update_continuum_single_field(
             image, "hogbom", {}, input_checked=True
         )

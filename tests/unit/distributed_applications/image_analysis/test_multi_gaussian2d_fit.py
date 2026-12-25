@@ -1,5 +1,5 @@
 """
-Unified pytest module for astroviper.fitting.multi_gaussian2d_fit
+Unified pytest module for astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit
 
 Covers:
 - NumPy-backed success paths, vectorization, flags, world coords
@@ -10,7 +10,7 @@ Covers:
 Run:
     pytest -q
     # optional coverage:
-    # pytest -q --cov=astroviper.fitting.multi_gaussian2d_fit --cov-report=term-missing
+    # pytest -q --cov=astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit --cov-report=term-missing
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import unittest
 import dask.array as da  # type: ignore
 import numpy as np
 import pytest
+import scipy.optimize
 import xarray as xr
 
 # Use headless matplotlib, silence plt.show()
@@ -39,6 +40,8 @@ from astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit imp
     fit_multi_gaussian2d,
     plot_components,
 )
+from astroviper.processing_functions.image_analysis.gaussian_math import FWHM2SIG
+from tests.utils.traced_memory import traced_memory
 
 # ------------------------- fixtures / helpers -------------------------
 
@@ -107,7 +110,7 @@ def _scene(
 
 
 class TestSuccess:
-    @pytest.mark.parametrize("noise", [0.02, 0.05])
+    @pytest.mark.parametrize("noise", [0.01, 0.02, 0.03, 0.05])
     def test_two_components_with_world_coords(self, noise: float) -> None:
         """Verify that a two-component world-coordinate fit recovers both sources across the parametrized noise levels."""
         ny, nx = 96, 112
@@ -116,8 +119,14 @@ class TestSuccess:
             dict(amp=0.7, x0=85.0, y0=28.0, sigma_x=5.0, sigma_y=2.5, theta=0.4),
         ]
         da2 = _scene(ny, nx, comps, offset=0.1, noise=noise, seed=123, coords=True)
+        # The guesses of a world fit are in the units of the axes.
+        x, y = da2["x"].values, da2["y"].values
+        x_step, y_step = x[1] - x[0], y[1] - y[0]
         init = np.array(
-            [[1.0, 39.5, 60.5, 3.0, 3.0, 0.0], [0.7, 84.5, 28.5, 5.0, 2.5, 0.4]], float
+            [
+                [1.0, x[39], y[61], 7.0 * x_step, 7.0 * y_step, 0.0],
+                [0.7, x[84], y[29], 11.0 * x_step, 6.0 * y_step, 0.4],
+            ]
         )
         ds = fit_multi_gaussian2d(
             da2,
@@ -526,7 +535,7 @@ class TestBoundsDimsAPI:
     # TODO these tests need to be rewritten to use public API
     def test_bounds_merge_tuple_all_and_unknown_key_ignored(self) -> None:
         """Verify that shared tuple bounds apply to every component and that unknown bound keys are ignored."""
-        lb0, ub0 = mg._default_bounds_multi((20, 30), 2)
+        lb0, ub0 = mg._default_bounds_multi(np.arange(30.0), np.arange(20.0), 2)
         user = {"foo": (1.0, 2.0), "amplitude": (0.0, 5.0)}  # 'foo' ignored
         lb, ub = mg._merge_bounds_multi(lb0, ub0, user, 2)
         assert lb[1] == 0.0 and ub[1] == 5.0  # comp0 amp
@@ -534,7 +543,7 @@ class TestBoundsDimsAPI:
 
     def test_bounds_merge_per_component_length_error(self) -> None:
         """Verify that per-component bounds must provide one interval per fitted component."""
-        lb0, ub0 = mg._default_bounds_multi((20, 30), 2)
+        lb0, ub0 = mg._default_bounds_multi(np.arange(30.0), np.arange(20.0), 2)
         with pytest.raises(ValueError):
             mg._merge_bounds_multi(lb0, ub0, {"amplitude": [(0, 1)]}, 2)
 
@@ -552,17 +561,17 @@ class TestBoundsDimsAPI:
         z = np.zeros((16, 17), float)
         # array (n,6)
         arr = np.array([[1.0, 5.0, 6.0, 2.0, 2.0, 0.0]], float)
-        p1 = mg._normalize_initial_guesses(z, 1, arr, None, None)
+        p1 = mg._normalize_initial_guesses(z, 1, arr)
         assert p1.shape == (7,)
         flat_arr = [1.0, 5.0, 6.0, 2.0, 2.0, 0.0]
-        p1_flat = mg._normalize_initial_guesses(z, 1, flat_arr, None, None)
+        p1_flat = mg._normalize_initial_guesses(z, 1, flat_arr)
         np.testing.assert_allclose(p1_flat, p1)
         # dict with ndarray
         dct = {
             "offset": 0.2,
             "components": np.array([[1.0, 5.0, 6.0, 2.0, 2.0, 0.0]], float),
         }
-        p2 = mg._normalize_initial_guesses(z, 1, dct, None, None)
+        p2 = mg._normalize_initial_guesses(z, 1, dct)
         assert p2[0] == pytest.approx(0.2)
         # dict with list of dicts
         dct_list = {
@@ -577,16 +586,92 @@ class TestBoundsDimsAPI:
                 }
             ]
         }
-        p3 = mg._normalize_initial_guesses(z, 1, dct_list, None, None)
+        p3 = mg._normalize_initial_guesses(z, 1, dct_list)
         assert p3.shape == (7,)
         # wrong shape -> error
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(
-                z, 2, np.array([[1, 2, 3, 4, 5, 6]]), None, None
-            )
+            mg._normalize_initial_guesses(z, 2, np.array([[1, 2, 3, 4, 5, 6]]))
         # dict missing 'components' -> error
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, 1, {"offset": 0.0}, None, None)
+            mg._normalize_initial_guesses(z, 1, {"offset": 0.0})
+
+    @pytest.mark.parametrize("angle", ["math", "pa"])
+    @pytest.mark.parametrize(
+        "form",
+        [
+            lambda row, names: np.array([row]),
+            lambda row, names: [row],
+            lambda row, names: row,
+            lambda row, names: dict(zip(names, row, strict=True)),
+            lambda row, names: [dict(zip(names, row, strict=True))],
+            lambda row, names: {"offset": 0.3, "components": np.array([row])},
+            lambda row, names: {"offset": 0.3, "components": [row]},
+            lambda row, names: {"offset": 0.3, "components": row},
+            lambda row, names: {
+                "offset": 0.3,
+                "components": [dict(zip(names, row, strict=True))],
+            },
+        ],
+        ids=[
+            "array",
+            "list of rows",
+            "row",
+            "dict",
+            "list of dicts",
+            "offset and array",
+            "offset and list of rows",
+            "offset and row",
+            "offset and list of dicts",
+        ],
+    )
+    def test_each_form_of_guesses_gives_the_same_start(
+        self, monkeypatch: pytest.MonkeyPatch, form, angle: str
+    ) -> None:
+        """The optimizer starts from the given offset, widths and angle for each form."""
+        starts = []
+
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
+            starts.append(p0)
+            return p0, np.eye(p0.size)
+
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit)
+        plane = np.full((20, 20), 0.1)
+        for widths, names, initial_is_fwhm in (
+            ([5.0, 4.0], ("fwhm_major", "fwhm_minor"), True),
+            ([5.0 * FWHM2SIG, 4.0 * FWHM2SIG], ("sigma_x", "sigma_y"), False),
+        ):
+            guesses = form(
+                [0.8, 6.0, 7.0, *widths, 0.2], ("amp", "x0", "y0", *names, "theta")
+            )
+            fit_multi_gaussian2d(
+                plane,
+                n_components=1,
+                initial_guesses=guesses,
+                initial_is_fwhm=initial_is_fwhm,
+                angle=angle,
+                unlabeled_axis_order="yx",
+            )
+        has_offset = isinstance(guesses, dict) and "offset" in guesses
+        expected = [
+            0.3 if has_offset else 0.1,  # without an offset: the median
+            0.8,
+            6.0,
+            7.0,
+            5.0 * FWHM2SIG,
+            4.0 * FWHM2SIG,
+            0.2 if angle == "math" else np.pi / 2 - 0.2,
+        ]
+        assert len(starts) == 2
+        for start in starts:
+            np.testing.assert_allclose(start, expected, rtol=1e-12)
+
+    def test_missing_theta_starts_along_x(self) -> None:
+        """A component dictionary without an angle starts at zero in each convention."""
+        guess = {"amplitude": 1.0, "x0": 2.0, "y0": 3.0, "sx": 2.0, "sy": 1.0}
+        for theta_is_pa in (False, True):
+            offset, table = mg._parse_initial_guesses(guess, 1, theta_is_pa=theta_is_pa)
+            assert offset is None
+            np.testing.assert_array_equal(table, [[1.0, 2.0, 3.0, 2.0, 1.0, 0.0]])
 
 
 # ------------------------- optimizer / masking failure paths -------------------------
@@ -619,7 +704,7 @@ class TestOptimizerFailures:
         def boom(*args, **kwargs):
             raise RuntimeError("nope")
 
-        monkeypatch.setattr(mg, "curve_fit", boom, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", boom, raising=True)
         with pytest.raises(Exception) as excinfo:
             fit_multi_gaussian2d(
                 da2,
@@ -643,10 +728,10 @@ class TestOptimizerFailures:
             [0.1, 1.0, 10.0, 12.0, 2.0, 2.0, 0.0, 0.7, 20.0, 8.0, 3.0, 1.5, 0.1], float
         )
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             return popt, None
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         ds = fit_multi_gaussian2d(
             da2,
             n_components=n,
@@ -678,10 +763,10 @@ class TestOptimizerFailures:
         popt = np.linspace(0.1, 0.1 + 0.01 * (p_len - 1), p_len)
         pcov = np.eye(p_len, dtype=float)
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             return popt, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         ds = fit_multi_gaussian2d(
             da2,
             n_components=n,
@@ -711,14 +796,14 @@ class TestOptimizerFailures:
         ny, nx = 32, 32
         img = xr.DataArray(np.ones((ny, nx), float), dims=("y", "x"))
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             popt = np.asarray(p0, float).copy()
             # poison one parameter so np.all(np.isfinite(popt)) is False
             popt[2] = np.nan
             pcov = np.eye(popt.size, dtype=float)
             return popt, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         init = np.array([[0.8, 10.0, 12.0, 3.0, 2.0, 0.1]], float)
         ds = fit_multi_gaussian2d(
             img,
@@ -754,10 +839,10 @@ class TestOptimizerFailures:
         popt = np.linspace(0.1, 0.1 + 0.01 * (p_len - 1), p_len)
         bad_pcov = np.eye(p_len - 1, dtype=float)  # wrong shape
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             return popt, bad_pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         ds = fit_multi_gaussian2d(
             da,
             n_components=n,
@@ -819,7 +904,7 @@ class TestInitialGuessesTopLevelListOfDicts:
             }
         ]
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, 2, init, None, None)
+            mg._normalize_initial_guesses(z, 2, init)
 
     def test_top_level_list_of_dicts_happy_path_parses_and_packs(self) -> None:
         """Verify that top-level list-of-dicts guesses are parsed and packed into optimizer parameters correctly."""
@@ -842,7 +927,7 @@ class TestInitialGuessesTopLevelListOfDicts:
                 "sy": 3.0,
             },  # theta omitted → defaults to 0.0
         ]
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.0  # median-based offset for this path
         assert np.allclose(amp, [1.2, 0.8])
@@ -886,7 +971,7 @@ class TestInitialGuessesPublicAPIWrapping:
             pcov = np.eye(1 + 6 * n, dtype=float)
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_curve_fit, raising=True)
 
         ds = fit_multi_gaussian2d(
             da,
@@ -925,7 +1010,7 @@ class TestInitialGuessesPublicAPIWrapping:
             pcov = np.eye(1 + 6 * n, dtype=float)
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_curve_fit, raising=True)
 
         fit_multi_gaussian2d(
             da,
@@ -1406,6 +1491,198 @@ class TestPlotHelper:
         # width = 2 * (n_sigma * sigma_x), height = 2 * (n_sigma * sigma_y)
         assert np.isclose(e.get_width(), 2.0 * n_sigma * sigma_x)
         assert np.isclose(e.get_height(), 2.0 * n_sigma * sigma_y)
+
+
+class TestMajorAxisAngle:
+    """The fit finds the angle of the major axis from each start."""
+
+    @staticmethod
+    def _fit(theta: float, ratio: float, guess: float | None, angle: str) -> xr.Dataset:
+        x, y = np.meshgrid(np.arange(45.0), np.arange(41.0), indexing="ij")
+        along, across = _rot(x - 23.0, y - 19.0, theta)
+        plane = 0.5 ** (4.0 * ((along / 14.0) ** 2 + (across / (14.0 * ratio)) ** 2))
+        plane += np.random.default_rng(3).normal(0.0, 0.005, plane.shape)
+        guesses = None
+        if guess is not None:
+            guesses = np.array([[1.0, 23.5, 18.5, 13.0, 13.0 * ratio, guess]])
+        return fit_multi_gaussian2d(
+            plane,
+            1,
+            initial_guesses=guesses,
+            angle=angle,
+            unlabeled_axis_order="xy",
+        )
+
+    @pytest.mark.parametrize("ratio", [0.25, 0.8])
+    @pytest.mark.parametrize(
+        "start",
+        [
+            lambda theta: (None, "math"),
+            lambda theta: (theta, "math"),
+            lambda theta: (theta + 0.1, "math"),
+            lambda theta: (theta - 0.1, "math"),
+            lambda theta: (np.pi / 2 - theta, "pa"),
+            lambda theta: (3 * np.pi / 2 - theta, "pa"),
+        ],
+        ids=["no guess", "exact", "above", "below", "position angle", "opposite end"],
+    )
+    def test_fit_recovers_each_angle(self, start, ratio: float) -> None:
+        for theta in np.linspace(-np.pi / 2, np.pi / 2, 13):
+            fit = self._fit(theta, ratio, *start(theta))
+            error = fit["theta_pixel_math"].item() - theta
+            error = (error + np.pi / 2) % np.pi - np.pi / 2
+            assert abs(error) < 0.02, theta
+            assert fit["fwhm_major_pixel"].item() == pytest.approx(14.0, rel=0.01)
+            assert fit["fwhm_minor_pixel"].item() == pytest.approx(
+                14.0 * ratio, rel=0.01
+            )
+
+    def test_model_has_its_major_axis_at_theta(self) -> None:
+        """The second moments of a component give its angle from +x toward +y."""
+        x, y = np.meshgrid(np.arange(-40.0, 41.0), np.arange(-35.0, 36.0))
+        for theta in (-1.2, 0.5):
+            model = mg.gaussian_2d(x, y, 2.0, 0.0, 0.0, 6.0, 3.0, theta)
+            xx, xy, yy = ((model * a * b).sum() for a, b in ((x, x), (x, y), (y, y)))
+            assert 0.5 * np.arctan2(2 * xy, xx - yy) == pytest.approx(theta, abs=1e-6)
+
+
+class TestAxisUnits:
+    """The unit and the zero point of the axes do not change the fit."""
+
+    ARCSEC = np.pi / 648000
+    AMPLITUDE, X0, Y0, FWHM_MAJOR, FWHM_MINOR, THETA = 1.0, 41.3, 28.6, 16.0, 7.0, 0.5
+    OFFSET, NOISE = 0.05, 0.01
+
+    @pytest.fixture(scope="class")
+    def plane(self) -> np.ndarray:
+        """A Gaussian with noise in (x, y) order; the parameters are in pixels."""
+        x, y = np.meshgrid(np.arange(75.0), np.arange(61.0), indexing="ij")
+        along, across = _rot(x - self.X0, y - self.Y0, self.THETA)
+        radius_squared = (along / self.FWHM_MAJOR) ** 2 + (
+            across / self.FWHM_MINOR
+        ) ** 2
+        noise = np.random.default_rng(5).normal(0.0, self.NOISE, x.shape)
+        return self.OFFSET + self.AMPLITUDE * 0.5 ** (4.0 * radius_squared) + noise
+
+    @staticmethod
+    def _image(plane: np.ndarray, x: np.ndarray, y: np.ndarray) -> xr.DataArray:
+        return xr.DataArray(plane, coords={"x": x, "y": y}, dims=("x", "y"))
+
+    @pytest.fixture(scope="class")
+    def pixel_fit(self, plane: np.ndarray) -> xr.Dataset:
+        x, y = (np.arange(float(size)) for size in plane.shape)
+        fit = fit_multi_gaussian2d(self._image(plane, x, y), 1, coord_type="pixel")
+        for name, truth, tolerance in (
+            ("amplitude", self.AMPLITUDE, 0.01),
+            ("x0_pixel", self.X0, 0.05),
+            ("y0_pixel", self.Y0, 0.05),
+            ("fwhm_major_pixel", self.FWHM_MAJOR, 0.15),
+            ("fwhm_minor_pixel", self.FWHM_MINOR, 0.1),
+            ("theta_pixel", self.THETA, 0.02),
+        ):
+            assert fit[name].item() == pytest.approx(truth, abs=tolerance)
+        return fit
+
+    @pytest.mark.parametrize(
+        "x_start, y_start, step",
+        [
+            (-0.01, 0.02, 1 / 3600),
+            (-40 * ARCSEC, -30 * ARCSEC, ARCSEC),
+            (-40e-6 * ARCSEC, -30e-6 * ARCSEC, 1e-6 * ARCSEC),
+            (4.6, -0.4, 1e-3 * ARCSEC),
+            (1.0e11, 2.0e11, 1.0e6),
+        ],
+        ids=["degree", "radian", "microarcsecond", "right ascension", "hertz"],
+    )
+    def test_world_fit_agrees_with_the_pixel_fit(
+        self,
+        plane: np.ndarray,
+        pixel_fit: xr.Dataset,
+        x_start: float,
+        y_start: float,
+        step: float,
+    ) -> None:
+        x, y = (
+            start + step * np.arange(size)
+            for start, size in zip((x_start, y_start), plane.shape, strict=True)
+        )
+        fit = fit_multi_gaussian2d(self._image(plane, x, y), 1)
+        assert fit["success"].item()
+        # At 4.6 rad, double precision resolves 2e-7 of a pixel of 1 mas.
+        for name in pixel_fit.data_vars:
+            if "_world" not in name and name != "residual":
+                np.testing.assert_allclose(
+                    fit[name], pixel_fit[name], rtol=2e-6, err_msg=name
+                )
+        for name in (
+            "fwhm_major_{}",
+            "fwhm_minor_{}",
+            "x0_{}_err",
+            "fwhm_major_{}_err",
+        ):
+            np.testing.assert_allclose(
+                fit[name.format("world")],
+                step * pixel_fit[name.format("pixel")],
+                rtol=2e-6,
+                err_msg=name,
+            )
+
+    @pytest.mark.parametrize("coord_type", ["pixel", "world"])
+    @pytest.mark.parametrize("x_sign, y_sign", [(-1, 1), (1, -1), (-1, -1)])
+    def test_a_descending_axis_keeps_the_uncertainties(
+        self,
+        plane: np.ndarray,
+        pixel_fit: xr.Dataset,
+        coord_type: str,
+        x_sign: int,
+        y_sign: int,
+    ) -> None:
+        """Right ascension and ``l`` decrease with the pixel index."""
+        step = 0.1
+        x, y = (
+            sign * step * np.arange(size)
+            for sign, size in zip((x_sign, y_sign), plane.shape, strict=True)
+        )
+        fit = fit_multi_gaussian2d(self._image(plane, x, y), 1, coord_type=coord_type)
+        names = [name for name in pixel_fit.data_vars if name.endswith("_pixel_err")]
+        assert {"x0_pixel_err", "y0_pixel_err"} < set(names)
+        for name in names:
+            unit = 1.0 if name.startswith("theta") else step
+            world_name = name.replace("pixel", "world")
+            np.testing.assert_allclose(
+                fit[name], pixel_fit[name], rtol=1e-5, err_msg=name
+            )
+            np.testing.assert_allclose(
+                fit[world_name], unit * pixel_fit[name], rtol=1e-5, err_msg=world_name
+            )
+
+    @pytest.mark.parametrize(
+        "theta", [-np.pi / 2, 0.0, 1.0, np.pi / 2 - 1e-4, np.pi / 2]
+    )
+    def test_equal_scales_keep_the_angle_uncertainty(self, theta: float) -> None:
+        """The angle has a jump of pi at the y axis; its uncertainty has none."""
+        shape = (np.array([value]) for value in (8.0, 3.0, theta, 0.1, 0.05, 0.01))
+        scaled = mg._scale_shape_with_errors(*shape, np.array([0.2]), np.array([0.2]))
+        np.testing.assert_allclose(scaled[3:], [[0.02], [0.01], [0.01]], rtol=1e-6)
+
+    def test_bounds_are_in_axis_units(
+        self, plane: np.ndarray, pixel_fit: xr.Dataset
+    ) -> None:
+        """Bounds hold a center and the widths of a fit on axes in radians."""
+        x, y = (self.ARCSEC * np.arange(size) for size in plane.shape)
+        center = 41.0 * self.ARCSEC
+        fit = fit_multi_gaussian2d(
+            self._image(plane, x, y),
+            1,
+            bounds={
+                "x0": (center, center * (1 + 1e-6)),
+                "fwhm_major": (10 * self.ARCSEC, 15 * self.ARCSEC),
+                "fwhm_minor": (2 * self.ARCSEC, 14 * self.ARCSEC),
+            },
+        )
+        assert fit["x0_world"].item() == pytest.approx(center, rel=2e-6)
+        assert fit["fwhm_major_world"].item() == pytest.approx(15 * self.ARCSEC)
+        assert fit["y0_pixel"].item() == pytest.approx(self.Y0, abs=0.2)
 
 
 class TestNumPyFitting:  # (unittest.TestCase):
@@ -1893,12 +2170,12 @@ class TestNumPyFitting:  # (unittest.TestCase):
         img = xr.DataArray(z, dims=("y", "x")).assign_coords(x=xw, y=yw)
 
         # Deterministic optimizer: echo p0 and give finite pcov so *_pixel_err are non-NaN
-        def fake_cf(func, xy, zflat, p0=None, bounds=None, maxfev=None):
+        def fake_cf(equations, n_data, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, float)
             pcov = np.eye(p0.size, dtype=float) * 0.04  # sqrt(diag)=0.2
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_cf, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_cf, raising=True)
 
         init = np.array([[amp, x0, y0, sx, sy, th]], float)
         ds = fit_multi_gaussian2d(
@@ -1948,12 +2225,12 @@ class TestNumPyFitting:  # (unittest.TestCase):
         yw = np.linspace(-1.0, 3.0, ny, dtype=float)  # ascending
         img = xr.DataArray(z, dims=("y", "x")).assign_coords(x=xw, y=yw)
 
-        def fake_cf(func, xy, zflat, p0=None, bounds=None, maxfev=None):
+        def fake_cf(equations, n_data, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, float)
             pcov = np.eye(p0.size, dtype=float) * 0.01
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_cf, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_cf, raising=True)
 
         init = np.array([[amp, x0, y0, sx, sy, th]], float)
         ds = fit_multi_gaussian2d(
@@ -2007,7 +2284,7 @@ class TestAPIHelpers:
             ],
         }
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, n, init, None, None)
+            mg._normalize_initial_guesses(z, n, init)
 
     def test_init_components_list_happy_path_synonyms_and_theta_default(self) -> None:
         """Verify that component-dict synonyms are normalized correctly and that missing theta defaults to zero."""
@@ -2030,7 +2307,7 @@ class TestAPIHelpers:
             ],
         }
 
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
         # Unpack and verify values
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.1
@@ -2052,12 +2329,12 @@ class TestAPIHelpers:
             "components": [{"x0": 4.0, "y0": 5.0, "sigma_x": 2.0, "sigma_y": 2.0}]
         }
         with pytest.raises((KeyError, ValueError)):
-            mg._normalize_initial_guesses(z, n, bad_amp, None, None)
+            mg._normalize_initial_guesses(z, n, bad_amp)
 
         # Case B: missing both sigma_x/sx and sigma_y/sy -> float(None) TypeError
         bad_sigma = {"components": [{"amp": 1.0, "x0": 4.0, "y0": 5.0}]}
         with pytest.raises((TypeError, ValueError, KeyError)):
-            mg._normalize_initial_guesses(z, n, bad_sigma, None, None)
+            mg._normalize_initial_guesses(z, n, bad_sigma)
 
     def test_init_components_list_len_mismatch_raises_covers_221_223(self) -> None:
         """Verify that component lists inside initial_guesses must contain exactly n_components entries."""
@@ -2075,7 +2352,7 @@ class TestAPIHelpers:
         ]
         init = {"offset": 0.0, "components": init_list}
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, n, init, None, None)
+            mg._normalize_initial_guesses(z, n, init)
 
     def test_init_components_list_happy_path_covers_224_232(self) -> None:
         """Verify that component-list dictionaries normalize correctly across the supported key synonyms."""
@@ -2101,7 +2378,7 @@ class TestAPIHelpers:
                 },  # theta omitted → 0.0
             ],
         }
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.1
         assert np.allclose(amp, [1.2, 0.8])
@@ -2128,7 +2405,7 @@ class TestAPIHelpers:
         )
         init = {"offset": 0.0, "components": comps}
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, n, init, None, None)
+            mg._normalize_initial_guesses(z, n, init)
 
     def test_init_components_tuple_happy_path_covers_224_to_232(self) -> None:
         """Verify that tuple-based component collections are normalized the same way as list-based ones."""
@@ -2153,7 +2430,7 @@ class TestAPIHelpers:
             },  # theta omitted → defaults to 0.0
         )
         init = {"offset": 0.1, "components": comps}
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
 
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.1
@@ -2173,7 +2450,7 @@ class TestAPIHelpers:
             [1.0, 6.0, 7.0, 2.0, 2.0, 0.1],
             [0.7, 12.0, 5.0, 3.0, 1.5, 0.2],
         ]
-        p = mg._normalize_initial_guesses(z, n, init_list, None, None)
+        p = mg._normalize_initial_guesses(z, n, init_list)
         off, amp, *_ = mg._unpack_params(p, n)
         assert off == 0.0  # offset seeded from masked median
         assert np.allclose(amp, [1.0, 0.7])
@@ -2289,25 +2566,20 @@ class TestAPIHelpers:
                 coord_type="pixel",  # DataArray has no coords; use pixel indices
             )
 
-    def test_init_array_wrong_shape_hits_conv_arr_early_return_then_raises(
-        self,
-    ) -> None:
-        """angle='pa' forces init → _convert_init_theta; (n,5) array triggers early return in _conv_arr."""
+    def test_init_array_with_wrong_shape_raises(self) -> None:
+        """An array of guesses without the angle column is refused."""
         ny, nx = 16, 16
         img = xr.DataArray(np.zeros((ny, nx), float), dims=("y", "x"))
 
         # n_components=1 but provide a (1,5) array → missing theta column
         init_wrong = np.array([[0.9, 8.0, 7.0, 5.0, 4.0]], dtype=float)
 
-        # Public API call; this goes through _convert_init_theta (because angle='pa'),
-        # where _conv_arr sees shape != (n,6) and returns unchanged; later the
-        # normalization step raises on bad shape. Covers the 'return out' line.
         with pytest.raises(ValueError, match=r"initial_guesses .* got \(1, 5\)"):
             fit_multi_gaussian2d(
                 img,
                 n_components=1,
                 initial_guesses=init_wrong,
-                angle="pa",  # ensure the _convert_init_theta path is executed
+                angle="pa",
                 return_model=False,
                 return_residual=False,
                 coord_type="pixel",  # DataArray has no coords; use pixel indices
@@ -2598,12 +2870,12 @@ class TestCoordsForNdarrayInput:
         """Validate tuple length, shape checks, and successful use of provided coords for ndarray input."""
 
         # Deterministic optimizer
-        def fake_cf(func, xy, zflat, p0=None, bounds=None, maxfev=None):
+        def fake_cf(equations, n_data, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, float)
             pcov = np.eye(p0.size, dtype=float) * 0.01
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_cf, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_cf, raising=True)
 
         ny, nx = 10, 12
         img = np.zeros((ny, nx), float)
@@ -2735,42 +3007,16 @@ class TestResultMetadataVersion:
 
 
 class TestBoundsFwhmMapping:
-    def _dummy_results(
-        self, da: xr.DataArray, n: int
-    ) -> tuple[
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-    ]:
+    def _dummy_results(self, da: xr.DataArray, n: int) -> tuple[xr.DataArray, ...]:
         comp = xr.DataArray(np.zeros((n,), dtype=float), dims=("component",))
-        # 6 params + 6 errors + 4 derived
-        blocks = [comp.copy() for _ in range(6 + 6 + 4)]
+        # 6 params + 6 errors
+        blocks = [comp.copy() for _ in range(6 + 6)]
         offset = xr.DataArray(0.0)
         offset_e = xr.DataArray(0.0)
         success = xr.DataArray(True)
         varexp = xr.DataArray(1.0)
         resid = xr.DataArray(np.zeros_like(da.values), dims=da.dims)
-        model = xr.DataArray(np.zeros_like(da.values), dims=da.dims)
-        return (*blocks, offset, offset_e, success, varexp, resid, model)
+        return (*blocks, offset, offset_e, success, varexp, resid)
 
     def test_paired_fwhm_bounds_map_to_sigma_bounds_per_component(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2812,7 +3058,7 @@ class TestBoundsFwhmMapping:
         )
         assert isinstance(ds, xr.Dataset)
 
-        conv = mg._FWHM2SIG
+        conv = FWHM2SIG
         expected = {
             "sigma_x": [(1.0 * conv, 4.0 * conv), (2.0 * conv, 5.0 * conv)],
             "sigma_y": [(0.5 * conv, 2.0 * conv), (1.0 * conv, 3.0 * conv)],
@@ -2854,7 +3100,7 @@ class TestBoundsFwhmMapping:
         )
         assert isinstance(ds, xr.Dataset)
 
-        conv = mg._FWHM2SIG
+        conv = FWHM2SIG
         expected = {
             "sigma_x": [(1.0 * conv, 4.0 * conv), (2.0 * conv, 5.0 * conv)],
             "sigma_y": [(0.5 * conv, 2.0 * conv), (1.0 * conv, 3.0 * conv)],
@@ -2927,7 +3173,7 @@ class TestBoundsFwhmMapping:
             )
             assert isinstance(ds, xr.Dataset)
 
-            conv = mg._FWHM2SIG
+            conv = FWHM2SIG
             assert seen["bounds"] == {
                 "sigma_x": (5.0 * conv, 7.0 * conv),
                 "sigma_y": (4.0 * conv, 6.0 * conv),
@@ -3002,7 +3248,7 @@ class TestInitialGuessesFwhmMinorMappingPublicAPI:
             pcov = np.eye(size, dtype=float)
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_curve_fit, raising=True)
 
         ds = fit_multi_gaussian2d(
             da,
@@ -3059,7 +3305,7 @@ class TestAutoSeedingPixelElsePublicAPI:
         """
         Public API call drives the pixel-seeding 'else' path.
         We force the underlying plane fitter to treat axes as pixel-index grids,
-        then assert seeds: centers at pixel indices and widths == max(nx, ny)/10.
+        then assert seeds: the center and the width of the source in pixels.
         """
         ny, nx = 12, 15
         yi, xi = 4, 11
@@ -3079,13 +3325,13 @@ class TestAutoSeedingPixelElsePublicAPI:
         # Capture the optimizer's initial parameter vector (p0)
         captured: dict[str, np.ndarray] = {}
 
-        def _fake_curve_fit(func, xy, zflat, *, p0=None, bounds=None, maxfev=None):
+        def _fake_curve_fit(equations, n_data, *, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, dtype=float)
             captured["p0"] = p0.copy()
             # Echo p0; identity covariance (keeps API stable)
             return p0, np.eye(p0.size, dtype=float)
 
-        monkeypatch.setattr(mg, "curve_fit", _fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", _fake_curve_fit, raising=True)
 
         # Force pixel seeding by making the internal fitter treat axes as None.
         # (Still invoked through the public API; we do not call privates ourselves.)
@@ -3139,12 +3385,11 @@ class TestAutoSeedingPixelElsePublicAPI:
         p0 = captured["p0"]
         assert p0.shape == (7,)
 
-        # Centers are pixel indices; widths use max(nx, ny)/10
+        # Centers are pixel indices. The source is one pixel wide.
         assert np.isclose(p0[2], float(xi))
         assert np.isclose(p0[3], float(yi))
-        expected_w = max(nx, ny) / 10.0
-        assert np.isclose(p0[4], expected_w)
-        assert np.isclose(p0[5], expected_w)
+        assert 0.3 < p0[4] < 1.0
+        assert 0.3 < p0[5] < 1.0
 
         # Sanity on the rest
         assert p0[1] > 0.0  # amp
@@ -3756,7 +4001,7 @@ class TestCoverageGaps:
         np.testing.assert_allclose(ds["sigma_minor_pixel"].values, 3.0, atol=0.5)
 
     def test_fwhm_keys_in_comp_dict_guesses(self):
-        """_extract_params_from_comp_dicts converts fwhm_major/fwhm_minor to sigma."""
+        """The FWHM keys of a component dictionary are converted to sigma."""
         SIG2FWHM = 2.0 * math.sqrt(2.0 * math.log(2.0))
         fwhm_maj = 4.0 * SIG2FWHM
         fwhm_min = 3.0 * SIG2FWHM
@@ -3766,8 +4011,7 @@ class TestCoverageGaps:
             [dict(amp=1.0, x0=30.0, y0=24.0, sigma_x=4.0, sigma_y=3.0, theta=0.0)],
             noise=0.01,
         )
-        # Use fwhm keys with initial_is_fwhm=False — the _extract_params_from_comp_dicts
-        # path handles these internally as sigma = fwhm * FWHM2SIG
+        # The keys give the kind of width, also with initial_is_fwhm=False.
         init = [
             {
                 "amp": 1.0,
@@ -3784,3 +4028,257 @@ class TestCoverageGaps:
         assert bool(ds.success)
         np.testing.assert_allclose(ds["sigma_major_pixel"].values, 4.0, atol=0.5)
         np.testing.assert_allclose(ds["sigma_minor_pixel"].values, 3.0, atol=0.5)
+
+
+class TestMemory:
+    """Memory of a fit, in planes of double precision."""
+
+    SHAPE = (3, 600, 620)
+    # Amplitude, center, FWHM of the two axes and angle of each source.
+    SOURCES = np.array(
+        [
+            [1.0, 270.0, 330.0, 50.0, 30.0, 0.4],
+            [0.7, 420.0, 150.0, 40.0, 25.0, -0.6],
+            [0.5, 120.0, 480.0, 45.0, 20.0, 1.0],
+        ]
+    )
+
+    @pytest.fixture(scope="class")
+    def cube(self) -> xr.DataArray:
+        x, y = np.arange(float(self.SHAPE[1])), np.arange(float(self.SHAPE[2]))
+        components = self.SOURCES * [1.0, 1.0, 1.0, FWHM2SIG, FWHM2SIG, 1.0]
+        image = mg._multi_gaussian2d_sum(
+            x[:, None], y, mg._pack_params(0.0, components), len(components)
+        )
+        noise = np.random.default_rng(2).normal(0.0, 0.01, self.SHAPE)
+        return xr.DataArray(image + noise, dims=("frequency", "x", "y"))
+
+    def _memory(
+        self, planes: xr.DataArray, n: int, automatic: bool = False
+    ) -> tuple[float, float]:
+        guesses = self.SOURCES[:n] + [0.1, 2.0, -2.0, 5.0, 3.0, 0.1]
+        if automatic:
+            guesses = None
+        used = traced_memory(
+            lambda: fit_multi_gaussian2d(
+                planes, n, initial_guesses=guesses, angle="math"
+            )
+        )
+        return tuple(memory / planes[0].nbytes for memory in used)
+
+    @pytest.mark.parametrize("automatic", [False, True])
+    @pytest.mark.parametrize("n_components", [1, 3])
+    def test_peak_of_one_plane(
+        self, cube: xr.DataArray, n_components: int, automatic: bool
+    ) -> None:
+        """The peak is 4.5 planes, in the images of the model and of the residual.
+
+        The solver works on blocks of pixels, so its memory does not depend on the
+        size of the plane.
+        """
+        peak, held = self._memory(cube[:1], n_components, automatic)
+        assert peak < 5.0
+        assert held < 0.5
+
+    def test_each_plane_is_released(self, cube: xr.DataArray) -> None:
+        """The pixels of a plane do not stay in memory after its fit.
+
+        Each further plane adds its residual, which is in memory twice when the results
+        are put together, and its mask (1/8 plane).
+        """
+        peak, held = self._memory(cube, 1)
+        assert peak < 5.0 + 2.125 * (len(cube) - 1)
+        assert held < 0.5
+
+
+class TestAutomaticStartValues:
+    """Fits without ``initial_guesses`` find the same sources as fits with them."""
+
+    X, Y = np.arange(150.0), np.arange(130.0)
+
+    def _image(self, n: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return an image and its sources: wide ones that partly overlap, and noise."""
+        rng = np.random.default_rng(seed)
+        sources = np.column_stack(
+            [
+                rng.uniform(0.6, 1.5, n),
+                150 * (0.25 + 0.25 * np.arange(n)) + rng.uniform(-5, 5, n),
+                130 * rng.uniform(0.3, 0.7, n),
+                rng.uniform(5.0, 9.0, n),
+                rng.uniform(2.5, 4.5, n),
+                rng.uniform(-1.4, 1.4, n),
+            ]
+        )
+        image = rng.normal(0.02, 0.01, (150, 130))
+        for source in sources:
+            image += mg.gaussian_2d(self.X[:, None], self.Y, *source)
+        return image, sources
+
+    @staticmethod
+    def _assert_all_found(result: xr.Dataset, sources: np.ndarray) -> None:
+        x, y = (result[name].values for name in ("x0_pixel", "y0_pixel"))
+        for source in sources:
+            assert np.hypot(x - source[1], y - source[2]).min() < 0.3
+
+    @pytest.mark.parametrize("n", [2, 3])
+    def test_all_sources_are_found(self, n: int) -> None:
+        for seed in range(20):
+            image, sources = self._image(n, seed)
+            result = fit_multi_gaussian2d(xr.DataArray(image, dims=("x", "y")), n)
+            self._assert_all_found(result, sources)
+
+    def test_axes_in_radians(self) -> None:
+        """A descending axis and pixels that are not square."""
+        for seed in range(5):
+            image, sources = self._image(3, seed)
+            coords = {"x": -2e-6 * (self.X - 70.0), "y": 5e-6 * (self.Y - 60.0)}
+            result = fit_multi_gaussian2d(
+                xr.DataArray(image, dims=("x", "y"), coords=coords),
+                3,
+                coord_type="world",
+            )
+            self._assert_all_found(result, sources)
+
+    @pytest.mark.parametrize("x_step, y_step", [(-0.5, 0.5), (0.5, -2.0), (-3.0, -1.0)])
+    def test_start_values_in_units_of_the_axes(
+        self, x_step: float, y_step: float
+    ) -> None:
+        """The start values are close to the source, also its angle."""
+        x, y = x_step * (self.X - 70.0), y_step * (self.Y - 60.0)
+        source = (2.0, x[80], y[50], 8.0 * abs(x_step), 3.0 * abs(x_step), 0.5)
+        plane = 0.3 + mg.gaussian_2d(x, y[:, None], *source)
+        (start,) = mg._seed_components(plane, 1, 0.3, x, y)
+        np.testing.assert_allclose(start, source, rtol=0.05, atol=0.05)
+
+    def test_threshold(self) -> None:
+        """Only the tops of the sources are used."""
+        for seed in range(10):
+            image, sources = self._image(3, seed)
+            result = fit_multi_gaussian2d(
+                xr.DataArray(image, dims=("x", "y")), 3, min_threshold=0.15
+            )
+            self._assert_all_found(result, sources)
+
+    def test_faint_source_beside_a_bright_one(self) -> None:
+        """The subtracted bright source leaves less than the faint one."""
+        sources = np.array(
+            [
+                [10.0, 123.0, 55.6, 2.67, 2.53, 0.26],
+                [1.0, 24.6, 52.6, 5.2, 2.7, -0.78],
+                [0.2, 119.4, 29.0, 2.3, 1.1, 0.6],
+            ]
+        )
+        image = np.random.default_rng(5).normal(0.0, 0.01, (150, 130))
+        for source in sources:
+            image += mg.gaussian_2d(self.X[:, None], self.Y, *source)
+        result = fit_multi_gaussian2d(xr.DataArray(image, dims=("x", "y")), 3)
+        self._assert_all_found(result, sources)
+
+    def test_the_input_does_not_change(self) -> None:
+        image, _ = self._image(2, 0)
+        before = image.copy()
+        fit_multi_gaussian2d(xr.DataArray(image, dims=("x", "y")), 2)
+        np.testing.assert_array_equal(image, before)
+
+
+class TestLeastSquaresInBlocks:
+    """The solver that gets the derivatives of the model in blocks of data."""
+
+    T = np.linspace(0.0, 4.0, 101)
+    DATA = 2.0 * np.exp(-0.7 * T) + 0.3 + np.random.default_rng(4).normal(0, 0.02, 101)
+
+    @staticmethod
+    def _model(t: np.ndarray, a: float, b: float, c: float) -> np.ndarray:
+        return a * np.exp(-b * t) + c
+
+    def _fit(self, block_size: int, n_data: int = 101, n_unused: int = 0) -> tuple:
+        """Fit the decay; ``n_unused`` parameters have no influence on the model."""
+
+        def equations(params: np.ndarray):
+            a, b, c = params[:3]
+            for start in range(0, n_data, block_size):
+                block = slice(start, min(start + block_size, n_data))
+                t, decay = self.T[block], np.exp(-b * self.T[block])
+                unused = [np.zeros_like(t)] * n_unused
+                derivatives = [decay, -a * t * decay, np.ones_like(t), *unused]
+                yield np.array([*derivatives, a * decay + c - self.DATA[block]])
+
+        start = np.array([1.0, 1.0, 0.0] + [0.5] * n_unused)
+        limits = np.full(start.size, -np.inf), np.full(start.size, np.inf)
+        return mg._curve_fit(equations, n_data, p0=start, bounds=limits, maxfev=100)
+
+    @pytest.mark.parametrize("block_size", [1, 2, 40, 101, 500])
+    def test_gives_the_result_of_scipy(self, block_size: int) -> None:
+        """Also with blocks that have less data than the model has parameters."""
+        popt, pcov = self._fit(block_size)
+        expected, covariance = scipy.optimize.curve_fit(
+            self._model, self.T, self.DATA, p0=[1.0, 1.0, 0.0]
+        )
+        np.testing.assert_allclose(popt, expected, rtol=1e-6)
+        np.testing.assert_allclose(pcov, covariance, rtol=1e-5)
+
+    def test_a_parameter_without_influence_keeps_its_value(self) -> None:
+        popt, pcov = self._fit(40, n_unused=1)
+        np.testing.assert_allclose(popt, [*self._fit(40)[0], 0.5], rtol=1e-4)
+        assert np.isfinite(pcov).all()
+
+    def test_no_covariance_without_spare_data(self) -> None:
+        popt, pcov = self._fit(2, n_data=3)
+        np.testing.assert_allclose(
+            self._model(self.T[:3], *popt), self.DATA[:3], atol=1e-6
+        )
+        assert pcov is None
+
+    def test_derivatives_of_the_model(self) -> None:
+        """They are the changes of the model by a small step of each parameter."""
+        x, y = np.random.default_rng(3).uniform(0.0, 40.0, (2, 200))
+        params = np.array(
+            [0.1, 1.5, 12.0, 20.0, 6.0, 3.0, 0.5, 0.8, 25.0, 15.0, 4.0, 7.0, -1.1]
+        )
+        data = np.sin(x)
+        *derivatives, residual = mg._linear_equations(x, y, data, params, 2)
+        np.testing.assert_allclose(
+            residual, mg._multi_gaussian2d_sum(x, y, params, 2) - data, atol=1e-14
+        )
+        for derivative, step in zip(
+            derivatives, 1e-5 * np.eye(params.size), strict=True
+        ):
+            above, below = (
+                mg._multi_gaussian2d_sum(x, y, params + sign * step, 2)
+                for sign in (1, -1)
+            )
+            np.testing.assert_allclose(derivative, (above - below) / 2e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_invalid_pixels_must_be_masked(value: float) -> None:
+    x, y = np.arange(40.0), np.arange(42.0)
+    image = mg.gaussian_2d(x[:, None], y, 1.0, 20.0, 21.0, 5.0, 3.0, 0.4)
+    image[3, 4] = value
+    plane = xr.DataArray(image, dims=("x", "y"))
+    with pytest.raises(ValueError, match="NaN or infinite pixels"):
+        fit_multi_gaussian2d(plane, 1)
+    fit = fit_multi_gaussian2d(plane, 1, mask=np.isfinite(plane))
+    assert fit.x0_pixel.item() == pytest.approx(20.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1e-6, 1e3])
+def test_the_unit_of_the_data_does_not_change_the_fit(scale: float) -> None:
+    """An image in Jy/beam with a peak of 1 nJy/beam gives the shape of the source."""
+    x, y = np.meshgrid(np.arange(96.0), np.arange(90.0), indexing="ij")
+    image = mg.gaussian_2d(x, y, 1.0, 48.0, 36.0, 8.0, 4.0, 0.4)
+    image += np.random.default_rng(1).normal(0.0, 0.01, image.shape)
+    guesses = np.array([[0.8, 50.0, 34.0, 15.0, 9.0, 0.1]])
+
+    def fit(factor: float) -> np.ndarray:
+        result = fit_multi_gaussian2d(
+            xr.DataArray(image * factor, dims=("x", "y")),
+            1,
+            initial_guesses=guesses * [factor, 1.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        return np.ravel(
+            [result.amplitude / factor, result.x0_pixel, result.y0_pixel]
+            + [result.fwhm_major_pixel, result.fwhm_minor_pixel, result.theta_pixel]
+        )
+
+    np.testing.assert_allclose(fit(scale), fit(1.0), rtol=1e-6)

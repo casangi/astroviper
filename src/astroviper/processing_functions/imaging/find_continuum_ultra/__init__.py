@@ -101,7 +101,7 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.settings impor
     max_baseline_from_beam_fits,
     moment_channel_weights,
     n_baseline_channels,
-    pixel_cells_arcsec,
+    pixel_cells,
     primary_beam_mean_channels,
     rounds_after_original,
 )
@@ -135,7 +135,7 @@ __all__ = [
     "line_fit",
     "linear_spectral_axis",
     "moment_channel_weights",
-    "pixel_cells_arcsec",
+    "pixel_cells",
     "max_baseline_from_beam_fits",
     "is_time_division_mode",
     "continuum_n_bin",

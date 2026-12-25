@@ -13,7 +13,13 @@ rotation to the source frame).
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.restore import elliptical_gaussian_uv_taper
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+    sin_project,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    elliptical_gaussian_uv_taper,
+)
 from astroviper.processing_functions.simulation import (
     elliptical_gaussian_uv_response,
     gaussian_ring_image,
@@ -30,8 +36,9 @@ from astroviper.processing_functions.simulation.calculate_visibilities_cpp impor
     cpp_kernel_available,
 )
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
-from astroviper.utils.coordinate_transforms import inverse_sin_project, sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 
@@ -219,7 +226,7 @@ class TestSimulatorWiring:
             antenna1=np.array([0, 0, 0, 1]),
             antenna2=np.array([1, 2, 3, 2]),
             frequency=frequency,
-            polarization_index=np.array([0]),
+            polarization=["RR"],
             phase_center_ra_dec=phase_center,
             pointing_ra_dec=None,
             beam_model_map=np.zeros(4, dtype=int),
@@ -232,7 +239,7 @@ class TestSimulatorWiring:
                     "max_rad_1GHz": 1.0,
                 }
             ],  # fmt: skip
-            parallactic_angle=np.zeros(1),
+            zenith_direction=np.broadcast_to([0.0, 0.0, 1.0], (1, 4, 3)),
             mueller_selection=np.array([0, 5, 10, 15]),
         )
         return uvw, source, fwhm, kwargs

@@ -7,15 +7,12 @@ as :func:`astroviper.distributed_applications.imaging.image_cube_single_field`:
 
 1. create the empty output image on disk (coordinates + the interferometer beam),
 2. pre-allocate the ``SKY`` data variable on disk with
-   :func:`astroviper.utils.io.create_empty_data_variables_on_disk`,
+   :func:`astroviper.utils.io.image_store.create_empty_data_variables_on_disk`,
 3. map the per-frequency-chunk node task
    :func:`astroviper.node_tasks.imaging.feather`, which writes its own ``SKY``
    slice in parallel via
-   :func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.
+   :func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.
 
-The previous implementation used XRADIO's low-level
-``create_data_variable_meta_data`` / ``write_chunk`` helpers, which are not
-Zarr v3 compatible.
 """
 
 import copy
@@ -28,22 +25,11 @@ import xarray as xr
 from numcodecs import Blosc
 
 import astroviper.node_tasks as node_tasks
+from astroviper.processing_functions.imaging.feather import rename_beam_to_convention
 from astroviper.utils.param_docs import shares_param_docs
 
 _sky = "SKY"
 _beam = "BEAM_FIT_PARAMS_SKY"
-
-
-def _rename_beam_to_convention(xds):
-    """Normalize legacy ``BEAM`` / ``beam_param`` naming to the convention used
-    throughout astroviper (``BEAM_FIT_PARAMS_SKY`` / ``beam_params_label``)."""
-    if "BEAM" in xds:
-        xds = xds.rename(
-            {"BEAM": "BEAM_FIT_PARAMS_SKY", "beam_param": "beam_params_label"}
-        )
-    if "BEAM_FIT_PARAMS" in xds:
-        xds = xds.rename({"BEAM_FIT_PARAMS": "BEAM_FIT_PARAMS_SKY"})
-    return xds
 
 
 def _open_input_image(path, selection):
@@ -54,7 +40,7 @@ def _open_input_image(path, selection):
         xds = xr.open_zarr(path).isel(selection)
     else:
         xds = open_image({"sky": path}, selection=selection)
-    return _rename_beam_to_convention(xds)
+    return rename_beam_to_convention(xds)
 
 
 @shares_param_docs
@@ -106,15 +92,27 @@ def feather(
         automatically when ``None``.
     processing_function_threads : int, default 1
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
-    fft_backend : {"scipy", "pyfftw"}, default "scipy"
-        FFT backend used by the feather combination (``"scipy"`` or ``"pyfftw"``).
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT backend used by the feather combination (``"numpy"``, ``"scipy"`` or ``"pyfftw"``).
     compressor : numcodecs compressor
         Compressor applied to each on-disk ``SKY`` chunk.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -157,13 +155,20 @@ def feather(
     Supplied configuration is checked before opening images. Shape and dtype
     checks use the opened image metadata and always run before output creation.
     """
-    from astroviper.utils.node_task_io import check_io_engine
+    from astroviper.utils.data_partitioning import resolve_processing_function_threads
+
+    processing_function_threads = resolve_processing_function_threads(
+        processing_function_threads, "dask"
+    )
+
+    from astroviper.node_tasks.load_data import check_io_engine
 
     check_io_engine(io_engine)
-    if output_image_format not in ("zarr", "fits"):
-        raise ValueError("output_image_format must be 'zarr' or 'fits'.")
-    if output_image_format == "fits" and io_engine != "chunk":
-        raise ValueError("FITS output needs io_engine='chunk'.")
+    from astroviper.processing_functions.imaging.config_check.param_check_feather import (
+        check_feather_output,
+    )
+
+    check_feather_output(output_image_format, io_engine)
     import dask
     import zarr
     from graphviper.graph_tools import generate_dask_workflow
@@ -178,26 +183,29 @@ def feather(
         calculate_data_chunking,
         get_thread_info,
     )
-    from astroviper.utils.io import (
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )
 
     if selection is None:
         selection = {}
+    axes = ("l", "m")
     if compressor is None:
         compressor = Blosc(cname="lz4", clevel=5)
 
     # --- Supplied configuration and filesystem policy ---
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
         from astroviper.processing_functions.imaging.config_check.param_check_feather import (
+            check_feather_combination,
             check_feather_config,
         )
 
         check_feather_config(outim, highres, lowres)
+        check_feather_combination(sdfactor, axes, fft_backend)
         check_kernels(kernels)
     overwrite = outim.get("overwrite", False)
     if not overwrite and os.path.exists(outim["name"]):
@@ -274,8 +282,8 @@ def feather(
     # check above tests outim["name"]; XRADIO raises FileExistsError, before
     # writing anything, if the store written exists.
     if output_image_format == "fits":
-        from astroviper.utils.chunk_io import create_empty_fits_images
-        from astroviper.utils.io import (
+        from astroviper.utils.io.chunk_io import create_empty_fits_images
+        from astroviper.utils.io.image_store import (
             beam_params_dims,
             imaging_data_variables_and_dims_double_precision,
             imaging_data_variables_and_dims_single_precision,
@@ -334,7 +342,7 @@ def feather(
             ["sky", "beam_fit_params_sky"] if output_image_format == "fits" else ["sky"]
         ),
         "output_image_format": output_image_format,
-        "axes": ("l", "m"),
+        "axes": axes,
         "sdfactor": sdfactor,
         "selection": selection,
         "fft_backend": fft_backend,
@@ -342,6 +350,7 @@ def feather(
         "to_disk": True,
         "compressor": compressor,
         "io_engine": io_engine,
+        "input_checked": True,
         "kernels": kernels,
     }
 

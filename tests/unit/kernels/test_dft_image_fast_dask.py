@@ -19,7 +19,7 @@ starts under one and no worker's entry is rebound
   two Taylor terms (``residual_update_continuum_single_field`` with the DFT:
   the Taylor PSFs by ``dft_image_uv_sampling``, the Taylor residuals by
   ``dft_image``, double precision) and of a 2-channel cube
-  (``imaging_setup_single_field`` and ``residual_update_cube_single_field``
+  (``imaging_setup_single_field`` and ``ImagerCubeSingleField.residual_update``
   with the DFT, single precision), on the true w and with w zeroed;
 * :func:`shipped_call`: a ``dft_image`` and a ``dft_image_uv_sampling`` call
   of the shared corpus, whose arrays reach the task pickled (Dask's frames)
@@ -57,9 +57,8 @@ pytest.importorskip(
     exc_type=ModuleNotFoundError,
 )
 
-SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
+SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
-DFT = {"type": "dft"}
 PHASE_CENTER = (4.267, -0.4014257279586958)  # rad: 23 degrees south
 CELL = 0.7 * 3.141592653589793 / (180 * 3600)
 SIZE = 64
@@ -258,9 +257,15 @@ def simulate(work_dir):
     import numpy as np
 
     import astroviper.distributed_applications as distributed_applications
-    from astroviper.utils.beam_models import airy_disk_model
-    from astroviper.utils.coordinate_transforms import inverse_sin_project
-    from astroviper.utils.telescope_layout import read_telescope_layout
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        inverse_sin_project,
+    )
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
 
     image = _empty_image(FREQUENCIES[:1])
     lm = np.array([image.l.values[SIZE // 2 + 13], image.m.values[SIZE // 2 - 9]])
@@ -314,12 +319,14 @@ def image_products(product, store, w_zeroed, kernels):
     import numpy as np
     from xradio.measurement_set import load_processing_set
 
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
-        residual_update_continuum_single_field,
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
     )
-    from astroviper.processing_functions.imaging.residual_update import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
-        residual_update_cube_single_field,
+    )
+    from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
+        residual_update_continuum_single_field,
     )
 
     ps_xdt = load_processing_set(store)
@@ -342,7 +349,7 @@ def image_products(product, store, w_zeroed, kernels):
         processing_set_data_group_name="base",
         processing_function_threads=1,
         fft_backend="scipy",
-        gridding_kernel_params=DFT,
+        gridder="direct_fourier_transform",
         kernels=kernels,
     )
     if product == "continuum":
@@ -351,26 +358,30 @@ def image_products(product, store, w_zeroed, kernels):
             "n_taylor_terms": 2,
             "reference_frequency": float(np.mean(FREQUENCIES)),
         }
-        img_xds, _ = residual_update_continuum_single_field(
+        img_xds = _empty_image(FREQUENCIES)
+        residual_update_continuum_single_field(
             ps_xdt,
-            _empty_image(FREQUENCIES),
+            img_xds,
             image_params,
             {"weighting": "natural"},
-            continuum_mode="mfs",
+            imager="continuum_single_field",
+            primary_beam_params={"telescope": "alma"},
             single_precision_image=False,
             is_first_cycle=True,
             **common,
         )
     else:
         common["single_precision_image"] = True
-        img_xds, _ = imaging_setup_single_field(
+        img_xds = _empty_image(FREQUENCIES)
+        imaging_setup_single_field(
             ps_xdt,
-            _empty_image(FREQUENCIES),
+            img_xds,
             image_params,
             {"weighting": "natural"},
+            primary_beam_params={"telescope": "alma"},
             **common,
         )
-        img_xds, _ = residual_update_cube_single_field(
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, model_exists=False, **common
         )
     names = [

@@ -2009,7 +2009,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                             warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                             channelRanges = len(selection.split(separator))
                             if not useMomentDiff:
-                                labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, 
+                                areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak,
                                                               mom8fcPeak, mom8fcPeakOutside, 
                                                               mom8fcPeakOutside, mom8fcSum, mom8fcSum, # there is no difference between mom8fcSum,mom8fcSum0
                                                               mom8fcMAD, mom8fcMAD, thresholdForSame, 
@@ -2019,7 +2019,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                               warnings, channelRanges, sigmaUsedToAmendMask, momDiffSNR, 
                                                                                                      autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                             else:
-                                labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                                areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak, momDiffPeakOutside, 
                                                       momDiffPeakOutside, momDiffSum, momDiffSum, 
                                                       momDiffMAD, momDiffMAD, thresholdForSame, 
@@ -2058,7 +2058,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                         meanSpectrumFile = mymom8fc + '.meanSpectrumFile_fromOnlyExtraMask_beforeNoiseReplacement'
                         writeMeanSpectrum(meanSpectrumFile, frequency, intensity, intensity, ExtraMaskLevel, 
                                           nchan, edgesUsed, centralArcsec='mom0mom8jointMask')
-                        intensity = replaceLineFullRangesWithNoise(intensity, lineFullSelection, medianFCSubset, scaledMADFCSubset)
+                        replaceLineFullRangesWithNoise(intensity, lineFullSelection, medianFCSubset, scaledMADFCSubset)
                         meanSpectrumFile = mymom8fc + '.meanSpectrumFile_fromOnlyExtraMask'
                         writeMeanSpectrum(meanSpectrumFile, frequency, intensity, 
                                           intensity, ExtraMaskLevel, nchan, 
@@ -2179,7 +2179,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                     warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                     channelRanges = len(selection.split(separator))
                     if not useMomentDiff:
-                        labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside, 
+                        areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside,
                                                       mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                       mom8fcMAD, mom8fcMAD0, thresholdForSame, 
                                                       areaString, labelDescs, fontsize, ax1,
@@ -2189,7 +2189,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                                                              autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                     else:
                         # Needs momDiff 4-letter code
-                        labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                        areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -2251,7 +2251,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                         warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                         channelRanges = len(selection.split(separator))
                         if not useMomentDiff:
-                            labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside, 
+                            areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside,
                                                           mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                           mom8fcMAD, mom8fcMAD0, thresholdForSame, 
                                                           areaString, labelDescs, fontsize, ax1,
@@ -2261,7 +2261,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                                                                  autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                         else:
                             # Needs momDiff 4-letter code
-                            labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                            areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -2385,7 +2385,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                         warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                         channelRanges = len(selection.split(separator))
                         if not useMomentDiff:
-                            labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, 
+                            areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak,
                                                           mom8fcPeak0, mom8fcPeakOutside, 
                                                           mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                           mom8fcMAD, mom8fcMAD0, thresholdForSame, 
@@ -2397,7 +2397,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                                                                  autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                         else:
                             # Needs momDiff 4-letter code
-                            labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                            areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -2423,7 +2423,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                         warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                         channelRanges = len(selection.split(separator))
                         if not useMomentDiff:
-                            labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside, 
+                            areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside,
                                                           mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                           mom8fcMAD, mom8fcMAD0, thresholdForSame, 
                                                           areaString, labelDescs, fontsize, ax1,
@@ -2432,7 +2432,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                           warnings, channelRanges, sigmaUsedToAmendMask, momDiffSNR,
                                                                                                  autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                         else:
-                            labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                            areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -2462,7 +2462,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                     meanSpectrumFile = mymom8fc + '.meanSpectrumFile_fromExtraMask_beforeNoiseReplacement'
                     writeMeanSpectrum(meanSpectrumFile, frequency, intensity, intensity, ExtraMaskLevel, 
                                       nchan, edgesUsed, centralArcsec='mom0mom8jointMask')
-                    intensity = replaceLineFullRangesWithNoise(intensity, lineFullSelection, medianFCSubset, scaledMADFCSubset)
+                    replaceLineFullRangesWithNoise(intensity, lineFullSelection, medianFCSubset, scaledMADFCSubset)
                     meanSpectrumFile = mymom8fc + '.meanSpectrumFile_fromExtraMask'
                     writeMeanSpectrum(meanSpectrumFile, frequency, intensity, intensity, ExtraMaskLevel, 
                                       nchan, edgesUsed, centralArcsec='mom0mom8jointMask')
@@ -2494,7 +2494,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                         warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                         channelRanges = len(selection.split(separator))
                         if not useMomentDiff:
-                            labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside, 
+                            areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside,
                                                           mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                           mom8fcMAD, mom8fcMAD0, thresholdForSame, 
                                                           areaString, labelDescs, fontsize, ax1,
@@ -2503,7 +2503,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                           warnings, channelRanges, sigmaUsedToAmendMask, momDiffSNR,
                                                                                                  autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                         else:
-                            labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                            areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -2533,7 +2533,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                     meanSpectrumFile = mymom8fc + '.meanSpectrumFile_fromExtraMask_beforeNoiseReplacement'
                     writeMeanSpectrum(meanSpectrumFile, frequency, intensity, intensity, ExtraMaskLevel, 
                                       nchan, edgesUsed, centralArcsec='mom0mom8jointMask')
-                    intensity = replaceLineFullRangesWithNoise(intensity, lineFullSelection, medianFCSubset, scaledMADFCSubset)
+                    replaceLineFullRangesWithNoise(intensity, lineFullSelection, medianFCSubset, scaledMADFCSubset)
                     meanSpectrumFile = mymom8fc + '.meanSpectrumFile_fromExtraMask'
                     writeMeanSpectrum(meanSpectrumFile, frequency, intensity, 
                                       intensity, ExtraMaskLevel, nchan, 
@@ -2572,7 +2572,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                     warnings = gatherWarnings(selection, chanInfo, smallBandwidthFraction, smallSpreadFraction)
                     channelRanges = len(selection.split(separator))
                     if not useMomentDiff:
-                        labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, 
+                        areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak,
                                                           mom8fcPeak0, mom8fcPeakOutside, 
                                                           mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                           mom8fcMAD, mom8fcMAD0, thresholdForSame, 
@@ -2584,7 +2584,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                           autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                     else:
                         # Needs momDiff 4-letter code, but only if it was .extraMask 
-                        labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                        areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -2758,7 +2758,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                 # Result7: ExtraMask or onlyExtraMask, and possibly autoLower were used 
                 ########################################################################
                 if not useMomentDiff:
-                    labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, 
+                    areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak,
                                                       mom8fcPeak0, mom8fcPeakOutside, 
                                                       mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                       mom8fcMAD, mom8fcMAD0, thresholdForSame, 
@@ -2771,7 +2771,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                       autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                 else:
                     # Needs momDiff 4-letter code
-                    labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                    areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                   momDiffPeak0, momDiffPeakOutside, 
                                                   momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                   momDiffMAD, momDiffMAD0, thresholdForSame, 
@@ -3021,7 +3021,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                     momDiffSNRCube = (momDiffPeakOutside-momDiffMedian)/MADCubeOutside
                     casalogPost('momDiffSNRCube: %f  scaledMAD: %f' % (momDiffSNRCube, MADCubeOutside))
                     if not useMomentDiff:
-                        labelDescs, areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak, 
+                        areaString, mom8code = compute4LetterCodeAndUpdateLegend(mom8fcPeak,
                                                           mom8fcPeak0, mom8fcPeakOutside, 
                                                           mom8fcPeakOutside0, mom8fcSum, mom8fcSum0, 
                                                           mom8fcMAD, mom8fcMAD0, thresholdForSame*5,  # use looser definition of Same
@@ -3033,7 +3033,7 @@ def findContinuum(img='', pbcube=None, psfcube=None, minbeamfrac=0.3, spw='',
                                                           replace=True, addedSelection=True, autoLower2Decision=autoLower2Decision, amendMaskIterations=amendMaskIterations)
                     else:
                         # Needs momDiff 4-letter code
-                        labelDescs, areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak, 
+                        areaString, momDiffCode = compute4LetterCodeAndUpdateLegend(momDiffPeak,
                                                       momDiffPeak0, momDiffPeakOutside, 
                                                       momDiffPeakOutside0, momDiffSum, momDiffSum0, 
                                                       momDiffMAD, momDiffMAD0, thresholdForSame*5,  # use looser definition of Same
@@ -3424,8 +3424,10 @@ def compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside
     """
     Used in Pipeline2020 going forward.
     Add a variable length code and a 4-letter code to the end of the last line of the upper legend.
+    labelDescs: changed in place: the new legend text is appended (the last label is
+                removed from the axes)
     useMomentDiff: specified in the call to findContinuum()
-    Returns:  labelDescs, areaString, mycode
+    Returns:  areaString, mycode
     """
     casalogPost('compute4LetterCodeAndUpdateLegend: replace=%s' % replace)
     if replace:
@@ -3514,7 +3516,7 @@ def compute4LetterCodeAndUpdateLegend(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside
 #    casalogPost("calling pl.draw")
     pl.draw()
 #    casalogPost("done pl.draw")
-    return labelDescs, areaString, mycode
+    return areaString, mycode
 
 def updateChannelRangesOnPlot(labelDescs, selection, ax1, separator, avgspectrumAboveThreshold, 
                               skipchan, medianTrue, positiveThreshold, upperXlabel, ax2, 
@@ -3615,11 +3617,12 @@ def computeNpixMom8Median(mom8fcMedian, mom8level, mom8fcMAD, mom8fc, jointMaskT
 def replaceLineFullRangesWithNoise(intensity, selection, median, scaledMAD):
     """
     Used in Pipeline2020 going forward.
-    intensity: an array of intensity values of *all* channels in the spectrum
+    intensity: an array of intensity values of *all* channels in the spectrum; changed in
+               place: the selected ranges with peakSNR > 7 are replaced by noise
     selection: a channel selection string in CASA format, whose intensities should be replaced
     median: of the channels *not* in the selection string (for the noise generation)
     scaledMAD: of the channels *not* in the selection string (for the noise generation)
-    Returns: a new intensity array, of the same dimension as the input array
+    Returns: None
     """
     ranges = selection.split(';')
     random.seed(2001)  # A Space Odyssey (guarantees that .onlyExtraMask will get same result everytime)
@@ -3635,7 +3638,6 @@ def replaceLineFullRangesWithNoise(intensity, selection, median, scaledMAD):
             casalogPost("Replacing channel range %d:%d (peakSNR=%f) with median=%f +- randomNumber*scaledMAD=%f" % (c0,c1,peakSNR,median,scaledMAD))
         else:
             casalogPost("Not replacing channel range %d:%d (peakSNR=%f)" % (c0,c1,peakSNR))
-    return intensity
 
 def compute4LetterCode(mom8fcPeak, mom8fcPeak0, mom8fcPeakOutside, mom8fcPeakOutside0, mom8fcSum, 
                        mom8fcSum0, mom8fcMAD, mom8fcMAD0, threshold=0.01, returnRatios=False, momDiffSNR=0):
@@ -11210,7 +11212,8 @@ def meanSpectrum(img, nBaselineChannels=16, sigmaCube=3, verbose=False,
         elif meanSpectrumMethod.find('OverMad') > 0:
             avgspectrumAboveThreshold /= mymad
         if useIAGetProfile:
-            nansRemoved = removeZeros(avgspectrumAboveThreshold)
+            removeZeros(avgspectrumAboveThreshold)
+            nansRemoved = avgspectrumAboveThreshold
             nansReplaced = nansRemoved
             nanmin = 0
         else:
@@ -11952,6 +11955,8 @@ def removeZeros(a):
     by the edge channels being 0.0 in the profiles returned by ia.getprofile.
     If the absolute value of the minimum is greater than the absolute value of
     the maximum, then set the channels to the maximum value.
+    a: changed in place
+    Returns: None
     """
     idx = np.where(a == 0.0)
     idx2 = np.where(a != 0.0)
@@ -11964,7 +11969,6 @@ def removeZeros(a):
         # absorption spectrum
         a[idx] = a_nanmax
     print("Replaced %d zeros with %f" % (len(idx[0]), a_nanmin))
-    return a
 
 def plotStatisticalSpectrumFromMask(cube, jointMask='', pbcube=None, 
                                     statistic='mean', normalizeByMAD=False, 

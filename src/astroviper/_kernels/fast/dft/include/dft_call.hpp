@@ -33,7 +33,7 @@ inline constexpr double kSpeedOfLight = 299792458.0;
 // where cos_sin_of_turns reduces exactly.
 inline constexpr double kMaxTurns = 0x1p51;
 
-// The reference's large_phases bound (main #480): a sample with |u| + |v| + |w| of
+// The reference's large_phases bound: a sample with |u| + |v| + |w| of
 // 2^50 turns or more can have a phase of 2^51 turns, which the reference reduces
 // with reduce_turns (exact at any magnitude) and neither path does, so a call with
 // such a sample declines. Below it every phase stays under 2^51 turns, where both

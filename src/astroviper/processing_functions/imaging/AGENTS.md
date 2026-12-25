@@ -1,0 +1,131 @@
+# Imaging
+
+Read [`WORKED_EXAMPLE.md`](../../../../WORKED_EXAMPLE.md) first: it follows one
+cube image through the code.
+
+## Structure
+
+| Place | Contents |
+| --- | --- |
+| `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
+| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam |
+| `residual_update/` | Model visibilities, residual visibilities, gridding |
+| `model_update/` | Clean mask, deconvolution, continuum model |
+| `imaging_conclude/` | Restore, primary beam correction |
+| `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
+| `normalization/` | uv to image and image to uv, with the grid correction |
+| `config_check/` | All checks of the parameters |
+| `utils/` | Cycle control, frequency and plane maps, polarization |
+| `imaging_cycle.py` | The imaging cycles of a cube channel |
+
+**An imager owns the mode.** A mode is a kind (cube or continuum) and a field
+layout. The method of an imager holds the steps of one stage in their order.
+The stage packages hold functions that do not know the mode. Only these entries
+select an imager from the parameters: the applications, the cube PSF node task,
+`restore_continuum_image` and the configuration checks. Other code gets the
+registry name.
+
+The stage packages exist because the imagers share their functions. A step that
+only one imager has and that is more than a call is a function in the stage
+package too, so that you can test it alone.
+
+## Add an implementation
+
+- **Imager:** derive from `ImagerCube` or `ImagerContinuum`, implement each
+  method, set the constants, add the class to `imager_registry.py`. The
+  constants tell what is different (for example `caches`, `own_params`,
+  `images_channels`); do not test the name of the imager in other code.
+- **Gridder:** derive from `Gridder` and add it to `gridder_registry.py`. It
+  gives the layout of its grid, its kernel table and its roles in the data
+  group. `grid`, `grid_uv_sampling` and `degrid` get a map for time, frequency
+  and polarization that gives the image plane of each sample. A gridder does
+  not know the imaging mode.
+- **Deconvolver:** see
+  [`deconvolvers/AGENTS.md`](model_update/deconvolvers/AGENTS.md).
+
+`test_interface_contracts.py` runs for each class of a registry.
+
+## Ownership
+
+- `ps_xdt` and `img_xds` belong to the caller. A stage adds variables and data
+  groups to them in place and returns only times, statistics or new objects.
+- The PSF, the primary beam and the mask do not change after the setup. They
+  can be read-only views, equal for all planes. Do not write into them; assign
+  a new variable.
+- `imager_params` holds the parameters of one imager only, named in its
+  constant `own_params`.
+
+## Data groups
+
+The names of the parameters are the same in all functions:
+
+| Parameter | Meaning |
+| --- | --- |
+| `ms_data_group_in_name`, `ms_data_group_out_name` | Group of a Measurement Set that is read, written |
+| `image_data_group_in_name`, `image_data_group_out_name` | Group of the image that is read, written |
+| `..._out_modified` | The roles that have a new variable in the output group |
+| `processing_set_data_group_name` | The group that is read in each Measurement Set of a processing set |
+
+A function with two groups of the same side adds the role at the end:
+`ms_data_group_in_observed`, `ms_data_group_in_model`. The groups of the image
+are `residual`, `model` and `restored`.
+
+## Polarization
+
+The gridders work with correlations. The deconvolvers work with Stokes
+parameters. `transform_polarization_basis` converts between the two.
+
+- `image_params["polarization_coords"]` is `["I", "Q"]` (linear feeds),
+  `["I", "V"]` (circular feeds), both from the two parallel hands, or
+  `["I", "Q", "U", "V"]`, from all four correlations. Only the necessary
+  correlations are read.
+- A sample with a flag in one of its correlations is not used in any of them.
+  All planes thus have the same uv coverage and the same PSF.
+- The image of a cross hand is complex. Stokes images are real.
+
+## The exact PSF subtraction
+
+`exact_psf_subtraction` (cube, Hogbom) subtracts a PSF of twice the image size.
+This PSF is not in `img_xds`, because its coordinates are different. It goes to
+the deconvolver as `deconvolve_params["subtraction_psf_cube"]`. The fit of the
+beam and the restore use the PSF of the image size.
+
+## Primary beams
+
+- Cube and continuum imaging use the exact Airy disk of the antenna by default,
+  as the power beam (`ipower=2`). The two are the same beam.
+- `casa_airy` is the beam of CASA, which is wrong. It is only for comparisons
+  with CASA, and a user must ask for it.
+- The diameters of the dish and the blockage that a user does not give come from
+  one lookup, `antenna_beams/beam_models.py::airy_disk_diameters`, by telescope
+  and physical dish. Cube and continuum drivers call `complete_primary_beam_params`
+  once and pass the same top-level `primary_beam_params` to all tasks. An antenna
+  that is not in the table, or an array with more than one kind, is an error.
+- The corrected image is `(M / P) * B + R / P`: divide the model `M` and the
+  residual `R` by the primary beam `P`, then convolve the model with the clean
+  beam `B`. For Taylor terms the division is that of polynomials. CASA divides
+  after the convolution, which is wrong beside each source
+  (`test_primary_beam_corrected_restore.py`).
+
+## Configuration checks
+
+`config_check/` has all checks of imaging parameters. Its
+[README](config_check/README.md) describes them.
+
+- `check_residual_update`, `check_model_update` and `check_driver_workflow` do
+  not call each other. `check_config` calls the three.
+- A check does not change the configuration and does not add defaults.
+- Each public function checks its parameters if `input_checked=False`. After
+  its own check, a function passes `input_checked=True` to the functions that
+  it calls. Pass it only with parameters that did not change.
+- `input_checked` is for the configuration only. Checks of data, shapes and
+  results always run.
+- Mosaic modes have their place in the checks and raise `NotImplementedError`.
+
+## Names in the loop
+
+**Cycle control** (`utils/cycle_control.py`) decides between the residual update
+and the model update if an image needs another cycle. **Iteration control** is
+the stop test in the deconvolver. `threshold_per_cycle` and
+`max_iter_per_cycle_updated` are the limits that cycle control gives to the
+deconvolver.

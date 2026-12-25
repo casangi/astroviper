@@ -328,6 +328,12 @@ def _typed(value, dtype):
     )
 
 
+def _samples(value, dtypes):
+    """Whether the binding reads ``value`` as samples in place: an ndarray (or
+    subclass) of one of ``dtypes`` in native byte order, with any strides."""
+    return isinstance(value, np.ndarray) and value.dtype in dtypes
+
+
 def _int_argument(value):
     """Whether pybind11's ``int`` caster, with conversions, takes ``value``: a
     ``float`` (NumPy's ``float64`` included) is refused, an integer
@@ -363,11 +369,13 @@ def _accepted(entry, v):
     image, normalization = v["image"], v["normalization"]
     if not (isinstance(image, np.ndarray) and isinstance(normalization, np.ndarray)):
         return False  # py::array converts anything else into a new array
-    typed = {name: _F64 for name in ("uvw", "frequency_coord", "weight", "l", "m")}
+    typed = {name: _F64 for name in ("uvw", "frequency_coord", "l", "m")}
     typed |= dict.fromkeys(("frequency_map", "time_map", "pol_map"), _I64)
-    if entry == IMAGE:
-        typed["vis_data"] = _C128
     if not all(_typed(v[name], dtype) for name, dtype in typed.items()):
+        return False
+    if not _samples(v["weight"], (_F32, _F64)):
+        return False
+    if entry == IMAGE and not _samples(v["vis_data"], (_C64, _C128)):
         return False
     if not _int_argument(v["processing_function_threads"]):
         return False
@@ -1287,21 +1295,35 @@ DECLINES = {
     "m_length": Decline(
         _with(m=lambda x: x[:-1].copy()), ARGS, RAISES, (_RT, "image column")
     ),
-    # pybind11's TypeErrors: the large inputs are never converted; names; the thread count
-    "vis_complex64": Decline(
-        _with(vis_data=lambda x: x.astype(np.complex64)), ARGS, RAISES, _TE
+    # the samples are single or double precision, never converted
+    "vis_float64": Decline(
+        _with(vis_data=lambda x: x.real.copy()),
+        ARGS,
+        RAISES,
+        (_RT, "vis_data has wrong dtype; expected native complex64 or complex128 "),
     ),
-    "vis_not_c_contiguous": Decline(
-        _with(vis_data=np.asfortranarray), ARGS, RAISES, _TE
+    "vis_big_endian": Decline(
+        _with(vis_data=lambda x: x.astype(">c16")),
+        ARGS,
+        RAISES,
+        (_RT, "vis_data has non-native byte order"),
     ),
+    "weight_int64": Decline(
+        _with(weight=lambda x: x.astype(np.int64)),
+        ARGS,
+        RAISES,
+        (_RT, "weight has wrong dtype; expected native float32 or float64 "),
+    ),
+    "uv_weight_big_endian": Decline(
+        _with(weight=lambda x: x.astype(">f8")),
+        ARGS,
+        RAISES,
+        (_RT, "weight has non-native byte order"),
+        UV,
+    ),
+    # pybind11's TypeErrors: uvw is never converted; names; the thread count
     "uvw_float32": Decline(
         _with(uvw=lambda x: x.astype(np.float32)), ARGS, RAISES, _TE
-    ),
-    "weight_float32": Decline(
-        _with(weight=lambda x: x.astype(np.float32)), ARGS, RAISES, _TE
-    ),
-    "uv_weight_float32": Decline(
-        _with(weight=lambda x: x.astype(np.float32)), ARGS, RAISES, _TE, UV
     ),
     "map_float64": Decline(
         _with(pol_map=lambda x: x.astype(np.float64)), ARGS, RAISES, _TE

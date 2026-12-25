@@ -960,7 +960,7 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "aligned, C-contiguous (m_pol, n_l, n_m) ndarray of float32, float64, complex64 "
                "or complex128 (such as model[a_time, a_chan]), read in place without the GIL; "
                "pol_map: 1-D int64, values in [0, m_pol); m: 1-D float64 of n_m values; "
-               "threads: processing_function_threads (<= 0: the hardware concurrency). Runs "
+               "threads: processing_function_threads (below 1: one). Runs "
                "analyse_plane, the analysis of decide and dft_predict: None where a referenced "
                "value is not finite or too large for path S, else a dict: components (a tuple "
                "of (pol, part)), correlations (per visibility polarization (re, im, re_sign, "

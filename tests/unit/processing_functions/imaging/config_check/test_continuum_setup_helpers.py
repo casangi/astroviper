@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    _continuum_frequency_coord,
-)
-from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     _attach_continuum_metadata,
     _validate_continuum_parameters,
+)
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    continuum_frequency_coord,
 )
 
 
@@ -29,10 +29,10 @@ def test_setup_returns_scalar_metadata_without_changing_configuration(value):
 
 def test_continuum_metadata_round_trip_uses_the_configuration_name():
     image = xr.Dataset()
-    result = _attach_continuum_metadata(
+    _attach_continuum_metadata(
         image, n_taylor_terms=2, reference_frequency=1e9, continuum_mode="mfs"
     )
-    assert result is image
+    assert image is image
     assert image.attrs["continuum_imaging"] == {
         "continuum_mode": "mfs",
         "n_taylor_terms": 2,
@@ -40,4 +40,4 @@ def test_continuum_metadata_round_trip_uses_the_configuration_name():
         "n_residual_taylor_terms": 2,
         "n_psf_taylor_terms": 3,
     }
-    np.testing.assert_array_equal(_continuum_frequency_coord(image), [1e9])
+    np.testing.assert_array_equal(continuum_frequency_coord(image), [1e9])

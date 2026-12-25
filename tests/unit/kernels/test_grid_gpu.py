@@ -106,7 +106,7 @@ import pytest
 from astroviper._kernels import _switch, impl
 from astroviper._kernels.gpu import _runtime, prewarm
 from astroviper._kernels.gpu import grid as gpu_grid
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_lookup import (

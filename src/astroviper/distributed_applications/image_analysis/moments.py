@@ -8,12 +8,12 @@ set of moment maps.  It follows the same approach as
 1. create the empty output image on disk (coordinates with the moment axis
    collapsed to size 1, plus the per-moment data groups),
 2. pre-allocate the ``SKY_MOMENT_*`` data variables on disk with
-   :func:`astroviper.utils.io.create_empty_data_variables_on_disk`,
+   :func:`astroviper.utils.io.image_store.create_empty_data_variables_on_disk`,
 3. map the per-chunk node task
    :func:`astroviper.node_tasks.image_analysis.moments`, which loads only its
    own chunk of the sky (and optional mask) variables and writes its own
    slice of every moment map in parallel via
-   :func:`astroviper.utils.io.write_result_chunk_to_disk_using_zarr`.
+   :func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.
 
 The moment axis itself is never parallelized here (every moment needs the
 full axis), so the graph is chunked along another axis: ``frequency`` by
@@ -40,7 +40,7 @@ chunked (a partial read of an on-disk chunk decodes the whole chunk).
    the parallel axis is derived from the per-chunk estimate
    ``accumulators(map cells) + memory_budget_gb + decode transient`` for
    streamed moments (or the slab + median copies otherwise) and the
-   available threads / memory (:func:`calculate_data_chunking`). With
+   available threads / memory (:func:`~astroviper.utils.data_partitioning.calculate_data_chunking`). With
    streaming, memory almost never constrains the chunk count, which frees
    the choice for I/O efficiency (next point).
 3. **Align parallel chunks with on-disk chunks.** A task whose slice covers
@@ -63,8 +63,7 @@ chunked (a partial read of an on-disk chunk decodes the whole chunk).
    ``zarr.config["async.concurrency"]`` chunks at once; with large on-disk
    chunks this transient (compressed + decoded bytes per in-flight chunk)
    rather than the block can dominate, so set the concurrency from the chunk
-   size and the budget (the Frontera script does this via
-   ``ZARR_ASYNC__CONCURRENCY``).
+   size and the budget (``ZARR_ASYNC__CONCURRENCY``).
 """
 
 import os
@@ -76,10 +75,6 @@ import toolviper.utils.parameter
 import xarray as xr
 from numcodecs import Blosc
 
-# Import the node task directly from its module: the module and the function
-# share the name "moments", so the package attribute
-# node_tasks.image_analysis.moments is ambiguous (module vs function)
-# depending on import order.
 from astroviper.node_tasks.image_analysis.moments import (
     moments as _moments_node_task,
 )
@@ -98,6 +93,12 @@ from astroviper.processing_functions.image_analysis.moments import (
 from astroviper.utils.data_group_tools import modify_data_groups_xds
 from astroviper.utils.param_docs import shares_param_docs
 
+# Import the node task directly from its module: the module and the function
+# share the name "moments", so the package attribute
+# node_tasks.image_analysis.moments is ambiguous (module vs function)
+# depending on import order.
+from astroviper.utils.task_records import gather_timing
+
 # The toolviper parameter-check schema lives next to this module (rather than
 # in a central config/ directory) so it is easy to find; point the validator
 # at it.
@@ -113,8 +114,8 @@ ALLOWED_PARALLEL_AXES = ("frequency", "l", "m", "time")
 # baseline + decoded read block + zarr decode transient + accumulators -- is
 # aimed at MOMENTS_MEMORY_FRACTION of the per-thread memory.
 # MOMENTS_TASK_BASELINE_GB is the measured non-read footprint (interpreter +
-# dask worker + xarray/zarr machinery + output maps: ~0.7 GB observed on the
-# 2026-08-23 Frontera run, kept with headroom).
+# dask worker + xarray/zarr machinery + output maps: about 0.7 GB), with
+# headroom.
 MOMENTS_MEMORY_FRACTION = 0.8
 MOMENTS_TASK_BASELINE_GB = 1.5
 
@@ -174,33 +175,6 @@ def _open_input_image(input_image_store, selection):
 
         img_xds = open_image(input_image_store)
     return img_xds.isel(selection)
-
-
-def _collect_dataframes(results, frames):
-    """Recursively collect the node tasks' timing frames from the compute result.
-
-    Each node task returns ``{"timing_node_tasks": DataFrame}``; when the graph
-    was built with ``monitor_resources_seconds`` graphviper adds a
-    ``"resource_usage"`` dict-of-series which is folded into that task's
-    one-row frame as list-valued columns (``time_seconds``, ``cpu_percent``,
-    ``memory_rss_bytes``, ...) plus scalars (``sample_interval_seconds``,
-    page-fault counts) -- the same layout as the imaging driver.
-    """
-    import pandas as pd
-
-    if isinstance(results, dict) and "timing_node_tasks" in results:
-        timing = results["timing_node_tasks"]
-        usage = results.get("resource_usage")
-        if usage is not None:
-            timing = timing.copy()
-            for key, value in usage.items():
-                timing[key] = [value] if isinstance(value, list) else value
-        frames.append(timing)
-    elif isinstance(results, pd.DataFrame):
-        frames.append(results)
-    elif isinstance(results, list | tuple):
-        for item in results:
-            _collect_dataframes(item, frames)
 
 
 @shares_param_docs
@@ -324,17 +298,21 @@ def moments(
         If ``True`` an existing store the moment maps are written to is
         overwritten; otherwise its presence, or that of
         ``moments_image_store``, raises ``RuntimeError`` (see Notes).
-    memory_budget_gb : float, default 1.0
-        Memory budget (GiB) for one streaming read request of a node task
-        along the moment axis, covering the decoded block AND the zarr
-        decode transient (see
+    memory_budget_gb : float or None, default None
+        Memory budget (GiB) for one read request of a node task along the
+        moment axis, covering the decoded block AND the zarr decode transient
+        (see
         :func:`~astroviper.node_tasks.image_analysis.moments.moment_axis_read_block`).
-        ``None`` (default) targets a TOTAL task footprint of ~80% of the
-        per-thread memory (``MOMENTS_MEMORY_FRACTION`` x memory_per_thread
-        minus the ``MOMENTS_TASK_BASELINE_GB`` process baseline) -- as few,
-        large read requests as the worker's memory allows; an explicit value
-        is clamped to that same ceiling. Ignored by the ``median`` slab
-        path.
+        Without ``median`` the distributed application resolves it: ``None``
+        (its default) gives ``MOMENTS_MEMORY_FRACTION x M - b`` (0.8 M - b),
+        ``M`` the ``memory_per_thread`` and ``b`` the task baseline
+        ``min(MOMENTS_TASK_BASELINE_GB, 0.2 M)`` (1.5 GiB at most), so that a
+        task's TOTAL footprint is about 80% of ``M`` -- as few, large read
+        requests as the worker's memory allows; an explicit value is clamped
+        to that ceiling. With ``median`` the application passes the value on
+        unchanged, and the budget sizes the blocks the node task reads the
+        slab in. The node task reads with 1 GiB for ``None`` (in a direct
+        call, or with ``median`` and the application's default).
 
     monitor_resources_seconds : float, optional
         If set, sample each node task's worker-process CPU / memory / I/O
@@ -352,7 +330,7 @@ def moments(
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
-        (:mod:`astroviper.utils.chunk_io`); ``"xradio"`` reads with XRADIO's
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
         loaders and xarray and writes with zarr-python. A Measurement Set v2
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
@@ -440,7 +418,6 @@ def moments(
     larger than 2048 pixels.
     """
     import dask
-    import pandas as pd
     import zarr
     from graphviper.graph_tools import generate_dask_workflow
     from graphviper.graph_tools.coordinate_utils import (
@@ -454,7 +431,7 @@ def moments(
         get_compute_resources,
         get_thread_info,
     )
-    from astroviper.utils.io import (
+    from astroviper.utils.io.image_store import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
     )
@@ -836,7 +813,7 @@ def moments(
     compute_resources = get_compute_resources("dask", None)
     timing_distributed_application["T_get_compute_resources"] = time.time() - start
     start = time.time()
-    results = dask.compute(dask_graph)
+    results = dask.compute(dask_graph)[0]
     end = time.time()
     timing_distributed_application["T_compute_dask_graph"] = end - start
     timing_distributed_application["compute_start_unixtime"] = start
@@ -846,8 +823,8 @@ def moments(
     if output_image_format == "fits":
         import shutil
 
-        from astroviper.utils.chunk_io import write_fits_image
-        from astroviper.utils.node_task_io import open_image
+        from astroviper.node_tasks.load_data import open_image
+        from astroviper.utils.io.chunk_io import write_fits_image
 
         if os.path.lexists(fits_store):
             shutil.rmtree(fits_store)
@@ -871,15 +848,8 @@ def moments(
         timing_distributed_application["T_write_fits"] = 0.0
 
     start = time.time()
-    frames = []
-    _collect_dataframes(results, frames)
-    timing_node_tasks = pd.DataFrame()
-    if frames:
-        timing_node_tasks = pd.concat(frames, ignore_index=True)
-        if "task_id" in timing_node_tasks:
-            timing_node_tasks = timing_node_tasks.sort_values(
-                "task_id", ignore_index=True
-            )
+    timing_node_tasks, _ = gather_timing(results)
+    timing_node_tasks = timing_node_tasks.sort_values("task_id", ignore_index=True)
     timing_distributed_application["T_collect_timing_node_tasks"] = time.time() - start
 
     application_end = time.time()
@@ -921,7 +891,7 @@ def moments(
         from astroviper.distributed_applications.image_analysis.moments_report import (
             moments_report,
         )
-        from astroviper.utils.report import make_report
+        from astroviper.distributed_applications.reports.report import make_report
 
         return_dict["report"] = make_report(moments_report, return_dict, report=report)
     return return_dict

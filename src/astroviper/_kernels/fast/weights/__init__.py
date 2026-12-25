@@ -2,7 +2,7 @@
 Fast imaging-weight gridder and degridder, selected by ``kernels="weights=fast"``.
 
 ``grid_imaging_weights`` and ``degrid_imaging_weights`` take the arguments of
-the reference entries (``imaging_weighting/grid_imaging_weights_cpp``).
+the reference entries (``imaging_setup/imaging_weighting/grid_imaging_weights_cpp``).
 
 Contract. The reference kernels are serial, so their results do not depend
 on ``processing_function_threads``, which they ignore. Every call that the
@@ -68,7 +68,7 @@ Each call takes one of two paths:
        ``delta_lm`` as the reference's casting conversion makes them;
        ``processing_function_threads`` and ``truncate_uv_cells`` as its int
        and bool conversions take them;
-    3. the reference binding's own checks pass (main's #460 binding): the
+    3. the reference binding's own checks pass: the
        dimensions, C-contiguity (of the array's buffer, as NumPy exports it:
        NumPy's C-contiguity),
        element counts, writable outputs, extents within ``int``, the
@@ -79,40 +79,27 @@ Each call takes one of two paths:
     4. the reference would run the call to its end with defined results:
        no NaN in ``briggs_factors`` (degrid: the reference raises
        ``ValueError`` for a NaN factor that it reads; a declined call gets
-       the reference's outcome); every floating-point
+       the reference's outcome), and every floating-point
        exception masked on the calling thread, as NumPy leaves them (the
        fast path makes the reference's operations in another order across
-       samples, so an unmasked exception would trap elsewhere); and no
-       signalling NaN in a float32 ``data_weights`` (``data_weight``): the
-       reference's float64 copy is NumPy's cast, which reports widening one
-       as an invalid operation (a ``RuntimeWarning`` by default, a
-       ``TypeError`` under ``np.errstate(invalid="raise")`` or a warnings
-       filter ``"error"``), so such a call is the reference's. This row is
-       checked by the call's threads, each scanning an equal part of the
-       array before anything is written;
+       samples, so an unmasked exception would trap elsewhere);
     5. memory: no written array (``grid`` and ``sum_weight``;
        ``imaging_weight``) sharing memory with another array argument;
     6. resources: the call's scratch allocated and its threads started,
        both before anything is written.
 
-Conversions stay the reference's, with one exception (decision D-L7-11, as
-``grid=fast`` takes a complex64 ``vis_data``, user decision U3): a float32
-``data_weights`` (``data_weight``), native and C-contiguous, which the
-reference binding converts into a float64 copy before it runs (the equalized
-WEIGHT data of the unit tests' cube imaging are float32), is read in place
-and each value widened exactly as it is read. The bits are those of the
-reference's run on its copy (quiet NaN payloads included: the host's
-widening, as NumPy's cast; a signalling NaN declines, rule 4), without the
-copy (8 bytes per sample and polarization).
+A ``data_weights`` (``data_weight``) of float32, as the equalized weights of
+cube imaging are, is read in place and each value widened exactly as it is
+read, as the reference reads it.
 
 Every array is read (and written) at any alignment, as the reference reads
 it, so that the arrays that Dask hands its workers at arbitrary offsets run
 without copies.
 
 Threads. An accepted call runs on T threads, T the least of
-``processing_function_threads`` (1 when it is not given; 0 or less means the
-hardware concurrency), the CPUs of the process's affinity mask, and one
-thread per 2**15 samples (at least one), so that small calls run on one. The
+``processing_function_threads`` (1 when it is not given or below 1), the CPUs
+of the process's affinity mask, and one thread per 2**15 samples (at least
+one), so that small calls run on one. The
 caller's thread is one of them; the others are started for the call, in the
 caller's floating-point control state, and joined before it returns. They
 wait for each other (twice per block of the gridder, and once after their
@@ -159,7 +146,7 @@ both values of the ``isa`` option of :func:`bind` select. The extension's
 private entries ``_weights_blocked`` (the same rules and drivers with a given
 block length, bands per thread, thread cap and injected faults; it returns
 the path and the stats, with the rule that a declined call breaks),
-``_accept``, ``_signalling_nan``, ``_fold_sums`` and ``_fp_default`` are for
+``_accept``, ``_fold_sums`` and ``_fp_default`` are for
 the tests and for ``weights=gpu``.
 """
 
@@ -170,7 +157,7 @@ import astroviper._kernels.fast.weights._weights_fast_ext as _fast
 from astroviper._kernels._switch import report_path
 from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.weights._weights_fast_ext import DECLINED, ISA
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
     _grid_imaging_weights_ext as _reference,
 )
 

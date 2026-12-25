@@ -2,18 +2,21 @@
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_boolean,
-    require_finite_real,
     require_integer,
     require_mapping,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_auto_mask_params,
     check_primary_beam_limit,
     check_taylor_count,
 )
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    check_continuum_taylor_layout,
+)
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.value_checks import require_finite_real
 
 # ========================================================================
 # Configuration checks
@@ -46,16 +49,20 @@ def check_model_update(config, *, mode, require_complete=False):
     ValueError
         If the deconvolver, Taylor order, or thresholds are invalid.
     NotImplementedError
-        If multifield imaging is requested.
+        If mosaic imaging is requested.
     """
     # ========================================================================
     # 1. Validation context
     # ========================================================================
 
     # --- Supported imaging mode ---
-    # Reject multifield requests until their model-update path is implemented.
+    # Reject mosaic requests until their model-update path is implemented.
     mode.require_supported()
     require_mapping("config", config)
+
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
 
     deconvolver = config.get("deconvolver")
     image_params = require_mapping("image_params", config.get("image_params", {}))
@@ -113,7 +120,7 @@ def check_model_update(config, *, mode, require_complete=False):
     # built or cannot run here; None selects the reference kernels and imports
     # nothing.
     if config.get("kernels") is not None:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 
@@ -127,11 +134,11 @@ def check_model_update(config, *, mode, require_complete=False):
             raise ValueError("Cube imaging supports only n_taylor_terms=1.")
 
     # --- Required Taylor order ---
-    # An explicit Asp/MT-MFS image configuration must specify its number of terms.
-    # Leaf model-update calls take image products instead of image_params.
+    # No stage has a default for the number of terms. Leaf model-update calls
+    # take image products instead of image_params.
     if (
         mode.imaging_kind == "continuum"
-        and deconvolver in ("asp", "mtmfs")
+        and deconvolver is not None
         and "image_params" in config
         and "n_taylor_terms" not in image_params
     ):
@@ -140,24 +147,11 @@ def check_model_update(config, *, mode, require_complete=False):
         )
 
     if mode.imaging_kind == "continuum" and "n_taylor_terms" in image_params:
-        n_taylor_terms = image_params["n_taylor_terms"]
-
         # --- Positive integer Taylor order ---
         # Booleans and fractional counts cannot define a Taylor basis.
-        check_taylor_count(n_taylor_terms)
-
-        # --- Single-term deconvolver compatibility ---
-        # Högbom and Asp update only the constant term of a continuum model.
-        if deconvolver in ("hogbom", "asp") and n_taylor_terms != 1:
-            raise ValueError(
-                f"Continuum {deconvolver} requires n_taylor_terms=1. "
-                "Use deconvolver='mtmfs' for 2 to 4 Taylor terms."
-            )
-
-        # --- MT-MFS compatibility ---
-        # The current continuum MT-MFS path supports two to four terms.
-        if deconvolver == "mtmfs" and not 2 <= n_taylor_terms <= 4:
-            raise ValueError("Continuum mtmfs requires n_taylor_terms between 2 and 4.")
+        check_taylor_count(image_params["n_taylor_terms"])
+        if deconvolver is not None:
+            check_deconvolver_taylor_terms(deconvolver, image_params["n_taylor_terms"])
 
     # ========================================================================
     # 4. Stopping controls and iteration budgets
@@ -218,7 +212,7 @@ def check_model_update(config, *, mode, require_complete=False):
 
     # --- Recognized control names ---
     # Misspellings must fail here rather than leave a requested control unused.
-    allowed_controls = {
+    common_controls = {
         "gain",
         "max_iter",
         "max_cycles",
@@ -238,35 +232,30 @@ def check_model_update(config, *, mode, require_complete=False):
         "record_iteration_history",
         "exact_psf_subtraction",
         "subtraction_psf_cube",
-        "scales",
-        "small_scale_bias",
-        "mask_threshold",
         "entropy_stop",
         "entropy_max_snr",
         "entropy_spatial_bins",
         "entropy_flux_bins",
-        "asp_stop_after_hogbom_run",
-        "asp_residual_components",
-        "asp_scale_significance",
-        "asp_residual_component_max_epsilon_fraction",
-        "asp_residual_component_floor_at_threshold",
-        "asp_residual_component_min_fraction",
-        "asp_residual_component_noise_floor",
-        "asp_residual_component_switch_factor",
-        "asp_residual_component_positive_only",
-        "asp_no_change_tolerance",
-        "asp_min_mask_coverage",
-        "asp_significance",
-        "asp_significance_gain",
-        "asp_fused_threshold",
-        "asp_largest_scale",
-        "asp_scale_normalization_method",
-        "asp_psf_width",
-        "asp_stop_point_mode",
     }
-    unknown = set(controls) - allowed_controls
+    own_controls = {
+        name for candidate in DECONVOLVERS.values() for name in candidate.own_controls
+    }
+    unknown = set(controls) - common_controls - own_controls
     if unknown:
         raise ValueError(f"Unknown cycle/deconvolution controls: {sorted(unknown)}.")
+
+    # --- Controls of another deconvolver ---
+    # A deconvolver must not silently ignore a control that it does not read.
+    if deconvolver is not None:
+        unused = (
+            set(controls)
+            - common_controls
+            - set(DECONVOLVERS[deconvolver].own_controls)
+        )
+        if unused:
+            raise ValueError(
+                f"deconvolver={deconvolver!r} does not use the controls {sorted(unused)}."
+            )
 
     # --- Fixed gain ---
     # High-level imaging supports fixed gain only. Adaptive gain remains an
@@ -362,25 +351,14 @@ def check_model_update(config, *, mode, require_complete=False):
     # Validate the exact list before the kernel can sort or discard any scale.
     if "scales" in controls:
         check_scales(controls["scales"], image_size=image_params.get("image_size"))
-        if deconvolver not in (None, "mtmfs"):
-            raise ValueError("scales is supported only by the mtmfs deconvolver.")
-
-    # --- MT-MFS-only controls ---
-    # Högbom and Asp must not silently ignore a requested multi-scale MT-MFS option.
-    if deconvolver is not None and deconvolver != "mtmfs":
-        unused = set(controls) & {"small_scale_bias", "mask_threshold"}
-        if unused:
-            raise ValueError(
-                f"MT-MFS controls require deconvolver='mtmfs': {sorted(unused)}."
-            )
 
     # ========================================================================
     # 6. Algorithm options and entropy stopping
     # ========================================================================
 
     # --- Algorithm-specific Boolean controls ---
-    # History is available for each current deconvolver; exact subtraction is
-    # restricted to cube Högbom, whose graph supplies the larger subtraction PSF.
+    # The deconvolver classes declare who records the history and who subtracts
+    # a PSF of twice the image size.
     boolean_controls = (
         "asp_stop_after_hogbom_run",
         "asp_residual_components",
@@ -393,11 +371,7 @@ def check_model_update(config, *, mode, require_complete=False):
             require_boolean(name, controls[name])
     for name in ("record_iteration_history", "exact_psf_subtraction"):
         if name in controls:
-            check_hogbom_option(deconvolver, name, controls[name], mode=mode)
-    if deconvolver in ("hogbom", "hogbom_many_threads", "mtmfs"):
-        unsupported = [name for name in controls if name.startswith("asp_")]
-        if unsupported:
-            raise ValueError(f"Asp controls require an Asp deconvolver: {unsupported}.")
+            check_deconvolver_capability(deconvolver, name, controls[name], mode=mode)
 
     # --- Asp scale and normalization controls ---
     # Preserve documented -1 sentinels, but reject unsupported normalization modes.
@@ -649,7 +623,7 @@ def check_taylor_hessian_approximation(
     """
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.config_check._spectral import (
+    from astroviper.processing_functions.imaging.config_check.spectral import (
         make_weighted_taylor_design,
         prepare_spectral_samples,
     )
@@ -779,7 +753,7 @@ def check_taylor_hessian_approximation(
     # The local Gram matrix above cannot diagnose coupling between positions.
     # Build Gaussian channel PSF Fourier blocks with FWHM = lambda / Bmax;
     # the same block diagnostic will inspect actual PSFs in the append node.
-    from astroviper.processing_functions.imaging.config_check._spatial_hessian import (
+    from astroviper.processing_functions.imaging.config_check.spatial_hessian import (
         check_gaussian_spatial_hessian,
     )
 
@@ -821,7 +795,9 @@ def check_model_products(
     img_xds : xarray.Dataset
         Image products; validation never changes their arrays or configuration.
     config : mapping
-        Deconvolver, image parameters, and cycle/deconvolution controls.
+        Deconvolver, image parameters, cycle/deconvolution controls and the FFT
+        library of the spatial Hessian diagnostics (``fft_backend``, ``"numpy"``
+        without one).
     mode : ImagingMode
         Imaging kind and field layout.
     image_data_group_in_name, image_data_group_out_name : str
@@ -830,8 +806,9 @@ def check_model_products(
     hessian_cache : mutable mapping or None, optional
         Workflow-owned mutable cache for content-verified PSF/Hessian diagnostics.
         Reuse requires matching PSF contents, coordinates, precision, Taylor basis,
-        geometry, scales, scale bias, and cell sampling. Changing-product checks
-        always run. None disables reuse; input_checked does not control this cache.
+        geometry, scales, scale bias, cell sampling and FFT library (fft_backend).
+        Changing-product checks always run. None disables reuse; input_checked does
+        not control this cache.
 
     Returns
     -------
@@ -873,10 +850,6 @@ def check_model_products(
     # Continuum processing owns its product contract; cube validation stays here.
     model_name = groups.get(image_data_group_out_name, {}).get("sky", "SKY_MODEL")
     if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
-            check_continuum_model_products,
-        )
-
         check_continuum_model_products(
             residual,
             psf,
@@ -1050,30 +1023,13 @@ def check_model_products(
 
     # --- Derived per-plane controls ---
     # Validate every runtime limit before the first image plane can be modified.
-    if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
-            check_continuum_model_controls,
-        )
+    check_plane_limits(controls, residual, mode=mode)
 
-        check_continuum_model_controls(controls, residual)
-    else:
-        expected_control_shape = (
-            residual.sizes["time"],
-            residual.sizes["frequency"],
-            residual.sizes["polarization"],
-        )
-        for name in ("threshold_per_cycle", "max_iter_per_cycle_updated"):
-            if name not in controls:
-                continue
-            values = require_finite_real(name, controls[name])
-            if values.ndim != 0 and values.shape != expected_control_shape:
-                raise ValueError(
-                    f"{name} must be scalar or have per-plane shape {expected_control_shape}."
-                )
-            if np.any(values < 0) or (
-                name == "max_iter_per_cycle_updated" and values.dtype.kind not in "iu"
-            ):
-                raise ValueError(f"{name} contains invalid per-plane limits.")
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    taylor_basis = DECONVOLVERS[deconvolver].model_basis == "taylor_terms"
 
     # --- Validated effective scales ---
     # Record exactly the native scale values and geometry that were checked.
@@ -1082,7 +1038,7 @@ def check_model_products(
             controls.get("scales", [0.0]),
             image_size=[residual.sizes["l"], residual.sizes["m"]],
         )
-        if deconvolver == "mtmfs"
+        if taylor_basis
         else []
     )
     reference_frequency = config.get("image_params", {}).get(
@@ -1112,7 +1068,7 @@ def check_model_products(
         "taylor_hessian_order_zero_noise_amplification": [],
         "taylor_hessian_spatial_blocks": [],
     }
-    if deconvolver != "mtmfs":
+    if not taylor_basis:
         return diagnostics
 
     # ========================================================================
@@ -1121,12 +1077,13 @@ def check_model_products(
 
     # --- Every per-scale Taylor Hessian ---
     # Validate all planes before any kernel can modify a residual or model plane.
-    from astroviper.processing_functions.imaging.config_check._spatial_hessian import (
+    from astroviper.processing_functions.imaging.config_check.spatial_hessian import (
         check_psf_spatial_hessian,
     )
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
 
     psf_values = psf.transpose(*psf_dims).values
+    fft_backend = config.get("fft_backend", "numpy")
     hessian_fields = (
         "taylor_hessian_condition_number",
         "taylor_hessian_order_zero_noise_amplification",
@@ -1137,7 +1094,7 @@ def check_model_products(
         from collections.abc import MutableMapping
         from copy import deepcopy
 
-        from astroviper.processing_functions.imaging.config_check._hessian_cache import (
+        from astroviper.processing_functions.imaging.config_check.hessian_cache import (
             model_hessian_cache_key,
         )
 
@@ -1149,6 +1106,7 @@ def check_model_products(
             diagnostics,
             small_scale_bias=controls.get("small_scale_bias", 0.0),
             cell_size=config.get("image_params", {}).get("cell_size"),
+            fft_backend=fft_backend,
         )
         if hessian_cache.get("key") == cache_key:
             # Only static diagnostics are reused. All changing-product checks
@@ -1287,6 +1245,7 @@ def check_model_products(
                     "time_index": time_index,
                     "polarization_index": polarization_index,
                 },
+                fft_backend=fft_backend,
             )
             diagnostics["taylor_hessian_spatial_blocks"].append(
                 {
@@ -1312,7 +1271,7 @@ def check_model_products(
 
 
 def check_max_cycles(value, max_psf_fraction=None, *, allow_integral_float=False):
-    """Check cycle limits, retaining the standalone controller's legacy float API.
+    """Check the limit on the number of imaging cycles.
 
     Parameters
     ----------
@@ -1322,7 +1281,7 @@ def check_max_cycles(value, max_psf_fraction=None, *, allow_integral_float=False
     max_psf_fraction : float or None, optional
         Upper cycle fraction; if supplied for auto, it must be below one.
     allow_integral_float : bool, optional
-        Permit integral floating-point values for the standalone controller API.
+        Also accept a float with an integer value.
     """
     if isinstance(value, str) and value == "auto":
         if max_psf_fraction is not None and max_psf_fraction >= 1:
@@ -1344,26 +1303,31 @@ def check_max_cycles(value, max_psf_fraction=None, *, allow_integral_float=False
         raise
 
 
-def check_hogbom_option(deconvolver, name, value, *, mode=None):
-    """Check history/subtraction capabilities, retaining the existing helper API.
+def check_deconvolver_capability(deconvolver, name, value, *, mode=None):
+    """Check an option that only some deconvolvers support.
 
     Parameters
     ----------
     deconvolver : str or None
-        Selected algorithm, or None when the helper has no algorithm context.
-    name : str
-        Capability switch: record_iteration_history or exact_psf_subtraction.
+        Selected algorithm, or None when the caller has no algorithm context.
+    name : {"record_iteration_history", "exact_psf_subtraction"}
+        The option.
     value : bool
-        Whether the capability is enabled.
+        Whether the option is requested.
     mode : ImagingMode or None, optional
         Workflow context; continuum does not provide a double-sized subtraction
         PSF.
     """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
     require_boolean(name, value)
+    if not value:
+        return
     # Continuum graphs never provide the double-sized subtraction PSF.
     if (
-        value
-        and name == "exact_psf_subtraction"
+        name == "exact_psf_subtraction"
         and mode is not None
         and mode.imaging_kind == "continuum"
     ):
@@ -1372,18 +1336,54 @@ def check_hogbom_option(deconvolver, name, value, *, mode=None):
             f"(deconvolver={deconvolver!r}): the continuum graph makes no PSF "
             "of twice the image size."
         )
-    supported = (None, "hogbom", "hogbom_many_threads")
-    if name == "record_iteration_history":
-        supported = (*supported, "asp", "mtmfs")
-    if value and deconvolver not in supported:
-        implementations = (
-            "Hogbom, Asp, and MT-MFS"
-            if name == "record_iteration_history"
-            else "Hogbom"
-        )
+    capability = {
+        "record_iteration_history": "records_iteration_history",
+        "exact_psf_subtraction": "subtracts_double_size_psf",
+    }[name]
+    supported = [
+        key for key, candidate in DECONVOLVERS.items() if getattr(candidate, capability)
+    ]
+    if deconvolver is not None and deconvolver not in supported:
         raise ValueError(
-            f"{name} is supported only by {implementations} deconvolvers; received {deconvolver!r}."
+            f"{name} is supported only by the deconvolvers {supported}; "
+            f"received {deconvolver!r}."
         )
+
+
+def check_deconvolver_taylor_terms(deconvolver, n_taylor_terms):
+    """Require a number of Taylor terms that the deconvolver can update.
+
+    Parameters
+    ----------
+    deconvolver : str
+        Registry name of the deconvolver.
+    n_taylor_terms : int
+        Number of Taylor terms of the continuum model.
+    """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    lowest, highest = DECONVOLVERS[deconvolver].n_taylor_terms_range
+    if lowest <= n_taylor_terms <= highest:
+        return
+    allowed = f"={lowest}" if lowest == highest else f" between {lowest} and {highest}"
+    alternatives = [
+        name
+        for name, candidate in DECONVOLVERS.items()
+        if "continuum" in candidate.imaging_kinds
+        and candidate.n_taylor_terms_range[0]
+        <= n_taylor_terms
+        <= candidate.n_taylor_terms_range[1]
+    ]
+    message = (
+        f"Continuum {deconvolver} requires n_taylor_terms{allowed}; "
+        f"received {n_taylor_terms}."
+    )
+    if alternatives:
+        names = " or ".join(map(repr, alternatives))
+        message += f" Use deconvolver={names} for {n_taylor_terms} Taylor terms."
+    raise ValueError(message)
 
 
 def check_entropy_controls(controls):
@@ -1438,21 +1438,43 @@ def check_deconvolver(deconvolver, *, mode):
     Restoration needs the algorithm name without the iteration controls and
     Taylor configuration required when actually updating a model.
     """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
     mode.require_supported()
-    if mode.imaging_kind == "continuum":
-        allowed_deconvolvers = ("hogbom", "asp", "mtmfs")
-    else:
-        allowed_deconvolvers = (
-            "hogbom",
-            "hogbom_many_threads",
-            "asp",
-        )
+    allowed_deconvolvers = tuple(
+        name
+        for name, deconvolver_class in DECONVOLVERS.items()
+        if mode.imaging_kind in deconvolver_class.imaging_kinds
+    )
 
     if deconvolver not in allowed_deconvolvers:
         raise ValueError(
             f"Deconvolution algorithm {deconvolver!r} not recognized; {mode.imaging_kind} deconvolver must be one of "
             f"{allowed_deconvolvers}; received {deconvolver!r}."
         )
+
+
+def check_imager(imager, *, imaging_kind):
+    """Require a registered imager of this spectral imaging kind.
+
+    Parameters
+    ----------
+    imager : str
+        Registry name of the imager.
+    imaging_kind : {"cube", "continuum"}
+        Spectral imaging kind that the caller runs, for any field layout.
+    """
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    allowed_imagers = tuple(
+        name
+        for name, imager_class in IMAGERS.items()
+        if imager_class.imaging_kind == imaging_kind
+    )
+    if imager not in allowed_imagers:
+        raise ValueError(f"imager must be one of {allowed_imagers}.")
 
 
 def check_cycle_heuristic_parameters(config):
@@ -1468,7 +1490,7 @@ def check_cycle_heuristic_parameters(config):
 
     # --- Shared iteration policy ---
     # Validate the originals before helpers turn them into Python scalars.
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CUBE_SINGLE_FIELD,
     )
 
@@ -1537,3 +1559,142 @@ def check_psf_fit_counts(name, value):
         raise ValueError(message)
     if name == "npix_window" and np.any(values % 2 == 0):
         raise ValueError("npix_window must contain odd counts.")
+
+
+@shares_param_docs
+def check_continuum_model_products(residual, psf, *, deconvolver, model=None):
+    """Check actual model-update products before any image plane is changed.
+
+    Parameters
+    ----------
+    residual, psf : xarray.DataArray
+        Residual Taylor stack and corresponding PSF Taylor-order stack.
+    deconvolver : {"hogbom", "asp", "mtmfs"}
+        Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
+        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
+        for two to four terms. ``"asp"``
+        (C++, adaptive scale pixel) cleans Taylor term zero only and needs
+        ``image_params["n_taylor_terms"] = 1``. In MVC its significance test
+        (``asp_scale_significance``) needs a ``clean_mask`` or an automatic mask
+        that leaves more pixels of the primary-beam support outside it than the
+        image has outside that support: Asp takes the noise from the median
+        absolute deviation of the pixels outside its mask, and MVC sets the
+        residual to 0 outside the support. Without either that noise is 0, or
+        after the residual-shaped components that of their sidelobes there (a
+        warning is logged). ``"mtmfs"`` (C++, multi-term multi-frequency
+        synthesis) cleans the Taylor terms together and needs
+        ``image_params["n_taylor_terms"]`` from 2 to 4. Other values are
+        refused before anything is written, without substituting another algorithm
+        or Taylor order.
+    model : xarray.DataArray, optional
+        Existing model, when present. Its basis and geometry must match the
+        residual. A first update may create this product after validation.
+
+    Notes
+    -----
+    Checks inspect dimensions, precision, and coordinates without reading image
+    pixels. Configuration validation, masks, and numerical Hessian diagnostics
+    are handled separately. No products are changed or converted.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_deconvolver_taylor_terms,
+    )
+
+    # --- Taylor stacks and backend capacity ---
+    # The actual residual fixes every PSF order even for prechecked configuration.
+    nterms = residual.sizes.get("taylor_term")
+    check_continuum_taylor_layout(
+        residual,
+        name=residual.name,
+        term_dimension="taylor_term",
+        expected_count=nterms,
+    )
+    check_continuum_taylor_layout(
+        psf,
+        name=psf.name,
+        term_dimension="psf_taylor_order",
+        expected_count=2 * nterms - 1,
+    )
+    check_deconvolver_taylor_terms(deconvolver, nterms)
+
+    # --- Working precision ---
+    # Native residual updates require real floating storage. Matching precision
+    # prevents hidden conversions and applies to both PSF and existing model.
+    if residual.dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise TypeError("Residual products must use float32 or float64.")
+
+    # --- Model basis and shared product geometry ---
+    # Equal array shapes alone do not guarantee the same sky coordinates.
+    for product in (psf, model):
+        if product is None:
+            continue
+        name = product.name
+        if product.dtype != residual.dtype:
+            raise TypeError(
+                f"{name} and residual must have the same working precision."
+            )
+        if product is model:
+            check_continuum_taylor_layout(
+                model, name=name, term_dimension="taylor_term", expected_count=nterms
+            )
+            if (
+                "taylor_term" in model.coords
+                and "taylor_term" in residual.coords
+                and not np.array_equal(model.taylor_term, residual.taylor_term)
+            ):
+                raise ValueError(
+                    f"{name} and residual have incompatible taylor_term coordinates."
+                )
+        for dimension in ("time", "polarization", "l", "m"):
+            if product.sizes[dimension] != residual.sizes[dimension]:
+                raise ValueError(
+                    f"{name} and residual have incompatible {dimension} geometry."
+                )
+            if (
+                dimension in product.coords
+                and dimension in residual.coords
+                and not np.array_equal(product[dimension], residual[dimension])
+            ):
+                raise ValueError(
+                    f"{name} and residual have incompatible {dimension} coordinates."
+                )
+
+
+def check_plane_limits(controls, residual, *, mode):
+    """Check the threshold and the iteration limit of each plane of a residual.
+
+    Parameters
+    ----------
+    controls : mapping
+        ``threshold_per_cycle`` and ``max_iter_per_cycle_updated``, where given:
+        a scalar or a ``(time, frequency, polarization)`` array, finite and
+        nonnegative, the iteration limit an integer.
+    residual : xarray.DataArray
+        Residual whose layout is already checked. Its pixels are not read.
+    mode : ImagingMode
+        The planes of a cube are its channels; the Taylor stack of a continuum
+        image has one frequency plane.
+    """
+    import numpy as np
+
+    from astroviper.utils.value_checks import require_finite_real
+
+    expected_shape = (
+        residual.sizes["time"],
+        residual.sizes["frequency"] if mode.imaging_kind == "cube" else 1,
+        residual.sizes["polarization"],
+    )
+    for name in ("threshold_per_cycle", "max_iter_per_cycle_updated"):
+        if name not in controls:
+            continue
+        values = require_finite_real(name, controls[name])
+        if values.ndim != 0 and values.shape != expected_shape:
+            raise ValueError(
+                f"{name} must be scalar or have per-plane shape {expected_shape}."
+            )
+        if np.any(values < 0) or (
+            name == "max_iter_per_cycle_updated" and values.dtype.kind not in "iu"
+        ):
+            raise ValueError(f"{name} contains invalid per-plane limits.")

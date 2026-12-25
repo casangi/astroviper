@@ -443,7 +443,7 @@ DECLINED = {
     "threads None": _args(processing_function_threads=None),
     "float threads": _args(processing_function_threads=2.0),
     "bool threads": _args(processing_function_threads=True),
-    "unknown backend": _args(fft_backend="numpy"),
+    "unknown backend": _args(fft_backend="fftw"),
     "backend not a string": _args(fft_backend=3),
     "overwrite 1": _args(overwrite_input=1),
     "overwrite None": _args(overwrite_input=None),
@@ -695,7 +695,7 @@ def test_the_trace_names_each_calls_path(device, tmp_path):
     wrappers["fft_lm_to_uv"](x[:64, :64].copy())  # below the floor
     wrappers["fft_lm_to_uv"](np.asfortranarray(x))  # declined
     with pytest.raises(ValueError):  # the reference's error, declined
-        wrappers["ifft_uv_to_lm"](x, fft_backend="numpy")
+        wrappers["ifft_uv_to_lm"](x, fft_backend="fftw")
     gpu_record, routed, declined, failed = records()
     assert [r["path"] for r in records()] == ["gpu", "routed", "declined", "declined"]
     assert {r["impl"] for r in records()} == {"gpu"}
@@ -839,8 +839,9 @@ def test_without_a_device_the_first_gpu_call_raises(device, run_python):
 
 CALLERS = """
 import json, sys, types, numpy as np, xarray as xr
-from astroviper.processing_functions.imaging import feather, fft_normalize_anti_alias_gridder as m
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+from astroviper.processing_functions.imaging import feather
+from astroviper.processing_functions.imaging.normalization import fourier_transform as m, normalize_image
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     CASA_GRIDDING_KERNEL_PARAMS, make_gridding_kernel,
 )
 
@@ -859,10 +860,10 @@ image = xr.Dataset(
         "residual": {"visibility": "VISIBILITY", "visibility_normalization": "VISIBILITY_NORMALIZATION"},
         "model": {"sky": "SKY_MODEL"}}},
 )
-m.ifft_norm_img_xds(image, {"image_size": [32, 32]}, image_data_group_in_name="residual",
+normalize_image.ifft_norm_img_xds(image, {"image_size": [32, 32]}, image_data_group_in_name="residual",
                     image_data_group_out_name="residual", image_data_group_out_modified={"sky": "SKY_RESIDUAL"},
-                    gridding_kernel=kernel, kernels=KERNELS)
-m.fft_norm_img_xds(image, {"image_size": [32, 32], "fft_padding": 1.25}, gridding_kernel=kernel,
+                    gcf_xds=kernel, kernels=KERNELS)
+normalize_image.fft_norm_img_xds(image, {"image_size": [32, 32], "fft_padding": 1.25}, gcf_xds=kernel,
                    kernels=KERNELS)
 print("RESULT", json.dumps(names))
 """
@@ -871,9 +872,9 @@ print("RESULT", json.dumps(names))
 def test_the_modules_callers_run_the_gpu_entries_and_feather_holds_its_own(
     device, run_python, tmp_path
 ):
-    """With ``kernels`` selecting fft=gpu (a floor of 0) the FFT module's image
-    and model transforms call the GPU entries, and feather.py holds the
-    module's own functions (nothing is rebound)."""
+    """With ``kernels`` selecting fft=gpu (a floor of 0) the normalization's image
+    and model transforms call the GPU entries, and feather.py holds
+    ``fourier_transform``'s own functions (nothing is rebound)."""
     trace = tmp_path / "trace"
     kernels = {"selection": "fft=gpu", "gpu_min_size": {"fft": 0}, "trace": str(trace)}
     out = run_python("-c", CALLERS, json.dumps(kernels))
@@ -889,7 +890,9 @@ def test_the_modules_callers_run_the_gpu_entries_and_feather_holds_its_own(
     ]
     assert {r["shapes"]["0"] == [40, 40] for r in records} == {True}
     module, entries, callers = SELF_HOOKED["fft"]
-    assert entries == ENTRIES and callers == (f"{module.rpartition('.')[0]}.feather",)
+    assert entries == ENTRIES and callers == (
+        "astroviper.processing_functions.imaging.feather",
+    )
 
 
 def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device):
@@ -981,7 +984,7 @@ SPIED = """
 import json, sys, numpy as np
 from astroviper._kernels import impl
 from astroviper._kernels._switch import wrap
-from astroviper.processing_functions.imaging import fft_normalize_anti_alias_gridder as m
+from astroviper.processing_functions.imaging.normalization import fourier_transform as m
 
 KERNELS = json.loads(sys.argv[1])
 for entry in ("ifft_uv_to_lm", "fft_lm_to_uv"):  # as the test plugin rebinds them
@@ -1015,7 +1018,7 @@ print("RESULT", json.dumps({
 def test_a_spy_set_before_the_first_call_is_not_the_reference(
     request, run_python, tmp_path, selection, floor
 ):
-    """The reference of the FFT module's entries, once the test plugin has
+    """The reference of ``fourier_transform``'s entries, once the test plugin has
     rebound them (``_switch.wrap``), is the module's own function, whatever
     its attribute holds at the first call: with a spy installed first
     (calling the wrapper it replaced) fft=ref would run the spy as the

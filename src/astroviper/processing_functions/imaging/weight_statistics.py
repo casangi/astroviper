@@ -22,8 +22,9 @@ simulation without noise writes ``WEIGHT = 1``).
 """
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-SPEED_OF_LIGHT = 299792458.0  # m/s
+from astroviper.utils.param_docs import shares_param_docs
 
 # Samples (time x baseline x frequency x polarization) per block of whole
 # integrations in calculate_weight_statistics_single_field; the copies and
@@ -69,10 +70,10 @@ def valid_sample_mask(weight, weight_imaging, flag):
 
 
 def accumulate_correlation_weight_sums(
-    weight, weight_imaging, flag, image_channel_map, n_image_channels, sums=None
+    weight, weight_imaging, flag, image_channel_map, n_image_channels, sums
 ):
     """Add the per image channel and correlation weight sums of one measurement
-    set, or of a block of its integrations, to ``sums``.
+    set, or of a block of its integrations, to ``sums``, in place.
 
     Parameters
     ----------
@@ -87,28 +88,30 @@ def accumulate_correlation_weight_sums(
         Image channel of every visibility channel.
     n_image_channels : int
         Number of image channels.
-    sums : dict, optional
-        Sums of earlier calls to add to (updated in place); ``None`` starts
-        from zero.
-
-    Returns
-    -------
-    dict
+    sums : dict
+        Sums of earlier calls, changed in place: the sums of this call are added
+        to them. An empty dict starts from zero. Its entries are
         ``{name: numpy.ndarray of shape (n_image_channels, polarization)}`` for
         the names in :data:`CORRELATION_WEIGHT_SUM_NAMES`, plus ``n_samples``
         and ``n_flagged`` of shape ``(n_image_channels,)``: every sample
         (time, baseline, visibility channel, correlation) and those excluded
         from the image (flagged, or a non-finite or non-positive natural
         weight).
+
+    Returns
+    -------
+    None
     """
     weight = np.asarray(weight, dtype=np.float64)
     weight_imaging = np.asarray(weight_imaging, dtype=np.float64)
     n_pol = weight.shape[-1]
-    if sums is None:
-        sums = {
-            name: np.zeros((n_image_channels, n_pol))
-            for name in CORRELATION_WEIGHT_SUM_NAMES
-        }
+    if not sums:
+        sums.update(
+            {
+                name: np.zeros((n_image_channels, n_pol))
+                for name in CORRELATION_WEIGHT_SUM_NAMES
+            }
+        )
         sums["n_samples"] = np.zeros(n_image_channels)
         sums["n_flagged"] = np.zeros(n_image_channels)
 
@@ -139,14 +142,14 @@ def accumulate_correlation_weight_sums(
         np.full(weight.shape[2], weight.shape[0] * weight.shape[1] * n_pol),
     )
     np.add.at(sums["n_flagged"], image_channel_map, excluded.sum(axis=(0, 1, 3)))
-    return sums
 
 
 def accumulate_uv_extent(
-    uvw, frequency, valid, image_channel_map, n_image_channels, extent=None
+    uvw, frequency, valid, image_channel_map, n_image_channels, extent
 ):
     """Add the uv extent (in wavelengths) of the valid samples of one
-    measurement set, or of a block of its integrations, to ``extent``.
+    measurement set, or of a block of its integrations, to ``extent``, in
+    place.
 
     Parameters
     ----------
@@ -161,22 +164,25 @@ def accumulate_uv_extent(
         Image channel of every visibility channel.
     n_image_channels : int
         Number of image channels.
-    extent : dict, optional
-        Extent of earlier calls (updated in place); ``None`` starts empty.
+    extent : dict
+        Extent of earlier calls, changed in place: the extent of this call is
+        merged in. An empty dict starts empty. Its entries are
+        ``uv_distance_max``, ``uv_distance_min`` and ``abs_w_max``, each of
+        shape ``(n_image_channels,)``; ``-inf`` or ``inf`` for a channel
+        without valid samples.
 
     Returns
     -------
-    dict
-        ``uv_distance_max``, ``uv_distance_min`` and ``abs_w_max``, each of
-        shape ``(n_image_channels,)``; ``NaN`` for a channel without valid
-        samples.
+    None
     """
-    if extent is None:
-        extent = {
-            "uv_distance_max": np.full(n_image_channels, -np.inf),
-            "uv_distance_min": np.full(n_image_channels, np.inf),
-            "abs_w_max": np.full(n_image_channels, -np.inf),
-        }
+    if not extent:
+        extent.update(
+            {
+                "uv_distance_max": np.full(n_image_channels, -np.inf),
+                "uv_distance_min": np.full(n_image_channels, np.inf),
+                "abs_w_max": np.full(n_image_channels, -np.inf),
+            }
+        )
     uvw = np.asarray(uvw, dtype=np.float64)
     valid_any = np.asarray(valid).any(axis=-1)  # (time, baseline, frequency)
     uv_distance = np.hypot(uvw[..., 0], uvw[..., 1])[..., np.newaxis]
@@ -191,7 +197,6 @@ def accumulate_uv_extent(
     np.maximum.at(extent["uv_distance_max"], channel, uv_max[has_valid] * scale)
     np.minimum.at(extent["uv_distance_min"], channel, uv_min[has_valid] * scale)
     np.maximum.at(extent["abs_w_max"], channel, w_max[has_valid] * scale)
-    return extent
 
 
 def stokes_weight_statistics(sums, correlation_labels, stokes_labels):
@@ -225,10 +230,10 @@ def stokes_weight_statistics(sums, correlation_labels, stokes_labels):
         sensitivity.
     """
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
-        _select_transform_matrix,
+        select_transform_matrix,
     )
 
-    matrix, in_labels, out_labels = _select_transform_matrix(
+    matrix, in_labels, out_labels = select_transform_matrix(
         frozenset(correlation_labels), "stokes"
     )
     rows = [out_labels.index(stokes) for stokes in stokes_labels]
@@ -297,7 +302,7 @@ def continuum_correlation_weight_sums(
     import xarray as xr
 
     labels = None
-    sums = None
+    sums = {}
     for ms in ps_xdt.values():
         group = ms.attrs["data_groups"][processing_set_data_group_name]
         current = [str(label) for label in ms.polarization.values]
@@ -316,7 +321,7 @@ def continuum_correlation_weight_sums(
                 )
                 for role in ("weight", "weight_imaging", "flag")
             )
-            sums = accumulate_correlation_weight_sums(
+            accumulate_correlation_weight_sums(
                 weight,
                 imaging,
                 flag,
@@ -408,15 +413,14 @@ def calculate_weight_statistics_single_field(
     import xarray as xr
 
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_boundaries,
-        map_visibility_frequencies_to_image,
+        get_frequency_map,
     )
 
     image_frequencies = img_xds.frequency.values
     n_image_channels = image_frequencies.size
     correlation_labels = None
-    sums = None
-    extent = None
+    sums = {}
+    extent = {}
     for ms_xdt in ps_xdt.values():
         data_group = ms_xdt.attrs["data_groups"][processing_set_data_group_name]
         cross = (
@@ -431,14 +435,7 @@ def calculate_weight_statistics_single_field(
             ms_xdt[data_group[role]]
             for role in ("weight", "weight_imaging", "flag", "uvw")
         ]
-        image_channel_map = map_visibility_frequencies_to_image(
-            ms_xdt.frequency.values,
-            image_frequencies,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
-        )
+        image_channel_map = get_frequency_map(img_xds, ms_xdt)
         samples_per_time = int(cross.sum()) * ms_xdt.sizes["frequency"] * len(order)
         times_per_block = max(1, BLOCK_SAMPLES // max(samples_per_time, 1))
         for start in range(0, ms_xdt.sizes["time"], times_per_block):
@@ -450,10 +447,10 @@ def calculate_weight_statistics_single_field(
                 )
                 for variable in variables
             )
-            sums = accumulate_correlation_weight_sums(
+            accumulate_correlation_weight_sums(
                 weight, weight_imaging, flag, image_channel_map, n_image_channels, sums
             )
-            extent = accumulate_uv_extent(
+            accumulate_uv_extent(
                 uvw,
                 ms_xdt.frequency.values,
                 valid_sample_mask(weight, weight_imaging, flag),
@@ -507,4 +504,133 @@ def calculate_weight_statistics_single_field(
             "FLAGGED_FRACTION": (("frequency",), flagged_fraction),
         },
         coords={"frequency": image_frequencies, "polarization": stokes_labels},
+    )
+
+
+@shares_param_docs
+def mfs_channel_imaging_weight_sums(
+    ps_xdt,
+    img_xds,
+    processing_set_data_group_name,
+):
+    """Sum the imaging weights that contribute to each MFS image channel.
+
+    The MFS primary-beam polynomial must use the same spectral weights as the
+    apparent-sky Taylor fit. Imaging weights already encode visibility flags as
+    ``NaN``; summing their finite values therefore produces CASA's ``s_nu``
+    (``weightlist``) directly from the samples used by the gridder. Processing
+    children and visibility channels that map to the same image channel are
+    accumulated into one value per correlation.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or mapping
+        Prepared processing-set partition. Auto-correlations must already have
+        been removed and every child must contain registered imaging weights.
+    img_xds : xarray.Dataset
+        MFS image whose frequency and correlation coordinates define the output.
+    processing_set_data_group_name : str
+        Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
+
+    Returns
+    -------
+    xarray.DataArray
+        Imaging-weight sums with dimensions ``(frequency, polarization)``.
+
+    Raises
+    ------
+    KeyError
+        If a child lacks the data group ``processing_set_data_group_name`` or
+        the variable of its ``weight_imaging`` role.
+    ValueError
+        If a child's imaging weights do not have the dimensions ``time``,
+        ``frequency``, ``polarization`` and one baseline dimension, have a
+        polarization that does not match exactly one image polarization or
+        have an infinite value, or if a sum is not finite.
+    """
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
+    )
+
+    image_frequencies = np.asarray(img_xds.frequency.values, dtype=np.float64)
+    image_polarizations = np.asarray(img_xds.polarization.values).astype(str)
+    weight_sums = np.zeros(
+        (image_frequencies.size, image_polarizations.size), dtype=np.float64
+    )
+
+    for ms_name, ms_xdt in ps_xdt.items():
+        data_groups = ms_xdt.attrs.get("data_groups", {})
+        if processing_set_data_group_name not in data_groups:
+            raise KeyError(
+                f"Data group {processing_set_data_group_name!r} is missing "
+                f"from processing-set child {ms_name!r}."
+            )
+        data_group = data_groups[processing_set_data_group_name]
+        weight_name = data_group.get("weight_imaging")
+        if weight_name is None or weight_name not in ms_xdt:
+            raise KeyError(
+                f"Imaging weights are missing from processing-set child {ms_name!r}."
+            )
+
+        weight = ms_xdt[weight_name]
+        required_dims = {"time", "frequency", "polarization"}
+        if weight.ndim != 4 or not required_dims.issubset(weight.dims):
+            raise ValueError(
+                f"Imaging weights in child {ms_name!r} must have time, baseline, "
+                "frequency, and polarization dimensions; received "
+                f"{weight.dims}."
+            )
+        baseline_dims = [dim for dim in weight.dims if dim not in required_dims]
+        if len(baseline_dims) != 1:
+            raise ValueError(
+                f"Imaging weights in child {ms_name!r} must have exactly one "
+                f"baseline dimension; received {weight.dims}."
+            )
+        weight = weight.transpose("time", baseline_dims[0], "frequency", "polarization")
+
+        child_polarizations = np.asarray(weight.polarization.values).astype(str)
+        polarization_map = []
+        for polarization in child_polarizations:
+            matches = np.flatnonzero(image_polarizations == polarization)
+            if matches.size != 1:
+                raise ValueError(
+                    f"Polarization {polarization!r} from processing-set child "
+                    f"{ms_name!r} does not match exactly one image polarization."
+                )
+            polarization_map.append(int(matches[0]))
+
+        frequency_map = get_frequency_map(img_xds, ms_xdt)
+        values = np.asarray(weight.values)
+        if np.any(np.isinf(values)):
+            raise ValueError(
+                f"Imaging weights in processing-set child {ms_name!r} contain "
+                "infinite values."
+            )
+        per_visibility_channel = np.nansum(values, axis=(0, 1), dtype=np.float64)
+        for child_pol, image_pol in enumerate(polarization_map):
+            np.add.at(
+                weight_sums[:, image_pol],
+                frequency_map,
+                per_visibility_channel[:, child_pol],
+            )
+
+    if not np.all(np.isfinite(weight_sums)):
+        raise ValueError("MFS channel imaging-weight sums must be finite.")
+
+    return xr.DataArray(
+        weight_sums,
+        dims=("frequency", "polarization"),
+        coords={
+            "frequency": img_xds.frequency,
+            "polarization": img_xds.polarization,
+        },
+        name="MFS_CHANNEL_IMAGING_WEIGHT_SUM",
+        attrs={
+            "description": (
+                "Post-flagging imaging-weight sum used by the MFS primary-beam "
+                "Taylor fit."
+            )
+        },
     )

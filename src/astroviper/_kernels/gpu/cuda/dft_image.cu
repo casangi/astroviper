@@ -6,8 +6,9 @@
 // There is no float32 operation, no shared memory, no atomic and no communication between threads, so the bits do not
 // depend on the launch sizes (tests/unit/kernels/test_ptx_audit.py audits the PTX at compute_75, 86, 100 and 120).
 //
-// The arithmetic is that of the reference imager (gridders/direct_fourier_transform_cpp, direct_fourier_transform.cpp
-// :322-458, built with -ffp-contract=off, no fast-math, SSE2 only), its small-angle tiles evaluated in the one mode this
+// The arithmetic is that of the reference imager (gridders/direct_fourier_transform/direct_fourier_transform_cpp,
+// direct_fourier_transform.cpp:322-458, built with -ffp-contract=off, no fast-math, SSE2 only), its small-angle tiles
+// evaluated in the one mode this
 // build has, "core" (BUILT_MODE "P" of astroviper._kernels.gpu.dft_image, the small-angle mode P of dft_image=fast's
 // engine IR): for each (pixel, chain, part) one sequential sum from +0 over the plane's stored samples in stored order,
 // each term evaluated by the path that the reference's own test gives its (sample, reference tile):

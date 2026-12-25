@@ -31,7 +31,7 @@ PLANE_STATISTIC_NAMES = (
 )
 
 # Image-variable keys (as used by ``image_data_variables_keep`` /
-# ``astroviper.utils.io``) whose statistics are collected by default, in the
+# ``astroviper.utils.io.image_store``) whose statistics are collected by default, in the
 # order they are reported. Only the ones present on the dataset are used.
 DEFAULT_STATISTICS_VARIABLES = (
     "sky_residual",
@@ -103,7 +103,7 @@ def calculate_plane_statistics(
         m)`` (all data variables must be materialised, not dask-backed).
     image_data_variables : iterable of str, optional
         Image-variable keys (``"sky_residual"``, ``"sky_restored"``, ...) as in
-        :data:`astroviper.utils.io.imaging_data_variable_data_group_roles`;
+        :data:`astroviper.utils.io.image_store.imaging_data_variable_data_group_roles`;
         each is resolved to its uppercase data-variable name (``SKY_RESIDUAL``)
         and skipped silently when absent. Default
         :data:`DEFAULT_STATISTICS_VARIABLES`.
@@ -147,7 +147,9 @@ def calculate_plane_statistics(
     from astroviper.processing_functions.image_analysis.image_statistics import (
         MAD_SAMPLES,
     )
-    from astroviper.utils.io import imaging_data_variables_and_dims_double_precision
+    from astroviper.utils.io.image_store import (
+        imaging_data_variables_and_dims_double_precision,
+    )
 
     plane_dims_order = ("time", "frequency", "polarization")
     if mask_name is None:

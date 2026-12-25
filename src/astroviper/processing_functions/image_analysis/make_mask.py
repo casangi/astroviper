@@ -61,9 +61,8 @@ def make_mask(
         Requires ``overwrite=True`` because the mask data variable is being
         modified in place.  Default ``False``.
     overwrite : bool, optional
-        If ``True``, an existing output data group or output mask data
-        variable is silently overwritten.  If ``False``, their presence
-        raises ``AssertionError`` (see
+        If ``True``, an existing output mask data variable is overwritten.
+        If ``False``, it raises ``ValueError`` (see
         :func:`astroviper.utils.data_group_tools.create_data_groups_in_and_out`).
         Default ``False``.
 
@@ -93,18 +92,6 @@ def make_mask(
         data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
     )
-
-    # import matplotlib.pyplot as plt
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(img_xds[image_data_group_in["primary_beam"]].isel(polarization=0,time=0, frequency=0).values)
-    # plt.colorbar()
-    # plt.title("Primary Beam ")
-
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(img_xds[image_data_group_in["primary_beam"]].isel(polarization=1,time=0, frequency=0).values)
-    # plt.colorbar()
-    # plt.title("Primary Beam ")
-    # plt.show()
 
     if combine_mask:
         # Union the threshold mask with the existing mask: a pixel ends up
@@ -148,121 +135,3 @@ def make_mask(
         image_data_group_out,
         description=description,
     )
-
-    # # for simplicity for now, assume the relevant data are all in
-    # # 'SKY' data variable
-    # dv = "SKY"
-    # # After image schema update use PRIMARY_BEAM data variable but
-    # # for now use SKY data variable
-    # mask_image = input_image.copy(deep=True)
-
-    # if threshold < 0.0 or threshold > 1.0:
-    #     raise ValueError("threshold must be between 0.0 and 1.0")
-    # # if target_image is provided check dimensions
-    # # check for l, m sizes also check for other dimensions (time, frequency, polarization)
-    # if target_image is None:
-    #     raise ValueError("Target image must be provided to check dimensions")
-    # else:
-    #     if (mask_image.coords["l"].size != target_image.coords["l"].size) or (
-    #         mask_image.coords["m"].size != target_image.coords["m"].size
-    #     ):
-    #         raise ValueError(
-    #             "Input mask image dimensions do not match target image dimensions"
-    #         )
-    #     # test for other dimensions of time, frequency, polarization
-    #     if "frequency" in target_image.coords:
-    #         if (
-    #             mask_image.coords["frequency"].size
-    #             != target_image.coords["frequency"].size
-    #         ):
-    #             raise ValueError(
-    #                 "Input mask image frequency dimension does not match target image frequency dimension"
-    #             )
-    #     if "time" in target_image.coords:
-    #         if mask_image.coords["time"].size != target_image.coords["time"].size:
-    #             raise ValueError(
-    #                 "Input mask image time dimension does not match target image time dimension"
-    #             )
-    #     if "polarization" in target_image.coords:
-    #         if (
-    #             mask_image.coords["polarization"].size
-    #             != target_image.coords["polarization"].size
-    #         ):
-    #             raise ValueError(
-    #                 "Input mask image polarization dimension does not match target image polarization dimension"
-    #             )
-
-    # if combine_mask:
-    #     hasmask = True
-    #     # check if target_image has existing mask and check attribute 'active_mask' that points the data variable contains MASK
-    #     if "active_mask" in target_image[dv].attrs:
-    #         print("Found 'active_mask' attr.")
-    #         active_mask_dv = target_image[dv].attrs["active_mask"]
-    #         if active_mask_dv in target_image:
-    #             existing_mask = target_image[active_mask_dv].copy(deep=True)
-    #             if active_mask_dv == "MASK0":
-    #                 print("Inverting existing MASK0")
-    #                 # CASA mask definition is reverse of xradio mask definition
-    #                 existing_mask = ~existing_mask
-    #             # combine existing mask with new mask using logical AND and ignoring time axis
-    #             pb_thesh_mask = mask_image[dv] >= threshold
-
-    #             combined_mask = mask_image[dv].where(
-    #                 pb_thesh_mask.drop_vars("time") & existing_mask.drop_vars("time")
-    #             )
-    #         else:
-    #             raise KeyError(
-    #                 f"Active mask data variable '{active_mask_dv}' not found in target image"
-    #             )
-    #     else:
-    #         if "MASK0" in target_image or "MASK" in target_image:
-    #             # if no "active_mask" attr, check MASKO first then MASK
-    #             if "MASK0" in target_image:
-    #                 # CASA mask definition is reverse of xradio mask definition
-    #                 existing_mask = ~target_image["MASK0"].copy(deep=True)
-    #             else:
-    #                 existing_mask = target_image["MASK"].copy(deep=True)
-    #             # combine existing mask with new mask using logical AND and ignoring time axis
-    #             pb_thesh_mask = mask_image[dv] >= threshold
-    #             combined_mask = mask_image[dv].where(
-    #                 pb_thesh_mask.drop_vars("time") & existing_mask.drop_vars("time")
-    #             )
-    #             # pb_thesh_mask = mask_image[dv] >= threshold
-    #             # combined_mask = pb_thesh_mask & existing_mask
-    #         else:
-    #             hasmask = False
-    #             # no existing mask found, print warning and proceed
-    #             print(
-    #                 "Warning: No existing mask found in target image. Creating new mask."
-    #             )
-    #             mask_image[dv] = mask_image[dv].where(mask_image[dv] >= threshold)
-    # else:
-    #     mask_image[dv] = mask_image[dv].where(mask_image[dv] >= threshold)
-
-    # if combine_mask and hasmask:
-    #     # print("coords of combined mask:", combined_mask.coords)x
-    #     mask_image["MASK"] = mask_image[dv].where(combined_mask > 0, False).astype(bool)
-    # else:
-    #     mask_image["MASK"] = mask_image[dv] > 0
-
-    # # generate mask only xds
-    # mask_only_image = mask_image["MASK"]
-    # if apply_on_target:
-    #     # apply the mask on copy of target_image
-    #     target_image_copy = target_image.copy(deep=True)
-    #     if "MASK" in target_image_copy:
-    #         target_image_copy["MASK"].values = mask_only_image
-    #     else:
-    #         target_image_copy["MASK"] = mask_only_image
-    #     target_image_copy[dv].attrs["active_mask"] = "MASK"
-    #     mask_xds = target_image_copy
-    # else:
-    #     mask_xds = xr.Dataset()
-    #     mask_xds["MASK"] = mask_only_image
-    # if output_image_name != "":
-    #     from xradio.image import write_image
-
-    #     write_image(mask_xds, output_image_name, out_format=output_format)
-    #     return True
-    # else:
-    #     return mask_xds

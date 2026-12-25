@@ -6,15 +6,17 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    finalize_mvc_taylor_normal_equations,
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    convert_primary_beam_to_reference_frequency,
+)
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
     fit_mfs_primary_beam_taylor,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
     make_mvc_taylor_normal_equation_contributions,
 )
-from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
-    _convert_primary_beam_to_reference_frequency,
-)
-from astroviper.utils.beam_models import airy_disk_model
 from tests.unit.processing_functions.imaging.test_continuum_contracts import _mvc_inputs
 
 
@@ -22,7 +24,7 @@ from tests.unit.processing_functions.imaging.test_continuum_contracts import _mv
 @pytest.mark.parametrize(
     "primary_beam_params",
     [
-        None,
+        {"telescope": "alma"},
         {"beam_model": airy_disk_model("alma", func="casa_airy")},
         {"telescope": "vla"},
     ],
@@ -56,16 +58,15 @@ def test_reduced_mfs_fit_matches_partition_local_projection(
             coords={"frequency": local_frequency, "polarization": ["XX", "YY"]},
             name="MFS_CHANNEL_IMAGING_WEIGHT_SUM",
         )
-        images.append(
-            _convert_primary_beam_to_reference_frequency(
-                image,
-                primary_beam_params=primary_beam_params,
-                reference_frequency=1e9,
-                n_taylor_terms=nterms,
-                float_dtype=dtype,
-                channel_imaging_weight_sums=weights,
-            )
+        convert_primary_beam_to_reference_frequency(
+            image,
+            primary_beam_params=primary_beam_params,
+            reference_frequency=1e9,
+            n_taylor_terms=nterms,
+            float_dtype=dtype,
+            channel_imaging_weight_sums=weights,
         )
+        images.append(image)
     global_image = xr.Dataset(
         coords={
             "time": [0, 1],
@@ -81,7 +82,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(
         dims=("frequency", "polarization"),
         coords={"frequency": frequency, "polarization": ["XX", "YY"]},
     )
-    full_band_projection = _convert_primary_beam_to_reference_frequency(
+    convert_primary_beam_to_reference_frequency(
         global_image,
         primary_beam_params=primary_beam_params,
         reference_frequency=1e9,
@@ -90,7 +91,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(
         channel_imaging_weight_sums=global_weights,
     )
     names = ["MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR", "MFS_PRIMARY_BEAM_FIT_MOMENTS"]
-    expected = fit_mfs_primary_beam_taylor(full_band_projection[names])
+    expected = fit_mfs_primary_beam_taylor(global_image[names])
     actual = fit_mfs_primary_beam_taylor(
         images[1][names] + images[0][names], primary_beam_limit=0.2
     )
@@ -152,7 +153,7 @@ def test_global_append_converts_counts_only_after_reduction(monkeypatch):
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
     )
     raw = _global_mvc_contributions()
     expected = raw.MVC_RESIDUAL_BEAM_CHANNEL_COUNT >= 2
@@ -174,7 +175,7 @@ def test_global_append_converts_counts_only_after_reduction(monkeypatch):
         node._prepare_continuum_image(
             raw,
             {
-                "continuum_mode": "mvc",
+                "imager": "continuum_mvc_single_field",
                 "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
             },
             initialize_static_products=True,
@@ -206,7 +207,7 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum"
     )
     polarization = importlib.import_module(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis"
@@ -226,7 +227,6 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
             max_sidelobe_point_spread_function="MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
         fitted.append(True)
-        return img_xds, None
 
     def after_the_fit(*args, **kwargs):
         raise StopIteration
@@ -239,7 +239,7 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
         node._prepare_continuum_image(
             raw,
             {
-                "continuum_mode": "mvc",
+                "imager": "continuum_mvc_single_field",
                 "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
                 "restoring_beam": restoring_beam,
             },

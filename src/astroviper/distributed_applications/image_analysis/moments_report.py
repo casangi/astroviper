@@ -21,14 +21,14 @@ def moments_report(return_dict, report="html"):
     """Make the report of a ``moments`` run.
 
     The processing section is the one of every distributed application
-    (:func:`~astroviper.utils.report.add_processing_section`), with the node
+    (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`), with the node
     tasks named after their chunks of the parallel axes, followed by the task
     maps: per task on the grid of two parallel axes, the task time and, for a
     monitored run, the peak resident memory, the bytes read and the mean CPU
-    (:func:`~astroviper.utils.resource_plots.plot_task_maps`; a note for a
+    (:func:`~astroviper.distributed_applications.reports.resource_plots.plot_task_maps`; a note for a
     run over another number of axes). The results section holds every node
     task's phases, the tasks sorted by their time
-    (:func:`~astroviper.utils.resource_plots.plot_task_phase_times`: the read,
+    (:func:`~astroviper.distributed_applications.reports.resource_plots.plot_task_phase_times`: the read,
     the accumulation and the write of the streamed path, the load, the moments
     and the write of the slab path), the distribution of the tasks' read rate
     when the monitor recorded the I/O counters (Linux), and the moment maps
@@ -57,7 +57,11 @@ def moments_report(return_dict, report="html"):
     from astroviper.distributed_applications.image_analysis.moments import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
-    from astroviper.utils.report import Report, add_processing_section, report_path
+    from astroviper.distributed_applications.reports.report import (
+        Report,
+        add_processing_section,
+        report_path,
+    )
 
     store = return_dict["moments_image_store"]
     path = report_path(store, report)
@@ -107,11 +111,13 @@ def _task_phase_columns(timing_node_tasks):
 
 
 def _add_task_maps(document, return_dict):
-    from astroviper.utils.report import _captured
-    from astroviper.utils.resource_plots import plot_task_maps
+    from astroviper.distributed_applications.reports.report import captured
+    from astroviper.distributed_applications.reports.resource_plots import (
+        plot_task_maps,
+    )
 
     document.subsection("Task maps")
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_maps, return_dict, task_columns=MOMENTS_TASK_STREAM_COLUMNS
     )
     if figure is None:
@@ -128,12 +134,14 @@ def _add_task_maps(document, return_dict):
 
 
 def _add_task_phase_times(document, return_dict):
-    from astroviper.utils.report import _captured
-    from astroviper.utils.resource_plots import plot_task_phase_times
+    from astroviper.distributed_applications.reports.report import captured
+    from astroviper.distributed_applications.reports.resource_plots import (
+        plot_task_phase_times,
+    )
 
     document.subsection("Task phase times")
     columns = _task_phase_columns(return_dict["timing_node_tasks"])
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_phase_times,
         return_dict,
         columns={column: column for column in columns},
@@ -158,8 +166,10 @@ def _add_task_phase_times(document, return_dict):
 
 
 def _add_read_rate(document, return_dict):
-    from astroviper.utils.report import _captured
-    from astroviper.utils.resource_plots import plot_task_time_distribution
+    from astroviper.distributed_applications.reports.report import captured
+    from astroviper.distributed_applications.reports.resource_plots import (
+        plot_task_time_distribution,
+    )
 
     document.subsection("Read rate")
     timing_node_tasks = return_dict["timing_node_tasks"]
@@ -172,7 +182,7 @@ def _add_read_rate(document, return_dict):
     # The read is in T_moments on the streamed path, in T_load on the slab path.
     streamed = _task_phase_columns(timing_node_tasks) is STREAMED_TASK_PHASE_COLUMNS
     read_time_column = "T_moments" if streamed else "T_load"
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_time_distribution,
         return_dict,
         quantity="read_rate",
@@ -200,7 +210,9 @@ def _add_moment_maps(document, store):
 
     import xarray as xr
 
-    from astroviper.utils.report_plots import plot_stokes_images
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_stokes_images,
+    )
 
     document.subsection("Moment maps")
     fits_files = sorted(f for f in os.listdir(store) if f.endswith(".fits"))

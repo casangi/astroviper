@@ -19,14 +19,16 @@ import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging.image_cube_single_field import (
     image_cube_single_field,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     NOISY_N_SIGMA,
 )
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 delphi_module = importlib.import_module(
@@ -149,7 +151,14 @@ def test_delphi_parameters_file_then_image_from_it(tmp_path, named_field):
 
     result = image_cube_single_field(parameters_file=parameters_file)
     img = load_image(image_store)
-    for name in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED", "PRIMARY_BEAM"):
+    assert arguments["restoration_output"] == "both"
+    for name in (
+        "SKY_MODEL",
+        "SKY_RESIDUAL",
+        "SKY_RESTORED",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+        "PRIMARY_BEAM",
+    ):
         assert name in img.data_vars, name
     assert img.sizes["l"] == size
     # The imager's own fit of the highest channel has 5 pixels across its minor
@@ -169,7 +178,7 @@ def test_delphi_parameters_file_then_image_from_it(tmp_path, named_field):
     assert np.all((residual_rms > 0.5 * sensitivity) & (residual_rms < 2 * sensitivity))
     # Every plane stops on its threshold, within the tolerance and max_cycles: a round
     # trip check of the file's controls; their values are tested in the unit tests.
-    for key, entry in result["deconvolution"].data.items():
+    for key, entry in result["deconvolution"].items():
         assert entry["stop_code"].imaging == IMAGING_THRESHOLD, key
         assert len(entry["iter_done"]) - 1 <= controls["max_cycles"], key
         assert abs(entry["peakres"][-1]) <= threshold[key.chan][key.pol] * (

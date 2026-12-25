@@ -1,5 +1,6 @@
 """Unit tests for continuum map, reduce-root, and append node tasks."""
 
+import copy
 import importlib
 
 import numpy as np
@@ -9,17 +10,44 @@ import xarray as xr
 import zarr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
-import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     _create_mfs_visibility_grid_cache_store,
 )
-from astroviper.processing_functions.imaging.utils import ImagingDict
-from astroviper.utils.clean_mask import install_clean_mask
+from astroviper.processing_functions.imaging import (
+    imager_continuum_base,
+    imager_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.imaging_setup import (
+    fit_point_spread_function_continuum,
+)
+from astroviper.processing_functions.imaging.model_update import model_update
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    finalize_reference_primary_beam,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
+    residual_update_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.utils import (
+    add_to_imaging_dict,
+    taylor_planes,
+)
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
+from tests.unit.processing_functions.imaging.residual_update.test_residual_update import (
+    CELL_SIZE,
+    FREQUENCY,
+    IMAGE_SIZE,
+    _empty_image,
+    _point_source_processing_set,
+)
+from tests.unit.processing_functions.imaging.test_continuum_restoration_state import (
+    _global_mvc_contributions,
+)
 from tests.utils.continuum_images import (
     make_runaway_taylor_image,
     make_single_term_continuum_image,
     make_single_term_runaway_image,
 )
+from tests.utils.recording_imager import record_imager_method
 
 
 def _model_dataset(value):
@@ -113,21 +141,25 @@ def test_install_clean_mask_rejects_wrong_shape():
 
 
 def test_first_cached_mfs_append_captures_an_independent_observed_grid():
-    """The first reduced GWVobs grid is copied before its inverse FFT."""
+    """The first reduced GWVobs grid is copied before its inverse FFT, with its
+    nested metadata."""
     reduced = _mfs_uv_grid(5.0)
+    reduced.attrs["input_validation"] = {"spectral_design": {"rank": 2}}
 
     cached = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_memory",
             "is_first_cycle": True,
         },
     )
 
     reduced.VISIBILITY.data[...] = 0.0
+    reduced.attrs["input_validation"]["spectral_design"]["rank"] = 1
     np.testing.assert_array_equal(cached.VISIBILITY, 5.0)
     assert cached.attrs["visibility_grid_source"] == "observed_data"
+    assert cached.attrs["input_validation"] == {"spectral_design": {"rank": 2}}
 
 
 def test_later_cached_mfs_append_forms_residual_from_reduced_model_grid():
@@ -137,7 +169,7 @@ def test_later_cached_mfs_append_forms_residual_from_reduced_model_grid():
     returned_cache = continuum_node._prepare_cached_mfs_residual_grid(
         input_data,
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_memory",
             "is_first_cycle": False,
             "observed_visibility_grid_xds": _mfs_uv_grid(5.0),
@@ -177,7 +209,7 @@ def test_in_place_mfs_append_persists_and_reloads_observed_grid(tmp_path):
     returned_cache = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_place",
             "is_first_cycle": True,
             "image_store": str(image_store),
@@ -193,7 +225,7 @@ def test_in_place_mfs_append_persists_and_reloads_observed_grid(tmp_path):
     continuum_node._prepare_cached_mfs_residual_grid(
         later_input,
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_place",
             "is_first_cycle": False,
             "image_store": str(image_store),
@@ -239,15 +271,15 @@ def test_attach_imaging_weights_uses_each_cached_dataset_variable_name():
         )
     }
 
-    actual = continuum_node._attach_imaging_weights_continuum(
+    continuum_node._attach_imaging_weights_continuum(
         loaded,
         cached,
         processing_set_data_group_name="base",
     )
 
-    np.testing.assert_array_equal(actual["ms"].RETAINED_WEIGHT, 2.0)
+    np.testing.assert_array_equal(loaded["ms"].RETAINED_WEIGHT, 2.0)
     assert (
-        actual["ms"].attrs["data_groups"]["base"]["weight_imaging"] == "RETAINED_WEIGHT"
+        loaded["ms"].attrs["data_groups"]["base"]["weight_imaging"] == "RETAINED_WEIGHT"
     )
 
 
@@ -258,7 +290,7 @@ def test_recompute_mfs_append_does_not_require_or_modify_a_cache():
     returned_cache = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "recompute",
             "is_first_cycle": False,
         },
@@ -269,16 +301,17 @@ def test_recompute_mfs_append_does_not_require_or_modify_a_cache():
 
 
 def test_extract_mvc_observed_grid_removes_private_map_payload():
-    """The MVC map transfers its owned cache buffers without copying them again."""
+    """The MVC map transfers its owned cache buffers without copying them again;
+    the metadata of the image and of the cache are independent."""
     frequency = [1.0e9, 1.1e9]
     image = xr.Dataset(
         {
-            continuum_node._MVC_OBSERVED_VISIBILITY_CACHE: xr.DataArray(
+            continuum_node.MVC_OBSERVED_VISIBILITY_CACHE: xr.DataArray(
                 np.full((1, 2, 1, 2, 2), 5.0 + 0.0j),
                 dims=("time", "frequency", "polarization", "u", "v"),
                 coords={"frequency": frequency},
             ),
-            continuum_node._MVC_OBSERVED_NORMALIZATION_CACHE: xr.DataArray(
+            continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE: xr.DataArray(
                 np.full((1, 2, 1), 4.0),
                 dims=("time", "frequency", "polarization"),
                 coords={"frequency": frequency},
@@ -288,25 +321,27 @@ def test_extract_mvc_observed_grid_removes_private_map_payload():
                 dims=("time", "taylor_term", "polarization", "l", "m"),
             ),
         },
-        attrs={"data_groups": {}},
+        attrs={"data_groups": {"residual": {"sky": "SKY_RESIDUAL"}}},
     )
-    visibility_buffer = image[continuum_node._MVC_OBSERVED_VISIBILITY_CACHE].data
-    normalization_buffer = image[continuum_node._MVC_OBSERVED_NORMALIZATION_CACHE].data
+    visibility_buffer = image[continuum_node.MVC_OBSERVED_VISIBILITY_CACHE].data
+    normalization_buffer = image[continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE].data
 
     reduced_image, observed = continuum_node._extract_mvc_observed_visibility_grid(
         image
     )
 
-    assert continuum_node._MVC_OBSERVED_VISIBILITY_CACHE not in reduced_image
-    assert continuum_node._MVC_OBSERVED_NORMALIZATION_CACHE not in reduced_image
+    assert continuum_node.MVC_OBSERVED_VISIBILITY_CACHE not in reduced_image
+    assert continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE not in reduced_image
     np.testing.assert_array_equal(observed.VISIBILITY, 5.0)
     np.testing.assert_array_equal(observed.VISIBILITY_NORMALIZATION, 4.0)
     assert observed.VISIBILITY.data is visibility_buffer
     assert observed.VISIBILITY_NORMALIZATION.data is normalization_buffer
     assert observed.attrs["data_groups"]["residual"] == {
+        "sky": "SKY_RESIDUAL",
         "visibility": "VISIBILITY",
         "visibility_normalization": "VISIBILITY_NORMALIZATION",
     }
+    assert reduced_image.attrs["data_groups"] == {"residual": {"sky": "SKY_RESIDUAL"}}
 
 
 def test_mfs_append_accumulates_before_preparing_fourier_model(monkeypatch):
@@ -322,7 +357,7 @@ def test_mfs_append_accumulates_before_preparing_fourier_model(monkeypatch):
         return expected_uv
 
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         fake_prepare,
     )
@@ -332,7 +367,7 @@ def test_mfs_append_accumulates_before_preparing_fourier_model(monkeypatch):
         {
             "is_first_cycle": False,
             "model_xds": previous,
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "image_params": {"n_taylor_terms": 2},
             "instrument_polarization_basis": "circular",
             "single_precision_image": False,
@@ -364,7 +399,7 @@ def test_mvc_append_returns_accumulated_image_model_without_global_fft(monkeypat
         raise AssertionError("MVC must not prepare a global Fourier model")
 
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         unexpected_prepare,
     )
@@ -374,7 +409,7 @@ def test_mvc_append_returns_accumulated_image_model_without_global_fft(monkeypat
         {
             "is_first_cycle": False,
             "model_xds": previous,
-            "continuum_mode": "mvc",
+            "imager": "continuum_mvc_single_field",
         },
         previous,
     )
@@ -383,12 +418,12 @@ def test_mvc_append_returns_accumulated_image_model_without_global_fft(monkeypat
     assert model_uv_xds is None
 
 
-def test_append_copies_the_model_without_an_accelerated_step(monkeypatch):
-    """The model update adds its components to the previous model in place,
-    so without an accelerated step the state is a copy of its model."""
+def test_append_keeps_the_model_without_an_accelerated_step(monkeypatch):
+    """The model update adds its components to a copy of the previous model,
+    so without an accelerated step the state is its model."""
     model = _model_dataset(2.5)
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         lambda model_xds, **kwargs: None,
     )
@@ -398,13 +433,13 @@ def test_append_copies_the_model_without_an_accelerated_step(monkeypatch):
         {
             "is_first_cycle": False,
             "model_xds": _model_dataset(2.0),
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "image_params": {},
         },
     )
 
     np.testing.assert_array_equal(model_xds["SKY_MODEL"], 2.5)
-    assert not np.shares_memory(model_xds["SKY_MODEL"].values, model.SKY_MODEL.values)
+    assert np.shares_memory(model_xds["SKY_MODEL"].values, model.SKY_MODEL.values)
 
 
 def _static_products():
@@ -445,10 +480,8 @@ def test_install_static_products_replaces_unused_frequency_coordinate(
         },
         coords={"frequency": chunk_frequency},
     )
-    result = continuum_node._install_static_continuum_products(
-        image, _static_products()
-    )
-    np.testing.assert_array_equal(result.frequency, [1.5e9])
+    continuum_node._install_static_continuum_products(image, _static_products())
+    np.testing.assert_array_equal(image.frequency, [1.5e9])
 
 
 def test_finalize_reference_primary_beam_preserves_reference_frequency():
@@ -463,33 +496,32 @@ def test_finalize_reference_primary_beam_preserves_reference_frequency():
         coords={"frequency": [1.0e9]},
     )
 
-    result = continuum_node._finalize_reference_primary_beam(
+    finalize_reference_primary_beam(
         image,
         reference_frequency=1.5e9,
     )
 
-    np.testing.assert_array_equal(result.PRIMARY_BEAM.frequency, [1.5e9])
-    assert result.PRIMARY_BEAM.attrs["effective_frequency_hz"] == 1.5e9
+    np.testing.assert_array_equal(image.PRIMARY_BEAM.frequency, [1.5e9])
+    assert image.PRIMARY_BEAM.attrs["effective_frequency_hz"] == 1.5e9
 
 
-def test_install_static_products_does_not_alias_the_cache():
-    """Per-cycle polarization conversion must not mutate cached static arrays."""
+def test_install_static_products_shares_read_only_arrays():
+    """The image shares the arrays of the cache and cannot change them."""
     static = _static_products()
-    result = continuum_node._install_static_continuum_products(
-        xr.Dataset(),
+    result = xr.Dataset()
+    continuum_node._install_static_continuum_products(
+        result,
         static,
     )
 
-    result["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"].data[...] = 0.0
-
-    np.testing.assert_array_equal(
-        static["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"],
-        1.0,
-    )
+    for name in result.data_vars:
+        assert np.shares_memory(result[name].values, static[name].values)
+        with pytest.raises(ValueError, match="read-only"):
+            result[name].values[...] = 0.0
 
 
 @pytest.mark.parametrize("missing", [None, "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"])
-def test_requested_static_sampling_grid_is_complete_and_independent(missing):
+def test_requested_static_sampling_grid_is_complete_and_shared(missing):
     static = _static_products()
     static["UV_SAMPLING"] = xr.DataArray(
         np.ones((1, 3, 1, 2, 2), dtype=complex),
@@ -500,15 +532,21 @@ def test_requested_static_sampling_grid_is_complete_and_independent(missing):
     )
     if missing:
         static = static.drop_vars(missing)
-        image = xr.Dataset()
-        with pytest.raises(KeyError, match="supplied together"):
-            continuum_node._install_static_continuum_products(image, static)
-        assert not image.data_vars
-    else:
-        result = continuum_node._install_static_continuum_products(xr.Dataset(), static)
-        assert result.attrs["data_groups"]["residual"]["uv_sampling"] == "UV_SAMPLING"
-        result.UV_SAMPLING.values[:] = 0
-        np.testing.assert_array_equal(static.UV_SAMPLING, 1)
+    result = xr.Dataset()
+    if missing == "UV_SAMPLING_NORMALIZATION":
+        with pytest.raises(KeyError, match="requires UV_SAMPLING_NORMALIZATION"):
+            continuum_node._install_static_continuum_products(result, static)
+        assert not result.data_vars
+        return
+    continuum_node._install_static_continuum_products(result, static)
+    roles = result.attrs["data_groups"]["residual"]
+    for name in ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"):
+        if name == missing:
+            assert name.lower() not in roles and name not in result
+        else:
+            assert roles[name.lower()] == name
+            assert np.shares_memory(result[name].values, static[name].values)
+            assert not result[name].values.flags.writeable
 
 
 def test_install_static_products_rejects_frequency_still_in_use():
@@ -521,6 +559,51 @@ def test_install_static_products_rejects_frequency_still_in_use():
         continuum_node._install_static_continuum_products(image, _static_products())
 
 
+def test_static_products_keep_their_own_metadata(monkeypatch):
+    """Data groups and validation records written into the image after the
+    first append caches its static products leave the cache unchanged."""
+
+    def fit(img_xds, image_data_group_out_name, **kwargs):
+        img_xds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"] = xr.DataArray(
+            np.ones((2, 1, 2, 3)),
+            dims=("time", "frequency", "polarization", "beam_params"),
+        )
+        img_xds["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"] = xr.DataArray(
+            np.zeros((2, 1, 2)),
+            dims=("time", "frequency", "polarization"),
+            attrs={"type": "point_spread_function_metadata"},
+        )
+        img_xds.attrs["data_groups"][image_data_group_out_name].update(
+            beam_fit_params_point_spread_function="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+            max_sidelobe_point_spread_function="MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+        )
+
+    monkeypatch.setattr(
+        fit_point_spread_function_continuum,
+        "point_spread_function_gaussian_fit_continuum",
+        fit,
+    )
+    reduced = _global_mvc_contributions().assign_coords(polarization=["XX", "YY"])
+    reduced.attrs["data_groups"] = {"residual": {}}
+    reduced.attrs["input_validation"] = {"spectral_design": {"spectral_design_rank": 2}}
+    static, _ = continuum_node._prepare_continuum_image(
+        reduced,
+        {
+            "imager": "continuum_mvc_single_field",
+            "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
+        },
+        initialize_static_products=True,
+    )
+    cached = copy.deepcopy(static.attrs)
+
+    install_clean_mask(reduced, np.ones((2, 2), dtype=bool))
+    reduced.attrs["input_validation"]["spectral_design"]["spectral_design_rank"] = 1
+    reduced.attrs["input_validation"]["model_products"] = {}
+
+    assert static.attrs["data_groups"] is not reduced.attrs["data_groups"]
+    assert static.attrs == cached
+
+
 def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):
     """A one-leaf result makes every task-local cache into a task mapping."""
     pb_xds = xr.Dataset({"PRIMARY_BEAM": xr.DataArray([1.0], dims=("frequency",))})
@@ -528,7 +611,7 @@ def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):
     observed_grid = _mfs_uv_grid(5.0)
 
     def fake_prepare(image, input_params, **kwargs):
-        return image, xr.Dataset(), None
+        return xr.Dataset(), None
 
     monkeypatch.setattr(continuum_node, "_prepare_continuum_image", fake_prepare)
     monkeypatch.setattr(
@@ -552,7 +635,7 @@ def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):
             "weight_datasets": weights,
             "observed_visibility_grid_xds": observed_grid,
         },
-        {"is_first_cycle": True},
+        {"is_first_cycle": True, "imager": "continuum_single_field"},
     )
     assert result["pb_cache_mapping"] == {7: pb_xds}
     assert result["weight_cache_mapping"] == {7: weights}
@@ -561,9 +644,10 @@ def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):
 
 def test_minor_append_preserves_history_when_reduce_result_is_empty(monkeypatch):
     """An empty reduce placeholder must not hide prior deconvolution history."""
-    reduced_history = ImagingDict()
-    previous_history = ImagingDict()
-    previous_history.add(
+    reduced_history = {}
+    previous_history = {}
+    add_to_imaging_dict(
+        previous_history,
         {"peakres": 2.5, "max_psf_sidelobe": 0.35},
         time=0,
         pol=0,
@@ -574,7 +658,7 @@ def test_minor_append_preserves_history_when_reduce_result_is_empty(monkeypatch)
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
 
     def fake_model_update(input_data, input_params, *, input_checked=False):
@@ -614,12 +698,12 @@ def auto_mask_call(monkeypatch):
         return {"planes_stopped": np.zeros((1, 1, 2), dtype=bool)}
 
     monkeypatch.setattr(
-        continuum_processing, "make_auto_mask_continuum", fake_auto_mask
+        imager_continuum_base, "make_auto_mask_continuum", fake_auto_mask
     )
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node,
@@ -651,12 +735,14 @@ def test_append_takes_threshold_reached_from_the_record(
     auto_mask_call, threshold, stokes_q, expected
 ):
     """From the latest threshold_per_cycle of every plane in the forwarded record."""
-    record = ImagingDict()
-    record.add({"threshold_per_cycle": 1.0}, time=0, pol=0, chan=0)
-    record.add({"threshold_per_cycle": 0.1}, time=0, pol=0, chan=0)
+    record = {}
+    add_to_imaging_dict(record, {"threshold_per_cycle": 1.0}, time=0, pol=0, chan=0)
+    add_to_imaging_dict(record, {"threshold_per_cycle": 0.1}, time=0, pol=0, chan=0)
     if stokes_q is not None:
-        record.add({"threshold_per_cycle": 1.0}, time=0, pol=1, chan=0)
-        record.add({"threshold_per_cycle": stokes_q}, time=0, pol=1, chan=0)
+        add_to_imaging_dict(record, {"threshold_per_cycle": 1.0}, time=0, pol=1, chan=0)
+        add_to_imaging_dict(
+            record, {"threshold_per_cycle": stokes_q}, time=0, pol=1, chan=0
+        )
 
     continuum_node.continuum_cycle_append_node(
         {"image": xr.Dataset()},
@@ -673,11 +759,28 @@ def test_append_takes_threshold_reached_from_the_record(
     assert auto_mask_call["input_checked"] is True
 
 
+@pytest.mark.parametrize("fft_backend", [None, "numpy", "scipy", "pyfftw"])
+def test_append_hands_its_fft_backend_to_the_mask(auto_mask_call, fft_backend):
+    """The append node hands fft_backend to the mask, "scipy" without one."""
+    params = {
+        "is_first_cycle": True,
+        "imager": "continuum_single_field",
+        "auto_mask_params": {},
+        "cycle_control_params": {"threshold": 0.1},
+    }
+    if fft_backend is not None:
+        params["fft_backend"] = fft_backend
+    continuum_node.continuum_cycle_append_node({"image": xr.Dataset()}, params)
+
+    assert auto_mask_call["fft_backend"] == (fft_backend or "scipy")
+
+
 def test_append_has_no_threshold_reached_for_the_first_mask(auto_mask_call):
     continuum_node.continuum_cycle_append_node(
         {"image": xr.Dataset()},
         {
             "is_first_cycle": True,
+            "imager": "continuum_single_field",
             "auto_mask_params": {},
             "cycle_control_params": {"threshold": 0.1},
         },
@@ -706,6 +809,7 @@ def test_append_gives_the_mask_the_limit_of_the_model_update(
         controls["primary_beam_limit"] = control_limit
     input_params = {
         "is_first_cycle": True,
+        "imager": "continuum_single_field",
         "auto_mask_params": {},
         "cycle_control_params": controls,
     }
@@ -783,7 +887,7 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
         processing_kwargs.update(kwargs)
-        return img_xds, pd.DataFrame({"imaging_weights_calculated": [0.0]})
+        return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update_continuum_single_field",
@@ -795,8 +899,8 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
         image_store="image.zarr",
         weight_memory_mode="in_place",
         weight_cache_is_active=True,
-        continuum_mode="mfs",
-        mvc_model_update_approximation="local_beam_moments",
+        imager="continuum_single_field",
+        imager_params={"mvc_model_update_approximation": "local_beam_moments"},
         data_group={"correlated_data": "VISIBILITY"},
         input_data=processing_set,
     )
@@ -804,7 +908,9 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     result = continuum_node.residual_update_continuum_single_field(**params)
 
     assert calls == {"load": 1, "write": 0}
-    assert processing_kwargs["mvc_model_update_approximation"] == "local_beam_moments"
+    assert processing_kwargs["imager_params"] == {
+        "mvc_model_update_approximation": "local_beam_moments"
+    }
     assert "weight_datasets" not in result
 
 
@@ -818,13 +924,13 @@ def test_residual_update_node_passes_the_gridding_kernel_on(
     """The map node hands gridding_kernel_params to the processing function."""
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     monkeypatch.setattr(
-        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: ps
+        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: None
     )
     received = {}
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
         received.update(kwargs)
-        return img_xds, pd.DataFrame({"imaging_weights_calculated": [0.0]})
+        return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update_continuum_single_field",
@@ -837,7 +943,7 @@ def test_residual_update_node_passes_the_gridding_kernel_on(
         image_store="image.zarr",
         weight_memory_mode="in_place",
         weight_cache_is_active=True,
-        continuum_mode="mfs",
+        imager="continuum_single_field",
         data_group={"correlated_data": "VISIBILITY"},
         gridding_kernel_params=gridding_kernel_params,
     )
@@ -845,6 +951,138 @@ def test_residual_update_node_passes_the_gridding_kernel_on(
     continuum_node.residual_update_continuum_single_field(**params)
 
     assert received["gridding_kernel_params"] == gridding_kernel_params
+
+
+@pytest.mark.parametrize("gridder", ["anti_alias", "direct_fourier_transform"])
+def test_residual_update_node_passes_the_gridder_on(monkeypatch, gridder):
+    """GraphVIPER hands a node task only the keys of input_params it declares:
+    the map node receives the gridder and hands it to the processing function
+    (a node without it would grid with the anti-alias gridder)."""
+    graph_map = importlib.import_module("graphviper.graph_tools.map")
+    monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
+    monkeypatch.setattr(
+        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: None
+    )
+    received = {}
+
+    def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
+        received.update(kwargs)
+        return pd.DataFrame({"imaging_weights_calculated": [0.0]})
+
+    monkeypatch.setattr(
+        "astroviper.processing_functions.imaging.residual_update_continuum_single_field",
+        fake_residual_update,
+    )
+    params = _weight_node_params()
+    params.update(
+        make_primary_beam_taylor=False,
+        image_store="image.zarr",
+        weight_memory_mode="in_place",
+        weight_cache_is_active=True,
+        imager="continuum_single_field",
+        data_group={"correlated_data": "VISIBILITY"},
+        gridder=gridder,
+    )
+
+    graph_map.make_graph_node_task(
+        continuum_node.residual_update_continuum_single_field
+    )(params)
+
+    assert received["gridder"] == gridder
+
+
+def test_append_preparation_normalizes_by_the_gridder_of_its_parameters(
+    monkeypatch,
+):
+    """The append node's parameters carry the gridder: the reduced products of
+    the direct Fourier transform are divided by their normalization, without a
+    kernel or an inverse FFT."""
+    image = make_runaway_taylor_image()
+    dft = importlib.import_module(
+        "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform"
+    )
+    kernel = importlib.import_module(
+        "astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term"
+    )
+
+    def no_kernel(*args, **kwargs):
+        raise AssertionError("the direct Fourier transform needs no kernel")
+
+    class Normalized(Exception):
+        pass
+
+    def normalize(img_xds, image_data_group_name, uv_sampling=False):
+        assert img_xds is image
+        assert (image_data_group_name, uv_sampling) == ("residual", False)
+        raise Normalized
+
+    monkeypatch.setattr(kernel, "make_gridding_kernel", no_kernel)
+    monkeypatch.setattr(dft, "normalize_dft_image", normalize)
+    with pytest.raises(Normalized):
+        continuum_node._prepare_continuum_image(
+            image,
+            {
+                "image_params": {"n_taylor_terms": 2, "reference_frequency": 1e9},
+                "imager": "continuum_single_field",
+                "gridder": "direct_fourier_transform",
+                "input_checked": True,
+            },
+            initialize_static_products=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "polarization,stokes",
+    [(["XX", "YY"], ["I", "Q"]), (["XX", "XY", "YX", "YY"], ["I", "Q", "U", "V"])],
+)
+def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, stokes):
+    """The append preparation turns the reduced MFS image to Stokes but leaves
+    the normalizations of the kept uv grids as the gridder made them, the sums
+    of each correlation."""
+    image_params = {
+        "image_size": IMAGE_SIZE,
+        "cell_size": CELL_SIZE,
+        "phase_direction": np.array([1.0, 0.5]),
+        "time_coords": [0],
+        "polarization_coords": stokes,
+        "fft_padding": 1.2,
+        "n_taylor_terms": 1,
+        "reference_frequency": FREQUENCY,
+    }
+    beam_params = {"effective_dish_diameter": 10.7, "blockage_diameter": 0.75}
+    keep = ["visibility", "uv_sampling"]
+    img_xds = _empty_image(polarization)
+    residual_update_continuum_single_field(
+        _point_source_processing_set("base", polarization=polarization),
+        img_xds,
+        image_params,
+        {"weighting": "natural"},
+        imager="continuum_single_field",
+        primary_beam_params=beam_params,
+        processing_set_data_group_name="base",
+        single_precision_image=False,
+        fft_backend="scipy",
+        image_data_variables_keep=keep,
+    )
+    names = ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION")
+    made = {name: img_xds[name].values.copy() for name in names}
+    continuum_node._prepare_continuum_image(
+        img_xds,
+        {
+            "image_params": image_params,
+            "imager": "continuum_single_field",
+            "primary_beam_params": beam_params,
+            "image_data_variables_keep": keep,
+            "single_precision_image": False,
+            "fft_backend": "scipy",
+        },
+        initialize_static_products=True,
+        input_checked=True,
+    )
+    assert list(img_xds.polarization.values) == stokes
+    assert "VISIBILITY" in img_xds and "UV_SAMPLING" in img_xds
+    for name in names:
+        np.testing.assert_array_equal(img_xds[name], made[name])
 
 
 def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):
@@ -875,7 +1113,7 @@ def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights."
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights."
         "grid_imaging_weight_density_continuum",
         fake_grid,
     )
@@ -920,9 +1158,9 @@ def test_weight_degrid_node_extracts_only_registered_weight_arrays(monkeypatch):
         attrs={"data_groups": {"base": {"weight_imaging": "WEIGHT_IMAGING"}}},
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights."
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights."
         "degrid_imaging_weights_continuum",
-        lambda *args, **kwargs: {"ms": child},
+        lambda ps, *args, **kwargs: ps.update({"ms": child}),
     )
     params = _weight_node_params()
     params["global_weighting_xds"] = xr.Dataset()
@@ -959,9 +1197,9 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
         attrs={"data_groups": {"base": {"weight_imaging": "WEIGHT_IMAGING"}}},
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights."
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights."
         "degrid_imaging_weights_continuum",
-        lambda *args, **kwargs: {"ms": child},
+        lambda ps, *args, **kwargs: ps.update({"ms": child}),
     )
     written = {}
     monkeypatch.setattr(
@@ -981,30 +1219,8 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
     assert result["timing_node_tasks"].iloc[0].n_processing_set_children == 1
 
 
-def test_stored_coordinate_indexer_supports_irregular_subsets():
-    """An irregular selected coordinate maps to exact on-disk positions."""
-    actual = continuum_node._stored_coordinate_indexer(
-        np.array([100.0, 101.0, 102.0, 103.0]),
-        np.array([103.0, 100.0, 102.0]),
-        "frequency",
-    )
-    np.testing.assert_array_equal(actual, [3, 0, 2])
-
-
-def test_stored_coordinate_indexer_rejects_missing_values():
-    """An in-place write fails rather than placing an unmatched coordinate."""
-    with pytest.raises(ValueError, match="absent from the in-place store"):
-        continuum_node._stored_coordinate_indexer(
-            np.array([100.0, 101.0]),
-            np.array([102.0]),
-            "frequency",
-        )
-
-
-@pytest.mark.parametrize("initial", [True, False])
-def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initial):
-    """Node and Taylor adapter preserve the controller's per-plane controls."""
-    import astroviper.processing_functions.imaging.model_update as cube_update
+def test_model_update_passes_the_per_plane_limits_to_the_deconvolver(monkeypatch):
+    import astroviper.processing_functions.imaging.model_update.deconvolve as deconvolve
     import astroviper.processing_functions.imaging.utils as imaging_utils
 
     dims = ("time", "taylor_term", "polarization", "l", "m")
@@ -1041,7 +1257,7 @@ def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initia
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = imaging_utils.CycleController(**params)
+    controller = imaging_utils.make_cycle_control_state(**params)
     iterations = np.array([[[4]]], dtype=np.int64)
     thresholds = np.array([[[0.125]]])
 
@@ -1054,8 +1270,7 @@ def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initia
     class ReachedBackend(Exception):
         pass
 
-    def backend(image_arg, deconvolver, deconvolve_params, model_exists, **kwargs):
-        assert model_exists is (not initial)
+    def backend(image_arg, deconvolve_params, **kwargs):
         assert deconvolve_params["max_iter"] == 17
         assert deconvolve_params["max_cycles"] == 3
         np.testing.assert_array_equal(
@@ -1075,14 +1290,13 @@ def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initia
         raise ReachedBackend
 
     monkeypatch.setattr(imaging_utils, "get_per_cycle_limits", controls)
-    monkeypatch.setattr(cube_update, "model_update_cube_single_field", backend)
+    monkeypatch.setattr(deconvolve, "deconvolve", backend)
     with pytest.raises(ReachedBackend):
         continuum_node.model_update_continuum_single_field(
             {"image": image},
             {
                 "cycle_control_params": params,
-                "controller": controller,
-                "is_first_cycle": initial,
+                "cycle_control_state": controller,
             },
         )
     assert params["max_iter_per_cycle"] == 5
@@ -1095,8 +1309,8 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
     """Both backends add to a copy of the previous model in place, as the cube
     does, and report its cumulative fluxes, which are booked unchanged."""
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -1153,7 +1367,7 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
         "max_psf_fraction": 0.8,
         "primary_beam_limit": 0.2,
     }
-    controller = CycleController(
+    controller = make_cycle_control_state(
         **{key: value for key, value in params.items() if key != "primary_beam_limit"}
     )
     previous_model = xr.Dataset({"SKY_MODEL": xr.zeros_like(image.SKY_RESIDUAL)})
@@ -1171,9 +1385,10 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
         model[0, 0] += 1.0
         if deconvolver == "mtmfs":
             model[0, 1] -= 0.25
-        result = ImagingDict()
+        result = {}
         for pol, iterations in enumerate((1, 2)):
-            result.add(
+            add_to_imaging_dict(
+                result,
                 {
                     "iter_done": iterations,
                     "peakres": 0.5,
@@ -1198,12 +1413,12 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
         return result, pd.DataFrame({"T_mtmfs": [0.25]})
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", native_backend
+        model_update, "model_update_continuum_single_field", native_backend
     )
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
         {
-            "controller": controller,
+            "cycle_control_state": controller,
             "deconvolver": deconvolver,
             "cycle_control_params": params,
             "is_first_cycle": False,
@@ -1219,17 +1434,17 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
         model_update=MODEL_UPDATE_CONTINUE,
     )
     assert result["stopdesc"] == "Continue imaging cycles"
-    assert controller.total_iter_done == 3
-    assert controller.cycles_done == 1
-    assert controller.max_cycles == 2
-    np.testing.assert_array_equal(controller.max_iter_remaining[0, 0], [9, 8])
+    assert controller["total_iter_done"] == 3
+    assert controller["cycles_done"] == 1
+    assert controller["max_cycles"] == 2
+    np.testing.assert_array_equal(controller["max_iter_remaining"][0, 0], [9, 8])
     np.testing.assert_array_equal(
-        controller.stop_code_model_update[0, 0],
+        controller["stop_code_model_update"][0, 0],
         [MODEL_UPDATE_MAX_ITER_PER_CYCLE, MODEL_UPDATE_MAX_ITER_PER_CYCLE],
     )
     assert result["timing_model_update"].loc[0, "T_mtmfs"] == pytest.approx(0.25)
-    assert len(result["deconvolution"].data) == 2
-    for pol, fields in enumerate(result["deconvolution"].data.values()):
+    assert len(result["deconvolution"]) == 2
+    for pol, fields in enumerate(result["deconvolution"].values()):
         assert fields["stop_code"].model_update == MODEL_UPDATE_MAX_ITER_PER_CYCLE
         assert np.isfinite(fields["hessian_condition_number"]).all()
         previous_flux = 16.0 * (pol + 2)
@@ -1256,8 +1471,8 @@ def test_native_mtmfs_node_books_a_diverged_model_update(
 ):
     """A plane the MT-MFS divergence test stops is booked as diverged."""
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -1276,11 +1491,11 @@ def test_native_mtmfs_node_books_a_diverged_model_update(
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = CycleController(**params)
+    controller = make_cycle_control_state(**params)
     result = continuum_node.model_update_continuum_single_field(
         {"image": make_runaway_taylor_image()},
         {
-            "controller": controller,
+            "cycle_control_state": controller,
             "deconvolver": "mtmfs",
             "cycle_control_params": {
                 **params,
@@ -1294,7 +1509,7 @@ def test_native_mtmfs_node_books_a_diverged_model_update(
         if diverged_model_updates
         else MODEL_UPDATE_MAX_ITER_PER_CYCLE
     )
-    (fields,) = result["deconvolution"].data.values()
+    (fields,) = result["deconvolution"].values()
     assert fields["iter_done"] == [iterations]
     assert fields["stop_code"].model_update == stop_code
     assert result["stopcode"] == StopCode(
@@ -1302,9 +1517,9 @@ def test_native_mtmfs_node_books_a_diverged_model_update(
         model_update=MODEL_UPDATE_CONTINUE,
     )
     assert not result["residual_converged"]
-    assert controller.total_iter_done == iterations
-    assert controller.stop_code_model_update[0, 0, 0] == stop_code
-    assert controller.diverged_model_updates[0, 0, 0] == diverged_model_updates
+    assert controller["total_iter_done"] == iterations
+    assert controller["stop_code_model_update"][0, 0, 0] == stop_code
+    assert controller["diverged_model_updates"][0, 0, 0] == diverged_model_updates
 
 
 @pytest.mark.parametrize(
@@ -1322,8 +1537,8 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
     model-update kernel again, and emits the required unusable-image warning.
     """
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_DIVERGENCE,
@@ -1340,14 +1555,15 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = CycleController(**params)
+    controller = make_cycle_control_state(**params)
     backend_calls = 0
 
     def backend(image, deconvolver, controls, **kwargs):
         nonlocal backend_calls
         backend_calls += 1
-        result = ImagingDict()
-        result.add(
+        result = {}
+        add_to_imaging_dict(
+            result,
             {
                 "iter_done": 1,
                 "peakres": 0.5,
@@ -1362,14 +1578,14 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
         return result, None
 
     warnings = []
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_continuum_single_field", backend)
     monkeypatch.setattr("toolviper.utils.logger.warning", warnings.append)
     common = {
-        "continuum_mode": "mvc",
-        "mvc_model_update_approximation": mvc_model_update_approximation,
-        "controller": controller,
+        "imager": "continuum_mvc_single_field",
+        "imager_params": {
+            "mvc_model_update_approximation": mvc_model_update_approximation
+        },
+        "cycle_control_state": controller,
         "deconvolver": "mtmfs",
         "cycle_control_params": params,
     }
@@ -1387,7 +1603,7 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
     assert backend_calls == 1
     assert second["residual_converged"]
     assert second["stopcode"] == StopCode(IMAGING_DIVERGENCE, MODEL_UPDATE_CONTINUE)
-    assert controller.refreshed_residual_divergence_stopped[0, 0, 0]
+    assert controller["refreshed_residual_divergence_stopped"][0, 0, 0]
     assert any("not scientifically usable" in warning for warning in warnings)
 
 
@@ -1407,7 +1623,7 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     """
     from scipy.signal import fftconvolve
 
-    from astroviper.processing_functions.imaging.utils import CycleController
+    from astroviper.processing_functions.imaging.utils import make_cycle_control_state
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_THRESHOLD,
     )
@@ -1477,7 +1693,7 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = CycleController(**params)
+    controller = make_cycle_control_state(**params)
     cycle_control_params = {**params, "scales": [0.0]}
     if primary_beam_limit is not None:
         cycle_control_params["primary_beam_limit"] = primary_beam_limit
@@ -1488,7 +1704,7 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
         result = continuum_node.model_update_continuum_single_field(
             {"image": image(residual)},
             {
-                "controller": controller,
+                "cycle_control_state": controller,
                 "deconvolver": "mtmfs",
                 "cycle_control_params": cycle_control_params,
                 "deconvolution": deconvolution,
@@ -1505,7 +1721,7 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
         pytest.fail("The imaging cycles did not end within 30.")
 
     assert result["stopcode"].imaging == IMAGING_THRESHOLD
-    level = params["threshold"] * (1 + controller.threshold_tolerance)
+    level = params["threshold"] * (1 + controller["threshold_tolerance"])
     near_outer = (slice(outer[0] - 2, outer[0] + 3), slice(outer[1] - 2, outer[1] + 3))
     if primary_beam_limit is None:
         assert primary_beam[outer] == pytest.approx(0.146, abs=1e-3)
@@ -1527,8 +1743,8 @@ def test_asp_node_books_the_model_update_of_every_plane(asp_options):
     are booked with record_model_update, and the node stop code is that of
     the check on the refreshed residual."""
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -1547,11 +1763,11 @@ def test_asp_node_books_the_model_update_of_every_plane(asp_options):
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = CycleController(**params)
+    controller = make_cycle_control_state(**params)
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
         {
-            "controller": controller,
+            "cycle_control_state": controller,
             "deconvolver": "asp",
             "cycle_control_params": {
                 **params,
@@ -1562,8 +1778,7 @@ def test_asp_node_books_the_model_update_of_every_plane(asp_options):
     )
 
     records = {
-        (key.time, key.pol): fields
-        for key, fields in result["deconvolution"].data.items()
+        (key.time, key.pol): fields for key, fields in result["deconvolution"].items()
     }
     assert sorted(records) == [(0, 0), (0, 1), (1, 0), (1, 1)]
     iterations = np.array(
@@ -1577,12 +1792,16 @@ def test_asp_node_books_the_model_update_of_every_plane(asp_options):
     )
     # Measured: every plane spends its 40 iterations (stop code 1).
     np.testing.assert_array_equal(iterations, 40)
-    assert controller.total_iter_done == iterations.sum()
-    assert controller.cycles_done == 1
-    np.testing.assert_array_equal(controller.max_iter_remaining[:, 0], 100 - iterations)
-    np.testing.assert_array_equal(controller.stop_code_model_update[:, 0], stop_codes)
+    assert controller["total_iter_done"] == iterations.sum()
+    assert controller["cycles_done"] == 1
     np.testing.assert_array_equal(
-        controller.diverged_model_updates[:, 0],
+        controller["max_iter_remaining"][:, 0], 100 - iterations
+    )
+    np.testing.assert_array_equal(
+        controller["stop_code_model_update"][:, 0], stop_codes
+    )
+    np.testing.assert_array_equal(
+        controller["diverged_model_updates"][:, 0],
         (stop_codes == MODEL_UPDATE_DIVERGENCE).astype(int),
     )
     assert result["stopcode"] == StopCode(
@@ -1603,8 +1822,8 @@ def test_asp_node_books_a_diverged_model_update(
 ):
     """A plane the Asp divergence test stops is booked as diverged."""
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -1623,11 +1842,11 @@ def test_asp_node_books_a_diverged_model_update(
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = CycleController(**params)
+    controller = make_cycle_control_state(**params)
     result = continuum_node.model_update_continuum_single_field(
         {"image": make_single_term_runaway_image()},
         {
-            "controller": controller,
+            "cycle_control_state": controller,
             "deconvolver": "asp",
             "cycle_control_params": {
                 **params,
@@ -1641,7 +1860,7 @@ def test_asp_node_books_a_diverged_model_update(
         if diverged_model_updates
         else MODEL_UPDATE_MAX_ITER_PER_CYCLE
     )
-    (fields,) = result["deconvolution"].data.values()
+    (fields,) = result["deconvolution"].values()
     assert fields["iter_done"] == [iterations]
     assert fields["stop_code"].model_update == stop_code
     assert result["stopcode"] == StopCode(
@@ -1649,9 +1868,9 @@ def test_asp_node_books_a_diverged_model_update(
         model_update=MODEL_UPDATE_CONTINUE,
     )
     assert not result["residual_converged"]
-    assert controller.total_iter_done == iterations
-    assert controller.stop_code_model_update[0, 0, 0] == stop_code
-    assert controller.diverged_model_updates[0, 0, 0] == diverged_model_updates
+    assert controller["total_iter_done"] == iterations
+    assert controller["stop_code_model_update"][0, 0, 0] == stop_code
+    assert controller["diverged_model_updates"][0, 0, 0] == diverged_model_updates
 
 
 def test_later_mfs_cycle_predicts_with_all_accumulated_taylor_terms(monkeypatch):
@@ -1670,7 +1889,7 @@ def test_later_mfs_cycle_predicts_with_all_accumulated_taylor_terms(monkeypatch)
         return predicted
 
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         prepare_model,
     )
@@ -1679,7 +1898,7 @@ def test_later_mfs_cycle_predicts_with_all_accumulated_taylor_terms(monkeypatch)
         {
             "is_first_cycle": False,
             "model_xds": previous,
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "image_params": {},
         },
         previous,
@@ -1704,26 +1923,27 @@ def _with_single_term_psf(image):
 
 
 def test_zero_max_iter_uses_current_controller_fields():
-    from astroviper.processing_functions.imaging.utils import CycleController
+    from astroviper.processing_functions.imaging.utils import make_cycle_control_state
 
     image = _model_dataset(0.0).rename({"SKY_MODEL": "SKY_RESIDUAL"})
     image.attrs["data_groups"]["residual"] = {"sky": "SKY_RESIDUAL"}
     image["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"] = (("time", "polarization"), [[0.1]])
-    controller = CycleController(max_iter=0)
+    controller = make_cycle_control_state(max_iter=0)
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
-        {"cycle_control_params": {"max_iter": 0}, "controller": controller},
+        {"cycle_control_params": {"max_iter": 0}, "cycle_control_state": controller},
     )
     assert result["stopcode"].imaging == 1
     assert result["stopcode"].model_update == 0
-    np.testing.assert_array_equal(controller.max_iter_remaining, 0)
+    np.testing.assert_array_equal(controller["max_iter_remaining"], 0)
 
 
 def test_refreshed_continuum_residual_can_stop_on_entropy(monkeypatch):
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_ENTROPY,
-        CycleController,
+        ensure_planes,
+        make_cycle_control_state,
     )
 
     rng = np.random.default_rng(20261013)
@@ -1752,21 +1972,21 @@ def test_refreshed_continuum_residual_can_stop_on_entropy(monkeypatch):
             }
         },
     )
-    controller = CycleController(max_iter=100, entropy_stop=True)
-    controller.ensure_planes(1, 1, 1)
-    controller.max_entropy[0, 0, 0] = 1.0e6
+    controller = make_cycle_control_state(max_iter=100, entropy_stop=True)
+    ensure_planes(controller, 1, 1, 1)
+    controller["max_entropy"][0, 0, 0] = 1.0e6
 
     def unexpected_update(*args, **kwargs):
         pytest.fail("An entropy-stopped residual must not run a model update")
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", unexpected_update
+        model_update, "model_update_continuum_single_field", unexpected_update
     )
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
         {
-            "controller": controller,
+            "cycle_control_state": controller,
             "cycle_control_params": {
                 "max_iter": 100,
                 "gain": 0.1,
@@ -1778,8 +1998,8 @@ def test_refreshed_continuum_residual_can_stop_on_entropy(monkeypatch):
 
     assert result["residual_converged"]
     assert result["stopcode"].imaging == IMAGING_ENTROPY
-    assert controller.entropy_stopped[0, 0, 0]
-    fields = next(iter(result["residual_statistics"].data.values()))
+    assert controller["entropy_stopped"][0, 0, 0]
+    fields = next(iter(result["residual_statistics"].values()))
     assert np.isfinite(fields["entropy"][0])
     assert np.isfinite(fields["residual_snr"][0])
     assert np.all(result["image"].SKY_MODEL.values == 0)
@@ -1802,9 +2022,8 @@ def test_continuum_transfer_preserves_arrays_metadata_and_nested_datasets(legacy
     payload = {"image": image, "cache": [{0: (nested, image)}]}
     payload["alias"] = payload
 
-    result = continuum_node._prepare_continuum_result_for_transfer(payload)
+    assert continuum_node.prepare_continuum_result_for_transfer(payload) is None
 
-    assert result is payload
     assert image.SKY_MODEL.data is array
     assert not getattr(image, "_cache", None)
     assert not getattr(nested, "_cache", None)
@@ -1812,7 +2031,7 @@ def test_continuum_transfer_preserves_arrays_metadata_and_nested_datasets(legacy
     assert image.attrs["data_groups"] == original.attrs["data_groups"]
     assert image.attrs["nested_dataset"] is nested
     xr.testing.assert_identical(nested, original.attrs["nested_dataset"])
-    restored = pickle.loads(pickle.dumps(result))
+    restored = pickle.loads(pickle.dumps(payload))
     xr.testing.assert_equal(restored["image"], original)
     assert restored["image"].attrs["data_groups"] == original.attrs["data_groups"]
     xr.testing.assert_identical(
@@ -1841,10 +2060,10 @@ def test_refreshed_stop_skips_model_update_and_preserves_counters(
         IMAGING_MAX_ITER,
         IMAGING_THRESHOLD,
         IMAGING_ZERO_MASK,
-        CycleController,
+        make_cycle_control_state,
     )
 
-    controller = CycleController(
+    controller = make_cycle_control_state(
         max_iter=max_iter, max_cycles=max_cycles, threshold=0.1
     )
     image = xr.Dataset(
@@ -1870,13 +2089,13 @@ def test_refreshed_stop_skips_model_update_and_preserves_counters(
         pytest.fail("A confirmed residual stop must not run a model update")
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", unexpected_update
+        model_update, "model_update_continuum_single_field", unexpected_update
     )
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
         {
-            "controller": controller,
+            "cycle_control_state": controller,
             "cycle_control_params": {
                 "max_iter": max_iter,
                 "primary_beam_limit": 0.2,
@@ -1891,17 +2110,15 @@ def test_refreshed_stop_skips_model_update_and_preserves_counters(
     }[reason]
     assert result["residual_converged"]
     assert result["stopcode"].imaging == expected
-    assert controller.total_iter_done == controller.cycles_done == 0
-    assert controller.max_cycles == max_cycles
-    assert np.all(controller.max_iter_remaining == max_iter)
-    assert not result["deconvolution"].data
+    assert controller["total_iter_done"] == controller["cycles_done"] == 0
+    assert controller["max_cycles"] == max_cycles
+    assert np.all(controller["max_iter_remaining"] == max_iter)
+    assert not result["deconvolution"]
     assert np.all(result["image"].SKY_MODEL.values == 0)
 
 
 def test_model_update_constructs_controller_when_omitted():
     """A direct node call builds the documented continuum cycle controller."""
-    from astroviper.processing_functions.imaging.utils import CycleController
-
     image = xr.Dataset(
         {
             "SKY_RESIDUAL": (
@@ -1940,8 +2157,8 @@ def test_model_update_constructs_controller_when_omitted():
         {"cycle_control_params": params},
     )
 
-    assert isinstance(result["controller"], CycleController)
-    assert result["controller"].max_cycles == 2
+    assert isinstance(result["cycle_control_state"], dict)
+    assert result["cycle_control_state"]["max_cycles"] == 2
     assert result["residual_converged"]
 
 
@@ -1965,6 +2182,7 @@ def test_finalization_reuses_prepared_residual_without_another_transform(monkeyp
         {"image": image, "residual_converged": True},
         {
             "prepared_continuum_image": True,
+            "imager": "continuum_single_field",
             "static_xds": xr.Dataset(),
             "model_xds": model,
             "restore": False,
@@ -1991,7 +2209,7 @@ def test_finalization_reuses_prepared_residual_without_another_transform(monkeyp
         (True, "both"),
     ],
 )
-def test_finalization_retains_inputs_only_for_requested_flat_noise(
+def test_finalization_retains_inputs_only_for_requested_apparent_restoration(
     monkeypatch, mode, restore, output
 ):
     """The final node converts principal residuals once and consumes temporary inputs."""
@@ -2000,7 +2218,7 @@ def test_finalization_retains_inputs_only_for_requested_flat_noise(
     )
 
     finalizer = importlib.import_module(
-        "astroviper.processing_functions.imaging.finalize_image"
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
     )
     image, _, rho = image_case(mode)
     finalize = finalizer.finalize_image_products
@@ -2014,6 +2232,9 @@ def test_finalization_retains_inputs_only_for_requested_flat_noise(
     result = continuum_node.continuum_finalize_node(
         {"image": image, "residual_converged": True},
         {
+            "imager": "continuum_single_field"
+            if mode == "mfs"
+            else "continuum_mvc_single_field",
             "prepared_continuum_image": True,
             "static_xds": xr.Dataset(),
             "model_xds": image[["SKY_MODEL"]].copy(deep=True),
@@ -2026,6 +2247,41 @@ def test_finalization_retains_inputs_only_for_requested_flat_noise(
     np.testing.assert_allclose(result.SKY_RESIDUAL, rho)
     assert captured == ([{}] if restore and output in ("apparent", "both") else [None])
     assert ("SKY_RESTORED" in result) == (restore and output in ("apparent", "both"))
+
+
+@pytest.mark.parametrize("fft_backend", [None, "numpy", "scipy", "pyfftw"])
+def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_backend):
+    """The finalize node hands fft_backend to the restore, "scipy" without one."""
+    image = _model_dataset(0.25).rename({"SKY_MODEL": "SKY_RESIDUAL"})
+    image.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
+    received = {}
+
+    def fake_restore(image, **kwargs):
+        return pd.DataFrame({"T_restore": [0.0]})
+
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda image, **kwargs: received.update(kwargs),
+        fake_restore,
+    )
+    params = {
+        "imager": "continuum_single_field",
+        "prepared_continuum_image": True,
+        "static_xds": xr.Dataset(),
+        "model_xds": _model_dataset(0.75),
+        "restore": True,
+        "deconvolver": "mtmfs",
+    }
+    if fft_backend is not None:
+        params["fft_backend"] = fft_backend
+    continuum_node.continuum_finalize_node(
+        {"image": image, "residual_converged": True}, params
+    )
+
+    assert received["deconvolver"] == "mtmfs"
+    assert received["fft_backend"] == (fft_backend or "scipy")
 
 
 def _acceleration_image(seed, scale=1.0):
@@ -2048,7 +2304,7 @@ def _acceleration_image(seed, scale=1.0):
 
 def _stub_mvc_beam_diagnostic(monkeypatch):
     monkeypatch.setattr(
-        continuum_processing,
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "fit_mvc_primary_beam_taylor",
         lambda image, **kwargs: xr.DataArray(0.0, name="PRIMARY_BEAM_TAYLOR"),
     )
@@ -2059,13 +2315,16 @@ def _run_accelerated_append(
 ):
     """Run an MVC append whose model update adds ``z = r / 4`` to the model,
     with ``B z = z / 2``."""
-    from astroviper.processing_functions.imaging.utils import CycleController
+    from astroviper.processing_functions.imaging.utils import (
+        ensure_planes,
+        make_cycle_control_state,
+    )
 
     _stub_mvc_beam_diagnostic(monkeypatch)
     image = _acceleration_image(seed, scale)
     residual = image.SKY_RESIDUAL.copy(deep=True)
-    controller = CycleController(max_iter=100)
-    controller.ensure_planes(1, 1, 2)
+    controller = make_cycle_control_state(max_iter=100)
+    ensure_planes(controller, 1, 1, 2)
 
     def fake_model_update(input_data, input_params, *, input_checked=False):
         assert input_checked is True
@@ -2079,8 +2338,8 @@ def _run_accelerated_append(
         image.SKY_RESIDUAL.values -= 0.5 * increment.values
         return {
             "image": image,
-            "controller": controller,
-            "deconvolution": ImagingDict(),
+            "cycle_control_state": controller,
+            "deconvolution": {},
             "residual_converged": converged,
             "timing_model_update": pd.DataFrame({"T_model_update": [0.0]}),
         }
@@ -2088,13 +2347,13 @@ def _run_accelerated_append(
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node, "model_update_continuum_single_field", fake_model_update
     )
     result = continuum_node.continuum_cycle_append_node(
-        {"image": image}, {"continuum_mode": "mvc", **input_params}
+        {"image": image}, {"imager": "continuum_mvc_single_field", **input_params}
     )
     return result, residual
 
@@ -2102,7 +2361,7 @@ def _run_accelerated_append(
 @pytest.mark.parametrize("params", [{}, {"cycle_acceleration": "none"}])
 def test_default_append_does_not_enter_cycle_acceleration(monkeypatch, params):
     """Without acceleration the next helper receives the model update's own image."""
-    import astroviper.processing_functions.imaging.cycle_acceleration as acceleration
+    import astroviper.processing_functions.imaging.model_update.cycle_acceleration as acceleration
 
     def unexpected(*args, **kwargs):
         pytest.fail("The default imaging cycle must not run an acceleration")
@@ -2115,7 +2374,7 @@ def test_default_append_does_not_enter_cycle_acceleration(monkeypatch, params):
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node,
@@ -2248,63 +2507,6 @@ def test_converged_appends_take_no_accelerated_step(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "params,write_back",
-    [
-        ({}, False),
-        ({"cycle_acceleration": "none"}, False),
-        ({"cycle_acceleration": "conjugate_gradient"}, True),
-        ({"cycle_acceleration": "nesterov_momentum"}, False),
-    ],
-)
-def test_only_conjugate_gradient_writes_back_the_hogbom_residual(
-    monkeypatch, params, write_back
-):
-    from astroviper.processing_functions.imaging.utils import CycleController
-
-    image = _acceleration_image(0).isel(taylor_term=slice(0, 1))
-    image["POINT_SPREAD_FUNCTION"] = (
-        ("time", "psf_taylor_order", "polarization", "l", "m"),
-        np.ones((1, 1, 2, 4, 4)),
-    )
-    image["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"] = (
-        ("time", "polarization"),
-        [[0.1, 0.1]],
-    )
-    image.attrs["data_groups"]["residual"]["primary_beam"] = "PRIMARY_BEAM"
-    controls = {
-        "max_iter": 10,
-        "threshold": 0.0,
-        "gain": 0.1,
-        "max_iter_per_cycle": 2,
-        "psf_sidelobe_factor": 1.0,
-        "min_psf_fraction": 0.05,
-        "max_psf_fraction": 0.8,
-    }
-    captured = {}
-
-    class ReachedBackend(Exception):
-        pass
-
-    def backend(image_arg, deconvolver, controls, **kwargs):
-        captured.update(kwargs)
-        raise ReachedBackend
-
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
-    with pytest.raises(ReachedBackend):
-        continuum_node.model_update_continuum_single_field(
-            {"image": image},
-            {
-                "controller": CycleController(**controls),
-                "cycle_control_params": {**controls, "primary_beam_limit": 0.2},
-                **params,
-            },
-        )
-    assert captured["write_back_deconvolver_residual"] is write_back
-
-
-@pytest.mark.parametrize(
     "cycle_acceleration,expected",
     [
         ("conjugate_gradient", [True, False, False, True]),
@@ -2321,23 +2523,28 @@ def test_plain_step_planes_follow_the_stop_test_after_the_model_update(
     controller nor the history."""
     import copy
 
-    import astroviper.processing_functions.imaging.cycle_acceleration as acceleration
+    import astroviper.processing_functions.imaging.model_update.cycle_acceleration as acceleration
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
-        CycleController,
+        ensure_planes,
+        make_cycle_control_state,
     )
 
-    controller = CycleController(max_iter=100, threshold=0.1)
-    controller.ensure_planes(1, 1, 4)
-    controller.max_iter_remaining[0, 0, 1] = 0
-    controller.max_entropy[0, 0, 3] = 1.0
-    deconvolution = ImagingDict()
+    controller = make_cycle_control_state(max_iter=100, threshold=0.1)
+    ensure_planes(controller, 1, 1, 4)
+    controller["max_iter_remaining"][0, 0, 1] = 0
+    controller["max_entropy"][0, 0, 3] = 1.0
+    deconvolution = {}
     for pol, peak in enumerate((0.101, 0.5, 0.5, 0.5)):
-        deconvolution.add(
-            {"iter_done": 1, "peakres": peak, "masksum": 16}, time=0, pol=pol, chan=0
+        add_to_imaging_dict(
+            deconvolution,
+            {"iter_done": 1, "peakres": peak, "masksum": 16},
+            time=0,
+            pol=pol,
+            chan=0,
         )
-    controller_before = copy.deepcopy(controller.__dict__)
-    deconvolution_before = copy.deepcopy(deconvolution.data)
+    controller_before = copy.deepcopy(controller)
+    deconvolution_before = copy.deepcopy(deconvolution)
     captured = {}
 
     def step(*args, plain_step_planes, cycle_acceleration_state_xds, **kwargs):
@@ -2357,10 +2564,10 @@ def test_plain_step_planes_follow_the_stop_test_after_the_model_update(
     )
     assert captured["planes"].dims == ("time", "polarization")
     np.testing.assert_array_equal(captured["planes"], [expected])
-    np.testing.assert_array_equal(controller.stop_code_imaging, IMAGING_CONTINUE)
+    np.testing.assert_array_equal(controller["stop_code_imaging"], IMAGING_CONTINUE)
     for name, value in controller_before.items():
-        np.testing.assert_equal(getattr(controller, name), value)
-    assert deconvolution.data == deconvolution_before
+        np.testing.assert_equal(controller[name], value)
+    assert deconvolution == deconvolution_before
 
 
 @pytest.mark.parametrize(
@@ -2375,10 +2582,10 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
     the model update brings Stokes I to 0.101 (threshold 0.1) and uses up
     Q's ``max_iter``. The controller keeps the codes of the check before."""
     _stub_mvc_beam_diagnostic(monkeypatch)
-    import astroviper.processing_functions.imaging.cycle_acceleration as acceleration
+    import astroviper.processing_functions.imaging.model_update.cycle_acceleration as acceleration
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -2409,18 +2616,19 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,
     }
-    controller = CycleController(**controls)
+    controller = make_cycle_control_state(**controls)
 
     def backend(image_arg, deconvolver, controls, **kwargs):
         image_arg["SKY_MODEL"] = 0.25 * image_arg.SKY_RESIDUAL
-        result = ImagingDict()
+        result = {}
         for pol, (iterations, peak, code) in enumerate(
             (
                 (1, 0.101, MODEL_UPDATE_THRESHOLD_PER_CYCLE),
                 (2, 0.5, MODEL_UPDATE_MAX_ITER_PER_CYCLE),
             )
         ):
-            result.add(
+            add_to_imaging_dict(
+                result,
                 {
                     "iter_done": iterations,
                     "peakres": peak,
@@ -2439,15 +2647,13 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
         captured["planes"] = plain_step_planes
         return args[-1], xr.Dataset()
 
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_continuum_single_field", backend)
     monkeypatch.setattr(acceleration, "conjugate_gradient_model_step", step)
     monkeypatch.setattr(acceleration, "nesterov_momentum_model_step", step)
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node,
@@ -2460,9 +2666,9 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
     result = continuum_node.continuum_cycle_append_node(
         {"image": image},
         {
-            "continuum_mode": "mvc",
+            "imager": "continuum_mvc_single_field",
             "deconvolver": "mtmfs",
-            "controller": controller,
+            "cycle_control_state": controller,
             "cycle_control_params": {**controls, "primary_beam_limit": 0.2},
             "cycle_acceleration": cycle_acceleration,
             "momentum_coefficient": 0.5,
@@ -2471,9 +2677,9 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
 
     assert not result["residual_converged"]
     np.testing.assert_array_equal(captured["planes"], [expected])
-    np.testing.assert_array_equal(controller.stop_code_imaging, IMAGING_CONTINUE)
-    np.testing.assert_array_equal(controller.max_iter_remaining[0, 0], [1, 0])
-    for fields in result["deconvolution"].data.values():
+    np.testing.assert_array_equal(controller["stop_code_imaging"], IMAGING_CONTINUE)
+    np.testing.assert_array_equal(controller["max_iter_remaining"][0, 0], [1, 0])
+    for fields in result["deconvolution"].values():
         assert fields["stop_code"].imaging == IMAGING_CONTINUE
 
 
@@ -2494,8 +2700,8 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
     momentum's second step ``z + mu_2 v``."""
     _stub_mvc_beam_diagnostic(monkeypatch)
     from astroviper.processing_functions.imaging.utils import (
-        CycleController,
         StopCode,
+        make_cycle_control_state,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -2531,9 +2737,10 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
         image_arg.SKY_RESIDUAL.values -= 0.5 * increment.values
         model_flux = taylor_zero_flux(image_arg.SKY_MODEL)
         model = image_arg.SKY_MODEL.isel(time=0, taylor_term=0).values
-        result = ImagingDict()
+        result = {}
         for pol in range(2):
-            result.add(
+            add_to_imaging_dict(
+                result,
                 {
                     "iter_done": 1,
                     "peakres": float(
@@ -2555,13 +2762,11 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
             )
         return result, None
 
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_continuum_single_field", backend)
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     controls = {
         "max_iter": 100,
@@ -2574,7 +2779,7 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
         "max_psf_fraction": 0.8,
     }
     params = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "deconvolver": "mtmfs",
         "cycle_control_params": {**controls, "primary_beam_limit": 0.2},
         "cycle_acceleration": cycle_acceleration,
@@ -2584,14 +2789,14 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
     first_residual = first_image.SKY_RESIDUAL.copy(deep=True)
     first = continuum_node.continuum_cycle_append_node(
         {"image": first_image},
-        {**params, "controller": CycleController(**controls)},
+        {**params, "cycle_control_state": make_cycle_control_state(**controls)},
     )
     second = continuum_node.continuum_cycle_append_node(
         {"image": image(1, 0.5)},
         {
             **params,
             "is_first_cycle": False,
-            "controller": first["controller"],
+            "cycle_control_state": first["cycle_control_state"],
             "deconvolution": first["deconvolution"],
             "model_xds": first["model_xds"],
             "cycle_acceleration_state_xds": first["cycle_acceleration_state_xds"],
@@ -2606,7 +2811,7 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
             first_flux, taylor_zero_flux(2.0 * first_residual), rtol=1e-12
         )
     for pol in range(2):
-        fields = second["deconvolution"].data[Key(time=0, pol=pol, chan=0)]
+        fields = second["deconvolution"][Key(time=0, pol=pol, chan=0)]
         assert len(fields["model_flux"]) == len(fields["start_model_flux"]) == 2
         assert fields["start_model_flux"][0] == 0.0
         assert fields["model_flux"][0] == pytest.approx(first_flux[pol], rel=1e-12)
@@ -2678,7 +2883,7 @@ def test_continuum_stopping_and_model_update_share_effective_beam_limit(
         raise BackendReached
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", inspect_model_update
+        model_update, "model_update_continuum_single_field", inspect_model_update
     )
     with pytest.raises(BackendReached):
         continuum_node.model_update_continuum_single_field(
@@ -2699,7 +2904,15 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         "n_psf_taylor_terms": 3,
         "reference_frequency": 1e9,
         "image_data_group_in_name": "residual",
-        "gridding_kernel_params": {"type": "dft"},
+        "gridding_kernel_params": None,
+        "gridder": "direct_fourier_transform",
+        # arguments of the gridder's uv_to_image, unused by the direct
+        # Fourier transform
+        "image_data_variables_keep": [],
+        "processing_function_threads": 1,
+        "fft_backend": "pyfftw",
+        "complex_dtype": np.complex64,
+        "kernels": None,
     }
     monkeypatch.setattr(
         continuum_node,
@@ -2707,7 +2920,7 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         lambda *args, **kwargs: config,
     )
     dft = importlib.import_module(
-        "astroviper.processing_functions.imaging.direct_fourier_transform"
+        "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform"
     )
     monkeypatch.setattr(dft, "normalize_dft_image", lambda *args, **kwargs: None)
 
@@ -2723,15 +2936,18 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         }
         raise LayoutChecked
 
-    monkeypatch.setattr(continuum_processing, "check_continuum_taylor_layout", check)
+    monkeypatch.setattr(taylor_planes, "check_continuum_taylor_layout", check)
     with pytest.raises(LayoutChecked):
         continuum_node._prepare_continuum_image(
-            image, {}, initialize_static_products=True, input_checked=input_checked
+            image,
+            {"imager": "continuum_single_field"},
+            initialize_static_products=True,
+            input_checked=input_checked,
         )
 
 
 def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
-    """The loader validates boundaries; the collapsed weighting image needs none."""
+    """The loader and the image get the channel interval of the whole image axis."""
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         map_visibility_frequencies_to_image,
     )
@@ -2757,7 +2973,9 @@ def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
         return {"ms": xr.Dataset(coords={"frequency": observed})}
 
     def grid(ps, image, *args, **kwargs):
-        assert "frequency_boundaries" not in image.frequency.attrs
+        assert list(image.frequency.attrs["frequency_boundaries"]) == [
+            str(float(full[1]))
+        ]
         np.testing.assert_array_equal(ps["ms"].frequency.values, observed)
         calls.append("grid")
         return xr.Dataset(
@@ -2771,16 +2989,16 @@ def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
             coords={"frequency": full[1:2]},
         )
 
-    monkeypatch.setattr("astroviper.utils.node_task_io.load_processing_set", load)
+    monkeypatch.setattr("astroviper.node_tasks.load_data.load_processing_set", load)
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights.grid_imaging_weight_density_continuum",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights.grid_imaging_weight_density_continuum",
         grid,
     )
     continuum_node.grid_imaging_weight_density_continuum_node(**params)
     assert calls == ["load", "grid"]
 
 
-def test_weight_degrid_node_uses_loader_boundaries_without_stamping_image(monkeypatch):
+def test_weight_degrid_node_preserves_broad_channel_boundaries(monkeypatch):
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         map_visibility_frequencies_to_image,
     )
@@ -2821,14 +3039,15 @@ def test_weight_degrid_node_uses_loader_boundaries_without_stamping_image(monkey
         return {"ms": child}
 
     def degrid(ps, image, *args, **kwargs):
-        assert "frequency_boundaries" not in image.frequency.attrs
+        assert list(image.frequency.attrs["frequency_boundaries"]) == [
+            str(float(full[1]))
+        ]
         np.testing.assert_array_equal(ps["ms"].frequency.values, observed)
         calls.append("degrid")
-        return ps
 
-    monkeypatch.setattr("astroviper.utils.node_task_io.load_processing_set", load)
+    monkeypatch.setattr("astroviper.node_tasks.load_data.load_processing_set", load)
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights.degrid_imaging_weights_continuum",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights.degrid_imaging_weights_continuum",
         degrid,
     )
     result = continuum_node.degrid_imaging_weights_continuum_node(**params)

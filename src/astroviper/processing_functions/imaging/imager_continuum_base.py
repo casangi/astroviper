@@ -1,0 +1,921 @@
+"""The base class of the continuum imagers."""
+
+from abc import abstractmethod
+
+from astroviper.processing_functions.imaging.imager_base import Imager
+from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+    make_auto_mask_continuum,
+)
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
+    install_continuum_model,
+)
+from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
+    build_continuum_residual_imaging_dict,
+)
+from astroviper.utils.param_docs import shares_param_docs
+
+
+class ImagerContinuum(Imager):
+    """Base class of the continuum imagers, not registered.
+
+    The continuum driver, its node tasks and their processing functions call
+    their methods (each method names its caller). Every continuum imager has
+    all methods with the signatures and return structures declared here. This
+    class implements
+    :meth:`auto_mask`, :meth:`residual_imaging_dict`, :meth:`model_update`,
+    :meth:`accumulate_model` and :meth:`install_model` for all of them; the
+    others raise ``NotImplementedError`` here and each subclass implements
+    them.
+
+    Attributes
+    ----------
+    map_task_model : str or None
+        The model that the map tasks of a later imaging cycle predict from, by
+        its name in their parameters: ``"model_uv_xds"``, the Fourier-domain
+        model that the append node prepares; ``"model_xds"``, the image
+        model.
+    static_variables : tuple of str
+        The variables of the map tasks that the reducer
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
+        takes from the first input holding each and requires to agree in the
+        others, unless its parameters give ``static_variables``.
+    model_state_variables : tuple of str
+        The variables of the model state, which :meth:`accumulate_model`
+        copies from a model-update image.
+    approximate_hessian : bool or None
+        Whether the model update uses an approximate Hessian, so that the
+        model-update node checks the refreshed residual for divergence
+        (except with Asp).
+    caches : tuple of (str, str)
+        The caches of the imager besides the imaging weights: the name of each
+        in :data:`~astroviper.utils.io.continuum_cache.CONTINUUM_CACHES` and the
+        memory-mode parameter that places it
+        (:func:`~astroviper.utils.io.continuum_cache.kept_caches`).
+    """
+
+    imaging_kind = "continuum"
+    map_task_model = None
+    static_variables = ()
+    model_state_variables = ()
+    approximate_hessian = None
+    caches = ()
+
+    @staticmethod
+    @abstractmethod
+    @shares_param_docs
+    def imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        imaging_weights_params,
+        processing_set_data_group_name="corrected",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="scipy",
+        image_data_variables_keep=None,
+        image_data_group_out_name="residual",
+        make_primary_beam_taylor=True,
+        gridding_kernel_params=None,
+        *,
+        primary_beam_params=None,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
+    ):
+        """Prepare the static products of one continuum partition.
+
+        :func:`~astroviper.processing_functions.imaging.residual_update_continuum_single_field.residual_update_continuum_single_field`
+        calls it in the first imaging cycle. It attaches the continuum metadata, reads the imaging weights or calculates them
+        per channel when a measurement set has none
+        (:func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.prepare_continuum_setup`),
+        then makes the imager's PSFs and primary beam: MFS
+        ``2*n_taylor_terms-1`` Taylor sampling planes and the beam at the
+        reference frequency, MVC frequency planes for the map task's FFT and
+        Taylor conversion and the channel beams. Residual calculation and
+        global beam fitting follow in later stages.
+
+        Parameters
+        ----------
+        ps_xdt : xarray.DataTree or mapping
+            Processing-set partition containing the visibility data and previously
+            prepared imaging weights.
+        img_xds : xarray.Dataset
+            Empty continuum image dataset. Changed in place: the
+            partition-local static imaging products are added (MFS Taylor or
+            MVC frequency UV-sampling products, the primary beam, and continuum
+            metadata).
+        image_params : dict
+            Image geometry and output coordinates: ``image_size``, ``cell_size``,
+            ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+            ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
+            ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
+            the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
+            correlations (see ``instrument_polarization_basis``). The labels must be a
+            nonempty one-dimensional vector. An xarray DataArray must have exactly
+            the dimension ``polarization``; other dimension names are rejected.
+            ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
+            (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
+            datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
+            Times must be finite and nonempty; validation preserves the supplied values.
+            Distributed single-field imagers require exactly one image time plane and
+            an explicit ``fft_padding``. Designed kernels, including the default,
+            require padding at least 1.05; CASA's fixed kernel permits 1.0.
+            Continuum imaging also requires ``frequency_coords``,
+            ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+            ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
+        primary_beam_params : dict, optional
+            The primary beam of the imager, the power pattern that gives the clean
+            mask and the primary beam correction. ``None`` is the textbook obscured
+            Airy disk of the antennas of the data, without a cut: their dish and
+            blockage diameters are looked up with
+            :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+            ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+            these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+            1 / frequency) is a cut, beyond which the beam is zero.
+            ``telescope`` selects a beam by name and not from the antennas:
+            ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+            :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+            of which the diameters and the cut can be replaced;
+            or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+            with the coefficients CASA picks for each channel (of its two 10052 MHz
+            rows, the first), at the exact radius and zero beyond 58 arcmin at
+            1 GHz, past the 5 percent power level its polynomials were fitted to; it
+            refuses the diameters.
+            ``beam_model``, alone, is an analytic dict
+            or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+            ``beam_models`` (``"vla"`` is
+            ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+            of the voltage pattern the simulator applies for the model, computed by
+            the same function
+            (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
+            an Airy disk (``func="airy"``) the imager interpolates from a radial
+            table, within 1e-9 of it.
+            The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+            models: ``airy_disk_model(telescope, func="casa_airy")`` and
+            ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+            Aperture (Zernike) models are not supported: they are not azimuthally
+            symmetric and turn on the sky with the parallactic angle.
+        imaging_weights_params : dict
+            Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
+            ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
+            explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
+            ``weighting_scope`` is ``"local"`` (default) for a density per
+            frequency channel or ``"global"`` for one density across all selected
+            channels in distributed continuum imaging. Natural weighting is
+            independent of this scope.
+        processing_set_data_group_name : str, optional
+            Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
+        single_precision_image : bool, optional
+            If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
+            images) are single precision (``complex64`` / ``float32``) and the model
+            update runs in single precision; the visibilities always stay double
+            precision. If ``False`` the image-domain arrays are double precision.
+        processing_function_threads : int, optional
+            Number of threads handed to the per-processing-function (C++ / FFT)
+            kernels. A distributed application resolves ``0`` (auto) once, before
+            its checks, to the CPUs per Dask worker thread of the host with the
+            fewest, at least 1 (1 where these are not known, as under MPI), and
+            warns when a host's worker threads times the count exceed its CPUs
+            (see
+            :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+            Node tasks and processing functions do not resolve ``0``; those that
+            check the count refuse it. Given a count below 1, a C++ kernel and the
+            PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+            and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+            ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+            numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+            thread.
+        fft_backend : str, optional
+            FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+            ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+            kernels' FFTs do not use it.
+        image_data_variables_keep : list of str, optional
+            Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
+            ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+            The distributed cube writer does not publish UV grids; standalone
+            processing functions may retain their working grids in memory.
+        image_data_group_out_name : str, optional
+            Name of the continuum image data group. Defaults to ``"residual"``.
+        make_primary_beam_taylor : bool, optional
+            Collect the first-cycle inputs needed for primary-beam Taylor products.
+            Distributed MFS and MVC form additive Taylor-fit inputs in map tasks,
+            fit the globally reduced beam in the first append node, and keep the
+            fitted diagnostic outside the iterative image and static cache.
+        gridding_kernel_params : dict, optional
+            The gridding convolution kernel the gridder and degridder use:
+            ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
+            approximation of the ``m = 6``, ``alpha = 1`` function with its
+            analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
+            the generalised prolate spheroidal function of Schwab 1984 with its
+            bandwidth and weight exponent chosen for the image region the
+            ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
+            exponential of a semicircle of Barnett et al. 2019 and Arras et al.
+            2021 shaped for that region; or
+            ``"least_misfit"``, the table that minimises the map error over that
+            region for the lookup used, after Ye et al. 2020), ``support`` (the
+            odd number of grid points the kernel spans along one axis; 7 for the
+            ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
+            ``oversampling`` (samples of the kernel table per uv cell) and
+            ``interpolation`` (how the gridders read the table at a stencil
+            point: ``"nearest"`` takes the nearest sample, so the lookup error,
+            and with it the floor the imaging cycle converges to, falls as 1 over
+            the oversampling; ``"linear"`` interpolates the two neighbouring
+            samples and the error falls as 1 over its square). Missing keys take
+            the defaults ``{"type": "least_misfit", "support": 9,
+            "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
+            Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
+            range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
+            package, other paddings solve it at run time); ``None`` is all
+            defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
+            take CASA's values instead, so that type alone is CASA's kernel and
+            sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
+            "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
+            analytic correction. A ``prolate_spheroidal``,
+            ``exponential_semicircle`` or ``least_misfit`` kernel whose image
+            plane correction falls below 1e-6 of its centre value at the edge of
+            the image kept (a support too large for the ``fft_padding``, e.g. 17
+            at 1.05) is refused. The kernel of the
+            former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
+            not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+            uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels: the DFT prediction (``dft``),
+            the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+            (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+            (``grid``) and the imaging-weight gridder (``weights``). It does not
+            choose the gridding convolution kernel (the table that ``grid``
+            convolves with). ``None`` (default) calls the reference kernels, as
+            without this parameter. A string selects implementations: an optional
+            leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+            tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+            stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+            bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+            ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+            ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+            calls they take; a call they decline (a float32 ``weight`` or a strided
+            ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+            the reference as given, on ``processing_function_threads`` threads.
+            ``grid=ref1`` is the reference gridder at one thread, whose grids do
+            not change from run to run. A dict holds the string under ``"selection"``
+            with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+            kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+            the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+            ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+            in the free device memory runs on the CPU) and ``"trace"`` (a directory
+            for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+        input_checked : bool, optional
+            Skip configuration checks already performed by the calling layer.
+            Runtime checks on newly created data always remain active. For graph nodes
+            using an input_params dictionary, its input_checked entry also carries this
+            flag. Set it only for an unchanged configuration in the same imaging mode.
+        gridder : str, optional
+            Registry name of the gridder (a key of
+            :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+            ``"anti_alias"`` (the default), convolutional gridding with the
+            anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+            ``least_misfit`` kernel of support 9, oversampling 300 and linear
+            lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+            and the FFTs by the exact direct Fourier transform over the unpadded
+            image, w term included: with the phase
+            ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+            model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+            and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+            so that a source of flux density ``S`` has the value ``n S``. It uses no
+            kernel and no ``fft_padding``. Its cost is proportional to the samples
+            times the image pixels (30 to 40 s per residual update of 451,500
+            samples, four correlations and 160 x 160 pixels on one core), so give
+            it several ``processing_function_threads``; its results do not depend
+            on their number. Its ``VISIBILITY_NORMALIZATION`` and
+            ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+            anti-alias gridder's that sum times the kernel's stencil sums.
+
+        Returns
+        -------
+        return_df : pandas.DataFrame
+            One-row timing dataframe summarizing the setup stage.
+        """
+
+    @staticmethod
+    @abstractmethod
+    @shares_param_docs
+    def residual_update(
+        ps_xdt,
+        img_xds,
+        model_uv_xds,
+        image_params,
+        is_first_cycle,
+        model_xds=None,
+        primary_beam_xds=None,
+        processing_set_data_group_name="corrected",
+        instrument_polarization_basis="linear",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="scipy",
+        image_data_variables_keep=None,
+        visibility_memory_mode="recompute",
+        observed_visibility_grid_xds=None,
+        image_data_group_in_name="model",
+        image_data_group_out_name="residual",
+        gridding_kernel_params=None,
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
+    ):
+        """Grid residual products for one continuum visibility partition.
+
+        Use prepared imaging weights. The first cycle grids observed data; later
+        cycles predict the model and grid residuals, or model contributions for
+        subtraction from cached observed grids. MFS produces Taylor UV planes;
+        MVC produces frequency-resolved UV planes. FFT and normalization occur
+        in the calling workflow.
+
+        With ``gridder="direct_fourier_transform"`` (with
+        ``visibility_memory_mode="recompute"`` only) the model visibilities are
+        predicted from the correlation-basis model images that ``model_uv_xds``
+        then holds, the Taylor terms with MFS and the channels with MVC, and the
+        residual images are made, by the exact direct Fourier transforms over the
+        unpadded image
+        (:mod:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`):
+        the products are the unnormalised images, which the calling workflow
+        normalises instead of transforming them.
+
+        :func:`~astroviper.processing_functions.imaging.residual_update_continuum_single_field.residual_update_continuum_single_field`
+        calls it in every imaging cycle. The shared steps are
+        :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.continuum_gridding_inputs`
+        and
+        :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.continuum_residual_update_timing`.
+
+        Parameters
+        ----------
+        model_xds : xarray.Dataset, optional
+            Accumulated image-domain Taylor model used for MVC prediction.
+        primary_beam_xds : xarray.Dataset, optional
+            Cached primary beam for this MVC partition.
+        observed_visibility_grid_xds : xarray.Dataset, optional
+            Task-local cached observed visibility grid used by later residual-update
+            cycles. The distributed application supplies this only for in-memory MVC
+            caching; other modes and first cycles leave it unset.
+        ps_xdt : xarray.DataTree or mapping
+            Processing-set partition containing the observed (or residual)
+            visibilities together with previously prepared imaging weights.
+        img_xds : xarray.Dataset
+            Continuum image dataset containing the partition-local static products.
+            Changed in place: the partition-local residual Taylor products are
+            added.
+        model_uv_xds : xarray.Dataset
+            Globally prepared Fourier-domain Taylor model (with the direct Fourier
+            transform, the Taylor model images in the correlation basis). This is
+            only used after the first imaging cycle.
+        image_params : dict
+            Image geometry and output coordinates: ``image_size``, ``cell_size``,
+            ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+            ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
+            ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
+            the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
+            correlations (see ``instrument_polarization_basis``). The labels must be a
+            nonempty one-dimensional vector. An xarray DataArray must have exactly
+            the dimension ``polarization``; other dimension names are rejected.
+            ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
+            (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
+            datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
+            Times must be finite and nonempty; validation preserves the supplied values.
+            Distributed single-field imagers require exactly one image time plane and
+            an explicit ``fft_padding``. Designed kernels, including the default,
+            require padding at least 1.05; CASA's fixed kernel permits 1.0.
+            Continuum imaging also requires ``frequency_coords``,
+            ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+            ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
+        is_first_cycle : bool
+            True for the first imaging cycle, in which no model prediction is required.
+        processing_set_data_group_name : str, optional
+            Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
+        instrument_polarization_basis : str, optional
+            Correlation (instrument) polarization basis the gridding is performed in:
+            ``"linear"`` or ``"circular"``. The residual update grids and degrids the
+            correlations of this basis and the model update deconvolves in the
+            Stokes basis, in which the image is written. The Stokes planes requested
+            in ``image_params["polarization_coords"]`` fix the correlations that are
+            loaded and gridded: the two parallel hands give ``I, Q`` (linear) or
+            ``I, V`` (circular), all four correlations give ``I, Q, U, V``. A sample
+            is used only if none of its loaded correlations is flagged.
+        single_precision_image : bool, optional
+            If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
+            images) are single precision (``complex64`` / ``float32``) and the model
+            update runs in single precision; the visibilities always stay double
+            precision. If ``False`` the image-domain arrays are double precision.
+        processing_function_threads : int, optional
+            Number of threads handed to the per-processing-function (C++ / FFT)
+            kernels. A distributed application resolves ``0`` (auto) once, before
+            its checks, to the CPUs per Dask worker thread of the host with the
+            fewest, at least 1 (1 where these are not known, as under MPI), and
+            warns when a host's worker threads times the count exceed its CPUs
+            (see
+            :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+            Node tasks and processing functions do not resolve ``0``; those that
+            check the count refuse it. Given a count below 1, a C++ kernel and the
+            PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+            and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+            ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+            numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+            thread.
+        fft_backend : str, optional
+            FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+            ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+            kernels' FFTs do not use it.
+        image_data_variables_keep : list of str, optional
+            Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
+            ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+            The distributed cube writer does not publish UV grids; standalone
+            processing functions may retain their working grids in memory.
+        visibility_memory_mode : {"in_memory", "in_place", "recompute"}, optional
+            Continuum residual-update storage policy for observed visibility grids.
+            ``"in_memory"`` retains the first-cycle grid in driver memory, while
+            ``"in_place"`` stores it temporarily in the image Zarr store. Later
+            cycles grid only the predicted-model contribution and subtract it from
+            the cached observed grid. ``"recompute"`` instead reloads the original
+            observed visibilities and grids their visibility-domain residual every
+            cycle. MFS caches the globally reduced Taylor UV grid; MVC caches each
+            map task's exclusively owned frequency-resolved UV planes.
+        image_data_group_in_name : str, optional
+            Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
+            ``"mask"``) roles name the input data variables.  Datasets without
+            data groups fall back to the conventional ``"SKY"`` variable.
+        image_data_group_out_name : str, optional
+            Image data group receiving the residual Taylor products.
+        gridding_kernel_params : dict, optional
+            The gridding convolution kernel the gridder and degridder use:
+            ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
+            approximation of the ``m = 6``, ``alpha = 1`` function with its
+            analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
+            the generalised prolate spheroidal function of Schwab 1984 with its
+            bandwidth and weight exponent chosen for the image region the
+            ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
+            exponential of a semicircle of Barnett et al. 2019 and Arras et al.
+            2021 shaped for that region; or
+            ``"least_misfit"``, the table that minimises the map error over that
+            region for the lookup used, after Ye et al. 2020), ``support`` (the
+            odd number of grid points the kernel spans along one axis; 7 for the
+            ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
+            ``oversampling`` (samples of the kernel table per uv cell) and
+            ``interpolation`` (how the gridders read the table at a stencil
+            point: ``"nearest"`` takes the nearest sample, so the lookup error,
+            and with it the floor the imaging cycle converges to, falls as 1 over
+            the oversampling; ``"linear"`` interpolates the two neighbouring
+            samples and the error falls as 1 over its square). Missing keys take
+            the defaults ``{"type": "least_misfit", "support": 9,
+            "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
+            Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
+            range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
+            package, other paddings solve it at run time); ``None`` is all
+            defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
+            take CASA's values instead, so that type alone is CASA's kernel and
+            sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
+            "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
+            analytic correction. A ``prolate_spheroidal``,
+            ``exponential_semicircle`` or ``least_misfit`` kernel whose image
+            plane correction falls below 1e-6 of its centre value at the edge of
+            the image kept (a support too large for the ``fft_padding``, e.g. 17
+            at 1.05) is refused. The kernel of the
+            former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
+            not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+            uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels: the DFT prediction (``dft``),
+            the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+            (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+            (``grid``) and the imaging-weight gridder (``weights``). It does not
+            choose the gridding convolution kernel (the table that ``grid``
+            convolves with). ``None`` (default) calls the reference kernels, as
+            without this parameter. A string selects implementations: an optional
+            leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+            tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+            stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+            bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+            ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+            ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+            calls they take; a call they decline (a float32 ``weight`` or a strided
+            ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+            the reference as given, on ``processing_function_threads`` threads.
+            ``grid=ref1`` is the reference gridder at one thread, whose grids do
+            not change from run to run. A dict holds the string under ``"selection"``
+            with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+            kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+            the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+            ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+            in the free device memory runs on the CPU) and ``"trace"`` (a directory
+            for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+
+        input_checked : bool, optional
+            Skip configuration checks already performed by the calling layer.
+            Runtime checks on newly created data always remain active. For graph nodes
+            using an input_params dictionary, its input_checked entry also carries this
+            flag. Set it only for an unchanged configuration in the same imaging mode.
+        gridder : str, optional
+            Registry name of the gridder (a key of
+            :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+            ``"anti_alias"`` (the default), convolutional gridding with the
+            anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+            ``least_misfit`` kernel of support 9, oversampling 300 and linear
+            lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+            and the FFTs by the exact direct Fourier transform over the unpadded
+            image, w term included: with the phase
+            ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+            model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+            and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+            so that a source of flux density ``S`` has the value ``n S``. It uses no
+            kernel and no ``fft_padding``. Its cost is proportional to the samples
+            times the image pixels (30 to 40 s per residual update of 451,500
+            samples, four correlations and 160 x 160 pixels on one core), so give
+            it several ``processing_function_threads``; its results do not depend
+            on their number. Its ``VISIBILITY_NORMALIZATION`` and
+            ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+            anti-alias gridder's that sum times the kernel's stencil sums.
+
+        Returns
+        -------
+        return_df : pandas.DataFrame
+            Timing summary for the residual-update stage.
+        """
+
+    @staticmethod
+    @abstractmethod
+    def prepare_combine(
+        img_xds,
+        image_params,
+        primary_beam_xds,
+        single_precision_image,
+        processing_function_threads,
+        fft_backend,
+        visibility_memory_mode,
+        is_first_cycle,
+        primary_beam_limit,
+        imager_params,
+        gridding_kernel_params,
+        gridder,
+        *,
+        kernels: str | dict | None = None,
+    ):
+        """Prepare the products of a continuum map task for their reduction.
+
+        :func:`~astroviper.processing_functions.imaging.residual_update_continuum_single_field.residual_update_continuum_single_field`
+        calls it after the residual update.
+
+        Parameters
+        ----------
+        img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, imager_params, gridding_kernel_params, gridder
+            As for
+            :func:`~astroviper.processing_functions.imaging.residual_update_continuum_single_field.residual_update_continuum_single_field`.
+            ``img_xds`` is changed in place: the products the reduction
+            combines are added.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        T_local_ifft : float
+            Seconds of the preparation; ``0.0`` without one.
+        """
+
+    @staticmethod
+    @abstractmethod
+    def additive_variables(gridder, is_first_cycle, restore, imager_params):
+        """Name the variables of the continuum map tasks that their reduction sums.
+
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`
+        calls it in each imaging cycle; its reducer
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
+        sums these variables of the map tasks over the frequency partitions.
+
+        Parameters
+        ----------
+        gridder, restore
+            As for
+            :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
+        is_first_cycle : bool
+            Whether the map tasks are those of the first imaging cycle.
+        imager_params : dict or None
+            The options of :attr:`own_params`.
+
+        Returns
+        -------
+        tuple of str
+            The names of the variables to sum.
+        """
+
+    @staticmethod
+    @abstractmethod
+    def combine(img_xds, config, static_xds, *, initialize_static_products):
+        """Make the residual Taylor images from the reduced products.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
+        calls it in each imaging cycle.
+
+        Parameters
+        ----------
+        img_xds : xarray.Dataset
+            The reduced products. Changed in place: the residual Taylor images
+            ``SKY_RESIDUAL`` and, with ``initialize_static_products``, the
+            Taylor PSFs are added.
+        config : dict
+            The configuration of the append node
+            (:func:`~astroviper.node_tasks.imaging.image_continuum_single_field._resolve_continuum_append_configuration`).
+        static_xds : xarray.Dataset or None
+            The static products of the first imaging cycle; not used with
+            ``initialize_static_products``.
+        initialize_static_products : bool
+            Whether this is the first imaging cycle, which makes the static
+            products.
+        """
+
+    @staticmethod
+    @abstractmethod
+    def static_products(img_xds, config, static_image_variable_names):
+        """Make or check the primary beam of the static products and name them.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
+        calls it in the first imaging cycle, after the PSF fit.
+
+        Parameters
+        ----------
+        img_xds : xarray.Dataset
+            The continuum image. Changed in place: the primary beam of the
+            static products is added.
+        config : dict
+            As for :meth:`combine`.
+        static_image_variable_names : tuple of str
+            The image variables of the static products common to the imagers.
+
+        Returns
+        -------
+        static_image_variable_names : tuple of str
+            The image variables of the static products.
+        static_variable_names : tuple of str
+            Those and the other variables the static products keep.
+        """
+
+    @staticmethod
+    @abstractmethod
+    def fit_primary_beam_taylor(input_data, input_params):
+        """Fit the primary-beam Taylor terms of the restore to the reduced products.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
+        calls it in the first imaging cycle.
+
+        Parameters
+        ----------
+        input_data : dict
+            The reduced result; its ``"image"`` holds the reduced products.
+        input_params : dict
+            The parameters of the append node.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The fitted primary-beam Taylor terms; ``None`` without a fit.
+        """
+
+    @staticmethod
+    def auto_mask(
+        img_xds,
+        auto_mask_params,
+        auto_mask_state=None,
+        primary_beam_limit=0.0,
+        threshold_reached=None,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="residual",
+        fft_backend="scipy",
+        *,
+        input_checked: bool = False,
+    ):
+        """Update the automatic clean mask from Taylor term zero of the residual.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
+        calls it with ``auto_mask_params``, before the model update.
+
+        Parameters
+        ----------
+        img_xds, auto_mask_params, auto_mask_state, primary_beam_limit, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, fft_backend, input_checked
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.continuum_clean_mask.make_auto_mask_continuum`.
+
+        Returns
+        -------
+        dict
+            The ``auto_mask_state`` of the next call: ``"mask"``, ``(time, 1,
+            polarization, l, m)`` bool, and ``"planes_stopped"``, ``(time, 1,
+            polarization)`` bool.
+        """
+        return make_auto_mask_continuum(
+            img_xds,
+            auto_mask_params,
+            auto_mask_state=auto_mask_state,
+            primary_beam_limit=primary_beam_limit,
+            threshold_reached=threshold_reached,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            fft_backend=fft_backend,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+        """Record the statistics of the residual for the stop test of cycle control.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.model_update_continuum_single_field`
+        calls it.
+
+        Parameters
+        ----------
+        img_xds, image_data_group_in_name, cycle_control_params
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.continuum_residual_statistics.build_continuum_residual_imaging_dict`.
+
+        Returns
+        -------
+        dict
+            The statistics of Taylor term zero, as one frequency plane.
+        """
+        return build_continuum_residual_imaging_dict(
+            img_xds, image_data_group_in_name, cycle_control_params
+        )
+
+    @staticmethod
+    def model_update(
+        img_xds,
+        deconvolver,
+        deconvolve_params,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="model",
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        product_config=None,
+        hessian_cache=None,
+    ):
+        """Update the Taylor model from the residual.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.model_update_continuum_single_field`
+        calls it.
+
+        Parameters
+        ----------
+        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked, product_config, hessian_cache
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        deconvolve_dict : dict
+            The statistics of the model update.
+        return_df : pandas.DataFrame
+            Timing frame of the model update.
+        """
+        from astroviper.processing_functions.imaging.model_update.model_update import (
+            model_update_continuum_single_field,
+        )
+
+        return model_update_continuum_single_field(
+            img_xds,
+            deconvolver,
+            deconvolve_params,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            kernels=kernels,
+            input_checked=input_checked,
+            product_config=product_config,
+            hessian_cache=hessian_cache,
+        )
+
+    @staticmethod
+    def accumulate_model(
+        model_increment_xds,
+        previous_model_xds,
+        model_state_variables,
+        input_checked=False,
+    ):
+        """Make the accumulated model for the next residual update.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
+        calls it after the model update, with the imager's
+        :attr:`model_state_variables`.
+
+        Parameters
+        ----------
+        model_increment_xds, previous_model_xds, model_state_variables, input_checked
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.continuum_model.accumulate_continuum_model`.
+
+        Returns
+        -------
+        xarray.Dataset
+            The accumulated model state.
+        """
+        return accumulate_continuum_model(
+            model_increment_xds,
+            previous_model_xds=previous_model_xds,
+            model_state_variables=model_state_variables,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    @abstractmethod
+    def prepare_model_uv(model_xds, input_params, *, input_checked=False):
+        """Prepare the model for the visibility prediction of the next residual update.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
+        calls it after accumulating the model.
+
+        Parameters
+        ----------
+        model_xds : xarray.Dataset
+            The accumulated image-domain Taylor model.
+        input_params : dict
+            The parameters of the append node.
+        input_checked : bool, optional
+            As in
+            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The model that the visibility prediction of the next residual
+            update reads; ``None`` when that prediction starts from the
+            image-domain model.
+        """
+
+    @staticmethod
+    def install_model(img_xds, model_xds):
+        """Install the accumulated model in the final image.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_finalize_node`
+        and
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field._finalize_continuum_image`
+        call it.
+
+        Parameters
+        ----------
+        img_xds, model_xds
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.continuum_model.install_continuum_model`.
+            ``img_xds`` is changed in place: the model is installed.
+
+        Returns
+        -------
+        None
+        """
+        install_continuum_model(img_xds, model_xds)
+
+    @staticmethod
+    @abstractmethod
+    def imaging_conclude(
+        img_xds,
+        image_data_group_in_residual_name="residual",
+        image_data_group_in_model_name="model",
+        image_data_group_out_restore_name="restored",
+        processing_function_threads=1,
+        primary_beam_limit=0.2,
+        primary_beam_key="primary_beam",
+        deconvolver="hogbom",
+        restoration_output="primary_beam_corrected",
+        restoring_beam=None,
+        input_checked=False,
+        fft_backend="scipy",
+        *,
+        restore=True,
+    ):
+        """Restore the continuum image of this imager.
+
+        Checks the configuration (unless ``input_checked``) and calls
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.finalize_image.conclude_image`
+        with the imager's ``continuum_mode`` and its correction for the primary
+        beam.
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`,
+        the entry for a stored image, resolves the imager from the image's
+        metadata and calls it.
+
+        Parameters
+        ----------
+        img_xds, image_data_group_in_residual_name, image_data_group_in_model_name, image_data_group_out_restore_name, processing_function_threads, primary_beam_limit, primary_beam_key, deconvolver, restoration_output, restoring_beam, input_checked, fft_backend
+            As for
+            :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`.
+            ``img_xds`` is changed in place: its restored products are added.
+
+        restore : bool, optional
+            Also convolve and publish the selected restored products.
+
+        Returns
+        -------
+        timing_df : pandas.DataFrame or None
+            Restoration timing, or None when only finalizing the sky.
+        """

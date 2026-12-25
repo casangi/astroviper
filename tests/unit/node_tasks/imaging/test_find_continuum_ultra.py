@@ -40,7 +40,6 @@ from astroviper.node_tasks.imaging.find_continuum_ultra import (
     read_primary_beam_edge_lines,
     read_primary_beam_plane,
     reduce_find_continuum_channel_rows,
-    with_resource_usage,
     write_joint_mask_store,
     write_region_masks,
 )
@@ -68,8 +67,8 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.settings impor
 from astroviper.processing_functions.imaging.find_continuum_ultra.step_results import (
     FirstRoundRows,
 )
-from astroviper.utils.chunk_io import write_zarr_sharded
-from astroviper.utils.io import (
+from astroviper.utils.io.chunk_io import write_zarr_sharded
+from astroviper.utils.io.image_store import (
     create_empty_data_variables_on_disk,
     write_zarr_image_store,
 )
@@ -577,7 +576,7 @@ def test_the_reader_decodes_one_read_unit_at_a_time(cube, tmp_path, monkeypatch)
     import threading
     import time
 
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     read_inner_chunk = zarr_chunks._read_inner_chunk
     lock = threading.Lock()
@@ -776,14 +775,25 @@ def test_selection_moments_and_noise_equal_the_cube_reductions(
 @pytest.fixture(scope="module")
 def unsharded_store(cube):
     """The cube in an unsharded store whose chunks hold 12 channels of one
-    Stokes and 16 x 16 px, as stores converted from CASA images hold."""
+    Stokes and 16 x 16 px, as stores converted from CASA images hold.
+
+    The arrays it rewrites are not copied: their shard files are sparse (fixed
+    slots), and a plain copy would write out every hole, gigabytes for this
+    small cube."""
     store = str(cube["directory"] / "unsharded.img.zarr")
-    shutil.copytree(cube["store"], store)
+    shutil.copytree(
+        cube["store"],
+        store,
+        ignore=lambda directory, names: (
+            set(VARIABLES.values()) & set(names)
+            if os.path.samefile(directory, cube["store"])
+            else set()
+        ),
+    )
     for name in VARIABLES.values():
-        stored = zarr.open_array(os.path.join(store, name), mode="r")
+        stored = zarr.open_array(os.path.join(cube["store"], name), mode="r")
         values, attributes = stored[...], dict(stored.attrs)
         dimension_names = stored.metadata.dimension_names
-        shutil.rmtree(os.path.join(store, name))
         array = zarr.create_array(
             os.path.join(store, name),
             shape=values.shape,
@@ -854,7 +864,7 @@ def test_a_transient_error_of_a_slot_stat_is_retried(
     """A Lustre eviction fails the stat of a listed slot with EIO: the stat is
     repeated instead of taken for a missing slot, and the maps are those of a
     merge without it."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     partials_store, maps_store = _moment_stores(tmp_path)
     outputs = _frequency_tasks(
@@ -869,7 +879,7 @@ def test_a_transient_error_of_a_slot_stat_is_retried(
         planes_per_batch=3,
     )
     written_slots = _reduce(outputs)["written_slots"]
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     stat, failures = os.stat, []
 
     def evicted_once(path, *args, **kwargs):
@@ -894,7 +904,7 @@ def test_transient_errors_of_metadata_reads_are_retried(
     again, and the first round is that of a pass without them."""
     import pathlib
 
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     store = str(tmp_path / "first_round.zarr")
     create_find_continuum_first_round_store(
@@ -913,7 +923,7 @@ def test_transient_errors_of_metadata_reads_are_retried(
         cube["rest_frequency"],
     )
     partials_store, maps_store = _moment_stores(tmp_path / "pass")
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     targets = {
         os.path.join(cube["store"], name, "zarr.json") for name in VARIABLES.values()
     }
@@ -957,9 +967,9 @@ def test_transient_errors_of_metadata_reads_are_retried(
 def test_a_transient_error_of_the_regions_store_is_retried(tmp_path, monkeypatch):
     """A Lustre eviction fails the creation of a regions store with EIO: the
     store is made again and holds the regions."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     store = str(tmp_path / "regions.zarr")
     open_group, failures = zarr.open_group, []
 
@@ -1012,8 +1022,6 @@ def test_reduce_concatenates_rows_and_folds_resource_series():
     assert [record["n_inputs"] for record in records] == [2, 2]
     assert [record["n_rows_out"] for record in records] == [2, 3]
     assert all(record["T_reduce_node"] >= 0 for record in records)
-    frame = with_resource_usage(pd.DataFrame({"task_id": [7]}), {"cpu_percent": [1.0]})
-    assert frame["cpu_percent"].iloc[0] == [1.0]
 
 
 def test_a_pass_in_graphviper_with_the_resource_monitor(cube, first_round, tmp_path):
@@ -1152,12 +1160,12 @@ def test_a_transient_error_of_a_slot_write_is_retried(
 ):
     """A Lustre eviction fails one write of a slot with EIO: the write is
     repeated on a fresh open, and the maps are those of a pass without it."""
-    from astroviper.utils.chunk_io import zarr_chunks
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
     _, expected = _selection_pass(
         cube, first_round, selection, cube["store"], tmp_path / "expected", 5
     )
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     open_array, failures = zarr.open_array, []
 
     def evicted_once(path, *args, **kwargs):

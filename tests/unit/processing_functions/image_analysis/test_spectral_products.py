@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 
 from astroviper.processing_functions.image_analysis import spectral_products
-from astroviper.processing_functions.imaging.finalize_image import (
+from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
     finalize_image_products,
+    prepare_mfs_sky,
     public_continuum_layout,
     restore_finalized_image,
 )
@@ -16,7 +17,9 @@ from tests.unit.processing_functions.imaging.test_public_image_conventions impor
 
 def restored_image():
     image, _, _ = image_case("mfs")
-    image = finalize_image_products(image, continuum_mode="mfs", deconvolver="mtmfs")
+    image = finalize_image_products(
+        image, prepare_sky=prepare_mfs_sky, deconvolver="mtmfs"
+    )
     return public_continuum_layout(restore_finalized_image(image)[0])
 
 

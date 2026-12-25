@@ -5,14 +5,18 @@ import pytest
 import xarray as xr
 
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
-    _refuse_unsupported_continuum_cycle_options,
-    _resolve_continuum_deconvolver,
-    _resolve_continuum_taylor_expansion,
-    _validate_cycle_acceleration,
     _warn_on_disabled_momentum,
     combine_continuum_imaging_weight_chunks,
     combine_continuum_weight_density_chunks,
     image_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
+    check_driver_workflow,
+    check_model_update,
+)
+from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+    check_continuum_basis,
 )
 
 
@@ -47,9 +51,9 @@ def _cycle_controls():
 
 @pytest.mark.parametrize("n_taylor_terms", [2, 3, 4])
 def test_public_api_preserves_supported_mtmfs_taylor_orders(n_taylor_terms):
-    assert (
-        _resolve_continuum_deconvolver("mtmfs", {"n_taylor_terms": n_taylor_terms})
-        == "mtmfs"
+    check_model_update(
+        {"deconvolver": "mtmfs", "image_params": {"n_taylor_terms": n_taylor_terms}},
+        mode=CONTINUUM_SINGLE_FIELD,
     )
 
 
@@ -67,13 +71,38 @@ def test_public_api_preserves_supported_mtmfs_taylor_orders(n_taylor_terms):
 )
 def test_public_api_rejects_invalid_mtmfs_taylor_orders(params, error, message):
     with pytest.raises(error, match=message):
-        _resolve_continuum_deconvolver("mtmfs", params)
+        check_model_update(
+            {"deconvolver": "mtmfs", "image_params": params},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
+
+
+def test_the_default_mode_is_mvc_in_every_layer():
+    from importlib import import_module
+    from inspect import signature
+
+    application = signature(image_continuum_single_field).parameters
+    assert application["continuum_mode"].default == "mvc"
+    for layer, module in (
+        ("node_tasks.imaging", "image_continuum_single_field"),
+        (
+            "processing_functions.imaging",
+            "residual_update_continuum_single_field",
+        ),
+    ):
+        function = import_module(
+            f"astroviper.{layer}.{module}"
+        ).residual_update_continuum_single_field
+        assert (
+            signature(function).parameters["imager"].default
+            == "continuum_mvc_single_field"
+        )
 
 
 def test_public_api_rejects_msv2_before_creating_output(monkeypatch, tmp_path):
     """Continuum users get a conversion hint without an empty image store."""
     monkeypatch.setattr(
-        "astroviper.utils.measurement_set_v2.is_measurement_set_v2",
+        "astroviper.utils.io.measurement_set_v2.is_measurement_set_v2",
         lambda path: True,
     )
     output = tmp_path / "must_not_exist.zarr"
@@ -112,15 +141,26 @@ def test_public_api_rejects_deconvolvers_the_continuum_model_update_lacks(
     deconvolver,
 ):
     with pytest.raises(ValueError, match="deconvolver must be one of"):
-        _resolve_continuum_deconvolver(deconvolver, {"n_taylor_terms": 2})
+        check_model_update(
+            {"deconvolver": deconvolver, "image_params": {"n_taylor_terms": 2}},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
-def test_non_mtmfs_deconvolver_does_not_require_nterms():
-    assert _resolve_continuum_deconvolver("hogbom", {}) == "hogbom"
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "mtmfs"])
+def test_every_continuum_deconvolver_requires_nterms(deconvolver):
+    with pytest.raises(KeyError, match="must contain 'n_taylor_terms'"):
+        check_model_update(
+            {"deconvolver": deconvolver, "image_params": {}},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
 def test_public_api_resolves_asp_with_one_taylor_term():
-    assert _resolve_continuum_deconvolver("asp", {"n_taylor_terms": 1}) == "asp"
+    check_model_update(
+        {"deconvolver": "asp", "image_params": {"n_taylor_terms": 1}},
+        mode=CONTINUUM_SINGLE_FIELD,
+    )
 
 
 @pytest.mark.parametrize(
@@ -143,7 +183,9 @@ def test_public_api_resolves_asp_with_one_taylor_term():
 )
 def test_public_api_refuses_asp_without_exactly_one_taylor_term(params, error, message):
     with pytest.raises(error, match=message):
-        _resolve_continuum_deconvolver("asp", params)
+        check_model_update(
+            {"deconvolver": "asp", "image_params": params}, mode=CONTINUUM_SINGLE_FIELD
+        )
 
 
 def test_public_api_refuses_multi_term_asp_before_writing(tmp_path):
@@ -224,14 +266,21 @@ def test_an_unknown_auto_mask_parameter_is_refused_before_writing(tmp_path):
     ids=["unset", "false"],
 )
 def test_continuum_accepts_the_cycle_options_off(deconvolver, options):
-    _refuse_unsupported_continuum_cycle_options(deconvolver, options)
+    check_model_update(
+        {"deconvolver": deconvolver, "cycle_control_params": options},
+        mode=CONTINUUM_SINGLE_FIELD,
+    )
 
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "mtmfs"])
 @pytest.mark.parametrize("value", [True, np.True_])
 def test_continuum_deconvolvers_may_record_the_iteration_history(deconvolver, value):
-    _refuse_unsupported_continuum_cycle_options(
-        deconvolver, {"record_iteration_history": value}
+    check_model_update(
+        {
+            "deconvolver": deconvolver,
+            "cycle_control_params": {"record_iteration_history": value},
+        },
+        mode=CONTINUUM_SINGLE_FIELD,
     )
 
 
@@ -242,16 +291,23 @@ def test_continuum_refuses_exact_psf_subtraction(deconvolver):
         match="exact_psf_subtraction is not supported by continuum imaging "
         f"\\(deconvolver='{deconvolver}'\\): the continuum graph makes no PSF",
     ):
-        _refuse_unsupported_continuum_cycle_options(
-            deconvolver, {"exact_psf_subtraction": True}
+        check_model_update(
+            {
+                "deconvolver": deconvolver,
+                "cycle_control_params": {"exact_psf_subtraction": True},
+            },
+            mode=CONTINUUM_SINGLE_FIELD,
         )
 
 
 @pytest.mark.parametrize("name", ["record_iteration_history", "exact_psf_subtraction"])
 @pytest.mark.parametrize("value", [1, "yes", None])
 def test_continuum_refuses_a_cycle_option_that_is_not_a_bool(name, value):
-    with pytest.raises(ValueError, match=f"{name} must be a bool"):
-        _refuse_unsupported_continuum_cycle_options("hogbom", {name: value})
+    with pytest.raises(TypeError, match=f"{name} must be a bool"):
+        check_model_update(
+            {"deconvolver": "hogbom", "cycle_control_params": {name: value}},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
 @pytest.mark.parametrize(
@@ -280,7 +336,7 @@ def test_public_api_refuses_unsupported_cycle_options_before_writing(
 def test_taylor_expansion_preserves_supplied_scalars(n_taylor_terms, reference):
     """Validation preserves caller objects rather than rewriting scalar types."""
     params = {"n_taylor_terms": n_taylor_terms, "reference_frequency": reference}
-    _resolve_continuum_taylor_expansion(params)
+    check_continuum_basis(params)
     assert params["n_taylor_terms"] is n_taylor_terms
     assert params["reference_frequency"] is reference
 
@@ -318,7 +374,7 @@ def test_taylor_expansion_preserves_supplied_scalars(n_taylor_terms, reference):
 )
 def test_taylor_expansion_rejects_invalid_values(params, error, message):
     with pytest.raises(error, match=message):
-        _resolve_continuum_taylor_expansion(params)
+        check_continuum_basis(params)
 
 
 @pytest.mark.parametrize(
@@ -328,13 +384,22 @@ def test_taylor_expansion_rejects_invalid_values(params, error, message):
 def test_public_api_accepts_cycle_accelerations(
     cycle_acceleration, momentum_coefficient
 ):
-    _validate_cycle_acceleration(cycle_acceleration, momentum_coefficient)
+    check_driver_workflow(
+        {
+            "cycle_acceleration": cycle_acceleration,
+            "momentum_coefficient": momentum_coefficient,
+        },
+        mode=CONTINUUM_SINGLE_FIELD,
+    )
 
 
 @pytest.mark.parametrize("cycle_acceleration", ["cg", "CG", None, ""])
 def test_public_api_rejects_unknown_cycle_accelerations(cycle_acceleration):
     with pytest.raises(ValueError, match="cycle_acceleration must be"):
-        _validate_cycle_acceleration(cycle_acceleration, 0.5)
+        check_driver_workflow(
+            {"cycle_acceleration": cycle_acceleration, "momentum_coefficient": 0.5},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
 @pytest.mark.parametrize(
@@ -342,7 +407,13 @@ def test_public_api_rejects_unknown_cycle_accelerations(cycle_acceleration):
 )
 def test_public_api_rejects_invalid_momentum_coefficients(momentum_coefficient):
     with pytest.raises(ValueError, match="momentum_coefficient"):
-        _validate_cycle_acceleration("nesterov_momentum", momentum_coefficient)
+        check_driver_workflow(
+            {
+                "cycle_acceleration": "nesterov_momentum",
+                "momentum_coefficient": momentum_coefficient,
+            },
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
 def test_driver_warns_when_momentum_switches_off_on_further_planes(monkeypatch):

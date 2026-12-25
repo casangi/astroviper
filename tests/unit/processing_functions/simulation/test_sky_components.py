@@ -5,6 +5,10 @@ import numpy as np
 import pytest
 from astropy.coordinates import SkyCoord
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+    sin_project,
+)
 from astroviper.processing_functions.simulation import (
     COMPONENT_KINDS,
     calculate_visibilities,
@@ -14,6 +18,7 @@ from astroviper.processing_functions.simulation import (
     simulate_processing_set,
     sky_components_from_arrays,
     sky_model_image,
+    stokes_sky_model_cube,
 )
 from astroviper.processing_functions.simulation.sky_components import (
     as_correlation_flux,
@@ -23,8 +28,9 @@ from astroviper.processing_functions.simulation.sky_components import (
     stokes_sky_model_images,
     total_stokes_flux,
 )
-from astroviper.utils.coordinate_transforms import inverse_sin_project, sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 ARCSEC = np.pi / (180 * 3600)
 PC = np.array([[5.2337, 0.7109]])
@@ -135,6 +141,25 @@ class TestNormalisation:
             == 1
         )
 
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"major": -1e-5}, "gaussian major must be non-negative; got -1e-05"),
+            ({"minor": np.inf}, "gaussian minor must be finite; got inf"),
+            ({"flux": [1.0, 0.1, 0.3, 1.0]}, "gaussian flux.*complex conjugates"),
+            ({"ra_dec": [2.6, 40.0]}, "gaussian ra_dec.*declination.*got 40.0"),
+            ({"ra_dec": [[2.6, 0.4], [2.6, -1.6]]}, "declination.*got -1.6"),
+        ],
+    )
+    def test_impossible_values_are_refused(self, change, message):
+        gaussian = {"kind": "gaussian", "flux": 1.0, "ra_dec": [2.6, -np.pi / 2],
+                    "major": 2e-5, "minor": 0.0}  # fmt: skip
+        assert normalize_sky_component(gaussian)["major"] == 2e-5
+        no_time = {**gaussian, "ra_dec": np.zeros((0, 2))}
+        assert normalize_sky_component(no_time, n_time=0)["ra_dec"].shape == (0, 2)
+        with pytest.raises(ValueError, match=message):
+            normalize_sky_component({**gaussian, **change})
+
     def test_registry_covers_every_kind(self):
         assert set(COMPONENT_KINDS) == {
             "point", "gaussian", "disk", "gaussian_ring", "m_ring", "crescent", "annulus",
@@ -160,12 +185,15 @@ class TestNormalisation:
         u = np.array([0.0, 3e4, -2e4])
         v = np.array([0.0, 1e4, 5e4])
         w = np.array([0.0, 2e5, -1e5])
-        axis = (np.arange(256) - 128) * 1e-6
+        # the centre, where the power law is infinite, is a corner of four pixels
+        axis = (np.arange(256) - 127.5) * 1e-6
         l_grid, m_grid = np.meshgrid(axis, axis, indexing="ij")
         for kind, shape in examples.items():
-            component = normalize_sky_component(
-                {"kind": kind, "flux": 1.0, "ra_dec": [1, 0.5], **shape}
-            )
+            given = {"kind": kind, "flux": 1.0, "ra_dec": [1, 0.5], **shape}
+            for size in COMPONENT_KINDS[kind].angle_parameters - {"pa", "inclination"}:
+                with pytest.raises(ValueError, match=f"{kind} {size} .*radians.* 1.0"):
+                    normalize_sky_component({**given, size: 1.0})
+            component = normalize_sky_component(given)
             response = component_uv_response(component, u, v, w=w)
             assert response.shape == (3,)
             np.testing.assert_allclose(response[0], 1.0, atol=1e-13)
@@ -175,9 +203,11 @@ class TestNormalisation:
                     component_image(component, l_grid, m_grid)
                 continue
             assert np.abs(response[1:]).max() < 1.0
-            image = component_image(component, l_grid, m_grid, pixel_area=1e-12)
+            image = component_image(component, l_grid, m_grid)
             assert image.shape == l_grid.shape and np.isfinite(image).all()
-            np.testing.assert_allclose(image.sum() * 1e-12, 1.0, atol=5e-3)
+            # samples miss 1 % of the flux in the cusp of the power law
+            tolerance = 2e-2 if kind == "tapered_power_law" else 5e-3
+            np.testing.assert_allclose(image.sum() * 1e-12, 1.0, atol=tolerance)
 
 
 class TestLegacyArraysAndPoints:
@@ -268,8 +298,10 @@ class TestLegacyArraysAndPoints:
         assert not np.any(empty.VISIBILITY.values)
 
     def test_slice_sky_components(self):
+        flux = np.arange(4 * 6 * 4.0).reshape(4, 6, 4)
+        flux[..., 2] = flux[..., 1]
         components = normalize_sky_components(
-            [{"kind": "point", "flux": np.arange(4 * 6 * 4).reshape(4, 6, 4), "ra_dec": np.zeros((4, 2))},
+            [{"kind": "point", "flux": flux, "ra_dec": np.zeros((4, 2))},
              {"kind": "point", "flux": 1.0, "ra_dec": [0.0, 0.0]}],
             n_time=4, n_frequency=6,
         )  # fmt: skip
@@ -279,6 +311,8 @@ class TestLegacyArraysAndPoints:
             2,
         )
         np.testing.assert_array_equal(chunk[0]["flux"], components[0]["flux"][1:3, 4:6])
+        checked_again = normalize_sky_components(chunk, n_time=2, n_frequency=2)
+        assert np.shares_memory(checked_again[0]["flux"], flux)  # no copy anywhere
         assert chunk[1]["flux"].shape == (1, 1, 4) and chunk[1]["ra_dec"].shape == (
             1,
             2,
@@ -312,13 +346,15 @@ class TestSkyModelImage:
             image[i_l, i_m], 2.0
         )  # Stokes I of the first point source
         assert np.isclose(
-            image.sum() - 2.0, 0.5, atol=1e-3
+            image.sum() - 2.0, 0.5, atol=1e-9
         )  # the ring (t=0); the far point is off the grid
         second = sky_model_image(
             components, l_axis, m_axis, PC[0], time_index=1, correlation=3
         )
         np.testing.assert_allclose(second[i_l, i_m], 3.0)
-        assert np.isclose(second.sum() - 3.0, 0.25, atol=1e-3)
+        assert np.isclose(second.sum() - 3.0, 0.25, atol=1e-9)
+        with pytest.raises(ValueError, match="phase_center_ra_dec.*got 40.0"):
+            sky_model_image(components, l_axis, m_axis, [150.0, 40.0])
         # the ring peaks around its own centre
         l0, m0 = sin_project(PC[0], ring_position)
         ring_only = sky_model_image(components[1:2], l_axis, m_axis, PC[0])
@@ -334,10 +370,11 @@ class TestKernelInterface:
         uvw = np.array([[[300.0, 100.0, 30.0], [-600.0, 400.0, -20.0]]])
         kwargs = dict(
             antenna1=np.array([0, 0]), antenna2=np.array([1, 2]), frequency=np.array([1.0e9, 2.0e9]),
-            polarization_index=np.array([0, 3]), phase_center_ra_dec=PC, pointing_ra_dec=None,
+            polarization=["RR", "LL"], phase_center_ra_dec=PC, pointing_ra_dec=None,
             beam_model_map=np.zeros(3, dtype=int),
             packed_beam_models=[{"kind": "analytic", "func": "none", "dish_diameter": 25.0, "blockage_diameter": 0.0, "max_rad_1GHz": 1.0}],
-            parallactic_angle=np.zeros(1), mueller_selection=np.array([0, 5, 10, 15]), implementation="numpy",
+            zenith_direction=np.broadcast_to([0.0, 0.0, 1.0], (1, 3, 3)),
+            mueller_selection=np.array([0, 5, 10, 15]), implementation="numpy",
         )  # fmt: skip
         component = {
             "kind": "exponential_disk",
@@ -389,6 +426,9 @@ class TestComplexCrossHandFluxes:
         assert as_correlation_flux([1.0, 0.2, 0.2, 0.5]).dtype == np.float64
         with pytest.raises(ValueError, match="complex conjugates"):
             as_correlation_flux([1.0, 0.2 + 0.1j, 0.2 + 0.1j, 1.0])
+        # real cross hands that differ would be an imaginary V (linear) or U (circular)
+        with pytest.raises(ValueError, match=r"complex conjugates.*got \[1\. *0\.1 0\.3 1\. *\]"):  # fmt: skip
+            as_correlation_flux([[1.0, 0.2, 0.2, 1.0], [1.0, 0.1, 0.3, 1.0]])
         with pytest.raises(ValueError, match="parallel-hand"):
             as_correlation_flux([1.0 + 0.1j, 0.2, 0.2, 1.0])
         with pytest.raises(ValueError, match="four correlations"):
@@ -440,6 +480,13 @@ class TestComplexCrossHandFluxes:
         assert planes.dtype == np.float64
         np.testing.assert_allclose(planes[:, 5, 11], self.STOKES, atol=1e-15)
         assert np.count_nonzero(planes) == 4
+        gaussian = {**component, "kind": "gaussian", "major": 6e-5, "minor": 3e-5}
+        np.testing.assert_allclose(
+            stokes_sky_model_images([gaussian], l_axis, m_axis, PC[0], "linear", "QV"),
+            self.STOKES[[1, 3], None, None]
+            * sky_model_image([{**gaussian, "flux": 1.0}], l_axis, m_axis, PC[0]),
+            atol=1e-15,
+        )
         # the cross-hand correlation planes themselves are complex, the parallel hands real
         xy = sky_model_image([component], l_axis, m_axis, PC[0], correlation=1)
         assert xy.dtype == np.complex128
@@ -457,6 +504,52 @@ class TestComplexCrossHandFluxes:
             [circular], l_axis, m_axis, PC[0], "circular", ["I", "Q", "U", "V"]
         )
         np.testing.assert_allclose(planes[:, 5, 11], self.STOKES, atol=1e-15)
+
+    def test_cube_has_the_flux_of_each_channel(self):
+        """100 channels: they are added to the cube in more than one block."""
+        spectrum = np.linspace(1.0, 3.0, 100)
+        components = [
+            {"kind": "gaussian", "flux": spectrum[:, None] * [1.0, 0, 0, 0.5], "ra_dec": PC[0],
+             "major": 1e-4, "minor": 1e-4},
+            {"kind": "point", "flux": self.linear_flux(), "ra_dec": PC[0]},
+        ]  # fmt: skip
+        grid = -(np.arange(64) - 32) * 1e-5, (np.arange(70) - 35) * 1e-5, PC[0]
+        cube = stokes_sky_model_cube(components, *grid, "linear", "IQUV", 100)
+        truth = spectrum[:, None] * [0.75, 0.25, 0, 0] + self.STOKES
+        np.testing.assert_allclose(cube.sum((2, 3)), truth, atol=1e-9)
+        images = stokes_sky_model_images(
+            components, *grid, "linear", "IQUV", frequency_index=70
+        )
+        np.testing.assert_allclose(cube[70], images, atol=1e-15)
+
+    @pytest.mark.parametrize("size", [None, 0.1 * ARCSEC])
+    def test_time_and_channel_of_a_moving_source(self, size):
+        """All of its flux is in one pixel, also that of a Gaussian of a tenth of a pixel."""
+        l_axis, m_axis = (np.arange(12) - 6) * -ARCSEC, (np.arange(10) - 5) * ARCSEC
+        pixels = np.array([[2, 3], [9, 7]])  # at the two times
+        lm = np.stack([l_axis[pixels[:, 0]], m_axis[pixels[:, 1]]], axis=-1)
+        stokes = 1.0 + np.arange(24.0).reshape(2, 3, 4)  # [time, channel, (I, Q, U, V)]
+        i, q, u, v = np.moveaxis(stokes, -1, 0)
+        source = {
+            "kind": "gaussian" if size else "point",
+            "flux": np.stack([i + q, u + 1j * v, u - 1j * v, i - q], axis=-1),
+            "ra_dec": inverse_sin_project(PC[0], lm),
+            **({"major": size, "minor": size} if size else {}),
+        }
+        truth = np.zeros((3, 4, 12, 10))  # of the second time
+        truth[:, :, 9, 7] = stokes[1]
+        grid = [source], l_axis, m_axis, PC[0]
+        at = {"time_index": 1, "frequency_index": 2}
+        planes = stokes_sky_model_images(*grid, "linear", "IQUV", **at)
+        cube = stokes_sky_model_cube(*grid, "linear", "IQUV", 3, time_index=1)
+        total = total_stokes_flux([source], "linear", "IQUV", 3, time_index=1)
+        for got, expected in [
+            (sky_model_image(*grid, **at), truth[2, 0]),
+            (planes, truth[2]),
+            (cube, truth),
+            (total, stokes[1]),
+        ]:
+            np.testing.assert_allclose(got, expected, atol=1e-9)
 
     def test_total_stokes_flux(self):
         """The total flux per channel and Stokes parameter of the components,
