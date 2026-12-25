@@ -201,6 +201,8 @@ def open_processing_set_msv2(ms_path, scan_intents=None, msv2_open_options=None)
         If XRADIO's ``xradio_msv2`` engine is not available (see
         :func:`require_msv2_engine`).
     """
+    from astroviper.utils.io.measurement_set_v4 import require_measurement_sets
+
     options = dict(msv2_open_options or {})
     open_msv2 = require_msv2_engine()
 
@@ -214,19 +216,12 @@ def open_processing_set_msv2(ms_path, scan_intents=None, msv2_open_options=None)
         array_backend="xarray",
         **{**defaults, **options},
     )
-    if not ps_xdt.children:
-        if scan_intents is not None:
-            if isinstance(scan_intents, str):
-                scan_intents = [scan_intents]
-            raise ValueError(
-                f"No measurement set of {ms_path} has one of the scan intents "
-                f"{list(scan_intents)}. Pass scan_intents=None to image every "
-                "scan intent: Measurement Sets from CASA often lack "
-                "'OBSERVE_TARGET#ON_SOURCE'."
-            )
-        raise ValueError(
-            f"{ms_path} holds no visibilities that can be imaged (no MSv4 was opened)."
-        )
+    require_measurement_sets(
+        ps_xdt,
+        ms_path,
+        scan_intents,
+        lambda: open_msv2(ms_path, array_backend="xarray", **{**defaults, **options}),
+    )
     return ps_xdt
 
 

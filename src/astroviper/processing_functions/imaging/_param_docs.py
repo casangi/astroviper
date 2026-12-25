@@ -1653,7 +1653,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
-        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
+        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).\n'
         "The distributed cube writer does not publish UV grids; standalone\n"
         "processing functions may retain their working grids in memory."
     ),

@@ -130,6 +130,20 @@ def _total(values):
     return int(sum(values))
 
 
+def require_mpi4py():
+    """Refuse the backend ``"mpi"`` without its package, before a run writes.
+
+    Raises
+    ------
+    ImportError
+        If mpi4py is not installed.
+    """
+    try:
+        import mpi4py  # noqa: F401
+    except ImportError as error:
+        raise ImportError('compute_backend="mpi" needs the package mpi4py.') from error
+
+
 def get_compute_resources(compute_backend, processing_function_threads):
     """What the graphs of a distributed application are computed on.
 

@@ -456,6 +456,7 @@ def point_spread_function_cube_single_field(
         write_zarr_image_store,
     )
     from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.io.measurement_set_v4 import require_measurement_sets
 
     application_start = time.time()
 
@@ -520,8 +521,9 @@ def point_spread_function_cube_single_field(
     # created: an input that a check refuses leaves no output and an existing
     # one untouched.
     ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
-    if len(ps_xdt) == 0:
-        raise ValueError("The Processing Set is empty after the requested selection.")
+    require_measurement_sets(
+        ps_xdt, ps_store, scan_intents, lambda: open_processing_set(ps_store)
+    )
     # The roles the node tasks read; the xradio engine's loader also names
     # the correlated data it leaves out.
     roles = ("weight", "flag", "uvw")

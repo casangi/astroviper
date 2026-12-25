@@ -9,9 +9,15 @@ import xarray as xr
 
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
+    CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
     check_driver_workflow,
     check_residual_update,
+)
+from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+    check_image_channels_have_data,
+    check_selected_fields,
+    warn_of_image_channels_beside_the_data,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
@@ -222,6 +228,90 @@ def test_complete_cube_rejects_multiple_image_times():
     config["deconvolver"] = "hogbom"
     with pytest.raises(ValueError, match="one image time plane"):
         check_residual_update(config, mode=CUBE_SINGLE_FIELD, require_complete=True)
+
+
+COMPLETE_IMAGE_PARAMS = {
+    "image_size": [8, 8],
+    "cell_size": [-1e-5, 1e-5],
+    "phase_direction": [1.0, 0.2],
+    "frequency_coords": [1e9],
+    "time_coords": [0.0],
+    "polarization_coords": ["I"],
+    "fft_padding": 1.2,
+}
+UNKNOWN = r"Unknown image_params: \['polarisation_coords'\]; known: \['cell_size', "
+
+
+def test_an_unknown_image_parameter_of_a_mosaic_is_refused():
+    config = {"image_params": {**COMPLETE_IMAGE_PARAMS, "polarisation_coords": ["I"]}}
+    with pytest.raises(ValueError, match=UNKNOWN):
+        check_residual_update(config, mode=CUBE_MOSAIC, require_complete=True)
+
+
+def test_an_unknown_image_parameter_of_one_field_is_named_once(diagnostic_warnings):
+    """Older scripts have keys without an effect, and still run."""
+    config = {"image_params": {**COMPLETE_IMAGE_PARAMS, "polarisation_coords": ["I"]}}
+    with diagnostic_warnings(match=UNKNOWN) as messages:
+        check_residual_update(config, mode=CUBE_SINGLE_FIELD, require_complete=True)
+    assert len(messages) == 1
+
+
+def test_a_message_names_at_most_three_fields():
+    fields = {f"field_{number:02d}" for number in range(49)}
+    message = r"\['field_00', 'field_01', 'field_02'\] and 46 others\.$"
+    with pytest.raises(ValueError, match=message):
+        check_selected_fields(fields, mode=CUBE_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize(
+    "image_frequencies, message",
+    [
+        (
+            [3.0, 3.1],  # GHz
+            "No data for 2 of 2 image channels, at 3e-09, 3.1e-09 GHz. The data have 2.98 "
+            "to 3.12 GHz, and the channel nearest to the first of these is at 2.98 GHz. "
+            "image_params['frequency_coords'] is in Hz, and channels without data must be "
+            "left out of it.",
+        ),
+        (
+            np.arange(3.0e9, 3.5e9, 0.02e9),
+            "No data for 18 of 25 image channels, at 3.14, 3.16, 3.18 and 15 others GHz. "
+            "The data have 2.98 to 3.12 GHz, and the channel nearest to the first of "
+            "these is at 3.12 GHz.",
+        ),
+    ],
+)
+def test_every_channel_of_a_cube_needs_data(image_frequencies, message):
+    data = [np.linspace(2.98e9, 3.04e9, 4), np.linspace(3.06e9, 3.12e9, 4)]
+    check_image_channels_have_data(data, [3.0e9, 3.1e9])
+    with pytest.raises(ValueError, match=re.escape(message)):
+        check_image_channels_have_data(data, image_frequencies)
+
+
+def test_channels_beside_their_data_are_named_once(diagnostic_warnings):
+    """An image channel of 3.05 GHz whose nearest data are at 3.06 GHz. A difference of 1 Hz
+    is rounding."""
+
+    def sampling(*frequencies):
+        return [
+            {"reference_frequency": frequency, "frequency_range_hz": [lowest, highest]}
+            for frequency, lowest, highest in frequencies
+        ]
+
+    with diagnostic_warnings() as messages:
+        warn_of_image_channels_beside_the_data(sampling((3e9 + 1, 3e9, 3e9)))
+    assert not messages
+    with diagnostic_warnings() as messages:
+        warn_of_image_channels_beside_the_data(
+            sampling(
+                (3e9, 2.9e9, 3.1e9), (3.05e9, 3.06e9, 3.07e9), (3.2e9, 3.1e9, 3.1e9)
+            )
+        )
+    (warning,) = messages
+    assert warning.message == (
+        "2 of 3 image channels lie beside the channels of the data that belong to them. "
+        "The first is at 3.05 GHz, and its data have 3.06 to 3.07 GHz."
+    )
 
 
 def test_unknown_weight_parameter_does_not_select_a_default():

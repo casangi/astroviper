@@ -953,7 +953,8 @@ def test_open_scan_intents(imageable_msv2):
         imageable_msv2, ["scan_intent#subscan_intent"], msv2_open_options=options
     )
     assert len(ps_xdt.children) == 4
-    with pytest.raises(ValueError, match="scan_intents=None"):
+    message = r"The data have \['scan_intent#subscan_intent'\]\. Pass scan_intents=None"
+    with pytest.raises(ValueError, match=message):
         open_processing_set_msv2(
             imageable_msv2, ["OBSERVE_TARGET#ON_SOURCE"], msv2_open_options=options
         )

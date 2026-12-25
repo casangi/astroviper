@@ -257,7 +257,7 @@ def make_point_spread_function_single_field(
         variables are registered under.  Default ``"residual"``.
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
         processing functions may retain their working grids in memory.
     gridding_kernel_params : dict, optional
@@ -1146,7 +1146,7 @@ def make_point_spread_function_continuum_single_field(
         Output image data-group name.
     image_data_variables_keep : list of str or None, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
         processing functions may retain their working grids in memory.
     gridding_kernel_params : dict, optional

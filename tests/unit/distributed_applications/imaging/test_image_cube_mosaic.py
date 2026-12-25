@@ -5,6 +5,7 @@ data of 100 Jy, that no task may use."""
 import functools
 import inspect
 import pathlib
+import sys
 
 import numpy as np
 import pytest
@@ -456,6 +457,7 @@ def test_a_report_can_be_made_later(run):
 
 
 FAR = {"phase_direction": np.array([4.9, 0.5])}
+GHZ = {"frequency_coords": [3.0, 3.1]}
 
 
 @pytest.mark.parametrize(
@@ -467,12 +469,20 @@ FAR = {"phase_direction": np.array([4.9, 0.5])}
         ({"find_continuum_first_round": True}, NotImplementedError, "find_continuum_first_round"),
         ({"primary_beam_params": {}}, ValueError, "primary_beam_params"),
         ({"image_params": FAR}, ValueError, "No beam reaches the image.*phase_direction"),
+        ({"image_params": GHZ}, ValueError, "No data for 2 of 2 image channels, .* is in Hz"),
+        ({"image_params": {"time": [0.0]}}, ValueError, r"Unknown image_params: \['time'\]"),
+        ({"scan_intents": ["CALIBRATE_PHASE#ON_SOURCE"]}, ValueError, r"The data have \['OBSERVE_TARGET#ON_SOURCE'\]"),
+        ({"image_data_variables_keep": ["residual"]}, ValueError, r"\['residual'\]; known: \["),
+        ({"compute_backend": "slurm"}, ValueError, "'dask' or 'mpi', got 'slurm'"),
+        ({"compute_backend": "mpi"}, ImportError, "needs the package mpi4py"),
+        ({"thread_info": {}}, ValueError, "'n_threads' and 'memory_per_thread'"),
         ({"beam_model_map": {"N01": 1}}, ValueError, "no beam model for the antennas"),
     ],
 )  # fmt: skip
 def test_a_refused_call_leaves_the_old_image(
-    options, error, message, small_mosaic, tmp_path
+    options, error, message, small_mosaic, tmp_path, monkeypatch
 ):
+    monkeypatch.setitem(sys.modules, "mpi4py", None)
     image_store = tmp_path / "old.img.zarr"
     xr.Dataset({"SKY": ("l", [1.0])}).to_zarr(image_store)
     for name in {"image_params"} & set(options):

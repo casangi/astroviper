@@ -1,7 +1,7 @@
 """Measurement Set v4 stores: written chunk by chunk, and their sub-datasets read."""
 
 import os
-from collections.abc import Container
+from collections.abc import Callable, Container
 
 import numpy as np
 import xarray as xr
@@ -142,6 +142,50 @@ def write_visibility_chunk_to_disk(
         )
         array = group[name]
         array[index] = np.asarray(da.values, dtype=array.dtype)
+
+
+def require_measurement_sets(
+    ps_xdt: xr.DataTree,
+    path: str,
+    scan_intents: str | list[str] | None,
+    open_without_selection: Callable[[], xr.DataTree],
+) -> None:
+    """Refuse a processing set that has no Measurement Set after a selection.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        The processing set, with the Measurement Sets that have one of ``scan_intents``.
+    path : str
+        Where it is, for the error.
+    scan_intents : str, list of str or None
+        The selection. ``None``: all.
+    open_without_selection : callable
+        Opens the data with all scan intents, to name them in the error.
+
+    Raises
+    ------
+    ValueError
+        If ``ps_xdt`` has no child.
+    """
+    if ps_xdt.children:
+        return
+    if scan_intents is None:
+        raise ValueError(
+            f"{path} holds no visibilities that can be imaged (no MSv4 was opened)."
+        )
+    if isinstance(scan_intents, str):
+        scan_intents = [scan_intents]
+    of_data = {
+        intent
+        for ms_xdt in open_without_selection().children.values()
+        for intent in ms_xdt.xr_ms.get_partition_info()["scan_intents"]
+    }
+    raise ValueError(
+        f"No measurement set of {path} has one of the scan intents {list(scan_intents)}. "
+        f"The data have {sorted(of_data)}. Pass scan_intents=None to image every scan "
+        "intent."
+    )
 
 
 def observation_sub_dataset_names(

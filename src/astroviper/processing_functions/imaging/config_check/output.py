@@ -46,9 +46,11 @@ def check_kept_variables(
             "image_data_variables_keep must be a sequence of variable names."
         )
     definitions = imaging_data_variables_and_dims_double_precision
-    if any(not isinstance(name, str) or name not in definitions for name in kept):
+    unknown = [name for name in kept if name not in definitions]
+    if unknown:
         raise ValueError(
-            "image_data_variables_keep contains an unknown imaging variable."
+            f"image_data_variables_keep has unknown image variables {unknown}; known: "
+            f"{sorted(definitions)}."
         )
     # --- Workflow product capabilities ---
     # Shared registry membership does not mean every imager produces the key.

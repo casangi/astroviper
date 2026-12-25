@@ -39,10 +39,12 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
     from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
         IMAGING_DATA_GROUP_ROLES,
         check_data_groups_agree,
+        check_image_channels_have_data,
         check_input_metadata,
         check_selected_fields,
         check_selected_samples,
         check_spectral_sampling,
+        warn_of_image_channels_beside_the_data,
     )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         correlation_selection,
@@ -101,6 +103,11 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
     # Missing coordinates, mixed fields and data groups that name different
     # variables are known without inspecting flags.
     check_selected_fields(fields, mode=mode)
+    if mode.imaging_kind == "cube":
+        check_image_channels_have_data(
+            [child.frequency.values for child in processing_set.values()],
+            requested_frequencies,
+        )
     check_selected_samples(samples)
     check_data_groups_agree(
         data_groups, IMAGING_DATA_GROUP_ROLES, group_name=group_name
@@ -154,8 +161,10 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
                         if matches
                     ],
                 },
+                warn_reference_frequency=False,
             )
         )
+    warn_of_image_channels_beside_the_data(diagnostics)
     return {"cube_channel_sampling": diagnostics}
 
 

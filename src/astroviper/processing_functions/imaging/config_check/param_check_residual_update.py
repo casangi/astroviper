@@ -18,6 +18,27 @@ from astroviper.utils.value_checks import require_finite_real
 
 # The data group roles whose variables the cube and continuum imagers load.
 IMAGING_DATA_GROUP_ROLES = ("correlated_data", "weight", "flag", "uvw")
+# The keys of the image_params of the applications. A cube does not use the second half,
+# so that one dictionary can serve a cube and a continuum image.
+IMAGE_PARAMS = (
+    "image_size",
+    "cell_size",
+    "phase_direction",
+    "direction_reference",
+    "frequency_coords",
+    "spectral_reference",
+    "time_coords",
+    "polarization_coords",
+    "fft_padding",
+    "n_taylor_terms",
+    "n_psf_taylor_terms",
+    "reference_frequency",
+    "primary_beam_model",
+    "list_dish_diameters",
+    "list_blockage_diameters",
+    "primary_beam_max_radius_1ghz",
+    "primary_beam_ipower",
+)
 
 # ========================================================================
 # Configuration checks
@@ -137,6 +158,17 @@ def check_residual_update(config, *, mode, require_complete=False):
         raise ValueError(
             "continuum_mode must be supplied at the top level, not inside image_params."
         )
+    # A misspelled key must not leave its default in place.
+    if require_complete:
+        unknown = sorted(set(image_params) - set(IMAGE_PARAMS))
+        if unknown:
+            text = f"Unknown image_params: {unknown}; known: {sorted(IMAGE_PARAMS)}."
+            if mode.field_layout == "mosaic":
+                raise ValueError(text)
+            # Many scripts for the other applications still have "cpp_gridder".
+            import toolviper.utils.logger as logger
+
+            logger.warning(f"{text} The unknown ones have no effect.")
     # Leaf gridders receive these same settings as separate keyword arguments.
     # A local view lets them reuse this validator without rewriting their inputs.
     image_params = {
@@ -727,7 +759,8 @@ def check_selected_fields(fields, *, mode):
     mode.require_supported()
     if mode.field_layout == "single_field" and len(fields) > 1:
         raise ValueError(
-            f"Single-field imaging selected multiple fields: {sorted(fields)}."
+            "Single-field imaging selected multiple fields: "
+            f"{name_at_most_three(sorted(fields))}."
         )
 
 
@@ -820,6 +853,88 @@ def check_effective_weights(weights, active, *, context):
         )
 
 
+def name_at_most_three(names):
+    """``names``, a list of str, as the text of a message: a mosaic has hundreds of fields.
+
+    Returns
+    -------
+    str
+        For example ``"['a', 'b', 'c'] and 7 others"``.
+    """
+    text = str(list(names[:3]))
+    return text if len(names) <= 3 else f"{text} and {len(names) - 3} others"
+
+
+def check_image_channels_have_data(data_frequencies, image_frequencies):
+    """Require data for each channel of a cube.
+
+    Parameters
+    ----------
+    data_frequencies : list of numpy.ndarray
+        Channel frequencies of each Measurement Set, in Hz.
+    image_frequencies : array_like
+        Channel frequencies of the image, in Hz.
+
+    Raises
+    ------
+    ValueError
+        If no channel of the data belongs to a channel of the image. The text names the
+        first of these channels and the band of the data.
+    """
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    image_frequencies = np.atleast_1d(np.asarray(image_frequencies, dtype=np.float64))
+    has_data = np.zeros(image_frequencies.size, dtype=bool)
+    for frequencies in data_frequencies:
+        channel = map_to_nearest_coordinate(np.asarray(frequencies), image_frequencies)
+        has_data[channel[channel >= 0]] = True
+    if has_data.all():
+        return
+    empty = image_frequencies[~has_data]
+    of_data = np.concatenate([np.ravel(values) for values in data_frequencies])
+    nearest = of_data[np.argmin(np.abs(of_data - empty[0]))]
+    names = " and ".join(
+        [", ".join(f"{value / 1e9:.9g}" for value in empty[:3])]
+        + ([f"{empty.size - 3} others"] if empty.size > 3 else [])
+    )
+    raise ValueError(
+        f"No data for {empty.size} of {has_data.size} image channels, at {names} GHz. The "
+        f"data have {of_data.min() / 1e9:.9g} to {of_data.max() / 1e9:.9g} GHz, and the "
+        f"channel nearest to the first of these is at {nearest / 1e9:.9g} GHz. "
+        "image_params['frequency_coords'] is in Hz, and channels without data must be left "
+        "out of it."
+    )
+
+
+def warn_of_image_channels_beside_the_data(sampling):
+    """Warn once of the channels of a cube that lie beside the data that belong to them.
+
+    Parameters
+    ----------
+    sampling : list of dict
+        For each image channel the result of :func:`check_spectral_sampling`.
+    """
+    import toolviper.utils.logger as logger
+
+    frequency, lowest, highest = np.transpose(
+        [
+            (of_channel["reference_frequency"], *of_channel["frequency_range_hz"])
+            for of_channel in sampling
+        ]
+    )
+    # The rounding of a frequency does not count.
+    margin = 1e-9 * frequency
+    beside = (frequency < lowest - margin) | (frequency > highest + margin)
+    if beside.any():
+        first = np.argmax(beside)
+        logger.warning(
+            f"{beside.sum()} of {beside.size} image channels lie beside the channels of "
+            f"the data that belong to them. The first is at {frequency[first] / 1e9:.9g} "
+            f"GHz, and its data have {lowest[first] / 1e9:.9g} to "
+            f"{highest[first] / 1e9:.9g} GHz."
+        )
+
+
 def check_selected_samples(samples):
     """Require selected samples before constructing spectral diagnostics.
 
@@ -847,6 +962,7 @@ def check_spectral_sampling(
     reference_frequency,
     precision="float64",
     context=None,
+    warn_reference_frequency=True,
 ):
     """Check the weighted Taylor design and return reproducible diagnostics.
 
@@ -867,6 +983,9 @@ def check_spectral_sampling(
         assessed in float64, independently of the image storage precision.
     context : mapping, optional
         Field, spectral-window, channel-selection, and polarization identifiers.
+    warn_reference_frequency : bool, optional
+        Warn of a reference frequency outside of the samples. A channel of a cube has no
+        expansion, and its caller warns once for all channels.
 
     Returns
     -------
@@ -1083,7 +1202,7 @@ def check_spectral_sampling(
 
     # --- Reference-frequency placement ---
     # Outside the usable frequency hull the Taylor model is extrapolating.
-    if (
+    if warn_reference_frequency and (
         reference_value < usable_frequencies.min()
         or reference_value > usable_frequencies.max()
     ):

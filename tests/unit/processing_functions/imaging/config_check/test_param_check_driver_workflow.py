@@ -32,6 +32,19 @@ def test_workflow_schema_rejected(options):
 
 
 @pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"compute_backend": "slurm"}, "must be 'dask' or 'mpi', got 'slurm'"),
+        ({"thread_info": {}}, r"'n_threads' and 'memory_per_thread' \(GiB\), got \[\]"),
+        ({"thread_info": {"n_threads": 4}}, r"got \['n_threads'\]"),
+    ],
+)
+def test_a_message_names_the_wrong_value_and_the_known_ones(options, message):
+    with pytest.raises(ValueError, match=message):
+        check_driver_workflow(options, mode=CUBE_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize(
     "options",
     [
         {"io_engine": "xradio", "write_visibility_model_to_ps": True},

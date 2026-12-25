@@ -198,7 +198,18 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # --- Supported graph backend ---
     # Cube supports Dask and MPI; continuum is restricted to its Dask path above.
     if "compute_backend" in config and config["compute_backend"] not in ("dask", "mpi"):
-        raise ValueError("compute_backend must be 'dask' or 'mpi'.")
+        raise ValueError(
+            f"compute_backend must be 'dask' or 'mpi', got {config['compute_backend']!r}."
+        )
+    # --- Threads and their memory ---
+    # They are read long after this, to choose the number of tasks.
+    if config.get("thread_info") is not None:
+        thread_info = require_mapping("thread_info", config["thread_info"])
+        if not {"n_threads", "memory_per_thread"} <= set(thread_info):
+            raise ValueError(
+                "thread_info must have the keys 'n_threads' and 'memory_per_thread' (GiB), "
+                f"got {sorted(thread_info)}."
+            )
     # --- MPI cluster options ---
     # Retain options on every backend; only the cube MPI path consumes them.
     if config.get("mpi_cluster_setup") is not None:

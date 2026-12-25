@@ -294,8 +294,8 @@ def _without_role(ps_store, directory, role):
     [
         ("missing_processing_set", "zarr", FileNotFoundError, "missing.ps.zarr"),
         ("missing_processing_set", "fits", FileNotFoundError, "missing.ps.zarr"),
-        ("no_selected_scan_intent", "zarr", ValueError, "is empty after"),
-        ("no_selected_scan_intent", "fits", ValueError, "is empty after"),
+        ("no_selected_scan_intent", "zarr", ValueError, r"The data have \['OBSERVE"),
+        ("no_selected_scan_intent", "fits", ValueError, r"The data have \['OBSERVE"),
         ("no_uvw_role", "zarr", KeyError, "lacks 'uvw'"),
         ("no_uvw_role", "fits", KeyError, "lacks 'uvw'"),
         ("no_correlated_data_role", "zarr", KeyError, "lacks 'correlated_data'"),

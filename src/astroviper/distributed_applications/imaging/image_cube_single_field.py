@@ -665,7 +665,7 @@ def image_cube_single_field(
         not currently filter fields; prepare a single-field input Processing Set.
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
         processing functions may retain their working grids in memory.
     compressor : numcodecs compressor
@@ -1642,6 +1642,9 @@ def run_cube_imaging(
         map_tasks_to_input,
         select_correlations,
     )
+    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+        check_image_channels_have_data,
+    )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
         complete_primary_beam_params,
     )
@@ -1654,10 +1657,15 @@ def run_cube_imaging(
         write_zarr_image_store,
     )
     from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.io.measurement_set_v4 import require_measurement_sets
     from astroviper.utils.task_records import with_resource_usage
 
     if compressor is None:
         compressor = Blosc(cname="lz4", clevel=5)
+    if compute_backend == "mpi":
+        from astroviper.utils.data_partitioning import require_mpi4py
+
+        require_mpi4py()
 
     # A Measurement Set v2 is read through XRADIO's xradio_msv2 engine by both
     # I/O engines. Checked here, before anything is written.
@@ -1714,9 +1722,15 @@ def run_cube_imaging(
         check_data_group_msv2(ps_xdt, processing_set_data_group_name)
     else:
         ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
+        require_measurement_sets(
+            ps_xdt, ps_store, scan_intents, lambda: open_processing_set(ps_store)
+        )
     timing_distributed_application["T_open_processing_set"] = time.time() - start
-    if len(ps_xdt) == 0:
-        raise ValueError("The Processing Set is empty after the requested selection.")
+    # A frequency in GHz would also ask for the memory of a huge beam.
+    check_image_channels_have_data(
+        [ms_xdt.frequency.values for ms_xdt in ps_xdt.values()],
+        image_params["frequency_coords"],
+    )
     if beam_models is None:
         # One beam for all tasks.
         primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)

@@ -141,6 +141,18 @@ def test_fits_requires_a_frequency_vector():
         check_fits_coordinates({"frequency_coords": [[1e9, 1.1e9]]})
 
 
+def test_an_unknown_output_variable_is_named():
+    from astroviper.processing_functions.imaging.config_check.output import (
+        check_kept_variables,
+    )
+
+    message = r"unknown image variables \['sky_residuals'\]; known: \[.*'sky_residual'"
+    with pytest.raises(ValueError, match=message):
+        check_kept_variables(
+            {"image_data_variables_keep": ["sky_model", "sky_residuals"]}
+        )
+
+
 @pytest.mark.parametrize(
     "kept",
     [

@@ -202,19 +202,22 @@ def test_the_settings_reach_the_processing_functions(
     assert given == [beam_params, beam_params, prediction, settings, settings]
 
 
-@pytest.mark.parametrize("stokes, shift", [("IQUV", 0), ("IV", 1)])
+@pytest.mark.parametrize(
+    "stokes, frequency, n_channel",
+    [("IQUV", field.STORED_FREQUENCY, 2), ("IV", np.array([2.98e9, 3.03e9]), 1)],
+)
 def test_the_parallelism_counts_the_visibilities(
-    stored_small_field, tmp_path, monkeypatch, stokes, shift
+    stored_small_field, tmp_path, monkeypatch, stokes, frequency, n_channel
 ):
     """The first image channel of the field has the most of them: 7 times of 28 baselines
-    in one channel and 5 times of 15 baselines in two. As the second channel of an image it
-    has the same, and other data are left out. The store has 8 + 4 + 1 bytes for each of the
-    four correlations of a sample, and 24 for the coordinates of a baseline."""
+    in one channel and 5 times of 15 baselines in two. In the other image it is the second
+    one, with one channel of both sets, and other data are left out. The store has 8 + 4 + 1
+    bytes for each of the four correlations of a sample, and 24 for the coordinates of a
+    baseline."""
     image_params = {
         **stored_small_field["image_params"],
         "polarization_coords": list(stokes),
-        "frequency_coords": field.STORED_FREQUENCY
-        - shift * np.diff(field.STORED_FREQUENCY),
+        "frequency_coords": frequency,
     }
     seen = []
 
@@ -227,7 +230,8 @@ def test_the_parallelism_counts_the_visibilities(
     )
     with pytest.raises(InterruptedError):
         image(stored_small_field, tmp_path / "none.img.zarr", image_params=image_params)
-    n_sample, coordinates = 7 * 28 + 5 * 15 * 2, 24 * (7 * 28 + 5 * 15)
+    n_sample = 7 * 28 + 5 * 15 * n_channel
+    coordinates = 24 * (7 * 28 + 5 * 15)
     stored = 13 * 4 * n_sample + coordinates
     used = 13 * len(stokes) * n_sample + coordinates
     assert seen == [(int(2.3 * stored), int(2.2 * used))]

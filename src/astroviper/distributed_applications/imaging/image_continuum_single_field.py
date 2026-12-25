@@ -3347,6 +3347,7 @@ def image_continuum_single_field(
     from astroviper.utils.data_partitioning import get_compute_resources
     from astroviper.utils.io.image_store import write_zarr_image_store
     from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.io.measurement_set_v4 import require_measurement_sets
 
     if compressor is None:
         compressor = BloscCodec(cname="lz4", clevel=5)
@@ -3398,11 +3399,9 @@ def image_continuum_single_field(
     ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
     timing_distributed_application["T_open_processing_set"] = time.time() - start
 
-    if len(ps_xdt) == 0:
-        raise ValueError(
-            "The Processing Set is empty after applying scan_intents="
-            f"{scan_intents!r}. Check the available scan intents before imaging."
-        )
+    require_measurement_sets(
+        ps_xdt, ps_store, scan_intents, lambda: open_processing_set(ps_store)
+    )
 
     # Every measurement set must hold the needed correlations; checked here,
     # before anything is written. The index positions of the needed

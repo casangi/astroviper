@@ -1291,7 +1291,7 @@ def image_cube_single_field(
         kernels' FFTs do not use it.
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
         processing functions may retain their working grids in memory.
     restore : bool, optional
