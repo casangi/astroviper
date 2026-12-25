@@ -768,7 +768,11 @@ def image_cube_mosaic(
         (:func:`~astroviper.processing_functions.image_analysis.image_statistics.image_residual_entropy`
         with the ``entropy_*`` settings of ``cycle_control_params``; not a
         number for a plane whose peak is above ``entropy_max_snr`` times its
-        RMS), and a gridded task's timing row holds ``uv_grid_samples``,
+        RMS) and ``sensitivity``, the noise of every plane in Jy/beam that its
+        imaging weights give
+        (:func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`;
+        the noise of the image if the weights are absolute), and a gridded
+        task's timing row holds ``uv_grid_samples``,
         ``uv_grid_samples_outside``, ``uv_grid_weight``,
         ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
         those beyond the uv grid, which the gridders leave out, their imaging

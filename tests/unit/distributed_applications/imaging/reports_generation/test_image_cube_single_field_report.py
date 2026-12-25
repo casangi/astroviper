@@ -248,8 +248,15 @@ def test_html_report_of_a_monitored_single_task_run(
     assert timing["T_total"] == pytest.approx(
         timing["application_end_unixtime"] - timing["application_start_unixtime"]
     )
-    entropy = result["image_statistics"]["sky_residual"]["entropy"]
-    assert entropy.dims == ("time", "frequency", "polarization")
+    residual = result["image_statistics"]["sky_residual"]
+    assert residual["entropy"].dims == ("time", "frequency", "polarization")
+    # I and Q are half of the sum and of the difference of XX and YY.
+    (ms_xdt,) = open_processing_set(processing_set).values()
+    weight = ms_xdt["WEIGHT"].sum(("time", "baseline_id"), dtype=np.float64)
+    noise = 0.5 * np.sqrt((1.0 / weight).sum("polarization")).values
+    np.testing.assert_allclose(
+        residual["sensitivity"].values[0], np.stack([noise, noise], axis=1), rtol=1e-6
+    )
     # the report keeps the beam fit with the point spread function
     assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in xr.open_zarr(image_store)
     record = imaging_dict_to_dataframe(result["deconvolution"])
@@ -269,7 +276,9 @@ def test_html_report_of_a_monitored_single_task_run(
 def test_no_report(processing_set, tmp_path):
     result = _image(processing_set, str(tmp_path / "cube.img.zarr"))
     assert result["report"] is None
-    assert "entropy" not in result["image_statistics"]["sky_residual"]
+    assert not {"entropy", "sensitivity"} & set(
+        result["image_statistics"]["sky_residual"]
+    )
     assert not (tmp_path / "cube_report_files").exists()
 
 

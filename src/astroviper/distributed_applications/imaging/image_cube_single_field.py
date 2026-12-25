@@ -1560,7 +1560,9 @@ def image_cube_single_field(
           without one, for ``report="notebook"`` and when the report failed;
           :func:`make_report` makes it later from this dict). With a report
           the image statistics of the residual also hold ``entropy``, the
-          entropy of every plane's final residual.
+          entropy of every plane's final residual, and ``sensitivity``, the
+          noise of every plane in Jy/beam that the imaging weights give (the
+          noise of the image if the weights are absolute).
         * ``"find_continuum_first_round"`` (with
           ``find_continuum_first_round=True``) is ``{"store",
           "primary_beam_limit", "complete", "moments_complete"}``: the path of
@@ -2549,7 +2551,8 @@ def make_report(
 
     - the counts of the samples beyond the uv grid (the ``uv_grid_*``
       columns of ``timing_node_tasks`` are counted only for a report);
-    - the entropy of the final residual;
+    - the entropy of the final residual, and the noise calculated from the
+      weights;
     - what reads ``beam_fit_params_point_spread_function`` (the cross
       sections of the point spread function, the clean beams, the PSF beams
       against the restoring beam and the fluxes of the residual in Jy): a

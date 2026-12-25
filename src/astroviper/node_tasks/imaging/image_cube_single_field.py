@@ -661,6 +661,46 @@ def _add_residual_entropy(statistics, chunk_xds, cycle_control_params):
     )
 
 
+def _sensitivity(ps_chan, img_chan, data_group_name):
+    """The noise of the Stokes planes of one image channel (Jy/beam), calculated from the
+    imaging weights that the science function left in ``ps_chan``; NaN where it cannot be
+    calculated (``report_statistics``)."""
+    import numpy as np
+    import toolviper.utils.logger as logger
+
+    from astroviper.processing_functions.imaging.weight_statistics import (
+        calculate_weight_statistics_single_field,
+    )
+
+    try:
+        statistics = calculate_weight_statistics_single_field(
+            ps_chan, img_chan, data_group_name
+        )
+    except Exception as exc:  # a number for the report never costs the run its images
+        logger.debug(f"The noise is not calculated from the weights: {exc!r}")
+        return np.full(img_chan.sizes["polarization"], np.nan)
+    sensitivity = statistics["SENSITIVITY"].values[0]
+    return np.where(np.isfinite(sensitivity), sensitivity, np.nan)
+
+
+def _add_sensitivity(statistics, sensitivities):
+    """Add ``sensitivity``, the noise of every plane calculated from the imaging weights,
+    to the image statistics of the residual, from :func:`_sensitivity` of each channel
+    of the chunk."""
+    import numpy as np
+
+    if "sky_residual" not in statistics:
+        return
+    residual = statistics["sky_residual"]
+    shape = tuple(
+        residual.sizes[name] for name in ("time", "frequency", "polarization")
+    )
+    residual["sensitivity"] = (
+        ("time", "frequency", "polarization"),
+        np.broadcast_to(np.stack(sensitivities), shape).copy(),
+    )
+
+
 # The columns of the timing row that count the samples beyond the uv grid
 # (report_statistics): {key of uv_grid_coverage: column}.
 UV_GRID_COLUMNS = {
@@ -1659,7 +1699,11 @@ def image_cube_single_field(
         (:func:`~astroviper.processing_functions.image_analysis.image_statistics.image_residual_entropy`
         with the ``entropy_*`` settings of ``cycle_control_params``; not a
         number for a plane whose peak is above ``entropy_max_snr`` times its
-        RMS), and a gridded task's timing row holds ``uv_grid_samples``,
+        RMS) and ``sensitivity``, the noise of every plane in Jy/beam that its
+        imaging weights give
+        (:func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`;
+        the noise of the image if the weights are absolute), and a gridded
+        task's timing row holds ``uv_grid_samples``,
         ``uv_grid_samples_outside``, ``uv_grid_weight``,
         ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
         those beyond the uv grid, which the gridders leave out, their imaging
@@ -2464,6 +2508,7 @@ def run_cube_imaging_task(
     timing_frames = []
     imaging_dicts = []
     statistics_chunks = []
+    sensitivities = []  # of the channels of the current chunk, for a report
     write_failures = []  # (exception, chunk task_coords) per failed chunk write
     accumulator = None
     T_channel_bookkeeping = 0.0
@@ -2591,6 +2636,10 @@ def run_cube_imaging_task(
                     f"The samples beyond the uv grid were not counted: {exc!r}"
                 )
                 uv_grid = None
+        if report_statistics:
+            sensitivities.append(
+                _sensitivity(ps_chan, img_chan, processing_set_data_group_name)
+            )
         timing_frames.append(timing_chan)
         imaging_dicts.append(
             _shift_imaging_dict_channels(imaging_dict_chan, chan_index)
@@ -2643,6 +2692,8 @@ def run_cube_imaging_task(
         )
         if report_statistics:
             _add_residual_entropy(statistics, chunk_xds, cycle_control_params)
+            _add_sensitivity(statistics, sensitivities)
+            sensitivities = []
         statistics_chunks.append(statistics)
         T_image_statistics += time.time() - start
 
