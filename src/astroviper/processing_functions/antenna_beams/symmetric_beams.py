@@ -247,9 +247,7 @@ def symmetric_beam_response(
     return np.where(outside_beam_cut(packed_model, l, m, frequency), 0.0, response)
 
 
-def symmetric_beam_image(
-    beam_model, l, m, frequency, ipower=1, dtype=np.float64
-):  # noqa: E741
+def symmetric_beam_image(beam_model, l, m, frequency, ipower=1, dtype=np.float64):  # noqa: E741
     """Response of an analytic or beam-polynomial model on the pixels of an image.
 
     The channels are evaluated one at a time. A textbook Airy disk is interpolated
@@ -282,9 +280,7 @@ def symmetric_beam_image(
     return image
 
 
-def iter_symmetric_beam_planes(
-    beam_model, l, m, frequency, ipower=1, dtype=np.float64
-):  # noqa: E741
+def iter_symmetric_beam_planes(beam_model, l, m, frequency, ipower=1, dtype=np.float64):  # noqa: E741
     """Yield the planes of :func:`symmetric_beam_image` in input frequency order.
 
     Pack the model and prepare its angular grid once for the frequency block.

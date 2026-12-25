@@ -139,7 +139,9 @@ def check_residual_update(config, *, mode, require_complete=False):
     if mode.imaging_kind == "continuum":
         unknown = image_params.keys() - _CONTINUUM_IMAGE_PARAMS
         if unknown:
-            message = f"Unknown continuum image_params keys: {sorted(unknown, key=str)}."
+            message = (
+                f"Unknown continuum image_params keys: {sorted(unknown, key=str)}."
+            )
             misplaced = sorted(unknown & {"continuum_mode", "primary_beam_params"})
             if misplaced:
                 message += f" {', '.join(misplaced)} must be supplied at the top level."
