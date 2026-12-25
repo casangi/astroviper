@@ -2319,6 +2319,9 @@ def image_continuum_single_field(
         correlations (see ``instrument_polarization_basis``). The labels must be a
         nonempty one-dimensional vector. An xarray DataArray must have exactly
         the dimension ``polarization``; other dimension names are rejected.
+        ``phase_direction`` is in radians. Its XRADIO ``frame`` attribute or
+        ``direction_reference`` gives the image frame. For bare coordinates the
+        driver uses the field frame of the selected data group (FK5 when absent).
         ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
@@ -3222,11 +3225,20 @@ def image_continuum_single_field(
     }
 
     # Resolve antenna-derived defaults before creating output or partitioning.
+    from astroviper.processing_functions.coordinates.sky_coordinates import (
+        image_direction_reference,
+    )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
         complete_primary_beam_params,
     )
 
     primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)
+    image_params = {
+        **image_params,
+        "direction_reference": image_direction_reference(
+            image_params, ps_xdt, processing_set_data_group_name
+        ),
+    }
 
     # Create an empty image on disk with the correct coordinates and dimensions.
     img_xds = make_empty_image_xds(

@@ -5,6 +5,8 @@ and UV-sampling grids internal. Each case simulates one polarized point
 source with 8 VLA antennas, 4 times, 2 channels and no noise.
 """
 
+import importlib
+
 import dask
 import numpy as np
 import pytest
@@ -46,46 +48,53 @@ ROLES = {
 }
 
 
-@pytest.fixture(scope="module")
-def processing_sets(tmp_path_factory):
-    """One processing set per case, in its correlations."""
+def _simulate_point_source(path, basis, correlations, frame="icrs"):
     i, q, u, v = STOKES
     flux = {
         "linear": [i + q, u + 1j * v, u - 1j * v, i - q],
         "circular": [i + v, q + 1j * u, q - 1j * u, i - v],
     }
-    stores = {}
-    for basis, correlations, _ in CASES:
-        antenna_xds = read_telescope_layout(
-            "vla.d",
-            antenna_selection=list(range(8)),
-            polarization_type=polarization_basis(correlations),
+    antenna_xds = read_telescope_layout(
+        "vla.d",
+        antenna_selection=list(range(8)),
+        polarization_type=polarization_basis(correlations),
+    )
+    return distributed_applications.simulation.simulate_processing_set(
+        ps_store=str(path),
+        antenna_xds=antenna_xds,
+        time_params={
+            "time_start": "2019-10-03T19:00:00.000",
+            "time_delta": 1800.0,
+            "n_samples": 4,
+        },
+        frequency_params={
+            "freq_start": 3e9,
+            "freq_delta": 0.4e9,
+            "n_channels": 2,
+            "channel_width": 1e7,
+        },
+        polarization=correlations,
+        point_source_flux=np.array(flux[basis])[None, None, None, :],
+        point_source_ra_dec=PHASE_CENTER[None, None, :],
+        phase_center_ra_dec=PHASE_CENTER[None, :],
+        direction_frame=frame,
+        beam_models=[airy_disk_model("vla_nvss")],
+        beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
+        n_time_chunks=1,
+        n_frequency_chunks=1,
+        overwrite=True,
+    )["ps_store"]
+
+
+@pytest.fixture(scope="module")
+def processing_sets(tmp_path_factory):
+    """One processing set per case, in its correlations."""
+    return {
+        basis: _simulate_point_source(
+            tmp_path_factory.mktemp(basis) / "point.ps.zarr", basis, correlations
         )
-        stores[basis] = distributed_applications.simulation.simulate_processing_set(
-            ps_store=str(tmp_path_factory.mktemp(basis) / "point.ps.zarr"),
-            antenna_xds=antenna_xds,
-            time_params={
-                "time_start": "2019-10-03T19:00:00.000",
-                "time_delta": 1800.0,
-                "n_samples": 4,
-            },
-            frequency_params={
-                "freq_start": 3e9,
-                "freq_delta": 0.4e9,
-                "n_channels": 2,
-                "channel_width": 1e7,
-            },
-            polarization=correlations,
-            point_source_flux=np.array(flux[basis])[None, None, None, :],
-            point_source_ra_dec=PHASE_CENTER[None, None, :],
-            phase_center_ra_dec=PHASE_CENTER[None, :],
-            beam_models=[airy_disk_model("vla_nvss")],
-            beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
-            n_time_chunks=1,
-            n_frequency_chunks=1,
-            overwrite=True,
-        )["ps_store"]
-    return stores
+        for basis, correlations, _ in CASES
+    }
 
 
 @pytest.fixture
@@ -127,6 +136,68 @@ def _image_params(ps_store, stokes, **extra):
         "fft_padding": 1.2,
         **extra,
     }
+
+
+@pytest.fixture(scope="module", params=["icrs", "fk5"])
+def framed_processing_set(request, tmp_path_factory):
+    frame = request.param
+    path = tmp_path_factory.mktemp(frame) / "point.ps.zarr"
+    return _simulate_point_source(path, "linear", ["XX", "YY"], frame), frame
+
+
+@pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
+def test_phase_direction_frame_round_trip(
+    tmp_path, framed_processing_set, mode, monkeypatch
+):
+    """Bare centre values inherit the observed frame in both chunk and saved images."""
+    store, frame = framed_processing_set
+    field = open_processing_set(store).xr_ps.get_combined_field_and_source_xds()
+    direction = field.FIELD_PHASE_CENTER_DIRECTION.isel(field_name=0)
+    assert direction.attrs["frame"] == frame
+    requested_center = direction.values + np.array([1e-6, 0.0])
+    params = _image_params(store, ["I", "Q"], phase_direction=requested_center)
+    imaging = distributed_applications.imaging
+    driver = imaging.image_cube_single_field
+    task_name = "image_cube_single_field"
+    options = {}
+    if mode != "cube":
+        driver = imaging.image_continuum_single_field
+        task_name = "image_continuum_single_field"
+        params.update(n_taylor_terms=1, reference_frequency=3.2e9)
+        options["continuum_mode"] = mode
+
+    node = importlib.import_module(f"astroviper.node_tasks.imaging.{task_name}")
+    make_image = node.make_task_image
+    chunk_frames = []
+
+    def capture_chunk(*args, **kwargs):
+        image = make_image(*args, **kwargs)
+        chunk_frames.append(
+            image.attrs["coordinate_system_info"]["reference_direction"]["attrs"][
+                "frame"
+            ]
+        )
+        return image
+
+    monkeypatch.setattr(node, "make_task_image", capture_chunk)
+    output = str(tmp_path / "image.img.zarr")
+    with dask.config.set(scheduler="synchronous"):
+        driver(
+            ps_store=store,
+            image_store=output,
+            image_params=params,
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params=NOT_DECONVOLVED,
+            processing_set_data_group_name="base",
+            n_mapping_parallelism={"frequency": 2},
+            **options,
+        )
+    assert set(chunk_frames) == {frame}
+    reference = load_image(output).attrs["coordinate_system_info"][
+        "reference_direction"
+    ]
+    assert reference["attrs"]["frame"] == frame
+    np.testing.assert_array_equal(reference["data"], requested_center)
 
 
 def _stokes_normalization(values, correlations):

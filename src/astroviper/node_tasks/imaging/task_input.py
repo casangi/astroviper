@@ -24,6 +24,9 @@ def make_task_image(image_params, task_coords, instrument_polarization_basis):
     """
     from xradio.image import make_empty_sky_image
 
+    from astroviper.processing_functions.coordinates.sky_coordinates import (
+        image_direction_reference,
+    )
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         task_frequency_boundaries,
     )
@@ -33,6 +36,7 @@ def make_task_image(image_params, task_coords, instrument_polarization_basis):
 
     img_xds = make_empty_sky_image(
         phase_center=image_params["phase_direction"],
+        direction_reference=image_direction_reference(image_params),
         image_size=image_params["image_size"],
         cell_size=image_params["cell_size"],
         frequency_coords=task_coords["frequency"]["data"],

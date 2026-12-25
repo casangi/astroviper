@@ -1136,6 +1136,9 @@ def residual_update_continuum_single_field(
         correlations (see ``instrument_polarization_basis``). The labels must be a
         nonempty one-dimensional vector. An xarray DataArray must have exactly
         the dimension ``polarization``; other dimension names are rejected.
+        ``phase_direction`` is in radians. Its XRADIO ``frame`` attribute or
+        ``direction_reference`` gives the image frame. For bare coordinates the
+        driver uses the field frame of the selected data group (FK5 when absent).
         ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
@@ -1853,6 +1856,9 @@ def grid_imaging_weight_density_continuum_node(
         correlations (see ``instrument_polarization_basis``). The labels must be a
         nonempty one-dimensional vector. An xarray DataArray must have exactly
         the dimension ``polarization``; other dimension names are rejected.
+        ``phase_direction`` is in radians. Its XRADIO ``frame`` attribute or
+        ``direction_reference`` gives the image frame. For bare coordinates the
+        driver uses the field frame of the selected data group (FK5 when absent).
         ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
@@ -2145,6 +2151,9 @@ def degrid_imaging_weights_continuum_node(
         correlations (see ``instrument_polarization_basis``). The labels must be a
         nonempty one-dimensional vector. An xarray DataArray must have exactly
         the dimension ``polarization``; other dimension names are rejected.
+        ``phase_direction`` is in radians. Its XRADIO ``frame`` attribute or
+        ``direction_reference`` gives the image frame. For bare coordinates the
+        driver uses the field frame of the selected data group (FK5 when absent).
         ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
