@@ -1,15 +1,23 @@
 """How an imaging run was made, for its report: the grid, the w term and the limit of the
-primary beam that follow from its parameters, and the samples beyond the uv grid."""
+primary beam that follow from its parameters, the effects that it corrects, and the
+samples beyond the uv grid."""
 
 from __future__ import annotations
-
-import os
 
 import numpy as np
 
 _ARCSEC = 180.0 / np.pi * 3600.0
 # At most so many beam models are named in the summary.
 _MAX_NAMES = 4
+# The elements of the 4x4 Mueller matrix that take each correlation to itself. The others
+# have leakage.
+_WITHOUT_LEAKAGE = (0, 5, 10, 15)
+# Below a table with the rows of correction_rows.
+NOT_CORRECTED = (
+    "No run corrects smearing in channel and time, the motion of the beams within an "
+    "integration, Faraday rotation in the ionosphere, errors of the beam models and of "
+    "the calibration, or sources that change."
+)
 _DECONVOLVER_NAMES = {
     "hogbom": "Högbom CLEAN (hogbom)",
     "hogbom_many_threads": "Högbom CLEAN (hogbom_many_threads)",
@@ -173,7 +181,7 @@ def deconvolver_text(parameters):
     return _DECONVOLVER_NAMES.get(deconvolver, str(deconvolver))
 
 
-def method_rows(images, parameters, grid):
+def method_rows(images, parameters):
     """How the image was made, for the table of
     :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
 
@@ -182,10 +190,12 @@ def method_rows(images, parameters, grid):
     images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
     parameters : dict
         The arguments of the run.
-    grid : dict
-        Of :func:`grid_of_run`.
+
+    Returns
+    -------
+    list of tuple of str
+        The quantity and its value.
     """
-    applies_w_term = grid["dft"] or grid["gridder"].applies_w_term
     gridder = parameters.get("gridder", "anti_alias")
     weights = parameters.get("imaging_weights_params") or {}
     weighting = str(weights.get("weighting", "natural"))
@@ -193,48 +203,144 @@ def method_rows(images, parameters, grid):
         weighting = weighting.replace("briggs", "Briggs", 1)
         if "robust" in weights:
             weighting = f"{weighting}, robust {weights['robust']:g}"
-    beam_models = parameters.get("beam_models")
-    if beam_models is not None:
-        names = [_model_name(model) for model in beam_models[:_MAX_NAMES]]
-        if len(beam_models) > _MAX_NAMES:
-            names.append(f"{len(beam_models) - _MAX_NAMES} others")
-        beams = (
-            "corrected in the visibilities, with a beam model for each antenna "
-            f"({', '.join(names)})"
-        )
-    else:
-        beams = "one beam for all antennas, not corrected in the visibilities"
-    if images.corrected:
-        beams += "; the restored image is divided by the primary beam"
     if parameters.get("clean_mask") is not None:
         mask = f"given: {parameters['clean_mask']}"
     elif parameters.get("auto_mask_params") is not None:
         mask = "automatic (auto_mask_params)"
     else:
         mask = f"none: where the primary beam is above {images.primary_beam_limit:g}"
-    if applies_w_term:
-        w_term = "corrected"
-    elif beam_models is not None:
-        w_term = "corrected in the visibilities of the model, not in the gridding"
-    else:
-        w_term = "not corrected"
     return [
         ("Transform", _GRIDDER_NAMES.get(gridder, str(gridder))),
-        ("w term", w_term),
-        ("Primary beam", beams),
         ("Weights", weighting),
         ("Deconvolver", deconvolver_text(parameters)),
         ("Clean mask", mask),
     ]
 
 
-def _model_name(model):
-    """The name of a beam model: its store without the folders above it, or what it is."""
-    if not isinstance(model, (str, os.PathLike)):
-        return type(model).__name__
-    parts = str(model).split("/")
-    stores = [number for number, part in enumerate(parts) if ".zarr" in part]
-    return "/".join(parts[stores[0] if stores else -1 :])
+def correction_rows(images, parameters, grid, measurement_equation=None):
+    """Which effects of the instrument the run corrected, for the table of
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
+
+    The effects and their order are the same for all runs, so that the rows of two runs
+    can be compared. :data:`NOT_CORRECTED` names the effects that no run corrects.
+
+    Parameters
+    ----------
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    parameters : dict
+        The arguments of the run.
+    grid : dict
+        Of :func:`grid_of_run`.
+    measurement_equation : dict, optional
+        The attribute of the image of a run with beam models of the antennas
+        (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
+
+    Returns
+    -------
+    list of tuple of str
+        The effect, and "corrected" or "not corrected" with some words on how, or why
+        there is nothing to correct.
+    """
+    gridder_has_w_term = grid["dft"] or grid["gridder"].applies_w_term
+    has_polarization = bool({"Q", "U"} & set(images.stokes))
+    if measurement_equation is None:
+        beam = _round_beam_text(parameters.get("primary_beam_params"))
+        texts = {
+            "w term": "not corrected",
+            "Primary beam": "not corrected in the visibilities; the restored image is "
+            f"divided by {beam}"
+            if images.corrected
+            else f"not corrected: the images are the sky times {beam}",
+            "Squint": "not corrected",
+            "Off-axis leakage": "not corrected",
+            "Beam rotation": "not corrected",
+            "Pointing of the antennas": "not corrected",
+            "Direction of Q and U": "not corrected",
+        }
+        if grid["dft"]:
+            texts["w term"] = "corrected, exactly for each baseline and pixel"
+        elif gridder_has_w_term:
+            texts["w term"] = "corrected by the gridder, to the error of its kernel"
+    else:
+        models = measurement_equation["beam_models"]
+        name = "beam model" if len(models) == 1 else "beam models"
+        effects = [model.get("effects") for model in models]
+
+        def of_models(effect, text):
+            """``text``, if the beam models have the effect."""
+            if None in effects:  # an older run did not record them
+                return f"{text}, as far as it is in the {name}"
+            if any(effect in of_model for of_model in effects):
+                return text
+            return f"not in the {name}"
+
+        each = "for each antenna and integration"
+        texts = {
+            "w term": "corrected, exactly for each baseline and pixel in the prediction"
+            + ("" if gridder_has_w_term else "; the gridder leaves it out"),
+            "Primary beam": f"corrected at each frequency, with {_models_text(models)}; "
+            + (
+                "the restored image is divided by the primary beam"
+                if images.corrected
+                else "the images are the sky times the primary beam"
+            ),
+            "Squint": of_models("squint", "corrected, with a beam for each receptor"),
+            "Off-axis leakage": of_models(
+                "leakage", _leakage_text(parameters.get("beam_params"), images.stokes)
+            ),
+            "Beam rotation": of_models(
+                "rotation", f"corrected, with the parallactic angle {each}"
+            ),
+            "Pointing of the antennas": "not corrected: all antennas at the phase centre"
+            if parameters.get("pointing") == "phase_center"
+            else f"corrected, from the pointing table, {each}",
+            "Direction of Q and U": "corrected, to north at each pixel"
+            if {"Q", "U"} <= set(images.stokes)
+            else "corrected in part: the turn to north needs both Q and U",
+        }
+    if not has_polarization:
+        texts["Direction of Q and U"] = "no Q and U in the image"
+    return list(texts.items())
+
+
+def _round_beam_text(primary_beam_params):
+    """The primary beam of a run without beam models of the antennas, in words."""
+    params = primary_beam_params or {}
+    model = params.get("beam_model", {})
+    # The beam of the telescope "vla" and a model that is not a dictionary are polynomials.
+    is_airy_disk = (
+        params.get("telescope") != "vla"
+        and isinstance(model, dict)
+        and model.get("func", "airy") != "none"
+    )
+    return f"one {'Airy disk' if is_airy_disk else 'round beam'} for all antennas"
+
+
+def _models_text(models):
+    """The number of the beam models of the antennas and their names."""
+    names = list(dict.fromkeys(model["name"] for model in models))
+    if len(names) > _MAX_NAMES:
+        names[_MAX_NAMES:] = [f"{len(names) - _MAX_NAMES} others"]
+    names = ", ".join(names)
+    if len(models) == 1:
+        return f"one beam model for all antennas ({names})"
+    return f"{len(models)} beam models for the antennas ({names})"
+
+
+def _leakage_text(beam_params, stokes):
+    """How a run corrected the leakage of its beam models, in words."""
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        resolve_imaging_beam_params,
+    )
+
+    terms = resolve_imaging_beam_params(beam_params)["mueller_selection"]
+    if len(stokes) < 4:
+        return "not corrected: that needs Stokes I, Q, U and V in the image"
+    if np.isin(terms, _WITHOUT_LEAKAGE).all():
+        return "not corrected: only the Mueller terms without leakage"
+    if len(terms) < 16:
+        return f"corrected in part, with {len(terms)} of the 16 Mueller terms"
+    return "corrected, with all 16 Mueller terms"
 
 
 def primary_beam_limit(parameters):

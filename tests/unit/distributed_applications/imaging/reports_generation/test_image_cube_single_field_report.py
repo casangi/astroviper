@@ -840,6 +840,14 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
         "those of the images and of their statistics to north at each pixel."
     )
     assert text.count(axes) == 1
+    (summary, *_) = html_tables(result["report"])
+    summary = dict(zip(summary["quantity"], summary["value"], strict=True))
+    assert summary["w term"].endswith("for each baseline and pixel in the prediction")
+    assert "one beam model for all antennas (airy, 24.5 m)" in summary["Primary beam"]
+    for effect in ("Squint", "Off-axis leakage", "Beam rotation"):
+        assert summary[effect] == "not in the beam model"
+    assert summary["Pointing of the antennas"].startswith("not corrected")
+    assert "No run corrects smearing in channel and time" in text
     assert float(re.search(r'([\d.e-]+)" from it', text)[1]) < 1e-6
     coordinates = xr.open_zarr(tmp_path / "beam_models.img.zarr").coordinate_system_info
     assert coordinates["reference_direction"]["attrs"]["frame"] == "fk5"

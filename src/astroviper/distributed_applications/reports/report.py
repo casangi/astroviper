@@ -78,7 +78,7 @@ _CSS = """
 .astroviper-report pre {font-size: 12px; background: #f6f8fa; padding: 8px;
   overflow-x: auto; font-family: monospace !important; white-space: pre !important;}
 .astroviper-report table {border-collapse: collapse; font-size: 12px;
-  margin: 4px 0; display: block; max-width: 100%; overflow-x: auto;}
+  margin: 4px 0 8px 0; display: block; max-width: 100%; overflow-x: auto;}
 .astroviper-report th, .astroviper-report td {border: 1px solid #d0d7de;
   padding: 2px 8px; text-align: left !important; vertical-align: top;}
 .astroviper-report th {background: #f6f8fa;}

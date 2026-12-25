@@ -128,7 +128,13 @@ class RunReport:
         images, parameters = self.images, self.parameters or {}
         rows = {"What": imaging_report.imaged_rows(images, self.run_input)}
         if self.parameters is not None:
-            rows["How"] = method_report.method_rows(images, parameters, self.grid)
+            rows["How"] = method_report.method_rows(images, parameters)
+            rows["Corrections"] = method_report.correction_rows(
+                images,
+                parameters,
+                self.grid,
+                self.return_dict.get("measurement_equation"),
+            )
         rows["Result"] = imaging_report.result_rows(
             images, self.channel, self.statistics, self.given_beam is not None
         )
@@ -144,6 +150,8 @@ class RunReport:
             rows,
             fields[0] if len(fields) == 1 else None,
         )
+        if "Corrections" in rows:
+            document.text(method_report.NOT_CORRECTED)
 
     def add_comparison(self, document):
         """The comparison with the known sky, if there is one."""

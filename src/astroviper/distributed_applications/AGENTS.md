@@ -73,6 +73,9 @@ There are two levels: the tasks of the graph, and the threads of one task.
   other application has.
 - The results come first and the technique last. Leave out what a run did not record,
   with a note.
+- The summary tells for each effect of the instrument if the run corrected it, and how
+  (`method_report.py::correction_rows`). An effect that was not corrected has its row,
+  too, so that two runs can be compared.
 - The comparison of an image with the sky that was simulated is a section too
   (`add_known_sky_comparison`): `make_report(return_dict, known_sky_image=...)`
   adds it to the report of a finished run. Its numbers come from
