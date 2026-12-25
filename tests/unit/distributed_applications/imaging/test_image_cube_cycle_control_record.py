@@ -144,6 +144,11 @@ def test_iteration_history_and_auto_max_cycles_reach_the_result(
         ({"max_psf_fraction": 1.0}, "hogbom", "max_psf_fraction below 1"),
         ({"threshold_tolerance": -0.01}, "hogbom", "threshold_tolerance must be"),
         (
+            {"polarization_threshold_fraction": 1.5},
+            "hogbom",
+            "polarization_threshold_fraction must be .* received 1.5",
+        ),
+        (
             {"record_iteration_history": False, "exact_psf_subtraction": True},
             "asp",
             "exact_psf_subtraction is supported only by the deconvolvers",
@@ -156,6 +161,7 @@ def test_iteration_history_and_auto_max_cycles_reach_the_result(
         "max_cycles_float",
         "auto_psf_fraction",
         "tolerance_negative",
+        "polarization_fraction_above_one",
         "exact_asp",
         "exact_int",
     ],

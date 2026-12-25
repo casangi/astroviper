@@ -72,6 +72,10 @@ def test_fitting_and_direct_helper_controls(options):
         ({"cycle_control_params": {"max_psf_fraction": 1.1}}, "max_psf_fraction"),
         ({"cycle_control_params": {"mask_threshold": 1.1}}, "mask_threshold"),
         (
+            {"cycle_control_params": {"polarization_threshold_fraction": 1.1}},
+            r"polarization_threshold_fraction .* in \[0, 1\]; received 1.1",
+        ),
+        (
             {"deconvolver": "hogbom", "cycle_control_params": {"scales": [0.0]}},
             "hogbom.*scales",
         ),
@@ -303,7 +307,13 @@ def test_corrupt_native_hessian_results_fail_without_changing_products(
 
 
 @pytest.mark.parametrize(
-    "name", ["min_psf_fraction", "max_psf_fraction", "mask_threshold"]
+    "name",
+    [
+        "min_psf_fraction",
+        "max_psf_fraction",
+        "mask_threshold",
+        "polarization_threshold_fraction",
+    ],
 )
 @pytest.mark.parametrize("value", [0.0, 1.0])
 def test_fraction_policy_keeps_its_inclusive_endpoints(name, value):

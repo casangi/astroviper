@@ -28,6 +28,14 @@ All cycle control is performed independently for every
   produces a per-plane threshold_per_cycle array, and the deconvolvers accept
   per-plane ``max_iter_per_cycle_updated`` and ``threshold_per_cycle`` arrays.
 
+The one coupling is ``polarization_threshold_fraction`` (default 0, off): it
+raises the ``threshold_per_cycle`` of a plane to a fraction of the highest level
+of the polarization planes of its time and channel
+(:func:`per_plane_threshold_per_cycle`). A plane can then wait for a brighter one
+(:func:`record_model_update`), and the no progress stop ends the planes that wait
+once no plane of their time and channel can be cleaned any more
+(:func:`check_convergence`).
+
 The imaging cycle loop continues while *any* plane is still active.
 """
 
@@ -40,6 +48,7 @@ from astroviper.processing_functions.image_analysis import image_statistics as i
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     EXTRA_CYCLES,
     NOISY_CYCLE_SAFETY,
+    POLARIZATION_THRESHOLD_FRACTION,
     THRESHOLD_TOLERANCE,
     predicted_imaging_cycles,
 )
@@ -67,7 +76,7 @@ StopCode = namedtuple("StopCode", ["imaging", "model_update"])
 IMAGING_CONTINUE = 0  # Continue imaging cycles
 IMAGING_MAX_ITER = 1  # Reached total iteration limit (max_iter)
 IMAGING_THRESHOLD = 2  # Peak residual below global threshold
-IMAGING_NO_PROGRESS = 4  # Model updates no longer do any iteration
+IMAGING_NO_PROGRESS = 4  # Model updates subtract nothing from the plane
 IMAGING_DIVERGENCE = 5  # Model update or refreshed residual diverged
 IMAGING_ZERO_MASK = 7  # Zero mask (no valid pixels)
 IMAGING_MAX_CYCLES = 9  # Reached imaging cycle limit (max_cycles)
@@ -84,8 +93,8 @@ MODEL_UPDATE_THRESHOLD_PER_CYCLE = 2  # Peak residual below threshold_per_cycle
 MODEL_UPDATE_DIVERGENCE = 4  # Divergence detected by the deconvolver
 MODEL_UPDATE_ALGORITHM = 5  # A stop test of the deconvolver itself (Asp)
 
-# A plane whose model update did no iteration cannot change its residual, so a
-# second identical imaging cycle would follow, and a third. After this many
+# A plane from which the model update subtracted nothing keeps its residual, so
+# a second identical imaging cycle would follow, and a third. After this many
 # such model updates in a row the plane is stopped with IMAGING_NO_PROGRESS.
 NO_PROGRESS_MODEL_UPDATES = 2
 
@@ -98,7 +107,7 @@ IMAGING_STOP_DESCRIPTIONS = {
     IMAGING_CONTINUE: "Continue imaging cycles",
     IMAGING_MAX_ITER: "Reached max_iter",
     IMAGING_THRESHOLD: "Reached threshold (peak residual within the mask)",
-    IMAGING_NO_PROGRESS: "No progress (model updates did no iterations)",
+    IMAGING_NO_PROGRESS: "No progress (model updates subtract nothing)",
     IMAGING_DIVERGENCE: "Imaging cycles diverged",
     IMAGING_ZERO_MASK: "Zero mask",
     IMAGING_MAX_CYCLES: "Reached max_cycles",
@@ -647,6 +656,10 @@ def make_cycle_control_state_from_params(cycle_control_params):
             "threshold_tolerance",
             THRESHOLD_TOLERANCE,
         ),
+        polarization_threshold_fraction=cycle_control_params.get(
+            "polarization_threshold_fraction",
+            POLARIZATION_THRESHOLD_FRACTION,
+        ),
     )
 
 
@@ -745,6 +758,7 @@ def make_cycle_control_state(
     entropy_flux_bins: int = 10,
     max_cycles_divergence: int = -1,
     threshold_tolerance: float = THRESHOLD_TOLERANCE,
+    polarization_threshold_fraction: float = POLARIZATION_THRESHOLD_FRACTION,
 ):
     """
     Make the cycle control state from deconvolution parameters.
@@ -813,6 +827,13 @@ def make_cycle_control_state(
         ``threshold * (1 + threshold_tolerance)``; ``threshold_per_cycle``
         is not changed (default: ``THRESHOLD_TOLERANCE``, 0.02)
 
+    polarization_threshold_fraction : float, optional
+        Lower limit of the ``threshold_per_cycle`` of a plane as a fraction,
+        in [0, 1], of the highest level of the polarization planes of its
+        time and channel (:func:`per_plane_threshold_per_cycle`); 0 gives
+        every plane its own level (default:
+        ``POLARIZATION_THRESHOLD_FRACTION``, 0)
+
     Returns:
     --------
     cycle_control_state : dict
@@ -831,7 +852,7 @@ def make_cycle_control_state(
         ``max_iter_remaining``                    int array      Iterations left of ``max_iter``
         ``stop_code_imaging``                     int array      Imaging stop code, set by :func:`check_convergence`
         ``stop_code_model_update``                int array      Stop code of the last model update that ran
-        ``zero_iter_model_updates``               int array      Model updates in a row without an iteration
+        ``zero_iter_model_updates``               int array      Model updates in a row without progress (:func:`record_model_update`)
         ``entropy_stop``                          bool           Whether the entropy of the residual stops a plane
         ``entropy_max_snr``                       float          Peak to RMS ratio of the residual below which the entropy is followed
         ``entropy_spatial_bins``                  int            Spatial bins per image axis of the entropy
@@ -848,6 +869,7 @@ def make_cycle_control_state(
         ``threshold``                             float or tuple Absolute stopping threshold: one value, or one per polarization
         ``threshold_sigma``                       float          N-sigma threshold for stopping
         ``threshold_tolerance``                   float          Relative tolerance of the threshold stop
+        ``polarization_threshold_fraction``       float          Lowest ``threshold_per_cycle``, as a fraction of the highest level
         ``gain``                                  float          CLEAN loop gain
         ``psf_sidelobe_factor``                   float          Factor on the PSF sidelobe that gives the PSF fraction
         ``min_psf_fraction``                      float          Lower clamp of the PSF fraction
@@ -868,6 +890,7 @@ def make_cycle_control_state(
     ValueError
         If ``max_cycles_divergence`` is not -1 or a positive integer, if
         ``threshold_tolerance`` is not a finite number >= 0, if
+        ``polarization_threshold_fraction`` is not a finite number in [0, 1], if
         one of the entropy parameters has a wrong type or value, if
         ``max_cycles`` is neither an integer >= -1 nor ``"auto"``, or if
         it is ``"auto"`` with a ``max_psf_fraction`` of 1 or more (the
@@ -893,7 +916,7 @@ def make_cycle_control_state(
     # Per-plane stop codes, same shape as max_iter_remaining (allocated lazily).
     cycle_control_state["stop_code_imaging"] = None
     cycle_control_state["stop_code_model_update"] = None
-    # Per-plane consecutive model updates without any iteration.
+    # Per-plane consecutive model updates without progress (record_model_update).
     cycle_control_state["zero_iter_model_updates"] = None
     # Entropy stop: parameters and per-plane state (allocated lazily).
     cycle_control_state["entropy_stop"] = entropy_stop
@@ -907,6 +930,7 @@ def make_cycle_control_state(
         require_integer,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_fraction,
         check_nonnegative,
     )
 
@@ -918,6 +942,9 @@ def make_cycle_control_state(
             allow_minus_one=True,
         )
         check_nonnegative("threshold", threshold)
+        check_fraction(
+            "polarization_threshold_fraction", polarization_threshold_fraction
+        )
     except TypeError as error:
         raise ValueError(str(error)) from error
     cycle_control_state["max_cycles_divergence"] = int(max_cycles_divergence)
@@ -940,6 +967,9 @@ def make_cycle_control_state(
     cycle_control_state["threshold_sigma"] = threshold_sigma
     cycle_control_state["threshold_tolerance"] = validate_threshold_tolerance(
         threshold_tolerance
+    )
+    cycle_control_state["polarization_threshold_fraction"] = float(
+        polarization_threshold_fraction
     )
 
     # CLEAN parameters
@@ -1023,6 +1053,157 @@ def _psf_fraction(cycle_control_state, max_psf_sidelobe):
         ),
         cycle_control_state["max_psf_fraction"],
     )
+
+
+def _plane_level(cycle_control_state, fields):
+    """The level one model update cleans a plane down to by itself (Jy).
+
+    The PSF fraction of the plane times the absolute peak of its residual, from
+    its imaging_dict entry ``fields``. In the statistics of a residual
+    (:func:`build_residual_imaging_dict`) a plane with an empty clean mask or
+    without data has a peak, and so a level, of 0; a peak or a PSF sidelobe
+    that is not a number gives NaN.
+    """
+    psf_fraction = _psf_fraction(
+        cycle_control_state, _latest(fields, "max_psf_sidelobe", 0.2)
+    )
+    return psf_fraction * abs(_latest(fields, "peakres", 0.0))
+
+
+def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
+    """The level the polarization planes of one time and channel share (Jy).
+
+    ``polarization_threshold_fraction`` times the highest level
+    (:func:`_plane_level`) of the polarization planes in ``imaging_dict``. The
+    planes that are not cleaned any more count too: their residual still makes
+    false emission in the others. A level that is not finite does not count: a
+    pixel that is not a number, in the clean mask of a cube plane, makes its
+    peak NaN. The peak of a continuum plane is that of its finite pixels.
+
+    Returns
+    -------
+    dict
+        ``{(time, chan): level}`` for the selected times and channels, empty
+        when ``polarization_threshold_fraction`` is 0.
+    """
+    fraction = cycle_control_state["polarization_threshold_fraction"]
+    shared_levels = {}
+    if fraction == 0:
+        return shared_levels
+    for key, fields in imaging_dict.items():
+        if not matches(key, time, None, chan):
+            continue
+        level = _plane_level(cycle_control_state, fields)
+        if np.isfinite(level):
+            group = (key.time, key.chan)
+            shared_levels[group] = max(shared_levels.get(group, 0.0), fraction * level)
+    return shared_levels
+
+
+def _plane_threshold_per_cycle(cycle_control_state, key, fields, shared_levels):
+    """``threshold_per_cycle`` of the plane ``key`` with the entry ``fields`` (Jy).
+
+    The formula is in :func:`per_plane_threshold_per_cycle`; ``shared_levels``
+    is the result of :func:`_shared_levels`.
+    """
+    return max(
+        _plane_level(cycle_control_state, fields),
+        shared_levels.get((key.time, key.chan), 0.0),
+        plane_threshold(cycle_control_state, int(key.pol)),
+    )
+
+
+def _planes_at_rest(cycle_control_state, imaging_dict):
+    """The planes without a stop code for which a model update has nothing to do.
+
+    ``imaging_dict`` holds the statistics of a residual, and
+    ``stop_code_imaging`` of the state the stop codes of its planes. A time and
+    channel is at rest when none of its planes without a stop code has a peak
+    above its ``threshold_per_cycle``: a model update would subtract nothing,
+    and another imaging cycle would find the same residual and the same
+    thresholds. Asp can still subtract a smooth component there by its
+    significance (``asp_scale_significance``); like the ``threshold`` stop, this
+    test does not look at it. Empty with a ``polarization_threshold_fraction``
+    of 0.
+
+    Returns
+    -------
+    list of Key
+    """
+    if cycle_control_state["polarization_threshold_fraction"] == 0:
+        return []
+    shared_levels = _shared_levels(cycle_control_state, imaging_dict)
+    going_on = {
+        key: fields
+        for key, fields in imaging_dict.items()
+        if cycle_control_state["stop_code_imaging"][_key_index(key)] == IMAGING_CONTINUE
+    }
+    # A peak that is not a number compares as False: such a plane is left to the
+    # count of the model updates without progress.
+    not_at_rest = {
+        (key.time, key.chan)
+        for key, fields in going_on.items()
+        if not abs(_latest(fields, "peakres", 0.0))
+        <= _plane_threshold_per_cycle(cycle_control_state, key, fields, shared_levels)
+    }
+    return [key for key in going_on if (key.time, key.chan) not in not_at_rest]
+
+
+def _was_cleaned(cycle_control_state, fields):
+    """Whether the model update of an imaging_dict entry cleaned the plane.
+
+    With a ``polarization_threshold_fraction`` of 0 every iteration counts. With
+    a fraction above 0 a plane is often at or below its ``threshold_per_cycle``
+    when a model update starts, and Asp reports one iteration, without a
+    component, for such a plane; then only subtracted components count.
+    """
+    if cycle_control_state["polarization_threshold_fraction"] == 0:
+        return int(_latest(fields, "iter_done", 0)) > 0
+    return any(
+        int(_latest(fields, field, 0)) > 0
+        for field in (
+            "n_point_components",
+            "n_scale_components",
+            "n_residual_components",
+        )
+    )
+
+
+def _waiting_planes(cycle_control_state, imaging_dict):
+    """The planes that wait for a brighter polarization plane.
+
+    ``imaging_dict`` is the record of a model update. The planes that wait are
+    defined in :func:`record_model_update`; with a
+    ``polarization_threshold_fraction`` of 0 no plane waits.
+
+    Returns
+    -------
+    set of Key
+    """
+    if cycle_control_state["polarization_threshold_fraction"] == 0:
+        return set()
+    cleaned = {
+        key
+        for key, fields in imaging_dict.items()
+        if _was_cleaned(cycle_control_state, fields)
+    }
+    cleaned_groups = {(key.time, key.chan) for key in cleaned}
+    waiting = set()
+    for key, fields in imaging_dict.items():
+        # get_per_cycle_limits gives a plane at its threshold no iterations,
+        # also when its peak is, within the tolerance, above threshold_per_cycle.
+        rest_level = max(
+            _latest(fields, "threshold_per_cycle", 0.0),
+            plane_threshold(cycle_control_state, int(key.pol))
+            * (1 + cycle_control_state["threshold_tolerance"]),
+        )
+        if (
+            (key.time, key.chan) in cleaned_groups
+            and key not in cleaned
+            and 0 < abs(_latest(fields, "start_peakres", 0.0)) <= rest_level
+        ):
+            waiting.add(key)
+    return waiting
 
 
 def _ensure_shape(cycle_control_state, needed):
@@ -1191,6 +1372,11 @@ def calculate_per_cycle_limits(
     4. Calculate PSF fraction = max_psf_sidelobe * psf_sidelobe_factor
     5. Clamp PSF fraction to [min_psf_fraction, max_psf_fraction]
     6. threshold_per_cycle = max(psf_fraction * peak_residual, threshold)
+    7. With a polarization_threshold_fraction above 0, raise it to that
+       fraction of the highest level of the polarization planes of the
+       selected times and channels (:func:`per_plane_threshold_per_cycle`).
+       This matters for a selected pol only: over all of them the value of
+       step 6 is not below any level
 
     Parameters:
     -----------
@@ -1254,10 +1440,13 @@ def calculate_per_cycle_limits(
     # Calculate adaptive PSF fraction for threshold_per_cycle
     psf_fraction = _psf_fraction(cycle_control_state, max_psf_sidelobe)
 
-    # Set threshold_per_cycle as fraction of current peak residual
+    # Set threshold_per_cycle as fraction of current peak residual, at least
+    # the level the polarization planes share
     threshold_per_cycle = psf_fraction * peak_residual
     threshold_per_cycle = max(
-        threshold_per_cycle, plane_threshold(cycle_control_state, pol)
+        threshold_per_cycle,
+        *_shared_levels(cycle_control_state, imaging_dict, time, chan).values(),
+        plane_threshold(cycle_control_state, pol),
     )
 
     return int(max_iter_per_cycle_updated), threshold_per_cycle
@@ -1273,17 +1462,37 @@ def per_plane_threshold_per_cycle(
     """Compute the per-plane model update ``threshold_per_cycle`` array.
 
     The adaptive threshold_per_cycle is allowed to differ for every
-    ``(time, chan, pol)`` plane. Each plane present in ``imaging_dict`` gets
-    its own value::
+    ``(time, chan, pol)`` plane. The polarization planes ``p`` of one time and
+    one channel present in ``imaging_dict`` get::
 
-        clamp(max_psf_sidelobe * psf_sidelobe_factor, min_psf_fraction, max_psf_fraction)
-            * peak_residual,
+        psf_fraction_p = clamp(max_psf_sidelobe_p * psf_sidelobe_factor,
+                               min_psf_fraction, max_psf_fraction)
+        level_p = psf_fraction_p * peak_residual_p
+        threshold_per_cycle_p = max(
+            level_p,
+            polarization_threshold_fraction * max_q level_q,
+            threshold_p,
+        )
 
-    floored at the absolute user ``threshold``. Because each plane uses its
-    own ``peak_residual``, the result is independent of how the cube was
-    chunked across tasks. Planes not present in ``imaging_dict`` fall back to
-    the representative scalar threshold_per_cycle from
-    :func:`calculate_per_cycle_limits`.
+    With a ``polarization_threshold_fraction`` of 0 (the default) every plane
+    has its own level, floored at the absolute user ``threshold``. In a wide
+    field the sidelobes of a source depend on its place, so a model update
+    with one PSF leaves a part of a bright source of Stokes I in the residual,
+    and the polarized response of the beam puts some of it into Q, U and V.
+    Cleaned below this pattern, Q, U and V get false emission; a fraction
+    above 0 stops them above it, and 1 gives all planes one level.
+
+    ``max_q`` goes over all polarization planes of the time and channel in
+    ``imaging_dict``, whatever ``pol`` selects, also over those that are not
+    cleaned any more. A plane with an empty clean mask or without data has a
+    peak of 0 and raises nothing, and a level that is not finite does not
+    count.
+
+    A plane uses only the peaks of its own time and channel, whose
+    polarization planes are always in one task, so the result is independent
+    of how the cube was chunked across tasks. Planes not present in
+    ``imaging_dict`` fall back to the representative scalar
+    threshold_per_cycle from :func:`calculate_per_cycle_limits`.
 
     Parameters
     ----------
@@ -1311,15 +1520,12 @@ def per_plane_threshold_per_cycle(
         fallback_threshold_per_cycle,
         dtype=float,
     )
+    shared_levels = _shared_levels(cycle_control_state, imaging_dict, time, chan)
     for key, fields in imaging_dict.items():
         if not matches(key, time, pol, chan):
             continue
-        idx = _key_index(key)
-        peak = abs(_latest(fields, "peakres", 0.0))
-        sidelobe = _latest(fields, "max_psf_sidelobe", 0.2)
-        frac = _psf_fraction(cycle_control_state, sidelobe)
-        threshold_per_cycle[idx] = max(
-            frac * peak, plane_threshold(cycle_control_state, idx[2])
+        threshold_per_cycle[_key_index(key)] = _plane_threshold_per_cycle(
+            cycle_control_state, key, fields, shared_levels
         )
     return threshold_per_cycle
 
@@ -1363,6 +1569,17 @@ def resolve_max_cycles(
     in its clean mask, with a peak or a level ``L`` that is 0 or not
     finite (an infinite sensitivity: no data), or with a PSF fraction
     that is not a number.
+
+    Without a ``max_iter_per_cycle``, a small
+    ``polarization_threshold_fraction`` (0.1, for example) needs no higher
+    limit: the plane with the highest level of a channel is never raised, and
+    the polarization planes of a channel have nearly one PSF fraction, so a
+    plane that waited reaches its ``L``, or the level it shares with the
+    brighter plane, at most one model update after the largest ``n``. With a
+    fraction near 1 a plane waits until the brighter one is nearly finished,
+    and with a ``max_iter_per_cycle`` a model update can end above its
+    ``threshold_per_cycle``; then the limit can end the plane that waited above
+    its ``L``.
 
     Parameters
     ----------
@@ -1478,7 +1695,8 @@ def check_convergence(
        The test is made on the residual of a residual update
        (``model_update_ran`` False), so it notices the fall one model
        update after the maximum; the model of that last model update is
-       kept.
+       kept. For a plane that waits for a brighter polarization plane
+       (:func:`record_model_update`) the comparison begins again.
     5. Divergence (stopcode 5): either the plane's last
        ``max_cycles_divergence`` model updates all ended diverged, or
        :func:`check_refreshed_residual_divergence` marked its exact
@@ -1488,10 +1706,16 @@ def check_convergence(
        ``max_cycles="auto"`` has to be resolved first
        (:func:`resolve_max_cycles`).
     7. No progress (stopcode 4): the plane's last
-       ``NO_PROGRESS_MODEL_UPDATES`` model updates did no iteration. Such
-       a plane cannot change its residual, so without this stop it would
-       cycle for ever whenever ``threshold`` is 0 and ``max_cycles`` is -1
-       (for example an all-zero Stokes plane).
+       ``NO_PROGRESS_MODEL_UPDATES`` model updates made no progress: they
+       subtracted nothing from it, and it did not wait for a brighter
+       polarization plane (:func:`record_model_update`). Such a plane
+       cannot change its residual, so without this stop it would cycle for
+       ever whenever ``threshold`` is 0 and ``max_cycles`` is -1 (for
+       example an all-zero Stokes plane). With a
+       ``polarization_threshold_fraction`` above 0 the stop also comes
+       before a further model update, for all planes of a time and channel
+       that are left, once none of them has a peak above its
+       ``threshold_per_cycle``: the model update would subtract nothing.
 
     Model update Stopping Criteria:
     -------------------------------
@@ -1548,7 +1772,7 @@ def check_convergence(
 
     Side Effects:
     -------------
-    Evaluates each selected ``(time, pol, chan)`` plane independently and
+    Evaluates every selected ``(time, pol, chan)`` plane and
     writes that plane's own StopCode and description into the 'stop_code'
     and 'stop_description' fields of the corresponding imaging_dict entry,
     overwriting the placeholder set by the deconvolver. With
@@ -1583,10 +1807,12 @@ def check_convergence(
     # Evaluate every selected plane independently and record its own stop
     # code. The aggregate returned to the caller is CONTINUE while any
     # plane is still active.
-    plane_imaging_codes = []
-    for key, fields in imaging_dict.items():
-        if not matches(key, time, pol, chan):
-            continue
+    selected = {
+        key: fields
+        for key, fields in imaging_dict.items()
+        if matches(key, time, pol, chan)
+    }
+    for key, fields in selected.items():
         idx = _key_index(key)
         peak_residual = abs(_latest(fields, "peakres", 0.0))
         masksum = _latest(fields, "masksum", 0)
@@ -1597,8 +1823,6 @@ def check_convergence(
         # entropy of its earlier imaging cycles.
         if cycle_control_state["entropy_stop"] and not model_update_ran:
             _follow_entropy(cycle_control_state, idx, fields)
-
-        model_update_code = int(cycle_control_state["stop_code_model_update"][idx])
 
         # Imaging cycle stopping criteria, in priority order (per plane):
         #   1 zero mask, 2 iteration limit, 3 threshold, 4 residual entropy,
@@ -1629,12 +1853,28 @@ def check_convergence(
             maj = IMAGING_CONTINUE
 
         cycle_control_state["stop_code_imaging"][idx] = maj
+
+    # The planes that share a level end together, before a residual update that
+    # would find the same residual.
+    for key in _planes_at_rest(cycle_control_state, imaging_dict):
+        if key in selected:
+            cycle_control_state["stop_code_imaging"][_key_index(key)] = (
+                IMAGING_NO_PROGRESS
+            )
+
+    plane_imaging_codes = []
+    for key, fields in selected.items():
+        idx = _key_index(key)
+        maj = int(cycle_control_state["stop_code_imaging"][idx])
         plane_imaging_codes.append(maj)
 
         # Stamp this plane's stop code/description into the imaging_dict,
         # replacing the placeholder set by the deconvolver. Written
         # directly (not via add_to_imaging_dict()) so it stays a single value.
-        fields["stop_code"] = StopCode(imaging=maj, model_update=model_update_code)
+        fields["stop_code"] = StopCode(
+            imaging=maj,
+            model_update=int(cycle_control_state["stop_code_model_update"][idx]),
+        )
         fields["stop_description"] = IMAGING_STOP_DESCRIPTIONS[maj]
         if cycle_control_state["max_cycles_auto"] is not None:
             fields["max_cycles_auto"] = cycle_control_state["max_cycles_auto"].get(idx)
@@ -1675,21 +1915,41 @@ def record_model_update(
 ) -> None:
     """Book one model update for the stop test after the next residual update.
 
-    For every selected plane: the run of model updates without an
-    iteration (no progress stop), the model update stop code the
-    deconvolver reported in the ``stop_code`` placeholder of the entry,
+    For every selected plane: the run of model updates without progress
+    (no progress stop), the model update stop code the deconvolver
+    reported in the ``stop_code`` placeholder of the entry,
     and the run of diverged model updates (divergence stop). A plane given
     no iterations reports ``MODEL_UPDATE_CONTINUE`` and keeps its code and
     its run of diverged model updates. Nothing is decided here and
     ``stopcode`` is left as it is: :func:`check_convergence` decides on
     the residual the next residual update recomputes.
 
+    A model update without an iteration makes no progress in a plane. With a
+    ``polarization_threshold_fraction`` above 0 this is a model update that
+    subtracted no component from the plane: the one iteration Asp reports for a
+    plane that starts below its ``threshold_per_cycle`` does not count.
+
+    With a fraction above 0 a plane can also wait for a brighter one. It waits
+    when nothing was subtracted from it, a component was subtracted from
+    another polarization plane of its time and channel, and its peak at the
+    start of the model update was above 0 and at most the larger of
+    ``threshold_per_cycle`` and ``threshold * (1 + threshold_tolerance)``.
+    Cleaning the other plane can lower the level they share, or lift the
+    waiting plane above its ``threshold``, so that a later model update cleans
+    it. Its run of model updates without progress therefore starts again at 0.
+    Its own residual changes only by rounding, and a fall of its entropy by
+    rounding must not stop it before it is cleaned, so its highest entropy
+    (``max_entropy``) is forgotten.
+
     Parameters
     ----------
     cycle_control_state : dict
         Cycle control state (:func:`make_cycle_control_state`).
     imaging_dict : dict
-        Result of the model update (``iter_done`` and ``stop_code``).
+        Result of the model update: ``iter_done`` and ``stop_code``, and with
+        a ``polarization_threshold_fraction`` above 0 also ``start_peakres``,
+        ``threshold_per_cycle`` and the component counts
+        (``n_point_components``, ...).
     time, pol, chan : int, optional
         Restrict the booking to a selection (otherwise all planes).
 
@@ -1700,14 +1960,18 @@ def record_model_update(
         ``MODEL_UPDATE_STOP_DESCRIPTIONS``.
     """
     _ensure_state(cycle_control_state, imaging_dict)
+    waiting = _waiting_planes(cycle_control_state, imaging_dict)
     for key, fields in imaging_dict.items():
         if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
-        if int(_latest(fields, "iter_done", 0)) == 0:
-            cycle_control_state["zero_iter_model_updates"][idx] += 1
-        else:
+        if key in waiting:
             cycle_control_state["zero_iter_model_updates"][idx] = 0
+            cycle_control_state["max_entropy"][idx] = np.nan
+        elif _was_cleaned(cycle_control_state, fields):
+            cycle_control_state["zero_iter_model_updates"][idx] = 0
+        else:
+            cycle_control_state["zero_iter_model_updates"][idx] += 1
         placeholder = fields.get("stop_code", None)
         reported = (
             int(placeholder.model_update)
@@ -2008,6 +2272,9 @@ def get_state(cycle_control_state) -> dict[str, Any]:
         else cycle_control_state["threshold"],
         "threshold_sigma": cycle_control_state["threshold_sigma"],
         "threshold_tolerance": cycle_control_state["threshold_tolerance"],
+        "polarization_threshold_fraction": cycle_control_state[
+            "polarization_threshold_fraction"
+        ],
         "gain": cycle_control_state["gain"],
         "psf_sidelobe_factor": cycle_control_state["psf_sidelobe_factor"],
         "min_psf_fraction": cycle_control_state["min_psf_fraction"],
@@ -2592,8 +2859,10 @@ def get_per_cycle_limits(cycle_control_state, residual_imaging_dict):
     residual update before it has just made (each plane's own peak residual
     inside the clean mask): the dirty image for the first model update, the
     fresh residual for a later one.  Both arrays are built per
-    ``(time, frequency, polarization)`` plane from that plane's own state, so
-    the result is independent of how the cube was chunked across tasks.
+    ``(time, frequency, polarization)`` plane from that plane's own state and,
+    with a ``polarization_threshold_fraction`` above 0, the peaks of the other
+    polarization planes of its time and channel, so the result is independent
+    of how the cube was chunked across tasks.
 
     Parameters
     ----------

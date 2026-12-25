@@ -1806,6 +1806,56 @@ def test_asp_node_books_the_model_update_of_every_plane(asp_options):
     assert (image.SKY_MODEL.values.sum(axis=(-2, -1)) > 0).all()
 
 
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "mtmfs"])
+def test_append_lets_a_faint_polarization_plane_wait(deconvolver):
+    """With a ``polarization_threshold_fraction`` of 0.1 the first model update
+    leaves Stokes Q, -0.01 of I, alone: a tenth of the level of I is above its
+    absolute peak. This is not booked as a model update without progress."""
+    from astroviper.processing_functions.imaging.utils import make_cycle_control_state
+
+    image, _, _ = make_single_term_continuum_image()
+    if deconvolver == "mtmfs":  # two Taylor terms, flat spectrum
+        image = image.isel(
+            taylor_term=[0, 0], psf_taylor_order=[0, 0, 0]
+        ).assign_coords(taylor_term=[0, 1], psf_taylor_order=[0, 1, 2])
+        image["SKY_RESIDUAL"][:, 1] *= 0.1
+        image["POINT_SPREAD_FUNCTION"][:, 1] *= 0.1
+        image["POINT_SPREAD_FUNCTION"][:, 2] *= 0.5
+    image["SKY_RESIDUAL"].loc[{"polarization": "Q"}] *= -0.01
+    image["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"][:] = 0.3
+    peak_i, peak_q = np.abs(image.SKY_RESIDUAL.values[:, 0]).max(axis=(-2, -1)).T
+    params = {
+        "max_iter": 200,
+        "max_cycles": 3,
+        "threshold": 0.0,
+        "gain": 0.1,
+        "max_iter_per_cycle": -1,
+        "psf_sidelobe_factor": 1.0,
+        "min_psf_fraction": 0.05,
+        "max_psf_fraction": 0.8,
+        "polarization_threshold_fraction": 0.1,
+    }
+    controller = make_cycle_control_state(**params)
+    result = continuum_node.model_update_continuum_single_field(
+        {"image": image},
+        {
+            "cycle_control_state": controller,
+            "deconvolver": deconvolver,
+            "cycle_control_params": params,
+        },
+    )
+
+    assert (0.03 * peak_i > peak_q).all()
+    for key, fields in result["deconvolution"].items():
+        (threshold_per_cycle,) = fields["threshold_per_cycle"]
+        factor = 0.3 if key.pol == 0 else 0.03
+        assert threshold_per_cycle == pytest.approx(factor * peak_i[key.time], rel=1e-9)
+    flux = image.SKY_MODEL.values[:, 0].sum(axis=(-2, -1))
+    assert (flux[:, 0] > 0.5).all()
+    np.testing.assert_array_equal(flux[:, 1], 0.0)
+    np.testing.assert_array_equal(controller["zero_iter_model_updates"], 0)
+
+
 @pytest.mark.parametrize(
     "max_iter_divergence,iterations,diverged_model_updates",
     [(1, 30, 1), (-1, 50, 0)],

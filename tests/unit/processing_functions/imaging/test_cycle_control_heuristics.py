@@ -46,6 +46,7 @@ CYCLE_CONTROL_KEYS = {
 }
 NOISY_CYCLE_CONTROL_KEYS = CYCLE_CONTROL_KEYS | {
     "threshold_tolerance",
+    "polarization_threshold_fraction",
     "exact_psf_subtraction",
 }
 
@@ -159,6 +160,7 @@ def test_noisy_cycle_control_params_per_channel_threshold():
         "max_iter": 1000,
         "max_cycles": 40,
         "threshold_tolerance": 0.02,
+        "polarization_threshold_fraction": 0.0,
         "gain": 0.2,
         "psf_sidelobe_factor": 1.5,
         "min_psf_fraction": 0.05,
@@ -221,6 +223,7 @@ def test_noisy_controls_pass_the_imager_checks():
             max_iter_per_cycle=params["max_iter_per_cycle"],
             entropy_stop=params["entropy_stop"],
             threshold_tolerance=params["threshold_tolerance"],
+            polarization_threshold_fraction=params["polarization_threshold_fraction"],
         )
         state = get_state(controller)
         assert state["threshold"] == row

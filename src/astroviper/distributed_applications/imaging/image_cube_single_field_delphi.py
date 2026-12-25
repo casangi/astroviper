@@ -132,9 +132,10 @@ def image_cube_single_field_delphi(
       (:func:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics.noisy_cycle_control_params`):
       a per channel threshold of ``n_sigma`` times the theoretical
       sensitivity of every channel and Stokes plane with a
-      ``threshold_tolerance`` of 0.02, gain 0.3, ``psf_sidelobe_factor`` 1.5,
-      no cap on the iterations of a model update, no entropy stop and
-      ``max_cycles`` 40 as a safety limit.
+      ``threshold_tolerance`` of 0.02, a stop level of its own for every
+      Stokes plane (``polarization_threshold_fraction`` 0), gain 0.3,
+      ``psf_sidelobe_factor`` 1.5, no cap on the iterations of a model update,
+      no entropy stop and ``max_cycles`` 40 as a safety limit.
       The clean mask is the primary beam above
       ``image_edge_primary_beam_limit``. The sensitivity is a noise level only
       when ``WEIGHT`` holds absolute ``1 / sigma**2`` weights; with unit or

@@ -519,11 +519,13 @@ IMAGE_PARAMS = {
 SOURCES = [(0.0, 0.0, 1.0), (8 * CELL, -5 * CELL, 0.4)]
 
 
-def _processing_set(noise=0.0, n_antenna=8, n_time=16, seed=0):
+def _processing_set(noise=0.0, n_antenna=8, n_time=16, seed=0, stokes_q=None):
     """Unpolarized point sources (XX = YY, so Stokes Q is empty) observed at
     random uv points out to 0.3 / cell, with optional thermal noise of
     ``noise`` per real and imaginary part and then the absolute weights
-    ``1 / noise**2`` a simulation with noise writes (unit weights without)."""
+    ``1 / noise**2`` a simulation with noise writes (unit weights without).
+    ``stokes_q`` is a point source ``(l, m, flux)`` in Stokes Q
+    (XX = I + Q, YY = I - Q)."""
     rng = np.random.default_rng(seed)
     pairs = [(a, b) for a in range(n_antenna) for b in range(a + 1, n_antenna)]
     shape = (n_time, len(pairs))
@@ -534,6 +536,11 @@ def _processing_set(noise=0.0, n_antenna=8, n_time=16, seed=0):
     for l0, m0, flux in SOURCES:
         vis += flux * np.exp(2j * np.pi * (u * l0 + v * m0))
     vis = np.repeat(vis[:, :, None, None], 2, axis=-1)
+    if stokes_q is not None:
+        l0, m0, flux = stokes_q
+        fringe = flux * np.exp(2j * np.pi * (u * l0 + v * m0))
+        vis[..., 0, 0] += fringe
+        vis[..., 0, 1] -= fringe
     vis += noise * (
         rng.standard_normal(vis.shape) + 1j * rng.standard_normal(vis.shape)
     )
@@ -773,6 +780,42 @@ class TestImagingCycleLoop:
     def test_threshold_tolerance_reaches_the_controller(self):
         with pytest.raises(ValueError, match="threshold_tolerance"):
             _image({"threshold_tolerance": -0.01})
+
+    @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+    def test_a_weak_polarization_plane_waits_for_stokes_i(self, deconvolver):
+        """1 Jy in Stokes I and 0.01 Jy in Q with a
+        ``polarization_threshold_fraction`` of 0.1: the model updates clean Q
+        down to a tenth of the level of I, so the first leaves Q alone, and Q
+        still reaches its threshold."""
+        thresholds, fraction = (1e-3, 1e-4), 0.1
+        img, timing, record = _image(
+            {
+                "max_cycles": "auto",
+                "threshold": list(thresholds),
+                "polarization_threshold_fraction": fraction,
+            },
+            deconvolver=deconvolver,
+            stokes_q=(-6 * CELL, 7 * CELL, 0.01),
+        )
+        entries = record[STOKES_I], record[STOKES_Q]
+        # the PSF fraction is the sidelobe level, inside the clamp here
+        levels = [e["max_psf_sidelobe"] * np.abs(e["start_peakres"]) for e in entries]
+        assert levels[0][0] * fraction > abs(entries[1]["start_peakres"][0])
+        for entry, level, threshold in zip(entries, levels, thresholds, strict=True):
+            np.testing.assert_allclose(
+                entry["threshold_per_cycle"],
+                np.maximum(np.maximum(level, threshold), fraction * levels[0]),
+                rtol=1e-12,
+            )
+            assert entry["stop_code"].imaging == IMAGING_THRESHOLD
+        components = sum(
+            np.array(entries[1].get(f"n_{kind}_components", 0))
+            for kind in ("point", "scale", "residual")
+        )
+        assert components[0] == 0 and components[1:].min() > 0
+        model = img["SKY_MODEL"].values[0, 0]
+        assert model[1].sum() == pytest.approx(0.01, rel=0.02)
+        assert timing["n_cycles"].iloc[0] <= max(e["max_cycles_auto"] for e in entries)
 
     def test_sensitivity_reference(self):
         """Threshold 0: every plane predicts its limit from the thermal noise

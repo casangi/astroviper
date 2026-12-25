@@ -65,6 +65,14 @@ NOISY_MAX_CYCLES = 40
 # thresholds and noise free data: cost replayed from records only; Asp and
 # max_cycles="auto": not run.
 THRESHOLD_TOLERANCE = 0.02
+# 0: every polarization plane has its own stop level, which is enough where one PSF
+# holds for all sources. Measured on a simulated wide field (107 compact sources up
+# to 5 Jy, I, Q, U and V, no noise, Hogbom, 12 model updates) with three epochs (PSF
+# fraction 0.38) and with one (0.49): 0 diverges with both; 0.03 makes 54 mJy of false
+# components in Q or U and diverges with one epoch; 0.1 makes none and 3 mJy; 1, one
+# level for all planes, makes none, but leaves nine times the residual of 0.1 in Q, U
+# and V (0.066 against 0.007 mJy, 0.87 against 0.10 mJy).
+POLARIZATION_THRESHOLD_FRACTION = 0.0
 
 
 def psf_fraction(max_psf_sidelobe, psf_sidelobe_factor=PSF_SIDELOBE_FACTOR):
@@ -256,6 +264,9 @@ def noisy_cycle_control_params(
     * ``threshold_tolerance``: ``THRESHOLD_TOLERANCE``; a plane stops once the
       peak of its fresh residual inside the clean mask is at most
       ``threshold * (1 + THRESHOLD_TOLERANCE)``.
+    * ``polarization_threshold_fraction``:
+      ``POLARIZATION_THRESHOLD_FRACTION``, the code default 0, as in the
+      measured runs: every Stokes plane has its own stop level.
     * ``psf_sidelobe_factor``: ``NOISY_PSF_SIDELOBE_FACTOR``; the imager
       makes the PSF fraction of every plane from its ``max_psf_sidelobe``.
     * ``max_cycles``: ``NOISY_MAX_CYCLES``, a safety limit; the threshold
@@ -335,6 +346,7 @@ def noisy_cycle_control_params(
             n_sigma * np.asarray(sensitivity, dtype=float), posinf=0.0
         ).tolist(),
         "threshold_tolerance": THRESHOLD_TOLERANCE,
+        "polarization_threshold_fraction": POLARIZATION_THRESHOLD_FRACTION,
         "gain": float(gain),
         "psf_sidelobe_factor": NOISY_PSF_SIDELOBE_FACTOR,
         "min_psf_fraction": MIN_PSF_FRACTION,

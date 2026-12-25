@@ -220,6 +220,7 @@ def check_model_update(config, *, mode, require_complete=False):
         "threshold",
         "threshold_sigma",
         "threshold_tolerance",
+        "polarization_threshold_fraction",
         "psf_sidelobe_factor",
         "min_psf_fraction",
         "max_psf_fraction",
@@ -293,11 +294,10 @@ def check_model_update(config, *, mode, require_complete=False):
         "min_psf_fraction",
         "max_psf_fraction",
         "mask_threshold",
+        "polarization_threshold_fraction",
     ):
         if name in controls:
-            value = require_finite_real(name, controls[name], scalar=True)
-            if not 0 <= value <= 1:
-                raise ValueError(f"{name} must lie in [0, 1].")
+            check_fraction(name, controls[name])
     if "primary_beam_limit" in controls:
         check_primary_beam_limit(controls["primary_beam_limit"])
     if controls.get("min_psf_fraction", 0.05) > controls.get("max_psf_fraction", 0.8):
@@ -1421,6 +1421,34 @@ def check_nonnegative(name, value, *, scalar=False):
     values = require_finite_real(name, value, scalar=scalar)
     if np.any(values < 0):
         raise ValueError(f"{name} must be non-negative.")
+
+
+def check_fraction(name, value):
+    """Require a finite real number in [0, 1].
+
+    Parameters
+    ----------
+    name : str
+        Parameter label included in errors.
+    value : float
+        The fraction; a Boolean, a string or an array is refused.
+
+    Raises
+    ------
+    TypeError
+        The value is not a real scalar.
+    ValueError
+        The value is not finite or lies outside [0, 1].
+    """
+    message = f"{name} must be a finite number in [0, 1]; received {value!r}."
+    try:
+        fraction = require_finite_real(name, value, scalar=True)
+    except TypeError as error:
+        raise TypeError(message) from error
+    except ValueError as error:
+        raise ValueError(message) from error
+    if not 0 <= fraction <= 1:
+        raise ValueError(message)
 
 
 def check_deconvolver(deconvolver, *, mode):

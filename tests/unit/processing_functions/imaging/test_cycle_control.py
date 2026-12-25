@@ -13,6 +13,7 @@ Tests cover:
 - Full imaging cycle workflows
 """
 
+import re
 import unittest
 
 import numpy as np
@@ -21,12 +22,15 @@ import xarray as xr
 
 from astroviper.processing_functions.image_analysis.image_statistics import (
     RESIDUAL_STATISTICS,
+    image_residual_entropy,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (  # Stop codes; Utility functions; Cycle control functions
     IMAGING_CONTINUE,
     IMAGING_DIVERGENCE,
+    IMAGING_ENTROPY,
     IMAGING_MAX_CYCLES,
     IMAGING_MAX_ITER,
+    IMAGING_NO_PROGRESS,
     IMAGING_THRESHOLD,
     IMAGING_ZERO_MASK,
     MODEL_UPDATE_CONTINUE,
@@ -44,19 +48,24 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (  # Sto
     get_max_psf_sidelobe_from_imaging_dict,
     get_model_flux_from_imaging_dict,
     get_peak_residual_from_imaging_dict,
+    get_per_cycle_limits,
     get_state,
     make_cycle_control_state,
+    make_cycle_control_state_from_params,
     merge_imaging_dicts,
     per_plane_threshold_per_cycle,
     plot_convergence_history,
     record_model_update,
     reset,
     reset_stopcode,
+    resolve_max_cycles,
     update_counts,
     update_parameters,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
+    POLARIZATION_THRESHOLD_FRACTION,
     THRESHOLD_TOLERANCE,
+    predicted_imaging_cycles,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     COMPONENT_COUNT_FIELDS,
@@ -3571,6 +3580,373 @@ class TestThresholdTolerance(unittest.TestCase):
         controller = make_cycle_control_state(threshold_tolerance=np.float32(0.25))
         self.assertEqual(get_state(controller)["threshold_tolerance"], 0.25)
         self.assertIs(type(controller["threshold_tolerance"]), float)
+
+
+class TestPolarizationThresholdFraction(unittest.TestCase):
+    """``polarization_threshold_fraction``: no plane is cleaned below this
+    fraction of the highest level of the polarization planes of its time and
+    channel."""
+
+    @staticmethod
+    def _record(peaks, **fields):
+        """imaging_dict of planes with the peak residuals ``peaks``, shape
+        (time, chan, pol). ``fields`` are numbers or arrays of this shape. A
+        plane with a peak of 0 has an empty clean mask."""
+        fields = {
+            "peakres": peaks,
+            "masksum": 100 * (peaks != 0),
+            "max_psf_sidelobe": 0.3,
+            **fields,
+        }
+        rd = {}
+        for time, chan, pol in np.ndindex(peaks.shape):
+            add_to_imaging_dict(
+                rd,
+                {
+                    name: np.broadcast_to(values, peaks.shape)[time, chan, pol].item()
+                    for name, values in fields.items()
+                },
+                time=time,
+                pol=pol,
+                chan=chan,
+            )
+        return rd
+
+    def _image(self, peaks, asp=False, **controls):
+        """Imaging cycles on numbers, with a PSF fraction of 0.3: a model update
+        brings every plane down to its ``threshold_per_cycle`` and the residual
+        update finds that peak. Asp counts components with a scale, and one
+        iteration more, the one that finds the plane there. Returns the state and
+        the peaks after every residual update, shape (residual update, time,
+        chan, pol)."""
+        controller = make_cycle_control_state(
+            **{
+                "max_iter": 1000,
+                "max_cycles": 40,
+                "psf_sidelobe_factor": 1.0,
+                **controls,
+            }
+        )
+        residuals = [np.array(peaks, dtype=float)]
+        resolve_max_cycles(controller, self._record(residuals[0]))
+        while True:
+            start = residuals[-1]
+            residual_record = self._record(start)
+            if check_convergence(controller, residual_record)[0].imaging != 0:
+                return controller, np.array(residuals)
+            limits, threshold_per_cycle = get_per_cycle_limits(
+                controller, residual_record
+            )
+            components = 5 * ((limits > 0) & (start > threshold_per_cycle))
+            residuals.append(np.where(components, threshold_per_cycle, start))
+            counts = {"iter_done": components, "n_point_components": components}
+            if asp:
+                counts = {
+                    "iter_done": components + (limits > 0),
+                    "n_point_components": 0,
+                    "n_scale_components": components,
+                }
+            record = self._record(
+                residuals[-1],
+                start_peakres=start,
+                threshold_per_cycle=threshold_per_cycle,
+                **counts,
+            )
+            update_counts(controller, record)
+            record_model_update(controller, record)
+
+    def test_threshold_per_cycle_of_every_plane(self):
+        """max(level, fraction * highest level, threshold), to the bit, for 2
+        times, 3 channels and 4 polarizations. One plane has an empty clean
+        mask; two have a peak that is not finite and raise no other plane."""
+        rng = np.random.default_rng(1)
+        shape = (2, 3, 4)
+        peaks = 10 ** rng.uniform(-4, 0, shape) * rng.choice([-1, 1], shape)
+        sidelobes = rng.uniform(0.01, 0.9, shape)
+        peaks[0, 1, 0], peaks[1, 2, 3], peaks[1, 0, 1] = 0.0, np.nan, np.inf
+        threshold = [2e-2, 1e-3, 0.0, 1e-5]
+        level = np.clip(sidelobes * 1.5, 0.05, 0.8) * np.abs(peaks)
+        finite = np.where(np.isfinite(level), level, 0.0)
+        highest = finite.max(axis=-1, keepdims=True)
+        rd = self._record(peaks, max_psf_sidelobe=sidelobes)
+        for fraction in (0, 0.1, 1):
+            controller = make_cycle_control_state(
+                threshold=threshold,
+                psf_sidelobe_factor=1.5,
+                polarization_threshold_fraction=fraction,
+            )
+            expected = np.maximum(np.maximum(level, threshold), fraction * highest)
+            # every term is the largest somewhere (the raise only above 0)
+            self.assertTrue((expected == level).any() and (expected == threshold).any())
+            self.assertEqual((expected == fraction * highest).any(), fraction > 0)
+            np.testing.assert_array_equal(
+                get_per_cycle_limits(controller, rd)[1], expected
+            )
+            # the limits of a selected plane look at the other polarizations too
+            selected = calculate_per_cycle_limits(controller, rd, time=1, pol=2, chan=0)
+            self.assertEqual(selected[1], expected[1, 0, 2])
+
+    def test_a_waiting_plane_is_cleaned_later(self):
+        """Stokes Q (4 mJy) waits for the four model updates that bring I to its
+        threshold and is then cleaned to its own. Counted as model updates
+        without progress, they would end the cycles before that."""
+        expected = [
+            [1.0, 4e-3],
+            [0.3, 4e-3],
+            [0.09, 4e-3],
+            [0.027, 4e-3],
+            [1e-2, 4e-3],
+            [1e-2, 3.5e-3],
+        ]
+        for asp in (False, True):
+            # the order of the planes plays no part: I first, then I last
+            order = slice(None, None, -1 if asp else 1)
+            with self.subTest(asp=asp):
+                controller, residuals = self._image(
+                    [[[1.0, 4e-3][order]]],
+                    asp=asp,
+                    threshold=[1e-2, 3.5e-3][order],
+                    polarization_threshold_fraction=1,
+                )
+                np.testing.assert_allclose(
+                    residuals[:, 0, 0, order], expected, rtol=1e-12
+                )
+                np.testing.assert_array_equal(
+                    controller["stop_code_imaging"], [[[IMAGING_THRESHOLD] * 2]]
+                )
+
+    def test_every_time_and_channel_has_its_own_level(self):
+        """A plane waits only for the polarization planes of its own time and
+        channel. The one with the empty clean mask holds up no other."""
+        peaks = [[[1.0, 0.01], [0.0, 0.01]], [[0.002, 0.5], [1.0, 0.5]]]
+        # the model update that is the first to clean each plane: the highest
+        # level of a channel falls by the PSF fraction in every model update,
+        # for the first channel 0.3, 0.09, 0.027 and 0.0081 Jy
+        for fraction, expected in (
+            (0, [[[1, 1], [0, 1]], [[1, 1], [1, 1]]]),
+            (0.1, [[[1, 2], [0, 1]], [[3, 1], [1, 1]]]),
+            (1, [[[1, 4], [0, 1]], [[5, 1], [1, 1]]]),
+        ):
+            for asp in (False, True):
+                with self.subTest(fraction=fraction, asp=asp):
+                    controller, residuals = self._image(
+                        peaks,
+                        asp=asp,
+                        threshold=1e-3,
+                        polarization_threshold_fraction=fraction,
+                    )
+                    first = np.argmax(residuals < residuals[0], axis=0)
+                    np.testing.assert_array_equal(first, expected)
+                    codes = np.full((2, 2, 2), IMAGING_THRESHOLD)
+                    codes[0, 1, 0] = IMAGING_ZERO_MASK
+                    np.testing.assert_array_equal(
+                        controller["stop_code_imaging"], codes
+                    )
+
+    def test_the_cycles_end_when_no_plane_is_cleaned(self):
+        """Stokes Q lies below the level it shares with I, which has reached its
+        threshold. The stop test that finds this ends Q: the I of the second
+        channel needs six model updates, and no seventh follows."""
+        for asp in (False, True):
+            with self.subTest(asp=asp):
+                controller, residuals = self._image(
+                    [[[0.5, 0.01], [100.0, 0.01]]],
+                    asp=asp,
+                    threshold=[0.2, 1e-4],
+                    polarization_threshold_fraction=1,
+                )
+                np.testing.assert_array_equal(residuals[-1], [[[0.2, 0.01]] * 2])
+                np.testing.assert_array_equal(
+                    controller["stop_code_imaging"],
+                    [[[IMAGING_THRESHOLD, IMAGING_NO_PROGRESS]] * 2],
+                )
+                self.assertEqual(controller["cycles_done"], 6)
+
+    def test_planes_at_rest_end_before_a_model_update(self):
+        """A stop test ends the planes that are left in a time and channel when
+        none of them has a peak above its ``threshold_per_cycle``. A peak that is
+        not a number, and every plane with a fraction of 0, is left to the count
+        of the model updates."""
+        for fraction, peaks, iterations_i, codes in (
+            (0.1, (0.0, 0.0), 10, [IMAGING_NO_PROGRESS, IMAGING_NO_PROGRESS]),
+            (0.1, (0.0, np.nan), 10, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
+            (0, (0.0, 0.0), 10, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
+            # I has no iterations left, and 0.1 of its level is 0.03 Jy
+            (0.1, (1.0, 0.029), 0, [IMAGING_MAX_ITER, IMAGING_NO_PROGRESS]),
+            (0.1, (1.0, 0.031), 0, [IMAGING_MAX_ITER, IMAGING_CONTINUE]),
+        ):
+            # only the selected planes get a stop code
+            for pol, expected in ((None, codes), (0, [codes[0], IMAGING_CONTINUE])):
+                with self.subTest(fraction=fraction, peaks=peaks, pol=pol):
+                    controller = make_cycle_control_state(
+                        max_iter=10,
+                        psf_sidelobe_factor=1.0,
+                        polarization_threshold_fraction=fraction,
+                    )
+                    ensure_planes(controller, 1, 2, 2)
+                    controller["max_iter_remaining"][0, 0, 0] = iterations_i
+                    # the second channel has emission and goes on
+                    residual_record = self._record(
+                        np.array([[peaks, (1.0, 1.0)]]), masksum=100
+                    )
+                    check_convergence(controller, residual_record, pol=pol)
+                    self.assertEqual(
+                        controller["stop_code_imaging"][0].tolist(),
+                        [expected, [IMAGING_CONTINUE] * 2],
+                    )
+
+    def test_model_updates_without_progress(self):
+        """Three model updates with 5 iterations in Stokes I and 1 in Q. Q gets no
+        component and has a ``threshold_per_cycle`` of 0.1 Jy, I gets components
+        in the second one only. Then a residual update lifts Q to 0.2 Jy: it is
+        cleaned again if it waited in the second model update."""
+        for fraction, threshold_q, peak_q, components_i, codes in (
+            # 0: every iteration is progress
+            (0, 0, 0.09, 0, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
+            (0.1, 0, 0.09, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
+            # nothing was subtracted from I either
+            (0.1, 0, 0.09, 0, [IMAGING_NO_PROGRESS, IMAGING_NO_PROGRESS]),
+            # above threshold_per_cycle, and without emission: Q does not wait
+            (0.1, 0, 0.11, 5, [IMAGING_CONTINUE, IMAGING_NO_PROGRESS]),
+            (0.1, 0, 0.0, 5, [IMAGING_CONTINUE, IMAGING_NO_PROGRESS]),
+            # at its threshold of 0.1 Jy, within the tolerance of 0.02 and above it
+            (0.1, 0.1, 0.099, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
+            (0.1, 0.1, 0.101, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
+            (0.1, 0.1, 0.103, 5, [IMAGING_CONTINUE, IMAGING_NO_PROGRESS]),
+        ):
+            with self.subTest(fraction=fraction, peak_q=peak_q, codes=codes):
+                controller = make_cycle_control_state(
+                    max_iter=1000,
+                    threshold=[0, threshold_q],
+                    psf_sidelobe_factor=1.0,
+                    polarization_threshold_fraction=fraction,
+                )
+                # both planes of the second channel are cleaned every time
+                peaks = np.array([[[1.0, peak_q], [1.0, 1.0]]])
+                for components in (0, components_i, 0):
+                    record = self._record(
+                        peaks,
+                        start_peakres=peaks,
+                        threshold_per_cycle=np.array([0.3, 0.1]),
+                        iter_done=np.array([5, 1]),
+                        n_point_components=np.array([[components, 0], [5, 1]]),
+                    )
+                    record_model_update(controller, record)
+                check_convergence(
+                    controller, self._record(np.array([[[1.0, 0.2]] * 2]))
+                )
+                self.assertEqual(
+                    controller["stop_code_imaging"][0].tolist(),
+                    [codes, [IMAGING_CONTINUE] * 2],
+                )
+
+    def test_the_entropy_of_a_waiting_plane_is_not_followed(self):
+        """In single precision the residual of a waiting plane changes by
+        rounding, and its entropy with it. A fall of the entropy stops Stokes Q
+        only after a model update has cleaned it."""
+        noise = np.random.default_rng(1).normal(0, 1e-4, (64, 64)).astype(np.float32)
+        flattened = noise.copy()
+        flattened[16:48, 16:48] = 0
+        # Per imaging cycle: the peak of I (Jy), the residual of Q and whether the
+        # model update cleans Q. While Q waits, the peak of I rounds its residual.
+        cycles = [
+            (peak, (noise + np.float32(peak)) - np.float32(peak), False)
+            for peak in (1.0, 0.7, 0.4, 0.2)
+        ] + [(0.01, noise, True), (0.01, flattened, True)]
+        controller = make_cycle_control_state(
+            max_iter=1000,
+            psf_sidelobe_factor=1.0,
+            entropy_stop=True,
+            polarization_threshold_fraction=0.1,
+        )
+        entropies, codes = [], []
+        for peak_i, residual_q, cleans_q in cycles:
+            image = xr.Dataset(
+                {
+                    "SKY_RESIDUAL": (
+                        ("time", "frequency", "polarization", "l", "m"),
+                        residual_q[None, None, None],
+                    )
+                },
+                attrs={"data_groups": {"residual": {"sky": "SKY_RESIDUAL"}}},
+            )
+            entropies.append(image_residual_entropy(image, "residual")[0].item())
+            peaks = np.array([[[peak_i, np.abs(residual_q).max()]]])
+            residual_record = self._record(
+                peaks, entropy=np.array([[[np.nan, entropies[-1]]]])
+            )
+            check_convergence(controller, residual_record)
+            codes.append(controller["stop_code_imaging"][0, 0, 1])
+            _, threshold_per_cycle = get_per_cycle_limits(controller, residual_record)
+            components = np.array([[[5, 5 * cleans_q]]])
+            record = self._record(
+                peaks,
+                start_peakres=peaks,
+                threshold_per_cycle=threshold_per_cycle,
+                iter_done=components,
+                n_point_components=components,
+            )
+            record_model_update(controller, record)
+        self.assertLess(np.diff(entropies[:4]).min(), 0)
+        self.assertEqual(codes, [IMAGING_CONTINUE] * 5 + [IMAGING_ENTROPY])
+
+    def test_the_automatic_limit_leaves_room_for_the_wait(self):
+        """With ``max_cycles="auto"`` no plane is left above its threshold and
+        the shared level. A plane that waited needs at most one model update
+        more than the largest prediction of the planes."""
+        extra = set()
+        for fraction in (0.1, 1):
+            for threshold in ([1e-3, 1e-3], [1e-2, 1e-4], [1e-4, 1e-2]):
+                for peak_q in np.geomspace(1e-4, 1, 9):
+                    controller, residuals = self._image(
+                        [[[1.0, peak_q]]],
+                        max_cycles="auto",
+                        threshold=threshold,
+                        polarization_threshold_fraction=fraction,
+                    )
+                    last = residuals[-1, 0, 0]
+                    rest = np.maximum(threshold, fraction * 0.3 * last.max())
+                    self.assertTrue((last <= rest * (1 + THRESHOLD_TOLERANCE)).all())
+                    cleaned = (np.diff(residuals, axis=0) != 0).any(axis=-1).sum()
+                    extra.add(
+                        cleaned
+                        - max(
+                            predicted_imaging_cycles(peak, level, 0.3)
+                            for peak, level in zip(
+                                (1.0, peak_q), threshold, strict=True
+                            )
+                        )
+                    )
+        self.assertEqual(max(extra), 1)
+
+    def test_state_and_default(self):
+        name = "polarization_threshold_fraction"
+        params = {
+            "max_iter": 100,
+            "max_cycles": 3,
+            "threshold": 0.01,
+            "gain": 0.1,
+            "psf_sidelobe_factor": 1.0,
+            "min_psf_fraction": 0.05,
+            "max_psf_fraction": 0.8,
+            "max_iter_per_cycle": -1,
+        }
+        self.assertEqual(POLARIZATION_THRESHOLD_FRACTION, 0)
+        for controller, expected in (
+            (make_cycle_control_state(), 0.0),
+            (make_cycle_control_state_from_params(params), 0.0),
+            (make_cycle_control_state_from_params({**params, name: 1}), 1.0),
+            (make_cycle_control_state(**{name: np.float32(0.25)}), 0.25),
+        ):
+            self.assertEqual(get_state(controller)[name], expected)
+            self.assertIs(type(controller[name]), float)
+
+    def test_invalid_values_are_refused(self):
+        name = "polarization_threshold_fraction"
+        for value in (-0.01, 1.01, np.nan, np.inf, True, "0.1", None, [0.1]):
+            message = f"{name} must be a finite number in [0, 1]; received {value!r}."
+            with self.assertRaisesRegex(ValueError, re.escape(message)):
+                make_cycle_control_state(**{name: value})
 
 
 def test_plot_convergence_history_of_two_cycles():

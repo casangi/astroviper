@@ -41,11 +41,13 @@ def image_cube_single_field(
     frame.
 
     Operates on the full ``(time, frequency, polarization, l, m)`` cube it is
-    given: every plane is controlled independently and the loop runs until all
-    planes have stopped. The imaging node task calls this function once per
-    frequency channel so that each channel runs its own imaging cycle loop (a
-    converged channel then does no further residual updates); nothing here
-    assumes a single channel, and multi-channel cubes are imaged in one call.
+    given: every plane is controlled independently, unless
+    ``polarization_threshold_fraction`` couples the polarization planes, and the
+    loop runs until all planes have stopped. The imaging node task calls this
+    function once per frequency channel so that each channel runs its own imaging
+    cycle loop (a converged channel then does no further residual updates);
+    nothing here assumes a single channel, and multi-channel cubes are imaged in
+    one call.
 
     Parameters
     ----------
@@ -85,8 +87,9 @@ def image_cube_single_field(
         visibilities, grid and inverse FFT them into the residual image)
         followed by one **model update** (deconvolve the residual image into
         the sky model). Every limit and threshold is applied independently to
-        each image plane: a plane stops when it meets its own criterion. Cube
-        imaging runs the cycle loop separately for every frequency channel
+        each image plane, unless ``polarization_threshold_fraction`` couples
+        the polarization planes: a plane stops when it meets its own criterion.
+        Cube imaging runs the cycle loop separately for every frequency channel
         (one channel per node task); continuum imaging has one controller for
         the Taylor stack after reduction across frequency partitions. **Cycle
         control** is the stop test between the residual update and the model
@@ -159,6 +162,21 @@ def image_cube_single_field(
           is at most ``threshold * (1 + threshold_tolerance)``; the model update
           of a plane that goes on still cleans down to ``threshold_per_cycle``,
           floored at the threshold itself. Default 0.02 (``THRESHOLD_TOLERANCE`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          No CASA equivalent.
+        - ``polarization_threshold_fraction`` : Lower limit of the
+          ``threshold_per_cycle`` of a plane, as a fraction of the highest
+          ``psf_fraction * peak_residual`` (below) of the polarization planes of
+          its time and channel, a finite number in ``[0, 1]``. With ``0`` every
+          plane has its own level, with ``1`` they all share the highest one. A
+          wide field needs a value above 0, for example 0.1: a model update leaves
+          a part of a bright source of Stokes I there, and the polarized response
+          of the beam puts some of it into Q, U and V, which get false emission if
+          they are cleaned below this pattern. A plane whose peak is not above the
+          raised value waits until the brighter plane is cleaned further. If that
+          plane is finished first, the waiting plane ends above its ``threshold``,
+          with the no progress stop code (4). Default 0
+          (``POLARIZATION_THRESHOLD_FRACTION`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
           No CASA equivalent.
         - ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold
@@ -307,14 +325,20 @@ def image_cube_single_field(
 
         A plane whose model updates do no iteration any more (two in a row)
         is stopped with the no progress stop code at the next stop test, so
-        an all-zero plane cannot keep its channel cycling.
+        an all-zero plane cannot keep its channel cycling. With a
+        ``polarization_threshold_fraction`` above 0, model updates that subtract
+        nothing from a plane count instead, but not while it waits for a
+        brighter polarization plane. The polarization planes of a time and
+        channel that still go on are all stopped at once, before another model
+        update, when none of them has a peak above its ``threshold_per_cycle``.
 
         Derived per plane before each model update (not set by the caller):
         ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,
         min_psf_fraction, max_psf_fraction)`` is the fraction of the current
         peak residual down to which one model update cleans, and
-        ``threshold_per_cycle = max(psf_fraction * peak_residual, threshold)``
-        is the stopping threshold of that model update, where
+        ``threshold_per_cycle = max(psf_fraction * peak_residual, threshold)``,
+        raised where ``polarization_threshold_fraction`` asks for more, is the
+        stopping threshold of that model update, where
         ``peak_residual`` is the plane's peak residual inside the clean mask
         after the residual update of the same cycle (the peak of the stop
         test), and
