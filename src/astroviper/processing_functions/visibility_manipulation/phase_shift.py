@@ -41,8 +41,15 @@ def phase_shift_visibilities(
         Right ascension and declination of the new phase centre, in radians and
         in the frame of ``FIELD_PHASE_CENTER_DIRECTION``.
     common_tangent_reprojection : bool, default False
-        Leave the ``w`` term out of the phase, so that the fields of a mosaic are
-        projected onto the tangent plane at ``new_phase_center``.
+        Project the field onto the tangent plane at ``new_phase_center``, for a
+        mosaic that is gridded without a ``w`` term. With ``(l, m, n)`` the
+        direction cosines of the old phase centre at the new one, the uvw
+        coordinates become ``(u - w l / n, v - w m / n, w / n)``. The phase of a
+        source at the angle ``theta`` from the old phase centre is then
+        ``2 pi (u l + v m + w (cos(theta) - 1)) frequency / c``, with its own
+        ``(l, m)`` at the new phase centre. So a gridder that ignores ``w`` puts
+        the old phase centre at its exact place. A gridder with the term
+        ``w (n - 1)`` needs the data of ``common_tangent_reprojection=False``.
     ms_data_group_in_name : str, default "base"
         Data group of the visibilities and uvw coordinates that are shifted.
     ms_data_group_out_name : str, default "phase_shifted"
@@ -84,8 +91,14 @@ def phase_shift_visibilities(
 
     uvw = ms_xdt[data_group_in["uvw"]]
     shifted_uvw = uvw.values @ uvw_rotation
-    n_terms = 2 if common_tangent_reprojection else 3
-    path = shifted_uvw[..., :n_terms] @ direction[:n_terms]
+    if common_tangent_reprojection:
+        # direction is (-l, -m, 1 - n) of the old phase centre at the new one
+        n = 1.0 - direction[2]
+        shifted_uvw[..., :2] += shifted_uvw[..., 2:] * direction[:2] / n
+        shifted_uvw[..., 2] /= n
+        path = shifted_uvw[..., :2] @ direction[:2]
+    else:
+        path = shifted_uvw @ direction
     phase_per_metre = -2j * np.pi * ms_xdt.frequency.values / speed_of_light
     phasor = np.exp(path[..., np.newaxis] * phase_per_metre)
 
@@ -106,5 +119,10 @@ def phase_shift_visibilities(
         ms_xdt,
         data_group_out_name=ms_data_group_out_name,
         data_group_out=data_group_out,
-        description="Visibilities shifted to a new phase centre.",
+        description=(
+            "Visibilities projected onto the tangent plane at a new phase centre, "
+            "for a gridder without a w term."
+            if common_tangent_reprojection
+            else "Visibilities shifted to a new phase centre."
+        ),
     )

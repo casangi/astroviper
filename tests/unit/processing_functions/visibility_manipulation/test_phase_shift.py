@@ -92,23 +92,40 @@ def test_the_shifted_measurement_set_is_that_of_the_new_phase_center(dtype):
     )
 
 
-def test_the_common_tangent_plane_leaves_out_the_w_term():
-    source = NEW_CENTER[np.newaxis]
-    full, tangent = (_measurement_set(OLD_CENTER, sources=source) for _ in range(2))
-    phase_shift_visibilities(full, NEW_CENTER)
-    phase_shift_visibilities(tangent, NEW_CENTER, common_tangent_reprojection=True)
-    np.testing.assert_allclose(
-        full.VISIBILITY_PHASE_SHIFTED.sel(polarization="RR"), 1.0, atol=2e-5
+def _direction_and_axes(ra_dec):
+    """Unit vector of a direction, and the unit vectors to the east and to the north"""
+    ra, dec = ra_dec
+    return np.array(
+        [
+            [np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)],
+            [-np.sin(ra), np.cos(ra), 0.0],
+            [-np.sin(dec) * np.cos(ra), -np.sin(dec) * np.sin(ra), np.cos(dec)],
+        ]
     )
-    w = tangent.UVW_PHASE_SHIFTED.values[..., 2]
-    l, m = 4e-3 * np.cos(0.4), -3e-3
-    phase = np.angle(tangent.VISIBILITY_PHASE_SHIFTED.values[..., 0, 0])
+
+
+# at the old phase centre, east of it, south of it, and far away
+@pytest.mark.parametrize("offset", [(0, 0), (6e-4, 0), (0, -9e-4), (-2e-2, 3e-2)])
+def test_the_common_tangent_plane_leaves_out_only_the_w_term_of_the_field(offset):
+    source = OLD_CENTER + offset
+    ms_xdt = _measurement_set(OLD_CENTER, sources=source[np.newaxis])
+    phase_shift_visibilities(ms_xdt, NEW_CENTER, common_tangent_reprojection=True)
+    direction = _direction_and_axes(source)[0]
+    _, east, north = _direction_and_axes(NEW_CENTER)
+    cos_theta = direction @ _direction_and_axes(OLD_CENTER)[0]
+    path = ms_xdt.UVW_PHASE_SHIFTED.values @ [
+        direction @ east,
+        direction @ north,
+        cos_theta - 1,
+    ]
+    turns = path[..., np.newaxis] * ms_xdt.frequency.values / 299792458.0
     np.testing.assert_allclose(
-        np.abs(phase),
-        np.abs(np.pi * w * (l**2 + m**2) * 1.0e9 / 299792458.0),
-        rtol=2e-2,
-        atol=1e-6,
+        ms_xdt.VISIBILITY_PHASE_SHIFTED.sel(polarization="RR"),
+        np.exp(2j * np.pi * turns),
+        atol=1e-7,
     )
+    group = ms_xdt.attrs["data_groups"]["phase_shifted"]
+    assert "without a w term" in group["description"]
 
 
 def test_more_than_one_field_is_refused():

@@ -202,7 +202,9 @@ def calculate_uvw_rotation(
     -------
     uvw_rotation_matrix : np.ndarray, [3, 3]
     lmn_rot : np.ndarray, [3]
-        ``(l, m, 1 - n)`` of the source in the rotated frame.
+        The direction of the source minus that of the phase centre, along the
+        axes of ``u``, ``v`` and ``w`` at the source: ``(-l, -m, 1 - n)`` with
+        ``(l, m, n)`` the direction cosines of the phase centre at the source.
     """
     ra_dec_center = np.asarray(ra_dec_center, dtype=np.float64)
     ra_dec = np.asarray(ra_dec, dtype=np.float64)
