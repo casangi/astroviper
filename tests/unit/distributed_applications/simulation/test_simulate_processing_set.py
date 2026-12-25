@@ -1092,6 +1092,40 @@ def _report_text(path):
         return file.read()
 
 
+@pytest.mark.parametrize("frame", ["icrs", "fk5"])
+def test_report_component_plot_grid_uses_observation_frame(
+    tmp_path, monkeypatch, frame
+):
+    import xradio.image
+
+    from astroviper.distributed_applications.reports.report import Report
+    from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
+        _add_sky_components,
+    )
+
+    make_image = xradio.image.make_empty_sky_image
+    grid_frames = []
+
+    def capture_grid(*args, **kwargs):
+        image = make_image(*args, **kwargs)
+        reference = image.attrs["coordinate_system_info"]["reference_direction"]
+        grid_frames.append(reference["attrs"]["frame"])
+        return image
+
+    monkeypatch.setattr(xradio.image, "make_empty_sky_image", capture_grid)
+    observation = {
+        "direction_frame": frame,
+        "phase_direction": PC[0],
+        "frequency": np.array([3e9]),
+        "polarization": ["RR", "LL"],
+    }
+    grid = ([16, 16], [-1e-5, 1e-5], PC[0])
+    components = [{"kind": "point", "flux": 1.0, "ra_dec": PC[0]}]
+    with Report("Sky components", "html", tmp_path / "components.html") as report:
+        _add_sky_components(report, observation, grid, ["I"], components, None, 0)
+    assert grid_frames == [frame]
+
+
 def test_html_report_of_a_monitored_single_task_run(tmp_path):
     """One map task (no reduce node): the timing frame is still a frame, with
     the monitor's series and the identity of the task; the HTML report has
