@@ -949,6 +949,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         ":func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`\n"
         "for a bare table of CASA's prolate spheroidal kernel of support 7."
     ),
+    "Gridder.grid.gcf_xds": (
+        "The gridding convolution functions, from :meth:`make_gcf_xds`; for a\n"
+        "gridder with :attr:`applies_beam` those of\n"
+        ":func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`."
+    ),
     "round_beam": (
         "``(radius, power_beam)`` from\n"
         ":func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,\n"

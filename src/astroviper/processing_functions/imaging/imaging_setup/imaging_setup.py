@@ -1105,6 +1105,8 @@ def imaging_setup_single_field(
             image_data_group_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
             gridder=gridder,
+            gridding_kernel_params=gridding_kernel_params,
+            fft_padding=image_params.get("fft_padding"),
             kernels=kernels,
         )
         T_wide_field_products = time.time() - start

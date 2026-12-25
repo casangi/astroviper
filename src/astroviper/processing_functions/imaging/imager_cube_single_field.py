@@ -139,7 +139,8 @@ class ImagerCubeSingleField(ImagerCube):
         :func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`
         makes the model visibilities, and
         :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`
-        follows the transform back to Stokes.
+        follows the transform back to Stokes; a ``gcf_xds`` there takes the place
+        of the gridding kernel.
         """
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
@@ -187,7 +188,12 @@ class ImagerCubeSingleField(ImagerCube):
 
         start = time.time()
         fft_padding = image_params.get("fft_padding")
-        gcf_xds = GRIDDERS[gridder].make_gcf_xds(gridding_kernel_params, fft_padding)
+        # The tables of a gridder with a beam depend on the data: the setup made them.
+        gcf_xds = (setup_products or {}).get("gcf_xds")
+        if gcf_xds is None:
+            gcf_xds = GRIDDERS[gridder].make_gcf_xds(
+                gridding_kernel_params, fft_padding
+            )
         T_gcf = time.time() - start
 
         # The degrid and residual visibility times stay zero on the first (dirty

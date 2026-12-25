@@ -76,12 +76,13 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Implemented gridder ---
     # The single-field nodes implement the gridders of the registry; no fallback.
+    # One that applies a beam makes it from the beams of the antennas.
     if "gridder" in config:
         from astroviper.processing_functions.imaging.config_check.gridding import (
-            check_gridder,
+            check_beam_of_gridder,
         )
 
-        check_gridder(config["gridder"])
+        check_beam_of_gridder(config)
 
     # --- MVC model-update approximation ---
     # Each approximation needs its own static products; reject unknown names

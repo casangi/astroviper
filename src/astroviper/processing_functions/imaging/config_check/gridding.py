@@ -35,6 +35,38 @@ def check_gridder(gridder):
     return GRIDDERS[gridder]
 
 
+def check_beam_of_gridder(config):
+    """Require what a gridder that applies a beam (``applies_beam``) makes its beam from.
+
+    Parameters
+    ----------
+    config : mapping
+        The parameters of a function with a ``gridder``. A function that makes images
+        from the data needs ``beam_models``; so one without this parameter, as for a
+        continuum image or for the PSF alone, cannot take such a gridder. A residual
+        update needs ``setup_products`` that were made for the same kind of gridder.
+
+    Raises
+    ------
+    ValueError
+        If they are missing, or for an unknown gridder.
+    """
+    gridder = config["gridder"]
+    applies_beam = check_gridder(gridder).applies_beam
+    has_tables = "gcf_xds" in (config.get("setup_products") or {})
+    if applies_beam and not has_tables and config.get("beam_models") is None:
+        raise ValueError(
+            f"gridder={gridder!r} applies a beam to the data and needs beam_models. A "
+            "function without this parameter cannot use it; a residual update needs the "
+            "setup_products that were made with beam_models."
+        )
+    if has_tables and not applies_beam:
+        raise ValueError(
+            f"gridder={gridder!r} applies no beam, but setup_products has the gcf_xds of "
+            "a gridder that does: its weight matrix has another beam."
+        )
+
+
 def check_gridding_kernel_parameters(params):
     """Check the recipe schema without constructing a numerical kernel.
 

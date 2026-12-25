@@ -26,6 +26,8 @@ class GridderPointingImages(GridderDirectFourierTransform):
 
     name = "pointing_images"
     gcf_terms = ("round_beam",)
+    applies_beam = True
+    n_power = 0
 
     @staticmethod
     def grid(

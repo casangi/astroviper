@@ -73,6 +73,11 @@ reserve it for future field selection. Input must already be single-field.
 `mpi_cluster_setup` is retained on all drivers and ignored outside the cube MPI
 backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
 
+A gridder that applies a beam to the data (`applies_beam`) needs `beam_models`.
+Functions without this parameter (the continuum, the PSF alone) refuse it.
+`residual_update` takes the products of the setup in their place, and only those
+that were made for such a gridder; the other gridders refuse them.
+
 Cube and continuum restoration use the same `restoration_output` selector:
 
 | Selector | Cube product | Continuum product |

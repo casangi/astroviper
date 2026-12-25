@@ -25,14 +25,16 @@ class Gridder(metaclass=Interface):
     name : str or None
         Registry key of the gridder.
     normalization : str or None
-        What the image is divided by: ``"sum_of_weights"`` (the
-        normalization array that :meth:`grid` accumulates) or
-        ``"weight_image"`` (a weight image).
+        What the image is divided by: ``"sum_of_weights"``, the
+        normalization array that :meth:`grid` accumulates.
     gcf_terms : tuple of str
         The terms of ``gcf_xds`` the gridder applies.
     applies_w_term : bool
         Whether the transforms hold the w term of the measurement equation,
         ``exp(+-2 pi i w (n - 1))``.
+    applies_beam : bool
+        Whether :meth:`grid` multiplies the image of each visibility by a beam at
+        the mean pointing of its two antennas (see the Notes).
     n_power : int
         Power of ``n = sqrt(1 - l**2 - m**2)`` in the image of a source: a source
         of flux density ``S`` has the value ``n**n_power S``.
@@ -61,12 +63,22 @@ class Gridder(metaclass=Interface):
     belongs to the gridder: :meth:`resolve_gridding_kernel_params` and
     :meth:`make_gcf_xds` return ``None`` for a gridder without one. The
     methods that change ``img_xds`` or ``ms_xds`` in place return ``None``.
+
+    A gridder with :attr:`applies_beam` needs ``beam_models``. The setup
+    (:func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`)
+    makes what :meth:`grid` reads beside the data: ``gcf_xds`` with
+    ``ROUND_BEAM``, and the sub-dataset ``tangent_plane_geometry_xds`` of each
+    Measurement Set. The gridder turns the data into the axes of the tangent
+    plane, so all correlations of a sample have one weight, and a sample without
+    a weight in one of them is left out. Its normalization is the sum of the
+    weights without the beam: the weight matrix of the image holds the beam.
     """
 
     name = None
     normalization = None
     gcf_terms = ()
     applies_w_term = False
+    applies_beam = False
     n_power = 0
     grid_roles = MappingProxyType({})
     grid_uv_sampling_roles = MappingProxyType({})
@@ -113,7 +125,8 @@ class Gridder(metaclass=Interface):
         xarray.Dataset or None
             The ``gcf_xds`` of the other methods, with the terms
             :attr:`gcf_terms`; ``None`` for a gridder without a gridding
-            kernel.
+            kernel. For a gridder with :attr:`applies_beam` only what does not
+            depend on the data: the setup adds the beam.
 
         Raises
         ------
@@ -193,16 +206,16 @@ class Gridder(metaclass=Interface):
         ms_xds : xarray.Dataset
             Measurement set; the ``correlated_data`` and ``uvw`` roles of
             ``ms_data_group_in_name`` and the ``frequency`` coordinate are
-            read.
+            read. For a gridder with :attr:`applies_beam` it is the node of the
+            tree (``xarray.DataTree``), with ``antenna_xds`` and
+            ``tangent_plane_geometry_xds``.
         img_xds : xarray.Dataset
             Image dataset; its ``l`` and ``m`` coordinates give the image
             size and the cell size.
         gcf_xds : xarray.Dataset
-            The ``gcf_xds`` of the gridding kernel, from
-            :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
-            or from
-            :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
-            for a bare table of CASA's prolate spheroidal kernel of support 7.
+            The gridding convolution functions, from :meth:`make_gcf_xds`; for a
+            gridder with :attr:`applies_beam` those of
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
         weights : numpy.ndarray
             float64, C-contiguous, shaped like the visibilities
             ``(time, baseline, frequency, polarization)``.

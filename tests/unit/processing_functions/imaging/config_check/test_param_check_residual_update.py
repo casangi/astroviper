@@ -13,6 +13,11 @@ from astroviper.processing_functions.imaging.config_check import (
     check_residual_update,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
+    GridderPointingImages,
+)
+
+WITHOUT_A_BEAM = [name for name, cls in GRIDDERS.items() if not cls.applies_beam]
 
 
 @pytest.mark.parametrize("mode", [CONTINUUM_SINGLE_FIELD, CUBE_SINGLE_FIELD])
@@ -31,7 +36,7 @@ def test_shared_residual_options_fail_before_gridding(mode, options, message):
 
 
 @pytest.mark.parametrize("mode", [CONTINUUM_SINGLE_FIELD, CUBE_SINGLE_FIELD])
-@pytest.mark.parametrize("gridder", list(GRIDDERS))
+@pytest.mark.parametrize("gridder", WITHOUT_A_BEAM)
 def test_every_registry_name_is_a_gridder(mode, gridder):
     check_residual_update({"gridder": gridder}, mode=mode)
 
@@ -52,12 +57,36 @@ def test_a_gridder_that_is_not_a_registry_name_is_refused(mode, gridder):
 
 @pytest.mark.parametrize("check", [check_residual_update, check_driver_workflow])
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
-@pytest.mark.parametrize("gridder", list(GRIDDERS))
+@pytest.mark.parametrize("gridder", WITHOUT_A_BEAM)
 def test_every_continuum_mode_takes_every_gridder(check, continuum_mode, gridder):
     check(
         {"gridder": gridder, "continuum_mode": continuum_mode},
         mode=CONTINUUM_SINGLE_FIELD,
     )
+
+
+def test_a_gridder_with_a_beam_needs_the_beams_of_the_antennas(monkeypatch):
+    """The parameters of a continuum image and of a PSF have no ``beam_models``. A
+    residual update takes the products that the setup made for such a gridder, and only
+    these."""
+    monkeypatch.setitem(GRIDDERS, "with_beam", GridderPointingImages)
+    for mode in (CONTINUUM_SINGLE_FIELD, CUBE_SINGLE_FIELD):
+        for given in (
+            {},
+            {"beam_models": None, "setup_products": None},
+            {"setup_products": {"antenna_responses": {}, "normalization_xds": None}},
+        ):
+            with pytest.raises(ValueError, match="'with_beam' .* needs beam_models"):
+                check_residual_update({"gridder": "with_beam", **given}, mode=mode)
+
+    products = {"antenna_responses": {}, "normalization_xds": None, "gcf_xds": None}
+    for given in ({"beam_models": ["a.zarr"]}, {"setup_products": products}):
+        check_residual_update({"gridder": "with_beam", **given}, mode=CUBE_SINGLE_FIELD)
+    for name in WITHOUT_A_BEAM:
+        with pytest.raises(ValueError, match=f"'{name}' applies no beam, but setup_"):
+            check_residual_update(
+                {"gridder": name, "setup_products": products}, mode=CUBE_SINGLE_FIELD
+            )
 
 
 def test_missing_optional_fft_backend_fails_early(monkeypatch):

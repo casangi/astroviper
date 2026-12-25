@@ -10,14 +10,24 @@ import pytest
 import toolviper.utils.logger as logger
 import xarray as xr
 
+from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imaging_conclude import (
     polarization_to_north,
 )
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.residual_update import predict_sky_model
 from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
+    GridderPointingImages,
+)
 
 CENTERS = {"circular": field.CENTER, "linear": (1.0, 1.4)}  # near the pole
+
+
+@pytest.fixture(autouse=True)
+def gridder_with_a_beam(monkeypatch):
+    """``pointing_images`` applies a round beam to the data; it exists for tests only."""
+    monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
 
 
 def _below_the_pole(arcmin):
@@ -40,6 +50,7 @@ def _largest(errors):
         ("direct_fourier_transform", False),
         ("w_projection", True),
         ("anti_alias", True),
+        ("pointing_images", False),
     ],
 )
 def test_the_model_and_the_images_are_the_true_sky(
@@ -196,7 +207,8 @@ def test_without_the_beams_of_the_antennas_there_are_false_sources():
     assert "measurement_equation" not in img_xds.attrs
 
 
-def test_measurement_sets_that_differ():
+@pytest.mark.parametrize("gridder", ["w_projection", "pointing_images"])
+def test_measurement_sets_that_differ(gridder):
     """The first set has two channels in each channel of the image. The second one has one,
     fewer antennas, most of them of the other type, and another order of the correlations."""
     measurement_sets = [
@@ -212,7 +224,7 @@ def test_measurement_sets_that_differ():
     img_xds, _, _ = field.image(
         measurement_sets,
         frequency=(2.93e9, 3.07e9),
-        gridder="w_projection",
+        gridder=gridder,
         single_precision_image=True,
     )
     errors = field.errors(img_xds)

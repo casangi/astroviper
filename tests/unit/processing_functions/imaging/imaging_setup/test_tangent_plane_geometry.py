@@ -184,3 +184,35 @@ def test_a_measurement_set_without_its_geometry_or_response_changes_nothing():
         add_tangent_plane_geometry(ps_xdt, image, {"a": mosaics["a"].response})
     for name, ms_xdt in ps_xdt.items():
         xr.testing.assert_identical(ms_xdt, before[name])
+
+
+def test_only_antennas_with_data_need_a_direction_near_the_image():
+    """An antenna is parked on the other side of the sky at one time, without data."""
+    mosaic = make_mosaic("linear", [1.0, 0.7], [[0.01, 0.0]], (0, 1, 1, 0), 2)
+    ms_xdt, response = mosaic.ms_xdt, mosaic.response
+    image = make_image([1.0, 0.7], 6, 8, 1e-3)
+    add_tangent_plane_geometry({"a": ms_xdt}, image, {"a": response}, "corrected")
+    expected = ms_xdt["tangent_plane_geometry_xds"].dataset
+    assert np.isfinite(expected.POINTING_LM).all()
+
+    response["pointing_ra_dec"][1, 2] = [1.0 + np.pi, 0.0]
+    before = ms_xdt.copy(deep=True)
+    message = r"pointing of the antenna ea02 .*'a' at time 1, \[4.14.*90 degrees"
+    for group in ("corrected", None):
+        with pytest.raises(ValueError, match=message):
+            add_tangent_plane_geometry({"a": ms_xdt}, image, {"a": response}, group)
+    xr.testing.assert_identical(ms_xdt, before)
+
+    has_antenna = (ms_xdt.baseline_antenna1_name == "ea02") | (
+        ms_xdt.baseline_antenna2_name == "ea02"
+    )
+    for name, value in (("FLAG", True), ("WEIGHT_IMAGING", 0.0), ("WEIGHT", np.nan)):
+        copy = before.copy(deep=True)
+        copy[name][1, has_antenna.values] = value
+        add_tangent_plane_geometry({"a": copy}, image, {"a": response}, "corrected")
+        found = copy["tangent_plane_geometry_xds"].dataset
+        for variable in ("POINTING_LM", "ANTENNA_AXES", "RECEPTOR_ANGLE"):
+            wanted = expected[variable].copy(deep=True)
+            wanted[1, 2] = np.nan
+            xr.testing.assert_identical(found[variable], wanted)
+        xr.testing.assert_identical(found.CORRECTED_ANGLE, expected.CORRECTED_ANGLE)

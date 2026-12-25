@@ -13,6 +13,10 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     meridian_convergence,
     tangent_plane_uvw,
 )
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    baseline_antennas,
+)
+from astroviper.processing_functions.imaging.weight_statistics import used_sample_mask
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
 )
@@ -94,7 +98,9 @@ def add_tangent_plane_data_group(
         )
 
 
-def add_tangent_plane_geometry(ps_xdt, img_xds, antenna_responses):
+def add_tangent_plane_geometry(
+    ps_xdt, img_xds, antenna_responses, ms_data_group_in_name=None
+):
     """Keep phase centres, pointings and axes of the antennas on the tangent plane.
 
     Parameters
@@ -108,14 +114,19 @@ def add_tangent_plane_geometry(ps_xdt, img_xds, antenna_responses):
     antenna_responses : dict
         ``{name: antenna response}`` from
         :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`.
+    ms_data_group_in_name : str, optional
+        Data group that is imaged. An antenna that has no sample of it in the image
+        (:func:`~astroviper.processing_functions.imaging.weight_statistics.used_sample_mask`)
+        at a time gets no direction there, because it can point anywhere, for example
+        while it is parked. ``None`` (default): all antennas have data at all times.
 
     Raises
     ------
     KeyError
         If ``antenna_responses`` does not have a Measurement Set of ``ps_xdt``.
     ValueError
-        If the image has no reference direction, or if a phase centre or a pointing is 90
-        degrees or more from it. Then nothing is changed.
+        If the image has no reference direction, or if a phase centre or the pointing of an
+        antenna with data is 90 degrees or more from it. Then nothing is changed.
 
     Notes
     -----
@@ -133,7 +144,8 @@ def add_tangent_plane_geometry(ps_xdt, img_xds, antenna_responses):
       north there, to which the data refer,
 
     and ``BEAM_MODEL_MAP[antenna_name]``. The attribute ``circular_receptors`` tells
-    whether the receptors are R and L or X and Y.
+    whether the receptors are R and L or X and Y. Without a direction ``POINTING_LM``,
+    ``ANTENNA_AXES`` and ``RECEPTOR_ANGLE`` are NaN: the gridders leave out these antennas.
     """
     missing = [name for name in ps_xdt if name not in antenna_responses]
     if missing:
@@ -147,6 +159,9 @@ def add_tangent_plane_geometry(ps_xdt, img_xds, antenna_responses):
             reference_direction,
             ms_xdt["antenna_xds"].antenna_name.values,
             name,
+            True
+            if ms_data_group_in_name is None
+            else _antennas_with_data(ms_xdt, ms_data_group_in_name),
         )
         for name, ms_xdt in ps_xdt.items()
     }
@@ -164,21 +179,41 @@ def _reference_direction(img_xds):
     return reference
 
 
-def _make_geometry_xds(response, reference_direction, antenna_name, ms_name):
+def _antennas_with_data(ms_xdt, ms_data_group_name):
+    """``[n_time, n_antenna]`` bool, the antennas with a sample that enters the image."""
+    is_used = used_sample_mask(ms_xdt, ms_data_group_name).any(axis=(2, 3))
+    has_data = np.zeros(
+        (len(is_used), ms_xdt["antenna_xds"].sizes["antenna_name"]), dtype=bool
+    )
+    for antennas in baseline_antennas(ms_xdt):
+        np.logical_or.at(has_data, (slice(None), antennas), is_used)
+    return has_data
+
+
+def _make_geometry_xds(response, reference_direction, antenna_name, ms_name, has_data):
     """The dataset of :func:`add_tangent_plane_geometry` for the Measurement Set
-    ``ms_name``."""
+    ``ms_name``, with a direction for the antennas with ``has_data``."""
     angle = response["parallactic_angle"]
     pointing_ra_dec = np.broadcast_to(response["pointing_ra_dec"], (*angle.shape, 2))
+    has_data = np.broadcast_to(has_data, angle.shape)
+    pointing_ra_dec = np.where(has_data[..., None], pointing_ra_dec, np.nan)
     phase_center_ra_dec = np.broadcast_to(
         response["phase_center_ra_dec"], (len(angle), 2)
     )
     phase_center = direction_offset(reference_direction, phase_center_ra_dec)
     pointing = direction_offset(reference_direction, pointing_ra_dec)
-    for name, offset in (("phase centre", phase_center), ("pointing", pointing)):
-        if offset[..., 2].min() <= -1.0:
+    for name, offset, ra_dec in (
+        ("phase centre", phase_center, phase_center_ra_dec),
+        ("pointing", pointing, pointing_ra_dec),
+    ):
+        too_far = np.argwhere(offset[..., 2] <= -1.0)
+        if len(too_far):
+            time, *antenna = too_far[0]
+            of_antenna = "".join(f" of the antenna {antenna_name[i]}" for i in antenna)
             raise ValueError(
-                f"A {name} of the Measurement Set {ms_name!r} is 90 degrees or more from "
-                f"the reference direction {reference_direction} rad of the image."
+                f"The {name}{of_antenna} in the Measurement Set {ms_name!r} at time {time}, "
+                f"{ra_dec[(time, *antenna)].tolist()} rad, is 90 degrees or more from the "
+                f"reference direction {reference_direction.tolist()} rad of the image."
             )
     turn_of_north = meridian_convergence(reference_direction, pointing_ra_dec)
     return xr.Dataset(

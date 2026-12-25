@@ -40,7 +40,9 @@ package too, so that you can test it alone.
   group. `grid`, `grid_uv_sampling` and `degrid` get a map for time, frequency
   and polarization that gives the image plane of each sample, and the FFT
   library (`fft_backend`) for a gridder that makes its FFTs there. A gridder
-  does not know the imaging mode.
+  does not know the imaging mode. One that multiplies the images by a beam has
+  the constant `applies_beam`; the section on several pointings tells what it
+  gets.
 - **Deconvolver:** see
   [`deconvolvers/AGENTS.md`](model_update/deconvolvers/AGENTS.md).
 
@@ -119,6 +121,7 @@ and parallactic angle.
 - The model visibilities are the exact sum over the pixels of the model
   (`predict_sky_model.py`). The gridder makes only images. It needs no beam and
   its errors do not stay in the result, because the residual goes to zero.
+  For the same reason a small residual does not show a wrong weight matrix.
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.
@@ -148,9 +151,22 @@ and parallactic angle.
 ## Several pointings in one image
 
 All pointings of a mosaic share the tangent plane of the image, so one uv grid
-is enough. A gridder that applies the beams multiplies the image of each
-visibility by the beam at its pointing.
+is enough. A gridder that applies the beams (`applies_beam`) multiplies the image
+of each visibility by the beam at its pointing.
 
+- `make_wide_field_products` makes what `grid` reads beside the data, from
+  `beam_models`: `tangent_plane_geometry_xds` in each Measurement Set, and
+  `gcf_xds` in the products. That is the dataset of the gridder's own
+  `make_gcf_xds` with the round beam at the channels of the image
+  (`ROUND_BEAM`). The weight matrix gets the same beam. Without these products
+  the gridder does not work, so `config_check/gridding.py::check_beam_of_gridder`
+  refuses it in functions that have no `beam_models`.
+- The gridder must do what the weight matrix assumes. It takes the beam at the
+  mean pointing of the two antennas, looks it up for the frequency of the data,
+  and gives all correlations of a sample one weight. Its normalization is the sum
+  of the weights without the beam. Test the product of both, not the residual:
+  the image of a source is its flux times `PRIMARY_BEAM`
+  (`test_wide_field_products.py`).
 - `add_tangent_plane_data_group` makes the data group `tangent_plane`, with the
   baselines for this plane. `add_tangent_plane_geometry` keeps the phase
   centres, the pointings and the axes of the antennas in the sub-dataset
@@ -162,7 +178,9 @@ visibility by the beam at its pointing.
 - `make_weight_sums(..., round_beam=...)` needs the beam that the gridder
   applies. The beam only sets the weight of each pointing: the normalization
   takes it out again. So one round beam for all antennas (`make_round_beam`)
-  makes the image less sensitive, but not wrong.
+  makes the image less sensitive, but not wrong. The beam must end without a
+  slope: `make_normalization` interpolates its square with splines, which swing
+  below zero behind a kink.
 - `beam_grid_size` gives the size of the uv grid. Leave out the times whose
   beams do not reach the image first.
 - `make_aw_term` makes the convolution function: the round beam, or the Jones

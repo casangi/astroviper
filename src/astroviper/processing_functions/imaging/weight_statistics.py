@@ -69,6 +69,31 @@ def valid_sample_mask(weight, weight_imaging, flag):
         )
 
 
+def used_sample_mask(ms_xdt, ms_data_group_name):
+    """Samples of a Measurement Set that a gridder takes: the valid ones
+    (:func:`valid_sample_mask`) with an imaging weight above 0.
+
+    Parameters
+    ----------
+    ms_xdt : xarray.DataTree
+    ms_data_group_name : str
+        Data group with the roles ``weight``, ``weight_imaging`` and ``flag``.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        ``[n_time, n_baseline, n_frequency, n_polarization]``.
+    """
+    data_group = ms_xdt.attrs["data_groups"][ms_data_group_name]
+    weight, weight_imaging, flag = (
+        ms_xdt[data_group[role]]
+        .transpose("time", "baseline_id", "frequency", "polarization")
+        .values
+        for role in ("weight", "weight_imaging", "flag")
+    )
+    return valid_sample_mask(weight, weight_imaging, flag) & (weight_imaging > 0)
+
+
 def accumulate_correlation_weight_sums(
     weight, weight_imaging, flag, image_channel_map, n_image_channels, sums
 ):

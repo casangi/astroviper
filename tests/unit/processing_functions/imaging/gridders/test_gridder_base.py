@@ -19,6 +19,7 @@ CONSTANTS = (
     "normalization",
     "gcf_terms",
     "applies_w_term",
+    "applies_beam",
     "n_power",
     "grid_roles",
     "grid_uv_sampling_roles",
@@ -57,6 +58,7 @@ def test_gridder_declares_no_gridder():
     assert Gridder.normalization is None
     assert Gridder.gcf_terms == ()
     assert Gridder.applies_w_term is False
+    assert Gridder.applies_beam is False
     assert Gridder.n_power == 0
     assert Gridder.degrid_role is None
     assert Gridder.degrid_dims == ()

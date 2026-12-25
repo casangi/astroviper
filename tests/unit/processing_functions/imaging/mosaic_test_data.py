@@ -135,6 +135,12 @@ def make_mosaic(
                     ("time", "antenna_name", "sky_dir_label"),
                     pointing,
                 ),
+                "ZENITH_DIRECTION": (
+                    ("time", "antenna_name", "cartesian_pos_label"),
+                    zenith,
+                ),
+                "ANTENNA_RECEPTOR_ANGLE": ("antenna_name", receptor_angle),
+                "BEAM_MODEL_MAP": ("antenna_name", beam_model_map),
             },
             attrs={"frame": "icrs"},
         )

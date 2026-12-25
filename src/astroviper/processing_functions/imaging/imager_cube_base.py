@@ -71,7 +71,8 @@ class ImagerCube(Imager):
             of every model update: ``{"subtraction_psf_cube": ...}`` when that PSF is
             made, else it is empty. With ``beam_models`` also the products of
             :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`,
-            ``"antenna_responses"`` and ``"normalization_xds"``.
+            ``"antenna_responses"``, ``"normalization_xds"`` and, for a gridder with
+            ``applies_beam``, ``"gcf_xds"``.
         """
 
     @staticmethod
@@ -311,6 +312,8 @@ class ImagerCube(Imager):
             Stokes parameters
             (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`).
             Q and U of the residual and of the model refer to the axis ``m`` of the image.
+            A gridder with ``applies_beam`` needs its ``gcf_xds``, too, and the products
+            must be those of the same gridder.
 
         Returns
         -------
