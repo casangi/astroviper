@@ -2869,7 +2869,11 @@ def image_continuum_single_field(
         term, and ``"a_projection"`` does it without the ``w`` term, for short
         baselines. They image the data of many pointings together: the beam is the
         weight of a pointing in the image, and the weight matrix takes it out again.
-        Their normalization is the sum of the imaging weights.
+        With their default, a round beam, the image ends at the first minimum of the
+        beams. A strong source beyond it cannot be cleaned, and its pattern stays in
+        the image: give it in ``sky_components``, or image a single field with
+        ``"w_projection"`` and a low ``primary_beam_limit``. Their normalization is
+        the sum of the imaging weights.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "primary_beam_corrected"
         Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
         or ``"both"``. Cube outputs are ``SKY_RESTORED`` and

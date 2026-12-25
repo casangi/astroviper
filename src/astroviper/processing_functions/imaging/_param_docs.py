@@ -940,7 +940,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'term, and ``"a_projection"`` does it without the ``w`` term, for short\n'
         "baselines. They image the data of many pointings together: the beam is the\n"
         "weight of a pointing in the image, and the weight matrix takes it out again.\n"
-        "Their normalization is the sum of the imaging weights."
+        "With their default, a round beam, the image ends at the first minimum of the\n"
+        "beams. A strong source beyond it cannot be cleaned, and its pattern stays in\n"
+        "the image: give it in ``sky_components``, or image a single field with\n"
+        '``"w_projection"`` and a low ``primary_beam_limit``. Their normalization is\n'
+        "the sum of the imaging weights."
     ),
     "make_undeconvolved_image_single_field.gridder": (
         f"{_UNDECONVOLVED_IMAGE_GRIDDER_DOC} With the products of\n"

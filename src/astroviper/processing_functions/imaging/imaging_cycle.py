@@ -694,7 +694,11 @@ def imaging_cycle(
         term, and ``"a_projection"`` does it without the ``w`` term, for short
         baselines. They image the data of many pointings together: the beam is the
         weight of a pointing in the image, and the weight matrix takes it out again.
-        Their normalization is the sum of the imaging weights.
+        With their default, a round beam, the image ends at the first minimum of the
+        beams. A strong source beyond it cannot be cleaned, and its pattern stays in
+        the image: give it in ``sky_components``, or image a single field with
+        ``"w_projection"`` and a low ``primary_beam_limit``. Their normalization is
+        the sum of the imaging weights.
     beam_models : list of dict or xarray.Dataset, or None, optional
         Beams of the antennas, as ``simulate_processing_set`` takes them
         (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
