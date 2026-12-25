@@ -75,6 +75,13 @@ def test_only_parameter_json_holds_imaging_schemas():
 
 def test_a_mosaic_has_the_parameters_of_one_field():
     """It differs in the gridders, and it needs the beams of the antennas."""
+    of_mosaic, of_one = (
+        inspect.signature(application).parameters
+        for application in (imaging.image_cube_mosaic, imaging.image_cube_single_field)
+    )
+    assert {
+        name for name in of_mosaic if of_mosaic[name].default != of_one[name].default
+    } == {"gridder", "beam_models"}
     mosaic, one_field = (
         json.loads((PARAMETER_JSON / f"{name}.param.json").read_text())
         for name in ("image_cube_mosaic", "image_cube_single_field")
