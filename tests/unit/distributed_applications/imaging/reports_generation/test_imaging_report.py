@@ -696,6 +696,8 @@ def test_corrections_with_beam_models():
         "Pointing of the antennas": f"corrected, from the pointing table, {each}",
         "Direction of Q and U": "corrected, to north at each pixel",
     }
+    many = _corrections({}, [(name, []) for name in "aabcdef"])["Primary beam"]
+    assert "7 beam models for the antennas (a, b, c, d, 2 others);" in many
     # The two parallel hands, a gridder without the w term and no pointing table.
     rows = _corrections({"pointing": "phase_center"}, [vla], "IQ", corrected=False)
     assert rows["w term"].endswith("in the prediction; the gridder leaves it out")
@@ -737,8 +739,6 @@ def test_corrections_with_beam_models():
 def test_effects_that_are_not_in_the_beam_models(models, squint, leakage):
     rows = _corrections({}, models)
     assert (rows["Squint"], rows["Off-axis leakage"]) == (squint, leakage)
-    if len(models) == 3:
-        assert "3 beam models for the antennas (a, b);" in rows["Primary beam"]
 
 
 @pytest.mark.parametrize(
