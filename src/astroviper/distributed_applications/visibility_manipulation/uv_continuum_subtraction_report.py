@@ -117,7 +117,9 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
                 "fits of the real and imaginary parts (weighted sums of the squared "
                 "residuals of the continuum channels).",
             )
-        for name in list(return_dict["mean_spectra"])[:MAX_SPECTRUM_FIGURES]:
+        for number, name in enumerate(
+            list(return_dict["mean_spectra"])[:MAX_SPECTRUM_FIGURES], start=1
+        ):
             spectra = return_dict["mean_spectra"][name]
             document.figure(
                 plot_continuum_subtraction(
@@ -126,11 +128,9 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
                     spectra["VISIBILITY_MEAN_OUTPUT"].values,
                     spectra["CONTINUUM_TIME_FRACTION"].values,
                     [str(label) for label in spectra.polarization.values],
-                    title=name,
+                    subtitle=f"{name}: weighted mean of the valid visibilities over all "
+                    "times and baselines",
                 ),
-                caption=f"{name}: the amplitude of the weighted mean of the "
-                "valid visibilities over the times and baselines, before and "
-                "after the continuum subtraction, with the continuum channels "
-                "shaded.",
+                f"mean_spectrum_{number}",
             )
     return path

@@ -32,6 +32,10 @@ MAX_UV_SAMPLES = 2_000_000
 MAX_GEOMETRY_TIMES = 1000
 # The sky components table lists at most this many components.
 MAX_COMPONENT_ROWS = 50
+# A point source fills one pixel, which is hard to see in an image with at least
+# this many pixels along its longer side: at most this many get a circle.
+SMALL_IMAGE = 100
+MAX_CIRCLES = 50
 
 _ARCSEC = 180.0 / np.pi * 3600.0
 
@@ -624,11 +628,11 @@ def _add_antenna_positions(document, observation):
             local[:, 0],
             local[:, 1],
             local[:, 2],
-            title=f"{observation['telescope_name']}: "
-            f"{len(observation['antenna_name'])} antennas",
+            subtitle=f"{observation['telescope_name']}: "
+            f"{len(observation['antenna_name'])} antennas, offsets from the reference "
+            "position of the array in its local tangent plane",
         ),
-        caption="Antenna positions in the local tangent plane of the array "
-        "reference position (east, north and up).",
+        "antennas",
     )
 
 
@@ -643,10 +647,12 @@ def _add_uv_coverage(document, observation):
     uv = observation["uvw"][:, :2] * centre_frequency / SPEED_OF_LIGHT
     document.figure(
         plot_uv_coverage(
-            uv[:, 0], uv[:, 1], title=f"uv coverage at {centre_frequency / 1e9:.6g} GHz"
+            uv[:, 0],
+            uv[:, 1],
+            subtitle=f"{centre_frequency / 1e9:.6g} GHz, unflagged cross correlations "
+            "and their conjugates",
         ),
-        caption="The unflagged cross correlations and their conjugates at the "
-        "centre frequency.",
+        "uv_coverage",
     )
 
 
@@ -672,7 +678,7 @@ def _add_point_spread_function(
         point_spread_function_cube_single_field,
     )
     from astroviper.distributed_applications.reports.report_plots import (
-        plot_point_spread_function_cross_sections,
+        plot_point_spread_function,
         plot_spectra,
     )
     from astroviper.processing_functions.simulation.sky_components import (
@@ -735,12 +741,14 @@ def _add_point_spread_function(
                 .transpose("frequency", "polarization")
                 .values,
                 stokes,
-                "Jy/beam",
-                title="Point source sensitivity, natural weighting",
+                title="Noise of an image, calculated from the weights",
+                quantity="Noise",
+                unit="Jy/beam",
+                subtitle="Each channel and Stokes parameter, natural weights",
+                explanation="The noise of the brightness of a point source in an image "
+                "of one channel.",
             ),
-            caption="The theoretical point source noise of an image of each "
-            "channel and Stokes plane with natural weights, from the weights "
-            "of the processing set.",
+            "noise_of_the_channels",
         )
 
     document.subsection("Point spread function")
@@ -764,26 +772,21 @@ def _add_point_spread_function(
         .sel(polarization="I")
         .transpose("l", "m")
     )
-    arcsec = 180.0 / np.pi * 3600.0
     document.figure(
-        plot_point_spread_function_cross_sections(
+        plot_point_spread_function(
             psf.values,
+            psf["l"].values,
+            psf["m"].values,
             beam,
-            (cell_size[0], cell_size[1]),
-            title=(
-                f"Stokes I, natural weighting, {frequency[centre] / 1e9:.6g} GHz: "
-                f'beam {beam[0] * arcsec:.4g}" x {beam[1] * arcsec:.4g}", position '
-                f"angle {np.degrees(beam[2]):.1f} deg"
-            ),
+            subtitle=f"Stokes I, natural weights, {frequency[centre] / 1e9:.6g} GHz",
         ),
-        caption="The point spread function through its peak (solid) and the "
-        "fitted Gaussian (dashed) along the major axis, the minor axis and the "
-        f"diagonal between them ({image_store}).",
+        "point_spread_function",
+        caption=f"The image is kept in {image_store}.",
     )
     cell = np.sqrt(abs(cell_size[0] * cell_size[1]))
     document.text(
         f"The beam spans {beam[0] / cell:.3g} x {beam[1] / cell:.3g} pixels (the "
-        f'FWHM of its axes over the cell of {cell * arcsec:.4g}"). The point spread '
+        f'FWHM of its axes over the cell of {cell * _ARCSEC:.4g}"). The point spread '
         "function is gridded with the default gridding kernel and fft_padding 1.2."
     )
     if beam[1] / cell < 4.0:
@@ -888,6 +891,9 @@ def _add_sky_components(
         plot_spectra,
         plot_stokes_images,
     )
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
     from astroviper.processing_functions.simulation.sky_components import (
         component_flux,
         normalize_sky_components,
@@ -953,18 +959,30 @@ def _add_sky_components(
         )
     except Exception as error:  # the figures below are still drawn
         document.note(f"The table of the sky components could not be made: {error!r}")
+    points = [
+        sin_project(image_centre, component["ra_dec"][0])
+        for component in components
+        if component["kind"] == "point"
+    ]
+    explanation = "A point source fills one pixel." if points else None
+    if max(sky.sizes["l"], sky.sizes["m"]) < SMALL_IMAGE or len(points) > MAX_CIRCLES:
+        points = []
+    if points:
+        explanation = "Circles: point sources, each of which fills one pixel."
     document.figure(
         plot_stokes_images(
-            sky.load(),
-            title=f"Sum of the sky components, {frequency[centre] / 1e9:.6g} GHz",
-            colorbar_label="Jy/pixel",
+            sky,
+            "The sky that was simulated",
+            f"Sum of the sky components without the primary beam, "
+            f"{frequency[centre] / 1e9:.6g} GHz{at_time}",
+            explanation,
+            quantity="Flux",
+            unit="Jy/pixel",
             stretch="asinh",
+            circles=points,
         ),
-        caption=f"The sky the visibilities were simulated from{at_time}, without the "
-        f"primary beam: {source}. Point sources fill one pixel; an image of more "
-        "pixels than the panel is drawn in blocks, each its value of largest "
-        "magnitude; the color scale is linear up to a hundredth of the peak and "
-        "logarithmic above.",
+        "sky_components",
+        caption=f"Shown is {source}.",
     )
     total = total_stokes_flux(components, basis, stokes, len(frequency))
     if "I" in sky["polarization"].values:
@@ -992,11 +1010,12 @@ def _add_sky_components(
             frequency,
             total,
             stokes,
-            "Jy",
             title="Total flux of the sky components",
+            quantity="Flux",
+            unit="Jy",
+            subtitle=f"Sum of all components without the primary beam{at_time}",
         ),
-        caption=f"The sum of the component fluxes{at_time} per channel and Stokes "
-        "parameter, without the primary beam.",
+        "flux_of_the_sky_components",
     )
 
 
@@ -1182,8 +1201,12 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     import xradio.image
     from scipy.ndimage import binary_dilation, find_objects, label
 
+    from astroviper.distributed_applications.reports.figure_style import (
+        count_text,
+        place_text,
+    )
     from astroviper.distributed_applications.reports.report_plots import (
-        plot_image_zooms,
+        plot_sources,
         plot_stokes_images,
     )
 
@@ -1207,6 +1230,9 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
         .transpose("polarization", "l", "m")
         .load()
     )
+    subtitle = f"Stokes {stokes}, {observation['frequency'][channel] / 1e9:.6g} GHz"
+    if data.sizes.get("frequency", 1) == 1:
+        subtitle = f"Stokes {stokes}, one plane for all channels"
     values = np.asarray(plane.values[0], dtype=np.float64)
     nonzero = np.isfinite(values) & (values != 0)
     cell = (
@@ -1216,27 +1242,28 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     )
     units = data.attrs.get("units", "")
     # A sum of Jy/pixel is a flux in Jy.
-    flux_unit = (
-        str(units).replace("/pixel", "")
-        if "/pixel" in str(units)
-        else (f"({units}, summed)" if units else "(the image has no units attribute)")
+    flux_unit = str(units).replace("/pixel", "") if "/pixel" in str(units) else None
+    unit_text = flux_unit or (
+        f"({units}, summed)" if units else "(the image has no units attribute)"
     )
     document.text(
         f"The sky model image ({source}, variable {name}, predicted with "
         f"{predict or {'predict': 'dft'}}): {plane.sizes['l']} x {plane.sizes['m']} "
-        f'pixels of {float(cell[0]):.4g}", {int(nonzero.sum())} nonzero pixels; '
+        f'pixels of {float(cell[0]):.4g}", '
+        f"{count_text(int(nonzero.sum()), 'nonzero pixels')}; "
         f"Stokes {stokes} at channel {channel} totals {np.nansum(values):.6g} "
-        + f"{flux_unit}."
+        + f"{unit_text}."
     )
     document.figure(
         plot_stokes_images(
             plane,
-            title="The sky model image",
-            colorbar_label=str(units),
+            "The sky model image",
+            f"{subtitle}, without the primary beam",
+            quantity="Flux",
+            unit=str(units),
             stretch="asinh",
         ),
-        caption="The sky model image whole (a large one in blocks, each its value of "
-        "largest magnitude), without the primary beam.",
+        "sky_model_image",
     )
     if not nonzero.any():
         return
@@ -1244,31 +1271,40 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     sizes = np.bincount(regions[nonzero])
     order = np.argsort(-sizes[1:], kind="stable")[:MAX_SKY_REGIONS] + 1
     slices = find_objects(regions)
-    l_axis = np.asarray(plane["l"].values, dtype=np.float64) * _ARCSEC
-    m_axis = np.asarray(plane["m"].values, dtype=np.float64) * _ARCSEC
-    rows = []
+    l_axis, m_axis = (
+        np.asarray(plane[axis].values, dtype=np.float64) for axis in ("l", "m")
+    )
+    sources = []
     for number, index in enumerate(order, start=1):
         box_l, box_m = slices[index - 1]
         cut = values[box_l, box_m]
-        rows.append(
-            [
-                {
-                    "image": cut,
-                    "extent": [
-                        l_axis[box_l][0],
-                        l_axis[box_l][-1],
-                        m_axis[box_m][0],
-                        m_axis[box_m][-1],
-                    ],
-                    "title": f"region {number}: {np.nansum(cut):.4g} {flux_unit}",
-                    "unit": str(units),
-                    "stretch": "asinh",
-                }
-            ]
+        centre = (float(l_axis[box_l].mean()), float(m_axis[box_m].mean()))
+        total = f"{np.nansum(cut):.4g}"
+        total = f"{total} {flux_unit}" if flux_unit else f"sum of the pixels {total}"
+        sources.append(
+            {
+                "title": f"Region {number}, {total}, {place_text(*centre)}",
+                "l": l_axis[box_l],
+                "m": m_axis[box_m],
+                "centre": centre,
+                "panels": [
+                    {
+                        "plane": cut,
+                        "title": f"Stokes {stokes}",
+                        "quantity": "Flux",
+                        "unit": str(units),
+                        "stretch": "asinh",
+                    }
+                ],
+            }
         )
     document.figure(
-        plot_image_zooms(rows, title="The emission of the sky model image"),
-        caption=f"Zooms on the {len(rows)} largest regions of nonzero pixels (joined "
-        f"within {ZOOM_JOIN_PIXELS} pixels), with their sums; the colour scale is "
-        "linear below a hundredth of the peak and logarithmic above.",
+        plot_sources(
+            sources,
+            "The emission of the sky model image",
+            subtitle,
+            "The largest regions of pixels that are not 0. Pixels within "
+            f"{ZOOM_JOIN_PIXELS} pixels of each other belong to one region.",
+        ),
+        "sky_model_regions",
     )

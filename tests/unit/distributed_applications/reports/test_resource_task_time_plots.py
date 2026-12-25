@@ -13,9 +13,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from astroviper.distributed_applications.reports.figure_style import COLORS
 from astroviper.distributed_applications.reports.resource_plots import (
     _binned_task_series,
-    _count_text,
     _worker_share_divisors,
     plot_cluster_resource_usage,
     plot_core_resource_usage,
@@ -27,6 +27,7 @@ from astroviper.distributed_applications.reports.resource_plots import (
     plot_task_time_drift,
     plot_task_times_per_host,
 )
+from tests.utils.figures import figure_texts
 
 MOMENTS_COLUMNS = {
     "task": "T_moments_task",
@@ -133,16 +134,16 @@ def test_task_resource_usage_capacity_line_and_titles():
         df, compute_resources={"n_hosts": 2, "processing_function_threads": 4}
     )
     cpu = axes["cpu"]
-    assert _axhlines(cpu)["per-task capacity (4 OpenMP threads)"] == (400.0, "--")
+    assert _axhlines(cpu)["4 threads of a task"] == (400.0, "--")
     assert cpu.get_ylim()[1] >= 420.0
-    assert (
-        cpu.get_title()
-        == "Node-Task CPU Usage (2 hosts; per worker process, all threads)"
-    )
-    assert axes["memory"].get_title() == "Node-Task Memory Usage (2 hosts)"
-    assert axes["io"].get_title() == (
-        "Node-Task I/O (2 hosts; syscall-level, counts network filesystems)"
-    )
+    for name, title in (
+        ("cpu", "CPU of the tasks, from the start of each task"),
+        ("memory", "Memory of the tasks, from the start of each task"),
+        ("io", "Data read and written by the tasks, from the start of each task"),
+    ):
+        texts = figure_texts(axes[name].figure)
+        assert texts[:2] == [title, "3 tasks on 2 hosts"]
+    assert "(network file systems included)" in texts[2]
     # no per-task line for a count below 1 or None (C4)
     for threads in (0, None):
         axes = plot_task_resource_usage(
@@ -151,16 +152,17 @@ def test_task_resource_usage_capacity_line_and_titles():
             filesystem_label="Lustre",
         )
         assert not _axhlines(axes["cpu"])
-        assert axes["memory"].get_title() == "Node-Task Memory Usage"
-        assert "counts Lustre)" in axes["io"].get_title()
+        assert figure_texts(axes["memory"].figure)[1] == "3 tasks"
+        assert "(Lustre included)" in figure_texts(axes["io"].figure)[2]
 
 
 def test_task_resource_usage_shares_a_worker_process():
     df = _shared_worker_frame()
     one_worker = {"n_hosts": 1, "n_workers": 1, "n_worker_slots": 14}
     axes = plot_task_resource_usage(df, compute_resources=one_worker)
-    assert "approx. per-task share of worker process" in axes["cpu"].get_title()
-    assert "approx. per-task share" in axes["memory"].get_title()
+    for name in ("cpu", "memory", "io"):
+        explanation = figure_texts(axes[name].figure)[2]
+        assert "divided among the tasks that share it" in explanation
     # 2 cores of the process shared by the two concurrent tasks: 100 % each;
     # the third task runs alone at 1 core
     cpu_mean = axes["cpu"].get_lines()[-1].get_ydata()
@@ -180,7 +182,10 @@ def test_task_resource_usage_saves_without_pyplot(tmp_path):
     assert plt.get_fignums() == open_figures
     for name in ("cpu", "memory", "io"):
         assert (tmp_path / f"task_{name}.png").exists()
-    assert axes["cpu"].get_lines()[0].get_alpha() == 0.08
+    # Few tasks have strong lines, and many tasks faint ones.
+    assert axes["cpu"].get_lines()[0].get_alpha() == 0.5
+    many = plot_task_resource_usage(pd.concat([_two_host_frame()] * 40))
+    assert many["cpu"].get_lines()[0].get_alpha() == 0.08
     with pytest.raises(ValueError, match="figure"):
         plot_task_resource_usage(_two_host_frame(), save_path=str(tmp_path / "x.png"))
 
@@ -208,27 +213,29 @@ def test_cluster_resource_usage_per_host_divides_sums_and_lines():
     np.testing.assert_allclose(per_host["cpu"].get_lines()[0].get_ydata(), busy / 2)
     np.testing.assert_allclose(total["memory"].get_lines()[0].get_ydata(), 8.0)
     write = _lines(total["io"])["write"].get_ydata()
-    np.testing.assert_allclose(write, 4.0 / 1024)  # 1 + 1 + 2 MiB/s
+    np.testing.assert_allclose(write, 4.0)  # 1 + 1 + 2 MiB/s
+    assert total["io"].get_ylabel() == "Rate (MiB/s)"
     assert _axhlines(total["cpu"]) == {
-        "host capacity (16 logical CPUs)": (16.0, "--"),
-        "worker capacity (4w x 1t x 2 OpenMP = 8 cores)": (8.0, ":"),
+        "logical CPUs of the hosts (16)": (16.0, "--"),
+        "4 worker slots × 2 threads (8 cores)": (8.0, ":"),
     }
     assert _axhlines(per_host["cpu"]) == {
-        "host capacity (8 logical CPUs)": (8.0, "--"),
-        "worker capacity (2w x 1t x 2 OpenMP = 4 cores)": (4.0, ":"),
+        "logical CPUs of the hosts (8)": (8.0, "--"),
+        "2 worker slots × 2 threads (4 cores)": (4.0, ":"),
     }
     assert _axhlines(per_host["memory"]) == {
-        "host memory (32 GiB)": (32.0, "--"),
-        "worker memory limit (16 GiB = 17.2 GB)": (16.0, ":"),
+        "memory of the hosts (32 GiB)": (32.0, "--"),
+        "memory limit of the workers (16 GiB)": (16.0, ":"),
     }
-    assert per_host["cpu"].get_title() == (
-        "Cluster CPU Usage per Host over the Run (2 hosts; node-task processes)"
-    )
-    assert per_host["cpu"].get_ylabel().startswith("Busy cores per host")
+    assert figure_texts(total["cpu"].figure)[0] == "CPU of all tasks over the run"
+    assert figure_texts(per_host["cpu"].figure)[:2] == [
+        "CPU per host over the run",
+        "2 hosts, means over 1 s",
+    ]
     strip = per_host["cpu"].figure.axes[1]
     assert strip.get_ylabel() == "Running tasks\nper host"
     np.testing.assert_allclose(strip.get_lines()[0].get_ydata(), 1.5)
-    assert per_host["cpu"].get_ylim()[1] == pytest.approx(1.25 * 8.0)
+    assert per_host["cpu"].get_ylim()[1] == pytest.approx(1.08 * 8.0)
 
 
 def test_cluster_resource_usage_line_rules():
@@ -244,8 +251,8 @@ def test_cluster_resource_usage_line_rules():
             "worker_memory_limit_bytes": 64 * 2**30,
         },
     )
-    assert list(_axhlines(axes["cpu"])) == ["host capacity (16 logical CPUs)"]
-    assert list(_axhlines(axes["memory"])) == ["host memory (64 GiB)"]
+    assert list(_axhlines(axes["cpu"])) == ["logical CPUs of the hosts (16)"]
+    assert list(_axhlines(axes["memory"])) == ["memory of the hosts (64 GiB)"]
     axes = plot_cluster_resource_usage(
         df,
         compute_resources={"n_worker_slots": 4, "processing_function_threads": 0},
@@ -261,15 +268,12 @@ def test_cluster_resource_usage_line_rules():
         },
     )
     assert _axhlines(axes["cpu"]) == {
-        "worker capacity (3 slots x 2 OpenMP = 6 cores)": (6.0, ":")
+        "3 worker slots × 2 threads (6 cores)": (6.0, ":")
     }
     assert _axhlines(axes["memory"]) == {
-        "worker memory limit (12 GiB = 12.9 GB)": (12.0, ":")
+        "memory limit of the workers (12 GiB)": (12.0, ":")
     }
-    assert (
-        axes["cpu"].get_title()
-        == "Cluster CPU Usage over the Run (node-task processes)"
-    )
+    assert figure_texts(axes["cpu"].figure)[1] == "Means over 1 s"
     with pytest.raises(ValueError, match="n_hosts"):
         plot_cluster_resource_usage(df, per_host=True)
 
@@ -286,16 +290,15 @@ def test_cluster_resource_usage_node_samples_and_footers(logged):
         node_samples=samples,
         io_notes=["Lustre health: 32 OSTs"],
     )
-    node = _lines(axes["cpu"])["node total (node sampler: all processes + kernel)"]
+    node = _lines(axes["cpu"])["all processes of the host"]
     np.testing.assert_allclose(node.get_ydata(), 5.0)
-    cpu_texts = [text.get_text() for text in axes["cpu"].figure.texts]
-    assert cpu_texts == [
-        "node total minus worker processes: 1.00 cores on average "
-        "(driver, Dask scheduler, kernel)"
-    ]
-    io_text = axes["io"].figure.texts[0].get_text().split("\n")
-    assert io_text[0].startswith("read: ") and io_text[1].startswith("write: ")
-    assert io_text[2] == "Lustre health: 32 OSTs"
+    # 5 cores of the host and 1 + 1 + 2 of the tasks
+    assert "use 1.00 cores on average." in figure_texts(axes["cpu"].figure)[2]
+    io_text = figure_texts(axes["io"].figure)[2]
+    # 20 s of 1 + 1 + 2 MiB/s written and of half of it read
+    assert io_text.startswith("Read: 40 MiB in all; 2 MiB/s on average and 2 MiB/s at")
+    assert " Write: 80 MiB in all; 4 MiB/s on average and 4 MiB/s at most" in io_text
+    assert io_text.endswith("Lustre health: 32 OSTs")
     assert "in all" in logged.read()
     # node samples of one host are not drawn for a run on two hosts
     axes = plot_cluster_resource_usage(
@@ -311,7 +314,8 @@ def test_cluster_resource_usage_counts_a_shared_worker_once(tmp_path):
     axes = plot_cluster_resource_usage(
         df, compute_resources=resources, save_path=str(tmp_path / "c_{figure}.png")
     )
-    assert "de-duplicated" in axes["cpu"].get_title()
+    explanation = figure_texts(axes["cpu"].figure)[2]
+    assert "a process that several tasks share counts once" in explanation
     divisors = _worker_share_divisors(df, resources)
     binw, edges, sums = _binned_task_series(df, divisors=divisors)
     np.testing.assert_allclose(
@@ -329,17 +333,20 @@ def test_cluster_resource_usage_counts_a_shared_worker_once(tmp_path):
 # --------------------------------------------------------------------------
 def test_core_resource_usage_per_host():
     axes = plot_core_resource_usage(_two_host_frame(), group="host")
-    assert axes["cpu"].get_title() == "CPU usage per host over the run (2 hosts)"
+    assert figure_texts(axes["cpu"].figure)[:2] == [
+        "CPU of each host over the run",
+        "2 hosts, means over 1 s",
+    ]
     cpu = _lines(axes["cpu"])
     # host a: 2 tasks x 1 core, host b: 1 task x 2 cores
-    np.testing.assert_allclose(cpu["peak (max over hosts)"].get_ydata(), 2.0)
-    np.testing.assert_allclose(cpu["min"].get_ydata(), 2.0)
+    np.testing.assert_allclose(cpu["largest"].get_ydata(), 2.0)
+    np.testing.assert_allclose(cpu["smallest"].get_ydata(), 2.0)
     memory = _lines(axes["memory"])
     np.testing.assert_allclose(memory["mean"].get_ydata(), 4.0)  # 2 x 2 and 4 GiB
     write = _lines(axes["io"])
-    np.testing.assert_allclose(write["mean"].get_ydata(), 2.0 / 1024)
+    np.testing.assert_allclose(write["mean"].get_ydata(), 2.0)
     assert not _axhlines(axes["cpu"])
-    assert axes["io"].get_ylabel().startswith("Write rate per host (GiB/s)")
+    assert axes["io"].get_ylabel() == "Write (MiB/s)"
 
 
 def test_core_resource_usage_subsets_hours_and_several_sources(tmp_path):
@@ -362,20 +369,20 @@ def test_core_resource_usage_subsets_hours_and_several_sources(tmp_path):
     assert len(axes["io"].figure.axes) == 2  # one write panel and the strip
     memory = _lines(axes["memory"])
     assert list(memory) == [
-        "run 1 (peak (max over hosts))",
-        "run 1 (mean)",
-        "run 2 (peak (max over hosts))",
-        "run 2 (mean)",
+        "run 1: largest",
+        "run 1: mean",
+        "run 2: largest",
+        "run 2: mean",
     ]
-    np.testing.assert_allclose(memory["run 2 (mean)"].get_ydata(), 8.0)
-    assert memory["run 2 (mean)"].get_color() == "C1"
+    np.testing.assert_allclose(memory["run 2: mean"].get_ydata(), 8.0)
+    assert memory["run 2: mean"].get_color() == COLORS[1]
     assert not axes["memory"].collections  # no min-peak band
-    x = memory["run 1 (mean)"].get_xdata()
+    x = memory["run 1: mean"].get_xdata()
     assert x.max() < 20 / 3600 and x.min() > 0
     assert axes["memory"].figure.axes[-1].get_xlabel().endswith("(hours)")
-    assert axes["memory"].get_title() == (
-        "Memory usage per host over the run (2 / 2 hosts; task-running workers)"
-    )
+    texts = figure_texts(axes["memory"].figure)
+    assert texts[1] == "2 / 2 hosts, means over 1 s"
+    assert "Only the workers that run a task count." in texts[2]
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "core_io.png",
         "core_memory.png",
@@ -403,8 +410,8 @@ def test_core_resource_usage_memory_lines_from_the_hosts():
         {"timing_node_tasks": _two_host_frame(), "compute_resources": {"hosts": hosts}}
     )
     assert _axhlines(axes["memory"]) == {
-        "host memory per worker slot (16 GiB)": (16.0, "--"),
-        "worker memory limit per slot (6 GiB)": (6.0, ":"),
+        "memory of the host for one slot (16 GiB)": (16.0, "--"),
+        "memory limit of a slot (6 GiB)": (6.0, ":"),
     }
     assert _axhlines(axes["cpu"]) == {"one core (100 %)": (100.0, "--")}
 
@@ -617,9 +624,11 @@ def test_task_time_distribution_cdf():
     )
     assert second.get_ydata()[-1] == 1.0
     np.testing.assert_allclose(quantile.get_ydata(), 0.95)
-    assert ax.get_xlabel() == "T_image_cube_task (s)"
-    assert ax.get_title() == "Per-Task Time Distribution (CDF of T_image_cube_task)"
-    assert figure.texts[0].get_text() == "occupancy 90 %"
+    assert ax.get_xlabel() == "Time of a task (s)"
+    texts = figure_texts(figure)
+    assert texts[0] == "Time of the tasks"
+    assert "95 % of the tasks" in texts[2] and texts[2].endswith("occupancy 90 %")
+    assert texts[3:] == ["8 nodes", "72 nodes"]
     figure = plot_task_time_distribution(
         a, quantity="non_io_task_time", quantile_line=None
     )
@@ -628,15 +637,12 @@ def test_task_time_distribution_cdf():
     assert figure.axes[0].get_lines()[0].get_label() == f"{len(a) - 1} tasks"
 
 
-def test_count_text_and_one_task_label():
-    assert _count_text(1, "tasks") == "1 task"
-    assert _count_text(2, "slots") == "2 slots"
-    assert _count_text(0, "hosts") == "0 hosts"
+def test_the_label_of_one_task():
     one = _timing_frame(n_tasks=1, seed=3)
     figure = plot_task_time_distribution(one, quantile_line=None)
     assert figure.axes[0].get_lines()[0].get_label() == "1 task"
     figure = plot_task_time_distribution(one, kind="histogram", pooled=True)
-    assert figure.axes[0].get_title() == "Per-Task Time Distribution (1 task)"
+    assert figure_texts(figure) == ["Time of the tasks", "1 task"]
 
 
 def test_task_time_distribution_histograms():
@@ -691,7 +697,7 @@ def test_explicit_bin_edges_and_notes():
     figure = plot_fault_time_correlation(a, notes="n")
     assert figure.texts[-1].get_text() == "n"
     axes = plot_core_resource_usage(_two_host_frame(), notes=["a", "b"])
-    assert axes["cpu"].figure.texts[-1].get_text() == "a\nb"
+    assert axes["cpu"].figure.texts[-1].get_text().endswith("\na\nb")
 
 
 def _non_io(tasks):
@@ -712,9 +718,9 @@ def test_task_time_distribution_read_rate():
     # GiB read over 10 s in MiB/s: 0.5 MiB/s x 20 s / 10 s = 1 MiB/s (twice), 2 MiB/s
     heights = [p.get_height() for p in ax.patches]
     assert sum(heights) == 3 and heights[0] == 2 and heights[-1] == 1
-    assert ax.get_xlabel() == "per-task read rate (MiB/s, syscall-level)"
-    read_tib = (2 * 10 + 20) * 2**20 / 2**40
-    assert ax.get_title() == f"Read throughput per task (total {read_tib:.1f} TiB read)"
+    assert ax.get_xlabel() == "Read rate of a task (MiB/s)"
+    # 20 s of 0.5 + 0.5 + 1 MiB/s
+    assert figure_texts(figure)[1].startswith("3 tasks, 40 MiB read in all")
     assert (
         plot_task_time_distribution(df.drop(columns="read_chars"), quantity="read_rate")
         is None
@@ -728,12 +734,11 @@ def test_task_phase_times_default_columns_never_stack_the_task_total():
     tasks = _timing_frame()
     figure = plot_task_phase_times(tasks, statistic="mean", layout="stacked")
     ax = figure.axes[0]
-    labels = [text.get_text() for text in ax.get_legend().get_texts()]
-    assert labels == ["load", "non-I/O", "write"]
-    total = sum(p.get_height() for p in ax.patches)
+    assert figure_texts(figure)[-3:] == ["loading", "processing", "writing"]
+    total = sum(p.get_width() for p in ax.patches)
     # load + non-I/O + write = the task time, not twice it (C18)
     assert total == pytest.approx(tasks["T_image_cube_task"].mean(), rel=1e-12)
-    assert ax.texts[0].get_text() == f"{total:.0f} s"
+    assert ax.texts[0].get_text() == f"{total:.3g} s"
 
 
 def test_task_phase_times_grouped():
@@ -746,21 +751,24 @@ def test_task_phase_times_grouped():
         save_path=None,
     )
     ax_time, ax_share = figure.axes
-    heights = np.array([p.get_height() for p in ax_time.patches])
+    times = np.array([p.get_width() for p in ax_time.patches])
     expected = [
         a["T_load"].median(),
         a["T_write"].median(),
         b["T_load"].median(),
         b["T_write"].median(),
     ]
-    np.testing.assert_allclose(heights, expected)
-    shares = np.array([p.get_height() for p in ax_share.patches])
+    np.testing.assert_allclose(times, expected)
+    shares = np.array([p.get_width() for p in ax_share.patches])
     np.testing.assert_allclose(
         shares[:2], 100 * np.array(expected[:2]) / a["T_image_cube_task"].median()
     )
-    assert [t.get_text() for t in ax_share.get_xticklabels()] == ["T_load", "T_write"]
-    assert ax_time.get_ylabel() == "Median time per task (s)"
-    assert ax_share.get_ylabel() == "% of median T_image_cube_task"
+    assert [t.get_text() for t in ax_time.get_yticklabels()] == ["T_load", "T_write"]
+    assert figure_texts(figure)[:2] == [
+        "Time of the steps of a task",
+        "Median of 400 / 400 tasks",
+    ]
+    assert ax_share.get_xlabel() == "Part of the median time of a task (%)"
     with pytest.raises(ValueError):
         plot_task_phase_times(a, statistic="max")
     with pytest.raises(ValueError):
@@ -786,19 +794,22 @@ def test_task_phase_times_per_task():
     ax = figure.axes[0]
     order = np.argsort(tasks["T_moments_task"].to_numpy())
     # the moments load segment is T_load + T_stream_read
-    load = np.array([p.get_height() for p in ax.patches[:9]])
+    *bars, whole_task = ax.patches
+    load = np.array([bar.get_height() for bar in bars[:9]])
     np.testing.assert_allclose(
         load, (tasks["T_load"] + tasks["T_stream_read"]).to_numpy()[order]
     )
-    tops = np.array([p.get_y() + p.get_height() for p in ax.patches[18:]])
+    tops = np.array([bar.get_y() + bar.get_height() for bar in bars[18:]])
     np.testing.assert_allclose(tops, tasks["T_moments_task"].to_numpy()[order])
+    np.testing.assert_allclose(whole_task.get_data().values, tops)
     (median,) = ax.get_lines()
     assert median.get_ydata()[0] == pytest.approx(tasks["T_moments_task"].median())
-    assert [text.get_text() for text in ax.get_legend().get_texts()] == [
-        f"median {tasks['T_moments_task'].median():.0f} s",
-        "load",
-        "non-I/O",
-        "write",
+    assert figure_texts(figure)[-5:] == [
+        "whole task",
+        f"median of the task time ({tasks['T_moments_task'].median():.3g} s)",
+        "loading",
+        "processing",
+        "writing",
     ]
 
 
@@ -911,8 +922,8 @@ def test_task_maps_place_tasks_by_their_chunks(tmp_path):
     np.testing.assert_allclose(
         cpu_ax.images[0].get_array(), 50.0 * (np.arange(6) + 1).reshape(3, 2)
     )
-    assert time_ax.get_ylabel() == "l chunk index"
-    assert time_ax.get_xlabel() == "m chunk index"
+    assert time_ax.get_ylabel() == "Chunk along l"
+    assert cpu_ax.get_xlabel() == "Chunk along m"
     assert time_ax.images[0].origin == "lower"
     figure = plot_task_maps(
         tasks.iloc[:4], n_mapping_parallelism={"l": 2, "m": 2}, quantities=("cpu",)

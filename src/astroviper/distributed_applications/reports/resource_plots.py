@@ -63,6 +63,26 @@ import numpy as np
 import pandas as pd
 import toolviper.utils.logger as logger
 
+from astroviper.distributed_applications.reports.figure_style import (
+    COLORS,
+    FIGURE_WIDTH,
+    GRID,
+    INK,
+    MUTED,
+    TEXT_SIZE,
+    TITLE_SIZE,
+    add_color_bar,
+    color_scale,
+    count_text,
+    finish_figure,
+    line_style,
+    number_text,
+    page_figure,
+    panel_title,
+    text_width,
+    wrap_text,
+)
+
 __all__ = [
     "performance_measures",
     "plot_task_resource_usage",
@@ -91,14 +111,22 @@ IMAGING_TASK_STREAM_COLUMNS = {
     "write": "T_write",
 }
 
-# Task-stream palette (colorblind-safe Okabe-Ito).
-_LOAD_COLOR, _SCIENCE_COLOR, _WRITE_COLOR = "#0072B2", "#009E73", "#E69F00"
-_POST_COLOR = "#CC79A7"
-_PRE_COLOR = "#7f7f7f"
+# The parts of a task in the task stream.
+_LOAD_COLOR, _WRITE_COLOR, _SCIENCE_COLOR, _POST_COLOR = COLORS[:4]
+_PRE_COLOR = MUTED
+# The default phases of a task (_segment_columns): their names in a figure and colors.
+_SEGMENTS = {
+    "load": ("loading", _LOAD_COLOR),
+    "non-I/O": ("processing", _SCIENCE_COLOR),
+    "write": ("writing", _WRITE_COLOR),
+}
+
+# The x axis of the figures over the wall clock of the run.
+_WALL_CLOCK_LABEL = "Time since the start of the first task (s)"
 
 _DRIVER_SETUP_LABEL = "setup"
-_DRIVER_COMPUTE_LABEL = "compute (task stream below)"
-_DRIVER_UNTIMED_LABEL = "driver (untimed)"
+_DRIVER_COMPUTE_LABEL = "computation"
+_DRIVER_UNTIMED_LABEL = "not timed"
 # Everything before compute is drawn as ONE light-red "setup" segment (its
 # per-step breakdown goes to the logged summary and the HTML tooltip); the
 # compute window is near-white so it reads as "see the panels below", the
@@ -505,12 +533,7 @@ def _n_hosts(resources):
 
 def _hosts_text(n_hosts):
     """``"1 host"``, ``"2 hosts"``."""
-    return _count_text(n_hosts, "hosts")
-
-
-def _count_text(n, noun):
-    """``"1 task"``, ``"2 tasks"``: ``n`` with the plural ``noun``, singular for 1."""
-    return f"{n} {noun[:-1] if n == 1 else noun}"
+    return count_text(n_hosts, "hosts")
 
 
 def _host_worker_layout(resources, hostname):
@@ -645,17 +668,23 @@ def _performance_figure(figsize, n_rows=1, n_columns=1, **subplot_kwargs):
     return figure, figure.subplots(n_rows, n_columns, **subplot_kwargs)
 
 
-def _wall_clock_figure(n_main_panels, figsize, height_ratios):
-    """A figure over the run's wall clock: ``n_main_panels`` panels and below
-    them the running-tasks strip, sharing x, gridded. Returns ``(Figure, main
-    axes, strip axis)``."""
-    figure, axes = _performance_figure(
-        figsize, n_main_panels + 1, 1, sharex=True, height_ratios=height_ratios
+def _wall_clock_figure(n_main_panels, panel_height=2.2):
+    """A figure over the run's wall clock: ``n_main_panels`` panels of
+    ``panel_height`` inches and below them the strip of the running tasks,
+    sharing x, gridded. Returns ``(Figure, main axes, strip axis)``."""
+    figure, axes = page_figure(
+        n_main_panels * panel_height + 0.9,
+        n_main_panels + 1,
+        1,
+        sharex=True,
+        height_ratios=[panel_height] * n_main_panels + [0.8],
     )
-    for ax in axes:
-        ax.grid(True, color="lightgray", alpha=0.5)
-    axes[-1].set_xlabel("Wall-clock time since first task start (s)")
-    return figure, list(axes[:-1]), axes[-1]
+    for ax in axes[:, 0]:
+        ax.grid(True, **GRID)
+        ax.set_axisbelow(True)
+    axes[-1, 0].set_xlabel(_WALL_CLOCK_LABEL)
+    axes[-1, 0].set_ylabel("Running\ntasks")
+    return figure, list(axes[:-1, 0]), axes[-1, 0]
 
 
 def _figure_save_paths(save_path, keys):
@@ -683,12 +712,17 @@ def _save_figures(figures, save_path):
             logger.info(f"wrote {path}")
 
 
+def _note_lines(notes):
+    """``notes`` (a str, a sequence of str or None) as a list without empty ones."""
+    if isinstance(notes, str):
+        notes = [notes]
+    return [note for note in (notes or ()) if note]
+
+
 def _add_notes(figure, notes):
     """Write ``notes`` (a str or a sequence of str; empty ones skipped) along
     the bottom of ``figure``."""
-    if isinstance(notes, str):
-        notes = [notes]
-    notes = [note for note in (notes or ()) if note]
+    notes = _note_lines(notes)
     if notes:
         figure.text(
             0.5,
@@ -867,20 +901,18 @@ def _binned_task_series(df, slot=None, bin_seconds=None, divisors=None):
 
 
 def _plot_task_series(
+    ax,
     df,
     column,
-    ylabel,
-    title,
     scale=1.0,
-    ax=None,
-    color="tab:blue",
-    label_prefix="",
+    color=COLORS[0],
+    name="",
     max_task_lines=200,
     subtract_first=False,
     divisors=None,
 ):
-    """One task-aligned series: a subsample of tasks as faint lines plus the
-    average over the tasks.
+    """Draw one task-aligned series on ``ax``: a subsample of tasks as faint
+    lines plus the average over the tasks.
 
     ``subtract_first`` rebases each task's series to its first sample -- needed
     for the I/O counters, which are cumulative over the WORKER PROCESS lifetime
@@ -896,27 +928,16 @@ def _plot_task_series(
     series (CPU seconds, I/O counters) have their increments shared out.
 
     The y-axis is clipped to the 99.5th percentile of the plotted values (or
-    the average's peak if larger).
-
-    A given ``ax`` is changed in place (the series is drawn on it) and None is
-    returned; without one, the series is drawn on a new figure's Axes, which
-    are returned. None as well when no series was recorded.
+    the average's peak if larger); it never shrinks a series drawn before.
+    ``name`` stands in front of the labels of the two kinds of line.
     """
-    if column not in df or df[column].isna().all():
-        logger.info(
-            f"No {column!r} series recorded (monitoring off, psutil missing, "
-            "or counter unavailable on this platform)."
-        )
-        return None
-    created_ax = ax is None
-    if created_ax:
-        _, ax = _performance_figure((10, 6))
     interval = float(df["sample_interval_seconds"].iloc[0])
     grid = np.arange(0.0, max(t[-1] for t in df["time_seconds"]) + interval, interval)
     total, count = np.zeros_like(grid), np.zeros_like(grid)
-    show = set(range(0, len(df), max(1, len(df) // max_task_lines)))
+    show = range(0, len(df), max(1, len(df) // max_task_lines))
+    # Many lines on top of each other are fainter than a few.
+    alpha = float(np.clip(8.0 / len(show), 0.08, 0.5))
     shown_values = []
-    first = True
     for i, row in df.iterrows():
         t = np.asarray(row["time_seconds"], dtype=float)
         d = 1.0 if divisors is None else divisors[i]
@@ -934,12 +955,11 @@ def _plot_task_series(
                 t,
                 v,
                 color=color,
-                alpha=0.08,
-                linewidth=0.8,
-                label=(f"{label_prefix}node tasks (subsample)" if first else None),
+                alpha=alpha,
+                linewidth=0.7,
+                label=None if shown_values else f"{name}single tasks",
             )
             shown_values.append(v)
-            first = False
         if subtract_first:
             total += np.interp(grid, t, v)
             count += 1
@@ -953,44 +973,52 @@ def _plot_task_series(
         out=np.full_like(total, np.nan),
         where=count >= (1 if subtract_first else 0.05 * len(df)),
     )
-    ax.plot(
-        grid,
-        mean,
-        color=color,
-        linewidth=2.5,
-        label=(
-            f"{label_prefix}mean over all {len(df)} tasks "
-            "(finished tasks hold their total)"
-            if subtract_first
-            else f"{label_prefix}mean over the running tasks (of {len(df)}; "
-            "drawn while >= 5 % run)"
-        ),
-    )
+    ax.plot(grid, mean, color=color, linewidth=2.0, label=f"{name}mean")
     top = 1.1 * float(
         max(np.nanpercentile(np.concatenate(shown_values), 99.5), np.nanmax(mean))
     )
-    if not created_ax:  # shared axes (read+write): never shrink the other series
+    if len(ax.lines) > len(show) + 1:
         top = max(top, float(ax.get_ylim()[1]))
     ax.set_ylim(bottom=0.0, top=top)
-    ax.set_xlabel("Time since task start (s)")
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-    ax.grid(True, color="lightgray", alpha=0.5)
-    ax.legend()
-    return ax if created_ax else None
 
 
-def _scope_title(title, parts):
-    """``title`` followed by the non-empty ``parts`` in brackets."""
-    parts = [part for part in parts if part]
-    return title + (f" ({'; '.join(parts)})" if parts else "")
+def _is_recorded(df, column):
+    """Whether a series of the resource monitor was recorded; logs if not."""
+    if column in df and not df[column].isna().all():
+        return True
+    logger.info(
+        f"No {column!r} series recorded (monitoring off, psutil missing, "
+        "or counter unavailable on this platform)."
+    )
+    return False
+
+
+def _legend_handles(*axes, color=None):
+    """The labelled artists of ``axes`` for the legend of a figure, each label once.
+    A faint line is shown at a strength that can be seen, and all lines in ``color`` if it
+    is given."""
+    from copy import copy
+
+    handles = {}
+    for ax in axes:
+        for handle, label in zip(*ax.get_legend_handles_labels(), strict=True):
+            if label in handles:
+                continue
+            if hasattr(handle, "get_alpha") and (handle.get_alpha() or 1.0) < 0.35:
+                handle = copy(handle)
+                handle.set_alpha(0.35)
+            if color is not None:
+                handle = copy(handle)
+                handle.set_color(color)
+            handles[label] = handle
+    return list(handles.values())
 
 
 def plot_task_resource_usage(
     source,
     max_task_lines=200,
     compute_resources=None,
-    filesystem_label="network filesystems",
+    filesystem_label="network file systems",
     save_path=None,
 ):
     """Task-aligned CPU / memory / I/O plots (one figure each).
@@ -1013,11 +1041,11 @@ def plot_task_resource_usage(
     compute_resources : dict, optional
         Replaces the run's ``return_dict["compute_resources"]``
         (:func:`~astroviper.utils.data_partitioning.get_compute_resources`):
-        the worker layout for the shares, ``n_hosts`` for the titles and
+        the worker layout for the shares, ``n_hosts`` for the subtitles and
         ``processing_function_threads`` for the per-task capacity line (drawn
         when it is at least 1).
     filesystem_label : str, optional
-        The file systems the I/O counters count, for the I/O title.
+        The file systems the I/O counters count, for the I/O figure.
     save_path : str, optional
         PNG path with the field ``{figure}``, replaced by ``cpu``, ``memory``
         and ``io``; saved at dpi 150 with a tight bounding box.
@@ -1040,109 +1068,121 @@ def plot_task_resource_usage(
     if "cpu_percent" in df.columns:
         divisors = _worker_share_divisors(df, resources)
     n_hosts = _n_hosts(resources)
-    hosts = _hosts_text(n_hosts) if n_hosts else None
-    share = "approx. per-task share" if divisors is not None else None
-    scope = (
-        "approx. per-task share of worker process"
+    subtitle = count_text(len(df), "tasks")
+    if n_hosts:
+        subtitle += f" on {_hosts_text(n_hosts)}"
+    process = (
+        "the worker process, divided among the tasks that share it"
         if divisors is not None
-        else "per worker process, all threads"
+        else "the worker process with all its threads"
     )
-    axes = {}
-    axes["cpu"] = _plot_task_series(
-        df,
-        "cpu_percent",
-        "CPU (%)",
-        _scope_title("Node-Task CPU Usage", [hosts, scope]),
-        max_task_lines=max_task_lines,
-        divisors=divisors,
+    running = (
+        "The mean is over the tasks that still run, while at least 5 % of them do."
     )
+    options = {"max_task_lines": max_task_lines, "divisors": divisors}
+
+    def _figure(title, ylabel, series, explanation, capacity=None):
+        series = [entry for entry in series if _is_recorded(df, entry[0])]
+        if not series:
+            return None
+        figure, axes = page_figure(2.4)
+        ax = axes[0, 0]
+        for column, color, name, look in series:
+            _plot_task_series(ax, df, column, color=color, name=name, **look, **options)
+        if capacity is not None:
+            label, value = capacity
+            ax.axhline(value, color=MUTED, linestyle="--", linewidth=1.0, label=label)
+            ax.set_ylim(top=max(ax.get_ylim()[1], 1.05 * value))
+        ax.set_xlabel("Time since the start of the task (s)")
+        ax.set_ylabel(ylabel)
+        ax.grid(True, **GRID)
+        ax.set_axisbelow(True)
+        finish_figure(figure, title, subtitle, explanation, _legend_handles(ax))
+        return ax
+
     threads = resources.get("processing_function_threads")
-    if axes["cpu"] is not None and threads is not None and threads >= 1:
-        ax = axes["cpu"]
-        ax.axhline(
-            threads * 100,
-            color="gray",
-            linestyle="--",
-            label=f"per-task capacity ({threads} OpenMP threads)",
-        )
-        ax.set_ylim(top=max(ax.get_ylim()[1], 105 * threads))
-        ax.legend()
-    axes["memory"] = _plot_task_series(
-        df,
-        "memory_rss_bytes",
-        "Resident Memory (GiB)",
-        _scope_title("Node-Task Memory Usage", [hosts, share]),
-        scale=1 / 2**30,
-        max_task_lines=max_task_lines,
-        divisors=divisors,
+    capacity = None
+    if threads is not None and threads >= 1:
+        capacity = (f"{count_text(threads, 'threads')} of a task", 100.0 * threads)
+    in_gib = {"scale": 1 / 2**30}
+    largest = max(
+        (
+            float(np.max(series) - series[0]) / 2**30
+            for column in ("read_chars", "write_chars")
+            if column in df
+            for series in df[column].dropna()
+        ),
+        default=0.0,
     )
+    data_unit, factor = _data_unit(largest)
     # I/O counters are cumulative over the worker process -> rebase per task.
-    io_title = _scope_title(
-        "Node-Task I/O", [hosts, f"syscall-level, counts {filesystem_label}", share]
-    )
-    axes["io"] = _plot_task_series(
-        df,
-        "read_chars",
-        "I/O since task start (GiB)",
-        io_title,
-        scale=1 / 2**30,
-        color="tab:blue",
-        label_prefix="read: ",
-        max_task_lines=max_task_lines,
-        subtract_first=True,
-        divisors=divisors,
-    )
-    if axes["io"] is not None:
-        _plot_task_series(
-            df,
-            "write_chars",
-            "I/O since task start (GiB)",
-            io_title,
-            scale=1 / 2**30,
-            ax=axes["io"],
-            color="tab:orange",
-            label_prefix="write: ",
-            max_task_lines=max_task_lines,
-            subtract_first=True,
-            divisors=divisors,
-        )
-    for ax in axes.values():
-        if ax is not None:
-            ax.figure.tight_layout()
+    counters = {"scale": factor / 2**30, "subtract_first": True}
+    axes = {
+        "cpu": _figure(
+            "CPU of the tasks, from the start of each task",
+            "CPU (%)",
+            [("cpu_percent", COLORS[0], "", {})],
+            f"CPU of {process}; 100 % is one core. {running}",
+            capacity,
+        ),
+        "memory": _figure(
+            "Memory of the tasks, from the start of each task",
+            "Resident memory (GiB)",
+            [("memory_rss_bytes", COLORS[0], "", in_gib)],
+            f"Memory of {process}. {running}",
+        ),
+        "io": _figure(
+            "Data read and written by the tasks, from the start of each task",
+            f"Data ({data_unit})",
+            [
+                ("read_chars", COLORS[0], "read: ", counters),
+                ("write_chars", COLORS[1], "write: ", counters),
+            ],
+            f"Data of {process}, as the system calls count it ({filesystem_label} "
+            "included). A task that has ended keeps its total in the mean.",
+        ),
+    }
     _save_figures(
         {key: None if ax is None else ax.figure for key, ax in axes.items()}, save_path
     )
     return axes
 
 
-def _io_summary(rate, edges, binw, n_running, n_per):
+def _data_text(gib):
+    """An amount of data (GiB) in the unit in which its number is short."""
+    unit, factor = _data_unit(gib)
+    return f"{gib * factor:.3g} {unit}"
+
+
+def _data_unit(gib):
+    """The unit in which an amount of data or a rate (GiB) has a short number."""
+    return next(
+        (unit, factor)
+        for unit, factor in (("TiB", 1 / 1024), ("GiB", 1.0), ("MiB", 1024.0))
+        if abs(gib) * factor >= 1.0 or unit == "MiB"
+    )
+
+
+def _io_summary(rate, edges, n_running, n_per):
     """The I/O footer line of one direction: the total moved, the mean rate
     while at least 95 % of the peak number of tasks run (from the first to the
-    last such bin) and the largest bin inside that window without its first
-    and last bins. ``rate`` is in GiB/s per host for ``n_per`` hosts, or the
-    cluster rate for ``n_per = None``."""
+    last such bin) and the largest bin inside that window. ``rate`` is in GiB/s
+    per host for ``n_per`` hosts, or the cluster rate for ``n_per = None``."""
     width = np.diff(edges)
     full = np.flatnonzero(n_running >= 0.95 * n_running.max())
     i0, i1 = full[0], full[-1]
     steady = slice(i0, i1 + 1)
-    inner = slice(i0 + 1, i1) if i1 - i0 >= 2 else steady
-
-    def _gib(x):
-        return f"{x / 1024:.3g} TiB" if x >= 1024 else f"{x:.3g} GiB"
 
     def _rate(x):
-        if n_per is None:
-            return f"{x:.3g} GiB/s"
-        return f"{x:.3g} GiB/s/host" + (
-            f" ({x * n_per:.3g} cluster-wide)" if n_per > 1 else ""
-        )
+        if n_per is None or n_per == 1:
+            return f"{_data_text(x)}/s"
+        return f"{_data_text(x)}/s per host ({_data_text(x * n_per)}/s on all)"
 
     mean = float(np.average(rate[steady], weights=width[steady]))
     return (
-        f"{_gib((rate * width).sum() * (n_per or 1))} in all; "
-        f"{_rate(mean)} while >= 95 % of peak tasks run "
-        f"({edges[i0]:.0f}-{edges[i1 + 1]:.0f} s); largest {binw:g} s "
-        f"bin there {_rate(float(rate[inner].max()))}"
+        f"{_data_text((rate * width).sum() * (n_per or 1))} in all; "
+        f"{_rate(mean)} on average and {_rate(float(rate[steady].max()))} at most "
+        f"while the run was full ({edges[i0]:.0f} to {edges[i1 + 1]:.0f} s)."
     )
 
 
@@ -1151,7 +1191,7 @@ def plot_cluster_resource_usage(
     compute_resources=None,
     per_host=False,
     node_samples=None,
-    filesystem_label="network filesystems",
+    filesystem_label="network file systems",
     io_notes=None,
     save_path=None,
 ):
@@ -1176,8 +1216,8 @@ def plot_cluster_resource_usage(
     hosts' logical CPUs (dashed) and the worker slots times the processing
     function threads (dotted, when at least 1 and different); on the memory
     figure the hosts' memory (dashed) and the workers' memory limit (dotted,
-    when different). A value that is not known is not drawn. The I/O figure's
-    footer gives, per direction, the total moved, the mean rate while at
+    when different). A value that is not known is not drawn. The text below the
+    I/O figure gives, per direction, the total moved, the mean rate while at
     least 95 % of the peak number of tasks run and the largest bin mean in
     that window; it is logged too.
 
@@ -1197,12 +1237,14 @@ def plot_cluster_resource_usage(
     node_samples : pandas.DataFrame, optional
         A sampler of the whole host (``unixtime`` and ``busy_cores``, each the
         mean over the interval before it) of a run on one host: its busy cores
-        are drawn in black, and the footer gives their mean excess over the
-        worker processes (driver, scheduler, kernel).
+        are drawn as a black dashed line, and the text below the figure gives
+        their mean excess over the worker processes (application, scheduler,
+        operating system).
     filesystem_label : str, optional
-        The file systems the I/O counters count, for the I/O title.
+        The file systems the I/O counters count, for the text below the I/O
+        figure.
     io_notes : sequence of str, optional
-        Further lines of the I/O footer (e.g. a file system health note).
+        Further lines below the I/O figure (e.g. a file system health note).
     save_path : str, optional
         PNG path with the field ``{figure}``, replaced by ``cpu``, ``memory``
         and ``io``; saved at dpi 150 with a tight bounding box.
@@ -1237,14 +1279,13 @@ def plot_cluster_resource_usage(
     grid = 0.5 * (edges[:-1] + edges[1:])
     width = np.diff(edges)
     acc = {key: v[0] / (width * per) for key, v in sums.items()}
-    have_io = "read" in acc
     n_running = acc.pop("running")
-    bin_note = f" ({binw:g} s bin means)"
-    host_scope = " per Host" if per_host else ""
-    per_host_unit = " per host" if per_host else ""
-    hosts = _hosts_text(n_hosts) if n_hosts else None
-    dedup_note = (
-        "\n(samples de-duplicated across tasks sharing a worker)"
+    of_whom = "per host" if per_host else "of all tasks"
+    subtitle = f"Means over {binw:g} s"
+    if n_hosts:
+        subtitle = f"{_hosts_text(n_hosts)}, {subtitle[0].lower()}{subtitle[1:]}"
+    processes = "worker processes that run a task" + (
+        "; a process that several tasks share counts once"
         if divisors is not None
         else ""
     )
@@ -1275,23 +1316,18 @@ def plot_cluster_resource_usage(
     host_cpus = _per(resources.get("n_logical_cpus"))
     if host_cpus is not None:
         cpu_capacities.append(
-            (f"host capacity ({host_cpus:g} logical CPUs)", host_cpus, "--")
+            (f"logical CPUs of the hosts ({host_cpus:g})", host_cpus, "--")
         )
     threads = resources.get("processing_function_threads")
     n_slots = resources.get("n_worker_slots")
     if threads is not None and threads >= 1 and n_slots is not None:
         worker_cores = n_slots * threads / per
         if host_cpus is None or not np.isclose(worker_cores, host_cpus):
-            n_workers = resources.get("n_workers")
-            layout = (
-                f"{n_workers / per:g}w x {n_slots / n_workers:g}t"
-                if n_workers
-                else f"{n_slots / per:g} slots"
-            )
             cpu_capacities.append(
                 (
-                    f"worker capacity ({layout} x {threads} OpenMP = "
-                    f"{worker_cores:g} cores)",
+                    f"{count_text(f'{n_slots / per:g}', 'worker slots')} "
+                    "\N{MULTIPLICATION SIGN} "
+                    f"{count_text(threads, 'threads')} ({worker_cores:g} cores)",
                     worker_cores,
                     ":",
                 )
@@ -1300,7 +1336,7 @@ def plot_cluster_resource_usage(
     host_memory = _per(resources.get("memory_total_bytes"), 1 / 2**30)
     if host_memory is not None:
         memory_capacities.append(
-            (f"host memory ({host_memory:.3g} GiB)", host_memory, "--")
+            (f"memory of the hosts ({host_memory:.3g} GiB)", host_memory, "--")
         )
     worker_memory = _per(resources.get("worker_memory_limit_bytes"), 1 / 2**30)
     if worker_memory is not None and (
@@ -1308,99 +1344,81 @@ def plot_cluster_resource_usage(
     ):
         memory_capacities.append(
             (
-                f"worker memory limit ({worker_memory:.3g} GiB = "
-                f"{worker_memory * 2**30 / 1e9:.3g} GB)",
+                f"memory limit of the workers ({worker_memory:.3g} GiB)",
                 worker_memory,
                 ":",
             )
         )
 
-    def _figure(title, ylabel, curves, capacities=(), footer=()):
-        figure, (ax,), strip = _wall_clock_figure(1, (11, 7), (4, 1))
-        for label, y, color in curves:
-            ax.plot(grid, y, color=color, linewidth=1.5, label=label)
-        for label, y, style in capacities:
-            ax.axhline(y, color="gray", linestyle=style, label=label)
+    def _figure(title, ylabel, curves, explanation, capacities=()):
+        figure, (ax,), strip = _wall_clock_figure(1)
+        for label, y, style in curves:
+            ax.plot(grid, y, linewidth=1.2, label=label, **style)
+        for label, y, dash in capacities:
+            ax.axhline(y, color=MUTED, linestyle=dash, linewidth=1.0, label=label)
         top = max([np.nanmax(y) for _, y, _ in curves] + [y for _, y, _ in capacities])
-        ax.set_ylim(0.0, 1.25 * top)  # headroom for the legend
+        ax.set_ylim(0.0, 1.08 * top if top > 0 else 1.0)
         ax.set_ylabel(ylabel)
-        ax.set_title(title)
-        ax.legend(loc="upper right", ncol=2, fontsize=9)
-        strip.plot(grid, n_running, color="dimgray", linewidth=1)
+        strip.plot(grid, n_running, color=MUTED, linewidth=1)
         strip.set_ylim(0.0, 1.1 * n_running.max())
-        strip.set_ylabel("Running tasks" + ("\nper host" if per_host else ""))
-        footer = [line for line in footer if line]
-        if footer:
-            n_lines = sum(line.count("\n") + 1 for line in footer)
-            figure.tight_layout(rect=(0, 0.02 + 0.03 * n_lines, 1, 1))
-            _add_notes(figure, footer)
-        else:
-            figure.tight_layout()
+        _count_ticks(strip.yaxis, 3)
+        if per_host:
+            strip.set_ylabel("Running tasks\nper host")
+        finish_figure(figure, title, subtitle, explanation, _legend_handles(ax))
         return ax
 
     axes = {}
-    cpu_curves = [("node-task worker processes (sum)", acc["cpu"], "tab:blue")]
-    cpu_footer = []
+    cpu_curves = [("worker processes", acc["cpu"], {"color": COLORS[0]})]
+    explanation = f"Sum over the {processes}."
     if node_cpu is not None:
         cpu_curves.append(
-            ("node total (node sampler: all processes + kernel)", node_cpu, "black")
+            ("all processes of the host", node_cpu, {"color": INK, "linestyle": "--"})
         )
-        cpu_footer.append(
-            "node total minus worker processes: "
-            f"{np.nanmean(node_cpu - acc['cpu']):.2f} cores on average "
-            "(driver, Dask scheduler, kernel)"
+        explanation += (
+            " The other processes of the host (application, scheduler, operating "
+            f"system) use {np.nanmean(node_cpu - acc['cpu']):.2f} cores on average."
         )
     axes["cpu"] = _figure(
-        _scope_title(
-            f"Cluster CPU Usage{host_scope} over the Run",
-            [hosts, "node-task processes"],
-        )
-        + dedup_note,
-        ("Busy cores per host" if per_host else "Busy cores") + bin_note,
+        f"CPU {of_whom} over the run",
+        "Busy cores",
         cpu_curves,
+        explanation,
         cpu_capacities,
-        cpu_footer,
     )
     axes["memory"] = _figure(
-        _scope_title(
-            f"Cluster Memory Usage{host_scope} over the Run",
-            [hosts, "task-running workers only"],
-        )
-        + dedup_note,
-        (
-            "Resident memory per host (GiB)"
-            if per_host
-            else "Total resident memory (GiB)"
-        )
-        + bin_note,
-        [("RSS per host" if per_host else "total RSS", acc["rss"], "tab:blue")],
+        f"Memory {of_whom} over the run",
+        "Resident memory (GiB)",
+        [("worker processes", acc["rss"], {"color": COLORS[0]})],
+        f"Sum over the {processes}. The memory of a worker without a task is not "
+        "recorded.",
         memory_capacities,
     )
-    if have_io:
-        io_footer = [
+    if "read" in acc:
+        io_lines = [
             f"{name}: "
-            + _io_summary(
-                acc[name], edges, binw, n_running, n_hosts if per_host else None
-            )
+            + _io_summary(acc[name], edges, n_running, n_hosts if per_host else None)
             for name in ("read", "write")
         ]
-        logger.info(
-            f"plot_cluster_resource_usage: I/O{per_host_unit}\n    "
-            + "\n    ".join(io_footer)
-        )
+        logger.info("plot_cluster_resource_usage: I/O\n    " + "\n    ".join(io_lines))
+        unit, factor = _data_unit(max(acc["read"].max(), acc["write"].max()))
         axes["io"] = _figure(
-            _scope_title(
-                f"Cluster I/O Rate{host_scope} over the Run",
-                [hosts, f"syscall-level, counts {filesystem_label}"],
-            )
-            + dedup_note,
-            ("I/O rate per host (GiB/s)" if per_host else "Aggregate I/O rate (GiB/s)")
-            + bin_note,
+            f"Data rate {of_whom} over the run",
+            f"Rate ({unit}/s)",
             [
-                ("write", acc["write"], "tab:orange"),
-                ("read", acc["read"], "tab:blue"),
+                ("read", acc["read"] * factor, {"color": COLORS[0]}),
+                (
+                    "write",
+                    acc["write"] * factor,
+                    {"color": COLORS[1], "linestyle": "--"},
+                ),
             ],
-            footer=[*io_footer, *(io_notes or ())],
+            "\n".join(
+                [
+                    *(line[0].upper() + line[1:] for line in io_lines),
+                    f"Counted by the system calls ({filesystem_label} included).",
+                    *(io_notes or ()),
+                ]
+            ),
         )
     else:
         axes["io"] = None
@@ -1415,10 +1433,10 @@ def plot_cluster_resource_usage(
 # Statistics over the worker slots of plot_core_resource_usage: key, legend
 # label, line style, line width.
 _SLOT_STATISTICS = (
-    ("peak", "peak (max over slots)", "--", 1.0),
-    ("mean", "mean", "-", 2.0),
-    ("median", "median", "-.", 1.2),
-    ("min", "min", ":", 1.5),
+    ("peak", "largest", "--", 1.0),
+    ("mean", "mean", "-", 1.8),
+    ("median", "median", "-.", 1.0),
+    ("min", "smallest", ":", 1.3),
 )
 
 
@@ -1638,21 +1656,14 @@ def plot_core_resource_usage(
                     where=running > 1e-6 * width,
                 ),
             }
-            values.update(
-                {
-                    key: 1024.0 * sums[key] / width
-                    for key in ("read", "write")
-                    if key in sums
-                }
-            )
         else:
             values = {
                 "cpu": sums["cpu"] / width,
                 "memory": sums["rss"] / width,
             }
-            values.update(
-                {key: sums[key] / width for key in ("read", "write") if key in sums}
-            )
+        for key in io_keys:
+            if key in sums:
+                values[key] = sums[key] / width
         runs.append(
             {
                 "label": label,
@@ -1667,27 +1678,38 @@ def plot_core_resource_usage(
     if not runs:
         return None
 
+    slot = group == "slot"
     one = len(runs) == 1 and not several
-    bin_note = (
-        f" ({'/'.join(f'{b:g}' for b in dict.fromkeys(r['binw'] for r in runs))} "
-        "s bin means)"
+    widths = "/".join(f"{width:g}" for width in dict.fromkeys(r["binw"] for r in runs))
+    unit = "worker slots" if slot else "hosts"
+    counts = " / ".join(str(run["n_rows"]) for run in runs)
+    if all(run["n_rows"] == 1 for run in runs):
+        unit = unit[:-1]
+    subtitle = f"{counts} {unit}, means over {widths} s"
+    drawn = [
+        (key, label, dash, line_width)
+        for key, label, dash, line_width in _SLOT_STATISTICS
+        if key in statistics
+    ]
+    names = [label for _, label, _, _ in drawn]
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    band = one and "min" in statistics and "peak" in statistics
+    explanation = (
+        f"{listed[0].upper()}{listed[1:]} value over the {'slots' if slot else 'hosts'} "
+        "at each time"
+        + ("; the band lies between the largest and the smallest." if band else ".")
     )
-    counts = (
-        f"({' / '.join(str(r['n_rows']) for r in runs)} "
-        f"{unit if any(r['n_rows'] != 1 for r in runs) else unit[:-1]}"
-    )
-    peak_label = f"peak (max over {unit})"
 
-    def _figure(title, panels):
+    def _figure(title, panels, comment=""):
         figure, axs, strip = _wall_clock_figure(
-            len(panels), (11, 4 + 3 * len(panels)), (*[4] * len(panels), 1)
+            len(panels), 2.2 if len(panels) == 1 else 1.7
         )
         for ax, (key, color, ylabel, references) in zip(axs, panels, strict=True):
             top = 0.0
             for i, run in enumerate(runs):
                 stats = _over_slots(run["values"][key])
-                run_color = color if one else f"C{i}"
-                if one and "min" in statistics and "peak" in statistics:
+                run_color = color if one else COLORS[i % len(COLORS)]
+                if band:
                     ax.fill_between(
                         run["x"],
                         stats["min"],
@@ -1696,57 +1718,67 @@ def plot_core_resource_usage(
                         alpha=0.15,
                         lw=0,
                     )
-                for stat, label, style, lw in _SLOT_STATISTICS:
-                    if stat not in statistics:
-                        continue
-                    label = peak_label if stat == "peak" else label
+                for stat, label, dash, line_width in drawn:
                     ax.plot(
                         run["x"],
                         stats[stat],
                         color=run_color,
-                        ls=style,
-                        lw=lw,
-                        label=label if one else f"{run['label']} ({label})",
+                        ls=dash,
+                        lw=line_width,
+                        label=label if one else f"{run['label']}: {label}",
                     )
                     top = max(top, float(np.nanmax(stats[stat])))
-            for label, value, style in references:
-                ax.axhline(value, color="gray", ls=style, label=label)
+            for label, value, dash in references:
+                ax.axhline(value, color=MUTED, ls=dash, lw=1.0, label=label)
                 top = max(top, value)
-            ax.set_ylim(0.0, 1.25 * top)  # headroom for the legend
-            ax.set_ylabel(ylabel + bin_note)
-            ax.legend(loc="upper right", ncol=3 if one else 2)
-        axs[0].set_title(title)
+            ax.set_ylim(0.0, 1.08 * top if top > 0 else 1.0)
+            ax.set_ylabel(ylabel)
         top = 0.0
         for i, run in enumerate(runs):
             strip.plot(
                 run["x"],
                 run["n_running"],
-                color="dimgray" if one else f"C{i}",
+                color=MUTED if one else COLORS[i % len(COLORS)],
                 linewidth=1,
             )
             top = max(top, float(run["n_running"].max()))
-        if one and group == "slot":
+        if one and slot:
             top = runs[0]["n_rows"]
         strip.set_ylim(0.0, 1.1 * top)
-        strip.set_ylabel("Running tasks")
+        _count_ticks(strip.yaxis, 3)
         if time_unit == "hours":
-            strip.set_xlabel("Wall-clock time since first task start (hours)")
-        figure.tight_layout()
+            strip.set_xlabel(_WALL_CLOCK_LABEL.replace("(s)", "(hours)"))
+        # The panels of one source draw the same lines, each in another color.
+        same = one and len(axs) > 1
+        handles = _legend_handles(
+            *(axs[:1] if one else axs), color=INK if same else None
+        )
+        finish_figure(
+            figure,
+            title,
+            subtitle,
+            "\n".join([" ".join([explanation, comment]).strip(), *_note_lines(notes)]),
+            handles,
+        )
         return axs[0]
 
-    slot = group == "slot"
     axes = {"cpu": None, "memory": None, "io": None}
+    of_each = "of each worker slot" if slot else "of each host"
     if "cpu" in quantities:
         axes["cpu"] = _figure(
-            f"CPU usage per {'worker slot' if slot else 'host'} over the run {counts})",
+            f"CPU {of_each} over the run",
             [
                 (
                     "cpu",
-                    "tab:blue",
-                    "CPU per worker slot (%)" if slot else "Busy cores per host",
+                    COLORS[0],
+                    "CPU (%)" if slot else "Busy cores",
                     [("one core (100 %)", 100.0, "--")] if slot else [],
                 )
             ],
+            "A slot runs one task at a time, with all its threads; between two tasks "
+            "its CPU counts as 0."
+            if slot
+            else "",
         )
     if "memory" in quantities:
         references = []
@@ -1757,7 +1789,7 @@ def plot_core_resource_usage(
             if host_memory is not None:
                 references.append(
                     (
-                        f"host memory per worker slot ({host_memory:.3g} GiB)",
+                        f"memory of the host for one slot ({host_memory:.3g} GiB)",
                         host_memory,
                         "--",
                     )
@@ -1767,50 +1799,41 @@ def plot_core_resource_usage(
             ):
                 references.append(
                     (
-                        f"worker memory limit per slot ({worker_memory:.3g} GiB)",
+                        f"memory limit of a slot ({worker_memory:.3g} GiB)",
                         worker_memory,
                         ":",
                     )
                 )
         axes["memory"] = _figure(
-            f"Memory usage per {'worker slot' if slot else 'host'} over the run "
-            f"{counts}; {'slots running a task' if slot else 'task-running workers'})",
-            [
-                (
-                    "memory",
-                    "tab:blue",
-                    "Resident memory per worker slot (GiB)"
-                    if slot
-                    else "Resident memory per host (GiB)",
-                    references,
-                )
-            ],
+            f"Memory {of_each} over the run",
+            [("memory", COLORS[0], "Resident memory (GiB)", references)],
+            "Only the slots that run a task count."
+            if slot
+            else "Only the workers that run a task count.",
         )
     if io_keys:
         if all(key in run["values"] for run in runs for key in io_keys):
+            unit, factor = _data_unit(
+                max(np.nanmax(run["values"][key]) for run in runs for key in io_keys)
+            )
+            for run in runs:
+                run["values"].update(
+                    {key: factor * run["values"][key] for key in io_keys}
+                )
             axes["io"] = _figure(
-                f"I/O rate per {'worker slot' if slot else 'host'} over the run "
-                f"{counts}; syscall-level, counts network filesystems)",
+                f"Data rate {of_each} over the run",
                 [
-                    (
-                        key,
-                        color,
-                        f"{key.capitalize()} rate per "
-                        + ("worker slot (MiB/s)" if slot else "host (GiB/s)"),
-                        [],
-                    )
-                    for key, color in (("write", "tab:orange"), ("read", "tab:blue"))
+                    (key, color, f"{key.capitalize()} ({unit}/s)", [])
+                    for key, color in (("write", COLORS[1]), ("read", COLORS[0]))
                     if key in io_keys
                 ],
+                "Counted by the system calls, network file systems included.",
             )
         else:
             logger.info(
                 "(no read_chars/write_chars series; skipping the per-slot I/O plot)"
             )
 
-    for key in keys:
-        if axes[key] is not None:
-            _add_notes(axes[key].figure, notes)
     _save_figures(
         {key: axes[key].figure for key in keys if axes[key] is not None}, save_path
     )
@@ -2275,31 +2298,70 @@ def plot_fault_time_correlation(
     return figure
 
 
+# The quantities of plot_task_time_distribution: the title and the label of the axis.
+_TASK_QUANTITIES = {
+    "task_time": ("Time of the tasks", "Time of a task (s)"),
+    "non_io_task_time": (
+        "Time of the tasks without loading and writing",
+        "Time of a task without loading and writing (s)",
+    ),
+    "read_rate": ("Read rate of the tasks", "Read rate of a task (MiB/s)"),
+}
+
+
 def _task_quantity(tasks, quantity, task_columns, read_time_column):
-    """One value per task of ``"task_time"``, ``"non_io_task_time"`` or
-    ``"read_rate"`` (MiB/s: the GiB read over ``read_time_column``, by default
-    the task column). Returns ``(values, axis label, name, GiB read)``; the
-    values are None when the needed columns are absent, the GiB read is the
-    total for the read rate, else 0."""
+    """One value per task of a quantity of :data:`_TASK_QUANTITIES`; the read rate is the
+    data read over ``read_time_column``, by default the task column. Returns ``(values,
+    GiB read)``; the values are None when the needed columns are absent, the GiB read is
+    the total for the read rate, else 0."""
     columns = _task_columns(task_columns)
     if quantity == "task_time":
-        values = _column_values(tasks, columns["task"], task_columns)
-        return values, f"{columns['task']} (s)", columns["task"], 0.0
+        return _column_values(tasks, columns["task"], task_columns), 0.0
     if quantity == "non_io_task_time":
-        values = _non_io_task_time(tasks, task_columns)
-        return values, "non_io_task_time (s)", "non_io_task_time", 0.0
+        return _non_io_task_time(tasks, task_columns), 0.0
     if quantity == "read_rate":
         time_column = read_time_column or columns["task"]
-        label = "per-task read rate (MiB/s, syscall-level)"
         if "read_chars" not in tasks.columns or time_column not in tasks.columns:
-            return None, label, "read rate", 0.0
+            return None, 0.0
         read_gib = _per_task_totals(tasks)["read_gib"].to_numpy(dtype=float)
         rate = read_gib * 1024 / tasks[time_column].to_numpy(dtype=float)
-        return rate, label, "read rate", float(np.nansum(read_gib))
+        return rate, float(np.nansum(read_gib))
     raise ValueError(
-        "quantity must be 'task_time', 'non_io_task_time' or 'read_rate'; "
-        f"got {quantity!r}."
+        f"quantity must be one of {list(_TASK_QUANTITIES)}; got {quantity!r}."
     )
+
+
+def _count_ticks(axis, n_ticks=5):
+    """Put the ticks of a matplotlib axis with a number of tasks, on which everything is
+    drawn, at whole numbers: at least three, if it has as many."""
+    from matplotlib.ticker import MaxNLocator
+
+    low, high = sorted(axis.get_view_interval())
+    n_whole = int(np.floor(high) - np.ceil(low)) + 1
+    axis.set_major_locator(
+        MaxNLocator(
+            nbins=n_ticks,
+            integer=True,
+            steps=[1, 2, 5, 10],
+            min_n_ticks=min(max(n_whole, 1), 3),
+        )
+    )
+
+
+def _source_styles(n_sources):
+    """The look of the lines of several sources: color, marker and dash
+    (:func:`~astroviper.distributed_applications.reports.figure_style.line_style`), or for
+    many sources, which have an order (a scaling series), a color scale."""
+    from matplotlib import colormaps
+
+    if n_sources <= len(COLORS):
+        return [line_style(index) for index in range(n_sources)]
+    # The light end of the color scale has too little contrast to the page.
+    shades = colormaps["viridis"](np.linspace(0.0, 0.7, n_sources))
+    return [
+        {**line_style(index), "color": tuple(shade)}
+        for index, shade in enumerate(shades)
+    ]
 
 
 def plot_task_time_distribution(
@@ -2339,10 +2401,9 @@ def plot_task_time_distribution(
         (:func:`_non_io_task_time`), or the read rate in MiB/s (the GiB read,
         from the ``read_chars`` series, over ``read_time_column``).
     kind : {"cdf", "histogram"}, optional
-        The empirical CDF (sorted values against their rank over the count,
-        ``viridis`` colours) or the histogram: filled for one source or
-        ``pooled``, else step histograms on shared bin edges, one per distinct
-        label.
+        The empirical CDF (sorted values against their rank over the count) or
+        the histogram: filled for one source or ``pooled``, else step histograms
+        on shared bin edges, one per distinct label.
     pooled : bool, optional
         One histogram of all sources' tasks.
     panel_labels : sequence of str, optional
@@ -2379,8 +2440,6 @@ def plot_task_time_distribution(
         labels (unless pooled), and ``panel_labels`` that are not one per
         source of step histograms.
     """
-    from matplotlib import colormaps
-
     if kind not in ("cdf", "histogram"):
         raise ValueError(f"kind must be 'cdf' or 'histogram'; got {kind!r}.")
     entries, several = _source_list(
@@ -2396,9 +2455,8 @@ def plot_task_time_distribution(
     runs = []
     total_read_gib = 0.0
     for (src, label), panel in zip(entries, panel_of, strict=True):
-        tasks = _as_timing_frame(src)
-        values, axis_label, name, read_gib = _task_quantity(
-            tasks, quantity, task_columns, read_time_column
+        values, read_gib = _task_quantity(
+            _as_timing_frame(src), quantity, task_columns, read_time_column
         )
         if values is None:
             continue
@@ -2409,47 +2467,50 @@ def plot_task_time_distribution(
     if not runs:
         logger.info(f"plot_task_time_distribution: no {quantity} values; skipping.")
         return None
-    default_title = (
-        f"Read throughput per task (total {total_read_gib / 1024:.1f} TiB read)"
-        if quantity == "read_rate"
-        else None
-    )
+    default_title, axis_label = _TASK_QUANTITIES[quantity]
+    subtitle = count_text(sum(len(values) for *_, values in runs), "tasks")
+    if quantity == "read_rate":
+        subtitle += (
+            f", {_data_text(total_read_gib)} read in all (counted by the system calls)"
+        )
+    explanation = []
+    handles = None
 
     if kind == "cdf":
-        cmap = colormaps["viridis"]
-        figure, ax = _performance_figure((9, 7))
-        for i, (label, _, values) in enumerate(runs):
+        figure, axes = page_figure(2.2)
+        axes = list(axes[:, 0])
+        for (label, _, values), style in zip(
+            runs, _source_styles(len(runs)), strict=True
+        ):
             values = np.sort(values)
-            ax.plot(
+            axes[0].plot(
                 values,
                 np.arange(1, len(values) + 1) / len(values),
-                color=cmap(i / max(len(runs) - 1, 1)),
-                label=label if label is not None else _count_text(len(values), "tasks"),
+                drawstyle="steps-post",
+                color=style["color"],
+                linestyle="-" if len(runs) == 1 else style["linestyle"],
+                linewidth=1.2,
+                marker=style["marker"] if len(values) <= 60 or len(runs) > 1 else None,
+                markevery=max(1, len(values) // 12) if len(values) > 60 else 1,
+                markersize=3.5,
+                label=label if label is not None else count_text(len(values), "tasks"),
             )
+        explanation.append(
+            "A curve gives the fraction of the tasks whose value is at most the one "
+            "on the axis."
+        )
         if quantile_line is not None:
-            ax.axhline(quantile_line, color="gray", linestyle=":", linewidth=1)
-        ax.set_xlabel(axis_label)
-        ax.set_ylabel("Fraction of tasks")
-        ax.set_title(
-            title or default_title or f"Per-Task Time Distribution (CDF of {name})"
-        )
-        ax.grid(True, color="lightgray")
-        ax.legend(fontsize=8)
-        axes = [ax]
+            axes[0].axhline(quantile_line, color=MUTED, linestyle=":", linewidth=1)
+            explanation.append(f"Dotted: {100 * quantile_line:g} % of the tasks.")
+        axes[0].set_ylim(0.0, 1.05)
+        axes[0].set_ylabel("Fraction of the tasks")
+        if several or runs[0][0] is not None:
+            handles = _legend_handles(axes[0])
     elif pooled or not several:
-        values = np.concatenate([v for *_, v in runs])
-        figure, ax = _performance_figure((10, 6) if pooled else (9, 6))
-        ax.hist(values, bins=bins, color="C0")
-        ax.set_xlabel(axis_label)
-        ax.set_ylabel("Number of tasks")
-        ax.set_title(
-            title
-            or default_title
-            or f"Per-Task Time Distribution ({_count_text(len(values), 'tasks')})"
-        )
-        ax.grid(True, color="lightgray")
-        ax.set_axisbelow(True)
-        axes = [ax]
+        figure, axes = page_figure(2.2)
+        axes = list(axes[:, 0])
+        axes[0].hist(np.concatenate([v for *_, v in runs]), bins=bins, color=COLORS[0])
+        axes[0].set_ylabel("Number of tasks")
     else:
         all_values = np.concatenate([v for *_, v in runs])
         edges = (
@@ -2458,10 +2519,12 @@ def plot_task_time_distribution(
             else np.asarray(bins, dtype=float)
         )
         panel_names = list(dict.fromkeys(panel for _, panel, _ in runs))
-        figure, axes = _performance_figure(
-            (10, 5 * len(panel_names)), len(panel_names), 1, sharex=True, squeeze=False
+        figure, axes = page_figure(
+            1.9 * len(panel_names), len(panel_names), 1, sharex=True
         )
         axes = list(axes[:, 0])
+        names = list(dict.fromkeys(label for label, _, _ in runs))
+        styles = dict(zip(names, _source_styles(len(names)), strict=True))
         for ax, panel in zip(axes, panel_names, strict=True):
             grouped = {}
             for label, run_panel, values in runs:
@@ -2473,20 +2536,30 @@ def plot_task_time_distribution(
                     bins=edges,
                     histtype="step",
                     linewidth=1.2,
+                    color=styles[label]["color"],
+                    linestyle=styles[label]["linestyle"],
                     label=str(label),
                 )
             ax.set_ylabel("Number of tasks")
             if panel is not None:
-                ax.set_title(panel)
-            ax.grid(True, color="lightgray")
-            ax.legend(fontsize=8)
-        axes[-1].set_xlabel(axis_label)
-        if title or default_title:
-            figure.suptitle(title or default_title)
-    if log_counts and kind == "histogram":
-        for ax in axes:
-            ax.set_yscale("log")
-    _add_notes(figure, notes)
+                panel_title(ax, panel)
+        handles = _legend_handles(*axes)
+    for ax in axes:
+        ax.grid(True, **GRID)
+        ax.set_axisbelow(True)
+        if kind == "histogram":
+            if log_counts:
+                ax.set_yscale("log")
+            else:
+                _count_ticks(ax.yaxis)
+    axes[-1].set_xlabel(axis_label)
+    finish_figure(
+        figure,
+        title or default_title,
+        subtitle,
+        "\n".join([" ".join(explanation), *_note_lines(notes)]).strip(),
+        handles,
+    )
     _save_figures({"figure": figure}, save_path)
     return figure
 
@@ -2520,10 +2593,11 @@ def plot_task_phase_times(
     statistic : {"median", "mean"}, optional
         The statistic over the tasks (not used by ``layout="per_task"``).
     layout : {"grouped", "stacked", "per_task"}, optional
-        ``"grouped"``: one bar group per phase, one bar per source, above the
-        statistic in seconds, below its share of the source's statistic of
-        the task column. ``"stacked"``: one bar per source, the phases
-        stacked, the total written above. ``"per_task"`` (one source): every
+        ``"grouped"``: one row per phase with one bar per source, the
+        statistic in seconds, and for several sources in a second panel its
+        share of the source's statistic of the task column (written at the bars
+        of one source). ``"stacked"``: one bar per source, the phases
+        stacked, the total written at its end. ``"per_task"`` (one source): every
         task's phases stacked, the tasks sorted by the task column, with the
         median task time.
     task_columns : dict, optional
@@ -2547,8 +2621,6 @@ def plot_task_phase_times(
         For an unknown ``statistic`` or ``layout``, ``layout="per_task"``
         with several sources and several sources without labels.
     """
-    from matplotlib import colormaps
-
     reduce = _statistic_function(statistic)
     if layout not in ("grouped", "stacked", "per_task"):
         raise ValueError(
@@ -2581,85 +2653,183 @@ def plot_task_phase_times(
     if not names:
         return None
     label_of = [label if label is not None else "" for _, label in entries]
-    statistic_title = statistic.capitalize()
+    legend = several or entries[0][1] is not None
+    styles = _source_styles(len(frames) if layout == "grouped" else len(names))
+    if layout != "grouped":
+        colors = [
+            _SEGMENTS[name][1] if name in _SEGMENTS else style["color"]
+            for name, style in zip(names, styles, strict=True)
+        ]
+    counts = " / ".join(str(len(tasks)) for tasks in frames)
+    single = all(len(tasks) == 1 for tasks in frames)
+    subtitle = "One task" if single else f"{statistic.capitalize()} of {counts} tasks"
+    task_seconds = [
+        float(reduce(tasks[task_column].to_numpy(dtype=float))) for tasks in frames
+    ]
+    explanation = ""
 
     if layout == "grouped":
-        cmap = colormaps["viridis"]
-        x = np.arange(len(names))
-        width = 0.8 / len(frames)
-        figure, (ax_time, ax_share) = _performance_figure(
-            (max(12, 1.5 * len(names)), 10),
-            2,
-            1,
-            sharex=True,
-            gridspec_kw={"hspace": 0.06},
+        # One source has room for its numbers and its shares in one panel.
+        one = len(frames) == 1
+        rows = [wrap_text(_phase_name(name), 3.0 if one else 2.0) for name in names]
+        n_lines = max(row.count("\n") + 1 for row in rows)
+        row_height = max(0.15 * n_lines + 0.05, 0.12 * len(frames) + 0.08)
+        figure, axes = page_figure(
+            row_height * len(names) + 0.45, 1, 1 if one else 2, sharey=True
         )
-        for i, (tasks, run) in enumerate(zip(frames, values, strict=True)):
-            offsets = x - 0.4 + (i + 0.5) * width
-            color = cmap(i / max(len(frames) - 1, 1))
+        axes = list(axes[0])
+        y = np.arange(len(names))
+        height = 0.76 / len(frames)
+        for i, (run, style) in enumerate(zip(values, styles, strict=True)):
             seconds = np.array([reduce(run[name]) for name in names])
-            task_seconds = reduce(tasks[task_column].to_numpy(dtype=float))
-            ax_time.bar(offsets, seconds, width, color=color, label=label_of[i])
-            ax_share.bar(offsets, seconds / task_seconds * 100, width, color=color)
-        ax_time.set_ylabel(f"{statistic_title} time per task (s)")
-        if several or entries[0][1] is not None:
-            ax_time.legend(ncols=min(len(frames), 5), fontsize=8)
-        ax_time.set_title(
-            title
-            or f"{statistic_title} Node-Task Component Times (bottom: % of "
-            f"{statistic} {task_column})"
-        )
-        ax_share.set_ylabel(f"% of {statistic} {task_column}")
-        ax_share.set_xticks(x, names, rotation=30, ha="right")
-        for ax in (ax_time, ax_share):
-            ax.grid(True, axis="y", color="lightgray")
-            ax.set_axisbelow(True)
-    elif layout == "stacked":
-        x = np.arange(len(frames))
-        figure, ax = _performance_figure((2.4 + 2.2 * len(frames), 6))
-        for i, run in enumerate(values):
-            bottom = 0.0
-            for j, name in enumerate(names):
-                height = reduce(run[name])
-                ax.bar(
-                    x[i],
+            shares = 100 * seconds / task_seconds[i]
+            offsets = y - 0.38 + (i + 0.5) * height
+            for ax, widths in zip(axes, (seconds, shares), strict=False):
+                ax.barh(
+                    offsets,
+                    widths,
                     height,
-                    0.55,
-                    bottom=bottom,
-                    color=f"C{j}",
-                    label=name if i == 0 else None,
+                    color=style["color"],
+                    edgecolor="white",
+                    linewidth=0.4,
+                    label=label_of[i],
                 )
-                bottom += height
-            ax.text(x[i], bottom * 1.01, f"{bottom:.0f} s", ha="center", fontsize=9)
-        ax.set_xticks(x, label_of)
-        ax.set_ylabel(f"{statistic_title} time per task (s)")
-        ax.set_title(title or f"{statistic_title} node-task phase times")
-        ax.grid(True, axis="y", color="lightgray")
-        ax.set_axisbelow(True)
-        ax.legend(fontsize=9)
+            if one:
+                _write_bar_values(
+                    axes[0],
+                    offsets,
+                    seconds,
+                    [
+                        f"{_seconds_text(value)} ({number_text(share, 2)} %)"
+                        for value, share in zip(seconds, shares, strict=True)
+                    ],
+                )
+        axes[0].set_yticks(y, rows)
+        axes[0].set_ylim(len(names) - 0.5, -0.5)
+        axes[0].set_xlabel("Time in a task (s)")
+        if one:
+            whole = "the time" if single else f"the {statistic} time"
+            subtitle += (
+                f"; in brackets the part of {whole} of a task, "
+                f"{_seconds_text(task_seconds[0])}"
+            )
+        else:
+            axes[1].set_xlabel(f"Part of the {statistic} time of a task (%)")
+        handles = _legend_handles(axes[0]) if legend else None
+        default_title = "Time of the steps of a task"
+        grid = "x"
+    elif layout == "stacked":
+        figure, axes = page_figure(0.32 * len(frames) + 0.55)
+        axes = [axes[0, 0]]
+        left = np.zeros(len(frames))
+        for name, color in zip(names, colors, strict=True):
+            widths = np.array([reduce(run[name]) for run in values], dtype=float)
+            axes[0].barh(
+                np.arange(len(frames)),
+                widths,
+                0.6,
+                left=left,
+                color=color,
+                edgecolor="white",
+                linewidth=0.6,
+                label=_phase_name(name),
+            )
+            left += widths
+        _write_bar_values(
+            axes[0], np.arange(len(frames)), left, [_seconds_text(s) for s in left]
+        )
+        axes[0].set_yticks(
+            np.arange(len(frames)), [wrap_text(label, 1.5) for label in label_of]
+        )
+        axes[0].set_ylim(len(frames) - 0.5, -0.5)
+        axes[0].set_xlabel("Time in a task (s)")
+        handles = _legend_handles(axes[0])
+        default_title = "Time of the steps of a task"
+        explanation = "The number is the sum of the steps."
+        grid = "x"
     else:
         tasks = frames[0].assign(
             **{f"__phase_{j}": values[0][name] for j, name in enumerate(names)}
         )
         order = tasks.sort_values(task_column, ignore_index=True)
         x = np.arange(len(order))
-        figure, ax = _performance_figure((11, 5.5))
+        figure, axes = page_figure(2.4)
+        axes = [axes[0, 0]]
         bottom = np.zeros(len(order))
-        for j, name in enumerate(names):
+        for j, (name, color) in enumerate(zip(names, colors, strict=True)):
             heights = order[f"__phase_{j}"].to_numpy(dtype=float)
-            ax.bar(x, heights, width=1.0, bottom=bottom, color=f"C{j}", label=name)
+            axes[0].bar(
+                x,
+                heights,
+                width=1.0,
+                bottom=bottom,
+                color=color,
+                label=_phase_name(name),
+            )
             bottom += heights
+        axes[0].stairs(
+            order[task_column],
+            np.arange(len(order) + 1) - 0.5,
+            color=INK,
+            linewidth=1.0,
+            label="whole task",
+        )
         median = float(order[task_column].median())
-        ax.axhline(median, color="0.3", ls="--", lw=1.0, label=f"median {median:.0f} s")
-        ax.set_xlabel("Task (sorted by total time)")
-        ax.set_ylabel("Time (s)")
-        ax.set_title(title or f"Node-task timing breakdown ({len(order)} tasks)")
-        ax.grid(True, axis="y", color="lightgray")
+        axes[0].axhline(
+            median,
+            color=INK,
+            ls="--",
+            lw=1.0,
+            label=f"median of the task time ({number_text(median, 3)} s)",
+        )
+        axes[0].set_xlabel("Tasks, sorted by their time")
+        axes[0].set_ylabel("Time (s)")
+        handles = _legend_handles(axes[0])
+        subtitle = count_text(len(order), "tasks")
+        default_title = "Time of the steps of each task"
+        explanation = "White below the line: time of the task outside of these steps."
+        grid = "y"
+    for ax in axes:
+        ax.grid(True, axis=grid, **GRID)
         ax.set_axisbelow(True)
-        ax.legend(fontsize=9)
-    _add_notes(figure, notes)
+    finish_figure(
+        figure,
+        title or default_title,
+        subtitle,
+        "\n".join([explanation, *_note_lines(notes)]).strip(),
+        handles,
+    )
     _save_figures({"figure": figure}, save_path)
     return figure
+
+
+def _phase_name(name):
+    """A phase for a figure: the headings of the phase layouts, written in capitals, as
+    ordinary words."""
+    if name in _SEGMENTS:
+        return _SEGMENTS[name][0]
+    heading, bracket, rest = str(name).partition("(")
+    if heading.isupper() and len(heading.strip()) > 3:
+        heading = heading.capitalize().replace("i/o", "I/O")
+    return heading + bracket + rest
+
+
+def _write_bar_values(ax, y, widths, texts):
+    """Write ``texts`` at the ends of horizontal bars, with room for them."""
+    widths = np.nan_to_num(np.asarray(widths, dtype=float))
+    # The panel is about 3.5 inches wide.
+    room = 1.0 - (max(text_width(text) for text in texts) + 0.1) / 3.5
+    top = float(widths.max())
+    ax.set_xlim(0.0, top / room if top > 0 else 1.0)
+    for position, width, text in zip(y, widths, texts, strict=True):
+        ax.annotate(
+            text,
+            (width, position),
+            xytext=(3, 0),
+            textcoords="offset points",
+            va="center",
+            fontsize=TEXT_SIZE,
+        )
 
 
 _HOST_MARKERS = ("o", "s", "^", "D", "v", "<", ">", "p", "h", "*")
@@ -2857,11 +3027,12 @@ def plot_task_times_per_host(
     return figure
 
 
+# The quantities of plot_task_maps: title of the panel, name and unit at the color bar.
 _TASK_MAP_PANELS = {
-    "task_time": "task wall time (s)",
-    "peak_rss": "peak RSS (GiB)",
-    "read": "bytes read (GiB, syscall-level)",
-    "cpu": "mean CPU (%)",
+    "task_time": ("Time of the task", "Time", "s"),
+    "peak_rss": ("Largest memory of the worker process", "Memory", "GiB"),
+    "read": ("Data read (counted by the system calls)", "Data", "GiB"),
+    "cpu": ("Mean CPU of the task (100 % is one core)", "CPU", "%"),
 }
 
 
@@ -2966,23 +3137,47 @@ def plot_task_maps(
     if not panels:
         logger.info("plot_task_maps: none of the quantities is recorded.")
         return None
-    figure, axes = _performance_figure(
-        (4.6 * len(panels), 4.4), 1, len(panels), squeeze=False
+    ratio = n_0 / n_1
+    n_columns = min(2, len(panels))
+    n_rows = int(np.ceil(len(panels) / n_columns))
+    width = (FIGURE_WIDTH - 0.3) / n_columns - 0.9
+    # A grid that is much longer than wide is stretched.
+    height = float(np.clip(width * ratio, 1.0, 2.6))
+    figure, axes = page_figure(
+        n_rows * (height + 0.55), n_rows, n_columns, compress=True
     )
-    figure.set_layout_engine("constrained")
-    for ax, key in zip(axes[0], panels, strict=True):
+    for ax in axes.flat[len(panels) :]:
+        ax.set_visible(False)
+    for ax, key in zip(axes.flat, panels, strict=False):
+        title_of_panel, quantity, unit = _TASK_MAP_PANELS[key]
+        factor = 1.0
+        if unit == "GiB":
+            unit, factor = _data_unit(np.nanmax(series[key]))
         grid = np.full((n_0, n_1), np.nan)
-        grid[rows, cols] = series[key]
-        image = ax.imshow(grid, origin="lower", aspect="equal", cmap="viridis")
-        figure.colorbar(image, ax=ax, shrink=0.85)
-        ax.set_title(_TASK_MAP_PANELS[key], fontsize=10)
-        ax.set_xlabel(f"{axis_1} chunk index")
-        ax.set_ylabel(f"{axis_0} chunk index")
-    figure.suptitle(
-        title
-        or f"Per-task maps on the ({axis_0}, {axis_1}) chunk grid ({n_0} x {n_1}) "
-        f"-- task_id = i_{axis_0} * {n_1} + i_{axis_1}",
-        fontsize=11,
+        grid[rows, cols] = series[key] * factor
+        # The colors span at least a tenth of the largest value: tasks that are almost
+        # equal look almost equal.
+        shown = np.append(grid, 0.9 * np.nanmax(grid))
+        image = ax.imshow(
+            grid,
+            origin="lower",
+            aspect="equal" if 0.35 <= ratio <= 3 else "auto",
+            interpolation="nearest",
+            **color_scale(shown),
+        )
+        ax.set_facecolor("#c9ced4")
+        _count_ticks(ax.xaxis, max(1, int(width / 0.5)))
+        _count_ticks(ax.yaxis, max(1, int(height / 0.3)))
+        panel_title(ax, title_of_panel, width)
+        add_color_bar(figure, image, ax, f"{quantity} ({unit})", height)
+        ax.set_xlabel(f"Chunk along {axis_1}")
+        ax.set_ylabel(f"Chunk along {axis_0}")
+    finish_figure(
+        figure,
+        title or "The tasks at the places of their chunks",
+        f"{n_0} \N{MULTIPLICATION SIGN} {n_1} chunks along {axis_0} and {axis_1}",
+        "Each field of a map is a task. Rows or columns that differ point to the layout "
+        "of the data on disk, single fields to a slow worker.",
     )
     _save_figures({"figure": figure}, save_path)
     return figure
@@ -3860,6 +4055,167 @@ document.querySelector('svg').addEventListener('mouseleave',
     return html_path
 
 
+def _draw_bars(ax, start, end, rows, color, height=0.86):
+    """Draw horizontal bars from ``start`` to ``end`` about the heights ``rows``, all in
+    one color, as one artist: a run has tens of thousands of them."""
+    from matplotlib.collections import PolyCollection
+
+    start, end, rows = (np.asarray(v, dtype=float) for v in (start, end, rows))
+    low, high = rows - 0.5 * height, rows + 0.5 * height
+    corners = np.stack(
+        [
+            np.stack(corner, axis=-1)
+            for corner in ((start, low), (end, low), (end, high), (start, high))
+        ],
+        axis=1,
+    )
+    ax.add_collection(
+        PolyCollection(corners, facecolors=color, edgecolors="none", linewidths=0),
+        autolim=False,
+    )
+
+
+def _draw_application_strip(ax, segments, colors, seconds_per_inch):
+    """Draw the steps of the application as a strip, with their names where they fit, and
+    give the entries of the legend: the steps that can be seen, in their order in time,
+    with their durations."""
+    from matplotlib.patches import Patch, Rectangle
+
+    durations = {}
+    for label, start, end in segments:
+        ax.add_patch(
+            Rectangle(
+                (start, 0),
+                end - start,
+                1,
+                facecolor=colors[label],
+                edgecolor=INK,
+                linewidth=0.4,
+            )
+        )
+        durations[label] = durations.get(label, 0.0) + (end - start)
+        if (end - start) / seconds_per_inch > 1.1 * text_width(label) + 0.06:
+            ax.text(
+                0.5 * (start + end),
+                0.47,
+                label,
+                ha="center",
+                va="center",
+                fontsize=TEXT_SIZE,
+            )
+    ax.set_ylim(-0.03, 1.03)
+    ax.set_yticks([0.5], ["application"])
+    ax.tick_params(axis="y", length=0)
+    ax.tick_params(axis="x", length=0)
+    ax.spines[:].set_visible(False)
+    return [
+        Patch(
+            facecolor=colors[label],
+            edgecolor=INK,
+            linewidth=0.4,
+            label=f"{label} ({_seconds_text(seconds)})",
+        )
+        for label, seconds in durations.items()
+        if seconds >= 0.05
+    ]
+
+
+def _seconds_text(seconds):
+    """A duration with the digits that matter."""
+    return f"{seconds:.0f} s" if seconds >= 100 else f"{number_text(seconds, 3)} s"
+
+
+def _short_name(name, width):
+    """``name``, or for a longer one than ``width`` inches its end after an ellipsis: the
+    hosts of a cluster differ in their last characters."""
+    if text_width(name) <= width:
+        return name
+    n = next(
+        n for n in range(len(name) - 1, 0, -1) if text_width(name[-n:]) <= width - 0.12
+    )
+    return "\N{HORIZONTAL ELLIPSIS}" + name[-n:]
+
+
+def _draw_task_lanes(ax, tasks, hosts, n_lanes, height):
+    """Draw the tasks of a task stream (from :func:`assign_task_stream_lanes`) in their
+    lanes, named by host. ``height`` inches is the room for the names."""
+    mapped = tasks[tasks["kind"] == "map"]
+    load_end = mapped["start"] + mapped["T_make_empty_image"] + mapped["T_load"]
+    write_start = mapped["end"] - mapped["T_write"]
+    rows = mapped["row"]
+    _draw_bars(ax, mapped["start"], load_end, rows, _LOAD_COLOR)
+    _draw_bars(ax, load_end, np.maximum(write_start, load_end), rows, _SCIENCE_COLOR)
+    _draw_bars(ax, write_start, mapped["end"], rows, _WRITE_COLOR)
+    reduced = tasks[tasks["kind"] == "reduce"]
+    if len(reduced):
+        _draw_bars(ax, reduced["start"], reduced["end"], reduced["row"], _POST_COLOR)
+    last_rows = tasks.groupby("host_idx")["row"].max().sort_index()
+    for row in last_rows.values[:-1]:
+        ax.axhline(row + 0.5, color=GRID["color"], lw=0.4)
+    step = int(np.ceil(len(hosts) / max(1, height // 0.17)))
+    shown = range(0, len(hosts), step)
+    ax.set_yticks(
+        [tasks.loc[tasks["host_idx"] == index, "row"].mean() for index in shown],
+        [_short_name(str(hosts[index]).split(".")[0], 1.1) for index in shown],
+    )
+    ax.tick_params(axis="y", length=0)
+    ax.set_ylim(-0.6, n_lanes - 0.4)
+
+
+def _add_time_marks(ax, marks, span):
+    """Write the names of times (``{name: time}``) in bold below the x axis; names that
+    are closer than a name is wide go to a second row."""
+    import matplotlib.transforms as mtransforms
+
+    transform = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+    last = None
+    ax.xaxis.labelpad = 14  # below the names
+    for name, time in sorted(marks.items(), key=lambda mark: mark[1]):
+        lower = last is not None and time - last < 0.04 * span
+        ax.annotate(
+            rf"$\mathbf{{{name}}}$",
+            (time, 0.0),
+            xycoords=transform,
+            xytext=(0, -25 if lower else -14),
+            textcoords="offset points",
+            ha="center",
+            va="top",
+            fontsize=TITLE_SIZE,
+        )
+        if lower:
+            ax.xaxis.labelpad = 25
+        last = None if lower else time
+
+
+def _add_duration_labels(ax, tasks, span):
+    """Write the name of its duration on each task of a task stream; a name that would
+    touch the one before it in the lane moves up or down. ``tasks`` gets the column
+    ``tau_level`` with the move (-1, 0 or 1)."""
+    import matplotlib.patheffects as path_effects
+
+    stroke = [path_effects.withStroke(linewidth=1.5, foreground=INK)]
+    tasks["tau_level"] = 0
+    last_in_lane = {}  # row -> (centre, level) of the name before
+    for index, task in tasks.sort_values(["row", "start"]).iterrows():
+        centre = 0.5 * (task["start"] + task["end"])
+        before = last_in_lane.get(task["row"])
+        level = 0
+        if before is not None and centre - before[0] < 0.045 * span:
+            level = 1 if before[1] != 1 else -1
+        last_in_lane[task["row"]] = (centre, level)
+        tasks.at[index, "tau_level"] = level
+        ax.text(
+            centre,
+            task["row"] + 0.30 * level,
+            rf"$\mathbf{{\Delta\tau_{{{int(task['tau_index'])}}}}}$",
+            ha="center",
+            va="center",
+            fontsize=TITLE_SIZE,
+            color="white",
+            path_effects=stroke,
+        )
+
+
 def plot_task_stream(
     source,
     compute_resources=None,
@@ -3882,14 +4238,15 @@ def plot_task_stream(
     pre/post-map regions, parallel efficiencies). Works for both compute
     backends.
 
-    Given the application's step list (``timing_phases``), a thin DRIVER strip
-    is added above the utilization panel: one light-red SETUP segment
-    covering everything before the compute call (the steps of
+    Given the application's step list (``timing_phases``), a thin strip of the
+    application is added above the utilization panel: one light-red setup
+    segment covering everything before the compute call (the steps of
     ``timing_phases`` before ``T_compute_dask_graph`` -- broken down per step
     in the logged summary and in the HTML tooltip), the compute window, and
     the finalize steps after it, placed on the same wall clock, so the plot
     accounts for the ENTIRE time the distributed application was running, not
-    just the task window.
+    just the task window. The legend gives the duration of each of its steps
+    that takes at least 0.05 s.
 
     Parameters
     ----------
@@ -3929,7 +4286,7 @@ def plot_task_stream(
         the tutorial notebook) -- with thousands of tasks the per-task labels
         overlap. Applied to the interactive HTML twin as well. Default False.
     title : str, optional
-        Figure title prefix (e.g. a run name); default "task stream".
+        The title (e.g. a run name); "Task stream" by default.
     save_path : str, optional
         If set, save the figure there (PNG) and log the path.
     html_path : str, optional
@@ -3954,7 +4311,6 @@ def plot_task_stream(
         The figure, or None when ``start_unixtime`` is absent (run recorded
         before the anchor existed) or missing for some tasks.
     """
-    import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
 
     tasks = _as_timing_frame(source)
@@ -4075,28 +4431,22 @@ def plot_task_stream(
                 "plot_task_stream: driver timings given but no absolute compute "
                 "anchors; cannot place the driver strip on the run timeline."
             )
-    summary = []  # the logged decomposition, echoed at the top of the figure
-
-    def _p(line):
-        logger.info(line)
-        summary.append(line)
-
     if title:
         logger.info(f"run: {title}")
     provenance = (
         "lane packing" if measures["n_worker_slots_reconstructed"] else "recorded"
     )
-    _p(
+    logger.info(
         f"  parallelism p              : {n_worker_slots} worker slots "
         f"({provenance}; {_hosts_text(len(hosts))}, {n_lanes} reconstructed lanes)"
     )
-    _p(
+    logger.info(
         f"  T_ideal = W / p            : {ideal:8.1f} s "
         f"(W = Σ Δτ_i = {measures['work']:.1f} s over {measures['n_map_tasks']} "
         f"map + {measures['n_reduce_tasks']} reduce tasks)"
     )
     task_window = measures["task_window"]
-    _p(
+    logger.info(
         f"  task-window makespan       : {task_window:8.1f} s "
         f"(+{task_window - measures['work_map'] / n_worker_slots:.1f} s "
         f"ramp/gaps/tail, {100 * measures['map_busy_fraction']:.1f}% busy "
@@ -4104,7 +4454,7 @@ def plot_task_stream(
     )
     if T_compute:
         if pre_rel is not None:
-            _p(
+            logger.info(
                 f"  T_compute (map+reduce)     : {T_compute:8.1f} s = "
                 f"{measures['pre_map']:.1f} s PRE first task ({pre_label}) + "
                 f"{task_window:.1f} s task window + "
@@ -4112,7 +4462,7 @@ def plot_task_stream(
                 + (f"   [anchors: {anchor_source}]" if anchor_source else "")
             )
         else:
-            _p(
+            logger.info(
                 f"  T_compute (map+reduce)     : {T_compute:8.1f} s "
                 f"(+{measures['post_map']:.1f} s outside the task window)"
             )
@@ -4122,7 +4472,7 @@ def plot_task_stream(
         setup = pre_rel - app_start_rel
         finalize = app_end_rel - post_end_rel
         compute_span = post_end_rel - pre_rel
-        _p(
+        logger.info(
             f"  application total          : {app_total:8.1f} s = "
             f"{setup:.1f} s driver setup + {compute_span:.1f} s compute + "
             f"{finalize:.1f} s finalize (entire distributed application call)"
@@ -4137,28 +4487,30 @@ def plot_task_stream(
             ]
         )
         if steps:
-            _p(f"  driver steps (s)           : {steps}")
+            logger.info(f"  driver steps (s)           : {steps}")
     # The two absolute parallel efficiencies of the paper's Performance
     # Measures section, in the t_0..t_3 / Δτ_i notation of add_time_labels:
     # T_ideal = W / p over the map-reduce window (t_1 = first task start = 0
     # .. t_3 = end of reduce) resp. the end-to-end window (t_0 = application
     # start .. t_3). W includes the reduce tasks.
     if np.isfinite(measures["parallel_efficiency_map_reduce"]):
-        _p(
+        logger.info(
             f"  E map-reduce               : "
             f"{100 * measures['parallel_efficiency_map_reduce']:8.1f} %   "
             "[= (W / p) / (t_3 - t_1)]"
         )
     if np.isfinite(measures["parallel_efficiency_end_to_end"]):
-        _p(
+        logger.info(
             f"  E end-to-end               : "
             f"{100 * measures['parallel_efficiency_end_to_end']:8.1f} % "
             f"  [= (W / p) / (t_3 - t_0)]"
         )
     # Ramp and tail: time to reach 95% of the worker slots / time the last 5%
     # of tasks spend after the 95th-percentile end.
-    _p(f"  ramp to 95% busy           : {measures['time_to_95_percent_busy']:8.1f} s")
-    _p(
+    logger.info(
+        f"  ramp to 95% busy           : {measures['time_to_95_percent_busy']:8.1f} s"
+    )
+    logger.info(
         f"  straggler tail (p95->last) : "
         f"{task_window - measures['p95_task_end']:8.1f} s"
     )
@@ -4166,162 +4518,13 @@ def plot_task_stream(
         busy_r = tr["T_image_cube_task"].sum()
         inside = np.clip(np.minimum(tr["end"], makespan) - tr["start"], 0, None)
         overlap = float(inside.sum() / busy_r) if busy_r else 0.0
-        _p(
+        logger.info(
             f"  reduce nodes (measured)    : {len(tr)} calls, {busy_r:8.1f} s "
             f"busy, window {tr['start'].min():.1f}-{tr['end'].max():.1f} s, "
             f"{100 * overlap:.0f}% of reduce busy inside the map window"
         )
 
     # ---------------- figure ---------------------------------------------- #
-    if driver is not None:
-        fig, (ax_d, ax_u, ax) = plt.subplots(
-            3,
-            1,
-            figsize=(15, 13.8),
-            sharex=True,
-            gridspec_kw={"height_ratios": [0.45, 1, 5], "hspace": 0.05},
-        )
-        for lbl, s, e in d_segs:
-            ax_d.add_patch(plt.Rectangle((s, 0), e - s, 1, color=d_colors[lbl], lw=0))
-        d_dur = {}
-        for lbl, s, e in d_segs:
-            d_dur[lbl] = d_dur.get(lbl, 0.0) + (e - s)
-        # The steps shorter than 0.05 s are not visible in the strip; more
-        # than three steps take two columns, so that the legend stays beside
-        # the strip and clear of the running-task legend below it.
-        d_dur = {lbl: dur for lbl, dur in d_dur.items() if dur >= 0.05}
-        ax_d.legend(
-            handles=[
-                Patch(color=d_colors[lbl], label=f"{lbl} ({dur:.1f} s)")
-                for lbl, dur in d_dur.items()
-            ],
-            loc="upper left",
-            bbox_to_anchor=(1.005, 1.15),
-            fontsize=12,
-            frameon=False,
-            labelspacing=0.3,
-            handlelength=1.4,
-            ncol=1 if len(d_dur) <= 3 else 2,
-        )
-        ax_d.set_ylim(0, 1)
-        ax_d.set_yticks([])
-        ax_d.set_ylabel("driver", fontsize=16)
-    else:
-        fig, (ax_u, ax) = plt.subplots(
-            2,
-            1,
-            figsize=(15, 13),
-            sharex=True,
-            gridspec_kw={"height_ratios": [1, 5], "hspace": 0.04},
-        )
-
-    ax_u.fill_between(ev_t, running, step="post", color=_LOAD_COLOR, alpha=0.35, lw=0)
-    ax_u.plot(
-        ev_t,
-        running,
-        drawstyle="steps-post",
-        color=_LOAD_COLOR,
-        lw=1,
-        label="running map tasks",
-    )
-    if len(tr):
-        rev = np.concatenate([tr["start"].values, tr["end"].values])
-        rdl = np.concatenate([np.ones(len(tr)), -np.ones(len(tr))])
-        ro = np.argsort(rev, kind="stable")
-        ax_u.plot(
-            rev[ro],
-            np.cumsum(rdl[ro]),
-            drawstyle="steps-post",
-            color=_POST_COLOR,
-            lw=1.2,
-            label="running reduce nodes",
-        )
-    ax_u.axhline(
-        n_worker_slots,
-        color="#666666",
-        ls="--",
-        lw=1,
-        label=f"p = {n_worker_slots} worker slots",
-    )
-    ax_u.legend(
-        loc="upper left", bbox_to_anchor=(1.005, 1.0), fontsize=14, frameon=False
-    )
-    if pre_rel is not None:
-        ax_u.axvspan(pre_rel, 0, color=_PRE_COLOR, alpha=0.20)
-        ax_u.axvspan(makespan, post_end_rel, color=_POST_COLOR, alpha=0.25)
-    elif T_compute:
-        ax_u.axvspan(makespan, T_compute, color=_POST_COLOR, alpha=0.25)
-        ax_u.text(
-            0.5 * (makespan + T_compute),
-            0.5 * n_worker_slots,
-            f"{post_label}\n{measures['post_map']:.0f} s",
-            ha="center",
-            fontsize=16,
-            color="#8a4a6d",
-        )
-    ax_u.set_ylabel("running tasks", fontsize=20)
-    ax_u.tick_params(labelsize=20)
-    ax_u.grid(True, alpha=0.25)
-
-    seg_h = 0.9
-    for _, r in t.iterrows():
-        y = r["row"] - seg_h / 2
-        if r["kind"] == "reduce":
-            ax.add_patch(
-                plt.Rectangle(
-                    (r["start"], y),
-                    r["end"] - r["start"],
-                    seg_h,
-                    color=_POST_COLOR,
-                    lw=0,
-                )
-            )
-            continue
-        load_end = r["start"] + r["T_make_empty_image"] + r["T_load"]
-        write_start = r["end"] - r["T_write"]
-        ax.add_patch(
-            plt.Rectangle(
-                (r["start"], y),
-                load_end - r["start"],
-                seg_h,
-                color=_LOAD_COLOR,
-                lw=0,
-            )
-        )
-        ax.add_patch(
-            plt.Rectangle(
-                (load_end, y),
-                max(write_start - load_end, 0),
-                seg_h,
-                color=_SCIENCE_COLOR,
-                lw=0,
-            )
-        )
-        ax.add_patch(
-            plt.Rectangle(
-                (write_start, y), r["T_write"], seg_h, color=_WRITE_COLOR, lw=0
-            )
-        )
-    if pre_rel is not None:
-        ax.axvspan(pre_rel, 0, color=_PRE_COLOR, alpha=0.20)
-        ax.axvspan(makespan, post_end_rel, color=_POST_COLOR, alpha=0.25)
-    elif T_compute:
-        ax.axvspan(makespan, T_compute, color=_POST_COLOR, alpha=0.25)
-    # Host separators + sparse host-name ticks (real yticks, so matplotlib
-    # keeps the axis label clear of them however long the hostnames are).
-    bounds = t.groupby("host_idx")["row"].max().sort_index()
-    for b in bounds.values[:-1]:
-        ax.axhline(b + 0.5, color="#dddddd", lw=0.4)
-    step = max(1, len(hosts) // 24)
-    shown = range(0, len(hosts), step)
-    ax.set_yticks(
-        [t.loc[t["host_idx"] == hi, "row"].mean() for hi in shown],
-        [hosts[hi].split(".")[0] for hi in shown],
-        fontsize=12,
-    )
-    ax.tick_params(axis="y", length=0)
-    ax.tick_params(axis="x", labelsize=20)
-    ax.set_ylim(-1, n_lanes)
     left = pre_rel if pre_rel is not None else 0.0
     right = (
         post_end_rel
@@ -4331,127 +4534,114 @@ def plot_task_stream(
     if driver is not None:
         left = min(left, app_start_rel)
         right = max(right, app_end_rel)
-    ax.set_xlim(left * 1.02 if left < 0 else left, right * 1.005)
-    if driver is not None:
-        # Name the driver segments in place where the name fits (a character
-        # of the 14 pt label is about 1 % of the strip's width); every step is
-        # identified in the legend beside the strip, with its duration.
-        span = right - left
-        for lbl, s, e in d_segs:
-            if e - s > max(0.04, 0.011 * (len(lbl) + 2)) * span:
-                ax_d.text(
-                    (s + e) / 2,
-                    0.5,
-                    lbl,
-                    ha="center",
-                    va="center",
-                    fontsize=14,
-                    color="#333333",
-                )
-    ax.set_ylabel(f"worker processes ({n_lanes} lanes, grouped by host)", fontsize=20)
-    ax.set_xlabel("time since first task start (s)", fontsize=20)
-    if add_time_labels:
-        # Bold efficiency-derivation marks: t_0..t_3 under the x-axis and each
-        # map task's duration Δτ_i on its bar (i = task number).
-        import matplotlib.transforms as mtransforms
+    span = right - left
+    lanes_height = float(np.clip(0.12 * n_lanes + 0.5, 0.9, 4.0))
+    heights = [0.9, lanes_height] if driver is None else [0.24, 0.9, lanes_height]
+    figure, axes = page_figure(
+        sum(heights) + 0.45, len(heights), 1, sharex=True, height_ratios=heights
+    )
+    ax_u, ax = axes[-2, 0], axes[-1, 0]
+    ax.set_xlim(left - 0.01 * span, right + 0.01 * span)
 
-        marks = [(0.0, r"$\mathbf{t_1}$"), (makespan, r"$\mathbf{t_2}$")]
-        if driver is not None:
-            marks.append((app_start_rel, r"$\mathbf{t_0}$"))
-        if t3_rel is not None:
-            marks.append((t3_rel, r"$\mathbf{t_3}$"))
-        trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
-        marks.sort(key=lambda m: m[0])
-        last_x = None  # nearly coincident marks (e.g. t_2/t_3) dodge to a 2nd row
-        for x, lbl in marks:
-            dodged = last_x is not None and (x - last_x) < 0.055 * (right - left)
-            ax.text(
-                x,
-                -0.095 if dodged else -0.048,
-                lbl,
-                transform=trans,
-                ha="center",
-                va="top",
-                fontsize=26,
-            )
-            last_x = None if dodged else x
-        ax.xaxis.labelpad = 96  # keep the axis caption clear of the t marks
-        # Δτ_i on every task, map AND reduce (W = Σ Δτ_i over all). The white
-        # text gets a thin dark stroke so it stays readable where it spills
-        # past a narrow bar, and neighboring labels within a lane closer than
-        # the approximate label width dodge up/down within the lane band.
-        import matplotlib.patheffects as path_effects
+    ax_u.fill_between(ev_t, running, step="post", color=_LOAD_COLOR, alpha=0.25, lw=0)
+    ax_u.plot(
+        ev_t,
+        running,
+        drawstyle="steps-post",
+        color=_LOAD_COLOR,
+        lw=1,
+        label="running tasks",
+    )
+    if len(tr):
+        reduce_t, reducing = _running_task_count(tr["start"].values, tr["end"].values)
+        ax_u.plot(
+            reduce_t,
+            reducing,
+            drawstyle="steps-post",
+            color=_POST_COLOR,
+            lw=1.2,
+            ls=(0, (3, 1)),
+            label="running reductions",
+        )
+    ax_u.axhline(
+        n_worker_slots,
+        color=MUTED,
+        ls="--",
+        lw=1,
+        label=count_text(n_worker_slots, "worker slots"),
+    )
+    ax_u.set_ylim(0.0, 1.1 * max(n_worker_slots, float(running.max())))
+    ax_u.set_ylabel("Running\ntasks")
+    _count_ticks(ax_u.yaxis, 4)
+    ax_u.grid(True, **GRID)
+    ax_u.set_axisbelow(True)
 
-        stroke = [path_effects.withStroke(linewidth=2.5, foreground="#555555")]
-        w_est = 0.045 * (right - left)  # ~label width in data units
-        t["tau_level"] = 0  # shared with the HTML twin
-        last_in_lane = {}  # row -> (center_x, level) of the previous label
-        for i, r in t.sort_values(["row", "start"]).iterrows():
-            cx = (r["start"] + r["end"]) / 2
-            prev = last_in_lane.get(r["row"])
-            level = 0
-            if prev is not None and cx - prev[0] < w_est:
-                level = 1 if prev[1] != 1 else -1
-            last_in_lane[r["row"]] = (cx, level)
-            t.at[i, "tau_level"] = level
-            ax.text(
-                cx,
-                r["row"] + 0.30 * level,
-                rf"$\mathbf{{\Delta\tau_{{{int(r['tau_index'])}}}}}$",
-                ha="center",
-                va="center",
-                fontsize=18,
-                color="white",
-                path_effects=stroke,
-            )
+    _draw_task_lanes(ax, t, hosts, n_lanes, lanes_height)
+    ax.set_xlabel(_WALL_CLOCK_LABEL)
+    ax.set_ylabel(f"{count_text(n_lanes, 'lanes')} by host")
     handles = [
-        Patch(color=_LOAD_COLOR, label="load"),
-        Patch(color=_SCIENCE_COLOR, label="science"),
-        Patch(color=_WRITE_COLOR, label="write"),
-        Patch(color=_PRE_COLOR, alpha=0.35, label=pre_label),
-        Patch(color=_POST_COLOR, alpha=0.4, label=post_label),
+        Patch(color=_LOAD_COLOR, label="loading"),
+        Patch(color=_SCIENCE_COLOR, label="processing"),
+        Patch(color=_WRITE_COLOR, label="writing"),
     ]
     if len(tr):
-        handles.insert(3, Patch(color=_POST_COLOR, label="reduce node (measured)"))
-    ax.legend(
-        handles=handles,
-        loc="upper left",
-        bbox_to_anchor=(1.005, 1.0),
-        fontsize=16,
-        frameon=False,
-    )
-    fig.suptitle(
-        f"{title or 'task stream'}\n"
-        f"ideal {ideal:.0f} s | task window {makespan:.0f} s | "
-        + (f"T_compute {T_compute:.0f} s" if T_compute else "")
-        + (f" | application {app_total:.0f} s" if driver is not None else ""),
-        fontsize=24,
-    )
-    # Efficiency decomposition block above the title; it sits outside the
-    # figure edge, so it relies on the tight bounding box used when saving.
-    # Long lines (e.g. the driver-step breakdown) are wrapped so the block
-    # stays no wider than the figure at this font size.
-    import textwrap
-
-    wrapped = [
-        w
-        for line in summary
-        for w in textwrap.wrap(
-            line, width=88, subsequent_indent=" " * 31, drop_whitespace=False
+        handles.append(Patch(color=_POST_COLOR, label="reduction (joins the results)"))
+    # The time of the computation outside of the tasks: before the first one only with
+    # the anchors of the computation.
+    outside = []
+    if pre_rel is not None:
+        outside = [
+            (pre_rel, 0.0, _PRE_COLOR, "before the first task"),
+            (makespan, post_end_rel, _POST_COLOR, "after the last task"),
+        ]
+    elif T_compute:
+        outside = [(makespan, T_compute, _POST_COLOR, "after the last task")]
+    for start, end, color, label in outside:
+        for panel in (ax_u, ax):
+            panel.axvspan(start, end, color=color, alpha=0.2, lw=0)
+        handles.append(
+            Patch(
+                color=color, alpha=0.3, label=f"{label} ({_seconds_text(end - start)})"
+            )
         )
+    handles += _legend_handles(ax_u)
+    if driver is not None:
+        handles += _draw_application_strip(
+            axes[0, 0], d_segs, d_colors, span / (FIGURE_WIDTH - 1.0)
+        )
+    if add_time_labels:
+        # Bold marks of the derivation of the efficiencies: t_0..t_3 under the x axis and
+        # each task's duration on its bar.
+        marks = {"t_1": 0.0, "t_2": makespan}
+        if driver is not None:
+            marks["t_0"] = app_start_rel
+        if t3_rel is not None:
+            marks["t_3"] = t3_rel
+        _add_time_marks(ax, marks, span)
+        _add_duration_labels(ax, t, span)
+
+    times = [
+        f"ideal time {_seconds_text(ideal)}",
+        f"first to last task {_seconds_text(makespan)}",
     ]
-    fig.text(
-        0.02,
-        1.002,
-        "\n".join(wrapped),
-        va="bottom",
-        ha="left",
-        fontsize=18,
-        family="monospace",
+    if T_compute:
+        times.append(f"computation {_seconds_text(T_compute)}")
+    if driver is not None:
+        times.append(f"application {_seconds_text(app_total)}")
+    counts = count_text(len(tm), "tasks")
+    if len(tr):
+        counts += f" and {count_text(len(tr), 'reductions')}"
+    finish_figure(
+        figure,
+        title or "Task stream",
+        f"{counts} on {count_text(n_worker_slots, 'worker slots')} of "
+        f"{_hosts_text(len(hosts))}: {', '.join(times)}",
+        "Each bar is a task in the lane of the worker slot that ran it; a slot without a "
+        "task is white. The ideal time is the summed time of the tasks divided by the "
+        "number of worker slots.",
+        handles,
     )
-    if save_path is not None:
-        fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        logger.info(f"wrote {save_path}")
+    _save_figures({"figure": figure}, save_path)
     if html_path is not None:
         _write_task_stream_html(
             t,
@@ -4472,7 +4662,7 @@ def plot_task_stream(
             driver=driver,
             add_time_labels=add_time_labels,
         )
-    return fig
+    return figure
 
 
 _SCALING_TITLES = {

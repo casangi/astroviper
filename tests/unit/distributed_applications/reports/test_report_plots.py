@@ -1,4 +1,8 @@
-"""Unit tests for astroviper.distributed_applications.reports.report_plots (headless matplotlib)."""
+"""Unit tests for astroviper.distributed_applications.reports.report_plots.
+
+Each figure is drawn without a display, and each of its texts must be readable: none is
+cut and none overlaps another one (:func:`tests.utils.figures.text_problems`).
+"""
 
 from __future__ import annotations
 
@@ -11,19 +15,25 @@ import pytest
 import xarray as xr
 from matplotlib.figure import Figure
 
+from astroviper.distributed_applications.reports.figure_style import FIGURE_WIDTH
 from astroviper.distributed_applications.reports.report_plots import (
     _asinh_ticks,
     _spectral_windows,
+    ordinal,
     plane_maximum_detections,
     plot_antenna_positions,
     plot_continuum_selection,
     plot_continuum_subtraction,
+    plot_cycle_convergence,
     plot_deconvolution_summary,
     plot_image_statistics,
+    plot_mask,
     plot_plane_deconvolution_summary,
-    plot_point_spread_function_cross_sections,
+    plot_point_spread_function,
     plot_restoring_beam_axes,
     plot_signed_images,
+    plot_sky_images,
+    plot_sources,
     plot_spectra,
     plot_stokes_images,
     plot_uv_coverage,
@@ -33,22 +43,71 @@ from astroviper.distributed_applications.reports.report_plots import (
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
     point_spread_function_gaussian_fit,
 )
+from tests.utils.figures import figure_texts, text_problems
 
 ARCSEC = np.pi / (180 * 3600)
 CELL = np.array([-0.1, 0.15]) * ARCSEC  # different pixel sizes along l and m
 
 
+def _check(figure, n_axes):
+    """A figure of a report has the width of a page, does not belong to pyplot, and each of
+    its texts can be read."""
+    assert isinstance(figure, Figure)
+    assert figure.canvas.manager is None
+    assert figure.get_size_inches()[0] == FIGURE_WIDTH
+    assert len([ax for ax in figure.axes if ax.get_visible()]) == n_axes
+    assert text_problems(figure) == []
+
+
+def _panels(figure):
+    """``{title: axes}`` of the visible panels of a figure."""
+    return {
+        ax.get_title().replace("\n", " "): ax
+        for ax in figure.axes
+        if ax.get_visible() and ax.get_title()
+    }
+
+
+def _plane_panels(figure, stokes):
+    """``{row: {Stokes plane: axes}}`` of the panels with a column for each plane."""
+    panels = [ax for ax in figure.axes if ax.get_title().startswith("Stokes")]
+    rows = [panels[i : i + len(stokes)] for i in range(0, len(panels), len(stokes))]
+    return {
+        row[0].get_ylabel().replace("\n", " "): dict(zip(stokes, row, strict=True))
+        for row in rows
+    }
+
+
+def _axis(n, cell):
+    """The coordinates of ``n`` pixels with the direction of the image at pixel n // 2."""
+    return (np.arange(n) - n // 2) * cell
+
+
 def _gaussian_plane(beam, shape=(129, 129), cell=CELL):
-    """A Gaussian of ``beam`` in the convention of the PSF fit: the major axis
-    along ``(sin(pa), -cos(pa))`` in the frame of the pixel axes."""
+    """A Gaussian of ``beam`` (position angle from north through east) in an image whose
+    pixels go to the west along l and to the north along m."""
     major, minor, pa = beam
-    l_offset = (np.arange(shape[0]) - shape[0] // 2) * abs(cell[0])
-    m_offset = (np.arange(shape[1]) - shape[1] // 2) * abs(cell[1])
-    l_grid, m_grid = np.meshgrid(l_offset, m_offset, indexing="ij")
-    along_major = l_grid * np.sin(pa) - m_grid * np.cos(pa)
-    along_minor = l_grid * np.cos(pa) + m_grid * np.sin(pa)
+    l_grid, m_grid = np.meshgrid(
+        _axis(shape[0], cell[0]), _axis(shape[1], cell[1]), indexing="ij"
+    )
+    along_major = l_grid * np.sin(pa) + m_grid * np.cos(pa)
+    along_minor = l_grid * np.cos(pa) - m_grid * np.sin(pa)
     return np.exp(
         -4.0 * np.log(2.0) * ((along_major / major) ** 2 + (along_minor / minor) ** 2)
+    )
+
+
+def _planes(values, stokes, cell=ARCSEC):
+    """An image ``(polarization, l, m)`` of square pixels."""
+    _, n_l, n_m = np.shape(values)
+    return xr.DataArray(
+        values,
+        dims=("polarization", "l", "m"),
+        coords={
+            "polarization": list(stokes),
+            "l": _axis(n_l, -cell),
+            "m": _axis(n_m, cell),
+        },
     )
 
 
@@ -90,8 +149,8 @@ def test_cross_sections_follow_the_fitted_beam():
             "time": [0.0],
             "frequency": [1e11],
             "polarization": ["I"],
-            "l": (np.arange(n_l) - n_l // 2) * CELL[0],
-            "m": (np.arange(n_m) - n_m // 2) * CELL[1],
+            "l": _axis(n_l, CELL[0]),
+            "m": _axis(n_m, CELL[1]),
         },
         attrs={
             "data_groups": {"image": {"point_spread_function": "POINT_SPREAD_FUNCTION"}}
@@ -114,35 +173,150 @@ def test_cross_sections_stay_inside_the_image():
     assert cuts["major"]["offset"].max() == pytest.approx(half_width)
 
 
-def _assert_pyplot_free(figure, n_axes):
-    assert isinstance(figure, Figure)
-    assert len(figure.axes) >= n_axes
-    assert figure.canvas.manager is None  # not registered with pyplot
-
-
 def test_point_spread_function_figure():
     beam = (2.0 * ARCSEC, 1.0 * ARCSEC, 0.3)
-    figure = plot_point_spread_function_cross_sections(
-        _gaussian_plane(beam), beam, CELL, title="beam"
+    plane = _gaussian_plane(beam)
+    figure = plot_point_spread_function(
+        plane, _axis(129, CELL[0]), _axis(129, CELL[1]), beam, subtitle="Stokes I"
     )
-    _assert_pyplot_free(figure, 3)
+    _check(figure, 7)  # two images with their color bars and three cuts
+    title, subtitle, explanation, *legend = figure_texts(figure)
+    assert (title, subtitle) == ("Point spread function", "Stokes I")
+    assert "2 × 1 arcsec, position angle 17" in explanation
+    assert legend == ["point spread function", "fitted Gaussian"]
+    cuts = point_spread_function_cross_sections(plane, beam, CELL)
+    panel = _panels(figure)["Along the minor axis fitted width 1 arcsec"]
+    psf, gaussian = panel.get_lines()[-2:]
+    for line, name in ((psf, "psf"), (gaussian, "gaussian")):
+        np.testing.assert_allclose(line.get_ydata(), cuts["minor"][name])
 
 
 @pytest.mark.parametrize("stretch", ["linear", "asinh"])
 def test_stokes_images(stretch):
-    planes = xr.DataArray(
-        np.random.default_rng(1).normal(size=(2, 16, 12)),
-        dims=("polarization", "l", "m"),
-        coords={
-            "polarization": ["I", "Q"],
-            "l": -np.arange(16) * ARCSEC,
-            "m": np.arange(12) * ARCSEC,
-        },
+    values = 1e-3 * np.random.default_rng(1).normal(size=(2, 16, 12))
+    values[0] = np.abs(values[0])
+    figure = plot_stokes_images(
+        _planes(values, "IQ"), "Restored image", stretch=stretch, beam=[3e-5, 2e-5, 0.4]
     )
-    figure = plot_stokes_images(planes, title="t", colorbar_label="Jy", stretch=stretch)
-    _assert_pyplot_free(figure, 4)  # two images and their color bars
-    image_axes = figure.axes[0]
-    assert image_axes.get_xlim()[0] > image_axes.get_xlim()[1]  # east to the left
+    _check(figure, 4)  # two images and their color bars
+    panels = _panels(figure)
+    for stokes, plane in zip("IQ", values, strict=True):
+        ax = panels[f"Stokes {stokes}"]
+        np.testing.assert_allclose(ax.images[0].get_array(), 1e3 * plane.T)
+        assert ax.get_xlim()[0] > ax.get_xlim()[1]  # east to the left
+    assert panels["Stokes I"].get_xlabel() == "Offset to the east (arcsec)"
+    assert panels["Stokes I"].get_ylabel() == "Offset to the north (arcsec)"
+    bars = [ax for ax in figure.axes if ax not in panels.values()]
+    assert [ax.get_ylabel() for ax in bars] == ["Brightness (mJy per beam)"] * 2
+    # Q is signed: its scale is symmetric about 0
+    low, high = panels["Stokes Q"].images[0].get_clim()
+    assert low == -high == pytest.approx(-1e3 * np.abs(values[1]).max())
+    assert panels["Stokes I"].images[0].get_clim()[0] == 0.0
+    # (3e-5, 2e-5) rad
+    assert "6.19 × 4.13 arcsec, position angle 23" in figure_texts(figure)[1]
+
+
+def test_stokes_images_keep_a_one_pixel_source_of_a_large_image():
+    """An image with more pixels than the figure has dots is drawn in blocks, each with its
+    value of largest magnitude: a source of one pixel stays at its value."""
+    n = 2563
+    values = np.zeros((1, n, n))
+    values[0, 777, 401] = 1.0
+    values[0, 10, 20] = -2.0
+    values[0, :, :5] = np.nan
+    figure = plot_stokes_images(_planes(values, "I"), "Large")
+    _check(figure, 2)
+    drawn = np.ma.masked_invalid(figure.axes[0].images[0].get_array())
+    assert max(drawn.shape) < 1400  # dots of 7 inches at 200 per inch
+    assert drawn.max() == 1.0 and drawn.min() == -2.0
+    text = (
+        "Each dot of an image is the largest value (without its sign) of 4 × 4 pixels."
+    )
+    assert text in figure_texts(figure)[1]
+
+
+@pytest.mark.parametrize("shape", [(40, 40), (300, 24), (16, 200)])
+def test_sky_images_with_everything(shape):
+    """Contours, directions of the electric field, a note and a beam, in images that are
+    square, much wider than high and much higher than wide."""
+    rng = np.random.default_rng(3)
+    l, m = _axis(shape[0], -60 * ARCSEC), _axis(shape[1], 60 * ARCSEC)
+    plane = np.exp(-((l[:, None] / (l[0] / 2)) ** 2) - (m / (m[0] / 2)) ** 2)
+    stokes_q, stokes_u = 0.1 * plane, 0.05 * plane
+    panels = [
+        {
+            "plane": plane,
+            "title": "Total intensity",
+            "contours": [(plane, (0.1, 0.5), "-")],
+            "electric_field": (stokes_q, stokes_u, plane > 0.2),
+            "stretch": "asinh",
+        },
+        {
+            "plane": 1e-9 * rng.normal(size=shape),
+            "title": "Difference",
+            "quantity": "Difference",
+            "signed": True,
+            "limit": 2e-9,
+            "note": "rms 1 nJy per beam",
+        },
+        {"plane": np.zeros(shape), "title": "Nothing"},
+        {"plane": np.full(shape, np.nan), "title": "No value"},
+    ]
+    figure = plot_sky_images(
+        panels,
+        l,
+        m,
+        "Four images",
+        "Stokes I, 3 GHz",
+        "Lines: contours.",
+        beam=[4 * 60 * ARCSEC, 3 * 60 * ARCSEC, 0.5],
+    )
+    _check(figure, 8)
+    drawn = _panels(figure)
+    assert drawn["Difference"].images[0].get_clim() == pytest.approx((-2.0, 2.0))
+    notes = [t.get_text() for name in drawn for t in drawn[name].texts]
+    assert {"rms 1 nJy per beam", "0 in all pixels", "no finite value"} <= set(notes)
+    assert "Grey: pixels without a value" in figure_texts(figure)[2]
+
+
+def test_sources_and_mask():
+    """The cut-outs have the source at 0, a row for each source, and the edge of the mask."""
+    plane = _gaussian_plane((2 * ARCSEC, ARCSEC, 0.4), (21, 21), (-ARCSEC, ARCSEC))
+    mask = plane > 0.5
+    l, m = _axis(21, -ARCSEC), _axis(21, ARCSEC)
+
+    def source(number, centre):
+        return {
+            "title": f"Source {number}, 5 arcsec to the east and 7 arcsec to the north",
+            "l": l + centre[0],
+            "m": m + centre[1],
+            "centre": centre,
+            "panels": [
+                {
+                    "plane": plane,
+                    "title": "Restored image",
+                    "contours": [(mask, [0.5], "-")],
+                },
+                {"plane": 1e-4 * plane, "title": "Model", "unit": "Jy/pixel"},
+                {"plane": 1e-6 * plane, "title": "Residual", "signed": True},
+            ],
+        }
+
+    sources = [source(1, (5 * ARCSEC, 7 * ARCSEC)), source(2, (-9 * ARCSEC, ARCSEC))]
+    figure = plot_sources(
+        sources, "The brightest sources", beam=[2 * ARCSEC, ARCSEC, 0.4]
+    )
+    _check(figure, 12)
+    first = figure.axes[0]
+    assert first.get_xlim() == pytest.approx((10.5, -10.5))  # edges of the pixels
+    np.testing.assert_array_equal(first.images[0].get_array(), plane.T)
+    figure = plot_mask(plane, mask, l, m, "The clean mask", "Stokes I")
+    _check(figure, 2)
+    vertices = np.concatenate(
+        [path.vertices for path in figure.axes[0].collections[0].get_paths()]
+    )
+    edge = np.abs(np.where(mask)[0] - 10).max() + 0.5  # pixels from the source
+    assert np.abs(vertices[:, 0]).max() == pytest.approx(edge, abs=1e-6)
 
 
 def test_asinh_ticks_avoid_the_linear_part():
@@ -151,94 +325,186 @@ def test_asinh_ticks_avoid_the_linear_part():
     assert ticks == pytest.approx([-0.1, 0.0, 0.1, 1.0])
 
 
-def test_spectra_and_deconvolution_summary():
-    frequency = np.array([372.7626, 372.7632, 372.7638]) * 1e9
-    figure = plot_spectra(frequency, np.ones((3, 2)), ["I", "Q"], "Jy")
-    _assert_pyplot_free(figure, 2)
-    assert figure.axes[0].xaxis.get_major_formatter().get_useOffset() is False
+FREQUENCY = np.array([372.7626, 372.7632, 372.7638]) * 1e9
 
-    shape = (3, 2)
-    iterations = np.full(shape, 300.0)
-    iterations[1] = 0.0  # channel 1 never deconvolved
-    figure = plot_deconvolution_summary(
-        frequency,
-        ["I", "Q"],
-        np.ones(shape),
-        {1: [2, 2, 2], 2: [1, 1, 1]},
-        iterations,
-        [2, 2, 2],
-        np.full(shape, -0.2),
-        np.full(shape, 0.01),
-        np.full(shape, np.nan),
-        np.ones(shape),
-        {1: "Reached max_iter"},
-        {1: "Reached max_iter_per_cycle_updated", 2: "Reached threshold_per_cycle"},
-        threshold=np.full(shape, 2.5e-3),
-        title="t",
+
+@pytest.mark.parametrize("n_channel", [1, 3, 400])
+def test_spectra(n_channel):
+    frequency = 372.7626e9 + 6e5 * np.arange(n_channel)
+    values = 1e-3 * np.random.default_rng(3).normal(size=(n_channel, 4))
+    figure = plot_spectra(
+        frequency, values, list("IQUV"), "Flux of the source", "Flux", "Jy"
     )
-    _assert_pyplot_free(figure, 8)
-    axes = figure.axes
-    assert not axes[7].axison  # the empty eighth panel
-    assert axes[2].get_yscale() == "symlog"
-    assert "4 of 6 planes deconvolved" in axes[2].get_title()
-    peak = axes[4]
+    _check(figure, 4)
+    assert figure.axes[0].get_ylabel() == "Flux (mJy)"
+    np.testing.assert_allclose(figure.axes[1].lines[-1].get_ydata(), 1e3 * values[:, 1])
+
+
+def _summary_arguments(frequency, stokes, **changes):
+    """The arguments of :func:`plot_deconvolution_summary` for a run whose planes did 300
+    iterations from 0.2 to 0.01 Jy/beam."""
+    shape = (len(frequency), len(stokes))
+    return {
+        "frequency": frequency,
+        "stokes": stokes,
+        "imaging_stop_code": np.ones(shape),
+        "model_update_stop_code_counts": {},
+        "iterations": np.full(shape, 300.0),
+        "imaging_cycles": np.full(shape[0], 2),
+        "peakres_start": np.full(shape, -0.2),
+        "peakres_final": np.full(shape, 0.01),
+        "entropy": np.full(shape, np.nan),
+        "residual_rms": np.ones(shape),
+        "imaging_stop_descriptions": {1: "limit of the iterations reached"},
+        "model_update_stop_descriptions": {1: "iteration limit of the cycle"},
+        **changes,
+    }
+
+
+def test_deconvolution_summary():
+    iterations = np.full((3, 2), 300.0)
+    iterations[1, 0] = 0.0  # Stokes I of channel 1 was never deconvolved
+    figure = plot_deconvolution_summary(
+        **_summary_arguments(
+            FREQUENCY,
+            ["I", "Q"],
+            iterations=iterations,
+            model_update_stop_code_counts={1: [2, 0, 2], 2: [1, 1, 4]},
+            threshold=np.full((3, 2), 2.5e-3),
+        ),
+        subtitle="t",
+    )
+    _check(figure, 4 + 3 * 2)  # one is the color bar of the model updates
+    panels = _panels(figure)
+    rows = _plane_panels(figure, "IQ")
+    # the entropy was not calculated
+    assert list(rows) == ["Iterations", "Largest residual", "Rms of the residual"]
+    updates = panels["Why the model updates of each channel ended (white: none)"]
+    # the code without a text keeps its number
+    names = [label.get_text() for label in updates.get_yticklabels()]
+    assert names == ["iteration limit of the cycle", "code 2"]
+    counts = np.ma.filled(updates.collections[0].get_array().reshape(2, 3), 0.0)
+    np.testing.assert_array_equal(np.nan_to_num(counts), [[2, 0, 2], [1, 1, 4]])
+    peak = rows["Largest residual"]["I"]
     assert peak.get_yscale() == "log"
-    lines = {line.get_label(): line for line in peak.get_lines()}
-    np.testing.assert_allclose(lines["start, Stokes I"].get_ydata(), 0.2)
-    np.testing.assert_allclose(lines["final, Stokes Q"].get_ydata(), 0.01)
-    assert lines["start, Stokes I"].get_alpha() == pytest.approx(0.45)
-    assert lines["threshold 2.5 mJy"].get_ydata()[0] == pytest.approx(2.5e-3)
-    for ax in axes[:7]:  # the never deconvolved channel is shaded everywhere
-        assert len(ax.collections) == 1
-    assert axes[5].xaxis.get_label().get_text() == "frequency (GHz)"
-    assert axes[6].xaxis.get_label().get_text() == "frequency (GHz)"
+    assert peak.get_title() == "Stokes I (mJy/beam)"
+    final, start, threshold = peak.lines
+    np.testing.assert_allclose(start.get_ydata(), 200.0)
+    np.testing.assert_allclose(final.get_ydata(), 10.0)
+    assert start.get_markerfacecolor() == "none" and final.get_linestyle() == "-"
+    assert threshold.get_ydata()[0] == pytest.approx(2.5)
+    for row in rows.values():  # the channel without an iteration is shaded
+        (shade,) = row["I"].patches
+        assert shade.get_width() == pytest.approx(np.diff(final.get_xdata())[0])
+        assert not row["Q"].patches
+    texts = figure_texts(figure)
+    assert "no iteration" in texts and "threshold" in texts
+    assert "5 of 6 planes were deconvolved" in texts[2]
 
 
-def test_deconvolution_summary_threshold_per_plane_and_no_shading():
-    frequency = np.array([1.0, 1.1]) * 1e9
-    shape = (2, 1)
+def test_deconvolution_summary_threshold_of_each_plane():
+    frequency = np.array([1.0, 1.1, 1.2]) * 1e9
     figure = plot_deconvolution_summary(
-        frequency,
-        ["I"],
-        np.ones(shape),
-        {},
-        np.full(shape, 5.0),
-        [1, 1],
-        np.full(shape, np.nan),
-        np.full(shape, np.nan),
-        np.ones(shape),
-        np.ones(shape),
-        {},
-        {},
-        threshold=np.array([[1e-3], [2e-3]]),
-    )
-    peak = figure.axes[4]
-    assert peak.get_yscale() == "linear"  # no peak residual recorded
-    threshold = [
-        line for line in peak.get_lines() if line.get_label() == "threshold, Stokes I"
-    ]
-    np.testing.assert_allclose(threshold[0].get_ydata(), [1e-3, 2e-3])
-    assert all(len(ax.collections) == 0 for ax in figure.axes)
-    assert figure.get_suptitle() == ""
-    # no threshold for None or 0
-    for value in (None, 0.0):
-        figure = plot_deconvolution_summary(
+        **_summary_arguments(
             frequency,
             ["I"],
-            np.ones(shape),
-            {},
-            np.full(shape, 5.0),
-            [1, 1],
-            np.full(shape, 0.5),
-            np.full(shape, 0.1),
-            np.ones(shape),
-            np.ones(shape),
-            {},
-            {},
-            threshold=value,
+            peakres_start=np.full((3, 1), np.nan),
+            peakres_final=np.full((3, 1), np.nan),
+            entropy=np.ones((3, 1)),
+            threshold=np.array([[1e-3], [2e-3], [4e-3]]),
         )
-        labels = [line.get_label() for line in figure.axes[4].get_lines()]
-        assert not any(label.startswith("threshold") for label in labels)
+    )
+    _check(figure, 2 + 4)  # no reason of a model update was recorded
+    rows = _plane_panels(figure, "I")
+    assert list(rows)[-1] == "Entropy of the residual"
+    threshold = rows["Largest residual"]["I"].lines[-1].get_ydata()
+    np.testing.assert_allclose(threshold, [1, 2, 4])  # mJy
+    assert not rows["Iterations"]["I"].patches
+    for value in (None, 0.0):
+        figure = plot_deconvolution_summary(
+            **_summary_arguments(frequency, ["I"], threshold=value)
+        )
+        assert len(_plane_panels(figure, "I")["Largest residual"]["I"].lines) == 2
+        assert "threshold" not in figure_texts(figure)
+
+
+def test_deconvolution_summary_marks_a_residual_of_zero():
+    text = "the residual looks like noise after a long name of the reason"
+    figure = plot_deconvolution_summary(
+        **_summary_arguments(
+            np.array([1e9]),
+            ["I", "V"],
+            imaging_stop_code=np.full((1, 2), 2.0),
+            peakres_start=np.array([[1.0, 0.0]]),
+            peakres_final=np.array([[0.0, 0.0]]),
+            imaging_stop_descriptions={2: text},
+        )
+    )
+    _check(figure, 2 + 3 * 2)
+    peak = _plane_panels(figure, "IV")["Largest residual"]["I"]
+    zero = peak.lines[-1]
+    assert zero.get_ydata()[0] == pytest.approx(peak.get_ylim()[0])
+    assert (
+        "A triangle at the lower end of an axis stands for 0."
+        in (figure_texts(figure)[1])
+    )
+    ended = _panels(figure)["Why the imaging cycles of each plane ended"]
+    assert ended.get_yticklabels()[0].get_text().replace("\n", " ") == text
+
+
+def test_deconvolution_summary_lines_break_between_spectral_windows():
+    frequency = np.array([1.0, 1.001, 1.002, 2.0, 2.001]) * 1e9
+    iterations = np.array([3, 3, 0, 0, 3]).reshape(5, 1)
+    figure = plot_deconvolution_summary(
+        **_summary_arguments(
+            frequency,
+            ["I"],
+            iterations=iterations,
+            model_update_stop_code_counts={1: np.arange(1, 6)},
+            entropy=np.ones((5, 1)),
+            residual_rms=np.arange(5.0).reshape(5, 1),
+            threshold=np.arange(1.0, 6.0).reshape(5, 1) * 1e-3,
+        )
+    )
+    _check(figure, 4 + 4)
+    rows = _plane_panels(figure, "I")
+    cycles = _panels(figure)["Imaging cycles of each channel"]
+    for ax in [cycles, *(row["I"] for row in rows.values())]:
+        for line in ax.lines:
+            assert len(line.get_xdata()) == 6
+            assert np.isnan(line.get_xdata()[3]) and np.isnan(line.get_ydata()[3])
+    rms = rows["Rms of the residual"]["I"].lines[0].get_ydata()
+    np.testing.assert_array_equal(rms, [0, 1, 2, np.nan, 3, 4])
+    # Two channels without an iteration, on both sides of the gap: each is shaded alone.
+    widths = [shade.get_width() for shade in rows["Iterations"]["I"].patches]
+    np.testing.assert_allclose(widths, 0.001)
+    updates = _panels(figure)[
+        "Why the model updates of each channel ended (white: none)"
+    ]
+    assert [mesh.get_array().size for mesh in updates.collections] == [3, 2]
+
+
+def test_deconvolution_summary_of_many_channels():
+    """Lines with many points are thin and solid, without marks."""
+    n = 200
+    rng = np.random.default_rng(5)
+    figure = plot_deconvolution_summary(
+        **_summary_arguments(
+            3e9 + 1e6 * np.arange(n),
+            list("IQUV"),
+            iterations=rng.integers(0, 10**6, size=(n, 4)),
+            model_update_stop_code_counts={1: rng.integers(0, 9, n)},
+            entropy=rng.uniform(size=(n, 4)),
+        )
+    )
+    _check(figure, 4 + 4 * 4)
+    rows = _plane_panels(figure, "IQUV")
+    for name, look in (("Rms of the residual", ("-", "")), ("Iterations", ("-", ""))):
+        for ax in rows[name].values():
+            line = ax.lines[0]
+            assert (line.get_linestyle(), line.get_marker()) == look
+    start = rows["Largest residual"]["I"].lines[1]
+    assert (start.get_linestyle(), start.get_marker()) == ("None", ".")
 
 
 def _statistics_return_dict(rng=None, n_window=24, masked=True):
@@ -252,7 +518,7 @@ def _statistics_return_dict(rng=None, n_window=24, masked=True):
     )
     shape = (1, len(frequency), 2)
     maximum = 4.0 + 0.1 * rng.random(shape)
-    maximum[0, 5, 0] = 20.0
+    maximum[0, min(5, n_window - 1), 0] = 20.0
     maximum[0, 0, :] = 30.0
     maximum[0, n_window, 1] = 30.0
     data = {
@@ -278,65 +544,6 @@ def _statistics_return_dict(rng=None, n_window=24, masked=True):
         coords={"time": [0.0], "frequency": frequency, "polarization": ["I", "Q"]},
     )
     return {"image_statistics": {"sky_residual": statistics}}
-
-
-def _lines_by_label(ax):
-    return {line.get_label(): line for line in ax.get_lines()}
-
-
-def test_image_statistics_grid():
-    return_dict = _statistics_return_dict()
-    statistics = return_dict["image_statistics"]["sky_residual"]
-    figure = plot_image_statistics(return_dict, "sky_residual")
-    _assert_pyplot_free(figure, 6)
-    visible = [ax for ax in figure.axes if ax.get_visible()]
-    # max, min, mean, rms, mad_sigma; sum is all NaN
-    assert [ax.get_title() for ax in visible] == [
-        "Max",
-        "Min",
-        "Mean",
-        "RMS",
-        "MAD sigma (robust noise)",
-    ]
-    lines = _lines_by_label(visible[0])
-
-    def gapped(values):  # a NaN between the two spectral windows
-        return np.insert(np.asarray(values, dtype=float), 24, np.nan)
-
-    np.testing.assert_allclose(
-        lines["Stokes Q"].get_xdata(), gapped(statistics.frequency / 1e9)
-    )
-    np.testing.assert_allclose(
-        lines["Stokes Q"].get_ydata(), gapped(statistics["max"][0, :, 1])
-    )
-    twin = lines["Stokes I inside the mask"]
-    assert twin.get_linestyle() == "--"
-    np.testing.assert_allclose(
-        twin.get_ydata(), gapped(statistics["max_masked"][0, :, 0])
-    )
-    assert "Stokes I inside the mask" not in _lines_by_label(visible[2])  # all NaN
-    assert visible[0].get_legend() is not None
-    assert all(ax.get_legend() is None for ax in visible[1:])
-    assert visible[4].xaxis.get_label().get_text() == "frequency (GHz)"
-    assert visible[3].xaxis.get_label().get_text() == "frequency (GHz)"
-    assert visible[1].xaxis.get_label().get_text() == ""
-    assert figure.get_suptitle() == "Per-plane statistics of sky_residual (48 channels)"
-
-    figure = plot_image_statistics(
-        return_dict,
-        "sky_residual",
-        statistics=("rms",),
-        masked=False,
-        spectral_window_gap_factor=1e4,  # one window: no break
-        title="t",
-    )
-    assert list(_lines_by_label(figure.axes[0])) == ["Stokes I", "Stokes Q"]
-    assert not np.isnan(figure.axes[0].get_lines()[0].get_xdata()).any()
-    assert figure.get_suptitle() == "t"
-    assert plot_image_statistics(return_dict, "sky_restored") is None
-    assert plot_image_statistics(return_dict, "sky_residual", ("sum",)) is None
-    with pytest.raises(ValueError, match="layout"):
-        plot_image_statistics(return_dict, "sky_residual", layout="stokes")
 
 
 def test_spectral_windows_split_at_gaps():
@@ -417,6 +624,62 @@ def test_plane_maximum_detections_without_pixel_counts_or_noise():
     assert row["significance"].iloc[0] == np.inf
 
 
+@pytest.mark.parametrize("n_window", [1, 24])
+def test_image_statistics_grid(n_window):
+    return_dict = _statistics_return_dict(n_window=n_window)
+    statistics = return_dict["image_statistics"]["sky_residual"]
+    figure = plot_image_statistics(return_dict, "sky_residual")
+    # the sum is NaN in all channels: left out
+    _check(figure, 5 * 2)
+    rows = _plane_panels(figure, "IQ")
+    names = ["Maximum", "Minimum", "Mean", "Rms", "Robust noise (MAD)"]
+    assert list(rows) == names
+
+    def gapped(values):  # a NaN between the two spectral windows
+        return np.insert(np.asarray(values, dtype=float), n_window, np.nan)
+
+    if n_window == 24:
+        all_pixels, inside = rows["Maximum"]["I"].lines
+        q = rows["Maximum"]["Q"].lines[0]
+        unit = 1e3 if "(mJy/beam)" in rows["Maximum"]["Q"].get_title() else 1.0
+        np.testing.assert_allclose(
+            q.get_ydata(), unit * gapped(statistics["max"][0, :, 1])
+        )
+        np.testing.assert_allclose(
+            inside.get_ydata(), gapped(statistics["max_masked"][0, :, 0])
+        )
+        assert all_pixels.get_linestyle() == "-"
+        assert inside.get_markerfacecolor() == "none"
+        # the mean inside of the mask is NaN in all channels
+        assert len(rows["Mean"]["I"].lines) == 1
+        assert rows["Rms"]["I"].get_ylim()[0] == 0.0
+    title, explanation, *legend = figure_texts(figure)
+    assert title == "Statistics of each channel of the residual image"
+    assert explanation == "Each panel has its own scale."
+    assert legend == ["all pixels of the plane", "pixels inside of the mask"]
+
+
+def test_image_statistics_grid_options():
+    return_dict = _statistics_return_dict()
+    figure = plot_image_statistics(
+        return_dict,
+        "sky_residual",
+        statistics=("rms",),
+        masked=False,
+        spectral_window_gap_factor=1e4,  # one window: no break
+        title="t",
+    )
+    _check(figure, 2)
+    for ax in figure.axes:
+        assert len(ax.lines) == 1 and not np.isnan(ax.lines[0].get_xdata()).any()
+    assert figure.get_suptitle() == "t"
+    assert "Over all pixels of a plane." in figure_texts(figure)[1]
+    assert plot_image_statistics(return_dict, "sky_restored") is None
+    assert plot_image_statistics(return_dict, "sky_residual", ("sum",)) is None
+    with pytest.raises(ValueError, match="layout"):
+        plot_image_statistics(return_dict, "sky_residual", layout="stokes")
+
+
 def test_image_statistics_per_spectral_window():
     return_dict = _statistics_return_dict()
     statistics = return_dict["image_statistics"]["sky_residual"]
@@ -430,44 +693,47 @@ def test_image_statistics_per_spectral_window():
         flagged_frequency_ranges={"telluric": (101.009e9, 101.011e9)},
         flagged_edge_channels=1,
     )
-    _assert_pyplot_free(figure, 2)
+    _check(figure, 2)
     first, second = figure.axes[:2]
-    assert first.get_title() == "spectral window 0: 100.000-100.023 GHz (24 channels)"
+    assert first.get_title() == (
+        "Spectral window 0, 24 channels:\n100.000 to 100.023 GHz"
+    )
     assert first.get_yscale() == "log"
-    assert first.get_ylabel() == "max_masked"
+    assert " ".join(first.get_ylabel().split()) == (
+        "Maximum inside of the mask (Jy per beam)"
+    )
     lines = first.get_lines()
     kept = lines[0].get_ydata()
     assert np.isnan(kept[0])  # the flagged edge channel
     np.testing.assert_allclose(kept[1:-1], statistics["max_masked"][0, 1:23, 0])
-    threshold = lines[2].get_ydata()
-    assert lines[2].get_linestyle() == "--"
+    threshold = lines[2]
+    assert threshold.get_linestyle() == "--"
     np.testing.assert_allclose(
-        threshold[1:-1], 0.5 * (np.sqrt(2.0 * np.log(1e4)) + 1.0)
+        threshold.get_ydata()[1:-1], 0.5 * (np.sqrt(2.0 * np.log(1e4)) + 1.0)
     )
     detected = lines[3]
     assert detected.get_marker() == "o"
-    np.testing.assert_allclose(detected.get_xdata(), [100.005])
     np.testing.assert_allclose(detected.get_ydata(), [10.0])
     known = [line for line in lines if line.get_linestyle() == ":"]
-    assert len(known) == 2  # "far" is outside the window
-    heights = [text.xyann[1] for text in first.texts]
-    assert heights == [0.985, 0.70]  # labels of close lines alternate
+    assert len(known) == 2  # "far" is outside of the window
+    # lines that are close to each other share their text
+    assert [text.get_text() for text in first.texts] == ["line A, line B"]
     assert len(first.patches) == 2  # the shaded edge channels
     telluric = [line for line in second.get_lines() if line.get_linestyle() == "-."]
     assert len(telluric) == 1
-    assert len(second.patches) == 3  # edges and the telluric range
-    legend = [text.get_text() for text in figure.legends[0].get_texts()]
+    assert len(second.patches) == 3  # edges and the range of the atmosphere
+    title, explanation, *legend = figure_texts(figure)
+    assert title.endswith("residual image in each spectral window")
+    assert "plus 1 times the noise. Flagged: 7 channels." in explanation
     assert legend == [
         "Stokes I",
         "Stokes Q",
         "detection threshold",
         "detection",
-        "known line",
-        "telluric line",
+        "spectral line",
+        "line of the atmosphere",
         "flagged channels",
     ]
-    assert "detection: above mad_sigma" in figure.get_suptitle()
-    assert "channels flagged" in figure.get_suptitle()
 
     # three windows: the fourth panel is hidden
     three = xr.concat(
@@ -484,7 +750,7 @@ def test_image_statistics_per_spectral_window():
         "sky_residual",
         layout="spectral_windows",
     )
-    assert [ax.get_visible() for ax in figure.axes] == [True, True, True, False]
+    _check(figure, 3)
 
     # a single window, a statistic with a non-positive value, no threshold
     one_window = {
@@ -498,25 +764,18 @@ def test_image_statistics_per_spectral_window():
         ylabel="minimum",
         title="t",
     )
+    _check(figure, 1)
     ax = figure.axes[0]
-    assert ax.get_yscale() == "linear"
-    assert ax.get_ylabel() == "minimum"
+    assert ax.get_yscale() == "linear" and ax.get_ylabel() == "minimum"
     assert len(ax.get_lines()) == 2
-    assert [text.get_text() for text in figure.legends[0].get_texts()] == [
-        "Stokes I",
-        "Stokes Q",
-    ]
-    assert figure.get_suptitle() == "t"
-    assert (
-        plot_image_statistics(
-            one_window, "sky_residual", ("sum",), layout="spectral_windows"
+    assert figure_texts(figure) == ["t", "Stokes I", "Stokes Q"]
+    for variable, names in (("sky_residual", ("sum",)), ("sky_model", None)):
+        assert (
+            plot_image_statistics(
+                one_window, variable, names, layout="spectral_windows"
+            )
+            is None
         )
-        is None
-    )
-    assert (
-        plot_image_statistics(one_window, "sky_model", layout="spectral_windows")
-        is None
-    )
     with pytest.raises(ValueError, match="one statistic"):
         plot_image_statistics(
             return_dict, "sky_residual", ("max", "min"), layout="spectral_windows"
@@ -545,32 +804,28 @@ def test_image_statistics_consistency_of_runs():
         layout="consistency",
         labels=["1 node", "2 nodes", "3 nodes", "4 nodes", "5 nodes"],
     )
-    _assert_pyplot_free(figure, 1)
+    _check(figure, 1)
     ax = figure.axes[0]
-    names = [label.get_text() for label in ax.get_xticklabels()]
+    names = [label.get_text() for label in ax.get_yticklabels()]
     assert names == [
-        "max",
-        "min",
-        "mean",
-        "rms",
-        "mad_sigma",
-        "max_masked",
-        "rms_masked",
-        "mad_sigma_masked",
+        "Maximum",
+        "Minimum",
+        "Mean",
+        "Rms",
+        "Robust noise (MAD)",
+        "Maximum inside of the mask",
+        "Rms inside of the mask",
+        "Robust noise (MAD) inside of the mask",
     ]
-    assert ax.get_yscale() == "symlog"
-    assert [text.get_text() for text in ax.get_legend().get_texts()] == [
-        "2 nodes",
-        "4 nodes",
-        "5 nodes",
-    ]
-    heights = np.array([bar.get_height() for bar in ax.patches]).reshape(3, -1)
-    np.testing.assert_allclose(heights[0, 0], 0.01)
-    np.testing.assert_allclose(heights[0, 1:], 0.0)
-    np.testing.assert_allclose(heights[1, names.index("rms")], 0.5)
-    assert np.isnan(heights[1, names.index("min")])  # not in that run
-    assert np.all(np.isnan(heights[2]))
-    assert "against 1 node" in ax.get_title()
+    assert ax.get_xscale() == "symlog"
+    title, _, *legend = figure_texts(figure)
+    assert title == "Statistics of the residual image: difference from 1 node"
+    assert legend == ["2 nodes", "4 nodes", "5 nodes"]
+    two, four, five = (line.get_xdata() for line in ax.lines)
+    np.testing.assert_allclose(two, [0.01] + 7 * [0.0])
+    np.testing.assert_allclose(four[names.index("Rms")], 0.5)
+    assert np.isnan(four[names.index("Minimum")])  # not in that run
+    assert np.all(np.isnan(five))
 
     figure = plot_image_statistics(
         source[:2],
@@ -579,40 +834,122 @@ def test_image_statistics_consistency_of_runs():
         layout="consistency",
         masked=False,
     )
-    assert [label.get_text() for label in figure.axes[0].get_xticklabels()] == ["max"]
-    assert (
-        plot_image_statistics(source[1:3], "sky_residual", layout="consistency") is None
-    )
-    assert (
-        plot_image_statistics(
-            source[:2], "sky_residual", statistics=("sum",), layout="consistency"
+    _check(figure, 1)
+    assert [label.get_text() for label in figure.axes[0].get_yticklabels()] == [
+        "Maximum"
+    ]
+    for runs, chosen in ((source[1:3], None), (source[:2], ("sum",))):
+        assert (
+            plot_image_statistics(runs, "sky_residual", chosen, layout="consistency")
+            is None
         )
-        is None
-    )
     with pytest.raises(ValueError, match="labels"):
         plot_image_statistics(
             source, "sky_residual", layout="consistency", labels=["a"]
         )
 
 
+def test_image_statistics_units_and_flux():
+    """A model is in Jy/pixel and its sum is its flux; the sum of a Jy/beam image over the
+    pixels of a beam is a flux."""
+    dims = ("time", "frequency", "polarization")
+    statistics = xr.Dataset(
+        {
+            "max": (dims, np.ones((1, 1, 1))),
+            "sum": (dims, np.full((1, 1, 1), 44.0)),
+            "sum_masked": (dims, np.full((1, 1, 1), 22.0)),
+        },
+        coords={"time": [0.0], "frequency": [1e9], "polarization": ["I"]},
+    )
+    return_dict = {
+        "image_statistics": {"sky_model": statistics, "sky_restored": statistics}
+    }
+    figure = plot_image_statistics(return_dict, "sky_model", unit="Jy/pixel")
+    _check(figure, 2)
+    rows = _plane_panels(figure, "I")
+    titles = {name: row["I"].get_title() for name, row in rows.items()}
+    assert titles == {"Maximum": "Stokes I (Jy/pixel)", "Flux": "Stokes I (Jy)"}
+    figure = plot_image_statistics(return_dict, "sky_restored", beam_area_pixels=[4.0])
+    _check(figure, 2)
+    all_pixels, inside = _plane_panels(figure, "I")["Flux"]["I"].lines
+    assert all_pixels.get_ydata()[0] == pytest.approx(11.0)
+    assert inside.get_ydata()[0] == pytest.approx(5.5)
+    assert inside.get_markerfacecolor() == "none"
+    figure = plot_image_statistics(return_dict, "sky_restored")
+    _check(figure, 2)
+    assert "Sum over the pixels" in _plane_panels(figure, "I")
+
+
+def test_cycle_convergence_of_one_channel():
+    plane = {
+        "stokes": "I",
+        "channel": "channel 0",
+        "peak": [1.0, 0.17, 0.03, 0.005, 0.001],
+        "cycle_threshold": [0.18, 0.03, 0.005, 0.001],
+        "threshold": 1e-3,
+        "iterations": [31, 43, 544, 3461],
+        "model_flux": [4.28, 5.33, 5.45, 5.449],
+    }
+    figure = plot_cycle_convergence([plane], "The imaging cycles", "Channel 0")
+    _check(figure, 3)
+    ax_peak, ax_iterations, ax_flux = figure.axes
+    assert ax_peak.get_yscale() == "log"
+    peak, steps, threshold = ax_peak.lines
+    np.testing.assert_allclose(peak.get_ydata(), plane["peak"])
+    np.testing.assert_allclose(steps.get_ydata(), [0.18, 0.03, 0.005, 0.001, 0.001])
+    assert threshold.get_ydata()[0] == pytest.approx(1e-3)
+    np.testing.assert_allclose(ax_iterations.lines[0].get_xdata(), [1, 2, 3, 4])
+    np.testing.assert_allclose(ax_flux.lines[0].get_ydata(), plane["model_flux"])
+    assert figure_texts(figure)[-1] == "Stokes I"
+
+
+@pytest.mark.parametrize("n_channel", [2, 9])
+def test_cycle_convergence_of_many_channels(n_channel):
+    """Each Stokes parameter has its row, each channel its line."""
+    planes = [
+        {
+            "stokes": stokes,
+            "channel": f"channel {100 * channel}",
+            "peak": np.geomspace(1.0, 1e-3 * (channel + 1), 5) / (1 + 9 * number),
+            "cycle_threshold": np.geomspace(0.5, 1e-3, 4),
+            "threshold": None,
+            "iterations": [10 + channel, 20, 30, 40],
+            "model_flux": np.linspace(0.5, 1.0, 4) / (1 + 9 * number),
+        }
+        for channel in range(n_channel)
+        for number, stokes in enumerate("IQ")
+    ]
+    figure = plot_cycle_convergence(planes, "The imaging cycles")
+    _check(figure, 6)
+    panels = _panels(figure)
+    row = panels["Stokes Q: iterations"].lines
+    assert [line.get_ydata()[0] for line in row] == [10 + c for c in range(n_channel)]
+    texts = figure_texts(figure)
+    if n_channel == 2:
+        assert texts[-2:] == ["channel 0", "channel 100"]
+    else:
+        assert texts[-1].endswith("One line for each of 9 channels.")
+
+
 def test_continuum_selection():
     frequency = 230.0e9 + 0.9765625e6 * np.arange(40)
     spectrum = np.random.default_rng(1).standard_normal(40)
     figure = plot_continuum_selection(
-        frequency, spectrum, [[0, 10], [25, 40]], 2.5, -2.0, 0.1, title="window 0"
+        frequency, spectrum, [[0, 10], [25, 40]], 2.5, -2.0, 0.1, subtitle="window 0"
     )
-    _assert_pyplot_free(figure, 1)
+    _check(figure, 1)
     ax = figure.axes[0]
     spans = [patch for patch in ax.patches]
     assert len(spans) == 2
-    # The spans reach the outer edges of the selected channels, in GHz.
-    x0, x1 = spans[1].get_x(), spans[1].get_x() + spans[1].get_width()
-    edges = (frequency[25] - 0.4882812e6) / 1e9, (frequency[39] + 0.4882812e6) / 1e9
-    np.testing.assert_allclose([x0, x1], edges, rtol=1e-12)
+    # The spans reach the outer edges of the selected channels, on the axis of the lines.
+    x = ax.lines[0].get_xdata()
+    half = 0.5 * (x[1] - x[0])
+    edges = [spans[1].get_x(), spans[1].get_x() + spans[1].get_width()]
+    np.testing.assert_allclose(edges, [x[25] - half, x[39] + half], rtol=1e-9)
     assert sorted(line.get_ydata()[0] for line in ax.lines[1:]) == [-2.0, 0.1, 2.5]
-    assert [text.get_text() for text in ax.get_legend().get_texts()] == [
-        "continuum",
+    assert figure_texts(figure)[-4:] == [
         "spectrum",
+        "channels of the continuum",
         "thresholds",
         "corrected median",
     ]
@@ -627,59 +964,104 @@ def test_continuum_subtraction():
     fraction[4:7] = 0.0
     fraction[3] = fraction[7] = 0.5
     figure = plot_continuum_subtraction(
-        frequency, before, after, fraction, ["XX", "YY"], title="ALMA_spw_0"
+        frequency, before, after, fraction, ["XX", "YY"], subtitle="ALMA_spw_0"
     )
-    _assert_pyplot_free(figure, 2)
+    _check(figure, 2)
     axes = figure.axes
-    assert axes[0].get_ylabel() == "|mean XX| (Jy)"
+    assert axes[0].get_ylabel() == "|XX| (Jy)"
     np.testing.assert_allclose(axes[1].lines[1].get_ydata(), np.abs(after[:, 1]))
     # Shaded: the runs at every time (0-2, 8-11) and at some times (3, 7).
     assert len(axes[0].patches) == 4
-    labels = axes[0].get_legend_handles_labels()[1]
-    assert labels == [
-        "continuum at every time",
+    assert figure_texts(figure)[-4:] == [
+        "before the subtraction",
+        "after the subtraction",
+        "continuum at all times",
         "continuum at some times",
-        "before",
-        "after",
     ]
 
 
 @pytest.mark.parametrize("not_contained", [[False, True, False], [False] * 3])
 def test_restoring_beam_axes(not_contained):
-    frequency = np.array([372.7626, 372.7632, 372.7638]) * 1e9
     beams = np.array([[2.0, 1.0, 0.1], [2.2, 1.1, 0.2], [1.9, 0.9, 0.3]])
     beams[:, :2] *= ARCSEC
     figure = plot_restoring_beam_axes(
-        frequency, beams, [2.1 * ARCSEC, 1.2 * ARCSEC, 0.0], not_contained
+        FREQUENCY, beams, [2.1 * ARCSEC, 1.2 * ARCSEC, 0.0], not_contained
     )
-    _assert_pyplot_free(figure, 2)
-    for ax, axis_index, restoring_axis in zip(
-        figure.axes[:2], (0, 1), (2.1, 1.2), strict=True
-    ):
-        lines = {line.get_label(): line for line in ax.lines}
-        np.testing.assert_allclose(
-            lines["PSF fit"].get_ydata(), beams[:, axis_index] / ARCSEC
-        )
-        np.testing.assert_allclose(lines["restoring beam"].get_ydata(), restoring_axis)
-        if any(not_contained):
-            np.testing.assert_allclose(lines["not contained"].get_xdata(), [372.7632])
-        else:
-            assert "not contained" not in lines
+    _check(figure, 3)
+    drawn = [*(beams[:, :2] / ARCSEC).T, np.rad2deg(beams[:, 2])]
+    common = (2.1, 1.2, 0.0)
+    for ax, values, restoring in zip(figure.axes, drawn, common, strict=True):
+        fit, beam, *missing = ax.lines
+        np.testing.assert_allclose(fit.get_ydata(), values)
+        np.testing.assert_allclose(beam.get_ydata(), restoring, atol=1e-12)
+        assert len(missing) == any(not_contained)
+        for marks in missing:
+            np.testing.assert_allclose(marks.get_ydata(), [values[1]])
+    assert figure.axes[0].get_ylabel() == "Major axis (arcsec)"
 
 
-def test_antenna_positions_and_uv_coverage():
+def test_position_angles_do_not_jump_by_half_a_turn():
+    beams = np.array([[2.0, 1.0, 1.55], [2.0, 1.0, -1.55], [np.nan] * 3])
+    beams[:, :2] *= ARCSEC
+    figure = plot_restoring_beam_axes(FREQUENCY, beams)
+    _check(figure, 3)
+    angles = figure.axes[2].lines[0].get_ydata()
+    np.testing.assert_allclose(angles, [*np.rad2deg([1.55, np.pi - 1.55]), np.nan])
+
+
+def test_antenna_positions():
+    """All names of a few antennas have room in the map. Of many antennas, those without
+    room are counted, and every k-th one is named at the heights."""
     figure = plot_antenna_positions(
         ["A1", "A2", "A3"], [0.0, 10.0, -5.0], [0.0, 5.0, 8.0], [0.1, 0.2, 0.3]
     )
-    _assert_pyplot_free(figure, 2)
-    labels = [label.get_text() for label in figure.axes[1].get_xticklabels()]
-    assert labels == ["A1", "A2", "A3"]
+    _check(figure, 2)
+    plane, heights = figure.axes
+    assert sorted(text.get_text() for text in plane.texts) == ["A1", "A2", "A3"]
+    assert [t.get_text() for t in heights.get_xticklabels()] == ["A1", "A2", "A3"]
 
-    u = np.random.default_rng(2).normal(size=1000) * 1e3
-    figure = plot_uv_coverage(u, u[::-1], title="uv", max_points=100)
-    _assert_pyplot_free(figure, 1)
-    # every drawn sample and its conjugate
-    assert sum(len(line.get_xdata()) for line in figure.axes[0].lines) == 200
+    rng = np.random.default_rng(4)
+    names = [f"A{index:03d}" for index in range(148)]
+    outer = 5e3 * np.array([[1, 0], [-1, 0], [0, 1], [0, -1], [1.4, 1.4], [-1.4, 1.4]])
+    east, north = np.concatenate([rng.normal(size=(142, 2)) * 50.0, outer]).T
+    figure = plot_antenna_positions(names, east, north, np.zeros(148))
+    _check(figure, 2)
+    plane, heights = figure.axes
+    named = {text.get_text() for text in plane.texts}
+    assert set(names[-6:]) <= named and len(named) < 30
+    assert plane.get_title() == f"Positions ({148 - len(named)} names have no room)"
+    every = 148 // (len(heights.get_xticklabels()) - 1)
+    assert [t.get_text() for t in heights.get_xticklabels()] == names[::every]
+    assert heights.get_xlabel() == f"Antenna (every {ordinal(every)} is named)"
+
+
+def test_uv_coverage():
+    """Each sample is drawn with its conjugate, as a point or, if there are many, counted in
+    a cell; the shortest baseline is marked at its length."""
+    rng = np.random.default_rng(2)
+    angle, distance = rng.uniform(0, np.pi, 6000), 10 ** rng.uniform(2, 5, 6000)
+    distance[0] = 100.0
+    u, v = distance * np.cos(angle), distance * np.sin(angle)
+    figure = plot_uv_coverage(u[:1000], v[:1000], subtitle="3 GHz")
+    _check(figure, 2)
+    everything, centre = figure.axes
+    assert sum(len(line.get_xdata()) for line in everything.lines) == 2000
+    assert everything.get_xlim()[0] > everything.get_xlim()[1]  # east to the left
+    np.testing.assert_allclose(centre.get_xlim(), [1.2, -1.2])  # 12 times the shortest
+    assert centre.get_xlabel() == "u, to the east (thousand wavelengths)"
+    (circle,) = centre.patches
+    assert circle.radius == pytest.approx(0.1)
+    explanation = figure_texts(figure)[2]
+    assert "the shortest baseline, 100 wavelengths" in explanation
+    assert "larger than 34.4 arcmin" in explanation  # 1 / 100 radian
+
+    figure = plot_uv_coverage(np.append(u, np.nan), np.append(v, 1.0))
+    _check(figure, 3)  # with the color bar of the counts
+    counts = np.nan_to_num(np.ma.filled(figure.axes[0].images[0].get_array(), 0.0))
+    assert counts.sum() == 12000
+    np.testing.assert_array_equal(counts, counts[::-1, ::-1])
+    assert len(figure.axes[1].lines) == 2  # few samples lie in the centre
+    _check(plot_uv_coverage([3.0], [4.0]), 1)
 
 
 def _record(n, closing, asp, history):
@@ -789,7 +1171,7 @@ def test_plane_deconvolution_summary(closing, asp):
         for history in (True, False)
     ]
     for figure in figures:
-        _assert_pyplot_free(figure, 13)
+        assert figure.canvas.manager is None and len(figure.axes) >= 13
     # the iteration history adds its row of six panels
     assert len(figures[0].axes) == len(figures[1].axes) + 6
 
@@ -1128,30 +1510,35 @@ def test_plane_deconvolution_summary_of_degenerate_planes():
         np.testing.assert_array_equal(moments, [np.nan, np.nan])
 
 
-def test_signed_images_and_visibility_comparison():
+def test_signed_images():
     rng = np.random.default_rng(4)
     planes = [rng.normal(size=(16, 12)) for _ in range(2)] + [np.zeros((16, 12))]
     mask = np.zeros((16, 12), dtype=bool)
     mask[2:6, 1:9] = True
     figure = plot_signed_images(planes, ["a", "b", "c"], masks=[mask, None, None])
-    _assert_pyplot_free(figure, 3)
-    np.testing.assert_array_equal(figure.axes[0].images[0].get_array(), planes[0].T)
-    # every panel on a linear scale symmetric about 0, to its largest value
-    for ax, plane in zip(figure.axes[:3], planes, strict=True):
+    _check(figure, 6)
+    images = figure.axes[:3]
+    np.testing.assert_array_equal(images[0].images[0].get_array(), planes[0].T)
+    # each image on a linear scale symmetric about 0, to its largest value
+    for ax, plane in zip(images, planes, strict=True):
         largest = np.abs(plane).max() or 1.0
         norm = ax.images[0].norm
         assert (norm.vmin, norm.vmax) == (-largest, largest)
-    # the mask outlined on the first panel only, along l (x) and m (y)
-    assert [len(ax.collections) for ax in figure.axes[:3]] == [1, 0, 0]
+    # the edge of the mask on the first image only, along l (x) and m (y)
+    assert [len(ax.collections) for ax in images] == [1, 0, 0]
     vertices = np.concatenate(
-        [path.vertices for path in figure.axes[0].collections[0].get_paths()]
+        [path.vertices for path in images[0].collections[0].get_paths()]
     )
     assert [*vertices.min(axis=0), *vertices.max(axis=0)] == [1.5, 0.5, 5.5, 8.5]
-    assert figure.axes[2].get_title() == "c (all zero)"
+    assert images[2].get_title() == "c (all zero)"
     figure = plot_signed_images([np.where(mask, np.nan, 0.0)], ["d"], title="signed")
+    _check(figure, 2)
     assert figure.axes[0].get_title() == "d (all zero)"
     assert figure.get_suptitle() == "signed"
 
+
+def test_visibility_comparison():
+    rng = np.random.default_rng(4)
     expected = rng.normal(size=50) + 1j * rng.normal(size=50)
     visibility = expected.copy()
     visibility[::3] += 1e-12
@@ -1161,77 +1548,42 @@ def test_signed_images_and_visibility_comparison():
     figure = plot_visibility_comparison(
         uv_distance, visibility, expected, noise, title="comparison"
     )
-    _assert_pyplot_free(figure, 3)
-    assert figure.get_suptitle() == "comparison"
-    # the noise as a density over all the samples, against N(0, 1)
-    ax = figure.axes[2]
-    assert _legend(ax) == ["noise (1 beyond ±5)", "N(0, 1)"]
+    _check(figure, 3)
+    amplitude, difference, distribution = figure.axes
+    assert figure_texts(figure) == [
+        "comparison",
+        "Noise beyond the axis: 1 sample.",
+        "prediction",
+        "visibilities",
+        "difference, noise",
+        "normal distribution",
+    ]
+    # the noise as a density over all the samples, against a normal distribution
     edges = np.linspace(-5.0, 5.0, 81)
     weights = np.full(noise.size, 1.0 / (noise.size * np.diff(edges)[0]))
     heights, _ = np.histogram(noise, edges, weights=weights)
     np.testing.assert_array_equal(
-        np.unique(ax.patches[0].get_xy()[:, 1]), np.unique(np.r_[0.0, heights])
+        np.unique(distribution.patches[0].get_xy()[:, 1]),
+        np.unique(np.r_[0.0, heights]),
     )
-    (gaussian,) = ax.lines
-    x = np.linspace(-5.0, 5.0, 201)
-    np.testing.assert_array_equal(gaussian.get_xdata(), x)
-    np.testing.assert_array_equal(
+    (gaussian,) = distribution.lines
+    x = gaussian.get_xdata()
+    np.testing.assert_allclose(
         gaussian.get_ydata(), np.exp(-0.5 * x**2) / np.sqrt(2 * np.pi)
     )
-    assert ax.get_title() == (
-        f"noise: mean {noise.mean():.3f}, standard deviation {noise.std():.3f}"
-    )
-    for line, values in zip(figure.axes[0].lines, (expected, visibility), strict=True):
+    for line, values in zip(amplitude.lines, (expected, visibility), strict=True):
         np.testing.assert_array_equal(line.get_xdata(), uv_distance / 1e3)
         np.testing.assert_array_equal(line.get_ydata(), np.abs(values))
     unequal = visibility != expected
-    (difference,) = figure.axes[1].lines
-    np.testing.assert_array_equal(difference.get_xdata(), uv_distance[unequal] / 1e3)
+    (line,) = difference.lines
+    np.testing.assert_array_equal(line.get_xdata(), uv_distance[unequal] / 1e3)
     np.testing.assert_array_equal(
-        difference.get_ydata(), np.abs(visibility - expected)[unequal]
+        line.get_ydata(), np.abs(visibility - expected)[unequal]
     )
-    legend = figure.axes[0].get_legend()
-    assert [text.get_text() for text in legend.get_texts()] == [
-        "prediction",
-        "visibilities",
-    ]
-    assert [handle.get_marker() for handle in legend.legend_handles] == ["o", "."]
-    assert figure.axes[1].get_title() == "difference (33 samples equal)"
-
-
-def test_deconvolution_summary_lines_break_between_spectral_windows():
-    frequency = np.array([1.0, 1.001, 1.002, 2.0, 2.001]) * 1e9
-    shape = (5, 1)
-    figure = plot_deconvolution_summary(
-        frequency,
-        ["I"],
-        np.ones(shape),
-        {1: np.ones(5)},
-        np.full(shape, 3.0),
-        np.ones(5),
-        np.full(shape, 0.5),
-        np.full(shape, 0.1),
-        np.ones(shape),
-        np.arange(5.0).reshape(shape),
-        {},
-        {},
-        threshold=np.arange(1.0, 6.0).reshape(shape) * 1e-3,
-    )
-    for ax in figure.axes[1:7]:
-        for line in ax.get_lines():
-            if line.get_label().startswith("threshold "):  # a horizontal line
-                continue
-            assert len(line.get_xdata()) == 6
-            assert np.isnan(line.get_xdata()[3]) and np.isnan(line.get_ydata()[3])
-    rms = figure.axes[6].get_lines()[0].get_ydata()
-    np.testing.assert_array_equal(rms, [0, 1, 2, np.nan, 3, 4])
-    stop_code = figure.axes[0].get_lines()[0].get_xdata()
-    assert len(stop_code) == 5  # markers only
+    assert difference.get_title() == "Difference (0 for 33 samples)"
 
 
 def test_ordinal():
-    from astroviper.distributed_applications.reports.report_plots import ordinal
-
     assert [ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 102, 111)] == [
         "1st",
         "2nd",
@@ -1245,161 +1597,3 @@ def test_ordinal():
         "102nd",
         "111th",
     ]
-
-
-def test_stokes_images_keep_a_one_pixel_source_of_a_large_image():
-    """A plane larger than the panel is drawn in blocks of its value of
-    largest magnitude: a source of one pixel stays at its value."""
-    from astroviper.distributed_applications.reports.report_plots import (
-        MAX_DRAWN_PIXELS,
-    )
-
-    n = 4 * MAX_DRAWN_PIXELS + 3
-    values = np.zeros((1, n, n))
-    values[0, 777, 401] = 1.0
-    values[0, 10, 20] = -2.0
-    values[0, :, :5] = np.nan
-    planes = xr.DataArray(
-        values,
-        dims=("polarization", "l", "m"),
-        coords={
-            "polarization": ["I"],
-            "l": -np.arange(n) * ARCSEC,
-            "m": np.arange(n) * ARCSEC,
-        },
-    )
-    figure = plot_stokes_images(planes)
-    drawn = np.ma.masked_invalid(figure.axes[0].get_images()[0].get_array())
-    assert drawn.shape == (np.ceil(n / 5), np.ceil(n / 5))  # blocks of 5 x 5
-    assert drawn.max() == 1.0 and drawn.min() == -2.0
-    assert "(5 x 5 pixel blocks)" in figure.axes[0].get_title()
-
-
-def test_deconvolution_summary_marks_a_zero_peak_and_the_whole_stop_code():
-    frequency = np.array([1e9])
-    shape = (1, 2)
-    description = "Reached threshold (peak residual within the mask)"
-    figure = plot_deconvolution_summary(
-        frequency,
-        ["I", "V"],
-        np.full(shape, 2.0),
-        {},
-        np.array([[100.0, 0.0]]),
-        [3],
-        np.array([[1.0, 0.0]]),
-        np.array([[1e-3, 0.0]]),
-        np.full(shape, np.nan),
-        np.array([[1e-4, 0.0]]),
-        {2: description},
-        {},
-        threshold=np.array([[1e-3, 1.0]]),
-    )
-    peak = figure.axes[4]
-    lines = _lines_by_label(peak)
-    zero = lines["0, Stokes V (on the axis floor)"]
-    assert zero.get_ydata()[0] == pytest.approx(peak.get_ylim()[0])
-    label = figure.axes[0].get_yticklabels()[0].get_text()
-    assert label.replace("\n", " ") == f"2 {description}"
-
-
-def test_image_statistics_units_and_flux():
-    """A model is in Jy/pixel and its sum is its flux; the sum of a Jy/beam
-    image over the beam area is a flux; the mask series has open markers."""
-    frequency = np.array([1e9])
-    dims = ("time", "frequency", "polarization")
-    statistics = xr.Dataset(
-        {
-            "max": (dims, np.ones((1, 1, 1))),
-            "sum": (dims, np.full((1, 1, 1), 44.0)),
-            "sum_masked": (dims, np.full((1, 1, 1), 22.0)),
-        },
-        coords={"time": [0.0], "frequency": frequency, "polarization": ["I"]},
-    )
-    return_dict = {
-        "image_statistics": {"sky_model": statistics, "sky_restored": statistics}
-    }
-    figure = plot_image_statistics(return_dict, "sky_model", unit="Jy/pixel")
-    titles = [ax.get_title() for ax in figure.axes if ax.get_visible()]
-    assert titles == ["Max", "Flux (sum over pixels)"]
-    assert figure.axes[0].get_ylabel() == "Jy/pixel"
-    assert figure.axes[1].get_ylabel() == "Jy"
-    figure = plot_image_statistics(return_dict, "sky_restored", beam_area_pixels=[4.0])
-    flux = _lines_by_label(figure.axes[1])
-    assert flux["Stokes I"].get_ydata()[0] == pytest.approx(11.0)
-    twin = flux["Stokes I inside the mask"]
-    assert twin.get_ydata()[0] == pytest.approx(5.5)
-    assert twin.get_marker() == "o" and twin.get_markerfacecolor() == "none"
-    figure = plot_image_statistics(return_dict, "sky_restored")
-    assert figure.axes[1].get_title() == "Sum over pixels"
-    assert figure.axes[1].get_ylabel() == "Jy/beam * pixels"
-
-
-def test_cycle_convergence_and_image_zooms():
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_cycle_convergence,
-        plot_image_zooms,
-    )
-
-    planes = [
-        {
-            "label": "Stokes I, channel 0",
-            "stokes": "I",
-            "peak": [1.0, 0.17, 0.03, 0.005, 0.001],
-            "cycle_threshold": [0.18, 0.03, 0.005, 0.001],
-            "threshold": 1e-3,
-            "iterations": [31, 43, 544, 3461],
-            "model_flux": [4.28, 5.33, 5.45, 5.449],
-        }
-    ]
-    figure = plot_cycle_convergence(planes, title="t")
-    _assert_pyplot_free(figure, 3)
-    ax_peak, ax_iterations, ax_flux = figure.axes
-    assert ax_peak.get_yscale() == "log"
-    lines = _lines_by_label(ax_peak)
-    np.testing.assert_allclose(
-        lines["Stokes I, channel 0"].get_ydata(), planes[0]["peak"]
-    )
-    assert lines["threshold 0.001"].get_ydata()[0] == pytest.approx(1e-3)
-    np.testing.assert_allclose(ax_iterations.get_lines()[0].get_xdata(), [1, 2, 3, 4])
-    np.testing.assert_allclose(
-        ax_flux.get_lines()[0].get_ydata(), planes[0]["model_flux"]
-    )
-
-    image = np.zeros((9, 7))
-    image[4, 3] = 1.0
-    panel = {
-        "image": image,
-        "extent": [8.0, -8.0, -6.0, 6.0],
-        "title": "1: restored",
-        "unit": "Jy/beam",
-        "beam": (4.0, 2.0, 30.0),
-        "marker": (0.0, 0.0),
-    }
-    figure = plot_image_zooms([[panel, {**panel, "beam": None}], [panel]], title="z")
-    # three panels with their color bars, one hidden
-    assert len(figure.axes) == 4 + 3
-    first = figure.axes[0]
-    assert first.get_xlim() == pytest.approx((9.0, -9.0))  # pixel edges, east left
-    (ellipse,) = first.patches
-    assert (ellipse.width, ellipse.height, ellipse.angle) == (2.0, 4.0, -30.0)
-    assert not figure.axes[3].get_visible()
-
-
-def test_antenna_positions_name_what_is_readable():
-    """Of many antennas, the crowded ones are not named in the plane and at
-    most about 40 names label the heights."""
-    rng = np.random.default_rng(4)
-    names = [f"A{index:03d}" for index in range(148)]
-    east = np.concatenate(
-        [rng.normal(size=140) * 50.0, [5e3, -5e3, 0, 0, 7e3, -7e3, 9e3, -9e3]]
-    )
-    north = np.concatenate(
-        [rng.normal(size=140) * 50.0, [0, 0, 5e3, -5e3, 7e3, -7e3, -9e3, 9e3]]
-    )
-    figure = plot_antenna_positions(names, east, north, np.zeros(148))
-    plane, heights = figure.axes
-    assert len(plane.texts) == 8  # the outer antennas only
-    assert "(8 of 148 named)" in plane.get_title()
-    labels = [label.get_text() for label in heights.get_xticklabels()]
-    assert labels == names[::4]
-    assert heights.get_xlabel() == "antenna (every 4th named)"

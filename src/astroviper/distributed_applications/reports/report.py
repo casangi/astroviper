@@ -15,17 +15,27 @@ the time the report itself took (:func:`add_report_time`).
 The report of an output store ``cube.img.zarr`` is ``cube_report.html`` (or
 ``.pdf``) next to it, and the products a report makes with other distributed
 applications are kept in ``cube_report_files`` (:func:`report_path`,
-:func:`report_files_directory`); a ``"notebook"`` report is displayed in the
+:func:`report_files_directory`), with every figure of the report as a PNG and a
+PDF file in ``cube_report_files/figures``, for memos and web pages
+(:meth:`Report.figure`); a ``"notebook"`` report is displayed in the
 calling Jupyter notebook and writes no file.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import html
 import io
 import os
+import re
+import shutil
 import time
+
+from astroviper.distributed_applications.reports.figure_style import (
+    FIGURE_DPI,
+    wrap_text,
+)
 
 __all__ = [
     "REPORT_FORMATS",
@@ -54,7 +64,7 @@ _STORE_SUFFIXES = (".img.zarr", ".ps.zarr", ".img.fits", ".zarr", ".fits")
 _CSS = """
 .astroviper-report {font-family: -apple-system, "Segoe UI", Helvetica, Arial,
   sans-serif; font-size: 14px; line-height: 1.4; color: #1f2328;
-  background: #ffffff; max-width: 1100px; margin: 0 auto; padding: 16px;}
+  background: #ffffff; max-width: 900px; margin: 0 auto; padding: 16px;}
 .astroviper-report h1 {font-size: 22px; margin: 0 0 4px 0;}
 .astroviper-report h2 {font-size: 18px; margin: 24px 0 8px 0;
   border-bottom: 1px solid #d0d7de; padding-bottom: 4px;}
@@ -65,10 +75,11 @@ _CSS = """
 .astroviper-report pre {font-size: 12px; background: #f6f8fa; padding: 8px;
   overflow-x: auto;}
 .astroviper-report table {border-collapse: collapse; font-size: 12px;
-  margin: 4px 0;}
+  margin: 4px 0; display: block; max-width: 100%; overflow-x: auto;}
 .astroviper-report th, .astroviper-report td {border: 1px solid #d0d7de;
-  padding: 2px 8px; text-align: right;}
+  padding: 2px 8px; text-align: left; vertical-align: top;}
 .astroviper-report th {background: #f6f8fa;}
+.astroviper-report .number {text-align: right; white-space: nowrap;}
 .astroviper-report figure {margin: 8px 0 16px 0;}
 .astroviper-report img {max-width: 100%; height: auto;}
 .astroviper-report figcaption {color: #57606a; font-size: 12px;}
@@ -218,6 +229,11 @@ def _close_figure(figure):
     plt.close(figure)
 
 
+# The files of the figures that a report wrote: a report made again replaces them.
+_FIGURE_NAME = re.compile(r"[a-z0-9]+(_[a-z0-9]+)*")
+_FIGURE_FILE = re.compile(r"\d{2,}_[a-z0-9_]+\.(png|pdf)")
+
+
 class Report:
     """A compact report of headings, text, tables and figures.
 
@@ -240,18 +256,28 @@ class Report:
         for ``"notebook"``).
     subtitle : str, optional
         Line shown under the title.
-    dpi : int, optional
-        Resolution of the embedded figures. Default 100.
+
+    Attributes
+    ----------
+    figures_directory : str or None
+        Directory of the files of the figures (:meth:`figure`): ``figures`` in the
+        directory ``<path without its extension>_files``, which is that of
+        :func:`report_files_directory`. ``None`` for ``"notebook"``.
     """
 
-    def __init__(self, title, report, path=None, subtitle=None, dpi=100):
+    def __init__(self, title, report, path=None, subtitle=None):
         if report not in REPORT_FORMATS:
             raise ValueError(f"report must be one of {REPORT_FORMATS}; got {report!r}.")
         if report != "notebook" and path is None:
             raise ValueError(f'A "{report}" report needs a path.')
         self.report = report
         self.path = path
-        self.dpi = dpi
+        self.figures_directory = (
+            None
+            if report == "notebook"
+            else os.path.join(f"{os.path.splitext(path)[0]}_files", "figures")
+        )
+        self._n_figures = 0
         # Epoch seconds at which the report was started (add_report_time).
         self.started = time.time()
         self._html = []
@@ -303,6 +329,15 @@ class Report:
         if self._pdf is not None:
             self._pdf.text(text, size=7, family="monospace", wrap=False)
 
+    def details(self, title, text):
+        """Add a block of monospace text that opens in the HTML by a click on its
+        title, for numbers that few readers need."""
+        self.html_fragment(
+            f"<details><summary>{html.escape(title)}</summary>"
+            f"<pre>{html.escape(text)}</pre></details>",
+            f"{title}\n{text}",
+        )
+
     def html_fragment(self, fragment, text):
         """Add an HTML fragment (e.g. a collapsible tree), safe HTML made by the
         caller; a PDF gets ``text`` instead, as monospace lines."""
@@ -312,13 +347,11 @@ class Report:
 
     def table(self, frame, caption=None, float_format="{:.4g}"):
         """Add a :class:`pandas.DataFrame` as a table, its index as the first column."""
-        formatter = float_format.format
-        self._html.append(
-            frame.to_html(border=0, float_format=formatter, na_rep="", escape=True)
-        )
+        columns = _table_columns(frame, float_format.format)
+        self._html.append(_html_table(columns))
         if self._pdf is not None:
             self._pdf.text(
-                frame.to_string(float_format=formatter, na_rep=""),
+                _text_table(columns, self._pdf.letters(5.5)),
                 size=7,
                 family="monospace",
                 wrap=False,
@@ -326,26 +359,97 @@ class Report:
         if caption:
             self._caption(caption)
 
-    def figure(self, figure, caption=None):
-        """Add a matplotlib figure (rendered now, then closed)."""
+    def figure(self, figure, name, caption=None):
+        """Add a figure: it is drawn now and then closed.
+
+        An ``"html"`` and a ``"pdf"`` report also write it as files, for memos and web
+        pages: ``<number>_<name>.png``, the picture that the report shows, and
+        ``<number>_<name>.pdf``, with the text and the lines as vectors, in
+        :attr:`figures_directory`. The files of a report take the place of those of an
+        earlier report when the report is closed.
+
+        Parameters
+        ----------
+        figure : matplotlib.figure.Figure
+            It keeps its size, so its texts must lie inside of it
+            (:func:`~astroviper.distributed_applications.reports.figure_style.finish_figure`).
+        name : str
+            Short name for the files: lower case letters, digits and underscores.
+        caption : str, optional
+            Text under the figure, for what the figure does not say itself.
+
+        Raises
+        ------
+        ValueError
+            For another ``name``.
+        """
+        if not _FIGURE_NAME.fullmatch(name):
+            raise ValueError(
+                "The name of a figure has lower case letters, digits and underscores; "
+                f"got {name!r}."
+            )
+        self._n_figures += 1
+        width = figure.get_size_inches()[0]
+        described = caption or figure.get_suptitle() or name.replace("_", " ")
         try:
-            buffer = io.BytesIO()
-            figure.savefig(buffer, format="png", dpi=self.dpi, bbox_inches="tight")
+            png = _saved_figure(figure, "png")
+            if self.figures_directory is not None:
+                os.makedirs(self._new_figures, exist_ok=True)
+                stem = os.path.join(self._new_figures, f"{self._n_figures:02d}_{name}")
+                for extension, data in (
+                    ("png", png),
+                    ("pdf", _saved_figure(figure, "pdf")),
+                ):
+                    with open(f"{stem}.{extension}", "wb") as file:
+                        file.write(data)
         finally:
             _close_figure(figure)
-        png = buffer.getvalue()
-        alt = html.escape(caption or "figure", quote=True)
         self._html.append(
-            '<figure><img alt="{}" src="data:image/png;base64,{}">{}</figure>'.format(
-                alt,
+            '<figure><img alt="{}" style="width: {:g}in" '
+            'src="data:image/png;base64,{}">{}</figure>'.format(
+                html.escape(described, quote=True),
+                width,
                 base64.b64encode(png).decode("ascii"),
                 f"<figcaption>{html.escape(caption)}</figcaption>" if caption else "",
             )
         )
         if self._pdf is not None:
-            self._pdf.image(png, self.dpi)
+            self._pdf.image(png, FIGURE_DPI)
             if caption:
                 self._pdf.text(caption, size=8, color="#57606a")
+
+    @property
+    def _new_figures(self):
+        """The directory of the files of the figures until the report is closed."""
+        return f"{self.figures_directory}.new"
+
+    def _replace_figures(self):
+        """Put the files of the figures in the place of those of an earlier report."""
+        if self.figures_directory is None:
+            return
+        if os.path.isdir(self.figures_directory):
+            for name in os.listdir(self.figures_directory):
+                if _FIGURE_FILE.fullmatch(name):
+                    os.remove(os.path.join(self.figures_directory, name))
+        if self._n_figures:
+            os.makedirs(self.figures_directory, exist_ok=True)
+            for name in os.listdir(self._new_figures):
+                os.replace(
+                    os.path.join(self._new_figures, name),
+                    os.path.join(self.figures_directory, name),
+                )
+        self._remove_new_figures()
+
+    def _remove_new_figures(self):
+        if self.figures_directory is None:
+            return
+        shutil.rmtree(self._new_figures, ignore_errors=True)
+        for directory in (
+            self.figures_directory,
+            os.path.dirname(self.figures_directory),
+        ):
+            with contextlib.suppress(OSError):  # it holds something, or does not exist
+                os.rmdir(directory)
 
     def _caption(self, caption):
         self._html.append(f'<p class="caption">{html.escape(caption)}</p>')
@@ -369,7 +473,17 @@ class Report:
         """
         if self._closed:
             return self.path if self.report != "notebook" else None
+        if self._n_figures and self.figures_directory is not None:
+            place = os.path.relpath(
+                self.figures_directory, os.path.dirname(os.path.abspath(self.path))
+            )
+            self.note(
+                "The figures of this report are also files, for memos and web pages: as "
+                f"PNG ({FIGURE_DPI} dots per inch) and as PDF (text and lines as "
+                f"vectors), next to the report in {place}."
+            )
         self._closed = True
+        self._replace_figures()
         if self.report == "pdf":
             self._pdf.close()
             return self.path
@@ -395,16 +509,124 @@ class Report:
         if self._closed:
             return
         self._closed = True
+        self._remove_new_figures()
         if self._pdf is not None:
             self._pdf.close()
             if os.path.exists(self.path):
                 os.remove(self.path)
 
 
+def _saved_figure(figure, extension):
+    """The bytes of a figure as ``"png"`` or ``"pdf"``."""
+    from matplotlib import rc_context
+
+    buffer = io.BytesIO()
+    # Fonts that other programs can edit, and no date: the same figure gives the same file.
+    options = {"metadata": {"CreationDate": None}} if extension == "pdf" else {}
+    with rc_context({"pdf.fonttype": 42}):
+        figure.savefig(buffer, format=extension, dpi=FIGURE_DPI, **options)
+    return buffer.getvalue()
+
+
+def _table_columns(frame, float_format):
+    """The columns of a :class:`pandas.DataFrame`, those of the index first: name, the
+    texts of the cells, whether it has numbers and whether it belongs to the index."""
+    import numpy as np
+    import pandas as pd
+
+    def text(value):
+        if isinstance(value, (float, np.floating)):
+            return "" if np.isnan(value) else float_format(value)
+        return "" if value is None or value is pd.NA else str(value)
+
+    index = frame.index.to_frame(index=False)
+    index.columns = ["" if name is None else name for name in frame.index.names]
+    return [
+        (
+            str(name),
+            [text(value) for value in values],
+            pd.api.types.is_numeric_dtype(values),
+            part is index,
+        )
+        for part in (index, frame)
+        for name, values in part.items()
+    ]
+
+
+def _html_table(columns):
+    """The columns of :func:`_table_columns` as an HTML table, numbers to the right."""
+
+    def cell(tag, text, numeric):
+        look = ' class="number"' if numeric else ""
+        return f"<{tag}{look}>{html.escape(text)}</{tag}>"
+
+    head = "".join(cell("th", name, numeric) for name, _, numeric, _ in columns)
+    rows = (
+        "".join(
+            cell("th" if is_index else "td", text, numeric)
+            for text, (_, _, numeric, is_index) in zip(texts, columns, strict=True)
+        )
+        for texts in zip(*(texts for _, texts, _, _ in columns), strict=True)
+    )
+    body = "\n".join(f"<tr>{row}</tr>" for row in rows)
+    return f"<table><thead><tr>{head}</tr></thead>\n<tbody>{body}</tbody></table>"
+
+
+def _text_table(columns, letters):
+    """The columns of :func:`_table_columns` as lines of at most ``letters`` letters.
+
+    The texts of a table that is too wide are wrapped within their columns. Columns that
+    still do not fit follow in another block, with the index again.
+    """
+    import textwrap
+
+    # The lines of the header and of each row.
+    entries = [[[name], *([text] for text in texts)] for name, texts, _, _ in columns]
+
+    def width(column):
+        return max(
+            (len(line) for lines in entries[column] for line in lines), default=0
+        )
+
+    index = [i for i, column in enumerate(columns) if column[3]]
+    texts = [i for i, column in enumerate(columns) if not column[2]]
+    room = letters - 2 * (len(columns) - 1)
+    room -= sum(width(i) for i in range(len(columns)) if i not in texts)
+    if texts and sum(width(i) for i in texts) > room:
+        # The longest texts get shorter lines; the short ones keep theirs.
+        limit = max(width(i) for i in texts)
+        while limit > 24 and sum(min(width(i), limit) for i in texts) > room:
+            limit -= 1
+        for i in texts:
+            entries[i] = [
+                textwrap.wrap(lines[0], limit) or [""] for lines in entries[i]
+            ]
+    index_width = sum(width(i) + 2 for i in index)
+    blocks, used = [], letters
+    for i in range(len(index), len(columns)):
+        if not blocks or used + width(i) > letters:
+            blocks.append(list(index))
+            used = index_width
+        blocks[-1].append(i)
+        used += width(i) + 2
+
+    def lines_of(block):
+        for row in range(len(entries[0])):
+            cells = [entries[i][row] for i in block]
+            for line in range(max(len(lines) for lines in cells)):
+                yield "  ".join(
+                    text.rjust(width(i)) if columns[i][2] else text.ljust(width(i))
+                    for i, text in (
+                        (i, lines[line] if line < len(lines) else "")
+                        for i, lines in zip(block, cells, strict=True)
+                    )
+                ).rstrip()
+
+    return "\n\n".join("\n".join(lines_of(block)) for block in blocks or [index])
+
+
 def _first_heading(fragments):
     """The text of the first heading of the HTML fragments (the title)."""
-    import re
-
     for fragment in fragments:
         match = re.match(r"<h\d>(.*)</h\d>", fragment)
         if match:
@@ -442,8 +664,13 @@ class _PdfFlow:
 
     def _finish_page(self):
         if not self._empty:
-            self._pages.savefig(self._figure)
+            self._pages.savefig(self._figure, dpi=FIGURE_DPI)
         self._figure = None
+
+    def letters(self, size):
+        """The number of letters of the monospace font of ``size`` points in a line."""
+        # A letter is 0.602 times its size wide.
+        return int(self._width * 72 / (0.602 * size))
 
     @property
     def _page_height(self):
@@ -458,28 +685,28 @@ class _PdfFlow:
     def heading(self, text, size):
         """Add a heading, held back until the item after it, so that the two
         start on the same page."""
-        self._headings.append(self._layout(text, size, "sans-serif", wrap=True))
+        self._headings.append(
+            self._layout(text, size, "sans-serif", wrap=True, weight="bold")
+        )
 
-    def _layout(self, text, size, family, wrap):
+    def _layout(self, text, size, family, wrap, weight="normal"):
         """The lines, font size and line height of ``text``: wrapped to the
         page width, or for ``wrap=False`` (tables, monospace blocks) shrunk
         until its longest line fits."""
         import textwrap
 
         lines = text.splitlines() or [""]
-        # Average glyph width: 0.6 em for monospace, about 0.5 em otherwise.
-        em = 0.6 if family == "monospace" else 0.5
-        if wrap:
-            width = max(20, int(self._width * 72 / (em * size)))
+        if not wrap:
+            longest = max(len(line) for line in lines + ["-"])
+            size = max(4.0, min(size, self.letters(1.0) / longest))
+        elif family == "monospace":
             lines = [
                 wrapped
                 for line in lines
-                for wrapped in (textwrap.wrap(line, width) or [""])
+                for wrapped in (textwrap.wrap(line, self.letters(size)) or [""])
             ]
         else:
-            longest = max(len(line) for line in lines)
-            fit = self._width * 72 / (em * max(longest, 1))
-            size = max(4.0, min(size, fit))
+            lines = wrap_text("\n".join(lines), self._width, size, weight).split("\n")
         line_height = 1.25 * size / 72
         return {
             "lines": lines,
@@ -557,7 +784,7 @@ class _PdfFlow:
                 height / self.PAGE_SIZE[1],
             ]
         )
-        axes.imshow(image, interpolation="antialiased")
+        axes.imshow(image, interpolation="none")  # each pixel as it is
         axes.set_axis_off()
         self._top -= height + self.GAP
         self._empty = False
@@ -699,64 +926,11 @@ _RESOURCE_VIEW_TITLES = {
     "core": "CPU, memory and I/O per worker slot",
     "task": "CPU, memory and I/O per task",
 }
-# The figures of the three resource views: (key, caption).
-_RESOURCE_CAPTIONS = {
-    "cluster": (
-        (
-            "cpu",
-            "Cluster CPU: busy cores summed over the running tasks; dashed, the "
-            "logical CPUs of the hosts, and dotted, the worker slots times the "
-            "processing function threads, where the compute resources give them.",
-        ),
-        (
-            "memory",
-            "Cluster memory: resident memory of the task-running workers; "
-            "dashed, the hosts' memory, and dotted, the workers' memory limit, "
-            "where the compute resources give them.",
-        ),
-        ("io", "Cluster I/O: aggregate read and write rate (syscall level)."),
-    ),
-    "core": (
-        (
-            "cpu",
-            "CPU per worker slot: the peak, mean, median and minimum over the "
-            "worker slots of the CPU of each slot's worker process (dashed, one "
-            "core: 100 %).",
-        ),
-        (
-            "memory",
-            "Memory per worker slot: the peak, mean, median and minimum over the "
-            "slots running a task; dashed, the host memory per worker slot, and "
-            "dotted, the worker memory limit per slot, where the compute "
-            "resources give them.",
-        ),
-        (
-            "io",
-            "I/O per worker slot: the write (top) and read (bottom) rate, as "
-            "peak, mean, median and minimum over the slots.",
-        ),
-    ),
-    "task": (
-        (
-            "cpu",
-            "CPU per task: every task on its own clock (0 at its start), a "
-            "subsample of the tasks and their mean while at least 5 % of them "
-            "run; dashed, the processing function threads (100 % each), where "
-            "the compute resources give them.",
-        ),
-        (
-            "memory",
-            "Memory per task: resident memory on the task's own clock, a "
-            "subsample of the tasks and their mean while at least 5 % of them "
-            "run.",
-        ),
-        (
-            "io",
-            "I/O per task: bytes read and written since the task's start, a "
-            "subsample of the tasks and their mean (a finished task holds its "
-            "total).",
-        ),
-    ),
+# The short names of the figures of the three views.
+_RESOURCE_FIGURES = {
+    "cluster": "all_tasks",
+    "core": "worker_slots",
+    "task": "single_tasks",
 }
 
 
@@ -1425,13 +1599,8 @@ def add_processing_section(
     if figure is None:
         document.note("Task stream: " + (printed or "not recorded."))
     else:
-        document.figure(
-            figure,
-            caption="Task stream: one lane per worker slot, every task as its "
-            "load (blue), science (green) and write (orange) time, above it the "
-            "number of running tasks and the steps of the application itself "
-            "(those before compute as one setup segment).",
-        )
+        document.figure(figure, "task_stream")
+        document.details("The numbers of the task stream", printed)
 
     document.subsection("Task times")
     if len(frame) == 1 and columns["task"] in frame.columns:
@@ -1460,33 +1629,22 @@ def add_processing_section(
             document.note(
                 "Task phase times: no task spent time in " + ", ".join(idle) + "."
             )
-    for title, (figure, printed), caption in (
-        (
-            "Task time distribution",
-            distribution,
-            "Task time distribution: the fraction of the tasks that took at "
-            f"most a given time ({columns['task']}); the dotted line marks 95 % "
-            "of the tasks.",
-        ),
-        (
-            "Task phase times",
-            captured(
-                plot_task_phase_times,
-                return_dict,
-                columns=phase_columns,
-                statistic="median",
-                layout="grouped",
-                task_columns=task_columns,
-            ),
-            "Task phase times: the median over the tasks of every phase (of the "
-            "load, non-I/O and write segments for a node task without a phase "
-            "layout), and its share of the median task time.",
-        ),
+    phase_times = captured(
+        plot_task_phase_times,
+        return_dict,
+        columns=phase_columns,
+        statistic="median",
+        layout="grouped",
+        task_columns=task_columns,
+    )
+    for title, name, (figure, printed) in (
+        ("Task time distribution", "task_times", distribution),
+        ("Task phase times", "task_steps", phase_times),
     ):
         if figure is None:
             document.note(f"{title}: " + (printed or "not recorded."))
         else:
-            document.figure(figure, caption=caption)
+            document.figure(figure, name)
 
     document.subsection("Resources")
     _add_resource_figures(document, return_dict)
@@ -1519,9 +1677,9 @@ def _add_resource_figures(document, return_dict):
         )
         return
     for view, axes in drawn.items():
-        for key, caption in _RESOURCE_CAPTIONS[view]:
+        for key in ("cpu", "memory", "io"):
             if axes.get(key) is not None:
-                document.figure(axes[key].figure, caption=caption)
+                document.figure(axes[key].figure, f"{_RESOURCE_FIGURES[view]}_{key}")
     for view, reason in reasons.items():
         document.note(f"{_RESOURCE_VIEW_TITLES[view]}: {reason or 'not recorded.'}")
     if any(axes.get("io") is None for axes in drawn.values()):

@@ -411,7 +411,9 @@ def simulate_processing_set(
         memory and I/O of the cluster, of every worker slot and of the tasks)
         and a results section of the application's own; the products it
         makes with other distributed applications are kept in
-        ``<name>_report_files`` next to the output store. It is made after
+        ``<name>_report_files`` next to the output store. Each figure of an
+        ``html`` or ``pdf`` report is also a PNG and a PDF file in
+        ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. The reports of ``image_cube_single_field``,
         ``image_cube_mosaic`` and ``simulate_processing_set`` start with the

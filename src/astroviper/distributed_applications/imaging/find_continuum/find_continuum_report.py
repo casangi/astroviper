@@ -44,6 +44,7 @@ def find_continuum_report(return_dict, report_store, report="html"):
     from astroviper.distributed_applications.imaging.find_continuum.find_continuum import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
+    from astroviper.distributed_applications.reports.figure_style import FIGURE_WIDTH
     from astroviper.distributed_applications.reports.report import (
         Report,
         add_processing_section,
@@ -102,12 +103,13 @@ def find_continuum_report(return_dict, report_store, report="html"):
         if return_dict["plot"] and os.path.isfile(return_dict["plot"]):
             image = matplotlib.image.imread(return_dict["plot"])
             height, width = image.shape[:2]
-            figure = Figure(figsize=(width / 100, height / 100))
+            figure = Figure(figsize=(FIGURE_WIDTH, FIGURE_WIDTH * height / width))
             axes = figure.add_axes((0, 0, 1, 1))
             axes.imshow(image)
             axes.set_axis_off()
             document.figure(
                 figure,
+                "find_continuum_summary",
                 caption="findContinuum's summary plot: the mean spectrum in the "
                 "joint mask and the continuum ranges selected.",
             )

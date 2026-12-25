@@ -15,6 +15,7 @@ from astroviper.processing_functions.imaging.utils import imaging_dict_to_datafr
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.utils.reports import RecordedReport
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
@@ -109,7 +110,9 @@ def _text(path):
         return file.read()
 
 
-def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
+def test_html_report_of_a_monitored_single_task_run(
+    processing_set, tmp_path, report_figures
+):
     """One map task: the monitor's series reach the timing frame without a
     reduce node; the report has every section, the moment maps are kept and
     the residual statistics hold the final entropy."""
@@ -151,8 +154,8 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     assert "w term</th>" in text and "not corrected" in text
     assert "The beam spans" in text and "pixels" in text
     assert "samples lies on the uv grid" in text or "lie beyond the uv grid" in text
-    assert "brightest local maxima of the restored image" in text
-    assert "Every imaging cycle of the deconvolved planes" in text
+    assert "The brightest local maxima (at most 8) of the restored image" in text
+    assert "The deconvolution of each plane." in text
     assert "The first residual, which is the dirty image" in text
     assert "of the record refer to the axis m" not in text  # no beam models
     assert "Making this report took" in text
@@ -173,20 +176,31 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     assert "parallelism p" in text and "compute resources" in text
     assert "grouped by phase" in text and "(outside the phases)" in text
     assert "PREPARATION (once per chunk)" in text
-    assert "Cluster CPU" in text and "CPU per worker slot" in text
-    assert "CPU per task" in text
     assert "No restoring beam: every plane was restored with the PSF fit" in text
-    # processing: the task stream, the task phase times (one task has no time
-    # distribution) and the cluster, per-slot and per-task CPU and memory
-    # figures, each with an I/O figure where the monitor recorded I/O (its
-    # counters exist on Linux only); then the point spread function, 3 maxima,
-    # deconvolution and the image statistics drawn
+    # One task has no distribution of its time; the counters of the I/O exist on Linux
+    # only. What belongs to a channel is a table for two channels.
     frame = result["timing_node_tasks"]
     io = "read_chars" in frame and bool(frame["read_chars"].notna().any())
-    assert text.count("data:image/png;base64,") == 1 + 1 + 3 * (2 + io) + 5 + sum(
-        key in result["image_statistics"] for key in ("sky_residual", "sky_restored")
-    )
+    assert list(report_figures) == [
+        "task_stream",
+        "task_steps",
+        *(
+            f"{name}_{quantity}"
+            for name in ("all_tasks", "worker_slots", "single_tasks")
+            for quantity in ("cpu", "memory", "io")[: 2 + io]
+        ),
+        "point_spread_function",
+        "maximum_of_the_residual",
+        "maximum_of_the_model",
+        "maximum_of_the_restored_primary_beam_corrected",
+        "sources_from_1",
+        "imaging_cycles",
+    ]
+    assert text.count("data:image/png;base64,") == len(report_figures)
     files = tmp_path / "cube_report_files"
+    for number, name in enumerate(report_figures, 1):
+        for ending in ("png", "pdf"):
+            assert (files / f"figures/{number:02d}_{name}.{ending}").exists()
     for key in ("sky_residual", "sky_model", "sky_restored_primary_beam_corrected"):
         assert (files / f"moment_maximum_{key}.img.zarr").exists(), key
 
@@ -296,7 +310,7 @@ def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
     text = html.unescape(_text(result["report"]))
     assert 'Every plane was restored to the beam 250" x 250"' in text
     assert text.count("<td>not contained</td>") == 1
-    assert f"<td>{psf_major[0] / restoring_beam[0]:.10g}</td>" in text
+    assert f">{psf_major[0] / restoring_beam[0]:.10g}</td>" in text
 
 
 def test_report_after_the_run(processing_set, tmp_path):
@@ -340,7 +354,7 @@ def test_report_after_the_run(processing_set, tmp_path):
     assert "No model: sky_model was not written." in text
     assert "it needs restore=True and restoration_output=" in text
     # the stop test of the dirty image is recorded; the entropy only with a report
-    assert "Per channel: the cycle control stop code" in text
+    assert "The deconvolution of each plane." in text
     assert "The final residual entropy is not a number for every plane" in text
     assert "Every per-plane statistic of the residual" in text
 
@@ -459,7 +473,7 @@ def test_restoring_beam_section(tmp_path, output_image_format):
     major = 2.0 * ARCSEC
     if output_image_format == "fits":
         major = float(np.float32(major))
-    assert f"<td>{major / (1.5 * ARCSEC):.10g}</td>" in text
+    assert f">{major / (1.5 * ARCSEC):.10g}</td>" in text
 
 
 def test_restoring_beam_section_without_uncorrected_channels(tmp_path):
@@ -568,32 +582,13 @@ def test_restoring_beam_section_after_a_skipped_first_task(tmp_path):
     assert text.count("<td>not contained</td>") == 1
 
 
-class _Document:
-    """The calls a report section makes, without rendering."""
-
-    def __init__(self):
-        self.calls = []
-
-    def subsection(self, title):
-        self.calls.append(("subsection", title))
-
-    def note(self, text):
-        self.calls.append(("note", text))
-
-    def figure(self, figure, caption):
-        self.calls.append(("figure", caption))
-
-    def table(self, frame, caption, float_format=None):
-        self.calls.append(("table", caption, frame))
-
-
 def test_results_notes_without_statistics_or_record():
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_deconvolution,
         _add_image_statistics,
     )
 
-    document = _Document()
+    document = RecordedReport()
     _add_image_statistics(document, {"image_statistics": {}})
     _add_deconvolution(document, {"image_statistics": {}})
     assert [call[0] for call in document.calls] == [
@@ -602,8 +597,9 @@ def test_results_notes_without_statistics_or_record():
         "subsection",
         "note",
     ]
-    assert "of the residual, the model or the restored images" in document.calls[1][1]
-    assert document.calls[3][1] == "No image statistics of the residual were recorded."
+    (of_the_images,), (of_the_residual,) = document.arguments("note")
+    assert "of the residual, the model or the restored images" in of_the_images
+    assert of_the_residual == "No image statistics of the residual were recorded."
 
     statistics = xr.Dataset(
         {"rms": (("time", "frequency", "polarization"), np.ones((1, 2, 1)))},
@@ -613,18 +609,19 @@ def test_results_notes_without_statistics_or_record():
         "image_statistics": {"sky_residual": statistics, "sky_model": statistics},
         "deconvolution": {},
     }
-    document = _Document()
+    document = RecordedReport()
     _add_image_statistics(document, return_dict)
     _add_deconvolution(document, return_dict)
     kinds = [call[0] for call in document.calls]
     # two planes each: tables of every statistic, the model's sum as its flux
     assert kinds == ["subsection", "table", "table", "subsection", "note"]
-    assert "the sum of the model is the total cleaned flux" in document.calls[2][1]
-    model = document.calls[2][2]
+    model = document.arguments("table")[1][0]
     assert list(model.columns) == ["channel 0, I", "channel 1, I"]
     assert "sum: total cleaned flux (Jy)" not in model.index  # no sum recorded
     assert model.loc["rms"].tolist() == [1.0, 1.0]
-    assert document.calls[4][1].startswith("No deconvolution (max_iter=0")
+    caption = document.calls[2][2]["caption"]
+    assert "the sum of the model is the total cleaned flux" in caption
+    assert document.arguments("note")[0][0].startswith("No deconvolution (max_iter=0")
 
 
 def _fast_is_built():
@@ -817,7 +814,9 @@ def test_html_report_of_fits_output_lists_the_files(processing_set, tmp_path):
     assert "The output image section could not be made" not in text
 
 
-def test_report_of_an_asp_run_with_a_clean_mask(processing_set, tmp_path):
+def test_report_of_an_asp_run_with_a_clean_mask(
+    processing_set, tmp_path, report_figures
+):
     """Asp with a clean box: the report draws the mask with its pixel count,
     gives the final peak residual inside and outside it, zooms on its region
     and shows the Asp options and components per model update, and the model
@@ -838,9 +837,10 @@ def test_report_of_an_asp_run_with_a_clean_mask(processing_set, tmp_path):
     )
     text = html.unescape(_text(result["report"]))
     assert ">Clean mask</h3>" in text and ">Asp</h3>" in text
-    assert "box.npy): 96 pixels in 1 regions" in text
+    assert f"The mask is clean_mask {mask_path}" in text
     assert "inside the mask" in text and "outside it." in text
-    assert "Zooms on the 1 largest regions of the clean mask" in text
+    assert {"clean_mask", "mask_regions_from_1"} <= set(report_figures)
+    assert "96 pixels in 1 region" in report_figures["clean_mask"][1]
     assert "<th>asp_largest_scale</th>" in text
     assert "Per model update: the components Asp subtracted" in text
     assert "negative (Jy)" in text and "|peak| final, whole image" in text
@@ -928,7 +928,7 @@ def _known_sky_section(
     store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
     if primary_beam:
         available.add("primary_beam")
-    document = _Document()
+    document = RecordedReport()
     _add_known_sky(
         document,
         store,
@@ -938,7 +938,7 @@ def _known_sky_section(
         fft_backend,
         processing_function_threads,
     )
-    return document.calls
+    return document
 
 
 @pytest.mark.parametrize("corner", [None, (1, 14)])
@@ -946,10 +946,11 @@ def test_known_sky_of_a_perfect_model(tmp_path, corner):
     """The model is the known sky through the primary beam: F is 0, the restored
     error is the residual, also at the edge opposite to a source in a corner, and
     only Stokes I (the known sky's) is compared."""
-    calls = _known_sky_section(tmp_path, 1.0, corner=corner)
-    assert [call[0] for call in calls] == ["figure", "figure", "figure", "table"]
-    assert "through the primary beam" in calls[0][1]
-    frame = calls[3][2]
+    document = _known_sky_section(tmp_path, 1.0, corner=corner)
+    calls = [call[0] for call in document.calls]
+    assert calls == ["figure", "figure", "figure", "table"]
+    assert "through the primary beam" in document.arguments("figure")[0][2]
+    ((frame,),) = document.arguments("table")
     assert frame.index.tolist() == ["I"]
     row = frame.iloc[0]
     assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
@@ -1011,11 +1012,11 @@ def test_known_sky_of_a_run_with_beam_models(tmp_path):
     names = {name.lower() for name in img_xds.data_vars}
     errors = {}
     for with_beam_models in (True, False):
-        document = _Document()
+        document = RecordedReport()
         _add_known_sky(
             document, store, "zarr", names, known, "scipy", 1, None, with_beam_models
         )
-        frame = document.calls[3][2]
+        ((frame,),) = document.arguments("table")
         assert frame.index.tolist() == list("IQUV")
         errors[with_beam_models] = frame[
             "largest |restored - known sky * beam| (Jy/beam)"
@@ -1044,12 +1045,12 @@ def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch
 
     for name in ("fft2", "ifft2", "rfft2", "irfft2", "fft", "ifft", "rfft", "irfft"):
         monkeypatch.setattr(fft, name, spy(name, getattr(fft, name)))
-    sections = _known_sky_section(
+    document = _known_sky_section(
         tmp_path, 1.0, fft_backend="numpy", processing_function_threads=2
     )
     assert {name for name, _, _ in calls} == {"rfft2", "ifft", "irfft"}
     assert {call[1:] for call in calls} == {("numpy", 2)}
-    row = sections[3][2].iloc[0]
+    row = document.arguments("table")[0][0].iloc[0]
     assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
     assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
     assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
@@ -1059,23 +1060,23 @@ def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch
 def test_known_sky_of_an_empty_model_without_a_primary_beam(tmp_path):
     """No model: |F| reaches 1 at the peak. Without a primary beam the known
     sky is taken as given (2 Jy/beam at the peak)."""
-    calls = _known_sky_section(tmp_path, 0.0, primary_beam=False)
-    assert "as given (no primary beam was written)" in calls[0][1]
-    row = calls[3][2].iloc[0]
+    document = _known_sky_section(tmp_path, 0.0, primary_beam=False)
+    caption = document.arguments("figure")[0][2]
+    assert "as given (no primary beam was written)" in caption
+    row = document.arguments("table")[0][0].iloc[0]
     assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
     assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(1.99)
     assert row["largest |F|"] == pytest.approx(1.0)
 
 
 def test_known_sky_on_another_grid_is_noted(tmp_path):
-    calls = _known_sky_section(tmp_path, 1.0, n=8)
-    assert calls == [
-        (
-            "note",
-            "No comparison with the known sky: "
-            f"{tmp_path / 'known.img.zarr'} has 8 x 8 pixels, the image 16 x 16.",
-        )
-    ]
+    document = _known_sky_section(tmp_path, 1.0, n=8)
+    ((name, (text,), _),) = document.calls
+    assert name == "note"
+    assert text == (
+        "No comparison with the known sky: "
+        f"{tmp_path / 'known.img.zarr'} has 8 x 8 pixels, the image 16 x 16."
+    )
 
 
 def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):

@@ -61,10 +61,48 @@ MAX_FIRST_RESIDUAL_PLANES = 8
 MAX_SUMMARY_ROWS = 50
 MAX_BEAM_ROWS = 32
 MAX_STATISTICS_TABLE_PLANES = 8
+# At most this many channels: what belongs to a channel is a table, not a figure.
+MAX_CHANNELS_IN_TABLES = 2
 MAX_RECORD_PRINTED_PLANES = 8
 MAX_RECORD_TABLE_PLANES = 64
 
 _ARCSEC = 180.0 / np.pi * 3600.0
+
+# Why the deconvolution of a plane ended, and why a model update did, in words:
+# {stop code: text} (astroviper.processing_functions.imaging.utils.cycle_control).
+_IMAGING_STOP_TEXTS = {
+    0: "not finished",
+    1: "limit of the iterations reached",
+    2: "threshold reached",
+    4: "nothing left to subtract",
+    5: "diverged",
+    7: "no pixel in the mask",
+    9: "limit of the cycles reached",
+    10: "the residual looks like noise",
+}
+_MODEL_UPDATE_STOP_TEXTS = {
+    0: "did not run",
+    1: "iteration limit of the cycle",
+    2: "threshold of the cycle",
+    4: "divergence",
+    5: "test of the deconvolver itself",
+}
+
+# The images of the zooms: {image variable: (title, quantity, unit, stretch, signed)}.
+_ZOOM_PANELS = {
+    "sky_restored": ("Restored image", "Brightness", "Jy/beam", "linear", None),
+    "sky_restored_primary_beam_corrected": (
+        "Restored image, corrected",
+        "Brightness",
+        "Jy/beam",
+        "linear",
+        None,
+    ),
+    "sky_model": ("Model", "Flux", "Jy/pixel", "asinh", None),
+    "sky_residual": ("Residual", "Brightness", "Jy/beam", "linear", True),
+}
+# The sources (or regions of the mask) of one figure of zooms.
+SOURCES_PER_FIGURE = 4
 
 
 def image_cube_single_field_report(
@@ -738,7 +776,7 @@ def _add_point_spread_function(
     document, image_store, output_image_format, available, planes_without_fit=None
 ):
     from astroviper.distributed_applications.reports.report_plots import (
-        plot_point_spread_function_cross_sections,
+        plot_point_spread_function,
     )
 
     document.subsection("Point spread function")
@@ -772,26 +810,20 @@ def _add_point_spread_function(
         float(psf["m"].values[1] - psf["m"].values[0]),
     )
     frequency = float(img_xds["frequency"].values[channel])
-    arcsec = 180.0 / np.pi * 3600.0
     document.figure(
-        plot_point_spread_function_cross_sections(
+        plot_point_spread_function(
             psf.values,
+            psf["l"].values,
+            psf["m"].values,
             beam,
-            cell_size,
-            title=(
-                f"Stokes I, channel {channel} ({frequency / 1e9:.6g} GHz): beam "
-                f'{beam[0] * arcsec:.4g}" x {beam[1] * arcsec:.4g}", position '
-                f"angle {np.degrees(beam[2]):.1f} deg"
-            ),
+            subtitle=f"Stokes I, channel {channel} ({frequency / 1e9:.6g} GHz)",
         ),
-        caption="The point spread function through its peak (solid) and the "
-        "fitted Gaussian (dashed) along the major axis, the minor axis and the "
-        "diagonal between them.",
+        "point_spread_function",
     )
     cell = np.sqrt(abs(cell_size[0] * cell_size[1]))
     document.text(
         f"The beam spans {beam[0] / cell:.3g} x {beam[1] / cell:.3g} pixels (the "
-        f'FWHM of its axes over the cell of {cell * arcsec:.4g}").'
+        f'FWHM of its axes over the cell of {cell * _ARCSEC:.4g}").'
     )
     if beam[1] / cell < 4.0:
         document.note(
@@ -992,13 +1024,18 @@ def _add_restoring_beam(
     _, _, state = correcting_covariance(beams, target)
     no_fit = state == "no fit"
     not_contained = state == "not contained"
-    document.figure(
-        plot_restoring_beam_axes(frequency, beams, target, not_contained),
-        caption="The major and the minor axis of the PSF fit of every channel "
-        "(of the first Stokes plane, whose beam the restore applies to all of "
-        "them) and of the restoring beam (dashed); crosses mark the channels "
-        "whose PSF beam the restoring beam does not contain.",
-    )
+    if len(frequency) > MAX_CHANNELS_IN_TABLES:  # else the table of the clean beams
+        document.figure(
+            plot_restoring_beam_axes(
+                frequency,
+                beams,
+                target,
+                not_contained,
+                subtitle="Fits of the first Stokes plane, whose beam is used for all "
+                "planes",
+            ),
+            "beams_of_the_channels",
+        )
     if not no_fit.all():
         ratios = target[:2] / beams[~no_fit, :2]
         document.text(
@@ -1092,9 +1129,16 @@ def _add_moment_maximum(
             .load()
         )
         document.figure(
-            plot_stokes_images(maximum, title=f"Maximum over frequency: {description}"),
-            caption=f"The largest value of the {description} over the channels "
-            f"of every pixel ({moments_image_store}).",
+            plot_stokes_images(
+                maximum,
+                f"{description[0].upper()}{description[1:]}: largest value over "
+                "the channels",
+                unit="Jy/pixel" if key == "sky_model" else "Jy/beam",
+                quantity="Flux" if key == "sky_model" else "Brightness",
+                stretch="asinh" if key == "sky_model" else "linear",
+            ),
+            f"maximum_of_the_{key.removeprefix('sky_')}",
+            caption=f"The map is kept in {moments_image_store}.",
         )
 
 
@@ -1292,9 +1336,9 @@ def _add_known_sky(
     document.figure(
         plot_stokes_images(
             planes(known_max),
-            title="Maximum over frequency: known sky * restoring beam",
-            colorbar_label="Jy/beam",
+            "True sky with the restoring beam: largest value over the channels",
         ),
+        "true_sky_with_the_beam",
         caption=f"The largest value over the channels of the known sky "
         f"({known_sky_image}) {through_text}, convolved with the restoring beam of "
         "each channel: the restored image of a perfect deconvolution.",
@@ -1302,17 +1346,22 @@ def _add_known_sky(
     document.figure(
         plot_stokes_images(
             planes(error_max),
-            title="Maximum over frequency: |restored - known sky * restoring beam|",
-            colorbar_label="Jy/beam",
+            "Largest difference from the true sky over the channels",
+            quantity="Difference",
         ),
+        "difference_from_the_true_sky",
         caption=f"The largest absolute difference over the channels of "
         f"{restored_text} from the known sky {through_text} convolved with the "
         "restoring beam.",
     )
     document.figure(
         plot_stokes_images(
-            planes(f_max), title="Maximum over frequency: |F|", colorbar_label="|F|"
+            planes(f_max),
+            "Error of the model: largest value over the channels",
+            quantity="Part of the peak",
+            unit="",
         ),
+        "error_of_the_model",
         caption="The largest |F| over the channels, F = (model - known sky) * "
         "restoring beam / peak, with the known sky " + through_text + " and peak "
         "the largest |known sky * restoring beam| of the channel: the error of the "
@@ -1383,9 +1432,8 @@ def _add_sources(
     import pandas as pd
     from scipy.ndimage import maximum_filter
 
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_image_zooms,
-    )
+    from astroviper.distributed_applications.reports.figure_style import place_text
+    from astroviper.distributed_applications.reports.report_plots import plot_sources
 
     document.subsection("Sources")
     candidates = (
@@ -1452,12 +1500,6 @@ def _add_sources(
         )
         if variable in available
     ]
-    names = {
-        "sky_restored": "restored",
-        "sky_restored_primary_beam_corrected": "restored, PB corrected",
-        "sky_model": "model (asinh)",
-        "sky_residual": "residual",
-    }
     table = [
         {
             "l offset (arcsec)": l_axis[i] * _ARCSEC,
@@ -1491,41 +1533,58 @@ def _add_sources(
             if variable in zoomed:
                 cut_l = slice(max(0, i - half), i + half + 1)
                 cut_m = slice(max(0, j - half), j + half + 1)
-                panels[number][variable] = {
-                    "image": values[cut_l, cut_m].copy(),
-                    "extent": [
-                        l_axis[cut_l][0] * _ARCSEC,
-                        l_axis[cut_l][-1] * _ARCSEC,
-                        m_axis[cut_m][0] * _ARCSEC,
-                        m_axis[cut_m][-1] * _ARCSEC,
-                    ],
-                    "title": f"{number + 1}: {names[variable]}",
-                    "unit": "Jy/pixel" if variable == "sky_model" else "Jy/beam",
-                    "beam": None
-                    if beam is None or variable in ("sky_model", "sky_residual")
-                    else (beam[0] * _ARCSEC, beam[1] * _ARCSEC, np.degrees(beam[2])),
-                    "marker": (l_axis[i] * _ARCSEC, m_axis[j] * _ARCSEC),
-                    "stretch": "asinh" if variable == "sky_model" else None,
-                }
+                panels[number][variable] = _zoom_panel(
+                    variable, values[cut_l, cut_m].copy()
+                )
         values = None
-    rows = [[row[variable] for variable in zoomed if variable in row] for row in panels]
+    sources = [
+        {
+            "title": f"Source {number}, {place_text(l_axis[i], m_axis[j])}",
+            "l": l_axis[max(0, i - half) : i + half + 1],
+            "m": m_axis[max(0, j - half) : j + half + 1],
+            "centre": (l_axis[i], m_axis[j]),
+            "panels": [row[variable] for variable in zoomed if variable in row],
+        }
+        for number, ((i, j), row) in enumerate(zip(places, panels, strict=True), 1)
+    ]
     frame = pd.DataFrame(table, index=pd.RangeIndex(1, len(table) + 1, name="source"))
     frequency = float(data["frequency"].values[channel])
     document.table(
         frame,
-        caption=f"The {len(table)} brightest local maxima of the {description} image "
-        f"(Stokes I, channel {channel}, {frequency / 1e9:.6g} GHz) of at least "
+        caption=f"The brightest local maxima (at most {MAX_SOURCES}) of the "
+        f"{description} image (Stokes I, channel {channel}, "
+        f"{frequency / 1e9:.6g} GHz) of at least "
         f"{SOURCE_FRACTION:.0%} of its peak, at least a beam apart; offsets from "
         "the phase centre (direction cosines), and the values of the other "
         "images at the source or near it.",
         float_format="{:.6g}",
     )
-    document.figure(
-        plot_image_zooms(rows, title=f"The sources, channel {channel}, Stokes I"),
-        caption="Zooms on the sources of the table (cross: the pixel of the "
-        "maximum; ellipse: the restoring beam), "
-        f"{2 * half + 1} pixels across.",
-    )
+    for start in range(0, len(sources), SOURCES_PER_FIGURE):
+        shown = sources[start : start + SOURCES_PER_FIGURE]
+        document.figure(
+            plot_sources(
+                shown,
+                "The brightest sources",
+                f"Stokes I, channel {channel} ({frequency / 1e9:.6g} GHz)",
+                beam=beam,
+            ),
+            f"sources_from_{start + 1}",
+        )
+
+
+def _zoom_panel(variable, plane, mask=None):
+    """The panel of :func:`~astroviper.distributed_applications.reports.report_plots.plot_sources`
+    with a cut-out of an image variable, and the edge of the clean mask on it."""
+    title, quantity, unit, stretch, signed = _ZOOM_PANELS[variable]
+    return {
+        "plane": plane,
+        "title": title,
+        "quantity": quantity,
+        "unit": unit,
+        "stretch": stretch,
+        "signed": signed,
+        "contours": [] if mask is None else [(mask, (0.5,), "-")],
+    }
 
 
 def _clean_mask_plane(
@@ -1561,9 +1620,13 @@ def _add_mask(
     zooms on its regions."""
     from scipy.ndimage import find_objects, label
 
+    from astroviper.distributed_applications.reports.figure_style import (
+        count_text,
+        place_text,
+    )
     from astroviper.distributed_applications.reports.report_plots import (
-        plot_image_zooms,
         plot_mask,
+        plot_sources,
     )
 
     document.subsection("Clean mask")
@@ -1599,22 +1662,24 @@ def _add_mask(
             "values are taken, where the primary beam is at or above primary_beam_limit."
         )
         return
-    l_axis = np.asarray(plane["l"].values, dtype=np.float64) * _ARCSEC
-    m_axis = np.asarray(plane["m"].values, dtype=np.float64) * _ARCSEC
-    extent = [l_axis[0], l_axis[-1], m_axis[0], m_axis[-1]]
+    l_axis = np.asarray(plane["l"].values, dtype=np.float64)
+    m_axis = np.asarray(plane["m"].values, dtype=np.float64)
     image = np.asarray(plane.values, dtype=np.float64)
+    where = f"Stokes I, channel {channel} ({data['frequency'].values[channel] / 1e9:.6g} GHz)"
     regions, n_regions = label(mask)
     document.figure(
         plot_mask(
             image,
             mask,
-            extent,
-            title=f"The clean mask ({int(mask.sum())} pixels, {n_regions} regions) on "
-            f"{shown}, channel {channel}, Stokes I",
-            colorbar_label="Jy/beam",
+            l_axis,
+            m_axis,
+            "The clean mask over the "
+            + ("residual" if shown == "sky_residual" else "restored image"),
+            f"{where}, {count_text(int(mask.sum()), 'pixels')} in "
+            f"{count_text(n_regions, 'regions')}",
         ),
-        caption=f"The clean mask ({source}): {int(mask.sum())} pixels in {n_regions} "
-        f"regions (orange: its edge), over {shown}.",
+        "clean_mask",
+        caption=f"The mask is {source}, the image is {shown}.",
     )
     residual = (
         _plane(
@@ -1669,34 +1734,31 @@ def _add_mask(
         values = np.asarray(cut.values, dtype=np.float64)
         for number, (box_l, box_m) in enumerate(boxes):
             rows[number].append(
-                {
-                    "image": values[box_l, box_m].copy(),
-                    "extent": [
-                        l_axis[box_l][0],
-                        l_axis[box_l][-1],
-                        m_axis[box_m][0],
-                        m_axis[box_m][-1],
-                    ],
-                    "title": f"{number + 1}: "
-                    + {
-                        "sky_restored": "restored",
-                        "sky_restored_primary_beam_corrected": "restored, PB corrected",
-                        "sky_model": "model (asinh)",
-                        "sky_residual": "residual",
-                    }[key],
-                    "unit": "Jy/pixel" if key == "sky_model" else "Jy/beam",
-                    "contour": mask[box_l, box_m],
-                    "stretch": "asinh" if key == "sky_model" else None,
-                }
+                _zoom_panel(key, values[box_l, box_m].copy(), mask[box_l, box_m])
             )
         values = None
-    document.figure(
-        plot_image_zooms(
-            rows, title=f"The regions of the clean mask, channel {channel}"
-        ),
-        caption=f"Zooms on the {len(boxes)} largest regions of the clean mask (orange: "
-        f"its edge), {pad} pixels beyond each.",
-    )
+    sources = []
+    for number, ((box_l, box_m), panels) in enumerate(zip(boxes, rows, strict=True), 1):
+        centre = (float(l_axis[box_l].mean()), float(m_axis[box_m].mean()))
+        sources.append(
+            {
+                "title": f"Region {number}, {place_text(*centre)}",
+                "l": l_axis[box_l],
+                "m": m_axis[box_m],
+                "centre": centre,
+                "panels": panels,
+            }
+        )
+    for start in range(0, len(sources), SOURCES_PER_FIGURE):
+        document.figure(
+            plot_sources(
+                sources[start : start + SOURCES_PER_FIGURE],
+                "The largest regions of the clean mask",
+                where,
+                "Line: edge of the mask.",
+            ),
+            f"mask_regions_from_{start + 1}",
+        )
 
 
 def _beam_areas(image_store, output_image_format, available, planes_without_fit=None):
@@ -1736,6 +1798,11 @@ def _beam_areas(image_store, output_image_format, available, planes_without_fit=
             areas[key] = area
     return areas
 
+
+# The statistics of the figures. Those left out repeat them: the value farthest from 0 is
+# the maximum or the minimum, the mean is the sum divided by the number of the pixels, and
+# the standard deviation follows from the rms and the mean.
+_DRAWN_STATISTICS = ("max", "min", "rms", "mad_sigma", "median", "sum")
 
 # The image statistics drawn, in this order: (image variable key, description).
 _IMAGE_STATISTICS_VARIABLES = (
@@ -1826,7 +1893,7 @@ def _add_image_statistics(document, return_dict, beam_areas=None):
         figure = plot_image_statistics(
             return_dict,
             image_variable=key,
-            title=f"Image statistics of the {description}",
+            statistics=_DRAWN_STATISTICS,
             unit="Jy/pixel" if model else "Jy/beam",
             beam_area_pixels=area,
         )
@@ -1835,10 +1902,8 @@ def _add_image_statistics(document, return_dict, beam_areas=None):
             continue
         document.figure(
             figure,
-            caption=caption.replace(
-                "inside the mask (_masked;",
-                "inside the mask (dashed, open markers;",
-            ),
+            f"statistics_of_the_{key.removeprefix('sky_')}",
+            caption=f"The mask of the statistics: {mask_source}.",
         )
 
 
@@ -1916,15 +1981,15 @@ def _add_convergence(document, record, threshold, stokes, axes=""):
     planes, idle = [], []
     for _, row in record.iterrows():
         start = _list(row.get("start_peakres"))
-        label = f"Stokes {row['stokes']}, channel {int(row['chan'])}"
+        channel = f"channel {int(row['chan'])}"
         if not start.size or not row.get("iter_total"):
-            idle.append(label)
+            idle.append(f"Stokes {row['stokes']}, {channel}")
             continue
         iterations = _list(row.get("iter_done"))[: start.size]
         planes.append(
             {
-                "label": label,
                 "stokes": str(row["stokes"]),
+                "channel": channel,
                 "peak": np.append(np.abs(start), abs(float(row["peakres_final"]))),
                 "cycle_threshold": _list(row.get("threshold_per_cycle"))[: start.size],
                 "threshold": _plane_threshold(threshold, row, stokes),
@@ -1934,18 +1999,17 @@ def _add_convergence(document, record, threshold, stokes, axes=""):
         )
     if planes:
         document.figure(
-            plot_cycle_convergence(planes, title="Imaging cycles"),
-            caption="Every imaging cycle of the deconvolved planes"
-            + (
-                f" (at most {MAX_CONVERGENCE_PLANES}, of channels spread over the cube)"
+            plot_cycle_convergence(
+                planes,
+                "The imaging cycles",
+                "Channels spread over the cube"
                 if spread
-                else ""
-            )
-            + ": the absolute peak residual inside the mask at the start of each "
-            "model update (cycle 0: the dirty image) and of the final residual, "
-            "the threshold of each model update (dashed steps) and the run's "
-            "threshold (dotted); the iterations of each model update and the model "
-            "flux after it." + axes,
+                else planes[0]["channel"].capitalize()
+                if len({plane["channel"] for plane in planes}) == 1
+                else None,
+            ),
+            "imaging_cycles",
+            caption=axes.strip() or None,
         )
     if idle:
         document.note(
@@ -2208,16 +2272,52 @@ def _add_asp(document, parameters, record):
         )
 
 
+def _deconvolution_table(per_channel):
+    """What :func:`~astroviper.distributed_applications.reports.report_plots.plot_deconvolution_summary`
+    draws, as a table with a row for each plane."""
+    import pandas as pd
+
+    from astroviper.distributed_applications.reports.figure_style import (
+        brightness_unit,
+    )
+
+    stokes = list(per_channel["stokes"])
+    shape = (len(per_channel["frequency"]), len(stokes))
+    codes = np.asarray(per_channel["imaging_stop_code"], np.float64).ravel()
+    cycles = np.repeat(np.asarray(per_channel["imaging_cycles"], np.float64), shape[1])
+    columns = {
+        "why it ended": [
+            _IMAGING_STOP_TEXTS.get(code, "not recorded")
+            for code in np.nan_to_num(codes, nan=-1).astype(int)
+        ],
+        "imaging cycles of the channel": pd.array(cycles, dtype="Int64"),
+        "iterations": pd.array(
+            np.asarray(per_channel["iterations"], np.float64).ravel(), dtype="Int64"
+        ),
+    }
+    for name, key in (
+        ("largest residual, first", "peakres_start"),
+        ("largest residual, last", "peakres_final"),
+        ("threshold", "threshold"),
+        ("rms of the residual", "residual_rms"),
+    ):
+        values = np.asarray(per_channel[key], np.float64)
+        values = np.abs(np.broadcast_to(values, shape)).ravel()
+        if np.isfinite(values).any():
+            factor, unit = brightness_unit(np.nanmax(values))
+            columns[f"{name} ({unit})"] = values * factor
+    planes = [(channel, label) for channel in range(shape[0]) for label in stokes]
+    return pd.DataFrame(
+        columns, index=pd.MultiIndex.from_tuples(planes, names=["channel", "Stokes"])
+    )
+
+
 def _add_deconvolution(document, return_dict, parameters=None):
     from astroviper.distributed_applications.reports.report_plots import (
         plot_deconvolution_summary,
     )
     from astroviper.processing_functions.imaging.utils import (
         deconvolution_per_channel,
-    )
-    from astroviper.processing_functions.imaging.utils.cycle_control import (
-        IMAGING_STOP_DESCRIPTIONS,
-        MODEL_UPDATE_STOP_DESCRIPTIONS,
     )
 
     document.subsection("Deconvolution")
@@ -2239,21 +2339,23 @@ def _add_deconvolution(document, return_dict, parameters=None):
         per_channel = {**per_channel, "threshold": threshold}
     with_beam_models = return_dict.get("measurement_equation") is not None
     axes = _AXES_OF_THE_RECORD if with_beam_models and "Q" in stokes else ""
-    document.figure(
-        plot_deconvolution_summary(
-            **per_channel,
-            imaging_stop_descriptions=IMAGING_STOP_DESCRIPTIONS,
-            model_update_stop_descriptions=MODEL_UPDATE_STOP_DESCRIPTIONS,
-        ),
-        caption="Per channel: the cycle control stop code of every Stokes plane, "
-        "the number of model updates (over the Stokes planes) that ended with "
-        "each model update stop code (a model update that did not run is not "
-        "counted), the total iterations, the imaging cycles, the absolute peak "
-        "residual inside the clean mask at the start of the first model update "
-        "and of the final residual with the run's threshold (dashed; a peak of 0 "
-        "is marked on the axis floor), and the entropy and RMS of the final "
-        "residual. Shaded: channels never deconvolved." + axes,
-    )
+    if len(per_channel["frequency"]) <= MAX_CHANNELS_IN_TABLES:
+        document.table(
+            _deconvolution_table(per_channel),
+            caption="The deconvolution of each plane. The largest residual is that inside "
+            "of the mask, at the start of the first model update and at the end."
+            + axes,
+        )
+    else:
+        document.figure(
+            plot_deconvolution_summary(
+                **per_channel,
+                imaging_stop_descriptions=_IMAGING_STOP_TEXTS,
+                model_update_stop_descriptions=_MODEL_UPDATE_STOP_TEXTS,
+            ),
+            "deconvolution_of_the_channels",
+            caption="A model update that did not run is not counted." + axes,
+        )
     if not any(
         "model_update_stop_code" in fields
         for fields in return_dict["deconvolution"].values()

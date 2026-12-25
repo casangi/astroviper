@@ -15,6 +15,7 @@ from tests.unit.processing_functions.image_analysis.moments_test_utils import (
     make_test_image_xds,
     write_test_image,
 )
+from tests.utils.reports import RecordedReport
 
 
 @pytest.fixture
@@ -50,7 +51,7 @@ def _text(path):
         return file.read()
 
 
-def test_html_report_of_a_monitored_tiled_run(tiled_image, tmp_path):
+def test_html_report_of_a_monitored_tiled_run(tiled_image, tmp_path, report_figures):
     """The processing section follows the moments driver steps and names the
     (l, m) chunks; the results section draws every moment map."""
     pytest.importorskip("psutil")
@@ -76,13 +77,18 @@ def test_html_report_of_a_monitored_tiled_run(tiled_image, tmp_path):
     for step in ("open input image", "get compute resources", "collect node task"):
         assert step in text, step
     assert "(l, m) chunk" in text
-    assert "Cluster CPU" in text
-    assert "(l up the rows, m across; task_id = i_l x 2 + i_m)" in text
-    assert "T_stream_read (the reads and their decompression)" in text
+    assert "its row (along l) x 2 + its column (along m)" in text
     for name in ("SKY_MOMENT_MAXIMUM", "SKY_MOMENT_MEAN"):
-        assert f"<figcaption>The moment map {name} of every Stokes plane" in text
-    # processing (9 without I/O counters), task maps, task phases, 2 moments
-    assert text.count("data:image/png;base64,") >= 9 + 1 + 1 + 2
+        assert f"<figcaption>The data variable {name} of " in text
+    figures = list(report_figures)
+    assert text.count("data:image/png;base64,") == len(figures)
+    assert {"task_stream", "all_tasks_cpu", "worker_slots_memory"} <= set(figures)
+    assert [name for name in figures if name.startswith(("task_m", "moment"))] == [
+        "task_maps",
+        "moment_maximum",
+        "moment_mean",
+    ]
+    assert "task_steps_of_each_task" in figures
 
 
 def test_no_report(tiled_image, tmp_path):
@@ -186,25 +192,9 @@ def test_task_phase_columns():
     assert module._task_phase_columns(frame) == module.SLAB_TASK_PHASE_COLUMNS
 
 
-class _Document:
-    """The calls a report section makes, keeping the figures."""
-
-    def __init__(self):
-        self.calls = []
-
-    def subsection(self, title):
-        self.calls.append(("subsection", title))
-
-    def note(self, text):
-        self.calls.append(("note", text))
-
-    def figure(self, figure, caption):
-        self.calls.append(("figure", figure, caption))
-
-
-def test_moment_maps_every_kth_pixel_at_the_first_time(tmp_path, monkeypatch):
-    """A map larger than MAX_MOMENT_IMAGE_SIZE is drawn every k-th pixel along
-    l and m; a store of several times is drawn at its first time."""
+def test_moment_maps_at_the_first_time(tmp_path):
+    """The maps of a store with several times are those of its first time, one panel for
+    each Stokes plane, in a unit that suits their values."""
     rng = np.random.default_rng(7)
     img_xds = make_empty_sky_image(
         phase_center=[0.6, -0.2],
@@ -215,7 +205,7 @@ def test_moment_maps_every_kth_pixel_at_the_first_time(tmp_path, monkeypatch):
         time_coords=[0.0, 1.0],
     )
     img_xds["SKY"] = xr.DataArray(
-        rng.normal(size=(2, 3, 2, 18, 14)).astype(np.float32),
+        1e-3 * rng.normal(size=(2, 3, 2, 18, 14)).astype(np.float32),
         dims=["time", "frequency", "polarization", "l", "m"],
     )
     img_xds["SKY"].attrs["units"] = "Jy/beam"
@@ -230,27 +220,22 @@ def test_moment_maps_every_kth_pixel_at_the_first_time(tmp_path, monkeypatch):
         n_mapping_parallelism={"m": 1},
     )
 
-    monkeypatch.setattr(module, "MAX_MOMENT_IMAGE_SIZE", 8)
-    document = _Document()
+    document = RecordedReport()
     module._add_moment_maps(document, result["moments_image_store"])
-    assert document.calls[0] == ("subsection", "Moment maps")
-    (_, figure, caption) = document.calls[1]
-    assert len(document.calls) == 2
-    assert "one pixel in 3 along l and m" in caption
-    assert "at the first of its 2 times" in caption
-    expected = (
-        xr.open_zarr(out)["SKY_MOMENT_MAXIMUM"]
-        .isel(time=0, frequency=0, l=slice(None, None, 3), m=slice(None, None, 3))
-        .values
-    )
-    assert expected.shape == (2, 6, 5)
+    ((figure, name, caption),) = document.arguments("figure")
+    assert name == "moment_maximum"
+    assert "SKY_MOMENT_MAXIMUM" in caption
+    title, subtitle = (text.get_text() for text in figure.texts)
+    assert title == "Largest brightness over frequency"
+    assert subtitle == "The first of 2 times"
+    expected = 1e3 * img_xds["SKY"].values[0].max(axis=0)  # mJy per beam
     panels = [ax for ax in figure.axes if ax.get_title().startswith("Stokes")]
     assert [ax.get_title() for ax in panels] == ["Stokes I", "Stokes Q"]
     for ax, plane in zip(panels, expected, strict=True):  # drawn with l across
-        np.testing.assert_array_equal(np.asarray(ax.images[0].get_array()), plane.T)
-    np.testing.assert_array_equal(
-        expected[0], img_xds["SKY"].values[0, :, 0, ::3, ::3].max(axis=0)
-    )
+        drawn = np.asarray(ax.images[0].get_array())
+        np.testing.assert_allclose(drawn, plane.T, rtol=1e-6)
+    (label,) = {ax.get_ylabel() for ax in figure.axes if ax not in panels}
+    assert label == "Largest brightness (mJy per beam)"
 
 
 @pytest.mark.parametrize("streamed", [True, False])
@@ -260,11 +245,15 @@ def test_task_phase_times_and_read_rate(streamed):
     import matplotlib.pyplot as plt
 
     frame = _task_frame(streamed)
-    document = _Document()
+    document = RecordedReport()
     module._add_task_phase_times(document, {"timing_node_tasks": frame})
     module._add_read_rate(document, {"timing_node_tasks": frame})
     assert [call[0] for call in document.calls] == ["subsection", "figure"] * 2
-    (_, phases, phase_caption), (_, rates, rate_caption) = document.calls[1::2]
+    (
+        (phases, phases_name, phase_caption),
+        (rates, rates_name, rate_caption),
+    ) = document.arguments("figure")
+    assert (phases_name, rates_name) == ("task_steps_of_each_task", "task_read_rate")
 
     columns = (
         module.STREAMED_TASK_PHASE_COLUMNS
@@ -273,14 +262,18 @@ def test_task_phase_times_and_read_rate(streamed):
     )
     ax = phases.axes[0]
     order = np.argsort(frame["T_moments_task"].to_numpy())
-    heights = np.array([patch.get_height() for patch in ax.patches])
+    *bars, whole_task = ax.patches
+    np.testing.assert_allclose(
+        whole_task.get_data().values, frame["T_moments_task"].to_numpy()[order]
+    )
+    heights = np.array([bar.get_height() for bar in bars])
     np.testing.assert_allclose(
         heights.reshape(len(columns), 4), frame[list(columns)].to_numpy()[order].T
     )
     assert ("T_accumulate" in phase_caption) == streamed
 
     read_time_column = "T_moments" if streamed else "T_load"
-    assert f"over {read_time_column} (MiB/s)" in rate_caption
+    assert f"during the task over {read_time_column}." in rate_caption
     rate = np.arange(1, 5) / frame[read_time_column].to_numpy()
     ax = rates.axes[0]
     assert sum(patch.get_height() for patch in ax.patches) == 4
@@ -291,22 +284,19 @@ def test_task_phase_times_and_read_rate(streamed):
 
 
 def test_read_rate_and_task_maps_notes():
-    document = _Document()
+    document = RecordedReport()
     frame = _task_frame(True, read=False)
     module._add_read_rate(document, {"timing_node_tasks": frame})
     module._add_task_maps(
         document, {"timing_node_tasks": frame, "n_mapping_parallelism": {"m": 4}}
     )
-    assert document.calls == [
-        ("subsection", "Read rate"),
+    assert document.arguments("subsection") == [("Read rate",), ("Task maps",)]
+    assert document.arguments("note") == [
         (
-            "note",
             "The read rate was not recorded: it needs monitor_resources_seconds "
             "and the I/O counters of the monitor, which exist on Linux only.",
         ),
-        ("subsection", "Task maps"),
         (
-            "note",
             "Task maps: plot_task_maps: task maps need two parallel axes; this run "
             "was mapped over ['m'].",
         ),
@@ -316,14 +306,14 @@ def test_read_rate_and_task_maps_notes():
 def test_phase_times_and_read_rate_notes_without_values():
     """No phase column, and read counters with one sample per task."""
     frame = _task_frame(False)
-    document = _Document()
+    document = RecordedReport()
     module._add_task_phase_times(
         document,
         {"timing_node_tasks": frame.drop(columns=list(module.SLAB_TASK_PHASE_COLUMNS))},
     )
     frame["read_chars"] = [[2**20]] * 4
     module._add_read_rate(document, {"timing_node_tasks": frame})
-    notes = [call[1] for call in document.calls if call[0] == "note"]
+    notes = [text for (text,) in document.arguments("note")]
     assert notes[0].startswith("Task phase times: plot_task_phase_times: no T_load")
     assert notes[1] == (
         "Read rate: plot_task_time_distribution: no read_rate values; skipping."

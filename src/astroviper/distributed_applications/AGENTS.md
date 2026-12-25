@@ -58,9 +58,29 @@ There are two levels: the tasks of the graph, and the threads of one task.
   is written. `reports.report.make_report` logs a failure of the report; the
   results of the run stay available.
 - `reports/` has the common part: `report.py` (the `Report` class and the
-  processing section), `report_plots.py`, `resource_plots.py` and `plotting.py`.
+  processing section), `figure_style.py` (the size, texts, colors, units and axes
+  of the figures), `report_plots.py` (images, spectra, convergence),
+  `resource_plots.py` (tasks and resources) and `plotting.py`.
   The results section of an application is in `<application>_report.py`, for
   `imaging/` in `reports_generation/`.
+- A figure of a report is also a picture for a memo. A reader who sees only this
+  picture must understand it. Thus:
+  - Make it with `page_figure` and `finish_figure`. It is 7 inches wide, with
+    texts of 8 points. The title tells what the figure shows. The line below the
+    figure tells the meaning of lines, contours and marks.
+  - Write the quantity and its unit at each axis and color bar, in words, not as
+    names of variables.
+  - Make a new figure function in `report_plots.py` or `resource_plots.py`, not in
+    a script or notebook.
+  - Lines must differ in marker or dash, not only in color. Use the colors of
+    `figure_style.py`.
+- `Report.figure(figure, name)` also writes the figure to
+  `<report>_files/figures/` as `<number>_<name>.png` and `.pdf`. The report shows
+  this PNG file.
+- `tests/unit/distributed_applications/conftest.py` examines each figure of each
+  report that a test makes (`tests/utils/figures.py`). The test fails if a text is
+  cut, if two texts overlap, or if an axis has fewer than three numbers. Look at a
+  new figure as a picture too: for a small, a large and an unusual case.
 - `return_dict["report_arguments"]` holds what `make_report` of the module needs
   to make the report later.
 - Record `return_dict["compute_resources"]`

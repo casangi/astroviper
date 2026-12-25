@@ -49,6 +49,7 @@ from astroviper.distributed_applications.reports.resource_plots import (
     plot_task_resource_usage,
     plot_task_stream,
 )
+from tests.utils.figures import figure_texts
 
 
 def _monitored_frame(n_tasks=6, with_io=True, with_start=True, interval=0.5):
@@ -121,6 +122,16 @@ def test_cluster_plots_sum_over_running_tasks():
     assert np.nanmax(busy) > 2.6  # > one task's ~2.5 cores -> real summation
 
 
+def _gib(ax):
+    """The unit of the data rates on an axes in GiB/s."""
+    return {"MiB": 1 / 1024, "GiB": 1.0}[ax.get_ylabel().split("(")[1][:3]]
+
+
+def _subtitle(ax):
+    """What stands under the title of the figure."""
+    return figure_texts(ax.figure)[1]
+
+
 def test_cluster_io_bin_means_conserve_bytes():
     df = _monitored_frame()
     axes = plot_cluster_resource_usage(df)
@@ -132,7 +143,7 @@ def test_cluster_io_bin_means_conserve_bytes():
     for col in ("read_chars", "write_chars"):
         total_gib = sum(c[-1] - c[0] for c in df[col]) / 2**30
         plotted = (lines[col.split("_")[0]].get_ydata() * width).sum()
-        assert plotted == pytest.approx(total_gib, rel=1e-9)
+        assert plotted * _gib(axes["io"]) == pytest.approx(total_gib, rel=1e-9)
 
 
 def test_cluster_cpu_ignores_the_first_sample_spike():
@@ -232,23 +243,23 @@ def test_core_plots_statistics_over_the_slots(tmp_path):
     )
     for name in ("cpu", "memory", "io"):
         assert (tmp_path / f"x_core_{name}.png").exists()
-    assert "(2 slots)" in axes["cpu"].get_title()
+    assert _subtitle(axes["cpu"]).startswith("2 worker slots, ")
     x = axes["cpu"].get_lines()[0].get_xdata()
     gap = (x > 9) & (x < 10)  # slot 1 between its tasks
     assert gap.sum() == 1 and len(x) == 19
     cpu = _statistics(axes["cpu"])
-    np.testing.assert_allclose(cpu["peak (max over slots)"], np.where(gap, 50, 100))
+    np.testing.assert_allclose(cpu["largest"], np.where(gap, 50, 100))
     np.testing.assert_allclose(cpu["mean"], np.where(gap, 25, 75))
-    np.testing.assert_allclose(cpu["min"], np.where(gap, 0, 50))
+    np.testing.assert_allclose(cpu["smallest"], np.where(gap, 0, 50))
     # memory only over the slots running a task: the idle slot is left out
     memory = _statistics(axes["memory"])
-    np.testing.assert_allclose(memory["peak (max over slots)"], 4.0)
-    np.testing.assert_allclose(memory["min"], np.where(gap, 4, 2))
+    np.testing.assert_allclose(memory["largest"], 4.0)
+    np.testing.assert_allclose(memory["smallest"], np.where(gap, 4, 2))
     np.testing.assert_allclose(memory["mean"], np.where(gap, 4, 3))
-    assert "host memory per worker slot (8 GiB)" in memory
+    assert "memory of the host for one slot (8 GiB)" in memory
     write = _statistics(axes["io"])
-    np.testing.assert_allclose(write["min"], np.where(gap, 0, 1))
-    np.testing.assert_allclose(write["peak (max over slots)"], 2.0)
+    np.testing.assert_allclose(write["smallest"], np.where(gap, 0, 1))
+    np.testing.assert_allclose(write["largest"], 2.0)
     read = _statistics(axes["io"].figure.axes[1])
     np.testing.assert_allclose(read["mean"], np.where(gap, 0.5, 0.75))
 
@@ -256,7 +267,7 @@ def test_core_plots_statistics_over_the_slots(tmp_path):
 def test_core_slots_from_interval_packing():
     df = _two_slot_frame().drop(columns=["process_pid", "thread_native_id"])
     axes = plot_core_resource_usage(df)
-    assert "(2 slots)" in axes["cpu"].get_title()
+    assert _subtitle(axes["cpu"]).startswith("2 worker slots, ")
 
 
 def test_core_slots_keep_a_restarted_worker():
@@ -270,44 +281,48 @@ def test_core_slots_keep_a_restarted_worker():
         ]
     )
     axes = plot_core_resource_usage(df)
-    assert "(2 slots)" in axes["cpu"].get_title()
+    assert _subtitle(axes["cpu"]).startswith("2 worker slots, ")
     x = axes["cpu"].get_lines()[0].get_xdata()
     gap = (x > 9) & (x < 10)  # both workers between their tasks
-    np.testing.assert_allclose(_statistics(axes["cpu"])["min"], np.where(gap, 0, 50))
+    smallest = _statistics(axes["cpu"])["smallest"]
+    np.testing.assert_allclose(smallest, np.where(gap, 0, 50))
     by_pid = plot_core_resource_usage(df.drop(columns="worker_name"))
-    assert "(3 slots)" in by_pid["cpu"].get_title()
+    assert _subtitle(by_pid["cpu"]).startswith("3 worker slots, ")
 
 
 def test_core_mean_times_slots_is_the_cluster_curve():
     df = _monitored_frame()
     core = plot_core_resource_usage(df)
     cluster = plot_cluster_resource_usage(df)
-    n_slots = int(core["cpu"].get_title().split("(")[1].split()[0])
+    n_slots = int(_subtitle(core["cpu"]).split()[0])
     busy = cluster["cpu"].get_lines()[0].get_ydata()
     mean = _statistics(core["cpu"])["mean"]
     np.testing.assert_allclose(mean * n_slots / 100, busy, rtol=1e-12)
     cluster_io = {
         line.get_label(): line.get_ydata() for line in cluster["io"].get_lines()
     }
-    read = _statistics(core["io"].figure.axes[1])["mean"]
-    np.testing.assert_allclose(read * n_slots / 1024, cluster_io["read"], rtol=1e-12)
+    ax_read = core["io"].figure.axes[1]
+    read = _statistics(ax_read)["mean"] * n_slots * _gib(ax_read)
+    np.testing.assert_allclose(
+        read, cluster_io["read"] * _gib(cluster["io"]), rtol=1e-12
+    )
 
 
 def test_core_plots_bin_seconds():
     axes = plot_core_resource_usage(_two_slot_frame(), bin_seconds=4.6)
     x = axes["cpu"].get_lines()[0].get_xdata()
     np.testing.assert_allclose(x, [2.5, 7.5, 12.5, 17.0])  # 5 s bins, last 4 s
-    assert "(5 s bin means)" in axes["cpu"].get_ylabel()
+    assert "means over 5 s" in _subtitle(axes["cpu"])
     # slot 1 runs 4 s of the bin [5, 10): its memory is the mean over those 4 s
     cpu, memory = _statistics(axes["cpu"]), _statistics(axes["memory"])
-    np.testing.assert_allclose(cpu["peak (max over slots)"], [100, 80, 100, 100])
+    np.testing.assert_allclose(cpu["largest"], [100, 80, 100, 100])
     np.testing.assert_allclose(cpu["mean"], [75, 65, 75, 75])
-    np.testing.assert_allclose(memory["min"], 2.0)
+    np.testing.assert_allclose(memory["smallest"], 2.0)
     np.testing.assert_allclose(memory["mean"], 3.0)
     # a width beyond half the run is capped there: two bins, not one
     axes = plot_core_resource_usage(_two_slot_frame(), bin_seconds=100)
     np.testing.assert_allclose(axes["cpu"].get_lines()[0].get_xdata(), [5.0, 14.5])
-    assert "(10 s bin means)" in axes["cpu"].get_ylabel()
+    assert "means over 10 s" in _subtitle(axes["cpu"])
 
 
 def test_core_plots_without_io_or_start(logged):
@@ -495,11 +510,11 @@ def test_driver_timeline_names_every_step():
     assert (start, end) == (-6.0, 21.0)
     assert [label for label, _, _ in segments] == [
         "setup",
-        "compute (task stream below)",
+        "computation",
         "consolidate metadata",
     ]
     assert detail == [("open input", 2.0), ("build graph", 3.0)]
-    assert "driver (untimed)" not in colors
+    assert "not timed" not in colors
     assert _driver_timeline(timing, 1000.0, 1020.0, 1001.0, None) is None
 
 
@@ -568,9 +583,7 @@ def test_task_stream_logs_the_recorded_or_packed_parallelism(logged, tmp_path):
     out = logged.read()
     assert "4 worker slots (recorded; 1 host, 2 reconstructed lanes)" in out
     assert "E map-reduce               :     43.0 %" in out  # 43 / 25 / 4
-    assert "p = 4 worker slots" in [
-        text.get_text() for text in figure.axes[0].get_legend().get_texts()
-    ]
+    assert "4 worker slots" in figure_texts(figure)
     assert "p = 4 worker slots" in html.read_text()
     plt.close(figure)
     recorded = _stream_dict()
@@ -1245,9 +1258,9 @@ def test_performance_and_wall_clock_figures():
     open_figures = plt.get_fignums()
     figure, axes = _performance_figure((6, 4), 1, 2, sharey=True)
     assert len(axes) == 2 and plt.get_fignums() == open_figures
-    figure, main, strip = _wall_clock_figure(2, (11, 9), (4, 4, 1))
+    figure, main, strip = _wall_clock_figure(2)
     assert len(main) == 2 and len(figure.axes) == 3
-    assert strip.get_xlabel() == "Wall-clock time since first task start (s)"
+    assert strip.get_xlabel() == "Time since the start of the first task (s)"
     assert main[0].get_shared_x_axes().joined(main[0], strip)
     assert plt.get_fignums() == open_figures
 
@@ -1321,7 +1334,5 @@ def test_task_stream_without_compute_anchors(logged):
     assert "no absolute compute anchors" in out
     assert "30.0 s (+8.0 s outside the task window)" in out  # 30 - 22
     assert "E map-reduce" not in out and "E end-to-end" not in out
-    assert "post-map: reduce residue + gather/save\n8 s" in [
-        text.get_text() for text in figure.axes[0].texts
-    ]
+    assert "after the last task (8 s)" in figure_texts(figure)
     plt.close(figure)

@@ -955,7 +955,7 @@ def test_sky_image_output(tmp_path):
         run(tmp_path, sky_image_params={**sky_image_params, "time_index": 99})
 
 
-def test_sky_image_and_report_of_a_moving_source(tmp_path):
+def test_sky_image_and_report_of_a_moving_source(tmp_path, report_figures):
     """Both show the time of ``time_index``, about a centre beside the phase centre."""
     from xradio.image import load_image
 
@@ -987,13 +987,11 @@ def test_sky_image_and_report_of_a_moving_source(tmp_path):
     sky = load_image(result["sky_image_store"]).SKY
     np.testing.assert_allclose(sky.values[0, :, 0], truth, atol=1e-12)
     text = _report_text(result["report"])
-    assert "<td>12</td>" in text and "<td>(20, 9)</td>" in text
-    for caption in (
-        "The sky components at channel 1",
-        "The sky the visibilities were simulated from",
-        "The sum of the component fluxes",
-    ):
-        assert f"{caption} at 2019-10-03T19:45:00.000 UTC" in text
+    assert '<td class="number">12</td>' in text and "<td>(20, 9)</td>" in text
+    time = "2019-10-03T19:45:00.000 UTC"
+    assert f"The sky components at channel 1 at {time}" in text
+    for name in ("sky_components", "flux_of_the_sky_components"):
+        assert f"at {time}" in report_figures[name][1]
     assert "The image holds 12 Jy of the 15 Jy" in text
 
 
@@ -1200,7 +1198,7 @@ def _report_text(path):
         return file.read()
 
 
-def test_html_report_of_a_monitored_single_task_run(tmp_path):
+def test_html_report_of_a_monitored_single_task_run(tmp_path, report_figures):
     """One map task (no reduce node): the timing frame is still a frame, with
     the monitor's series and the identity of the task; the HTML report has
     every section."""
@@ -1282,16 +1280,30 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path):
     assert "The node task timing frame" in text
     assert "observation_info" in text and "The dimensions of the antenna_xds." in text
     assert "The output section could not be made" not in text
-    assert "Cluster CPU" in text and "CPU per worker slot" in text
-    assert "CPU per task" in text
     assert "Task time distribution: one task, of " in text
     assert "shortest baseline" in text and "longest baseline" in text
-    # processing: the task stream, the task phase times (one task has no time
-    # distribution) and the cluster, per-slot and per-task CPU and memory
-    # figures, each with an I/O figure where the monitor recorded I/O (its
-    # counters exist on Linux only); then the 6 results figures
+    # One task has no distribution of its time; the counters of the I/O exist on Linux
+    # only.
     io = "read_chars" in timing and bool(timing["read_chars"].notna().any())
-    assert text.count("data:image/png;base64,") == 1 + 1 + 3 * (2 + io) + 6
+    assert list(report_figures) == [
+        "task_stream",
+        "task_steps",
+        *(
+            f"{name}_{quantity}"
+            for name in ("all_tasks", "worker_slots", "single_tasks")
+            for quantity in ("cpu", "memory", "io")[: 2 + io]
+        ),
+        "antennas",
+        "uv_coverage",
+        "noise_of_the_channels",
+        "point_spread_function",
+        "sky_components",
+        "flux_of_the_sky_components",
+    ]
+    assert text.count("data:image/png;base64,") == len(report_figures)
+    assert report_figures["sky_components"][2] == (
+        "Circles: point sources, each of which fills one pixel."
+    )
     assert (
         tmp_path / "vla_sim_report_files" / "point_spread_function.img.zarr"
     ).exists()
@@ -1544,7 +1556,7 @@ def test_an_image_next_to_the_sky_model_image(tmp_path, name):
         )
 
 
-def test_report_of_a_sky_model_image_run(tmp_path):
+def test_report_of_a_sky_model_image_run(tmp_path, report_figures):
     """A sky_model_image run: the report shows the image, its nonzero pixels,
     its total flux and zooms on its emission."""
     arcsec = np.pi / (180 * 3600)
@@ -1563,6 +1575,6 @@ def test_report_of_a_sky_model_image_run(tmp_path):
     )
     text = _report_text(result["report"])
     assert ">Sky model image</h3>" in text
-    assert "1 nonzero pixels" in text and "totals 1 " in text
-    assert "Zooms on the 1 largest regions of nonzero pixels" in text
+    assert "1 nonzero pixel;" in text and "totals 1 " in text
+    assert list(report_figures)[-2:] == ["sky_model_image", "sky_model_regions"]
     assert "The sky model image could not be shown" not in text

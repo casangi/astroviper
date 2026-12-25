@@ -1,0 +1,1208 @@
+"""The look of the figures of the reports: their size, texts, colors and image axes.
+
+A figure of a report is also a picture for a memo or a web page, so it has to be
+understood without the report around it. Every figure function
+(:mod:`astroviper.distributed_applications.reports.report_plots`,
+:mod:`astroviper.distributed_applications.reports.resource_plots`) takes from here:
+
+- the size: :data:`FIGURE_WIDTH` inches wide, the width of the text of a page, with
+  text of :data:`TEXT_SIZE` points (:func:`page_figure`);
+- the title above the panels, and below them the legend and the line that says what
+  lines, contours and marks mean (:func:`finish_figure`). They are wrapped to the width
+  of the figure, which grows in height by the room they take;
+- the colors: images in :data:`SEQUENTIAL_MAP`, signed images in :data:`SIGNED_MAP`
+  about 0, lines of :func:`line_style`, which differ in marker and dash and not only in
+  color. Each color has a contrast of at least 3 to 1 to the white background, also as
+  a reader with deuteranopia or protanopia sees it;
+- the axes of an image: offsets to the east (left) and to the north (up) in a unit that
+  suits the image (:func:`sky_frame`, :func:`draw_image`), the restoring beam
+  (:func:`draw_beam`), color bars with round numbers (:func:`color_scale`,
+  :func:`add_color_bar`);
+- the numbers at the axes of a plot: round, at least three, with a prefix of the unit
+  instead of a factor beside the axis (:func:`linear_axis`, :func:`logarithmic_axis`,
+  :func:`count_axis`, :func:`frequency_axis`).
+
+The figures are made without pyplot, so that a report can draw and close them in any
+process.
+"""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+import numpy as np
+
+__all__ = [
+    "COLORS",
+    "FIGURE_DPI",
+    "FIGURE_WIDTH",
+    "GRID",
+    "INK",
+    "MUTED",
+    "SEQUENTIAL_MAP",
+    "SIGNED_MAP",
+    "STOKES_STYLES",
+    "TEXT_SIZE",
+    "TITLE_SIZE",
+    "add_color_bar",
+    "angle_unit",
+    "beam_text",
+    "brightness_unit",
+    "color_scale",
+    "count_axis",
+    "count_text",
+    "draw_beam",
+    "draw_electric_field",
+    "draw_image",
+    "finish_figure",
+    "frequency_axis",
+    "image_layout",
+    "label_sky_axes",
+    "line_style",
+    "linear_axis",
+    "logarithmic_axis",
+    "number_text",
+    "page_figure",
+    "panel_title",
+    "place_text",
+    "plate",
+    "power_text",
+    "reduce_plane",
+    "round_numbers",
+    "size_in_box",
+    "sky_frame",
+    "stokes_style",
+    "stretch_text",
+    "style_axes",
+    "text_width",
+    "value_unit",
+    "wrap_text",
+]
+
+FIGURE_WIDTH = 7.0  # inches
+FIGURE_DPI = 200  # pixels per inch of the images and of the PNG files
+TEXT_SIZE = 8.0  # points
+TITLE_SIZE = 9.0  # points
+
+SEQUENTIAL_MAP = "inferno"
+SIGNED_MAP = "RdBu_r"
+
+INK = "#1f2328"
+MUTED = "#57606a"
+GRID = {"color": "#d0d7de", "linewidth": 0.5}
+# The hues of Okabe and Ito, with the light ones darkened to a contrast of 3 to 1.
+COLORS = ("#0072B2", "#B26B00", "#008060", "#A8447F", "#D55E00", "#2F86BF")
+_MARKERS = ("o", "s", "^", "D", "v", "P")
+_DASHES = ("-", (0, (5, 1.5)), (0, (1.5, 1)), (0, (6, 1.5, 1.5, 1.5)), "--", ":")
+# A Stokes plane has the same look in every figure.
+STOKES_STYLES = {
+    stokes: {"color": color, "marker": marker, "linestyle": dash}
+    for stokes, color, marker, dash in zip(
+        "IQUV", COLORS, _MARKERS, _DASHES, strict=False
+    )
+}
+
+# Inches between the edge of the figure and its texts, and between its blocks of text.
+_EDGE = 0.08
+_GAP = 0.05
+_LINE_SPACING = 1.25
+
+RADIANS_TO_DEGREES = 180.0 / np.pi
+# Units of an angle: number in a radian, and the smallest number that a field and a beam
+# have in it.
+_ANGLE_UNITS = (
+    ("arcmin", RADIANS_TO_DEGREES * 60.0, 3.0, 5.0),
+    ("arcsec", RADIANS_TO_DEGREES * 3600.0, 0.5, 0.05),
+    ("milliarcsec", RADIANS_TO_DEGREES * 3600.0e3, 0.5, 0.05),
+    ("microarcsec", RADIANS_TO_DEGREES * 3600.0e6, 0.0, 0.0),
+)
+_SUPERSCRIPTS = str.maketrans(
+    "-0123456789",
+    "\N{SUPERSCRIPT MINUS}\N{SUPERSCRIPT ZERO}\N{SUPERSCRIPT ONE}\N{SUPERSCRIPT TWO}"
+    "\N{SUPERSCRIPT THREE}\N{SUPERSCRIPT FOUR}\N{SUPERSCRIPT FIVE}\N{SUPERSCRIPT SIX}"
+    "\N{SUPERSCRIPT SEVEN}\N{SUPERSCRIPT EIGHT}\N{SUPERSCRIPT NINE}",
+)
+_PREFIXES = (
+    ("G", 1e-9),
+    ("M", 1e-6),
+    ("k", 1e-3),
+    ("", 1.0),
+    ("m", 1e3),
+    ("\N{MICRO SIGN}", 1e6),
+    ("n", 1e9),
+    ("p", 1e12),
+    ("f", 1e15),
+)
+
+
+def line_style(index):
+    """Color, marker and dash of the line number ``index`` of a figure."""
+    return {
+        "color": COLORS[index % len(COLORS)],
+        "marker": _MARKERS[index % len(_MARKERS)],
+        "linestyle": _DASHES[index % len(_DASHES)],
+    }
+
+
+def stokes_style(stokes, index=0):
+    """The style of a Stokes plane, or :func:`line_style` for another label."""
+    return dict(STOKES_STYLES.get(str(stokes), line_style(index)))
+
+
+def number_text(value, digits=4):
+    """A number with ``digits`` digits and a minus sign; one below 0.0001 or from a million
+    on as ``2.5e-12``."""
+    text = f"{float(value):.{digits}g}"
+    if "e+0" in text and abs(float(text)) < 1e6:
+        text = f"{float(text):.0f}"
+    return text.replace("-", "\N{MINUS SIGN}")
+
+
+def count_text(n, nouns):
+    """``"1 channel"``, ``"2 channels"``: a count with its noun, given as the plural."""
+    return f"{n} {nouns[:-1] if str(n) == '1' else nouns}"
+
+
+def power_text(value):
+    """A round number for an axis: as :func:`number_text`, but with a power of ten below
+    0.001 and from 100000 on."""
+    value = float(value)
+    if value == 0 or 1e-3 <= abs(value) < 1e5:
+        return number_text(value)
+    digits, exponent = f"{value:.2e}".split("e")
+    exponent = int(exponent)
+    digits = number_text(digits, 3)
+    power = "10" + str(exponent).translate(_SUPERSCRIPTS)
+    if digits.lstrip("\N{MINUS SIGN}") == "1":
+        return digits.replace("1", power)
+    return f"{digits} \N{MULTIPLICATION SIGN} {power}"
+
+
+# --------------------------------------------------------------------------------------
+# The figure and its texts
+# --------------------------------------------------------------------------------------
+
+
+def text_width(text, size=TEXT_SIZE, weight="normal"):
+    """The width of one line of text in inches."""
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.textpath import text_to_path
+
+    width, _, _ = text_to_path.get_text_width_height_descent(
+        text, FontProperties(size=size, weight=weight), ismath=False
+    )
+    return width / 72.0
+
+
+def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
+    """``text`` with line breaks, so that each line fits into ``width`` inches.
+
+    A line is broken at a space, and inside of a word only if the word alone is too
+    long (the path of a file, for example).
+    """
+
+    def fits(line):
+        # A renderer moves the letters to its dots, which makes a line up to 4 % longer.
+        return 1.04 * text_width(line, size, weight) <= width
+
+    lines = []
+    for paragraph in str(text).split("\n"):
+        line = ""
+        for word in paragraph.split(" "):
+            joined = f"{line} {word}" if line else word
+            if fits(joined):
+                line = joined
+                continue
+            if line:
+                lines.append(line)
+            while not fits(word) and len(word) > 1:
+                n = next(
+                    n for n in range(len(word) - 1, 0, -1) if n == 1 or fits(word[:n])
+                )
+                lines.append(word[:n])
+                word = word[n:]
+            line = word
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def page_figure(height, n_rows=1, n_columns=1, mosaic=None, compress=False, **subplots):
+    """A figure of the width of a page with a grid of axes.
+
+    Parameters
+    ----------
+    height : float
+        Height of the panels in inches, without the title, the legend and the
+        explanation (:func:`finish_figure`).
+    n_rows, n_columns : int, optional
+    mosaic : list of list of str, optional
+        Names of the axes on a grid, for axes that span several of its cells
+        (:meth:`matplotlib.figure.Figure.subplot_mosaic`), instead of ``n_rows`` and
+        ``n_columns``.
+    compress : bool, optional
+        Move panels with a fixed aspect ratio (images) together.
+    **subplots
+        For :meth:`matplotlib.figure.Figure.subplots` or ``subplot_mosaic``.
+
+    Returns
+    -------
+    figure : matplotlib.figure.Figure
+    axes : numpy.ndarray of matplotlib.axes.Axes, [n_rows, n_columns], or dict
+        The dict has the names of ``mosaic``.
+    """
+    from matplotlib import rc_context
+    from matplotlib.figure import Figure
+
+    # Sizes that matplotlib reads when it makes the axes.
+    sizes = {
+        "font.size": TEXT_SIZE,
+        "axes.labelsize": TEXT_SIZE,
+        "axes.titlepad": 3.0,
+        "axes.labelpad": 2.0,
+        "axes.linewidth": 0.6,
+        "axes.edgecolor": INK,
+        "axes.labelcolor": INK,
+        "text.color": INK,
+    }
+    with rc_context(sizes):
+        figure = Figure(
+            figsize=(FIGURE_WIDTH, height),
+            facecolor="white",
+            layout="compressed" if compress else "constrained",
+        )
+        figure.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.03, hspace=0.03)
+        if mosaic is None:
+            axes = figure.subplots(n_rows, n_columns, squeeze=False, **subplots)
+            drawn = axes.flat
+        else:
+            axes = figure.subplot_mosaic(mosaic, **subplots)
+            drawn = axes.values()
+    for ax in drawn:
+        style_axes(ax)
+        linear_axis(ax, "x")
+        linear_axis(ax, "y")
+    return figure, axes
+
+
+def style_axes(ax):
+    """Give the ticks of ``ax`` the size of the texts. They are made when they are drawn,
+    so they do not see the sizes that :func:`page_figure` sets."""
+    ax.tick_params(
+        which="both",
+        labelsize=TEXT_SIZE,
+        width=0.6,
+        pad=2.0,
+        color=INK,
+        labelcolor=INK,
+    )
+    ax.tick_params(which="major", length=2.5)
+    ax.tick_params(which="minor", length=1.5)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.get_offset_text().set_size(TEXT_SIZE)
+
+
+def panel_title(ax, text, width=None, weight="normal"):
+    """Write the title of one panel; ``width`` inches wrap it."""
+    if width is not None:
+        text = wrap_text(text, width, weight=weight)
+    ax.set_title(text, fontsize=TEXT_SIZE, fontweight=weight)
+
+
+def finish_figure(figure, title, subtitle=None, explanation=None, handles=None):
+    """Write the title above the panels, and the legend and the explanation below them.
+
+    The figure gets higher by the room of these texts, so that the panels keep their
+    size.
+
+    Parameters
+    ----------
+    figure : matplotlib.figure.Figure
+        From :func:`page_figure`, changed in place.
+    title : str
+        What the figure shows.
+    subtitle : str, optional
+        What it was made from: Stokes parameter, channel or frequency, beam.
+    explanation : str, optional
+        What the lines, contours and marks mean.
+    handles : list of matplotlib.artist.Artist, optional
+        The entries of the legend of the whole figure.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    renderer = FigureCanvasAgg(figure).get_renderer()
+    width, height = figure.get_size_inches()
+    room = width - 2 * _EDGE
+    options = {"ha": "left", "va": "top", "linespacing": _LINE_SPACING, "color": INK}
+
+    def inches(artist):
+        return artist.get_window_extent(renderer).height / figure.dpi
+
+    above = [
+        figure.suptitle(
+            wrap_text(title, room, TITLE_SIZE, "bold"),
+            x=_EDGE / width,
+            y=1.0,
+            fontsize=TITLE_SIZE,
+            fontweight="bold",
+            **options,
+        )
+    ]
+    if subtitle:
+        text = wrap_text(subtitle, room)
+        above.append(figure.text(0.0, 1.0, text, fontsize=TEXT_SIZE, **options))
+    below = []
+    if handles:
+        below.append(_figure_legend(figure, handles, room, renderer))
+    if explanation:
+        text = wrap_text(explanation, room)
+        below.append(figure.text(0.0, 0.0, text, fontsize=TEXT_SIZE, **options))
+    height_above, height_below = (
+        sum(inches(artist) + _GAP for artist in artists) + (_EDGE if artists else 0.0)
+        for artists in (above, below)
+    )
+    total = height_above + height + height_below
+    figure.set_size_inches(width, total)
+    figure.get_layout_engine().set(
+        rect=(0.0, height_below / total, 1.0, height / total)
+    )
+    for top, artists in ((total - _EDGE, above), (height_below - _GAP, below)):
+        for artist in artists:
+            _place_top(artist, _EDGE / width, top / total)
+            top -= inches(artist) + _GAP
+
+
+def keep_on_page(figure, texts):
+    """Move annotations of a finished figure to the left that go over its right edge."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    renderer = FigureCanvasAgg(figure).get_renderer()
+    figure.get_layout_engine().execute(figure)
+    right = figure.bbox.width - _EDGE * figure.dpi
+    for text in texts:
+        over = text.get_window_extent(renderer).x1 - right
+        if over > 0:
+            x, y = text.xyann
+            text.xyann = (x - over * 72.0 / figure.dpi, y)
+
+
+def _place_top(artist, left, top):
+    """Move a text or a legend of a figure: its upper left corner, in figure units."""
+    if hasattr(artist, "set_bbox_to_anchor"):
+        artist.set_bbox_to_anchor((0.5, top))
+    else:
+        artist.set_position((left, top))
+
+
+def _figure_legend(figure, handles, room, renderer):
+    """The legend of a figure, with as many columns as fit into ``room`` inches."""
+    labels = [wrap_text(handle.get_label(), room - 0.6) for handle in handles]
+    for n_columns in range(len(handles), 0, -1):
+        legend = figure.legend(
+            handles=handles,
+            labels=labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.5),
+            ncols=n_columns,
+            fontsize=TEXT_SIZE,
+            frameon=False,
+            borderpad=0.0,
+            borderaxespad=0.0,
+            handlelength=2.6,
+            handletextpad=0.5,
+            columnspacing=1.4,
+            labelspacing=0.3,
+        )
+        width = legend.get_window_extent(renderer).width / figure.dpi
+        if width <= room or n_columns == 1:
+            return legend
+        legend.remove()
+    return None
+
+
+def plate(ax, text, x=0.03, y=0.97, ha="left", va="top"):
+    """Write ``text`` over the image of ``ax``, on a plate that keeps it readable.
+
+    ``x`` and ``y`` are in units of the axes.
+    """
+    return ax.text(
+        x,
+        y,
+        text,
+        transform=ax.transAxes,
+        ha=ha,
+        va=va,
+        fontsize=TEXT_SIZE,
+        color=INK,
+        bbox={
+            "boxstyle": "round,pad=0.2",
+            "facecolor": "white",
+            "edgecolor": "none",
+            "alpha": 0.85,
+        },
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Units
+# --------------------------------------------------------------------------------------
+
+
+def brightness_unit(largest, unit="Jy/beam"):
+    """The unit in which a brightness has a short number.
+
+    Parameters
+    ----------
+    largest : float
+        The largest absolute value, in ``unit``.
+    unit : str, optional
+        ``"Jy"`` or a quotient with it, as ``"Jy/beam"``, also times Hz
+        (``"Jy/beam.Hz"``). Another unit stays as it is.
+
+    Returns
+    -------
+    factor : float
+        Multiply a value in ``unit`` with it.
+    name : str
+        The unit for a label, as ``"mJy per beam"``.
+    """
+    unit = str(unit or "")
+    name = unit.replace("/", " per ").replace(".", " \N{MULTIPLICATION SIGN} ")
+    if not unit.startswith("Jy") or not np.isfinite(largest) or largest <= 0:
+        return 1.0, name
+    prefix, factor = next(
+        (entry for entry in _PREFIXES if largest * entry[1] >= 1.0), _PREFIXES[-1]
+    )
+    if factor < 1.0 and name.endswith(" Hz"):  # the integral over a line
+        return factor, f"{name[:-2]}{prefix}Hz"
+    return factor, prefix + name
+
+
+def value_unit(values, unit):
+    """The reference and the unit in which values have short numbers.
+
+    Values that are almost equal against their distance from 0 (the frequencies of a
+    narrow band, a map of the mean frequency of a line) are given as differences from a
+    reference with few digits.
+
+    Parameters
+    ----------
+    values : array_like
+        In ``unit``; NaN and infinite values are left out.
+    unit : str
+        ``"Hz"``, a unit of :func:`brightness_unit` or another one.
+
+    Returns
+    -------
+    reference : float
+        In ``unit``; 0 for values that are not almost equal.
+    factor : float
+        ``(values - reference) * factor`` has short numbers.
+    label : str
+        For the end of the label of an axis or a color bar: ``" (mJy per beam)"`` or
+        ``" - 230.55 GHz (MHz)"``.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    first, last = (values.min(), values.max()) if values.size else (0.0, 0.0)
+    span, largest = last - first, max(abs(first), abs(last))
+    frequency = str(unit) == "Hz"
+    if not 0.0 < span < 0.01 * largest:
+        if frequency:
+            return 0.0, 1e-9, " (GHz)"
+        factor, name = brightness_unit(largest, unit)
+        return 0.0, factor, f" ({name})" if name else ""
+    # A reference with only as many digits as the span needs.
+    step = 10.0 ** np.floor(np.log10(span))
+    reference = np.round(0.5 * (first + last) / step) * step
+    if frequency:
+        name, size = next(
+            (name, size)
+            for name, size in (("MHz", 1e6), ("kHz", 1e3), ("Hz", 1.0))
+            if span >= 2.0 * size or size == 1.0
+        )
+        factor, scale, scale_name = 1.0 / size, 1e-9, " GHz"
+    else:
+        factor, name = brightness_unit(span, unit)
+        scale, scale_name = brightness_unit(largest, unit)
+        scale_name = f" {scale_name}" if scale_name else ""
+    digits = max(0, -int(np.floor(np.log10(step * scale) + 1e-9)))
+    text = f"{reference * scale:.{digits}f}".replace("-", "\N{MINUS SIGN}")
+    label = f" \N{MINUS SIGN} {text}{scale_name}"
+    return reference, factor, f"{label} ({name})" if name else label
+
+
+def angle_unit(angle, beam=False):
+    """The unit in which an angle has a short number.
+
+    Parameters
+    ----------
+    angle : float
+        Radians: the size of a field, or with ``beam`` the width of a beam.
+    beam : bool, optional
+
+    Returns
+    -------
+    name : str
+    factor : float
+        The number of the units in a radian.
+    """
+    return next(
+        (name, factor)
+        for name, factor, field_limit, beam_limit in _ANGLE_UNITS
+        if abs(angle) * factor >= (beam_limit if beam else field_limit)
+    )
+
+
+def beam_text(beam):
+    """The restoring beam in words.
+
+    Parameters
+    ----------
+    beam : array_like, [3]
+        Full widths at half maximum of the major and minor axis and the position angle
+        from north through east, in radians.
+    """
+    major, minor, angle = (float(value) for value in beam)
+    if not np.isfinite([major, minor, angle]).all():
+        return "no beam was fitted"
+    unit, factor = angle_unit(major, beam=True)
+    degrees = (angle * RADIANS_TO_DEGREES + 90.0) % 180.0 - 90.0
+    # A line is not broken between a number and its unit.
+    size = (
+        f"{number_text(major * factor, 3)} \N{MULTIPLICATION SIGN} "
+        f"{number_text(minor * factor, 3)} {unit}"
+    ).replace(" ", "\N{NO-BREAK SPACE}")
+    turned = f"{degrees:.0f}\N{DEGREE SIGN}".replace("-", "\N{MINUS SIGN}")
+    return f"{size}, position angle\N{NO-BREAK SPACE}{turned}"
+
+
+def place_text(l, m):  # noqa: E741
+    """A place in an image in words, as ``"4 arcsec east and 12 arcsec south of the
+    centre"``.
+
+    Parameters
+    ----------
+    l, m : float
+        Offsets from the centre to the east and to the north in radians.
+    """
+    unit, factor = angle_unit(max(abs(l), abs(m)), beam=True)
+    parts = [
+        f"{number_text(abs(offset) * factor, 3)} {unit} {names[offset < 0]}"
+        for offset, names in ((l, ("east", "west")), (m, ("north", "south")))
+        if offset != 0
+    ]
+    return f"{' and '.join(parts)} of the centre" if parts else "at the centre"
+
+
+def stretch_text(frame, size):
+    """The sentence on an image that is stretched along its shorter side.
+
+    Parameters
+    ----------
+    frame : SkyFrame
+    size : tuple of float
+        Width and height of the drawn image in inches.
+    """
+    first_l, last_l, first_m, last_m = frame.extent
+    scale_l = size[0] / abs(last_l - first_l)
+    scale_m = size[1] / abs(last_m - first_m)
+    longer, shorter = ("east", "north") if scale_l > scale_m else ("north", "east")
+    factor = max(scale_l, scale_m) / min(scale_l, scale_m)
+    return (
+        f"One {frame.unit} to the {longer} is drawn {number_text(factor, 2)} times as "
+        f"long as one to the {shorter}."
+    )
+
+
+def frequency_axis(ax, frequency, n_ticks=5):
+    """Label the x axis of ``ax`` for frequencies, and give their places on it.
+
+    A band that is narrow against its frequency is drawn as the offset from a frequency
+    that the label names, so that the numbers at the ticks stay short.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    frequency : array_like
+        Hz.
+    n_ticks : int, optional
+        At most about this many ticks.
+
+    Returns
+    -------
+    numpy.ndarray
+        The frequencies in the unit of the axis.
+    """
+    frequency = np.asarray(frequency, dtype=np.float64)
+    reference, factor, label = value_unit(frequency, "Hz")
+    x = (frequency - reference) * factor
+    if np.unique(x[np.isfinite(x)]).size == 1:  # one channel
+        ax.set_xlim(x.flat[0] - 0.5, x.flat[0] + 0.5)
+        ax.set_xticks([x.flat[0]], [f"{x.flat[0]:.6g}"])
+        ax.set_xlabel("Frequency (GHz), one channel")
+        return x
+    ax.set_xlabel(f"Frequency{label}")
+    linear_axis(ax, "x", n_ticks)
+    return x
+
+
+def logarithmic_axis(ax, name="y", most=5):
+    """Make an axis of a plot logarithmic, with 3 to ``most`` round numbers at it.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place, after everything is drawn. The limits stay as they are, but an
+        axis spans at least a factor of 3: values that are almost equal look so.
+    name : {"x", "y"}, optional
+    most : int, optional
+    """
+    getattr(ax, f"set_{name}scale")("log")
+    low, high = sorted(getattr(ax, f"get_{name}lim")())
+    if high < 3.0 * low:
+        centre = np.sqrt(low * high)
+        low, high = centre / np.sqrt(3.0), centre * np.sqrt(3.0)
+        getattr(ax, f"set_{name}lim")(low, high)
+    _write_ticks(ax, name, round_numbers(low, high, most))
+
+
+def count_axis(ax, *counts, name="y", most=5):
+    """The axis of a plot for counts: from 0, with whole numbers. It is logarithmic above
+    1 if the counts span more than a factor of 100.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place, after everything is drawn.
+    *counts : array_like
+        All the counts that are drawn.
+    name : {"x", "y"}, optional
+    most : int, optional
+        At most about this many numbers.
+    """
+    from matplotlib.ticker import MaxNLocator
+
+    counts = np.concatenate([np.ravel(np.asarray(c, dtype=np.float64)) for c in counts])
+    counts = counts[np.isfinite(counts)]
+    positive = counts[counts > 0]
+    largest = counts.max(initial=0.0)
+    limits = getattr(ax, f"set_{name}lim")
+    if positive.size and largest > 100.0 * positive.min():
+        getattr(ax, f"set_{name}scale")("symlog", linthresh=1, linscale=0.4)
+        limits(0, 2.0 * largest)
+        # The powers of ten that are far enough from 0 and from each other.
+        n_decades = np.log10(2.0 * largest)
+        distance = (n_decades + 0.4) / (most + 0.5)
+        step = int(np.ceil(distance))
+        first = max(int(np.ceil(distance - 0.4)), 0)
+        powers = 10.0 ** np.arange(first, int(n_decades) + 1, step)
+        _write_ticks(ax, name, [0.0, *powers])
+        return
+    limits(0, 1.12 * max(largest, 2.0))
+    axis = getattr(ax, f"{name}axis")
+    axis.set_major_locator(
+        MaxNLocator(nbins=most, integer=True, min_n_ticks=3, steps=[1, 2, 5, 10])
+    )
+    axis.set_major_formatter(lambda value, _: number_text(value, 6))
+
+
+def linear_axis(ax, name="y", most=5):
+    """Write 3 or more round numbers at a linear axis of a plot, without a factor or an
+    offset beside it."""
+    from matplotlib.ticker import MaxNLocator, ScalarFormatter
+
+    axis = getattr(ax, f"{name}axis")
+    formatter = ScalarFormatter(useOffset=False)
+    formatter.set_scientific(False)
+    axis.set_major_formatter(formatter)
+    axis.set_major_locator(
+        MaxNLocator(nbins=most, steps=[1, 2, 2.5, 5, 10], min_n_ticks=3)
+    )
+
+
+def _write_ticks(ax, name, ticks):
+    """Write ``ticks`` at an axis with a logarithmic scale, whose limits stay."""
+    from matplotlib.ticker import NullFormatter
+
+    limits = getattr(ax, f"get_{name}lim")()
+    axis = getattr(ax, f"{name}axis")
+    axis.set_ticks(ticks, labels=[power_text(tick) for tick in ticks])
+    axis.set_minor_formatter(NullFormatter())
+    getattr(ax, f"set_{name}lim")(limits)
+
+
+def round_numbers(low, high, most=5):
+    """3 to ``most`` round numbers for a logarithmic axis.
+
+    Powers of ten; if fewer than three lie between ``low`` and ``high`` also their
+    threefold, then their twofold and fivefold, and then all their multiples.
+
+    Parameters
+    ----------
+    low, high : float
+        Above 0.
+    most : int, optional
+
+    Returns
+    -------
+    list of float
+    """
+    from matplotlib.ticker import MaxNLocator
+
+    exponents = range(int(np.floor(np.log10(low))), int(np.floor(np.log10(high))) + 1)
+    numbers = []
+    for digits in ((1,), (1, 3), (1, 2, 5), range(1, 10)):
+        numbers = [
+            digit * 10.0**exponent
+            for exponent in exponents
+            for digit in digits
+            if low * (1 - 1e-9) <= digit * 10.0**exponent <= high * (1 + 1e-9)
+        ]
+        if len(numbers) >= 3:
+            step = int(np.ceil(len(numbers) / most))
+            # Powers of ten whose exponents are multiples of the step, 1 among them.
+            first = (
+                -int(np.round(np.log10(numbers[0]))) % step if len(digits) == 1 else 0
+            )
+            chosen = numbers[first::step]
+            return chosen if len(chosen) >= 3 else numbers[::step]
+    locator = MaxNLocator(nbins=most, steps=[1, 2, 5, 10], min_n_ticks=3)
+    return [n for n in locator.tick_values(low, high) if low <= n <= high]
+
+
+# --------------------------------------------------------------------------------------
+# Images of the sky
+# --------------------------------------------------------------------------------------
+
+
+class SkyFrame(NamedTuple):
+    """The axes of an image: ``extent``, the offsets of the edges of the first and the
+    last pixel along l and m in ``unit``, and the number of these units in a radian."""
+
+    extent: tuple
+    unit: str
+    factor: float
+
+
+def sky_frame(l, m):  # noqa: E741
+    """The offsets of an image from its reference direction, in a unit that suits it.
+
+    Parameters
+    ----------
+    l, m : array_like
+        Coordinates of the centres of the pixels in radians, l to the east and m to the
+        north.
+
+    Returns
+    -------
+    SkyFrame
+    """
+    edges = []
+    for centres in (np.asarray(l, dtype=np.float64), np.asarray(m, dtype=np.float64)):
+        step = (
+            (centres[-1] - centres[0]) / (centres.size - 1) if centres.size > 1 else 0
+        )
+        if step == 0:
+            raise ValueError("An image needs at least two pixels along l and along m.")
+        edges += [centres[0] - 0.5 * step, centres[-1] + 0.5 * step]
+    unit, factor = angle_unit(max(abs(edges[1] - edges[0]), abs(edges[3] - edges[2])))
+    return SkyFrame(tuple(edge * factor for edge in edges), unit, factor)
+
+
+def image_layout(n_panels, frame, max_columns=3, room=0.75):
+    """How images of the same region share a figure.
+
+    Parameters
+    ----------
+    n_panels : int
+    frame : SkyFrame
+    max_columns : int, optional
+        At most this many images in a row. Images that are much wider than high get fewer.
+    room : float, optional
+        Inches in each column beside the image, for tick labels and color bar.
+
+    Returns
+    -------
+    n_rows, n_columns : int
+    width, height : float
+        Of one image in inches.
+    aspect : str
+        ``"equal"``, or ``"auto"`` for an image that is more than six times longer in one
+        direction than in the other: the shorter direction is then stretched.
+    """
+    first_l, last_l, first_m, last_m = frame.extent
+    ratio = abs(last_m - first_m) / abs(last_l - first_l)
+    aspect = "equal" if 1 / 6 <= ratio <= 6 else "auto"
+    drawn = min(max(ratio, 1 / 6), 6.0)
+    if ratio < 0.45:
+        max_columns = 1
+    elif ratio < 0.7:
+        max_columns = min(max_columns, 2)
+    n_columns = min(max_columns, n_panels)
+    if n_panels == 4 and n_columns == 3:
+        n_columns = 2
+    n_rows = int(np.ceil(n_panels / n_columns))
+    width = (FIGURE_WIDTH - 0.3) / n_columns - room
+    # One image does not fill the page, and all rows fit on it.
+    tallest = min(4.2 if n_columns == 1 else 3.4, 7.2 / n_rows - 0.35)
+    height = width * drawn
+    if height > tallest:
+        # A stretched image is as wide as its column.
+        width = width * tallest / height if aspect == "equal" else width
+        height = tallest
+    return n_rows, n_columns, width, height, aspect
+
+
+def size_in_box(frame, width, height):
+    """Width and height in inches of an image with square pixels that is as large as a box
+    of ``width`` by ``height`` inches lets it be."""
+    first_l, last_l, first_m, last_m = frame.extent
+    wide, high = abs(last_l - first_l), abs(last_m - first_m)
+    scale = min(width / wide, height / high)
+    return wide * scale, high * scale
+
+
+def reduce_plane(plane, width, height):
+    """An image with at most one pixel for each printed dot.
+
+    A larger image is drawn in blocks of pixels, each as its value of the largest
+    magnitude, so that a source of one pixel stays visible.
+
+    Parameters
+    ----------
+    plane : numpy.ndarray, [n_l, n_m]
+    width, height : float
+        Size of the drawn image in inches.
+
+    Returns
+    -------
+    plane : numpy.ndarray, [n_blocks_l, n_blocks_m]
+    block : int
+        Pixels of a block along each axis; 1 for an image that is drawn as it is.
+    """
+    plane = np.asarray(plane)
+    dots = (max(width * FIGURE_DPI, 1.0), max(height * FIGURE_DPI, 1.0))
+    block = max(int(np.ceil(n / d)) for n, d in zip(plane.shape, dots, strict=True))
+    if block <= 1:
+        return plane, 1
+    n_l, n_m = (n - n % block for n in plane.shape)
+    if n_l == 0 or n_m == 0:
+        return plane, 1
+    # The rest of less than a block at the end of an axis belongs to its last block.
+    starts = [np.arange(0, n, block) for n in (n_l, n_m)]
+    with np.errstate(invalid="ignore"):
+        high, low = (
+            extreme.reduceat(
+                extreme.reduceat(plane, starts[0], axis=0), starts[1], axis=1
+            )
+            for extreme in (np.fmax, np.fmin)
+        )
+        return np.where(np.abs(low) > np.abs(high), low, high), block
+
+
+def color_scale(
+    values, signed=False, stretch="linear", limit=None, noise=None, from_smallest=False
+):
+    """The color map and the scale of an image.
+
+    Parameters
+    ----------
+    values : array_like
+        The values the image has, in the unit of the color bar.
+    signed : bool, optional
+        A scale that is symmetric about 0. Otherwise it starts at 0, unless all values
+        are far above it.
+    stretch : {"linear", "asinh"}, optional
+        ``"asinh"`` is linear up to a hundredth of the largest value (or three times the
+        noise, if this is larger) and logarithmic above.
+    limit : float, optional
+        End of the scale; the largest absolute value by default.
+    noise : float, optional
+    from_smallest : bool, optional
+        A linear scale from the smallest to the largest value, for values whose 0 has no
+        meaning (differences from the reference of :func:`value_unit`).
+
+    Returns
+    -------
+    dict
+        ``cmap`` and ``norm`` for :func:`draw_image`.
+    """
+    from matplotlib.colors import AsinhNorm, Normalize
+
+    if stretch not in ("linear", "asinh"):
+        raise ValueError(f"stretch must be 'linear' or 'asinh'; got {stretch!r}.")
+    values = np.asarray(values)
+    finite = values[np.isfinite(values)]
+    if from_smallest:
+        norm = Normalize(vmin=float(finite.min()), vmax=float(finite.max()))
+        return {"cmap": SEQUENTIAL_MAP, "norm": norm}
+    if limit is None:
+        limit = float(np.max(np.abs(finite))) if finite.size else 0.0
+    limit = limit or 1.0
+    lowest = -limit if signed else 0.0
+    if not signed and stretch == "linear" and finite.size:
+        smallest = float(finite.min())
+        if smallest > 0.5 * limit:
+            lowest = smallest if smallest < limit else 0.0
+    if stretch == "asinh":
+        width = 0.01 * limit
+        if noise is not None and np.isfinite(noise):
+            width = min(max(width, 3.0 * noise), 0.3 * limit)
+        norm = AsinhNorm(linear_width=width, vmin=lowest, vmax=limit)
+    else:
+        norm = Normalize(vmin=lowest, vmax=limit)
+    return {"cmap": SIGNED_MAP if signed else SEQUENTIAL_MAP, "norm": norm}
+
+
+def draw_image(ax, plane, frame, scale, size, aspect="equal"):
+    """Draw a plane of an image of the sky, east on the left and north up.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    plane : numpy.ndarray, [n_l, n_m]
+    frame : SkyFrame
+    scale : dict
+        From :func:`color_scale`.
+    size : tuple of float
+        Width and height of the drawn image in inches, for the number of the ticks.
+    aspect : str, optional
+        From :func:`image_layout`.
+
+    Returns
+    -------
+    matplotlib.image.AxesImage
+    """
+    from matplotlib.ticker import MaxNLocator
+
+    first_l, last_l, first_m, last_m = frame.extent
+    image = ax.imshow(
+        np.asarray(plane, dtype=np.float64).T,
+        origin="lower",
+        extent=frame.extent,
+        interpolation="nearest",
+        aspect=aspect,
+        **scale,
+    )
+    # East is on the left also if l grows with the index of the pixel.
+    ax.set_xlim(max(first_l, last_l), min(first_l, last_l))
+    ax.set_ylim(min(first_m, last_m), max(first_m, last_m))
+    ax.set_facecolor("#c9ced4")
+    for axis, length, room in ((ax.xaxis, size[0], 0.5), (ax.yaxis, size[1], 0.3)):
+        n_ticks = min(max(int(length / room), 1), 5)
+        # A short side has no room for three numbers.
+        least = 3 if length >= 1.6 * room else 1
+        axis.set_major_locator(
+            MaxNLocator(nbins=n_ticks, steps=[1, 2, 5, 10], min_n_ticks=least)
+        )
+        axis.set_major_formatter(lambda value, _: number_text(value))
+    return image
+
+
+def label_sky_axes(axes, frame, size):
+    """Write the axis labels of a grid of images of one region: those of the lowest image
+    of each column and of the first image of each row. The other images have no numbers.
+
+    Parameters
+    ----------
+    axes : numpy.ndarray of matplotlib.axes.Axes, [n_rows, n_columns]
+        Changed in place. An axes that is not visible is left out.
+    frame : SkyFrame
+    size : tuple of float
+        Width and height of an image in inches.
+    """
+    for row, row_axes in enumerate(axes):
+        for column, ax in enumerate(row_axes):
+            below = [other for other in axes[row + 1 :, column] if other.get_visible()]
+            lowest, first = not below, column == 0
+            ax.tick_params(labelbottom=lowest, labelleft=first)
+            for shown, write, direction, length in (
+                (lowest, ax.set_xlabel, "east", size[0]),
+                (first, ax.set_ylabel, "north", size[1]),
+            ):
+                if shown:
+                    label = f"Offset to the {direction} ({frame.unit})"
+                    write(wrap_text(label, max(length, 1.0)))
+
+
+def draw_beam(ax, beam, frame):
+    """Draw the restoring beam in the lower left corner of an image, at its true size.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        With an image (:func:`draw_image`), changed in place.
+    beam : array_like, [3]
+        As for :func:`beam_text`.
+    frame : SkyFrame
+    """
+    from matplotlib.patches import Ellipse
+
+    major, minor, angle = (float(value) for value in beam)
+    if not np.isfinite([major, minor, angle]).all() or minor <= 0:
+        return
+    major, minor = major * frame.factor, minor * frame.factor
+    left, right = ax.get_xlim()
+    bottom, top = ax.get_ylim()
+    half_l, half_m = (
+        0.5 * np.hypot(major * along, minor * across)
+        for along, across in (
+            (np.sin(angle), np.cos(angle)),
+            (np.cos(angle), np.sin(angle)),
+        )
+    )
+    # l grows to the left: the major axis points along (l, m) = (sin, cos) of the angle.
+    ax.add_patch(
+        Ellipse(
+            (
+                left - 0.04 * (left - right) - half_l,
+                bottom + 0.04 * (top - bottom) + half_m,
+            ),
+            minor,
+            major,
+            angle=-angle * RADIANS_TO_DEGREES,
+            facecolor="white",
+            edgecolor="black",
+            linewidth=0.7,
+            zorder=5,
+        )
+    )
+
+
+def draw_electric_field(ax, stokes_q, stokes_u, where, frame, n_lines=18):
+    """Draw short lines along the electric field of the linearly polarized emission.
+
+    One line stands for a square of the image. Its direction is that of the mean Q and U
+    of the pixels of the square that ``where`` selects; all lines have the same length.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        With an image (:func:`draw_image`), changed in place.
+    stokes_q, stokes_u : numpy.ndarray, [n_l, n_m]
+    where : numpy.ndarray of bool, [n_l, n_m]
+        A line is drawn if at least half of the pixels of its square are selected.
+    frame : SkyFrame
+    n_lines : int, optional
+        Lines along the longer side of the image.
+
+    Returns
+    -------
+    int
+        Number of the lines.
+    """
+    from matplotlib.collections import LineCollection
+    from matplotlib.patheffects import Normal, Stroke
+
+    n_l, n_m = stokes_q.shape
+    block = max(1, int(np.ceil(max(n_l, n_m) / n_lines)))
+    blocks = [np.arange(0, n - n % block or n, block) for n in (n_l, n_m)]
+
+    def total(values):
+        trimmed = values[: n_l - n_l % block or n_l, : n_m - n_m % block or n_m]
+        return np.add.reduceat(
+            np.add.reduceat(trimmed, blocks[0], axis=0), blocks[1], axis=1
+        )
+
+    where = where & np.isfinite(stokes_q) & np.isfinite(stokes_u)
+    mean_q, mean_u = (
+        total(np.where(where, np.nan_to_num(plane), 0.0).astype(np.float64))
+        for plane in (stokes_q, stokes_u)
+    )
+    drawn = total(where.astype(np.int64)) >= 0.5 * block**2
+    # From north through east: along l the sine of the angle, along m its cosine.
+    angle = 0.5 * np.arctan2(mean_u, mean_q)[drawn]
+    first_l, last_l, first_m, last_m = frame.extent
+    step_l, step_m = (last_l - first_l) / n_l, (last_m - first_m) / n_m
+    index_l, index_m = np.nonzero(drawn)
+    centre = np.stack(
+        [
+            first_l + (index_l * block + 0.5 * block) * step_l,
+            first_m + (index_m * block + 0.5 * block) * step_m,
+        ],
+        axis=-1,
+    )
+    half = 0.4 * block * min(abs(step_l), abs(step_m))
+    reach = half * np.stack([np.sin(angle), np.cos(angle)], axis=-1)
+    ax.add_collection(
+        LineCollection(
+            np.stack([centre - reach, centre + reach], axis=1),
+            colors="white",
+            linewidths=0.8,
+            path_effects=[Stroke(linewidth=1.8, foreground="black"), Normal()],
+            zorder=4,
+        ),
+        autolim=False,
+    )
+    return int(drawn.sum())
+
+
+def add_color_bar(figure, image, axes, label, height):
+    """A color bar with round numbers beside one image or a row of images.
+
+    Parameters
+    ----------
+    figure : matplotlib.figure.Figure
+    image : matplotlib.image.AxesImage
+    axes : matplotlib.axes.Axes or list of them
+        The images that share the color bar.
+    label : str
+        The quantity and its unit.
+    height : float
+        Of the images in inches, for the number of the ticks.
+
+    Returns
+    -------
+    matplotlib.colorbar.Colorbar
+    """
+    from matplotlib.colors import AsinhNorm
+
+    norm = image.norm
+    values = image.get_array()
+    below = values.size > 0 and np.ma.min(values) < norm.vmin
+    bar = figure.colorbar(
+        image, ax=axes, pad=0.02, aspect=22, extend="min" if below else "neither"
+    )
+    bar.set_label(wrap_text(label, max(1.1 * height, 0.8)), size=TEXT_SIZE, color=INK)
+    bar.outline.set_linewidth(0.6)
+    style_axes(bar.ax)
+    if isinstance(norm, AsinhNorm):
+        ticks = _asinh_ticks(norm, 0.2 / height)
+    else:
+        from matplotlib.ticker import MaxNLocator
+
+        n_ticks = min(max(int(height / 0.3), 1), 5)
+        least = 3 if height >= 0.5 else 1
+        locator = MaxNLocator(
+            nbins=n_ticks, steps=[1, 2, 2.5, 5, 10], min_n_ticks=least
+        )
+        ticks = [
+            tick
+            for tick in locator.tick_values(norm.vmin, norm.vmax)
+            if norm.vmin <= tick <= norm.vmax
+        ]
+    bar.set_ticks(ticks, labels=[number_text(tick, 6) for tick in ticks])
+    bar.ax.minorticks_off()
+    return bar
+
+
+def _asinh_ticks(norm, distance):
+    """0 and the round numbers 1, 3, 10, 30, ... of both signs, at least ``distance``
+    apart as a part of the color bar."""
+    limit = max(abs(norm.vmin), abs(norm.vmax))
+    lowest = int(np.floor(np.log10(limit))) - 6
+    round_numbers = [
+        digit * 10.0**exponent
+        for exponent in range(lowest, lowest + 8)
+        for digit in (1, 3)
+    ]
+    ticks, last = [0.0], float(norm(0.0))
+    for value in round_numbers:
+        if value <= norm.vmax * (1 + 1e-9) and float(norm(value)) - last >= distance:
+            ticks.append(value)
+            last = float(norm(value))
+    if norm.vmin < 0:
+        ticks += [-tick for tick in ticks if 0 < tick <= -norm.vmin * (1 + 1e-9)]
+    return sorted(ticks)

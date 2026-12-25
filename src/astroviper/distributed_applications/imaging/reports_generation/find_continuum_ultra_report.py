@@ -159,10 +159,11 @@ def find_continuum_ultra_report(return_dict, report_store, report="html"):
                     diagnostics["positive_threshold"],
                     diagnostics["negative_threshold"],
                     diagnostics["corrected_median"],
+                    subtitle="Spectrum of the last round, as the selection of the "
+                    "channels read it",
+                    quantity="Mean brightness (unit of the image)",
                 ),
-                caption="The spectrum of the last computed round, as its channel "
-                "selection read it, with its thresholds and corrected median, and "
-                "the continuum channel ranges of the result.",
+                "continuum_channels",
             )
         rounds = diagnostics["rounds"]
         if len(rounds):
