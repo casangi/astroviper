@@ -7,8 +7,9 @@ Runs :func:`astroviper._kernels.check`: validates the value, imports the
 module of every selected implementation, runs the module's own
 ``check_environment()`` where it has one (``hogbom=gpu``, ``dft=gpu``,
 ``grid=gpu`` and ``weights=gpu``: CuPy, NVRTC and the CUDA headers;
-``fft=gpu``: those and cuFFT; ``asp=gpu``: those and its host module
-``_aspclean_dev_ext``; ``dft_image=gpu``: those and the fast imager,
+``fft=gpu``, ``aw_image=gpu`` and ``w_image=gpu``: those and cuFFT; ``asp=gpu``:
+those and its host module ``_aspclean_dev_ext``; ``dft_image=gpu``: those and the
+fast imager,
 ``_dft_image_fast_ext``, built in this build's small-angle mode; ``vis=gpu``:
 those and ``vis=fast``; no device is touched) and, when the value sets a
 trace, checks that its directory can be written, so that a

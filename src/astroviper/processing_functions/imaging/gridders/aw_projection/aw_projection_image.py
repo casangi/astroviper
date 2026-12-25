@@ -163,7 +163,7 @@ def aw_projection_image(
         from astroviper._kernels import resolve
 
         ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
-    arguments = _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
+    arguments = kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
     fft_options = _fft_options(
         sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
     )
@@ -237,7 +237,7 @@ def aw_projection_predict(
         from astroviper._kernels import resolve
 
         fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
-    arguments = _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
+    arguments = kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
     with_flux = [plane for plane, image in enumerate(images) if image.any()]
     if not with_flux:
         return
@@ -312,6 +312,11 @@ def add_aw_projection_image(
     The body of :meth:`LayeredGridder.grid_measurement_sets` for the gridders with the beams
     of the antennas, with the parameters of that method.
     """
+    make_images = aw_projection_image
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        make_images = resolve(kernels, "aw_image", "aw_projection_image")
     for ms_xds in ps_xdt.values():
         _check_products(ms_xds, gcf_xds)
     time_map, frequency_map, polarization_map, factors = checked_measurement_set_maps(
@@ -364,7 +369,7 @@ def add_aw_projection_image(
                     **part.arguments,
                 )
             )
-        aw_projection_image(
+        make_images(
             [grid[plane] for plane in planes],
             np.resize(sample_sets[0].correlation_index, len(planes)),
             sample_sets,
@@ -407,6 +412,11 @@ def predict_aw_projection_visibilities(
     )
     from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
+    predict = aw_projection_predict
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        predict = resolve(kernels, "aw_image", "aw_projection_predict")
     for ms_xds in ps_xdt.values():
         _check_products(ms_xds, gcf_xds)
     if ms_data_group_out_modified is None:
@@ -473,7 +483,7 @@ def predict_aw_projection_visibilities(
             )
             for name, part in parts
         ]
-        aw_projection_predict(
+        predict(
             sample_sets,
             [grid[plane] for plane in planes],
             np.resize(plane_correlation_index, len(planes)),
@@ -829,7 +839,7 @@ def _times_factor(values, factor):
     return values if (factor == 1.0).all() else values * factor[:, None]
 
 
-def _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv):
+def kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv):
     """For each set what both kernels take, apart from the visibilities, their weights, the
     correlations of the planes and ``w_layer``."""
     w_layer_width = gcf_xds.attrs["w_layer_width"]

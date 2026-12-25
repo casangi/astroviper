@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from astroviper._kernels.gpu import _runtime
 from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridder_bytes
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
     beam_grid_size,
@@ -62,14 +63,29 @@ def resident_peak(function):
         ("round beam", 2400, np.complex128, 2, {"n_term": 2}),
         ("Jones matrices", 600, np.complex128, 1, {}),
         ("Jones matrices", 1500, np.complex64, 4, {"kernels": "aw=fast"}),
+        ("w_projection", 2400, np.complex128, 1, {"kernels": "w_image=gpu"}),
+        (
+            "w_projection", 1200, np.complex64, 4,
+            {"n_time": 5000, "model_dtype": np.complex64, "kernels": "w_image=gpu"},
+        ),
+        (
+            "Jones matrices", 1500, np.complex64, 4,
+            {"n_time": 20_000, "kernels": "aw_image=gpu"},
+        ),
     ],
-)
+)  # fmt: skip
 def test_the_estimate_is_an_upper_limit_near_the_peak(
     name, n_pixels, dtype, n_polarization, options
 ):
     options = {"n_time": 2, "n_term": 1, "model_dtype": np.complex128, **options}
     kernels, n_term = options.get("kernels"), options["n_term"]
-    if kernels is not None:
+    on_device = kernels is not None and kernels.endswith("=gpu")
+    if on_device:
+        try:
+            device = _runtime.require_device()
+        except RuntimeError as error:
+            pytest.skip(str(error))
+    elif kernels is not None:
         pytest.importorskip("astroviper._kernels.fast.aw._aw_fast_ext")
     case = layered_case(name)
     img_xds = with_pixels(case.img_xds, n_pixels)
@@ -125,11 +141,36 @@ def test_the_estimate_is_an_upper_limit_near_the_peak(
         has_channel_factor=n_term > 1,
         model_dtype=options["model_dtype"],
         processing_function_threads=THREADS,
+        kernels=kernels,
     )
     for call, estimate in zip((grid_images, predict), estimates, strict=True):
+        if on_device:
+            # The numbers do not have the start of the device and of its kernels.
+            call()
+            device.reclaim()
         peak = resident_peak(call)
         assert peak <= estimate
-        assert estimate <= (peak + 150e6 if n_pixels < 1000 else 1.3 * peak)
+        is_small = n_pixels < 1000 or on_device
+        assert estimate <= (peak + 150e6 if is_small else 1.3 * peak)
+
+
+def test_the_uv_planes_on_the_device():
+    """They are not in main memory. But the CPU may run a call with a small uv grid."""
+
+    def estimate(n, kernels):
+        return gridder_bytes(
+            "aw_projection", (1, 1, 4, n, n), np.complex64, (n, n), (1000, 1, 4),
+            has_jones_matrices=True, kernels=kernels,
+        )  # fmt: skip
+
+    planes = 4 * 8 * 4000**2
+    for cpu, gpu in zip(
+        estimate(4000, "aw=fast"), estimate(4000, "aw_image=gpu"), strict=True
+    ):
+        assert planes < cpu < 1.3 * planes
+        assert 0 < gpu < 0.3 * planes
+    small = zip(estimate(1000, None), estimate(1000, "aw_image=gpu"), strict=True)
+    assert all(cpu <= gpu for cpu, gpu in small)
 
 
 def test_a_gridder_without_an_estimate_is_refused():

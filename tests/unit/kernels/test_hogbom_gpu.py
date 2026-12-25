@@ -799,6 +799,7 @@ def test_the_prewarm_takes_a_kernels_value(device, capsys):
     image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
     vis = ["vis"] if prewarm.MODULES["vis"].available() else []
     expected = ["hogbom", "fft", *asp, "grid", *dft, *fast, *image, *vis]
+    expected += ["aw_image", "w_image"]
     assert prewarm.prewarm("ref")["kernels"] == expected
     with pytest.raises(RuntimeError, match="hogbom=gpu: the call needs"):
         prewarm.prewarm({"selection": "hogbom=gpu", "gpu_memory_limit": 4096})

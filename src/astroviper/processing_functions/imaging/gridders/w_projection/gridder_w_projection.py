@@ -328,7 +328,12 @@ class GridderWProjection(LayeredGridder):
         }
         planes, correlation = _planes(grid.shape[:2], polarization_map)
         normalization_of_planes = np.zeros(len(planes))
-        w_projection_image(
+        make_images = w_projection_image
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            make_images = resolve(kernels, "w_image", "w_projection_image")
+        make_images(
             [grid[plane] for plane in planes],
             normalization_of_planes,
             correlation,
@@ -444,7 +449,12 @@ class GridderWProjection(LayeredGridder):
             kernels=kernels,
         )
         planes, correlation = _planes(grid.shape[:2], polarization_map)
-        w_projection_predict(
+        predict = w_projection_predict
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            predict = resolve(kernels, "w_image", "w_projection_predict")
+        predict(
             sample_sets,
             [grid[plane] for plane in planes],
             correlation,
@@ -605,7 +615,7 @@ def w_projection_image(
 
         anti_alias_grid = resolve(kernels, "grid", "anti_alias_grid")
         ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
-    n_uv, arguments, options = _kernel_arguments(
+    n_uv, arguments, options = kernel_arguments(
         img_xds, gcf_xds, fft_padding, processing_function_threads
     )
     fft_options = _fft_options(
@@ -694,7 +704,7 @@ def w_projection_predict(
 
         anti_alias_degrid = resolve(kernels, "grid", "anti_alias_degrid")
         fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
-    n_uv, arguments, options = _kernel_arguments(
+    n_uv, arguments, options = kernel_arguments(
         img_xds, gcf_xds, fft_padding, processing_function_threads
     )
     fft_options = _fft_options(
@@ -750,7 +760,7 @@ def _set_to_zero(
         from astroviper._kernels import resolve
 
         anti_alias_degrid = resolve(kernels, "grid", "anti_alias_degrid")
-    n_uv, arguments, options = _kernel_arguments(
+    n_uv, arguments, options = kernel_arguments(
         img_xds, gcf_xds, fft_padding, processing_function_threads
     )
     uv_plane = np.zeros(n_uv, dtype=np.complex128)
@@ -814,7 +824,7 @@ def _samples_of_measurement_set(
     return sample_sets
 
 
-def _kernel_arguments(img_xds, gcf_xds, fft_padding, processing_function_threads):
+def kernel_arguments(img_xds, gcf_xds, fft_padding, processing_function_threads):
     """The size of the padded plane and the last arguments of the C++ kernels."""
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         anti_alias_kernel_arguments,
@@ -984,21 +994,45 @@ def _set_image_of_layer(
     )
 
 
-class _Layers(NamedTuple):
-    """The layers in w of an image, and the kernel along w.
+class LayerAxes(NamedTuple):
+    """The layers in w of an image, the kernel along w, and the factors of the pixels by their
+    parts along each axis.
 
-    The arrays of pixels are one quadrant of the image, because every factor of the
-    pixels is symmetric about the phase centre: ``[i, j]`` belongs to the four pixels ``i``
-    rows and ``j`` columns from it.
+    The arrays along l and m begin at the phase centre and end at the farthest pixel, because
+    every factor of the pixels is symmetric about the phase centre.
     """
 
-    #: Between two layers, wavelengths.
+    #: Between two layers, wavelengths; infinite for a single layer without a kernel along w.
     distance: float
     #: The layers on each side of the nearest one that a sample is gridded onto.
     half_support: int
     #: The table of the kernel along w, its oversampling and its interpolation.
     kernel: tuple
     #: The phase of a sample over its w in distances of the layers, radians.
+    phase: float
+    #: Direction cosines of the pixels.
+    l: np.ndarray
+    m: np.ndarray
+    #: Corrections of the kernel along u and v at these pixels.
+    correction_l: np.ndarray
+    correction_m: np.ndarray
+    #: The image coordinate along w (see the module docstring) is
+    #: ``x = x_per_n (n - 1) + x_at_one``.
+    x_per_n: float
+    x_at_one: float
+    #: The correction along w over ``|x|``, a scipy.interpolate.CubicSpline; None for a single
+    #: layer.
+    correction_w: object
+
+
+class _Layers(NamedTuple):
+    """The layers in w of an image, and one quadrant of the factors of the pixels: ``[i, j]``
+    belongs to the four pixels ``i`` rows and ``j`` columns from the phase centre."""
+
+    #: As in :class:`LayerAxes`.
+    distance: float
+    half_support: int
+    kernel: tuple
     phase: float
     #: What all layers have in common: ``n`` or ``1 / n``, the corrections, and the signs of
     #: an image that is not centred (see
@@ -1015,7 +1049,7 @@ def _width_along_w(fft_padding):
     return _KEPT_FRACTION / max(fft_padding, _LEAST_W_PADDING)
 
 
-def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
+def layer_axes(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
     """The layers in w for the samples of some measurement sets.
 
     Parameters
@@ -1034,7 +1068,7 @@ def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
 
     Returns
     -------
-    _Layers
+    LayerAxes
     """
     from scipy.interpolate import CubicSpline
 
@@ -1051,20 +1085,14 @@ def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
         correction_1D(gcf_xds, size)[size // 2 :: -1][: axis.size]
         for size, axis in zip(n_uv, (l, m), strict=True)
     )
-    n_squared = 1 - l[:, None] ** 2 - m**2
-    beyond = n_squared <= 0
-    n = np.sqrt(n_squared, out=np.ones_like(n_squared), where=~beyond)
-    factor = np.where(beyond, 0, n if sign < 0 else 1 / n)
-    factor /= correction_l[:, None] * correction_m
-    factor[1::2] *= -1
-    factor[:, 1::2] *= -1
-    if sign < 0:
-        # The inverse FFT divides by the number of pixels.
-        factor *= np.prod(n_uv)
-    if not beyond.any():
-        beyond = None
+    of_pixels = {
+        "l": l, "m": m, "correction_l": correction_l, "correction_m": correction_m,
+    }  # fmt: skip
 
-    w_range = 1 - n.min()
+    # In each row n is smallest for the last pixel on the celestial sphere.
+    rest = 1 - l**2
+    last = np.searchsorted(m**2, rest) - 1
+    w_range = 1 - np.sqrt((rest - m[last] ** 2)[last >= 0].min())
     largest_w = 0.0
     for samples in sample_sets:
         w = samples.uvw[..., 2]
@@ -1075,24 +1103,23 @@ def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
     # is far larger for a small padding.
     if 2 * np.pi * largest_w * w_range < map_error(gcf_xds, 0.25 / fft_padding):
         # One layer without a phase: a kernel along w of one point.
-        return _Layers(
+        return LayerAxes(
             distance=np.inf,
             half_support=0,
             kernel=(np.ones(1), 1, "nearest"),
             phase=0.0,
-            factor=factor,
-            step=np.broadcast_to(1.0, factor.shape),
-            beyond=beyond,
+            x_per_n=0.0,
+            x_at_one=0.0,
+            correction_w=None,
+            **of_pixels,
         )
     width = _width_along_w(fft_padding)
-    x = (n - 1) * (width / w_range) + width / 2
     # The transform of the kernel table at every pixel takes a minute for an image
     # of 4000 pixels. A spline through 1024 values follows it to 1e-9; correction_1D
     # keeps the values.
     values = correction_1D(gcf_xds, 2048)[1024:]
-    factor /= CubicSpline(np.arange(1024) / 2048, values)(np.abs(x))
     kernel = gcf_xds["ANTI_ALIAS"].attrs
-    return _Layers(
+    return LayerAxes(
         distance=width / w_range,
         half_support=kernel["support"] // 2,
         kernel=(
@@ -1101,9 +1128,40 @@ def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
             kernel["interpolation"],
         ),
         phase=-sign * np.pi * width,
+        x_per_n=width / w_range,
+        x_at_one=width / 2,
+        correction_w=CubicSpline(np.arange(1024) / 2048, values),
+        **of_pixels,
+    )
+
+
+def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
+    """The :class:`_Layers` for the samples of some measurement sets, with the parameters of
+    :func:`layer_axes`."""
+    axes = layer_axes(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign)
+    n_squared = 1 - axes.l[:, None] ** 2 - axes.m**2
+    beyond = n_squared <= 0
+    n = np.sqrt(n_squared, out=np.ones_like(n_squared), where=~beyond)
+    factor = np.where(beyond, 0, n if sign < 0 else 1 / n)
+    factor /= axes.correction_l[:, None] * axes.correction_m
+    factor[1::2] *= -1
+    factor[:, 1::2] *= -1
+    if sign < 0:
+        # The inverse FFT divides by the number of pixels.
+        factor *= np.prod(n_uv)
+    step = np.broadcast_to(1.0, factor.shape)
+    if axes.correction_w is not None:
+        x = (n - 1) * axes.x_per_n + axes.x_at_one
+        factor /= axes.correction_w(np.abs(x))
+        step = np.exp(2j * np.pi * sign * x)
+    return _Layers(
+        axes.distance,
+        axes.half_support,
+        axes.kernel,
+        axes.phase,
         factor=factor,
-        step=np.exp(2j * np.pi * sign * x),
-        beyond=beyond,
+        step=step,
+        beyond=beyond if beyond.any() else None,
     )
 
 

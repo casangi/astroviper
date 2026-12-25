@@ -12,7 +12,7 @@ options replace P10's variables).
   and double (``test_dft_phasor`` compiles after the tuple).
 * The device lock (P6): :func:`_runtime.claim` lets a kernel of
   ``ROUTE_WHEN_BUSY`` (grid, asp, dft, dft_image, weights) take the lock or, when
-  another call holds it, go on at once without it; hogbom, fft and vis wait for it.
+  another call holds it, go on at once without it; the others wait for it.
 * The options: a ``gpu`` module's settings are its ``bind`` options
   ``gpu_min_size`` and ``gpu_memory_limit``, validated by
   :func:`_runtime.bind_options`; ``kernels["gpu_min_size"]`` takes only the
@@ -247,7 +247,8 @@ def _held(device, kernel, out, entered=None):
 def test_route_when_busy_names_the_kernels_with_the_gpus_bits_on_the_cpu():
     assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft", "dft_image", "weights"}
     assert _runtime.DEVICE_BUSY == "device_busy"
-    assert not {"hogbom", "fft", "vis"} & _runtime.ROUTE_WHEN_BUSY
+    waiting = {"hogbom", "fft", "vis", "aw_image", "w_image"}
+    assert not waiting & _runtime.ROUTE_WHEN_BUSY
 
 
 def test_claim_holds_the_lock_and_releases_it():
@@ -357,12 +358,14 @@ def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation(monkeypatch
 
     message = "kernels['gpu_min_size']: kernel {!r} has no gpu implementation; "
     assert refusal("hogbum") == message.format("hogbum") + (
-        "kernels with one: asp, dft, dft_image, fft, grid, hogbom, vis, weights"
+        "kernels with one: asp, aw_image, dft, dft_image, fft, grid, hogbom, vis, "
+        "w_image, weights"
     )
     monkeypatch.delitem(_switch._REGISTRY["fft"], "gpu")
     monkeypatch.setattr(_switch, "_choices", {})  # no choice parsed before it
     assert refusal("fft") == message.format("fft") + (
-        "kernels with one: asp, dft, dft_image, grid, hogbom, vis, weights"
+        "kernels with one: asp, aw_image, dft, dft_image, grid, hogbom, vis, w_image, "
+        "weights"
     )
 
 
@@ -377,7 +380,8 @@ def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     fast = ["weights"] if prewarm.MODULES["weights"].available() else []
     image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
     vis = ["vis"] if prewarm.MODULES["vis"].available() else []
-    every = ["hogbom", "fft", *asp, "grid", *dft, *fast, *image, *vis]
+    layers = ["aw_image", "w_image"]
+    every = ["hogbom", "fft", *asp, "grid", *dft, *fast, *image, *vis, *layers]
     assert prewarm.prewarm_kernels() == every
     assert prewarm.prewarm_kernels("dft=fast") == every
     missing = SimpleNamespace(available=lambda: False)
@@ -386,7 +390,7 @@ def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     monkeypatch.setitem(prewarm.MODULES, "dft_image", missing)
     monkeypatch.setitem(prewarm.MODULES, "vis", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom", "grid", *fast]
+    assert prewarm.prewarm_kernels() == ["hogbom", "grid", *fast, *layers]
     assert prewarm.prewarm_kernels("fft=gpu") == ["fft"]
     assert prewarm.prewarm_kernels("dft=gpu,fft=gpu") == ["dft", "fft"]
     assert prewarm.prewarm_kernels("dft_image=gpu") == ["dft_image"]

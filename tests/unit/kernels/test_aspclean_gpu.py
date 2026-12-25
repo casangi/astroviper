@@ -3729,7 +3729,7 @@ def test_the_default_prewarm_set_has_asp_where_its_module_is_built(monkeypatch):
     # CuPy and the fast imager
     image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
     vis = ["vis"] if prewarm.MODULES["vis"].available() else []  # vis=fast
-    others = [*dft, *fast, *image, *vis]
+    others = [*dft, *fast, *image, *vis, "aw_image", "w_image"]
     assert prewarm.prewarm_kernels() == ["hogbom", "fft", "asp", "grid", *others]
     monkeypatch.setattr(gpu_asp, "available", lambda: False)
     assert prewarm.prewarm_kernels() == ["hogbom", "fft", "grid", *others]

@@ -15,6 +15,10 @@ _FIXED_BYTES = 5_000_000
 _THREAD_BYTES = 4_000_000
 # The C library keeps up to this many bytes of arrays that are freed, for the next ones.
 _KEPT_BYTES = 64_000_000
+# With a GPU: of a piece of an array on its way to or from the device (_kernels/gpu/_layers.py),
+# and of a sample while the samples are sorted by their layers.
+_PIECE_BYTES = 2**25
+_SORT_BYTES = 55
 
 
 def gridder_bytes(
@@ -28,6 +32,7 @@ def gridder_bytes(
     has_channel_factor=False,
     model_dtype=np.complex128,
     processing_function_threads=1,
+    kernels: str | dict | None = None,
 ):
     """Largest memory that a gridder with layers in w takes above the arrays it receives.
 
@@ -68,6 +73,9 @@ def gridder_bytes(
         new ones.
     processing_function_threads : int, optional
         Threads of the gridder.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -83,33 +91,77 @@ def gridder_bytes(
 
     Notes
     -----
-    The numbers are for kernels and FFTs on the CPU. With ``uv_sampling``, for a point spread
-    function, all gridders do what ``w_projection`` does: its number for an image counts.
+    With ``uv_sampling``, for a point spread function, all gridders do what ``w_projection``
+    does: its number for an image counts.
+
+    Of the ``kernels`` only ``w_image=gpu`` and ``aw_image=gpu`` change the numbers, which are
+    then for calls that the device takes. The uv planes are in its memory. In main memory are
+    two page-locked buffers of up to 32 MiB for the images, which stay for the next call. A call
+    that does not fit into the memory of the device needs as much as without it. The start of
+    the device takes 0.24 GB once in a process (measured), which is not in the numbers.
+
+    On the device a call for a channel of VLASS, with 303,264 samples and images of 7200 x 7200
+    pixels in single precision, takes 1.9 GB with a round beam and 2.8 GB with the Jones
+    matrices.
     """
     if gridder not in _BYTES:
         raise KeyError(
             f"No estimate for the gridder {gridder!r}; there is one for: {', '.join(_BYTES)}."
         )
-    preparation, held, image, prediction = _BYTES[gridder](
-        tuple(grid_shape),
-        np.dtype(grid_dtype),
-        tuple(int(n) for n in n_uv),
-        tuple(visibility_shape),
-        has_jones_matrices,
-        has_channel_factor,
-        np.dtype(model_dtype),
-    )
+    kernel, of_gridder = _BYTES[gridder]
+    grid_shape, n_uv = tuple(grid_shape), tuple(int(n) for n in n_uv)
+    paths = (False,)
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        choice = parse_kernels(kernels)
+        if choice.selection.get(kernel) == "gpu":
+            from astroviper._kernels.gpu import aw_image, w_image
+
+            module = {"aw_image": aw_image, "w_image": w_image}[kernel]
+            floor = choice.gpu_min_size.get(kernel, module.DEFAULT_MIN_SIZE)
+            # The CPU may run a call with a small uv grid.
+            is_small = grid_shape[2] * math.prod(n_uv) < floor
+            paths = (True, False) if is_small else (True,)
     fixed = _FIXED_BYTES + max(1, processing_function_threads) * _THREAD_BYTES
-    kept = min(_KEPT_BYTES, preparation)
-    return tuple(
-        int(fixed + held + max(preparation, kept + of_loop))
-        for of_loop in (image, prediction)
-    )
+    numbers = []
+    for on_device in paths:
+        preparation, held, *of_loops = of_gridder(
+            grid_shape,
+            np.dtype(grid_dtype),
+            n_uv,
+            tuple(visibility_shape),
+            has_jones_matrices,
+            has_channel_factor,
+            np.dtype(model_dtype),
+            on_device,
+        )
+        kept = min(_KEPT_BYTES, preparation)
+        numbers.append(
+            [int(fixed + held + max(preparation, kept + loop)) for loop in of_loops]
+        )
+    return tuple(map(max, zip(*numbers, strict=True)))
+
+
+def _device_bytes(image_bytes, visibility_shape, *arrays):
+    """The main memory of an image and of a prediction on the device. ``arrays`` are those of
+    the samples for an image: the bytes of a sample on the device, and in main memory while a
+    piece is made."""
+    n_row, n_frequency, n_polarization = visibility_shape
+
+    def of_piece(on_device, in_main_memory):
+        return min(n_row * n_frequency, _PIECE_BYTES // on_device) * in_main_memory
+
+    # CuPy rounds the size of a page-locked buffer up to a power of 2.
+    buffers = 2 * min(2 * image_bytes, _PIECE_BYTES)
+    # The indices of the samples, their old and their new visibilities.
+    result = (16 * n_polarization, 24 + 32 * n_polarization)
+    return buffers + max(of_piece(*array) for array in arrays), of_piece(*result)
 
 
 def _w_projection_bytes(
-    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model
-):
+    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model, on_device,
+):  # fmt: skip
     """The bytes of the arrays that are freed before the layers begin, of those that stay, and
     of the layers of an image and of a prediction (``w_projection_image`` and
     ``w_projection_predict``)."""
@@ -117,21 +169,29 @@ def _w_projection_bytes(
     n_sample = n_row * n_frequency
     pixels = math.prod(grid_shape[-2:])
     # The transform of the kernel table: three arrays of up to 2**22 numbers
-    # (kernel_lookup.py). The factor of the pixels: eight numbers for each pixel of a quadrant.
-    preparation = max(3 * 8 * 2**22, 16 * pixels)
+    # (kernel_lookup.py).
+    of_table = 3 * 8 * 2**22
+    # The sum of the layers, and the visibilities in double precision.
+    image_sum = np.result_type(dtype, np.float64).itemsize * pixels
+    predicted = 0 if model == np.complex128 else 16 * n_sample * n_polarization
+    if on_device:
+        preparation = max(of_table, _SORT_BYTES * n_sample)
+        image, prediction = _device_bytes(
+            image_sum, visibility_shape, (8 * n_polarization, 24 + 16 * n_polarization)
+        )
+        return preparation, 32 * n_row + 8 * n_sample, image, prediction + predicted
+    # The factor of the pixels: eight numbers for each pixel of a quadrant.
+    preparation = max(of_table, 16 * pixels)
     # Of each pixel of a quadrant the factor, the step to the next layer and the screen.
     held = (8 + 16 + 16) * pixels // 4 + 32 * n_row
     # A padded plane, and the blocks of samples.
     of_layer = 16 * math.prod(n_uv) + 250 * min(n_sample, 2**16)
-    # The sum of the layers, and the visibilities in double precision.
-    image_sum = np.result_type(dtype, np.float64).itemsize * pixels
-    predicted = 0 if model == np.complex128 else 16 * n_sample * n_polarization
     return preparation, held, of_layer + image_sum, of_layer + predicted
 
 
 def _aw_projection_bytes(
-    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model
-):
+    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model, on_device,
+):  # fmt: skip
     """As :func:`_w_projection_bytes`, for ``aw_projection_image`` and
     ``aw_projection_predict``."""
     n_row, n_frequency, n_polarization = visibility_shape
@@ -145,6 +205,17 @@ def _aw_projection_bytes(
     # The baselines, the mean pointings and the directions of the antennas; which visibilities
     # are used.
     held = 90 * n_row + 4 * n_sample + n_visibility
+    if on_device:
+        preparation = max(preparation, _SORT_BYTES * n_sample)
+        size = plane_dtype.itemsize
+        image, prediction = _device_bytes(
+            dtype.itemsize * math.prod(grid_shape[-2:]),
+            visibility_shape,
+            (size * n_polarization, 24 + (16 + size) * n_polarization),
+            (8, 33 + 11 * n_polarization),  # the weight
+        )
+        held += 8 * n_sample
+        return preparation, held, image, prediction + 16 * n_visibility
     # The uv planes, and the samples that aw_fast.cpp places at a time, in vectors that can be
     # twice as long.
     of_layer = n_plane * math.prod(n_uv) * plane_dtype.itemsize
@@ -155,8 +226,9 @@ def _aw_projection_bytes(
     return preparation, held, of_layer + weights, of_layer + predicted
 
 
+# The kernel that makes the images, and the function for its memory.
 _BYTES = {
-    "w_projection": _w_projection_bytes,
-    "aw_projection": _aw_projection_bytes,
-    "a_projection": _aw_projection_bytes,
+    "w_projection": ("w_image", _w_projection_bytes),
+    "aw_projection": ("aw_image", _aw_projection_bytes),
+    "a_projection": ("aw_image", _aw_projection_bytes),
 }

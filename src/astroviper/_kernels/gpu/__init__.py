@@ -23,6 +23,12 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
                         runs the calls it routes)
     gpu/vis.py          vis=gpu: calculate_visibilities (cuda/vis.cu, in single
                         precision; needs vis=fast, which runs the calls it routes)
+    gpu/aw_image.py     aw_image=gpu: aw_projection_image, aw_projection_predict
+                        (all w layers of the gridder with the beams of the antennas)
+    gpu/w_image.py      w_image=gpu: w_projection_image, w_projection_predict (the
+                        same for the gridder with a kernel along w)
+    gpu/_layers.py      what aw_image=gpu and w_image=gpu share (cuda/layers.cu;
+                        private)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
     gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact

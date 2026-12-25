@@ -380,6 +380,8 @@ CHAIN = {
             "image_to_uv",
         )
     },
+    # reads the selection: the memory of a gridder depends on it
+    (f"{GR}/gridder_bytes.py", "gridder_bytes"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_grid"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_degrid"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_image.py", "aw_projection_image"): KEYWORD,
@@ -689,6 +691,22 @@ ENTRIES = {
     (_VIS_SHIM, "calculate_visibilities"): "vis",
     (_AW_SHIM, "aw_projection_grid"): "aw",
     (_AW_SHIM, "aw_projection_degrid"): "aw",
+    **{
+        (f"{_SHIMS}.gridders.{module}", entry): kernel
+        for kernel, module, entries in (
+            (
+                "aw_image",
+                "aw_projection.aw_projection_image",
+                ("aw_projection_image", "aw_projection_predict"),
+            ),
+            (
+                "w_image",
+                "w_projection.gridder_w_projection",
+                ("w_projection_image", "w_projection_predict"),
+            ),
+        )
+        for entry in entries
+    },
 }
 
 #: Shared bodies that read their kernel entry by name: (file, function) ->
@@ -703,6 +721,10 @@ SHARED_BODIES = {
         "entry",
     ),
 }
+
+#: Functions of a kernel that call the reference of another one, without a selection:
+#: aw_image=gpu lets it check the arguments of a call.
+CALL_THE_REFERENCE = {("_kernels/gpu/aw_image.py", "_check")}
 
 #: The one module besides the CHAIN files that may import astroviper._kernels.
 COMMON = f"{IM}/config_check/common.py"
@@ -724,6 +746,7 @@ ROOTS = {
     ),
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
+    (f"{GR}/gridder_bytes.py", "gridder_bytes"),
 }
 
 POINTER = [
@@ -1469,11 +1492,11 @@ def check_configurations(tree):
 
 
 def check_callers(tree):
-    chain = _chain_targets(tree)
+    chain, known = _chain_targets(tree), CHAIN.keys() | CALL_THE_REFERENCE
     return [
         f"{module.rel}:{node.lineno} {qual or '<module>'} uses {chain[target][1]}"
         for module, qual, node, target in tree.references()
-        if target in chain and (module.rel, qual) not in CHAIN
+        if target in chain and (module.rel, qual) not in known
     ]
 
 
@@ -1756,7 +1779,7 @@ def tree(sources, parsed):
 def test_every_chain_function_exists(tree):
     missing = [
         f"{rel}::{qual}"
-        for rel, qual in CHAIN
+        for rel, qual in CHAIN.keys() | CALL_THE_REFERENCE
         if rel not in tree.modules or qual not in tree.modules[rel].functions
     ]
     assert missing == []

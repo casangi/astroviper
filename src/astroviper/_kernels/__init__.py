@@ -28,14 +28,19 @@ kernel         entries                           implementations
 ``vis``        ``calculate_visibilities``        ``ref``, ``fast``, ``gpu``
 ``aw``         ``aw_projection_grid``,           ``ref``, ``fast``
                ``aw_projection_degrid``
+``aw_image``   ``aw_projection_image``,          ``ref``, ``gpu``
+               ``aw_projection_predict``
+``w_image``    ``w_projection_image``,           ``ref``, ``gpu``
+               ``w_projection_predict``
 =============  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
 ``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``,
 ``dft_image=fast``, ``dft_image=gpu`` (which writes the bytes of
-``dft_image=fast``'s engine IR), ``vis=fast``, ``vis=gpu`` and ``aw=fast``, which
-agree with it to rounding, and ``grid=fast`` and ``grid=gpu``, which give, on the calls they
-take, ``grid=ref1``'s grids and normalizations bit for bit (the reference
+``dft_image=fast``'s engine IR), ``vis=fast``, ``vis=gpu``, ``aw=fast``,
+``aw_image=gpu`` and ``w_image=gpu``, which agree with it to rounding, and
+``grid=fast`` and ``grid=gpu``, which give, on the calls they take,
+``grid=ref1``'s grids and normalizations bit for bit (the reference
 gridder at one thread; the reference's grids at more than one thread change
 from run to run), and the reference's degridded visibilities. A call they decline
 runs the reference as given, on ``processing_function_threads`` threads
@@ -84,6 +89,15 @@ The ``aw`` entries (one w layer of the gridder with the beams of the antennas, a
 its adjoint) are those of ``gridders/aw_projection/aw_projection_grid_cpp``.
 ``aw=fast`` (``_kernels.fast.aw``) agrees with the reference to 1e-6 of the largest
 value for a complex64 grid, and to 1e-13 for a complex128 one.
+The ``aw_image`` and ``w_image`` entries are the functions of the gridders
+``aw_projection`` (and ``a_projection``) and ``w_projection`` for the images and the
+visibilities of some Measurement Sets, with all their w layers, FFTs and factors of
+the pixels: ``gridders/aw_projection/aw_projection_image.py`` and
+``gridders/w_projection/gridder_w_projection.py``. Their reference is Python code
+that calls ``aw`` or ``grid`` and ``fft``. ``aw_image=gpu`` (``_kernels.gpu.aw_image``)
+agrees with it to 5e-6 of the largest pixel, rms 1e-6, for images in single precision,
+and to 1e-12 for those in double precision; ``w_image=gpu`` (``_kernels.gpu.w_image``)
+to 1e-9 before the rounding of the image.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
 ``processing_function_threads=1`` wherever the binding takes the count it is
@@ -102,12 +116,14 @@ a selection::
                | <kernel>=<impl>
     <impl>    := ref | fast | gpu | ref1
     <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image | vis | aw
+               | aw_image | w_image
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
 ``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``,
 ``weights=fast``, ``dft_image=fast``, ``vis=fast`` and ``aw=fast``, ``"gpu"`` selects ``dft=gpu``,
 ``hogbom=gpu``, ``asp=gpu``, ``fft=gpu``, ``grid=gpu``, ``weights=gpu``,
-``dft_image=gpu`` and ``vis=gpu``, and ``"ref1"`` selects ``grid=ref1``); each
+``dft_image=gpu``, ``vis=gpu``, ``aw_image=gpu`` and ``w_image=gpu``, and ``"ref1"``
+selects ``grid=ref1``); each
 ``<kernel>=<impl>`` then sets one kernel; kernels that no token names stay
 ``ref``. The grammar is strict: lowercase, no spaces, no kernel named twice,
 and ``""`` is refused. A bare token covers the kernels registered when it is
@@ -137,7 +153,9 @@ default, any other key is refused, and the dict is never modified:
     default 6,000,000); ``dft_image``, the terms of a call (its kept samples x
     the image's pixels, n_l n_m, polarizations not counted; default
     20,000,000); ``vis``, the sources x the visibilities of a call (n_time x
-    n_baseline x n_chan, polarizations not counted; default 2,000,000). ``0``
+    n_baseline x n_chan, polarizations not counted; default 2,000,000);
+    ``aw_image`` and ``w_image``, the cells of the uv grids of all images and w
+    layers, plus the cells of all samples in them (default 4,194,304 = 2**22). ``0``
     sends every call the GPU can take to the GPU. An entry for a kernel not
     selected as ``gpu`` has no effect.
 ``"gpu_memory_limit"`` (int, str or None, default None)
@@ -155,7 +173,9 @@ default, any other key is refused, and the dict is never modified:
     ``dft`` with ``dft=fast`` (the reference for the calls that it declines);
     ``weights`` with ``weights=fast`` (the reference when it is not built);
     ``dft_image`` with ``dft_image=fast``'s engine IR (the reference for the
-    calls that it declines); ``vis`` with ``vis=fast``.
+    calls that it declines); ``vis`` with ``vis=fast``; ``aw_image`` and
+    ``w_image`` with the reference, and with the ``aw``, ``grid`` and ``fft``
+    that the value selects.
     CuPy's own pool limit, when set, applies as well; the pool's limit itself
     is never changed, so other CuPy code of the process is not limited by
     this option. None: no limit beyond CuPy's.
@@ -237,6 +257,12 @@ rows to a CPU thread meanwhile (engine IR, the same bytes).
 ``gpu_min_size``, those with a beam model that the GPU does not take and those
 that do not fit. It keeps a table of Bessel functions on the device (0.3 MB),
 which a GPU call that would not fit otherwise drops.
+``aw_image=gpu`` and ``w_image=gpu`` (see ``_kernels.gpu.aw_image`` and
+``_kernels.gpu.w_image``) keep nothing on the device between calls. A call has one
+image, one plane with the uv grid of a w layer and the work area of its FFT there.
+The reference runs the calls below their ``gpu_min_size`` and those that do not fit.
+It is Python code around ``aw``, ``grid`` and ``fft``, so select a fast one for it,
+as in ``"fast,aw_image=gpu"``.
 
 The trace
 ---------

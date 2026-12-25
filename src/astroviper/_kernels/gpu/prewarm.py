@@ -18,9 +18,11 @@ device, for a real and a complex model of 64 x 64 pixels with w != 0
 (``dft.prewarm_call``), each imaging-weight entry for each density-grid dtype
 and cell rule (``weights._prewarm_calls``), the DFT imager's two entries
 for each image dtype, on 64 x 64 pixels with w != 0, then the kernels that
-its "auto" rule chooses for 160 x 160 pixels (``dft_image.prewarm_call``), and
+its "auto" rule chooses for 160 x 160 pixels (``dft_image.prewarm_call``),
 the visibilities of 300 sources with all Mueller elements and with those of the
-diagonal (``vis._prewarm``), then prints the timings as one JSON line. Without
+diagonal (``vis._prewarm``), and the images and predictions of the gridders with w
+layers, for a small image (``aw_image._prewarm`` and ``w_image._prewarm``), then
+prints the timings as one JSON line. Without
 ``--kernels`` every available GPU implementation is prewarmed, with no memory
 limit but CuPy's.
 Exits with status 1 and the reason on standard error when the GPU cannot run
@@ -54,19 +56,21 @@ from astroviper._kernels._switch import (
 from astroviper._kernels.gpu import (
     _runtime,
     aspclean,
+    aw_image,
     dft,
     dft_image,
     fft,
     grid,
     hogbom,
     vis,
+    w_image,
     weights,
 )
 
 #: The GPU implementation of each kernel that has one. Each imports with
 #: neither CuPy nor a fast module; one that needs a compiled extension says
-#: whether it is there with ``available()`` (hogbom's, fft's and grid's need
-#: none: grid=gpu runs without grid=fast; asp's needs ``_aspclean_dev_ext``;
+#: whether it is there with ``available()`` (hogbom's, fft's, grid's, aw_image's and
+#: w_image's need none: grid=gpu runs without grid=fast; asp's needs ``_aspclean_dev_ext``;
 #: dft's says whether CuPy is installed; weights=gpu's GPU path needs
 #: ``_weights_fast_ext``; dft_image's says whether CuPy is installed and the
 #: fast imager, ``_dft_image_fast_ext``, is built; vis=gpu needs ``_vis_fast_ext``).
@@ -79,6 +83,8 @@ MODULES = {
     "weights": weights,
     "dft_image": dft_image,
     "vis": vis,
+    "aw_image": aw_image,
+    "w_image": w_image,
 }
 
 
@@ -207,6 +213,9 @@ def prewarm(kernels=None):
         dft_image.prewarm_call(limit=limit)  # RuntimeError unless on the GPU
     if "vis" in kernels:
         vis._prewarm(limit)  # RuntimeError unless the GPU runs each call
+    for kernel in ("aw_image", "w_image"):
+        if kernel in kernels:
+            MODULES[kernel]._prewarm(limit)  # RuntimeError unless on the GPU
     t2 = time.perf_counter()
     return {
         "kernels": kernels,

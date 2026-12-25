@@ -104,8 +104,13 @@ _DFT_IMAGE = {"dft_image": ("dft_image", "dft_image_uv_sampling")}
 _DFT_IMAGE_UV = {"dft_image": ("dft_image_uv_sampling",)}
 _VIS = {"vis": ("calculate_visibilities",)}
 _AW = {"aw": ("aw_projection_grid", "aw_projection_degrid")}
-_AW_GRID = {"aw": ("aw_projection_grid",)}
-_AW_DEGRID = {"aw": ("aw_projection_degrid",)}
+_AW_IMAGE = {"aw_image": ("aw_projection_image", "aw_projection_predict")}
+_BEAM_IMAGE = {"aw": ("aw_projection_grid",), "aw_image": ("aw_projection_image",)}
+_BEAM_PREDICT = {
+    "aw": ("aw_projection_degrid",),
+    "aw_image": ("aw_projection_predict",),
+}
+_W_IMAGE = {"w_image": ("w_projection_image", "w_projection_predict")}
 
 #: ``{test file: {kernel: entries}}``: the files whose calls (in process or in
 #: Dask workers) execute these hooked entries, measured on the sharded
@@ -115,9 +120,9 @@ _AW_DEGRID = {"aw": ("aw_projection_degrid",)}
 #: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
 #: 3c2b3ec0; for ``dft_image``, the sharded run with ``dft_image=fast`` and a run
 #: of the two component files that image by the DFT; for ``vis``, the files of the
-#: simulator, of the exact prediction and of the weight matrix; for ``aw``, those of
-#: the gridders with beams, of their products and of the images and predictions with
-#: these gridders). A switched session
+#: simulator, of the exact prediction and of the weight matrix; for ``aw``, ``aw_image``
+#: and ``w_image``, those of the gridders with beams or w layers, of their products and of
+#: the images and predictions with these gridders). A switched session
 #: fails when a collected file listed here executes none of the selected
 #: implementation of one of its entries for an explicitly selected kernel (or,
 #: for the files of ``DECLINED_BY_DESIGN``, reaches none). Other files are
@@ -135,9 +140,9 @@ MANIFEST = {
     f"{_DA}/imaging/test_early_imaging_capabilities.py": _GRID,
     f"{_DA}/imaging/test_feather.py": _FFT,
     f"{_DA}/imaging/test_image_cube_cycle_control_record.py": _GRID | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_mosaic.py": _AW_GRID,
+    f"{_DA}/imaging/test_image_cube_mosaic.py": _BEAM_IMAGE,
     f"{_DA}/imaging/test_image_cube_single_field.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
-    f"{_DA}/imaging/test_image_cube_single_field_beam_models.py": _AW,
+    f"{_DA}/imaging/test_image_cube_single_field_beam_models.py": _AW | _AW_IMAGE,
     f"{_DA}/imaging/test_image_cube_single_field_delphi.py": _GRID
     | _HOGBOM_CUBE
     | _WEIGHTS,
@@ -162,8 +167,10 @@ MANIFEST = {
     },
     f"{_PF}/imaging/gridders/test_anti_alias_grid_uv_sampling_cpp.py": _GRID_UV,
     f"{_PF}/imaging/gridders/aw_projection/test_aw_projection_grid_cpp.py": _AW,
-    f"{_PF}/imaging/gridders/aw_projection/test_gridder_aw_projection.py": _AW,
-    f"{_PF}/imaging/gridders/test_layered_gridders.py": _AW,
+    f"{_PF}/imaging/gridders/aw_projection/test_gridder_aw_projection.py": _AW
+    | _AW_IMAGE,
+    f"{_PF}/imaging/gridders/w_projection/test_gridder_w_projection.py": _W_IMAGE,
+    f"{_PF}/imaging/gridders/test_layered_gridders.py": _AW | _AW_IMAGE | _W_IMAGE,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
@@ -182,14 +189,14 @@ MANIFEST = {
     | _GRID,
     f"{_PF}/imaging/test_exact_psf_subtraction.py": _GRID | _HOGBOM_BOTH | _WEIGHTS,
     f"{_PF}/imaging/test_feather.py": _FFT,
-    f"{_PF}/imaging/test_image_cube_mosaic.py": _AW_GRID,
-    f"{_PF}/imaging/test_image_cube_single_field.py": _AW,
+    f"{_PF}/imaging/test_image_cube_mosaic.py": _BEAM_IMAGE,
+    f"{_PF}/imaging/test_image_cube_single_field.py": _AW | _AW_IMAGE,
     f"{_PF}/imaging/normalization/test_fft_ifft.py": _FFT,
     f"{_PF}/imaging/normalization/test_fft_plane_dimensions.py": _FFT,
     f"{_PF}/imaging/normalization/test_weight_matrix.py": _VIS,
-    f"{_PF}/imaging/residual_update/test_degrid_sky_model.py": _AW_DEGRID,
+    f"{_PF}/imaging/residual_update/test_degrid_sky_model.py": _BEAM_PREDICT,
     f"{_PF}/imaging/residual_update/test_get_visibility_grid.py": _GRID_DEGRID,
-    f"{_PF}/imaging/residual_update/test_predict_sky_model.py": _AW_DEGRID,
+    f"{_PF}/imaging/residual_update/test_predict_sky_model.py": _BEAM_PREDICT,
     f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_clean.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/model_update/test_hogbom_many_threads.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_stop_tests.py": _HOGBOM_BOTH,
@@ -198,7 +205,7 @@ MANIFEST = {
     f"{_PF}/imaging/test_max_cycles_auto.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
     f"{_PF}/imaging/residual_update/test_residual_update.py": _GRID,
     f"{_PF}/imaging/imaging_setup/test_weighting_frequency_policy.py": _WEIGHTS,
-    f"{_PF}/imaging/imaging_setup/test_wide_field_products.py": _AW_GRID,
+    f"{_PF}/imaging/imaging_setup/test_wide_field_products.py": _BEAM_IMAGE,
     f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
     f"{_PF}/simulation/test_calculate_visibilities.py": _VIS,
     f"{_PF}/simulation/test_extended_components.py": _VIS,
@@ -251,8 +258,9 @@ _IMAGING = "astroviper.processing_functions.imaging"
 
 #: ``{module: ((kernel, entries), ...)}``: the modules whose reference entries
 #: ``--kernels-path=shims`` rebinds, which are the shims of the kernels'
-#: reference extensions and ``normalization.fourier_transform``, whose entries are its own
-#: functions (``astroviper._kernels._switch``'s ``_REGISTRY``,
+#: reference extensions, and ``normalization.fourier_transform`` and the modules of the
+#: gridders with w layers, whose entries are their own functions
+#: (``astroviper._kernels._switch``'s ``_REGISTRY``,
 #: ``_PYTHON_REFERENCE`` and ``_ENTRIES``), with the kernels whose entries each
 #: one holds: the dft shim holds those of ``dft`` and ``dft_image``, whose
 #: references share its extension.
@@ -284,6 +292,12 @@ SHIMS = {
     ),
     f"{_IMAGING}.gridders.aw_projection.aw_projection_grid_cpp": (
         ("aw", ("aw_projection_grid", "aw_projection_degrid")),
+    ),
+    f"{_IMAGING}.gridders.aw_projection.aw_projection_image": (
+        ("aw_image", ("aw_projection_image", "aw_projection_predict")),
+    ),
+    f"{_IMAGING}.gridders.w_projection.gridder_w_projection": (
+        ("w_image", ("w_projection_image", "w_projection_predict")),
     ),
 }
 
@@ -391,8 +405,9 @@ def _records(trace_dir, since):
 #: path ``"S"`` or ``"B"``; one that ``declined`` ran the reference behind the
 #: fast entry's checks: parity evidence, not an execution of the fast kernel.
 #: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu``, ``grid=gpu``, ``dft=gpu``,
-#: ``weights=gpu`` or ``vis=gpu`` call that was ``routed`` or ``declined`` ran
-#: on the CPU (an ``asp=gpu`` call is ``"gpu"`` only when a plane ran device
+#: ``weights=gpu``, ``vis=gpu``, ``aw_image=gpu`` or ``w_image=gpu`` call that was
+#: ``routed`` or ``declined`` ran on the CPU (an ``asp=gpu`` call is ``"gpu"`` only
+#: when a plane ran device
 #: steps, INTEGRATION P5; a ``grid=gpu`` degrid whose later rows the CPU ran is
 #: still ``"gpu"``; a ``dft=gpu`` call executes it on the device, path ``"gpu"``
 #: or ``"gpu_s"``, and one on ``"B"`` was run by ``dft=fast``, with a plane on
@@ -416,6 +431,8 @@ EXECUTED_PATHS = {
     ("weights", "gpu"): ("gpu",),
     ("dft_image", "gpu"): ("gpu",),
     ("vis", "gpu"): ("gpu",),
+    ("aw_image", "gpu"): ("gpu",),
+    ("w_image", "gpu"): ("gpu",),
 }
 
 

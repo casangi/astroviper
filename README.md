@@ -87,12 +87,13 @@ is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. See
 ## Fast CPU and GPU kernels
 
 The imaging, point spread function, feather and simulation drivers take an
-optional `kernels` parameter. It selects other implementations of nine
+optional `kernels` parameter. It selects other implementations of eleven
 compute kernels: the DFT prediction (`dft`), the Hogbom and Asp model updates
 (`hogbom`, `asp`), the uv <-> lm FFTs (`fft`), the gridder (`grid`), the
 imaging-weight gridder (`weights`), the DFT imaging (`dft_image`), the
-visibilities of point sources with the beam of each antenna (`vis`) and the
-gridder with the beams of the antennas (`aw`). The
+visibilities of point sources with the beam of each antenna (`vis`), the
+gridder with the beams of the antennas (`aw`), and the functions of the gridders
+with layers in w for all their layers and FFTs (`aw_image`, `w_image`). The
 default, `None`, runs the reference kernels, as without the parameter.
 
 | kernel      | implementations              |
@@ -106,6 +107,8 @@ default, `None`, runs the reference kernels, as without the parameter.
 | `dft_image` | `ref`, `fast`, `gpu`         |
 | `vis`       | `ref`, `fast`, `gpu`         |
 | `aw`        | `ref`, `fast`                |
+| `aw_image`  | `ref`, `gpu`                 |
+| `w_image`   | `ref`, `gpu`                 |
 
 ```python
 image_cube_single_field(..., kernels="fast")  # every fast CPU kernel
@@ -132,8 +135,8 @@ image_cube_single_field(
   a kept sample with w != 0, whose small-angle tiles it evaluates in
   small-angle mode "P", with the function that the reference's Taylor
   polynomial truncates), `dft_image=gpu` (which writes the bytes of
-  `dft_image=fast`'s engine IR), `vis=fast`, `vis=gpu` and `aw=fast`, which agree
-  with it to rounding.
+  `dft_image=fast`'s engine IR), `vis=fast`, `vis=gpu`, `aw=fast`, `aw_image=gpu`
+  and `w_image=gpu`, which agree with it to rounding.
   `grid=fast` and `grid=gpu` give the grids of `grid=ref1`, the reference
   gridder at one thread, bit for bit on the calls they take (the reference's
   grids at more than one thread change from run to run). A call they decline
@@ -145,7 +148,8 @@ image_cube_single_field(
 - A `gpu` call below its `gpu_min_size`, or that does not fit in its
   `gpu_memory_limit` or in the free device memory, runs on the CPU. So do all
   calls of the simulator with `vis=gpu`: they are in double precision, which
-  `vis=gpu` hands over to `vis=fast`.
+  `vis=gpu` hands over to `vis=fast`. The calls of `aw_image` and `w_image` on the
+  CPU use the `aw`, `grid` and `fft` of the selection: `"fast,aw_image=gpu"`.
 - Every option that a driver takes is a field of its `kernels` parameter
   (the selection, `gpu_min_size`, `gpu_memory_limit` and `trace`), not an
   environment variable. The fast kernels' instruction-set option, `isa`, is

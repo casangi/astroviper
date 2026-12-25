@@ -434,6 +434,7 @@ def prepare_continuum_setup(
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
         (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
         (``grid``), the gridder with the beams of the antennas (``aw``), the
+        gridders with w layers as a whole (``aw_image``, ``w_image``), the
         imaging-weight gridder (``weights``) and the visibilities
         of point sources with the beam of each antenna (``vis``). It does not
         choose the gridding convolution kernel (the table that ``grid``
@@ -443,6 +444,7 @@ def prepare_continuum_setup(
         tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
         stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
         bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``, ``aw=fast``,
+        ``aw_image=gpu``, ``w_image=gpu``,
         ``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,
         which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give
         ``grid=ref1``'s bits on the calls they take; a call they decline (a
@@ -852,6 +854,7 @@ def imaging_setup_single_field(
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
         (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
         (``grid``), the gridder with the beams of the antennas (``aw``), the
+        gridders with w layers as a whole (``aw_image``, ``w_image``), the
         imaging-weight gridder (``weights``) and the visibilities
         of point sources with the beam of each antenna (``vis``). It does not
         choose the gridding convolution kernel (the table that ``grid``
@@ -861,6 +864,7 @@ def imaging_setup_single_field(
         tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
         stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
         bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``, ``aw=fast``,
+        ``aw_image=gpu``, ``w_image=gpu``,
         ``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,
         which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give
         ``grid=ref1``'s bits on the calls they take; a call they decline (a

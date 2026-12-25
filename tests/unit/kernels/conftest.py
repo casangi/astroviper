@@ -102,12 +102,22 @@ SELF_HOOKED = {
         ("ifft_uv_to_lm", "fft_lm_to_uv"),
         (f"{_IMAGING}.feather",),
     ),
+    "aw_image": (
+        f"{_IMAGING}.gridders.aw_projection.aw_projection_image",
+        ("aw_projection_image", "aw_projection_predict"),
+        (),
+    ),
+    "w_image": (
+        f"{_IMAGING}.gridders.w_projection.gridder_w_projection",
+        ("w_projection_image", "w_projection_predict"),
+        (),
+    ),
 }
 
 #: Selection that names every kernel and runs the reference everywhere.
 ALL_REF = (
     "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref,vis=ref,"
-    "aw=ref"
+    "aw=ref,aw_image=ref,w_image=ref"
 )
 
 #: Source of ``tiny_hogbom(kernels=None)``: one small ``hogbom.clean_cube`` call
@@ -378,6 +388,83 @@ def tiny_aw(kernels=None):
     grid_vis(grid, normalization, vis, weight, *shared)
     degrid(vis, grid, *shared)
     return grid, normalization, vis
+"""
+
+
+#: Source of ``tiny_aw_image(kernels=None)`` and ``tiny_w_image(kernels=None)``: the image of
+#: one sample of 1 Jy at u = v = w = 0, 32 x 32 pixels, and the prediction of this image,
+#: through the module (or through ``resolve``, as ``tiny_hogbom``). The beam is round, with the
+#: value 1 in the cell of the sample alone.
+TINY_LAYERS = """
+def tiny_layers(kernel, module, entries, samples, before, after, kernels):
+    import numpy as np
+
+    make_images, predict = (getattr(module, name) for name in entries)
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        make_images, predict = (resolve(kernels, kernel, name) for name in entries)
+    images, correlation = [np.zeros((32, 32), complex)], np.zeros(1, np.int64)
+    make_images(images, *before, correlation, [samples], *after)
+    samples = samples._replace(visibility=np.zeros((1, 1, 1, 1), complex), weight=None)
+    predict([samples], images, correlation, *after)
+    return images[0], samples.visibility
+
+
+def tiny_image():
+    import numpy as np
+    import xarray as xr
+
+    axis = 1e-3 * (np.arange(32) - 16)
+    return xr.Dataset(coords={"l": -axis, "m": axis}, attrs={"type": "image_dataset"})
+
+
+def tiny_aw_image(kernels=None):
+    import numpy as np
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.gridders.aw_projection import (
+        aw_projection_image as module,
+    )
+
+    one, zero = np.ones((1, 1, 1, 1)), np.zeros(1, np.int64)
+    axes = np.broadcast_to(np.eye(2), (1, 2, 2, 2)).copy()
+    samples = module.AWSamples(
+        one + 0j, one, np.zeros((1, 1, 3)), np.array([1.0e9]),
+        zero, zero, zero + 1,  # the correlation and the antennas of the baseline
+        np.zeros((1, 2)), np.zeros((1, 2, 2)), axes,  # the directions
+        np.zeros((1, 2)), np.zeros((1, 2)), True,  # the angles and the receptors
+        np.zeros(2, np.int64), np.zeros((1, 1, 1, 1), np.int64),  # the beam models
+        np.zeros(1), np.ones((1, 1)),  # one w layer and the factor of the channel
+    )
+    table = {
+        "A_TERM": (("table", "w", "x", "y", "element"), np.ones((1, 1, 2, 1, 1), "c8")),
+        "TABLE_FREQUENCY": ("table", np.array([1.0e9])),
+        "TABLE_STEP": (("table", "table_axis"), np.ones((1, 3))),
+        "SUPPORT": (("table", "w"), np.ones((1, 1))),
+        "MUELLER_ELEMENT": ("mueller_element", np.zeros(0, np.int64)),
+    }
+    gcf_xds = xr.Dataset(table, attrs={"w_layer_width": np.inf})
+    entries = ("aw_projection_image", "aw_projection_predict")
+    after = tiny_image(), gcf_xds, (32, 32)
+    return tiny_layers("aw_image", module, entries, samples, (), after, kernels)
+
+
+def tiny_w_image(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders.w_projection import (
+        gridder_w_projection as module,
+    )
+
+    one, padding = np.ones((1, 1, 1, 1)), 1.5
+    samples = module.WSamples(
+        one + 0j, one, np.zeros((1, 1, 3)), np.array([1.0e9]), np.ones((1, 1))
+    )
+    gcf_xds = module.GridderWProjection.make_gcf_xds(None, padding)
+    entries = ("w_projection_image", "w_projection_predict")
+    before, after = (np.zeros(1),), (tiny_image(), gcf_xds, padding)
+    return tiny_layers("w_image", module, entries, samples, before, after, kernels)
 """
 
 

@@ -44,13 +44,15 @@ _ENTRIES = {
     "dft_image": ("dft_image", "dft_image_uv_sampling"),
     "vis": ("calculate_visibilities",),
     "aw": ("aw_projection_grid", "aw_projection_degrid"),
+    "aw_image": ("aw_projection_image", "aw_projection_predict"),
+    "w_image": ("w_projection_image", "w_projection_predict"),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: defines them, which is then their shim (the others' shims are the packages
 #: of their reference extensions): when the test plugin rebinds them, the
 #: module holds the wrappers, and their reference is the function that wrap()
 #: recorded (see impl()).
-_PYTHON_REFERENCE = ("fft",)
+_PYTHON_REFERENCE = ("fft", "aw_image", "w_image")
 
 #: Valid (kernel, implementation) pairs: the module that provides the kernel's
 #: entries under the same names and signatures. A static table, extended as
@@ -105,6 +107,14 @@ _REGISTRY = {
         "._aw_projection_grid_ext",
         "fast": "astroviper._kernels.fast.aw",
     },
+    "aw_image": {
+        "ref": f"{_IMAGING}.gridders.aw_projection.aw_projection_image",
+        "gpu": "astroviper._kernels.gpu.aw_image",
+    },
+    "w_image": {
+        "ref": f"{_IMAGING}.gridders.w_projection.gridder_w_projection",
+        "gpu": "astroviper._kernels.gpu.w_image",
+    },
 }
 
 #: The unit of ``kernels["gpu_min_size"][kernel]`` for each kernel with a
@@ -118,6 +128,8 @@ GPU_MIN_SIZE_UNITS = {
     "weights": "samples",
     "dft_image": "terms (kept samples x image pixels)",
     "vis": "sources x visibilities (polarizations not counted)",
+    "aw_image": "cells of the uv grids of all images and w layers, and of the samples",
+    "w_image": "cells of the uv grids of all images and w layers, and of the samples",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")
@@ -467,7 +479,8 @@ def check(kernels):
 
     Imports every selected implementation (with its options), runs its
     module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC
-    and the CUDA headers, and also cuFFT for ``fft``, the host module
+    and the CUDA headers, and also cuFFT for ``fft``, ``aw_image`` and
+    ``w_image``, the host module
     ``_aspclean_dev_ext`` for ``asp``, the fast imager
     ``_dft_image_fast_ext``, in this build's small-angle mode, for
     ``dft_image`` and ``vis=fast`` for ``vis``; no device is touched) and

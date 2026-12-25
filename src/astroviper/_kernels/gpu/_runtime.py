@@ -43,9 +43,9 @@ under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes, and
 not wait for a lock that another call holds: it takes it with :func:`claim`
 and, when that yields ``False``, runs the call on its CPU path and reports
 ``report_path(kernel, "routed", reason=DEVICE_BUSY)``, so that the threads of
-one Dask worker do not stall each other for a whole call. ``hogbom``, ``fft``
-and ``vis`` keep waiting (``with device.lock``): their CPU paths do not give the
-GPU's bits.
+one Dask worker do not stall each other for a whole call. ``hogbom``, ``fft``,
+``vis``, ``aw_image`` and ``w_image`` keep waiting (``with device.lock``): their CPU
+paths do not give the GPU's bits.
 
 Kernel sources. :meth:`Device.module` compiles ``cuda/<name>.cu``, after the
 header ``cuda/exact_fp.cuh`` when it is given ``prelude="exact_fp.cuh"``: the
@@ -81,6 +81,7 @@ OPTIONS = ("--std=c++17", "--fmad=false")
 
 #: cuFFT's library in the NVIDIA wheels (CUDA 13).
 _CUFFT_LIBRARY = "libcufft.so.12"
+_CUFFT_ALLOC_FAILED = 2  # the result code of CuPy's CuFFTError
 #: The headers in ``cuda/`` that :meth:`Device.module` can put before a source.
 PRELUDES = ("exact_fp.cuh", "dft_phasor.cuh")
 #: The kernels that run a call on their CPU path when another call holds the
@@ -316,14 +317,26 @@ class Device:
 
     def reclaim(self):
         """Drop what the GPU kernels keep on the device between their calls
-        (:func:`register_cache`) and free the pool's cached blocks, for a call
-        that would not fit otherwise; under :attr:`lock`. Returns whether a
-        cache held anything."""
+        (:func:`register_cache`) and free the cached blocks of CuPy's pools,
+        also those of page-locked main memory, for a call that would not fit
+        otherwise; under :attr:`lock`. Returns whether a cache held anything."""
         held = False
         for evict in list(_caches.values()):
             held = bool(evict()) or held
         self.pool.free_all_blocks()
+        self.cp.get_default_pinned_memory_pool().free_all_blocks()
         return held
+
+    def is_out_of_memory(self, error):
+        """Whether ``error`` says that a call does not fit into the memory: CuPy's
+        ``OutOfMemoryError``, the plain ``MemoryError`` of its sorts for their
+        buffers (``std::bad_alloc``), or a cuFFT plan without a place for its
+        work area (``CUFFT_ALLOC_FAILED``). A ``MemoryError`` of main memory
+        counts, too."""
+        return isinstance(error, MemoryError) or (
+            isinstance(error, self.fft_errors)
+            and getattr(error, "result", None) == _CUFFT_ALLOC_FAILED
+        )
 
     def _cufft(self):
         """CuPy's cuFFT module, loaded at the first use: ``RuntimeError`` (as
