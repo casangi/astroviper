@@ -544,10 +544,12 @@ def image_cube_single_field(
         Reserved field-selection argument, retained for future support. It does
         not currently filter fields; prepare a single-field input Processing Set.
     image_data_variables_keep : list of str, optional
-        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
-        The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        Logical image-variable keys to retain. The distributed cube writer always
+        includes ``"sky_model"`` and ``"sky_residual"``. Its default list also
+        includes ``"point_spread_function"`` and ``"primary_beam"``. With an
+        explicit list, include each of those two products you want to write.
+        ``find_continuum_first_round=True`` requires ``"primary_beam"`` in the list.
+        UV grids are available only in memory in standalone processing.
     compressor : numcodecs compressor
         Compressor applied to each chunk of the on-disk image.
     processing_set_data_group_name : str
@@ -629,7 +631,7 @@ def image_cube_single_field(
         separate ``spectral_products`` analysis tool.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
-        (flat noise), ``"primary_beam_corrected"`` gives
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens

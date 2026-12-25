@@ -1278,16 +1278,9 @@ def restore_image(
         match; otherwise a fresh cube is allocated as for ``False``.  Default
         ``False`` (model preserved).
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
-        Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
-        (flat noise), ``"primary_beam_corrected"`` gives
-        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
-        Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
-        ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
-        before convolution: channel-wise division for cubes, coupled triangular
-        polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
-        apparent coefficients using the frequency-dependent beam polynomial.
-        Only requested restored products are allocated. Spectral diagnostics require
-        the separate ``spectral_products`` analysis tool.
+        Restored products to compute. ``"apparent"`` (default) gives
+        ``SKY_RESTORED``, ``"primary_beam_corrected"`` gives
+        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED``, and ``"both"`` gives both.
     restoring_beam : list of float, optional
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
@@ -1714,8 +1707,9 @@ def restore_continuum_image(
     image_data_group_out_restore_name : str, optional
         Group for the requested restored product.
     processing_function_threads : int, optional
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        Thread count for the restoration FFTs. Pass a positive integer
+        (default 1). The SciPy and pyFFTW backends use this count. The
+        NumPy backend runs these transforms with one thread.
     primary_beam_limit : float, optional
         Valid-sky primary-beam cutoff.
     primary_beam_key : str, optional
@@ -1727,7 +1721,7 @@ def restore_continuum_image(
         the input cycle-control residual is unchanged.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
-        (flat noise), ``"primary_beam_corrected"`` gives
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
@@ -1772,7 +1766,8 @@ def restore_continuum_image(
         flag. Set it only for an unchanged configuration in the same imaging mode.
 
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
-        FFT library used for the restoring convolution.
+        FFT library for the restoring convolution: ``"scipy"`` (default),
+        ``"numpy"`` or ``"pyfftw"``.
 
     Returns
     -------

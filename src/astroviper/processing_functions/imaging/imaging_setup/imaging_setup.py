@@ -885,8 +885,11 @@ def imaging_setup_single_field(
         anti-alias gridder's that sum times the kernel's stencil sums.
 
     restoring_beam : array_like or None, optional
-        Requested target beam in radians. Check containment immediately after the
-        PSF fit for every plane with usable data.
+        Optional target beam ``[major, minor, pa]`` in radians. Immediately
+        after the PSF fit, setup checks that the target contains the fitted
+        beam of each plane with usable data. A missing fit or an undersized
+        target on such a plane raises ``ValueError`` before the first model
+        update. ``None`` skips the target-beam check.
 
     Returns
     -------

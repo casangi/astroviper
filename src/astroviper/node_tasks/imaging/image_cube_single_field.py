@@ -1104,13 +1104,12 @@ def image_cube_single_field(
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
     image_data_variables_keep : list of str, optional
-        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
-        Model and residual are always retained. Primary beam and PSF are included
-        by default but are omitted when absent from an explicit keep list.
-        find_continuum_first_round requires primary_beam in the keep list.
-        The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        Logical image-variable keys to retain. The distributed cube writer always
+        includes ``"sky_model"`` and ``"sky_residual"``. Its default list also
+        includes ``"point_spread_function"`` and ``"primary_beam"``. With an
+        explicit list, include each of those two products you want to write.
+        ``find_continuum_first_round=True`` requires ``"primary_beam"`` in the list.
+        UV grids are available only in memory in standalone processing.
     restore : bool, optional
         Whether to compute the products selected by ``restoration_output`` in the
         same imaging workflow. Flat-sky model and residual outputs are always
@@ -1118,7 +1117,7 @@ def image_cube_single_field(
         separate ``spectral_products`` analysis tool.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
-        (flat noise), ``"primary_beam_corrected"`` gives
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens

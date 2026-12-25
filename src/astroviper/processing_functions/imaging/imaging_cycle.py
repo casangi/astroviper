@@ -378,7 +378,7 @@ def imaging_cycle(
         separate ``spectral_products`` analysis tool.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
-        (flat noise), ``"primary_beam_corrected"`` gives
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens

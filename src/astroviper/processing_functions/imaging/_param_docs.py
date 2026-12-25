@@ -1181,13 +1181,12 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "processing functions may retain their working grids in memory."
     ),
     "image_cube_single_field.image_data_variables_keep": (
-        'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
-        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
-        "Model and residual are always retained. Primary beam and PSF are included\n"
-        "by default but are omitted when absent from an explicit keep list.\n"
-        "find_continuum_first_round requires primary_beam in the keep list.\n"
-        "The distributed cube writer does not publish UV grids; standalone\n"
-        "processing functions may retain their working grids in memory."
+        "Logical image-variable keys to retain. The distributed cube writer always\n"
+        'includes ``"sky_model"`` and ``"sky_residual"``. Its default list also\n'
+        'includes ``"point_spread_function"`` and ``"primary_beam"``. With an\n'
+        "explicit list, include each of those two products you want to write.\n"
+        '``find_continuum_first_round=True`` requires ``"primary_beam"`` in the list.\n'
+        "UV grids are available only in memory in standalone processing."
     ),
     "uv_to_image.image_data_group_in_name": (
         "Image data group of the accumulated arrays; not read by a gridder\n"
@@ -1217,17 +1216,38 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "beam correction. The public residual is this flat-sky principal residual;\n"
         "the input cycle-control residual is unchanged."
     ),
+    "restore_continuum_image.processing_function_threads": (
+        "Thread count for the restoration FFTs. Pass a positive integer\n"
+        "(default 1). The SciPy and pyFFTW backends use this count. The\n"
+        "NumPy backend runs these transforms with one thread."
+    ),
+    "restore_continuum_image.fft_backend": (
+        'FFT library for the restoring convolution: ``"scipy"`` (default),\n'
+        '``"numpy"`` or ``"pyfftw"``.'
+    ),
     "clean_beam_kernel_ft.beam_params": (
         "``[major, minor, pa]`` of the clean beam: FWHM of the major and minor\n"
         "axes and position angle, in radians."
     ),
     "restore_image_arrays.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
+    "imaging_setup_single_field.restoring_beam": (
+        "Optional target beam ``[major, minor, pa]`` in radians. Immediately\n"
+        "after the PSF fit, setup checks that the target contains the fitted\n"
+        "beam of each plane with usable data. A missing fit or an undersized\n"
+        "target on such a plane raises ``ValueError`` before the first model\n"
+        "update. ``None`` skips the target-beam check."
+    ),
     "restore_taylor_terms.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
     "correcting_covariance.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
     "growth_factor.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
     "restore_taylor_terms.restoration_output": (
         'Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or\n'
         '``"both"``.'
+    ),
+    "restore_image.restoration_output": (
+        'Restored products to compute. ``"apparent"`` (default) gives\n'
+        '``SKY_RESTORED``, ``"primary_beam_corrected"`` gives\n'
+        '``SKY_PRIMARY_BEAM_CORRECTED_RESTORED``, and ``"both"`` gives both.'
     ),
     "restoration_output": (
         'Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``\n'

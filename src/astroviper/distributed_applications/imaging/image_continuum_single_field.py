@@ -2741,7 +2741,7 @@ def image_continuum_single_field(
         anti-alias gridder's that sum times the kernel's stencil sums.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "primary_beam_corrected"
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
-        (flat noise), ``"primary_beam_corrected"`` gives
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
