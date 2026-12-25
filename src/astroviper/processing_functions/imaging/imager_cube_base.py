@@ -63,9 +63,11 @@ class ImagerCube(Imager):
         timing_df : pandas.DataFrame
             One-row timing frame of the setup; its last column
             ``T_subtraction_psf`` when the PSF of twice the image size is made.
-        setup_deconvolve_params : dict
-            Entries for the deconvolution parameters of every model update:
-            ``{"subtraction_psf_cube": ...}`` when that PSF is made, else empty.
+        setup_products : dict
+            What the cycles take from the setup beside ``img_xds``.
+            ``"deconvolve_params"`` holds entries for the deconvolution parameters
+            of every model update: ``{"subtraction_psf_cube": ...}`` when that PSF is
+            made, else it is empty.
         """
 
     @staticmethod

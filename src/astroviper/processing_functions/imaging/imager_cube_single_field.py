@@ -71,7 +71,7 @@ class ImagerCubeSingleField(ImagerCube):
 
         # exact_psf_subtraction: the PSF of twice the image size, made once and
         # used by the model updates only for the subtraction.
-        setup_deconvolve_params = {}
+        deconvolve_params = {}
         if exact_psf_subtraction and cycle_control_params["max_iter"] > 0:
             start = time.time()
             subtraction_psf_cube, _ = (
@@ -92,8 +92,8 @@ class ImagerCubeSingleField(ImagerCube):
                 )
             )
             timing_df["T_subtraction_psf"] = time.time() - start
-            setup_deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
-        return timing_df, setup_deconvolve_params
+            deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
+        return timing_df, {"deconvolve_params": deconvolve_params}
 
     @staticmethod
     def residual_update(

@@ -720,7 +720,7 @@ def imaging_cycle(
     combined_imaging_dict = {}
 
     start = time.time()
-    setup_return_df, setup_deconvolve_params = IMAGERS[imager].imaging_setup(
+    setup_return_df, setup_products = IMAGERS[imager].imaging_setup(
         ps_xdt,
         img_xds,
         image_params,
@@ -880,7 +880,7 @@ def imaging_cycle(
                 **cycle_control_params,
                 "max_iter_per_cycle_updated": max_iter_per_cycle_updated,
                 "threshold_per_cycle": threshold_per_cycle,
-                **setup_deconvolve_params,
+                **setup_products["deconvolve_params"],
             }
 
             start = time.time()
@@ -928,7 +928,7 @@ def imaging_cycle(
             break
 
     # The PSF of twice the image size is freed before the restore.
-    setup_deconvolve_params = deconvolve_params = None
+    setup_products = deconvolve_params = None
 
     # Conclude: the imager makes a zero model when no model update ran, then
     # restores (the model convolved with the clean beam plus the residual).

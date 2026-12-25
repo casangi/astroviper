@@ -32,7 +32,10 @@ class Gridder(metaclass=Interface):
         The terms of ``gcf_xds`` the gridder applies.
     applies_w_term : bool
         Whether the transforms hold the w term of the measurement equation,
-        ``exp(+-2 pi i w (n - 1))``, and its factor ``n``.
+        ``exp(+-2 pi i w (n - 1))``.
+    n_power : int
+        Power of ``n = sqrt(1 - l**2 - m**2)`` in the image of a source: a source
+        of flux density ``S`` has the value ``n**n_power S``.
     grid_roles : mapping of str to str
         The image data-group roles that :meth:`grid` writes, each with its
         default data-variable name: the accumulated array, then its
@@ -64,6 +67,7 @@ class Gridder(metaclass=Interface):
     normalization = None
     gcf_terms = ()
     applies_w_term = False
+    n_power = 0
     grid_roles = MappingProxyType({})
     grid_uv_sampling_roles = MappingProxyType({})
     degrid_role = None

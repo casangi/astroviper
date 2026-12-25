@@ -55,6 +55,7 @@ CONSTANTS = (
     "normalization",
     "gcf_terms",
     "applies_w_term",
+    "n_power",
     "grid_roles",
     "grid_uv_sampling_roles",
     "degrid_role",
@@ -263,6 +264,7 @@ def test_direct_fourier_transform_constants():
     assert GridderDirectFourierTransform.normalization == "sum_of_weights"
     assert GridderDirectFourierTransform.gcf_terms == ()
     assert GridderDirectFourierTransform.applies_w_term is True
+    assert GridderDirectFourierTransform.n_power == 1
     assert list(GridderDirectFourierTransform.grid_roles.items()) == [
         ("sky", "SKY_RESIDUAL"),
         ("visibility_normalization", "VISIBILITY_NORMALIZATION"),

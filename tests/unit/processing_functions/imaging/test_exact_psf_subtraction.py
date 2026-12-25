@@ -472,7 +472,7 @@ def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
         "primary_beam_params": {"telescope": "alma"},
     }
     img_xds = _empty_image(n)
-    timing, setup_deconvolve_params = ImagerCubeSingleField.imaging_setup(
+    timing, setup_products = ImagerCubeSingleField.imaging_setup(
         _processing_set(),
         img_xds,
         IMAGE_PARAMS,
@@ -488,7 +488,7 @@ def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
         {"weighting": "natural"},
         **options,
     )
-    assert setup_deconvolve_params == {}
+    assert setup_products == {"deconvolve_params": {}}
     assert list(timing.columns) == list(expected_timing.columns)
     # equals, not identical: the data groups' dates are the times of the calls
     assert img_xds.equals(expected)

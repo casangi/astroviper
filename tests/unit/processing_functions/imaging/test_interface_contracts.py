@@ -661,10 +661,12 @@ def _cube_imaging_setup(stages):
     )
 
     def check(result):
-        timing_df, setup_deconvolve_params = _tuple(result, 2)
+        timing_df, setup_products = _tuple(result, 2)
         assert timing_df is setup_df
         assert list(timing_df) == ["T_setup", "T_subtraction_psf"]
-        assert setup_deconvolve_params == {"subtraction_psf_cube": subtraction_psf}
+        assert setup_products == {
+            "deconvolve_params": {"subtraction_psf_cube": subtraction_psf}
+        }
 
     overrides = {
         "img_xds": xr.Dataset(coords={"polarization": ["XX", "YY"]}),

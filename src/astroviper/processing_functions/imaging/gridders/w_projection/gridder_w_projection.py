@@ -97,6 +97,7 @@ class GridderWProjection(Gridder):
     normalization = "sum_of_weights"
     gcf_terms = ("anti_alias",)
     applies_w_term = True
+    n_power = 1
     grid_roles = MappingProxyType(
         {
             "sky": "SKY_RESIDUAL",

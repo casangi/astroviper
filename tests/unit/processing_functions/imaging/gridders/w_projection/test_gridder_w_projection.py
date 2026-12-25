@@ -230,6 +230,7 @@ def test_it_accumulates_into_images_with_the_kernel_of_the_anti_alias_gridder():
         ("normalization", "sum_of_weights"),
         ("gcf_terms", ("anti_alias",)),
         ("applies_w_term", True),
+        ("n_power", 1),
         ("grid_roles", DFT.grid_roles),
         ("grid_uv_sampling_roles", DFT.grid_uv_sampling_roles),
         ("degrid_role", "sky"),

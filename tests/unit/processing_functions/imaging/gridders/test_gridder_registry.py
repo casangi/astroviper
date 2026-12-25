@@ -46,6 +46,7 @@ def test_every_registered_gridder_is_an_interface_class_of_its_name(name):
     assert gridder.normalization in ("sum_of_weights", "weight_image")
     assert isinstance(gridder.gcf_terms, tuple)
     assert isinstance(gridder.applies_w_term, bool)
+    assert gridder.n_power in (0, 1)
     for roles, normalization_role in (
         (gridder.grid_roles, "visibility_normalization"),
         (gridder.grid_uv_sampling_roles, "uv_sampling_normalization"),
