@@ -13,6 +13,9 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     directional_cosines,
 )
+from astroviper.processing_functions.coordinates.direction_frame_conversion import (
+    convert_direction_frame,
+)
 from astroviper.processing_functions.coordinates.observatories import (
     default_parallactic_angle_site,
     observatory_position,
@@ -20,6 +23,7 @@ from astroviper.processing_functions.coordinates.observatories import (
 from astroviper.utils.param_docs import shares_param_docs
 
 _DIRECTION_FRAMES = ("icrs", "fk5")
+_POINTING_FRAMES = (*_DIRECTION_FRAMES, "altaz")
 _POINTINGS = ("pointing_table", "phase_center")
 _MOUNTS = ("ALT-AZ", "EQUATORIAL")
 
@@ -106,8 +110,8 @@ def calculate_observation_geometry(
         For the times and directions: if a phase centre depends on time inside
         a field (an ephemeris), if a time is not in unix seconds, UTC, or if a
         direction is not a right ascension and declination in rad, in ICRS or
-        FK5, or has a dimension that is not expected, for example that of a
-        polynomial.
+        FK5 (for the pointing table also an azimuth and elevation), or has a
+        dimension that is not expected, for example that of a polynomial.
 
         For the fields and antennas: if a table does not have a name that the
         data have, or has it more than once, if a phase centre or a position is
@@ -126,6 +130,10 @@ def calculate_observation_geometry(
     interpolated linearly. Before its first and after its last sample an antenna
     points in the direction of this sample. The nearest sample may be at most two
     typical (median) steps of this antenna away. A sample with a NaN is missing.
+
+    The table may be in azimuth and elevation (frame ``altaz``): the azimuth from
+    north through east, without refraction, over the horizons that
+    ``parallactic_angle_site`` tells, also for an equatorial mount.
 
     The arrays hold every antenna of ``antenna_xds``. One without a baseline in
     the data needs no pointing and gets the phase centre, but its position and
@@ -176,6 +184,9 @@ def calculate_observation_geometry(
         for name in ("baseline_antenna1_name", "baseline_antenna2_name")
     )
 
+    axis_position, horizon_position = _positions_of_verticals(
+        antenna_xds, parallactic_angle_site
+    )
     phase_center_ra_dec = _phase_centers(
         ms_xds.field_name, ms_xdt[field_dataset_name].dataset, direction_frame
     )
@@ -193,14 +204,15 @@ def calculate_observation_geometry(
             time,
             antenna_name.values[observing],
             ms_xdt["pointing_xds"].dataset,
+            horizon_position[observing],
             direction_frame,
         )
 
     return {
         "phase_center_ra_dec": phase_center_ra_dec,
         "pointing_ra_dec": pointing_ra_dec,
-        "zenith_direction": _zenith_directions(
-            time, antenna_xds, parallactic_angle_site, direction_frame
+        "zenith_direction": calculate_zenith_directions(
+            time, axis_position, direction_frame
         ),
         "antenna_receptor_angle": antenna_receptor_angles(
             antenna_xds, ms_xds.polarization.values.tolist()
@@ -231,20 +243,44 @@ def _positions_of_names(wanted, names, where):
     return np.array([positions[name] for name in wanted_names], np.int64)
 
 
-def _read_ra_dec(direction, label_dimension, name):
-    """``[..., 2]`` right ascension and declination (rad) of a direction variable,
-    and their frame."""
+def _read_angles(direction, label_dimension, name, frames=_DIRECTION_FRAMES):
+    """``[..., 2]`` angles (rad) of a direction variable and their frame, one of
+    ``frames``: right ascension and declination, or azimuth and elevation (altaz)."""
     units, frame = direction.attrs.get("units"), direction.attrs.get("frame")
-    if frame not in _DIRECTION_FRAMES:
-        raise ValueError(f"{name} must be in the frame icrs or fk5, got {frame!r}.")
+    if frame not in frames:
+        raise ValueError(
+            f"{name} must be in the frame {' or '.join(frames)}, got {frame!r}."
+        )
     labels = direction[label_dimension].values.tolist()
     if units != "rad" or labels not in _DIRECTION_LABELS:
         raise ValueError(
-            f"{name} must be right ascension and declination in rad, got {labels} "
-            f"in {units!r}."
+            f"{name} must have the labels {' or '.join(map(str, _DIRECTION_LABELS))} "
+            f"and the unit 'rad', got {labels} in {units!r}."
         )
-    ra_dec = direction.transpose(..., label_dimension).values
-    return ra_dec.astype(np.float64, copy=False), frame
+    angles = direction.transpose(..., label_dimension).values
+    return angles.astype(np.float64, copy=False), frame
+
+
+def _convert_azimuth_elevation(azimuth_elevation, time, position, direction_frame):
+    """``[n_time, n_antenna, 2]`` right ascension and declination (rad) at ``time`` of
+    directions over the horizons at ``position`` ([n_antenna, 3], ITRF, m)."""
+    import astropy.units as u
+    from astropy.coordinates import EarthLocation
+    from astropy.time import Time
+
+    n_time, n_antenna, _ = azimuth_elevation.shape
+    ra, dec, _ = convert_direction_frame(
+        *azimuth_elevation.reshape(-1, 2).T,
+        in_frame="ALTAZ",
+        out_frame="ICRS",
+        times=Time(np.repeat(time, n_antenna), format="unix", scale="utc"),
+        location=EarthLocation.from_geocentric(
+            *np.tile(position, (n_time, 1)).T, unit=u.m
+        ),
+        interpolate=True,
+    )
+    ra_dec = np.stack([ra, dec], axis=-1).reshape(azimuth_elevation.shape)
+    return _convert_ra_dec(ra_dec, "icrs", direction_frame)
 
 
 def _convert_ra_dec(ra_dec, frame, direction_frame):
@@ -275,7 +311,7 @@ def _phase_centers(field_name, field_xds, direction_frame):
             f"ephemeris depends on time, which is not supported: {name} has the "
             f"dimensions {direction.dims}."
         )
-    ra_dec, frame = _read_ra_dec(direction, "sky_dir_label", name)
+    ra_dec, frame = _read_angles(direction, "sky_dir_label", name)
     field = _positions_of_names(
         field_name, field_xds.field_name, f"field_name of {name}"
     )
@@ -286,9 +322,10 @@ def _phase_centers(field_name, field_xds, direction_frame):
     return _convert_ra_dec(ra_dec, frame, direction_frame)
 
 
-def _zenith_directions(time, antenna_xds, parallactic_angle_site, direction_frame):
-    """``[n_time, n_antenna, 3]`` azimuth axis of each antenna of ``antenna_xds`` at
-    ``time`` ([n_time], unix seconds)."""
+def _positions_of_verticals(antenna_xds, parallactic_angle_site):
+    """Positions ``[n_antenna, 3]`` (ITRF, m) whose verticals are the azimuth axes of
+    the antennas, and those whose horizons their pointing table refers to. They differ
+    for an equatorial mount."""
     mount = antenna_xds["mount"].values
     unknown = sorted(set(mount.tolist()) - set(_MOUNTS))
     if unknown:
@@ -307,18 +344,21 @@ def _zenith_directions(time, antenna_xds, parallactic_angle_site, direction_fram
     telescope_name = str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
     if parallactic_angle_site is None:
         parallactic_angle_site = default_parallactic_angle_site(telescope_name)
-    axis_position = azimuth_axis_positions(
-        antenna_position,
-        observatory_position(telescope_name, antenna_position),
-        parallactic_angle_site,
-        mount,
+    site_position = observatory_position(telescope_name, antenna_position)
+    return tuple(
+        azimuth_axis_positions(
+            antenna_position, site_position, parallactic_angle_site, kind
+        )
+        for kind in (mount, "ALT-AZ")
     )
-    return calculate_zenith_directions(time, axis_position, direction_frame)
 
 
-def _antenna_pointings(time, antenna_name, pointing_xds, direction_frame):
+def _antenna_pointings(
+    time, antenna_name, pointing_xds, horizon_position, direction_frame
+):
     """``[n_time, n_antenna, 2]`` directions (rad) of the antennas ``antenna_name`` at
-    ``time`` ([n_time], unix seconds), from the pointing table."""
+    ``time`` ([n_time], unix seconds), from the pointing table. Azimuth and elevation
+    are over the horizons at ``horizon_position`` ([n_antenna, 3], ITRF, m)."""
     if "POINTING_BEAM" not in pointing_xds:
         raise ValueError(
             "The pointing table (pointing_xds) has no POINTING_BEAM. "
@@ -336,11 +376,11 @@ def _antenna_pointings(time, antenna_name, pointing_xds, direction_frame):
     # An antenna that the table does not have gets NaN: it has no sample.
     beam = beam.reindex(antenna_name=antenna_name, copy=False)
     beam = beam.transpose(time_dimension, ...)
-    samples, frame = _read_ra_dec(
-        beam, "local_sky_dir_label", "pointing_xds.POINTING_BEAM"
+    samples, frame = _read_angles(
+        beam, "local_sky_dir_label", "pointing_xds.POINTING_BEAM", _POINTING_FRAMES
     )
-    ra_dec = _interpolate_directions(time, beam[time_dimension].values, samples)
-    without_direction = ~np.isfinite(ra_dec).all(axis=(0, 2))
+    angles = _interpolate_directions(time, beam[time_dimension].values, samples)
+    without_direction = ~np.isfinite(angles).all(axis=(0, 2))
     if without_direction.any():
         raise ValueError(
             "The pointing table (pointing_xds) has no sample within two of its steps "
@@ -348,26 +388,31 @@ def _antenna_pointings(time, antenna_name, pointing_xds, direction_frame):
             f"{antenna_name[without_direction].tolist()}. "
             "pointing='phase_center' lets every antenna point at the phase centre."
         )
-    return _convert_ra_dec(ra_dec, frame, direction_frame)
+    if frame == "altaz":
+        return _convert_azimuth_elevation(
+            angles, time, horizon_position, direction_frame
+        )
+    return _convert_ra_dec(angles, frame, direction_frame)
 
 
-def _interpolate_directions(time, sample_time, sample_ra_dec):
+def _interpolate_directions(time, sample_time, sample_angles):
     """Directions of the antennas at ``time`` from samples at other times.
 
     Parameters
     ----------
     time : np.ndarray, [n_time], s
     sample_time : np.ndarray, [n_sample], s
-    sample_ra_dec : np.ndarray, [n_sample, n_antenna, 2], rad
-        A sample with a NaN, also in its time, is missing.
+    sample_angles : np.ndarray, [n_sample, n_antenna, 2], rad
+        Longitude and latitude in any frame. A sample with a NaN, also in its
+        time, is missing.
 
     Returns
     -------
     np.ndarray, [n_time, n_antenna, 2], rad
         NaN where an antenna has no sample within two of its typical steps.
     """
-    ra_dec = np.full((time.size, sample_ra_dec.shape[1], 2), np.nan)
-    for antenna, samples in enumerate(np.moveaxis(sample_ra_dec, 1, 0)):
+    angles = np.full((time.size, sample_angles.shape[1], 2), np.nan)
+    for antenna, samples in enumerate(np.moveaxis(sample_angles, 1, 0)):
         has_sample = np.isfinite(samples).all(axis=-1) & np.isfinite(sample_time)
         if not has_sample.any():
             continue
@@ -381,7 +426,7 @@ def _interpolate_directions(time, sample_time, sample_ra_dec):
         before = np.clip(after - 1, 0, times.size - 1)
         after = np.clip(after, 0, times.size - 1)
         before = np.where(times[after] == time, after, before)
-        ra_dec[:, antenna] = directions[before]
+        angles[:, antenna] = directions[before]
         distance = np.minimum(np.abs(time - times[before]), np.abs(times[after] - time))
 
         between = before != after
@@ -392,12 +437,12 @@ def _interpolate_directions(time, sample_time, sample_ra_dec):
             (1.0 - weight) * directional_cosines(directions[before])
             + weight * directional_cosines(directions[after])
         ).T
-        ra_dec[between, antenna, 0] = np.mod(np.arctan2(x, -y), 2.0 * np.pi)
-        ra_dec[between, antenna, 1] = np.arctan2(z, np.hypot(x, y))
+        angles[between, antenna, 0] = np.mod(np.arctan2(x, -y), 2.0 * np.pi)
+        angles[between, antenna, 1] = np.arctan2(z, np.hypot(x, y))
 
         # The median does not see the gaps of the table.
         steps = np.diff(times)
         steps = steps[steps > 0]
         typical_step = np.median(steps) if steps.size else 0.0
-        ra_dec[distance > 2 * typical_step + _TIME_ROUNDING, antenna] = np.nan
-    return ra_dec
+        angles[distance > 2 * typical_step + _TIME_ROUNDING, antenna] = np.nan
+    return angles

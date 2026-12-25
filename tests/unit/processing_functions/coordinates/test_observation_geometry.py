@@ -183,6 +183,37 @@ def test_the_pointing_is_interpolated_between_the_samples_of_an_antenna():
     np.testing.assert_array_equal(ra_dec[3, [0, 2]], table[2, [0, 2]])
 
 
+@pytest.mark.parametrize("layout", ["vla.d", "alma.cycle8.3"])
+def test_a_pointing_table_in_azimuth_and_elevation(layout):
+    """Its horizon is that of the array for the VLA and that of each antenna for ALMA,
+    also for an equatorial mount."""
+    ms_xdt = measurement_set(layout)
+    ms_xdt["antenna_xds"].coords["mount"] = (
+        "antenna_name",
+        ["ALT-AZ", "ALT-AZ", "EQUATORIAL", "ALT-AZ"],
+    )
+    position = ms_xdt["antenna_xds"].ANTENNA_POSITION.values.copy()
+    if layout == "vla.d":
+        position[:] = [-1601185.365, -5041977.547, 3554875.87]
+    horizontal = AltAz(
+        location=EarthLocation.from_geocentric(*(position.T * u.m))[None],
+        obstime=Time(TIME["data"], format="unix", scale="utc")[:, None],
+    )
+    table = SkyCoord(*np.moveaxis(POINTING, -1, 0), unit="rad", frame="icrs")
+    table = table.transform_to(horizontal)
+    set_pointing_table(
+        ms_xdt,
+        TIME["data"] - TIME["data"][0],
+        np.stack([table.az.rad - 2 * np.pi, table.alt.rad], axis=-1),
+    )
+    ms_xdt["pointing_xds/POINTING_BEAM"].attrs["frame"] = "altaz"
+
+    ra_dec = calculate_observation_geometry(ms_xdt, "base", "icrs")["pointing_ra_dec"]
+    np.testing.assert_allclose(
+        unit_vector(ra_dec), unit_vector(POINTING), rtol=0, atol=1e-9
+    )
+
+
 def test_a_sample_holds_for_two_steps_of_its_antenna():
     """The data are at 0 to 3.6 s, the first of them two steps before the table, with
     other rounding errors."""
@@ -276,7 +307,8 @@ BEAM = "pointing_xds/POINTING_BEAM"
         (set_attribute("time", scale="tai"), ValueError, "time must be.*got.*'tai'"),
         (set_attribute("time", format="mjd"), ValueError, "time must be.*got.*'mjd'"),
         (pointing_times_in_tai, ValueError, "time_pointing must be.*got.*'tai'"),
-        (set_attribute(BEAM, frame="altaz"), ValueError, "POINTING_BEAM.*'altaz'"),
+        # casacore's horizon at the geocentric vertical, up to 11 arcmin from altaz
+        (set_attribute(BEAM, frame="AZEL"), ValueError, "POINTING_BEAM.*'AZEL'"),
         (set_attribute(BEAM, units="deg"), ValueError, "POINTING_BEAM.*'deg'"),
         (other_labels, ValueError, r"POINTING_BEAM.*\['l', 'm'\]"),
         (set_attribute(PHASE_CENTER, frame="fk4"), ValueError, "PHASE_CENTER.*'fk4'"),
