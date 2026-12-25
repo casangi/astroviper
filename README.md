@@ -81,7 +81,8 @@ processing set holds. To image a part of them, select it before.
 `image_cube_mosaic` cleans one image of all pointings. They share one uv grid, and the visibilities of the model
 are predicted for each antenna with its own beam and pointing. Its images `SKY_RESIDUAL`, `SKY_MODEL` and
 `SKY_RESTORED` are the sky times `PRIMARY_BEAM`, so that their noise is flat. `SKY_RESTORED_PRIMARY_BEAM_CORRECTED`
-is the sky, and its noise goes as 1 / `PRIMARY_BEAM`.
+is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. See
+[the tutorial](docs/distributed_applications_tutorials/imaging/mosaic_cube.ipynb).
 
 ## Fast CPU and GPU kernels
 
