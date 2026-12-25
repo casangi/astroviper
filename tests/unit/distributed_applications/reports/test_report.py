@@ -319,6 +319,7 @@ def test_processing_section_of_a_monitored_run(tmp_path):
     assert "over the 3 tasks, one per chunk" in text
     assert '<th class="number">median</th>' in text
     assert "I/O was not recorded" in text
+    assert "The numbers of the task stream</summary><pre>parallelism p" in text
     assert text.count("data:image/png;base64,") == 9
     assert sorted(names) == [
         "01_task_stream",
@@ -666,6 +667,22 @@ def test_processing_section_of_one_task(tmp_path):
     notes = [args[0] for args in document.arguments("note")]
     assert "Task time distribution: one task, of 2 s." in notes
     assert "Task phase times: no task spent time in AUTO MASK." in notes
+    plt.close("all")
+
+
+def test_processing_section_without_messages():
+    """The numbers of the task stream come as a message of the logger. A program that
+    switched these messages off gets no empty block."""
+    import logging
+
+    document = RecordedReport()
+    logging.disable(logging.INFO)
+    try:
+        add_processing_section(document, _return_dict(monitored=False), PHASES)
+    finally:
+        logging.disable(logging.NOTSET)
+    assert "task_stream" in [name for _, name, _ in document.arguments("figure")]
+    assert document.arguments("details") == []
     plt.close("all")
 
 

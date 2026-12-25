@@ -61,6 +61,9 @@ REPORT_FORMATS = ("html", "pdf", "notebook")
 # Suffixes of the output stores, longest first, stripped to name the report.
 _STORE_SUFFIXES = (".img.zarr", ".ps.zarr", ".img.fits", ".zarr", ".fits")
 
+# A notebook has rules of its own, which are stronger than these without "!important":
+# all cells of a table aligned on the right, lines of a preformatted text broken and, in a
+# dark theme, white text.
 _CSS = """
 .astroviper-report {font-family: -apple-system, "Segoe UI", Helvetica, Arial,
   sans-serif; font-size: 14px; line-height: 1.4; color: #1f2328;
@@ -73,13 +76,15 @@ _CSS = """
 .astroviper-report .note {color: #57606a; font-style: italic;}
 .astroviper-report .caption {color: #57606a; font-size: 12px;}
 .astroviper-report pre {font-size: 12px; background: #f6f8fa; padding: 8px;
-  overflow-x: auto;}
+  overflow-x: auto; font-family: monospace !important; white-space: pre !important;}
 .astroviper-report table {border-collapse: collapse; font-size: 12px;
   margin: 4px 0; display: block; max-width: 100%; overflow-x: auto;}
 .astroviper-report th, .astroviper-report td {border: 1px solid #d0d7de;
-  padding: 2px 8px; text-align: left; vertical-align: top;}
+  padding: 2px 8px; text-align: left !important; vertical-align: top;}
 .astroviper-report th {background: #f6f8fa;}
-.astroviper-report .number {text-align: right;}
+.astroviper-report .number {text-align: right !important;}
+.astroviper-report table, .astroviper-report pre {color: #1f2328 !important;}
+.astroviper-report tr {background: #ffffff !important;}
 .astroviper-report td.number {white-space: nowrap;}
 .astroviper-report .words {min-width: 16em;}
 .astroviper-report figure {margin: 8px 0 16px 0;}
@@ -1697,7 +1702,8 @@ def add_processing_section(
         document.note("Task stream: " + (printed or "not recorded."))
     else:
         document.figure(figure, "task_stream")
-        document.details("The numbers of the task stream", printed)
+        if printed:  # nothing with logging.disable
+            document.details("The numbers of the task stream", printed)
 
     document.subsection("Task times")
     if len(frame) == 1 and columns["task"] in frame.columns:
