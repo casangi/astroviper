@@ -28,6 +28,8 @@ def generated_store(tmp_path_factory):
 def test_generated_continuum_image_records_coordinate_and_actual_product_checks(
     tmp_path, generated_store, continuum_mode, weighting
 ):
+    from copy import deepcopy
+
     processing_set = open_processing_set(str(generated_store))
     result, image = continuum_tests._run_tw_hydra_continuum(
         generated_store,
