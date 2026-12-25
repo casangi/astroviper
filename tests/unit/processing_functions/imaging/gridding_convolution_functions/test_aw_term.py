@@ -3,6 +3,7 @@ beams right is tested in ``gridders/aw_projection/test_aw_projection_grid.py``."
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
@@ -248,6 +249,15 @@ def test_the_tables_of_two_channels():
         )
         expected = alone.A_TERM[:, 1].values
         np.testing.assert_allclose(part, expected, atol=1e-6 * np.abs(expected).max())
+
+
+def test_an_antenna_without_a_direction_changes_nothing():
+    """An antenna without data can have NaN as its direction."""
+    observation = _observation(pointing_error=0.0)
+    expected = make_aw_term(*observation, **ALL_ELEMENTS)
+    geometry = observation[0]["a"]["tangent_plane_geometry_xds"]
+    geometry.POINTING_LM[:, 3] = np.nan
+    xr.testing.assert_identical(make_aw_term(*observation, **ALL_ELEMENTS), expected)
 
 
 def test_without_the_w_term():

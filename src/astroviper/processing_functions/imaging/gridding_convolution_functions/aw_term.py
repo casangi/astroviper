@@ -352,9 +352,11 @@ def _w_range(ps_xdt, img_xds, ms_data_group_in_name):
         frequency = ms_xdt.frequency.values
         largest_w = max(largest_w, w * frequency.max() / SPEED_OF_LIGHT)
         n_pointing = np.sqrt(1.0 - np.sum(geometry.POINTING_LM.values**2, axis=-1))
+        # An antenna without data can have no direction.
+        n_pointing = np.min(n_pointing, initial=1.0, where=np.isfinite(n_pointing))
         channel = get_frequency_map(img_xds, ms_xdt)
         ratio = img_xds.frequency.values[channel] / frequency
-        np.maximum.at(scale, channel, ratio**2 / n_pointing.min())
+        np.maximum.at(scale, channel, ratio**2 / n_pointing)
     return largest_w, 0.5 * largest_w * scale
 
 
