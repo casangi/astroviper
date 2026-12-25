@@ -1298,12 +1298,16 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path, report_figures):
         "noise_of_the_channels",
         "point_spread_function",
         "sky_components",
+        "sky_components_region",
         "flux_of_the_sky_components",
     ]
     assert text.count("data:image/png;base64,") == len(report_figures)
     assert report_figures["sky_components"][2] == (
         "Circles: point sources, each of which fills one pixel."
     )
+    title, _, explanation, *_ = report_figures["sky_components_region"]
+    assert title == "The sky that was simulated: the region with the sources"
+    assert explanation == "A point source fills one pixel."
     assert (
         tmp_path / "vla_sim_report_files" / "point_spread_function.img.zarr"
     ).exists()

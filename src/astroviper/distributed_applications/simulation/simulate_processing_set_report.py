@@ -36,6 +36,10 @@ MAX_COMPONENT_ROWS = 50
 # this many pixels along its longer side: at most this many get a circle.
 SMALL_IMAGE = 100
 MAX_CIRCLES = 50
+# The region with the sources has a figure of its own if it is a smaller part of the image
+# than this. A pixel belongs to it from this part of the brightest pixel on.
+MAX_PART_OF_REGION = 0.25
+_FAINTEST_PIXEL = 1e-6
 
 _ARCSEC = 180.0 / np.pi * 3600.0
 
@@ -94,8 +98,9 @@ def simulate_processing_set_report(
       the beam is broader than the data's);
     - a table of the sky components (Stokes I flux at the centre channel,
       position and offset from the phase centre), the image of their sum at
-      the centre channel and their total flux per channel, per Stokes plane
-      (no imaging), all at the ``time_index`` of ``sky_image_params``.
+      the centre channel, with one of the region that holds them if this is a
+      small part of the image, and their total flux per channel, per Stokes
+      plane (no imaging), all at the ``time_index`` of ``sky_image_params``.
 
     It ends with the time the report took.
 
@@ -887,13 +892,7 @@ def _add_sky_components(
     from astropy.time import Time
     from xradio.image import make_empty_sky_image
 
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_spectra,
-        plot_stokes_images,
-    )
-    from astroviper.processing_functions.coordinates.coordinate_transforms import (
-        sin_project,
-    )
+    from astroviper.distributed_applications.reports.report_plots import plot_spectra
     from astroviper.processing_functions.simulation.sky_components import (
         component_flux,
         normalize_sky_components,
@@ -959,30 +958,14 @@ def _add_sky_components(
         )
     except Exception as error:  # the figures below are still drawn
         document.note(f"The table of the sky components could not be made: {error!r}")
-    points = [
-        sin_project(image_centre, component["ra_dec"][0])
-        for component in components
-        if component["kind"] == "point"
-    ]
-    explanation = "A point source fills one pixel." if points else None
-    if max(sky.sizes["l"], sky.sizes["m"]) < SMALL_IMAGE or len(points) > MAX_CIRCLES:
-        points = []
-    if points:
-        explanation = "Circles: point sources, each of which fills one pixel."
-    document.figure(
-        plot_stokes_images(
-            sky,
-            "The sky that was simulated",
-            f"Sum of the sky components without the primary beam, "
-            f"{frequency[centre] / 1e9:.6g} GHz{at_time}",
-            explanation,
-            quantity="Flux",
-            unit="Jy/pixel",
-            stretch="asinh",
-            circles=points,
-        ),
-        "sky_components",
-        caption=f"Shown is {source}.",
+    _add_images_of_the_components(
+        document,
+        sky,
+        components,
+        image_centre,
+        f"Sum of the sky components without the primary beam, "
+        f"{frequency[centre] / 1e9:.6g} GHz{at_time}",
+        f"Shown is {source}.",
     )
     total = total_stokes_flux(components, basis, stokes, len(frequency))
     if "I" in sky["polarization"].values:
@@ -1017,6 +1000,62 @@ def _add_sky_components(
         ),
         "flux_of_the_sky_components",
     )
+
+
+def _add_images_of_the_components(
+    document, sky, components, image_centre, subtitle, caption
+):
+    """The image of the components, and the region that holds them if it is small beside
+    the image."""
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_stokes_images,
+    )
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        region_of_emission,
+    )
+
+    points = [
+        sin_project(image_centre, component["ra_dec"][0])
+        for component in components
+        if component["kind"] == "point"
+    ]
+    title = "The sky that was simulated"
+    pictures = [("sky_components", title, sky)]
+    region = region_of_emission(
+        sky.transpose("polarization", "l", "m").values,
+        beam_width=1.0,
+        level=_FAINTEST_PIXEL,
+        whole_above=MAX_PART_OF_REGION,
+    )
+    part = sky.isel(l=region[0], m=region[1])
+    if part.size < sky.size:
+        name = "sky_components_region"
+        pictures.append((name, f"{title}: the region with the sources", part))
+    for name, title, planes in pictures:
+        is_small = max(planes.sizes["l"], planes.sizes["m"]) < SMALL_IMAGE
+        circles = [] if is_small or len(points) > MAX_CIRCLES else points
+        explanation = None
+        if points:
+            explanation = "A point source fills one pixel."
+        if circles:
+            explanation = "Circles: point sources, each of which fills one pixel."
+        document.figure(
+            plot_stokes_images(
+                planes,
+                title,
+                subtitle,
+                explanation,
+                quantity="Flux",
+                unit="Jy/pixel",
+                stretch="asinh",
+                circles=circles,
+            ),
+            name,
+            caption=caption,
+        )
 
 
 def _add_component_table(
