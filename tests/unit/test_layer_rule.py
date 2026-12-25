@@ -67,6 +67,10 @@ DIRECT_STAGE_IMPORTS = {
         "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
     ): "the report's convolution of its figures with the clean beam",
+    (
+        "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north",
+    ): "the axes to which Q and U refer in this convolution",
 }
 
 #: The functions of the stage packages that the public API exports, meant for

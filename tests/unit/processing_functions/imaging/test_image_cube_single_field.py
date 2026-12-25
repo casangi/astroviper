@@ -10,9 +10,18 @@ import pytest
 import toolviper.utils.logger as logger
 import xarray as xr
 
+from astroviper.processing_functions.imaging.imaging_conclude import (
+    polarization_to_north,
+)
+from astroviper.processing_functions.imaging.normalization import weight_matrix
+from astroviper.processing_functions.imaging.residual_update import predict_sky_model
 from tests.unit.processing_functions.imaging import exact_small_field as field
 
 CENTERS = {"circular": field.CENTER, "linear": (1.0, 1.4)}  # near the pole
+
+
+def _below_the_pole(arcmin):
+    return (1.0, np.pi / 2 - arcmin * field.ARCMIN)
 
 
 @cache
@@ -82,6 +91,93 @@ def test_the_first_residual_image_has_the_flux_of_a_source(basis, center):
     np.testing.assert_allclose(flux, stokes, rtol=0, atol=3e-3)
 
 
+@pytest.mark.parametrize("basis", CENTERS)
+def test_the_pole_inside_of_the_image(basis):
+    """Polarized sources are on both sides of it, and north turns by more than 100 degrees
+    from one to the other. In the image a source has one angle in all of its sidelobes, so
+    the cycles need Q and U relative to the axes of the image.
+
+    A model update stops at half of the peak here. Down to a third of it, as in the other
+    tests, some fields with R and L near the pole get false components between the pixels
+    of a source, which the data do not see."""
+    center = _below_the_pole(1.6)
+    img_xds, _, _ = field.image(
+        [field.observe(basis, center=center)],
+        basis,
+        center,
+        gridder="direct_fourier_transform",
+        cycle_controls={
+            "max_cycles": 30,
+            "min_psf_fraction": 0.5,
+            "max_psf_fraction": 0.5,
+        },
+    )
+    error = _largest(field.errors(img_xds))
+    assert max(error.values()) < 1e-6, error
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_images_without_a_cycle_are_relative_to_north_too(restore):
+    """A source alone in the data has its flux density times the primary beam at its pixel,
+    to the precision of the weight matrix."""
+    center = _below_the_pole(3.1)
+    pixel, flux = (31, 15), (1.0, 0.4, -0.3, 0.1)
+    img_xds, timing_df, _ = field.image(
+        [field.observe(center=center, sources=((pixel, flux),))],
+        center=center,
+        gridder="direct_fourier_transform",
+        cycle_controls={"max_cycles": 0},
+        restore=restore,
+    )
+    at_source = img_xds.isel(time=0, frequency=0, l=pixel[0], m=pixel[1])
+    np.testing.assert_allclose(
+        at_source.SKY_RESIDUAL / at_source.PRIMARY_BEAM, flux, atol=3e-3
+    )
+    assert not img_xds.SKY_MODEL.any()
+    assert timing_df["T_polarization_to_north"].item() > 0.0
+    assert ("SKY_RESTORED" in img_xds) == restore
+    if restore:
+        np.testing.assert_allclose(
+            img_xds.SKY_RESTORED, img_xds.SKY_RESIDUAL, atol=1e-7
+        )
+
+
+def test_cycles_relative_to_north_lead_to_the_same_images_far_from_the_pole(
+    monkeypatch,
+):
+    """There north turns so little from a source to its sidelobes that the cycles repair
+    the difference. The restored image is compared at the sources: beside them the clean
+    beam holds the angle from the axis m, or that from north."""
+    data, options = [_observation("circular")], {"gridder": "direct_fourier_transform"}
+    images = [field.image(data, **options)[0]]
+
+    apply_flat_noise_matrix = weight_matrix.apply_flat_noise_matrix
+    image_point_sources = predict_sky_model.image_point_sources
+    turn_to_north = polarization_to_north.turn_polarization_to_north
+
+    def apply_and_turn(img_xds, *args, **kwargs):
+        apply_flat_noise_matrix(img_xds, *args, **kwargs)
+        turn_to_north(img_xds, ["residual"])
+
+    def sources_relative_to_north(*args, **kwargs):
+        return image_point_sources(*args, **{**kwargs, "polarization_frame": "north"})
+
+    monkeypatch.setattr(weight_matrix, "apply_flat_noise_matrix", apply_and_turn)
+    monkeypatch.setattr(
+        predict_sky_model, "image_point_sources", sources_relative_to_north
+    )
+    monkeypatch.setattr(
+        polarization_to_north, "turn_polarization_to_north", lambda *_, **__: None
+    )
+    images.append(field.image(data, **options)[0])
+    for name in ("SKY_RESIDUAL", "SKY_MODEL", "SKY_RESTORED"):
+        difference = np.abs(images[0][name] - images[1][name]).values[0, 0]
+        assert difference.max() > 0.0
+        if name == "SKY_RESTORED":
+            difference = np.array([difference[:, *pixel] for pixel, _ in field.SOURCES])
+        assert difference.max() < 1e-6, name
+
+
 def test_without_the_beams_of_the_antennas_there_are_false_sources():
     """The residual gets small here, too, because the image has more pixels than the data
     have numbers. Only the true sky shows the errors."""
@@ -149,9 +245,14 @@ def test_the_order_of_the_correlations_without_beam_models():
 
 @pytest.mark.parametrize("basis, stokes", [("circular", "IV"), ("linear", "IQ")])
 def test_two_correlations(basis, stokes):
-    """They do not tell the other two Stokes parameters, which are 0 here."""
-    keep = np.isin(list("IQUV"), list(stokes))
-    sources = [(pixel, tuple(np.array(flux) * keep)) for pixel, flux in field.SOURCES]
+    """They do not tell the other two Stokes parameters. These are 0 here, U relative to the
+    axis m of the image: relative to north it has a small value."""
+    axis_m = field.angle_of_axis_m(field.CENTER)
+    sources = []
+    for pixel, (i, q, _, v) in field.SOURCES:
+        linear = q * ("Q" in stokes) * np.exp(2j * axis_m[pixel])
+        flux = (i, linear.real, linear.imag, v * ("V" in stokes))
+        sources.append((pixel, flux))
     img_xds, _, _ = field.image(
         [field.observe(basis, order=(0, 3), sources=sources)],
         basis,

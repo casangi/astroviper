@@ -449,7 +449,8 @@ def check_wide_field_data(
             for name in ("pointing", "parallactic_angle_site")
         },
         "pointing_offset": float(f"{pointing_offset:.3g}"),
-        "polarization_frame": "north at the pixel",
+        "polarization_frame": "north at the pixel; in the imaging cycles the axis m of "
+        "the image",
         "parallactic_angle_correction": "assumed: each antenna at its phase centre",
         "primary_beam": (
             "smallest noise of Stokes I, corrected for the beams, over its noise at the "

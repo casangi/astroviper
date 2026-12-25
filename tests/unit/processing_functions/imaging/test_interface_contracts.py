@@ -541,6 +541,7 @@ RESIDUAL_GRID = f"{IMAGING}.residual_update.make_residual_visibility_grid"
 RESIDUAL_UPDATE = f"{IMAGING}.residual_update.residual_update"
 MODEL_UPDATE = f"{IMAGING}.model_update.model_update"
 RESTORE = f"{IMAGING}.imaging_conclude.restore"
+POLARIZATION_TO_NORTH = f"{IMAGING}.imaging_conclude.polarization_to_north"
 UTILS = f"{IMAGING}.utils"
 CONTINUUM_BASE = f"{IMAGING}.imager_continuum_base"
 TAYLOR_PLANES = f"{IMAGING}.utils.taylor_planes"
@@ -768,14 +769,31 @@ def _cube_residual_update_with_beam_models(stages):
     return _cube_residual_update(stages, beam_models=True)
 
 
-def _cube_imaging_conclude(stages):
-    restore_df = pd.DataFrame()
+def _cube_imaging_conclude(stages, beam_models=False):
+    restore_df = pd.DataFrame({"T_restore": [0.5]})
     stages.replace(RESTORE, "restore_image", restore_df)
+    residual = _taylor_plane()
+    if beam_models:
+        residual.attrs["sky_convention"] = "flat_noise"
+        stages.replace(POLARIZATION_TO_NORTH, "turn_polarization_to_north", None)
     overrides = {
+        "img_xds": xr.Dataset(
+            {"SKY_RESIDUAL": residual},
+            attrs={"data_groups": {"residual": {"sky": "SKY_RESIDUAL"}}},
+        ),
         "cycle_control_params": {"primary_beam_limit": 0.3},
         "image_data_variables_keep": ["sky_model"],
     }
-    return Case(_is(restore_df), overrides, {})
+
+    def check(timing_df):
+        assert list(timing_df) == ["T_restore", "T_polarization_to_north"]
+        assert timing_df.T_restore.tolist() == [0.5]
+
+    return Case(check if beam_models else _is(restore_df), overrides, {})
+
+
+def _cube_imaging_conclude_with_beam_models(stages):
+    return _cube_imaging_conclude(stages, beam_models=True)
 
 
 def _continuum_setup(stages):
@@ -1181,7 +1199,13 @@ BRANCHES = [
         "residual_update",
         _cube_residual_update_with_beam_models,
         id="cube_single_field-residual_update-beam_models",
-    )
+    ),
+    pytest.param(
+        "cube_single_field",
+        "imaging_conclude",
+        _cube_imaging_conclude_with_beam_models,
+        id="cube_single_field-imaging_conclude-beam_models",
+    ),
 ]
 
 

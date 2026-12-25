@@ -125,6 +125,11 @@ and parallactic angle.
 - The residual, the model and the apparent restored image are the sky times
   `PRIMARY_BEAM`, with flat noise. The attribute `sky_convention` of an image of
   the sky is `flat_noise`, or `flat_sky` after the primary beam correction.
+- During the cycles Q and U refer to the axis `m` of the image, carried from its
+  centre to the pixel. A source then has one angle in all sidelobes of its image,
+  as a model update subtracts it. `imaging_conclude` restores in this frame, too,
+  and turns all images to north at the pixel once at the end
+  (`polarization_to_north.py`).
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
   (`WIDE_FIELD_CYCLE_CONTROL`).

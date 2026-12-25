@@ -310,6 +310,7 @@ class ImagerCube(Imager):
             and the residual image gets flat noise and is free of the mixture of the
             Stokes parameters
             (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`).
+            Q and U of the residual and of the model refer to the axis ``m`` of the image.
 
         Returns
         -------
@@ -422,7 +423,10 @@ class ImagerCube(Imager):
         """Make the products of the image after the last imaging cycle.
 
         Without a model update, a zero model (and the mask a model update
-        would have made); with ``restore``, the restored image.
+        would have made); with ``restore``, the restored image. With ``beam_models``
+        Q and U of all images of the sky, which refer to the axis ``m`` of the image
+        during the cycles, are turned to north at each pixel
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_polarization_to_north`).
 
         Parameters
         ----------
@@ -443,5 +447,6 @@ class ImagerCube(Imager):
         Returns
         -------
         timing_df : pandas.DataFrame or None
-            One-row timing frame of the restore; ``None`` without it.
+            One-row timing frame of the restore and of the turn to north; ``None``
+            without both.
         """

@@ -424,7 +424,7 @@ class ImagerCubeSingleField(ImagerCube):
         *,
         input_checked: bool = False,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_conclude`: the zero model and the restore."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_conclude`: the zero model, the restore and the turn of Q and U to north."""
         if not model_exists:
             # No model update ran. Make what one without components would have
             # left, so that every channel of a node task holds the same
@@ -491,4 +491,23 @@ class ImagerCubeSingleField(ImagerCube):
                 ),
                 fft_backend=fft_backend,
             )
-        return restore_return_df
+        residual_name = img_xds.attrs["data_groups"]["residual"]["sky"]
+        if "sky_convention" not in img_xds[residual_name].attrs:
+            return restore_return_df
+
+        # With beam models Q and U refer to the axes of the image up to here, also in the
+        # convolution with the clean beam.
+        import time
+
+        import pandas as pd
+
+        from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
+            turn_polarization_to_north,
+        )
+
+        start = time.time()
+        turn_polarization_to_north(
+            img_xds, processing_function_threads=processing_function_threads
+        )
+        north_df = pd.DataFrame({"T_polarization_to_north": [time.time() - start]})
+        return pd.concat([restore_return_df, north_df], axis=1)

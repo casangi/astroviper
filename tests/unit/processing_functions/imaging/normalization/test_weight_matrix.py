@@ -377,7 +377,7 @@ def test_a_source_gets_its_flux_times_the_primary_beam(
         flux = _axis_to_north([1.0, declination], direction) @ stokes
         img_xds = _image_a_source(observation, empty, direction, flux)
         img_xds["SKY_RESIDUAL"] = img_xds.SKY_RESIDUAL.astype(np.float32)
-        expected = primary_beam[i, j] * flux[planes]
+        expected = primary_beam[i, j] * np.array(stokes)[planes]
         before = img_xds.SKY_RESIDUAL.values[0, 0, :, i, j].copy()
         apply_flat_noise_matrix(img_xds, normalization, processing_function_threads=2)
         after = img_xds.SKY_RESIDUAL.values[0, 0, :, i, j]
@@ -445,10 +445,11 @@ def test_one_round_beam_over_the_whole_sky():
         power[i, j] = abs(beam[0, 0]) ** 2
     np.testing.assert_allclose(primary_beam[0], power, atol=1e-4)
 
-    stokes = np.array([1.0, 0.4, -0.3, 0.2])
+    stokes = np.array([1.0, 0.4, -0.3, 0.2])  # relative to the axis m
     for i, j in [(9, 6), (4, 2)]:
         direction = _direction(CENTER, empty.l.values[i], empty.m.values[j])
-        img_xds = _image_a_source(observation, empty, direction, stokes)
+        flux = _axis_to_north(CENTER, direction) @ stokes
+        img_xds = _image_a_source(observation, empty, direction, flux)
         apply_flat_noise_matrix(img_xds, normalization)
         value = img_xds.SKY_RESIDUAL.values[0, :, :, i, j]
         np.testing.assert_allclose(value[0], power[i, j] * stokes, atol=1e-5)

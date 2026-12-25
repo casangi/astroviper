@@ -227,7 +227,7 @@ def imaging_dict_to_dataframe(imaging_dict):
         :func:`ends_with_stop_test`), ``iter_total`` (total
         CLEAN iterations over all cycles -- 0 means the plane was never
         deconvolved), ``peakres_start`` / ``peakres_final`` (for that record
-        the absolute peak of the written residual inside the clean mask, 0
+        the absolute peak of the last residual inside the clean mask, 0
         for an empty mask; the entries of the model updates hold the signed
         value at the absolute peak, not a number for an empty mask) and
         ``model_flux_final``. The fields only a model update reports

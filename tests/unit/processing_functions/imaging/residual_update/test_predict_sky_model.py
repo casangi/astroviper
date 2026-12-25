@@ -44,8 +44,11 @@ def observation():
     primary_beam = np.linspace(0.2, 1.0, 48 * 64).reshape(1, 1, 1, 48, 64)
     img_xds["PRIMARY_BEAM"] = (DIMS, np.repeat(primary_beam, 4, axis=2))
     sky = np.zeros((1, 1, 4, *field.IMAGE_SIZE))
-    for (i_l, i_m), flux in field.SOURCES:
-        sky[0, 0, :, i_l, i_m] = flux
+    axis_m = field.angle_of_axis_m(center)
+    for pixel, (i, q, u, v) in field.SOURCES:
+        # The model refers to the axis m of the image, and the sources to north.
+        linear = (q + 1j * u) * np.exp(-2j * axis_m[pixel])
+        sky[(0, 0, slice(None), *pixel)] = i, linear.real, linear.imag, v
     img_xds["SKY_MODEL"] = (DIMS, sky * primary_beam, {"type": "sky"})
     img_xds.attrs["data_groups"]["model"] = {
         "sky": "SKY_MODEL",

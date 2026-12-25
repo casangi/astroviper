@@ -25,16 +25,19 @@ source has the value ``P S``. ``F I_W / P`` is the **flat sky** image, with the 
 below, which is a little larger than the image: if the best place is outside of the image,
 ``P`` is below 1 everywhere in it.
 
-With two correlations the matrices are 2 x 2: Stokes I and V, or I and Q. XX and YY do not
-tell U: a source has the values ``P S`` then only if its U is 0 and it is near the centre
-of the image (:func:`apply_flat_noise_matrix`).
+With two correlations the matrices are 2 x 2: Stokes I and V, or I and Q. A source has the
+values ``P S`` then only if the other two Stokes parameters, which the data do not tell, are
+0 or do not leak into these.
 
 :func:`make_weight_sums` makes the sums at the nodes of a raster and
 :func:`make_normalization` makes ``F`` and ``P`` from them, on a finer raster. Between the
-nodes are cubic splines. Q and U refer here to the axis ``m`` of the image, carried from
-the tangent point to the direction, as in ``I_W``: so the matrices are smooth, also near a
-pole of the sky. :func:`apply_flat_noise_matrix` turns Q and U to north at the pixel as its
-last step.
+nodes are cubic splines.
+
+Q and U refer here, as in ``I_W`` and ``F I_W``, to the axis ``m`` of the image, carried from
+the tangent point to the direction. So the matrices are smooth, also near a pole of the sky,
+and a source has the same Q and U in all sidelobes of its image, as the cycles subtract it.
+:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_polarization_to_north`
+turns the images to north at the pixel after the cycles.
 """
 
 from __future__ import annotations
@@ -493,10 +496,7 @@ def apply_flat_noise_matrix(
     img_xds : xarray.Dataset
         Image in Stokes parameters with the frequencies of ``normalization_xds``, inside
         its raster. Changed in place: the values of the role ``sky`` of the data group
-        become ``F I_W`` of the module docstring, in their dtype, with Q and U relative to
-        north at the pixel. An image of I and Q does not have the U that this turn needs:
-        for a source without U its Q is ``P Q cos(2 turn)**2``, 1 % too small half a
-        degree from the centre at the declination of 80 degrees.
+        become ``F I_W`` of the module docstring, in their dtype.
     normalization_xds : xarray.Dataset
         From :func:`make_normalization`.
     image_data_group_name : str, optional
@@ -508,8 +508,8 @@ def apply_flat_noise_matrix(
     Raises
     ------
     ValueError
-        If the image has other Stokes parameters or frequencies, is larger than the
-        raster, or has no reference direction.
+        If the image has other Stokes parameters or frequencies, or is larger than the
+        raster.
     """
     stokes = normalization_xds.stokes.values.tolist()
     if img_xds.polarization.values.tolist() != stokes:
@@ -519,18 +519,13 @@ def apply_flat_noise_matrix(
         )
     sky = img_xds[img_xds.attrs["data_groups"][image_data_group_name]["sky"]]
     image = sky.transpose("time", "frequency", "polarization", "l", "m").values
-    reference_direction = _reference_direction(img_xds)
     l_splines, along_m = _splines_at_pixels(
         normalization_xds, "FLAT_NOISE_MATRIX", img_xds, image.dtype
     )
-    l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
 
     # No dense matrix product here: OpenBLAS built with OpenMP returns wrong products when
     # threads of one process call it at once.
     def change(rows):
-        if "Q" in stokes:
-            turn = 2.0 * turn_of_north(l[rows], m, reference_direction)
-            cosine, sine = (f(turn).astype(image.dtype) for f in (np.cos, np.sin))
         splines = l_splines[rows]
         for time, frequency in np.ndindex(image.shape[:2]):
             block = image[time, frequency, :, rows]
@@ -541,16 +536,10 @@ def apply_flat_noise_matrix(
                 )
                 for row_of_matrix in along_m[time, frequency]
             ]
-            if "U" in stokes:
-                block[1], block[2] = (
-                    block[1] * cosine - block[2] * sine,
-                    block[1] * sine + block[2] * cosine,
-                )
-            elif "Q" in stokes:
-                block[1] *= cosine
 
-    n_rows = max(1, _BLOCK_PIXELS // len(m))
-    blocks = [slice(row, row + n_rows) for row in range(0, len(l), n_rows)]
+    n_l, n_m = image.shape[-2:]
+    n_rows = max(1, _BLOCK_PIXELS // n_m)
+    blocks = [slice(row, row + n_rows) for row in range(0, n_l, n_rows)]
     with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
         # The list raises the error of a block here.
         list(pool.map(change, blocks))

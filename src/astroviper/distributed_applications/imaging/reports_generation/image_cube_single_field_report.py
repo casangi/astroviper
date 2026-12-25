@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 
 import numpy as np
@@ -296,6 +297,7 @@ def image_cube_single_field_report(
                 fft_backend,
                 processing_function_threads,
                 planes_without_fit,
+                return_dict.get("measurement_equation") is not None,
             )
         _guarded(
             document,
@@ -1090,6 +1092,7 @@ def _add_known_sky(
     fft_backend,
     processing_function_threads,
     planes_without_fit=None,
+    with_beam_models=False,
 ):
     """The run's images against the known sky, the largest over the channels
     per Stokes plane of both: the known sky through the primary beam (as given
@@ -1099,17 +1102,25 @@ def _add_known_sky(
     known sky through the primary beam) * beam / peak`` with ``peak`` the
     largest ``|known sky through the primary beam * beam|`` of the channel.
     Channels without a restoring beam are left out. The convolutions run on
-    ``fft_backend`` with ``processing_function_threads`` threads."""
+    ``fft_backend`` with ``processing_function_threads`` threads. A run
+    ``with_beam_models`` convolves Q and U relative to the axis ``m`` of the
+    image, so the known sky and the model are convolved in the same way."""
     import pandas as pd
     import xarray as xr
 
     from astroviper.distributed_applications.reports.report_plots import (
         plot_stokes_images,
     )
+    from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
+        turn_linear_polarization,
+    )
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         clean_beam_grid,
         clean_beam_kernel_ft,
         convolve_with_clean_beam,
+    )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
     )
 
     missing = [key for key in ("sky_model", "sky_residual") if key not in available]
@@ -1120,9 +1131,8 @@ def _add_known_sky(
         return
     known = xr.open_zarr(known_sky_image)["SKY"]
     model = _open_variable(image_store, output_image_format, "sky_model")["SKY_MODEL"]
-    residual = _open_variable(image_store, output_image_format, "sky_residual")[
-        "SKY_RESIDUAL"
-    ]
+    residual_xds = _open_variable(image_store, output_image_format, "sky_residual")
+    residual = residual_xds["SKY_RESIDUAL"]
     restored = (
         _open_variable(image_store, output_image_format, "sky_restored")["SKY_RESTORED"]
         if "sky_restored" in available
@@ -1160,6 +1170,16 @@ def _add_known_sky(
     f_max = np.zeros(shape, dtype)
     restored_peak = np.full(len(labels), -np.inf)
     without_beam = []
+    turn_q_and_u = None
+    if with_beam_models and {"Q", "U"} <= set(labels):
+        turn_q_and_u = functools.partial(
+            turn_linear_polarization,
+            stokes=labels,
+            l=residual["l"].values,
+            m=residual["m"].values,
+            reference_direction=image_reference_direction(residual_xds)[0],
+            processing_function_threads=processing_function_threads,
+        )
     for channel, frequency in enumerate(frequencies):
         beam = _beam_of_channel(
             image_store, output_image_format, available, channel, planes_without_fit
@@ -1184,28 +1204,33 @@ def _add_known_sky(
             through = primary_beam.isel(
                 time=0, frequency=channel, polarization=0
             ).values.astype(dtype)
-        known_beam, model_error = [], []
+        known_beam = (
+            known.isel(time=0, frequency=known_channel)
+            .sel(polarization=labels)
+            .values.astype(dtype)
+            * through
+        )
+        model_beam = (
+            model.isel(time=0, frequency=channel)
+            .sel(polarization=labels)
+            .values.astype(dtype)
+        )
+        for sky in (known_beam, model_beam):
+            if turn_q_and_u is not None:
+                turn_q_and_u([sky], to_north=False)
+            for index, plane in enumerate(sky):
+                sky[index] = convolve_with_clean_beam(
+                    plane, kernel_ft, processing_function_threads, fft_backend
+                )
+            if turn_q_and_u is not None:
+                turn_q_and_u([sky])
         for index, label in enumerate(labels):
-            sky = (
-                known.isel(time=0, frequency=known_channel)
-                .sel(polarization=label)
-                .values.astype(dtype)
-                * through
-            )
             plane = {
                 "time": 0,
                 "frequency": channel,
                 "polarization": image_labels.index(label),
             }
-            known_conv = convolve_with_clean_beam(
-                sky, kernel_ft, processing_function_threads, fft_backend
-            )
-            model_conv = convolve_with_clean_beam(
-                model.isel(plane).values.astype(dtype),
-                kernel_ft,
-                processing_function_threads,
-                fft_backend,
-            )
+            known_conv, model_conv = known_beam[index], model_beam[index]
             restored_plane = (
                 restored.isel(plane).values.astype(dtype)
                 if restored is not None
@@ -1220,12 +1245,9 @@ def _add_known_sky(
             restored_peak[index] = max(
                 restored_peak[index], float(restored_plane.max())
             )
-            known_beam.append(known_conv)
-            model_error.append(model_conv - known_conv)
-        peak = max(float(np.abs(conv).max()) for conv in known_beam)
+        peak = float(np.abs(known_beam).max())
         if peak > 0:
-            for index, error in enumerate(model_error):
-                np.maximum(f_max[index], np.abs(error) / peak, out=f_max[index])
+            np.maximum(f_max, np.abs(model_beam - known_beam) / peak, out=f_max)
     if without_beam:
         document.note(
             f"Channels {without_beam} have no restoring beam: the comparison with "

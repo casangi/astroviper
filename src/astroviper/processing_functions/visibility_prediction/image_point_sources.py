@@ -1,7 +1,11 @@
 """The pixels of an image as point sources.
 
-A pixel holds a flux density and is a point source at its centre. Q and U refer to
-north at the pixel.
+A pixel holds a flux density and is a point source at its centre. Q and U refer to north
+at the pixel, or to the axis ``m`` of the image, carried from the tangent point along the
+great circle to the pixel. The two differ by :func:`turn_of_north`, and with this angle
+``t``
+
+    Q + i U relative to north = (Q + i U relative to the axis m) * exp(2 i t)
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ from astroviper.utils.polarization_labels import polarization_basis
 from astroviper.utils.value_checks import require_shape
 
 STOKES = ("I", "Q", "U", "V")
+# What Q and U of the pixels refer to: north at the pixel, or the axis m of the image.
+POLARIZATION_FRAMES = ("north", "image_axes")
 # Memory of the arrays for one block of pixels, here and in the kernel.
 PIXEL_BLOCK_BYTES = 32 << 20
 
@@ -195,13 +201,13 @@ def image_point_sources(
     direction_frame: str = "icrs",
     n_phase_center: int = 1,
     block_bytes: int = PIXEL_BLOCK_BYTES,
+    polarization_frame: str = "north",
 ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
     """The pixels of an image that are not 0 as point sources, block by block.
 
     Parameters
     ----------
     planes : numpy.ndarray, [n_image_channel, n_stokes, n_l, n_m], Jy/pixel
-        Q and U refer to north at each pixel.
     stokes : sequence of str
         Stokes parameters of the planes. One that is not there is zero.
     l, m : numpy.ndarray, [n_l], [n_m]
@@ -225,20 +231,24 @@ def image_point_sources(
         The directions of the pixels from each of them take memory.
     block_bytes : int, optional
         Memory of the arrays for one block, here and in the kernel.
+    polarization_frame : {"north", "image_axes"}, optional
+        What Q and U of ``planes`` refer to: north at each pixel, or the axis ``m`` of the
+        image, carried from the tangent point to the pixel. A pixel with Q only then has a
+        U relative to north, too.
 
     Yields
     ------
     flux : numpy.ndarray, [n_pixel, 1, n_frequency | 1, 4] complex128, Jy
-        In the four correlations. One channel if all channels of the data have the
-        same one of the image.
+        In the four correlations, relative to north at the pixel. One channel if all
+        channels of the data have the same one of the image.
     ra_dec : numpy.ndarray, [1, n_pixel, 2], rad
         Directions of the pixels in ``direction_frame``.
 
     Raises
     ------
     ValueError
-        Before the first block: for a wrong shape, a label or a channel that does not
-        exist, or a selected pixel without a flux density or a direction. Its value is
+        Before the first block: for a wrong shape, a label, a frame or a channel that does
+        not exist, or a selected pixel without a flux density or a direction. Its value is
         not finite, its primary beam is 0 or not finite in a channel where the image is
         not 0, or it is outside of the celestial sphere.
     """
@@ -269,6 +279,11 @@ def image_point_sources(
     ):
         if values is not None:
             require_shape(name, values, axes, **sizes)
+    if polarization_frame not in POLARIZATION_FRAMES:
+        raise ValueError(
+            f"polarization_frame must be one of {POLARIZATION_FRAMES}, got "
+            f"{polarization_frame!r}."
+        )
     if not np.isin(channel, np.arange(len(planes))).all():
         raise ValueError(
             f"image_channel must hold numbers 0 .. {len(planes) - 1} of the channels of "
@@ -280,15 +295,18 @@ def image_point_sources(
     i_l, i_m = _pixels_with_flux(planes, l, m, used, primary_beam, selection)
     basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
     matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
-    matrix = matrix[:, [STOKES.index(label) for label in stokes]]
+    given = [STOKES.index(label) for label in stokes]
+    if polarization_frame == "north":
+        matrix = matrix[:, given]
     # A pixel takes about 100 bytes for its direction, 100 for each phase centre
     # and 200 for the flux in each channel.
     n_block = max(1, block_bytes // (100 * (1 + n_phase_center + 2 * channel.size)))
     for start in range(0, i_l.size, n_block):
         block_l, block_m = i_l[start : start + n_block], i_m[start : start + n_block]
-        ra_dec = inverse_sin_project(
+        direction = inverse_sin_project(
             reference_direction, np.stack([l[block_l], m[block_m]], axis=-1)
         )
+        ra_dec = direction
         if frame != direction_frame:
             from astropy.coordinates import SkyCoord
 
@@ -306,5 +324,12 @@ def image_point_sources(
                 where=pixels != 0,
                 dtype=np.float64,
             )
+        if polarization_frame == "image_axes":
+            relative_to_axes = pixels
+            pixels = np.zeros((*pixels.shape[:2], len(STOKES)))
+            pixels[..., given] = relative_to_axes
+            turn = meridian_convergence(reference_direction, direction)
+            linear = (pixels[..., 1] + 1j * pixels[..., 2]) * np.exp(2j * turn)
+            pixels[..., 1], pixels[..., 2] = linear.real, linear.imag
         flux = np.einsum("ps,cis->icp", matrix, pixels)
         yield flux[:, None], ra_dec[None]

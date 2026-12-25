@@ -949,6 +949,73 @@ def test_known_sky_of_a_perfect_model(tmp_path, corner):
     assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
 
 
+def test_known_sky_of_a_run_with_beam_models(tmp_path):
+    """The imager convolves Q and U relative to the axis m of the image, and turns them to
+    north at each pixel afterwards. The pole is in the image, near the source."""
+    from xradio.image import make_empty_sky_image
+
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        _add_known_sky,
+    )
+    from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
+        turn_polarization_to_north,
+    )
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_kernel_ft,
+        convolve_with_clean_beam,
+    )
+    from astroviper.utils.io.image_store import write_zarr_image_store
+
+    beam = np.array([3.0 * ARCSEC, 2.0 * ARCSEC, 0.3])
+    dims = ("time", "frequency", "polarization", "l", "m")
+    img_xds = make_empty_sky_image(
+        phase_center=np.array([1.0, np.pi / 2 - 3.5 * ARCSEC]),
+        image_size=[24, 24],
+        cell_size=np.array([-1.0, 1.0]) * ARCSEC,
+        frequency_coords=[1e11],
+        pol_coords=list("IQUV"),
+        time_coords=[60000.0],
+        do_sky_coords=False,
+    )
+    model = np.zeros((1, 1, 4, 24, 24))
+    model[0, 0, :, 13, 14] = 1.0, 0.3, -0.2, 0.1
+    kernel_ft = clean_beam_kernel_ft(beam, 24, 24, ARCSEC, model.dtype, 1)
+    restored = [convolve_with_clean_beam(plane, kernel_ft, 1) for plane in model[0, 0]]
+    img_xds = img_xds.assign(
+        SKY_MODEL=(dims, model),
+        SKY_RESIDUAL=(dims, np.zeros_like(model)),
+        SKY_RESTORED=(dims, np.array(restored)[None, None]),
+        BEAM_FIT_PARAMS_SKY_RESTORED=(
+            ("time", "frequency", "polarization", "beam_params_label"),
+            np.broadcast_to(beam, (1, 1, 4, 3)).copy(),
+        ),
+    )
+    img_xds.attrs["data_groups"] = {
+        "model": {"sky": "SKY_MODEL"},
+        "restored": {"sky": "SKY_RESTORED"},
+    }
+    turn_polarization_to_north(img_xds)
+    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
+    known_xds = img_xds[["SKY_MODEL"]].rename(SKY_MODEL="SKY")
+    known_xds.attrs["data_groups"] = {}
+    known = write_zarr_image_store(known_xds, str(tmp_path / "known.img.zarr"))
+    names = {name.lower() for name in img_xds.data_vars}
+    errors = {}
+    for with_beam_models in (True, False):
+        document = _Document()
+        _add_known_sky(
+            document, store, "zarr", names, known, "scipy", 1, None, with_beam_models
+        )
+        frame = document.calls[3][2]
+        assert frame.index.tolist() == list("IQUV")
+        errors[with_beam_models] = frame[
+            "largest |restored - known sky * beam| (Jy/beam)"
+        ]
+        np.testing.assert_allclose(frame["largest |F|"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(errors[True], 0.0, atol=1e-12)
+    assert errors[False][["Q", "U"]].min() > 0.05
+
+
 def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch):
     """The convolutions with the restoring beam run on the given fft_backend
     with the given processing_function_threads, to the values of a perfect

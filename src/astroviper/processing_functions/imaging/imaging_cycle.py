@@ -678,13 +678,19 @@ def imaging_cycle(
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. The residual, the sky model and the apparent
         restored image are the sky times this beam and have flat noise in Stokes I;
-        the primary beam corrected image is the sky. Q and U refer to north at each
-        pixel. The time of the sum is proportional to the visibilities times the
-        pixels of the sky model that are not zero. ``kernels`` chooses its implementation
-        (``vis``), and ``single_precision_image`` sets the precision of its result. One
-        thread of the reference does about 2e7 visibilities times pixels in a second. A
-        model that holds noise, or the wide components of Asp, fills the image and makes
-        every prediction slow: give a ``threshold`` of some times the noise, or a mask.
+        the primary beam corrected image is the sky. Q and U of the images refer to
+        north at each pixel. During the imaging cycles they refer to the axis ``m`` of
+        the image, which is north at its centre: so do the thresholds, the automatic
+        masks and the record of the cycles in these two planes. An image of I and Q has
+        no U for the turn to north, which makes Q too small far from the centre, most
+        near a pole
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_linear_polarization`).
+        The time of the sum is proportional to the visibilities times the pixels of the
+        sky model that are not zero. ``kernels`` chooses its implementation (``vis``),
+        and ``single_precision_image`` sets the precision of its result. One thread of the
+        reference does about 2e7 visibilities times pixels in a second. A model that holds
+        noise, or the wide components of Asp, fills the image and makes every prediction
+        slow: give a ``threshold`` of some times the noise, or a mask.
         The visibilities must be corrected for the parallactic angle of each antenna
         at the phase centre, which must be one, at the centre of the image. The
         processing functions need them with their geometry, from
@@ -733,12 +739,13 @@ def imaging_cycle(
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
         size, which ``T_prep`` includes. With ``beam_models`` it also holds
         ``T_prep_wide_field_products`` and ``T_flat_noise``, which ``T_prep`` and
-        ``T_residual_update`` include.
+        ``T_residual_update`` include, and ``T_polarization_to_north``, the turn
+        of Q and U after the last cycle.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
-        (``iter_done`` 0, ``peakres`` the peak of the written residual inside
-        the clean mask).  Channel labels are chunk-local (0-based); the node
+        (``iter_done`` 0, ``peakres`` the peak of the last residual inside the
+        clean mask).  Channel labels are chunk-local (0-based); the node
         task remaps them to global channel numbers before the reduce.  Every
         entry holds the statistics of the residual
         (:data:`~astroviper.processing_functions.image_analysis.image_statistics.RESIDUAL_STATISTICS`),
@@ -1058,7 +1065,8 @@ def imaging_cycle(
     setup_products = deconvolve_params = None
 
     # Conclude: the imager makes a zero model when no model update ran, then
-    # restores (the model convolved with the clean beam plus the residual).
+    # restores (the model convolved with the clean beam plus the residual), then
+    # turns Q and U to north when there are beam models.
     # restore_image self-times and returns a one-row timing frame
     # (``T_restore``) folded in like the other steps.
     timing["T_restore"] = 0.0

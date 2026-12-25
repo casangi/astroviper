@@ -8,6 +8,8 @@ to 5 arcmin from the centre only, inside of three of the sources.
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
 import xarray as xr
 import zarr
@@ -404,6 +406,23 @@ def source_ra_dec(center, pixel):
     return np.array([np.arctan2(y, x), np.arcsin(z)])
 
 
+@cache
+def angle_of_axis_m(center):
+    """Position angle (rad, through east) of the axis ``m`` at each pixel of the image.
+
+    The axis is north at the tangent point, carried along the great circle to the pixel.
+    """
+    direction = exact.unit_vector(center)
+    north, _ = exact.north_and_east(direction)
+    angle = np.empty(IMAGE_SIZE)
+    for pixel in np.ndindex(*IMAGE_SIZE):
+        there = exact.unit_vector(source_ra_dec(center, pixel))
+        axis = exact.carried(north, direction, there)
+        north_there, east_there = exact.north_and_east(there)
+        angle[pixel] = np.arctan2(axis @ east_there, axis @ north_there)
+    return angle
+
+
 CYCLE_CONTROLS = {
     "max_iter": 100000,
     "max_cycles": 14,
@@ -496,7 +515,8 @@ def errors(img_xds, sources=SOURCES):
 
     Three arrays with the largest error for each channel and Stokes parameter: of the
     residual, of the flux densities of the model in all pixels, and of the restored image
-    with the primary beam correction.
+    with the primary beam correction. The clean beam keeps the angle of a source from the
+    axis ``m`` of the image, so that from north changes across it.
     """
     planes = img_xds.isel(time=0).transpose("frequency", "polarization", "l", "m", ...)
     stokes = ["IQUV".index(label) for label in planes.polarization.values]
@@ -504,9 +524,15 @@ def errors(img_xds, sources=SOURCES):
     restored = np.zeros(planes.SKY_MODEL.shape)
     beam = planes.BEAM_FIT_PARAMS_SKY_RESTORED.values[..., None, None]
     major, minor, angle = np.moveaxis(beam, 2, 0)
+    axis_m = angle_of_axis_m(
+        tuple(planes.coordinate_system_info["reference_direction"]["data"])
+    )
     for (i_l, i_m), flux in sources:
-        flux = np.array(flux)[stokes, None, None]
-        model[:, :, i_l, i_m] = flux[:, 0, 0]
+        model[:, :, i_l, i_m] = np.array(flux)[stokes]
+        turned = (flux[1] + 1j * flux[2]) * np.exp(2j * (axis_m - axis_m[i_l, i_m]))
+        flux = np.stack(
+            np.broadcast_arrays(flux[0], turned.real, turned.imag, flux[3])
+        )[stokes]
         l = (planes.l.values - planes.l.values[i_l])[:, None]  # noqa: E741
         m = planes.m.values - planes.m.values[i_m]
         along = (l * np.sin(angle) + m * np.cos(angle)) / major

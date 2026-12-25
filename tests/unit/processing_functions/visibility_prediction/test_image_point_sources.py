@@ -129,6 +129,33 @@ def test_planes_that_are_not_there_and_one_or_no_channel():
     assert not list(image_point_sources(**{**ARGUMENTS, "image_channel": []}))
 
 
+@pytest.mark.parametrize("frame", ["icrs", "fk5"])
+@pytest.mark.parametrize("stokes", [STOKES, ["I", "Q"]])
+def test_q_and_u_relative_to_the_axis_m(stokes, frame):
+    """The same sources as from planes that refer to north, which turns by up to 9 degrees
+    here. A Q alone has a U relative to north. The turn is that in the frame of the image."""
+    planes = _image()
+    planes[:, [i for i, label in enumerate(STOKES) if label not in stokes]] = 0.0
+    turn = turn_of_north(L, M, CENTER)
+    assert np.abs(turn).max() > 0.1
+    linear = (planes[:, 3] + 1j * planes[:, 2]) * np.exp(2j * turn)
+    north = planes.copy()
+    north[:, 3], north[:, 2] = linear.real, linear.imag
+    axes = (L, M, CENTER, ["RR", "LL"], [1, 0])
+    ((expected, expected_ra_dec),) = image_point_sources(
+        north, STOKES, *axes, frame=frame
+    )
+    ((flux, ra_dec),) = image_point_sources(
+        planes[:, [STOKES.index(label) for label in stokes]],
+        stokes,
+        *axes,
+        frame=frame,
+        polarization_frame="image_axes",
+    )
+    np.testing.assert_allclose(flux, expected, rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(ra_dec, expected_ra_dec)
+
+
 def test_image_in_the_other_frame():
     """An fk5 image for icrs data: its pixels are converted, 0.02 arcsec here."""
     from astropy.coordinates import SkyCoord
@@ -155,6 +182,7 @@ def test_image_in_the_other_frame():
         ({"reference_direction": CENTER[:1]}, "reference_direction must have shape"),
         ({"image_channel": [[0, 1]]}, "image_channel must have shape"),
         ({"image_channel": [0, -1]}, r"must hold numbers 0 \.\. 1 of the channels"),
+        ({"polarization_frame": "south"}, "polarization_frame must be one of"),
     ],
 )  # fmt: skip
 def test_unusable_images_are_refused(changed, message):

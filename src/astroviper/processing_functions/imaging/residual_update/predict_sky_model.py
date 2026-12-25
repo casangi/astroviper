@@ -68,8 +68,8 @@ def predict_sky_model_visibilities(
     ms_data_group_in_name : str
         Data group of the Measurement Sets that is imaged; its ``uvw`` is used.
     image_data_group_in_name : str, optional
-        Data group whose ``sky`` is the model, in Jy/pixel with Q and U relative to north
-        at the pixel, and whose ``primary_beam`` is ``P``.
+        Data group whose ``sky`` is the model, in Jy/pixel with Q and U relative to the
+        axis ``m`` of the image, and whose ``primary_beam`` is ``P``.
     instrument_polarization_basis : str, optional
         Correlation basis of the visibilities: ``"linear"`` or ``"circular"``.
     processing_function_threads : int, optional
@@ -139,6 +139,7 @@ def predict_sky_model_visibilities(
             frame=frame,
             direction_frame=frame,
             n_phase_center=len(antenna_response["phase_center_ra_dec"]),
+            polarization_frame="image_axes",
         ):
             add_point_source_visibilities(
                 visibility,

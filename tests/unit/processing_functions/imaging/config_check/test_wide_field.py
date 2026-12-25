@@ -333,7 +333,7 @@ def test_the_record_tells_how_the_image_is_made(check):
         "parallactic_angle_site": "antenna",
         "primary_beam_limit": 0.3,
         "polarization_threshold_fraction": 0.5,
-        "polarization_frame": "north at the pixel",
+        "polarization_frame": "north at the pixel; in the imaging cycles the axis m of the image",
         "sky_components": [
             {"kind": "point", "name": "3C 0", "ra_dec": direction.tolist(), "largest_flux": 3.5},
             {"kind": "disk", "name": None, "ra_dec": list(field.CENTER), "largest_flux": 0.5},
