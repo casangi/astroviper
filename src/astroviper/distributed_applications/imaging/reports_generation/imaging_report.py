@@ -13,8 +13,10 @@ import numpy as np
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     MAX_SOURCES,
     SOURCE_TIMES_NOISE,
+    channels_text,
     plane_name,
     sentence,
+    span_text,
 )
 
 # With at most so many channels each of them has its images.
@@ -433,6 +435,7 @@ def imaged_rows(images, run_input):
             "Planes of the image",
             f"{_channels_text(images)}; {_planes_text(images)}",
         ),
+        *_channels_without_data_row(images),
         (
             "Pixels",
             f"{size[0]} \N{MULTIPLICATION SIGN} {size[1]} of "
@@ -442,6 +445,17 @@ def imaged_rows(images, run_input):
         ("Centre", centre),
     ]
     return rows
+
+
+def _channels_without_data_row(images):
+    """The row of the channels in which nothing was imaged, if there are any."""
+    channels = images.channels_without_data
+    if not channels:
+        return []
+    text = channels_text(channels, images.frequency)
+    return [
+        ("Channels without data", f"{len(channels)} of {images.n_channels}: {text}")
+    ]
 
 
 def _fields_text(fields):
@@ -689,7 +703,15 @@ def add_images(document, images, channel, sources, extremes=None):
         channels = list(range(images.n_channels))
     if not _shown_images(images):
         channels = []
+    empty = [shown for shown in channels if shown in images.channels_without_data]
+    if empty:
+        document.note(
+            "Without data, and therefore without a figure: "
+            f"{channels_text(empty, images.frequency)}."
+        )
     for shown in channels:
+        if shown in empty:
+            continue
         guarded(
             document,
             f"The figures of channel {shown}",
@@ -1432,12 +1454,13 @@ def _add_given_beam(document, images, fits, target):
     no_fit = state == "no fit"
     not_contained = state == "not contained"
     if not no_fit.all():
-        ratios = target[:2] / beams[~no_fit, :2]
+        major, minor = (
+            span_text(*(f"{end:.4f}" for end in (ratios.min(), ratios.max())))
+            for ratios in (target[:2] / beams[~no_fit, :2]).T
+        )
         text += (
-            " Its axes are "
-            f"{ratios[:, 0].min():.4f} to {ratios[:, 0].max():.4f} times the major axes "
-            f"and {ratios[:, 1].min():.4f} to {ratios[:, 1].max():.4f} times the minor "
-            "axes of the fitted beams."
+            f" Its axes are {major} times the major axes and {minor} times the minor axes "
+            "of the fitted beams."
         )
     uncorrected = no_fit | not_contained
     if not uncorrected.any():

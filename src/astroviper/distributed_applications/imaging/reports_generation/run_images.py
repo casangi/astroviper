@@ -31,6 +31,8 @@ MAX_SOURCES = 8
 # than so many times the noise, and less than this part of it lies in them.
 _MODEL_TIMES_NOISE = 10.0
 _PART_IN_SOURCES = 0.5
+# Of more ranges of channels than this a text tells only where they start and end.
+_MAX_RANGES = 6
 # The planes that were read last are kept for the next section, up to so many bytes.
 _KEPT_BYTES = 250_000_000
 # The two axes that an image may have, for the names of its figures.
@@ -58,13 +60,43 @@ def channel_text(channel, frequency):
     return f"channel {channel} (of 0 to {len(frequency) - 1}), {place}"
 
 
+def _runs(numbers):
+    """The runs of neighbours among sorted whole numbers."""
+    numbers = np.asarray(numbers)
+    return np.split(numbers, np.flatnonzero(np.diff(numbers) > 1) + 1)
+
+
+def span_text(first, last):
+    """``"3 to 7"``, or ``"3"`` if both are the same."""
+    return f"{first}" if f"{first}" == f"{last}" else f"{first} to {last}"
+
+
 def ranges_text(numbers):
     """``"0 to 40, 77, 160 to 199"`` for sorted whole numbers."""
-    numbers = np.asarray(numbers)
-    runs = np.split(numbers, np.flatnonzero(np.diff(numbers) > 1) + 1)
-    return ", ".join(
-        str(run[0]) if len(run) == 1 else f"{run[0]} to {run[-1]}" for run in runs
-    )
+    return ", ".join(span_text(run[0], run[-1]) for run in _runs(numbers))
+
+
+def channels_text(channels, frequency):
+    """``"channel 7 (3.07 GHz)"`` or ``"channels 0 to 2 (3 to 3.02 GHz), 7 (3.07 GHz)"``.
+
+    Parameters
+    ----------
+    channels : list of int
+        Sorted.
+    frequency : array_like, [n_frequency]
+        Of all channels in Hz.
+    """
+
+    def with_frequency(first, last):
+        places = (f"{frequency[channel] / 1e9:.6g}" for channel in (first, last))
+        return f"{span_text(first, last)} ({span_text(*places)} GHz)"
+
+    runs = _runs(channels)
+    if len(runs) > _MAX_RANGES:
+        ends = with_frequency(channels[0], channels[-1])
+        return f"{len(runs)} ranges of channels from {ends}"
+    name = "channel" if len(channels) == 1 else "channels"
+    return f"{name} {', '.join(with_frequency(run[0], run[-1]) for run in runs)}"
 
 
 def rms(values):
@@ -202,6 +234,15 @@ class RunImages:
             return image_reference_direction(self.images)
         except ValueError:
             return None
+
+    @property
+    def channels_without_data(self):
+        """The channels whose residual has no noise in any plane, as without a valid
+        visibility, or that no task wrote; ``[]`` if the noise is not known."""
+        if self.noise is None or self.axis != "frequency":
+            return []
+        noise = self.noise.isel(time=0).transpose("frequency", "polarization").values
+        return np.flatnonzero(~(noise > 0).any(axis=1)).tolist()
 
     def channel_text(self, channel):
         """The place of a channel in words (:func:`channel_text`), or of a Taylor term."""

@@ -19,6 +19,7 @@ from astroviper.distributed_applications.imaging.reports_generation import (
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     RunImages,
     channel_with_the_most,
+    channels_text,
     find_sources,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_report import (
@@ -122,7 +123,7 @@ def _statistics(xds):
                 "sum": image.sum(("l", "m")),
                 "rms": np.sqrt((image**2).mean(("l", "m"))),
                 "median": image.median(("l", "m")),
-                "mad_sigma": xr.full_like(largest, NOISE),
+                "mad_sigma": xr.where(largest > smallest, NOISE, 0.0),
             }
         ).rename({axis: "frequency"})
     if "sky_residual" in found:
@@ -594,6 +595,31 @@ def test_method_in_words(parameters, expected):
         assert rows[quantity].startswith(text), (quantity, rows[quantity])
     if "residual_components" in str(parameters):
         assert "Coral" not in rows["Deconvolver"]
+
+
+def test_channels_without_data():
+    """The summary names them with their frequencies, and they get no figure."""
+    xds = _dataset(n_channels=4)
+    for name in ("SKY_RESIDUAL", "SKY_RESTORED", "SKY_MODEL"):
+        xds[name][:, 1:3] = 0.0
+    document, notes = _sections(
+        _run(xds.drop_vars("SKY_RESTORED_PRIMARY_BEAM_CORRECTED"))
+    )
+    summary = _summary(document)
+    assert (
+        summary["Channels without data"] == "2 of 4: channels 1 to 2 (3.1 to 3.2 GHz)"
+    )
+    assert "without a figure: channels 1 to 2 (3.1 to 3.2 GHz)." in " ".join(notes)
+    shown = [name for name in _figures(document) if name.startswith("images_channel")]
+    assert shown == ["images_channel_0", "images_channel_3"]
+    frequency = 3e9 + 1e7 * np.arange(40)
+    assert channels_text([7], frequency) == "channel 7 (3.07 GHz)"
+    assert channels_text([0, 1, 2, 7], frequency) == (
+        "channels 0 to 2 (3 to 3.02 GHz), 7 (3.07 GHz)"
+    )
+    assert channels_text(range(1, 40, 2), frequency) == (
+        "20 ranges of channels from 1 to 39 (3.01 to 3.39 GHz)"
+    )
 
 
 def test_channel_with_the_most():

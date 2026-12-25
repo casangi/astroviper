@@ -327,17 +327,20 @@ def test_zarr_restored_beams_are_filled_before_the_report(
     assert np.all(recorded[0][..., :2] > 0)
     with open(result["report"], encoding="utf-8") as file:
         text = html.unescape(file.read())
-    assert "No restoring beam: every plane was restored with the PSF fit" in text
+    assert (
+        "Each channel was restored with the Gaussian that was fitted to its point spread "
+        "function (Stokes I)." in text
+    )
 
 
 def test_fits_rows_are_filled_before_the_report(
     flagged_processing_set, tmp_path, monkeypatch
 ):
     """With a restoring beam: the report starts once the rows of the flagged
-    channel are filled, and names that channel as without a PSF fit in the
-    section of the point spread function (its centre channel) and in that of
-    the restoring beam. make_report makes the same report later from the
-    return dict, which records those planes and the kept variables."""
+    channel are filled, and names that channel as without data in the summary
+    and without a PSF fit in the section of the beams. make_report makes the
+    same report later from the return dict, which records those planes and the
+    kept variables."""
     import html
 
     from astropy.io import fits
@@ -369,8 +372,12 @@ def test_fits_rows_are_filled_before_the_report(
     assert len(recorded) == 1 and np.all(recorded[0] > 0)
     with open(result["report"], encoding="utf-8") as file:
         text = html.unescape(file.read())
-    assert "The beam fit of the centre channel failed" in text
+    assert "1 of 2: channel 1 (3.4 GHz)" in text
     assert text.count("<td>no fit</td>") == 1
+    figures = tmp_path / "target_fits_report_files" / "figures"
+    assert [path.name for path in figures.glob("*_images_channel_*.png")] == [
+        "02_images_channel_0.png"
+    ]
     made = report_without_times(result["report"])
     with dask.config.set(scheduler="synchronous"):
         later = make_report(pickle.loads(pickle.dumps(result)))
