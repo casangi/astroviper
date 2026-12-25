@@ -1,0 +1,280 @@
+"""``image_cube_single_field`` with the beams of the antennas, against the true sky.
+
+The data come from the exact interferometer. The errors are parts of the brightest source.
+"""
+
+from functools import cache
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from tests.unit.processing_functions.imaging import exact_small_field as field
+
+CENTERS = {"circular": field.CENTER, "linear": (1.0, 1.4)}  # near the pole
+
+
+@cache
+def _observation(basis):
+    return field.observe(basis, center=CENTERS[basis])
+
+
+def _largest(errors):
+    return {name: values.max() for name, values in errors.items()}
+
+
+@pytest.mark.parametrize("basis", CENTERS)
+@pytest.mark.parametrize(
+    "gridder, single_precision_image",
+    [
+        ("direct_fourier_transform", False),
+        ("w_projection", True),
+        ("anti_alias", True),
+    ],
+)
+def test_the_model_and_the_images_are_the_true_sky(
+    basis, gridder, single_precision_image
+):
+    img_xds, timing_df, _ = field.image(
+        [_observation(basis)],
+        basis,
+        CENTERS[basis],
+        gridder=gridder,
+        single_precision_image=single_precision_image,
+    )
+    error = _largest(field.errors(img_xds))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+    assert error["restored"] < 2e-6, error
+    assert timing_df.n_cycles.item() <= 14
+    assert {
+        name: img_xds[name].attrs["sky_convention"]
+        for name in img_xds.data_vars
+        if name.startswith("SKY_")
+    } == {
+        "SKY_RESIDUAL": "flat_noise",
+        "SKY_MODEL": "flat_noise",
+        "SKY_RESTORED": "flat_noise",
+        "SKY_RESTORED_PRIMARY_BEAM_CORRECTED": "flat_sky",
+    }
+
+
+@pytest.mark.parametrize(
+    "basis, center", [("circular", CENTERS["linear"]), ("linear", CENTERS["circular"])]
+)
+def test_the_first_residual_image_has_the_flux_of_a_source(basis, center):
+    """The cycles take the errors of the primary beam and of the flat noise matrix out of
+    the model again. In the image of the data themselves they are seen."""
+    pixel, stokes = (43, 40), (1.0, 0.6, -0.5, 0.2)
+    measurement_sets = [
+        field.observe(basis, center=center, sources=[(pixel, stokes)], **options)
+        for options in ({}, {"beam_model_map": (1, 1, 0, 1, 1, 1, 1), "seed": 2})
+    ]
+    img_xds, _, _ = field.image(
+        measurement_sets,
+        basis,
+        center,
+        gridder="direct_fourier_transform",
+        cycle_controls={"max_iter": 0},
+    )
+    at_source = img_xds.isel(time=0, frequency=0, l=pixel[0], m=pixel[1])
+    flux = at_source.SKY_RESIDUAL.values / at_source.PRIMARY_BEAM.values
+    np.testing.assert_allclose(flux, stokes, rtol=0, atol=3e-3)
+
+
+def test_without_the_beams_of_the_antennas_there_are_false_sources():
+    """The residual gets small here, too, because the image has more pixels than the data
+    have numbers. Only the true sky shows the errors."""
+    img_xds, _, _ = field.image(
+        [_observation("circular")],
+        gridder="direct_fourier_transform",
+        beam_models=None,
+        primary_beam_params={
+            "effective_dish_diameter": 25.0,
+            "blockage_diameter": 2.36,
+        },
+    )
+    error = _largest(field.errors(img_xds))
+    assert error["residual"] > 1e-4 and error["model"] > 1e-2, error
+    assert "sky_convention" not in img_xds.SKY_RESIDUAL.attrs
+
+
+def test_measurement_sets_that_differ():
+    """The first set has two channels in each channel of the image. The second one has one,
+    fewer antennas, most of them of the other type, and another order of the correlations."""
+    measurement_sets = [
+        field.observe(frequency=(2.92e9, 2.94e9, 3.06e9, 3.08e9), n_time=6),
+        field.observe(
+            frequency=(2.95e9, 3.05e9),
+            n_time=6,
+            order=(0, 3, 1, 2),
+            beam_model_map=(1, 1, 0, 1, 1, 1, 1),
+            seed=2,
+        ),
+    ]
+    img_xds, _, _ = field.image(
+        measurement_sets,
+        frequency=(2.93e9, 3.07e9),
+        gridder="w_projection",
+        single_precision_image=True,
+    )
+    errors = field.errors(img_xds)
+    assert errors["model"].shape == (2, 4)
+    error = _largest(errors)
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+    assert error["restored"] < 2e-6, error
+
+
+def test_the_order_of_the_correlations_without_beam_models():
+    """It does not change the images."""
+    measurement_sets = [field.observe(n_time=6), field.observe(n_time=6, seed=2)]
+    other_order = measurement_sets[1].copy()
+    other_order.dataset = other_order.dataset.isel(polarization=[2, 0, 3, 1])
+    images = [
+        field.image(
+            [measurement_sets[0], second],
+            gridder="direct_fourier_transform",
+            cycle_controls={"max_cycles": 2},
+            beam_models=None,
+            primary_beam_params={
+                "effective_dish_diameter": 25.0,
+                "blockage_diameter": 2.36,
+            },
+        )[0]
+        for second in (measurement_sets[1], other_order)
+    ]
+    xr.testing.assert_allclose(*images, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("basis, stokes", [("circular", "IV"), ("linear", "IQ")])
+def test_two_correlations(basis, stokes):
+    """They do not tell the other two Stokes parameters, which are 0 here."""
+    keep = np.isin(list("IQUV"), list(stokes))
+    sources = [(pixel, tuple(np.array(flux) * keep)) for pixel, flux in field.SOURCES]
+    img_xds, _, _ = field.image(
+        [field.observe(basis, order=(0, 3), sources=sources)],
+        basis,
+        stokes=stokes,
+        gridder="w_projection",
+    )
+    error = _largest(field.errors(img_xds, sources))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+
+
+def test_the_parameters_of_the_beams_act():
+    """The data come from simpler beams, which the parameters make of the beam models."""
+    models = [field.at_one_frequency_without_leakage(m) for m in field.BEAM_MODELS]
+    img_xds, _, _ = field.image(
+        [field.observe(models=models)],
+        gridder="direct_fourier_transform",
+        beam_params=field.SIMPLER_BEAMS,
+    )
+    error = _largest(field.errors(img_xds))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+
+
+def test_flags_and_a_channel_without_data():
+    """Samples without a use hold wrong visibilities, and all data of the second channel
+    are flagged."""
+    ms_xdt = _observation("circular").copy(deep=True)
+    ms_xdt.dataset = (
+        ms_xdt.dataset.isel(frequency=[0, 0])
+        .assign_coords(frequency=[3.0e9, 3.1e9])
+        .copy(deep=True)
+    )
+    visibility, weight, flag, uvw = (
+        ms_xdt[name].values for name in ("VISIBILITY", "WEIGHT", "FLAG", "UVW")
+    )
+    # In each correlation, 1 % of the samples has a flag and 1 % no weight.
+    chance = np.random.default_rng(3).random(flag.shape)
+    visibility[chance < 0.02] = 1e3
+    flag[chance < 0.01] = True
+    weight[(chance > 0.01) & (chance < 0.02)] = 0.0
+    # Baselines that are missing in one integration.
+    for values in (visibility, weight, uvw):
+        values[2, 3:6] = np.nan
+    flag[:, :, 1] = True
+    img_xds, _, record = field.image(
+        [ms_xdt],
+        frequency=(3.0e9, 3.1e9),
+        gridder="w_projection",
+        single_precision_image=True,
+        # The other method raises an error for a channel without data.
+        psf_fitting_method="astroviper",
+    )
+    error = _largest(field.errors(img_xds.isel(frequency=[0])))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+    empty = img_xds.isel(frequency=1)
+    for name in ("SKY_RESIDUAL", "SKY_MODEL", "PRIMARY_BEAM", "MASK"):
+        assert not empty[name].any(), name
+    assert np.isnan(empty.SKY_RESTORED_PRIMARY_BEAM_CORRECTED).all()
+    for plane, fields in record.items():
+        description = np.ravel(fields["stop_description"])[-1]
+        assert description.startswith(("Reached threshold", "Zero mask")[plane.chan])
+
+
+def test_a_sample_that_is_not_finite_counts_as_flagged():
+    """The images, the weights and the beams are sums over the same samples."""
+    without_flags = _observation("circular").copy(deep=True)
+    without_flags.VISIBILITY.values[1, 4, 0, 2] = complex(0.0, np.nan)
+    without_flags.VISIBILITY.values[2, 9, 0, 0] = np.inf
+    without_flags.UVW.values[3, 7, 2] = np.nan
+    without_flags.WEIGHT.values[4, 5, 0, 1] = np.inf
+    with_flags = without_flags.copy(deep=True)
+    for time, baseline in ((1, 4), (2, 9), (3, 7), (4, 5)):
+        with_flags.FLAG.values[time, baseline] = True
+    first, second = (
+        field.image(
+            [ms_xdt],
+            cycle_controls={"max_cycles": 1},
+            image_data_variables_keep=["sky_residual", "point_spread_function"],
+        )[0]
+        for ms_xdt in (without_flags, with_flags)
+    )
+    assert "PRIMARY_BEAM" in first and np.isfinite(first.SKY_RESIDUAL).all()
+    xr.testing.assert_equal(first, second)
+
+
+def _around_the_sources():
+    mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
+    for (i_l, i_m), _ in field.SOURCES:
+        mask[i_l - 2 : i_l + 3, i_m - 2 : i_m + 3] = True
+    return mask
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {
+            "weighting": {"weighting": "briggs", "robust": 0.5},
+            "cycle_controls": {
+                "exact_psf_subtraction": True,
+                "clean_box": (10, 50, 4, 44),
+                "record_iteration_history": True,
+            },
+        },
+        {"cycle_controls": {"max_cycles": "auto", "threshold": 0.0}},
+        {"weighting": {"weighting": "uniform"}, "clean_mask": _around_the_sources()},
+        {
+            "beam_models": [
+                field.beam_dataset(model, "circular", valid_radius=10 * field.ARCMIN)
+                for model in field.BEAM_MODELS
+            ],
+            "beam_params": {"beyond_valid_radius": "zero"},
+        },
+    ],
+    ids=["exact PSF", "automatic cycles", "mask", "end of the beam"],
+)
+def test_options_lead_to_the_same_sky(options):
+    img_xds, _, _ = field.image(
+        [_observation("circular")], gridder="direct_fourier_transform", **options
+    )
+    error = _largest(field.errors(img_xds))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+    # The mask and the primary beam correction end at the same place.
+    outside = img_xds.PRIMARY_BEAM.values < 0.05
+    assert outside.any() == ("beam_params" in options)
+    np.testing.assert_array_equal(
+        np.isnan(img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED), outside
+    )
+    if "clean_mask" not in options:
+        np.testing.assert_array_equal(img_xds.MASK, ~outside)

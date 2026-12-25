@@ -50,6 +50,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control_heuristics impo
     NOISY_CYCLE_SAFETY,
     POLARIZATION_THRESHOLD_FRACTION,
     THRESHOLD_TOLERANCE,
+    WIDE_FIELD_CYCLE_CONTROL,
     predicted_imaging_cycles,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
@@ -630,6 +631,29 @@ def validate_entropy_params(cycle_control_params):
         int(params["entropy_spatial_bins"]),
         int(params["entropy_flux_bins"]),
     )
+
+
+def complete_cycle_control_params(cycle_control_params, wide_field):
+    """The cycle controls with the defaults that depend on the beam models.
+
+    All layers need the same values, so each calls this function at its entry. The
+    other defaults are those of the functions that read them.
+
+    Parameters
+    ----------
+    cycle_control_params : dict
+    wide_field : bool
+        Whether the imager has ``beam_models``.
+
+    Returns
+    -------
+    dict
+        A new dict. With ``wide_field`` a missing ``primary_beam_limit`` and
+        ``polarization_threshold_fraction`` are those of
+        :data:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics.WIDE_FIELD_CYCLE_CONTROL`.
+    """
+    defaults = WIDE_FIELD_CYCLE_CONTROL if wide_field else {}
+    return {**defaults, **cycle_control_params}
 
 
 def make_cycle_control_state_from_params(cycle_control_params):
@@ -2930,6 +2954,7 @@ def resolve_auto_max_cycles(
     cycle_control_params,
     processing_set_data_group_name="corrected",
     image_data_group_in_name="residual",
+    normalization_xds=None,
 ):
     """Resolve ``max_cycles="auto"`` of ``cycle_control_state`` from the dirty image.
 
@@ -2969,6 +2994,11 @@ def resolve_auto_max_cycles(
         Measurement-set data group of the weights. Default ``"corrected"``.
     image_data_group_in_name : str, optional
         Image data group holding the residual image. Default ``"residual"``.
+    normalization_xds : xarray.Dataset, optional
+        From
+        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`
+        if the images have flat noise: its ``SENSITIVITY`` is their noise, and the
+        weights are not read.
 
     Returns
     -------
@@ -3002,8 +3032,12 @@ def resolve_auto_max_cycles(
         and mask_pixels[index] > 0
         for index in np.ndindex(mask_pixels.shape)
     ):
-        statistics = calculate_weight_statistics_single_field(
-            ps_xdt, img_xds, processing_set_data_group_name
+        statistics = (
+            calculate_weight_statistics_single_field(
+                ps_xdt, img_xds, processing_set_data_group_name
+            )
+            if normalization_xds is None
+            else normalization_xds
         )
         sensitivity = np.broadcast_to(
             statistics["SENSITIVITY"].values, mask_pixels.shape

@@ -42,6 +42,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (  # Sto
     calculate_per_cycle_limits,
     check_convergence,
     check_refreshed_residual_divergence,
+    complete_cycle_control_params,
     ensure_planes,
     get_iterations_done_from_imaging_dict,
     get_masksum_from_imaging_dict,
@@ -3947,6 +3948,21 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
             message = f"{name} must be a finite number in [0, 1]; received {value!r}."
             with self.assertRaisesRegex(ValueError, re.escape(message)):
                 make_cycle_control_state(**{name: value})
+
+
+def test_defaults_with_beam_models():
+    """They fill what the user did not give, in a new dict."""
+    given = {"gain": 0.1, "primary_beam_limit": 0.2}
+    assert complete_cycle_control_params(given, wide_field=False) == given
+    assert complete_cycle_control_params(given, wide_field=True) == {
+        **given,
+        "polarization_threshold_fraction": 0.5,
+    }
+    assert complete_cycle_control_params({}, wide_field=True) == {
+        "primary_beam_limit": 0.05,
+        "polarization_threshold_fraction": 0.5,
+    }
+    assert given == {"gain": 0.1, "primary_beam_limit": 0.2}
 
 
 def test_plot_convergence_history_of_two_cycles():

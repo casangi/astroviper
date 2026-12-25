@@ -265,7 +265,8 @@ def primary_beam_radius(
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
-        symmetric and turn on the sky with the parallactic angle.
+        symmetric and turn on the sky with the parallactic angle. Cube imaging
+        takes them as ``beam_models``.
     n_scan : int, optional
         Samples of the scan.
 
@@ -370,7 +371,8 @@ def field_of_view(frequency_min, level, primary_beam_params, *, input_checked=Fa
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
-        symmetric and turn on the sky with the parallactic angle.
+        symmetric and turn on the sky with the parallactic angle. Cube imaging
+        takes them as ``beam_models``.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.

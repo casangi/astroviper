@@ -653,6 +653,8 @@ def imaging_setup_single_field(
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder="anti_alias",
+    beam_models=None,
+    beam_params=None,
 ):
     """Perform the once-per-chunk imaging setup before the imaging cycle loop.
 
@@ -662,7 +664,9 @@ def imaging_setup_single_field(
     * the imaging weights (calculated on the unmasked visibilities),
     * the UV-sampling grid and its inverse transform, giving the
       ``POINT_SPREAD_FUNCTION`` plus its Gaussian beam fit, and
-    * the primary beam.
+    * the primary beam; with ``beam_models`` that of the weights and the beams, with
+      the other products of
+      :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
 
     The dirty image and the residual visibilities are NOT made here -- they are
     per-cycle work done by
@@ -675,7 +679,8 @@ def imaging_setup_single_field(
     ----------
     ps_xdt : xarray.DataTree
         Visibility data.  Auto-correlations are dropped in place while gridding
-        the UV-sampling function.
+        the UV-sampling function. With ``beam_models`` the weights that are not
+        positive become NaN.
     img_xds : xarray.Dataset
         Image dataset to populate with the PSF and primary beam. Changed in
         place: it gains them, in the Stokes basis.
@@ -708,8 +713,8 @@ def imaging_setup_single_field(
     single_precision_image : bool, optional
         If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
         images) are single precision (``complex64`` / ``float32``) and the model
-        update runs in single precision; the visibilities always stay double
-        precision. If ``False`` the image-domain arrays are double precision.
+        update runs in single precision. If ``False`` they are double precision.
+        The visibilities that a gridder predicts always have double precision.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -811,7 +816,8 @@ def imaging_setup_single_field(
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
-        symmetric and turn on the sky with the parallactic angle.
+        symmetric and turn on the sky with the parallactic angle. Cube imaging
+        takes them as ``beam_models``.
 
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
@@ -880,11 +886,51 @@ def imaging_setup_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
         hold the sum of the imaging weights, those of the other gridders that sum
         times the kernel's stencil sums.
+    beam_models : list of dict or xarray.Dataset, or None, optional
+        Beams of the antennas, as ``simulate_processing_set`` takes them
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
+        dicts, beam polynomial datasets and aperture (Zernike) models, which have a
+        full Jones matrix. ``None`` (default): no beam enters the prediction of the
+        visibilities, and the primary beam is that of ``primary_beam_params``.
+        With beam models every pixel of the sky model is a point source, and its
+        visibilities are the exact sum: through the Jones matrices of the two
+        antennas, each with its own pointing and parallactic angle, with the ``w``
+        term. The gridder makes only the images. So the residual is zero where the
+        sky model is right, also with beams that are different, turn on the sky or
+        mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
+        (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
+        the same in all Stokes planes. The residual, the sky model and the apparent
+        restored image are the sky times this beam and have flat noise in Stokes I;
+        the primary beam corrected image is the sky. Q and U refer to north at each
+        pixel. The time of the sum is proportional to the visibilities times the
+        pixels of the sky model that are not zero. ``kernels`` chooses its implementation
+        (``vis``), and ``single_precision_image`` sets the precision of its result.
+        The visibilities must be corrected for the parallactic angle of each antenna
+        at the phase centre, which must be one, at the centre of the image. The
+        processing functions need them with their geometry, from
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
+        A sample with a weight that is not positive in one correlation counts as
+        flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings
+        and deconvolvers and the other options work as without beam models.
+    beam_params : dict or None, optional
+        Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
+        of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"extrapolate"`` (default), the far field of the
+        fitted aperture field, with sidelobes at the right places, but not measured
+        there, or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        models and beam polynomials always end at their own radius.
 
     Returns
     -------
     return_df : pandas.DataFrame
         One-row timing frame for the setup step.
+    wide_field_products : dict
+        The products of
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`;
+        empty without ``beam_models``.
     """
 
     if not input_checked:
@@ -913,6 +959,9 @@ def imaging_setup_single_field(
     from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
         make_point_spread_function_single_field,
     )
+    from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
+        make_wide_field_products,
+    )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
         complete_primary_beam_params,
         make_primary_beam_single_field,
@@ -936,6 +985,25 @@ def imaging_setup_single_field(
             new_data_group={"description": "test", "date": "2026"},
         )
         logger.debug("img_xds size " + str(img_xds.nbytes / 1e9) + " GB")
+
+    if beam_models is not None:
+        # The images and the weight matrix are sums over the same samples. One without a
+        # positive and finite weight, a finite visibility or a finite uvw counts as
+        # flagged, in all correlations: the gridders look at the visibility, at uvw and at
+        # the imaging weight, which comes from the parallel hands alone, and the weight
+        # matrix looks at the weights.
+        for ms_xdt in ps_xdt.values():
+            data_group = ms_xdt.attrs["data_groups"][ps_data_group_name]
+            visibility, weight, uvw = (
+                ms_xdt[data_group[role]]
+                for role in ("correlated_data", "weight", "uvw")
+            )
+            ms_xdt[data_group["weight"]] = weight.where(
+                (weight > 0)
+                & np.isfinite(weight)
+                & np.isfinite(visibility)
+                & np.isfinite(uvw).all("uvw_label")
+            )
 
     # Imaging weights are computed once, on the unmasked data (the auto-
     # correlations are only dropped while gridding the UV-sampling grid below).
@@ -977,16 +1045,35 @@ def imaging_setup_single_field(
     # Primary beam (azimuthally-symmetric Airy disk or beam polynomial).  It is
     # independent of the PSF and is created before the transform to the Stokes
     # basis.
-    primary_beam_return_df = make_primary_beam_single_field(
-        img_xds,
-        resolve_primary_beam_model(
-            complete_primary_beam_params(primary_beam_params, ps_xdt)
-        ),
-        image_data_group_in_name=image_data_group_out_name,
-        image_data_group_out_name=image_data_group_out_name,
-        float_dtype=float_dtype,
-    )
-    T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
+    T_primary_beam = 0.0
+    wide_field_products = {}
+    if beam_models is None:
+        primary_beam_return_df = make_primary_beam_single_field(
+            img_xds,
+            resolve_primary_beam_model(
+                complete_primary_beam_params(primary_beam_params, ps_xdt)
+            ),
+            image_data_group_in_name=image_data_group_out_name,
+            image_data_group_out_name=image_data_group_out_name,
+            float_dtype=float_dtype,
+        )
+        T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
+    else:
+        # The primary beam follows from the beams of all antennas and the weights:
+        # one Airy disk for all antennas is not looked up.
+        start = time.time()
+        wide_field_products = make_wide_field_products(
+            ps_xdt,
+            img_xds,
+            beam_models,
+            beam_params,
+            ps_data_group_name,
+            image_data_group_name=image_data_group_out_name,
+            processing_function_threads=processing_function_threads,
+            gridder=gridder,
+            kernels=kernels,
+        )
+        T_wide_field_products = time.time() - start
 
     start = time.time()
     transform_polarization_basis(
@@ -1021,8 +1108,10 @@ def imaging_setup_single_field(
             "T_psf_fit": [T_psf_fit],
         }
     )
+    if beam_models is not None:
+        return_df["T_wide_field_products"] = T_wide_field_products
     # Merge the fine-grained PSF timings (T_gcf, T_vis_mask, T_uv_sampling_grid,
     # T_fft_norm) produced by make_point_spread_function_single_field.
     return_df = pd.concat([return_df, point_spread_function_return_df], axis=1)
 
-    return return_df
+    return return_df, wide_field_products

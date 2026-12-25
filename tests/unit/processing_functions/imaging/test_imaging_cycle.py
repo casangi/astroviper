@@ -8,8 +8,10 @@ declares another field layout. An imager of another imaging kind, or a name
 that is not registered, is refused before any imaging.
 """
 
+import numpy as np
 import pytest
 
+from astroviper.processing_functions.imaging import utils
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
 )
@@ -19,6 +21,7 @@ from astroviper.processing_functions.imaging.imager_cube_single_field import (
 )
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.imaging_cycle import imaging_cycle
+from tests.unit.processing_functions.imaging import exact_small_field
 from tests.unit.processing_functions.imaging.test_exact_psf_subtraction import (
     CONTROLS,
     _empty_image,
@@ -89,6 +92,23 @@ def test_the_stages_run_through_the_imager_in_order(monkeypatch):
         + ["residual_update", "residual_imaging_dict", "model_update"] * n_cycles
         + ["residual_update", "residual_imaging_dict", "imaging_conclude"]
     )
+
+
+def test_the_automatic_number_of_cycles_gets_the_noise_of_the_flat_noise_image(
+    monkeypatch,
+):
+    """With beam models the weights alone do not tell the noise of the image."""
+    given = []
+
+    def resolve(*args, normalization_xds, **kwargs):
+        given.append(normalization_xds)
+
+    monkeypatch.setattr(utils, "resolve_auto_max_cycles", resolve)
+    exact_small_field.image(
+        [exact_small_field.observe(n_time=2)], cycle_controls={"max_iter": 0}
+    )
+    (normalization_xds,) = given
+    assert np.isfinite(normalization_xds.SENSITIVITY).all()
 
 
 @pytest.mark.parametrize("imager", ["continuum_test", "cube"])

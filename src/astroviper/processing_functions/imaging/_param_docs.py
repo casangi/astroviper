@@ -93,7 +93,8 @@ _PRIMARY_BEAM_TELESCOPE_DOC = (
     'models: ``airy_disk_model(telescope, func="casa_airy")`` and\n'
     '``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.\n'
     "Aperture (Zernike) models are not supported: they are not azimuthally\n"
-    "symmetric and turn on the sky with the parallactic angle."
+    "symmetric and turn on the sky with the parallactic angle. Cube imaging\n"
+    "takes them as ``beam_models``."
 )
 
 _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC = (
@@ -189,6 +190,50 @@ _UNDECONVOLVED_IMAGE_GRIDDER_DOC = (
     '``"anti_alias"`` (the default), ``"w_projection"`` or\n'
     '``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
     '``image_params["fft_padding"]``.'
+)
+
+_IMAGER_BEAM_MODELS_DOC = (
+    "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
+    "(:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic\n"
+    "dicts, beam polynomial datasets and aperture (Zernike) models, which have a\n"
+    "full Jones matrix. ``None`` (default): no beam enters the prediction of the\n"
+    "visibilities, and the primary beam is that of ``primary_beam_params``.\n"
+    "With beam models every pixel of the sky model is a point source, and its\n"
+    "visibilities are the exact sum: through the Jones matrices of the two\n"
+    "antennas, each with its own pointing and parallactic angle, with the ``w``\n"
+    "term. The gridder makes only the images. So the residual is zero where the\n"
+    "sky model is right, also with beams that are different, turn on the sky or\n"
+    "mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam\n"
+    "(:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),\n"
+    "the same in all Stokes planes. The residual, the sky model and the apparent\n"
+    "restored image are the sky times this beam and have flat noise in Stokes I;\n"
+    "the primary beam corrected image is the sky. Q and U refer to north at each\n"
+    "pixel. The time of the sum is proportional to the visibilities times the\n"
+    "pixels of the sky model that are not zero. ``kernels`` chooses its implementation\n"
+    "(``vis``), and ``single_precision_image`` sets the precision of its result.\n"
+    "The visibilities must be corrected for the parallactic angle of each antenna\n"
+    "at the phase centre, which must be one, at the centre of the image. The\n"
+    "processing functions need them with their geometry, from\n"
+    ":func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.\n"
+    "A sample with a weight that is not positive in one correlation counts as\n"
+    "flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings\n"
+    "and deconvolvers and the other options work as without beam models."
+)
+_IMAGER_BEAM_PARAMS_DOC = (
+    "Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices\n"
+    "of the elements of the 4x4 Mueller matrix of a baseline to apply, the others\n"
+    "being zero (default all 16); ``frequency_interpolation``, how an aperture\n"
+    'model is taken between its frequencies: ``"linear"`` (default) or\n'
+    '``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model\n'
+    'beyond its valid radius: ``"extrapolate"`` (default), the far field of the\n'
+    "fitted aperture field, with sidelobes at the right places, but not measured\n"
+    'there, or ``"zero"``, the default of ``simulate_processing_set``. Analytic\n'
+    "models and beam polynomials always end at their own radius."
+)
+_IMAGERS_WITH_BEAM_MODELS = (
+    "image_cube_single_field",
+    "imaging_cycle",
+    "imaging_setup_single_field",
 )
 
 # The parameters of find_continuum.
@@ -736,6 +781,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "names the fit in the error messages and in the ``description`` and\n"
         "``continuum_mode`` attributes of the result."
     ),
+    **{
+        f"{function}.beam_models": _IMAGER_BEAM_MODELS_DOC
+        for function in _IMAGERS_WITH_BEAM_MODELS
+    },
+    **{
+        f"{function}.beam_params": _IMAGER_BEAM_PARAMS_DOC
+        for function in _IMAGERS_WITH_BEAM_MODELS
+    },
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
@@ -930,14 +983,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  ``psf_fraction * peak_residual`` (below) of the polarization planes of\n"
         "  its time and channel, a finite number in ``[0, 1]``. With ``0`` every\n"
         "  plane has its own level, with ``1`` they all share the highest one. A\n"
-        "  wide field needs a value above 0, for example 0.1: a model update leaves\n"
+        "  wide field needs a value above 0, for example 0.5: a model update leaves\n"
         "  a part of a bright source of Stokes I there, and the polarized response\n"
         "  of the beam puts some of it into Q, U and V, which get false emission if\n"
         "  they are cleaned below this pattern. A plane whose peak is not above the\n"
         "  raised value waits until the brighter plane is cleaned further. If that\n"
         "  plane is finished first, the waiting plane ends above its ``threshold``,\n"
-        "  with the no progress stop code (4). Default 0\n"
-        "  (``POLARIZATION_THRESHOLD_FRACTION`` of\n"
+        "  with the no progress stop code (4). Default 0, with ``beam_models`` 0.5\n"
+        "  (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of\n"
         "  :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).\n"
         "  No CASA equivalent.\n"
         "- ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold\n"
@@ -950,7 +1003,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.\n"
         "  Pixels where the primary beam is below this fraction are excluded\n"
         "  from cleaning. A masking cutoff, distinct from ``threshold``. Cube\n"
-        "  imaging reads this key (default 0). Continuum imaging instead takes\n"
+        "  imaging reads this key (default 0). With ``beam_models`` the default is\n"
+        "  0.05 and 0 is refused, because the sky is not known where no beam\n"
+        "  reaches. Strong sources in the sidelobes of the beam need a lower limit,\n"
+        "  such as 0.005: a source that is not cleaned leaves its sidelobes in the\n"
+        "  whole image. Continuum imaging instead takes\n"
         "  the top-level ``primary_beam_limit`` (default 0.2) and injects it into\n"
         "  cycle control so cleaning and PB correction use one cutoff.\n"
         "- ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the\n"
@@ -961,7 +1018,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  setting how deep one model update cleans (see\n"
         "  ``threshold_per_cycle``). Larger values trigger the next residual\n"
         "  update sooner; smaller values clean deeper before each residual\n"
-        "  update.\n"
+        "  update. With ``beam_models`` take about 2. Every source has its own\n"
+        "  point spread function there, and a model update that cleans below the\n"
+        "  difference adds false components, which can stay in the model although\n"
+        "  the residual becomes small: with 0.5 they had 10 % of the brightest\n"
+        "  source in a test without noise.\n"
         "- ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of\n"
         "  deconvolution iterations a plane may run in one cycle's model update\n"
         "  before the next residual update is triggered. ``max_iter_per_cycle =\n"
@@ -1137,8 +1198,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "single_precision_image": (
         "If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model\n"
         "images) are single precision (``complex64`` / ``float32``) and the model\n"
-        "update runs in single precision; the visibilities always stay double\n"
-        "precision. If ``False`` the image-domain arrays are double precision."
+        "update runs in single precision. If ``False`` they are double precision.\n"
+        "The visibilities that a gridder predicts always have double precision."
     ),
     "weight_memory_mode": (
         "Storage policy for calculated continuum imaging weights.\n"

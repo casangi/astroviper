@@ -105,8 +105,8 @@ def point_spread_function_cube_single_field(
     single_precision_image : bool, optional
         If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
         images) are single precision (``complex64`` / ``float32``) and the model
-        update runs in single precision; the visibilities always stay double
-        precision. If ``False`` the image-domain arrays are double precision.
+        update runs in single precision. If ``False`` they are double precision.
+        The visibilities that a gridder predicts always have double precision.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -200,7 +200,8 @@ def point_spread_function_cube_single_field(
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
-        symmetric and turn on the sky with the parallactic angle.
+        symmetric and turn on the sky with the parallactic angle. Cube imaging
+        takes them as ``beam_models``.
     load_correlated_data : bool, optional
         If false, the data group's correlated data are not read. Default
         ``True``.

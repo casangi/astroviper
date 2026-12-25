@@ -40,12 +40,14 @@ class ImagerCube(Imager):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        beam_models=None,
+        beam_params=None,
     ):
         """Make the once-per-chunk products before the imaging cycles.
 
         Parameters
         ----------
-        ps_xdt, img_xds, image_params, imaging_weights_params, processing_set_data_group_name, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_out_name, psf_fitting_method, gridding_kernel_params, primary_beam_params, input_checked, gridder
+        ps_xdt, img_xds, image_params, imaging_weights_params, processing_set_data_group_name, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_out_name, psf_fitting_method, gridding_kernel_params, primary_beam_params, input_checked, gridder, beam_models, beam_params
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
             ``img_xds`` is changed in place: the setup's products are added.
@@ -67,7 +69,9 @@ class ImagerCube(Imager):
             What the cycles take from the setup beside ``img_xds``.
             ``"deconvolve_params"`` holds entries for the deconvolution parameters
             of every model update: ``{"subtraction_psf_cube": ...}`` when that PSF is
-            made, else it is empty.
+            made, else it is empty. With ``beam_models`` also the products of
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`,
+            ``"antenna_responses"`` and ``"normalization_xds"``.
         """
 
     @staticmethod
@@ -91,6 +95,7 @@ class ImagerCube(Imager):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        setup_products=None,
     ):
         """Run one residual update.
 
@@ -152,8 +157,8 @@ class ImagerCube(Imager):
         single_precision_image : bool, optional
             If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
             images) are single precision (``complex64`` / ``float32``) and the model
-            update runs in single precision; the visibilities always stay double
-            precision. If ``False`` the image-domain arrays are double precision.
+            update runs in single precision. If ``False`` they are double precision.
+            The visibilities that a gridder predicts always have double precision.
         processing_function_threads : int, optional
             Number of threads handed to the per-processing-function (C++ / FFT)
             kernels. A distributed application resolves ``0`` (auto) once, before
@@ -292,6 +297,14 @@ class ImagerCube(Imager):
             number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
             hold the sum of the imaging weights, those of the other gridders that sum
             times the kernel's stencil sums.
+        setup_products : dict or None, optional
+            The products of :meth:`imaging_setup`. With its ``antenna_responses`` and
+            ``normalization_xds`` (``beam_models``) the model visibilities are the exact
+            sum through the beams of the antennas
+            (:func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`),
+            and the residual image gets flat noise and is free of the mixture of the
+            Stokes parameters
+            (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`).
 
         Returns
         -------

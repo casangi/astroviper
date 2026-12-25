@@ -8,6 +8,8 @@ it from that plane. The frequency map of a channel grid comes from
 
 import numpy as np
 
+from astroviper.utils.polarization_labels import polarization_index
+
 
 def get_time_map(img_xds, ms_xds):
     """Map the times of a measurement set onto the time planes of an image.
@@ -40,14 +42,18 @@ def get_time_map(img_xds, ms_xds):
 def get_polarization_map(img_xds, ms_xds):
     """Map the correlations of a measurement set onto the planes of an image.
 
+    The grids of an image are in the correlation basis. Where its ``polarization``
+    coordinate names Stokes parameters, the planes of a grid are the correlations in the
+    order ``RR, RL, LR, LL`` or ``XX, XY, YX, YY``, as
+    :func:`~astroviper.processing_functions.image_analysis.transform_polarization_basis.transform_polarization_basis`
+    makes them.
+
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image dataset. Its grids are in the correlation basis, in the order of
-        the measurement set, also where its ``polarization`` coordinate names
-        Stokes parameters.
+        Image dataset.
     ms_xds : xarray.Dataset
-        Measurement set.
+        Measurement set, with its correlations in any order.
 
     Returns
     -------
@@ -57,17 +63,24 @@ def get_polarization_map(img_xds, ms_xds):
     Raises
     ------
     ValueError
-        If the image has another number of polarizations than the measurement set.
+        If the image does not have the correlations of the measurement set.
     """
-    n_planes = img_xds.sizes["polarization"]
-    n_correlations = ms_xds.sizes["polarization"]
-    if n_planes != n_correlations:
+    planes = img_xds.polarization.values.tolist()
+    correlations = ms_xds.polarization.values.tolist()
+    if len(planes) != len(correlations):
         raise ValueError(
             "the image polarization axis must match the measurement set: "
-            f"{n_planes} image polarizations for {n_correlations} visibility "
+            f"{len(planes)} image polarizations for {len(correlations)} visibility "
             "polarizations."
         )
-    return np.arange(n_correlations, dtype=np.int64)
+    if set(planes) != set(correlations) and set(planes) <= set("IQUV"):
+        planes = [correlations[i] for i in np.argsort(polarization_index(correlations))]
+    if set(planes) != set(correlations):
+        raise ValueError(
+            f"the image has the correlations {planes} and the measurement set "
+            f"{correlations}."
+        )
+    return np.array([planes.index(label) for label in correlations], dtype=np.int64)
 
 
 def checked_plane_map(axis, plane_map, n_samples, n_planes):

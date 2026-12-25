@@ -102,11 +102,31 @@ beam and the restore use the PSF of the image size.
   and physical dish. A driver adds them once, for all tasks
   (`complete_primary_beam_params`, `resolve_continuum_primary_beam`). An antenna
   that is not in the table, or an array with more than one kind, is an error.
+  With `beam_models` nobody looks them up: the next section has the primary beam.
 - The corrected image is `(M / P) * B + R / P`: divide the model `M` and the
   residual `R` by the primary beam `P`, then convolve the model with the clean
   beam `B`. For Taylor terms the division is that of polynomials. CASA divides
   after the convolution, which is wrong beside each source
   (`test_primary_beam_corrected_restore.py`).
+
+## Beam models of the antennas
+
+With `beam_models` each antenna of a cube has its own beam, with its own pointing
+and parallactic angle.
+
+- The setup makes the response of the antennas and the weight matrix once
+  (`wide_field_products.py`). They go to the residual update in `setup_products`.
+- The model visibilities are the exact sum over the pixels of the model
+  (`predict_sky_model.py`). The gridder makes only images. It needs no beam and
+  its errors do not stay in the result, because the residual goes to zero.
+- The residual, the model and the apparent restored image are the sky times
+  `PRIMARY_BEAM`, with flat noise. The attribute `sky_convention` of an image of
+  the sky is `flat_noise`, or `flat_sky` after the primary beam correction.
+- Each source has its own PSF. A model update that cleans below the difference
+  adds false components, so cycle control has other defaults
+  (`WIDE_FIELD_CYCLE_CONTROL`).
+- A small residual does not prove that the model is right. Tests compare the
+  model and the restored image with the true sky (`exact_small_field.py`).
 
 ## Configuration checks
 

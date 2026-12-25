@@ -402,6 +402,7 @@ NOT_FORWARDED = {
             "processing_set_data_group_name": "as ms_data_group_in_name",
             "single_precision_image": "read",
             "input_checked": "read",
+            "setup_products": "read",
         },
         "imaging_conclude": {
             "cycle_control_params": "read",
@@ -532,6 +533,8 @@ IMAGING = "astroviper.processing_functions.imaging"
 SETUP = f"{IMAGING}.imaging_setup.imaging_setup"
 PSF = f"{IMAGING}.imaging_setup.make_point_spread_function"
 VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
+SKY_MODEL_PREDICTION = f"{IMAGING}.residual_update.predict_sky_model"
+WEIGHT_MATRIX = f"{IMAGING}.normalization.weight_matrix"
 RESIDUAL_VISIBILITIES = f"{IMAGING}.residual_update.calculate_residual_visibilities"
 UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
 RESIDUAL_GRID = f"{IMAGING}.residual_update.make_residual_visibility_grid"
@@ -551,9 +554,12 @@ POLARIZATION = (
 TAYLOR_DIMS = ("time", "taylor_term", "polarization", "l", "m")
 
 # What a builder gives the test: the check of the return value, the values of
-# the arguments the method reads, and the entries of dict arguments that must
-# reach a stage function under their own names.
-Case = collections.namedtuple("Case", "check overrides entries")
+# the arguments the method reads, the entries of dict arguments that must
+# reach a stage function under their own names, and the arguments that this
+# branch of the method forwards although ``NOT_FORWARDED`` lists them.
+Case = collections.namedtuple(
+    "Case", "check overrides entries forwarded", defaults=((),)
+)
 
 
 class _Token:
@@ -653,7 +659,12 @@ def _changes_in_place(module, name):
 def _cube_imaging_setup(stages):
     setup_df = pd.DataFrame({"T_setup": [0.0]})
     subtraction_psf = _Token("subtraction PSF")
-    stages.replace(SETUP, "imaging_setup_single_field", setup_df)
+    responses = _Token("antenna responses")
+    stages.replace(
+        SETUP,
+        "imaging_setup_single_field",
+        (setup_df, {"antenna_responses": responses}),
+    )
     stages.replace(
         PSF,
         "make_subtraction_point_spread_function_single_field",
@@ -665,7 +676,8 @@ def _cube_imaging_setup(stages):
         assert timing_df is setup_df
         assert list(timing_df) == ["T_setup", "T_subtraction_psf"]
         assert setup_products == {
-            "deconvolve_params": {"subtraction_psf_cube": subtraction_psf}
+            "deconvolve_params": {"subtraction_psf_cube": subtraction_psf},
+            "antenna_responses": responses,
         }
 
     overrides = {
@@ -675,7 +687,7 @@ def _cube_imaging_setup(stages):
     return Case(check, overrides, {})
 
 
-def _cube_residual_update(stages):
+def _cube_residual_update(stages, beam_models=False):
     """A later cycle: the operations of the stage, in the order of the method."""
     img_xds = xr.Dataset(
         {"SKY_RESIDUAL": (TAYLOR_DIMS, np.zeros((1, 1, 1, 2, 2)))},
@@ -688,23 +700,38 @@ def _cube_residual_update(stages):
     )
     model = _taylor_plane().rename("SKY_MODEL")
     grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
+
+    def make_residual_image(image):
+        assert "SKY_RESIDUAL" not in image
+        image["SKY_RESIDUAL"] = _taylor_plane()
+        group = image.attrs["data_groups"][DISTINCT["image_data_group_out_name"]]
+        group["sky"] = "SKY_RESIDUAL"
+
     gridder = SimpleNamespace(
         make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
-        uv_to_image=stages.recorder(Gridder.uv_to_image, None),
+        uv_to_image=stages.recorder(Gridder.uv_to_image, make_residual_image),
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
-    stages.replace(
-        VISIBILITY_MODEL,
-        "predict_model_visibilities_single_field",
-        (model, 0.1, 0.2, 0.3),
-    )
+    if beam_models:
+        stages.replace(
+            SKY_MODEL_PREDICTION, "predict_sky_model_visibilities", (model, 0.2, 0.3)
+        )
+        stages.replace(WEIGHT_MATRIX, "apply_flat_noise_matrix", None)
+    else:
+        stages.replace(
+            VISIBILITY_MODEL,
+            "predict_model_visibilities_single_field",
+            (model, 0.1, 0.2, 0.3),
+        )
     stages.replace(RESIDUAL_VISIBILITIES, "calculate_residual_visibilities", None)
     stages.replace(UNDECONVOLVED, "make_undeconvolved_image_single_field", grid_df)
     stages.replace(POLARIZATION, "transform_polarization_basis", None)
 
     def check(timing_df):
         assert isinstance(timing_df, pd.DataFrame)
-        assert "SKY_RESIDUAL" not in img_xds
+        assert img_xds.SKY_RESIDUAL.attrs == (
+            {"sky_convention": "flat_noise"} if beam_models else {}
+        )
         assert img_xds.SKY_MODEL.identical(model)
         assert list(timing_df) == [
             "T_gcf",
@@ -714,13 +741,31 @@ def _cube_residual_update(stages):
             "T_grid",
             "T_fft_grid",
             "T_transform_pol",
+            *(["T_flat_noise"] if beam_models else []),
             "T_vis_grid",
         ]
-        assert timing_df.T_fft_degrid[0] == 0.1 and timing_df.T_degrid[0] == 0.3
+        assert timing_df.T_fft_degrid[0] == (0.0 if beam_models else 0.1)
+        assert timing_df.T_degrid[0] == 0.3
         assert timing_df.T_transform_pol[0] >= 0.2 and len(timing_df) == 1
 
-    overrides = {"img_xds": img_xds, "image_params": {"fft_padding": 1.3}}
-    return Case(check, overrides, {"image_params": ("fft_padding",)})
+    overrides = {
+        "img_xds": img_xds,
+        "image_params": {"fft_padding": 1.3},
+        "setup_products": {"deconvolve_params": {}},
+    }
+    entries = {"image_params": ("fft_padding",)}
+    if not beam_models:
+        return Case(check, overrides, entries)
+    overrides["setup_products"].update(
+        antenna_responses=_Token("antenna_responses"),
+        normalization_xds=_Token("normalization_xds"),
+    )
+    entries["setup_products"] = ("normalization_xds",)
+    return Case(check, overrides, entries, forwarded=("setup_products",))
+
+
+def _cube_residual_update_with_beam_models(stages):
+    return _cube_residual_update(stages, beam_models=True)
 
 
 def _cube_imaging_conclude(stages):
@@ -1129,6 +1174,15 @@ IMAGER_METHODS = [
     for name, imager in IMAGERS.items()
     for method in sorted(_methods(IMAGER_FAMILIES[imager.imaging_kind]))
 ]
+# Branches of a method that call other stage functions.
+BRANCHES = [
+    pytest.param(
+        "cube_single_field",
+        "residual_update",
+        _cube_residual_update_with_beam_models,
+        id="cube_single_field-residual_update-beam_models",
+    )
+]
 
 
 def test_every_method_of_every_imager_has_a_case():
@@ -1138,16 +1192,27 @@ def test_every_method_of_every_imager_has_a_case():
         assert set(methods) <= _methods(IMAGERS[name])
 
 
-@pytest.mark.parametrize("name, method", IMAGER_METHODS)
+@pytest.mark.parametrize(
+    "name, method, build",
+    [
+        *(
+            pytest.param(*key, BUILDERS.get(key), id="-".join(key))
+            for key in IMAGER_METHODS
+        ),
+        *BRANCHES,
+    ],
+)
 def test_imager_methods_forward_their_arguments_and_return_their_structures(
-    monkeypatch, name, method
+    monkeypatch, name, method, build
 ):
     function = getattr(IMAGERS[name], method)
-    not_forwarded = NOT_FORWARDED.get(name, {}).get(method, {})
+    not_forwarded = dict(NOT_FORWARDED.get(name, {}).get(method, {}))
     parameters = inspect.signature(function).parameters
     assert set(not_forwarded) <= set(parameters)
     stages = _Stages(monkeypatch)
-    case = BUILDERS[name, method](stages)
+    case = build(stages)
+    for parameter in case.forwarded:
+        del not_forwarded[parameter]
     values = {}
     for parameter in parameters:
         if not_forwarded.get(parameter) == "unused":

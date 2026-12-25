@@ -1123,8 +1123,8 @@ def residual_update_continuum_single_field(
     single_precision_image : bool, optional
         If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
         images) are single precision (``complex64`` / ``float32``) and the model
-        update runs in single precision; the visibilities always stay double
-        precision. If ``False`` the image-domain arrays are double precision.
+        update runs in single precision. If ``False`` they are double precision.
+        The visibilities that a gridder predicts always have double precision.
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)

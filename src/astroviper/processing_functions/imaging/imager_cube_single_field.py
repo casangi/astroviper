@@ -29,6 +29,8 @@ class ImagerCubeSingleField(ImagerCube):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        beam_models=None,
+        beam_params=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_setup` by :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`, then the PSF of the exact PSF subtraction (none with ``cycle_control_params`` ``None``)."""
         import time
@@ -50,7 +52,7 @@ class ImagerCubeSingleField(ImagerCube):
         # turns to Stokes on img_xds.
         correlation_coords = img_xds.polarization.values.copy()
 
-        timing_df = imaging_setup_single_field(
+        timing_df, wide_field_products = imaging_setup_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -67,6 +69,8 @@ class ImagerCubeSingleField(ImagerCube):
             kernels=kernels,
             input_checked=input_checked,
             gridder=gridder,
+            beam_models=beam_models,
+            beam_params=beam_params,
         )
 
         # exact_psf_subtraction: the PSF of twice the image size, made once and
@@ -93,7 +97,10 @@ class ImagerCubeSingleField(ImagerCube):
             )
             timing_df["T_subtraction_psf"] = time.time() - start
             deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
-        return timing_df, {"deconvolve_params": deconvolve_params}
+        return timing_df, {
+            "deconvolve_params": deconvolve_params,
+            **wide_field_products,
+        }
 
     @staticmethod
     def residual_update(
@@ -114,6 +121,7 @@ class ImagerCubeSingleField(ImagerCube):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        setup_products=None,
     ):
         """Run one residual update (:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.residual_update`).
 
@@ -126,7 +134,12 @@ class ImagerCubeSingleField(ImagerCube):
         (:func:`~astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image.make_undeconvolved_image_single_field`);
         the normalization to the image (the gridder's ``uv_to_image``); the
         transform back to Stokes, with which the model returns to the
-        dataset; and the timing frame.
+        dataset; and the timing frame. With the products of ``beam_models`` in
+        ``setup_products``
+        :func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`
+        makes the model visibilities, and
+        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`
+        follows the transform back to Stokes.
         """
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
@@ -149,6 +162,9 @@ class ImagerCubeSingleField(ImagerCube):
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
+        from astroviper.processing_functions.imaging.normalization.weight_matrix import (
+            apply_flat_noise_matrix,
+        )
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             calculate_residual_visibilities,
         )
@@ -158,11 +174,15 @@ class ImagerCubeSingleField(ImagerCube):
         from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
             predict_model_visibilities_single_field,
         )
+        from astroviper.processing_functions.imaging.residual_update.predict_sky_model import (
+            predict_sky_model_visibilities,
+        )
 
         if image_data_variables_keep is None:
             image_data_variables_keep = []
         complex_dtype = np.complex64 if single_precision_image else np.complex128
         ps_data_group_name = processing_set_data_group_name
+        has_beam_models = "antenna_responses" in (setup_products or {})
 
         start = time.time()
         fft_padding = image_params.get("fft_padding")
@@ -181,23 +201,36 @@ class ImagerCubeSingleField(ImagerCube):
 
             # The model stays out of the dataset, in the Stokes basis, until the
             # dataset is back in that basis below.
-            model, T_fft_degrid, T_transform_pol, T_degrid = (
-                predict_model_visibilities_single_field(
+            if has_beam_models:
+                model, T_transform_pol, T_degrid = predict_sky_model_visibilities(
                     ps_xdt,
                     img_xds,
-                    image_params,
-                    gcf_xds,
+                    setup_products,
                     ms_data_group_in_name=ps_data_group_name,
                     image_data_group_in_name=image_data_group_in_name,
                     instrument_polarization_basis=instrument_polarization_basis,
                     processing_function_threads=processing_function_threads,
-                    fft_backend=fft_backend,
-                    fft_padding=fft_padding,
                     complex_dtype=complex_dtype,
-                    gridder=gridder,
                     kernels=kernels,
                 )
-            )
+            else:
+                model, T_fft_degrid, T_transform_pol, T_degrid = (
+                    predict_model_visibilities_single_field(
+                        ps_xdt,
+                        img_xds,
+                        image_params,
+                        gcf_xds,
+                        ms_data_group_in_name=ps_data_group_name,
+                        image_data_group_in_name=image_data_group_in_name,
+                        instrument_polarization_basis=instrument_polarization_basis,
+                        processing_function_threads=processing_function_threads,
+                        fft_backend=fft_backend,
+                        fft_padding=fft_padding,
+                        complex_dtype=complex_dtype,
+                        gridder=gridder,
+                        kernels=kernels,
+                    )
+                )
 
             start = time.time()
             calculate_residual_visibilities(
@@ -266,6 +299,20 @@ class ImagerCubeSingleField(ImagerCube):
         logger.debug(
             "Memory usage after transform polarization " + str(get_rss_gb()) + " GB"
         )
+        if has_beam_models:
+            start = time.time()
+            apply_flat_noise_matrix(
+                img_xds,
+                setup_products["normalization_xds"],
+                image_data_group_name=image_data_group_out_name,
+                processing_function_threads=processing_function_threads,
+            )
+            # The model is made like the residual image and takes the attribute over.
+            residual_name = img_xds.attrs["data_groups"][image_data_group_out_name][
+                "sky"
+            ]
+            img_xds[residual_name].attrs["sky_convention"] = "flat_noise"
+            T_flat_noise = time.time() - start
 
         return_df = pd.DataFrame(
             {
@@ -278,6 +325,8 @@ class ImagerCubeSingleField(ImagerCube):
                 "T_transform_pol": [T_transform_pol],
             }
         )
+        if has_beam_models:
+            return_df["T_flat_noise"] = T_flat_noise
         # The fine-grained gridding timings (T_vis_mask, T_uv_sampling_grid, zero
         # as the setup makes that grid, and T_vis_grid).
         return_df = pd.concat([return_df, make_undeconvolved_image_return_df], axis=1)

@@ -6,6 +6,8 @@ import xarray as xr
 
 from astroviper.utils.param_docs import shares_param_docs
 
+_PARALLEL_HANDS = ("RR", "LL", "XX", "YY")
+
 
 def check_continuum_weight_density_products(density_xds, *, name="weight_density"):
     """Check runtime density products without reading density-grid pixels.
@@ -107,7 +109,9 @@ def check_continuum_briggs_factor_shape(factors, density_xds):
 
 
 def _equalize_parallel_hand_weights(
-    data_weight: np.ndarray, casa_weighting_implementation: bool
+    data_weight: np.ndarray,
+    casa_weighting_implementation: bool,
+    polarization: np.ndarray | None = None,
 ) -> np.ndarray:
     """Collapse parallel-hand correlation weights to a single equalized weight.
 
@@ -132,7 +136,8 @@ def _equalize_parallel_hand_weights(
     data_weight : numpy.ndarray
         Weight array with polarization on the last axis. For 2 polarizations, axes
         0 and 1 are treated as the parallel-hand pair (XX/YY or RR/LL). For 4
-        polarizations, axes 0 and 3 are treated as the parallel-hand pair and
+        polarizations, axes 0 and 3, or those with a parallel hand in
+        ``polarization``, are treated as the parallel-hand pair and
         their equalized weight is used for all four correlations (see
         Moellenbrock 2025 "A Small Complication"). A sample with a flagged
         (``NaN``) weight in any correlation gets a ``NaN`` weight, so that it
@@ -142,6 +147,8 @@ def _equalize_parallel_hand_weights(
     casa_weighting_implementation : bool
         If True, use the arithmetic-mean equalization of CASA. If False, use the
         formally correct error-propagation equalization (default in callers).
+    polarization : numpy.ndarray of str, optional
+        The labels of the polarization axis, in any order.
 
     Returns
     -------
@@ -154,8 +161,13 @@ def _equalize_parallel_hand_weights(
     if n_pol == 2:
         w0, w1 = data_weight[..., 0], data_weight[..., 1]
     elif n_pol == 4:
-        w0, w1 = data_weight[..., 0], data_weight[..., 3]
-        cross_flagged = np.isnan(data_weight[..., 1]) | np.isnan(data_weight[..., 2])
+        labels = [] if polarization is None else np.asarray(polarization).tolist()
+        parallel = [i for i, name in enumerate(labels) if name in _PARALLEL_HANDS]
+        parallel = parallel or [0, 3]
+        cross = [i for i in range(4) if i not in parallel]
+        w0, w1 = (data_weight[..., i] for i in parallel)
+        cross_flagged = np.isnan(data_weight[..., cross[0]])
+        cross_flagged |= np.isnan(data_weight[..., cross[1]])
     else:
         return data_weight
     if casa_weighting_implementation:
@@ -207,6 +219,7 @@ def prepare_local_data_weights(
     return _equalize_parallel_hand_weights(
         data_weight,
         casa_weighting_implementation,
+        ms_xds.polarization.values,
     )
 
 
@@ -534,6 +547,7 @@ def grid_imaging_weight_density_continuum(
         data_weight = _equalize_parallel_hand_weights(
             data_weight,
             casa_weighting_implementation,
+            ms_xds.polarization.values,
         )
 
         if data_weight.shape[-1] != n_weight_polarization:
@@ -1283,7 +1297,9 @@ def calculate_imaging_weights(
             data_weight = ms_xdt[ms_data_group_in["weight"]].values
             data_weight[ms_xdt[ms_data_group_in["flag"]] == 1] = np.nan
             data_weight = _equalize_parallel_hand_weights(
-                data_weight, casa_weighting_implementation
+                data_weight,
+                casa_weighting_implementation,
+                ms_xdt.polarization.values,
             )
 
             n_pol = ms_xdt.sizes["polarization"]
@@ -1322,7 +1338,7 @@ def calculate_imaging_weights(
         data_weight = ms_xdt[ms_data_group_in["weight"]].values
         data_weight[ms_xdt[ms_data_group_in["flag"]] == 1] = np.nan
         data_weight = _equalize_parallel_hand_weights(
-            data_weight, casa_weighting_implementation
+            data_weight, casa_weighting_implementation, ms_xdt.polarization.values
         )
 
         freq_chan = ms_xdt.frequency.values
@@ -1354,7 +1370,7 @@ def calculate_imaging_weights(
         data_weight = ms_xdt[ms_data_group_in["weight"]].values
         data_weight[ms_xdt[ms_data_group_in["flag"]] == 1] = np.nan
         data_weight = _equalize_parallel_hand_weights(
-            data_weight, casa_weighting_implementation
+            data_weight, casa_weighting_implementation, ms_xdt.polarization.values
         )
 
         freq_chan = ms_xdt.frequency.values

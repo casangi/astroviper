@@ -348,14 +348,14 @@ def image_cube_single_field(
           ``psf_fraction * peak_residual`` (below) of the polarization planes of
           its time and channel, a finite number in ``[0, 1]``. With ``0`` every
           plane has its own level, with ``1`` they all share the highest one. A
-          wide field needs a value above 0, for example 0.1: a model update leaves
+          wide field needs a value above 0, for example 0.5: a model update leaves
           a part of a bright source of Stokes I there, and the polarized response
           of the beam puts some of it into Q, U and V, which get false emission if
           they are cleaned below this pattern. A plane whose peak is not above the
           raised value waits until the brighter plane is cleaned further. If that
           plane is finished first, the waiting plane ends above its ``threshold``,
-          with the no progress stop code (4). Default 0
-          (``POLARIZATION_THRESHOLD_FRACTION`` of
+          with the no progress stop code (4). Default 0, with ``beam_models`` 0.5
+          (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
           No CASA equivalent.
         - ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold
@@ -368,7 +368,11 @@ def image_cube_single_field(
           mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
           Pixels where the primary beam is below this fraction are excluded
           from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
+          imaging reads this key (default 0). With ``beam_models`` the default is
+          0.05 and 0 is refused, because the sky is not known where no beam
+          reaches. Strong sources in the sidelobes of the beam need a lower limit,
+          such as 0.005: a source that is not cleaned leaves its sidelobes in the
+          whole image. Continuum imaging instead takes
           the top-level ``primary_beam_limit`` (default 0.2) and injects it into
           cycle control so cleaning and PB correction use one cutoff.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
@@ -379,7 +383,11 @@ def image_cube_single_field(
           setting how deep one model update cleans (see
           ``threshold_per_cycle``). Larger values trigger the next residual
           update sooner; smaller values clean deeper before each residual
-          update.
+          update. With ``beam_models`` take about 2. Every source has its own
+          point spread function there, and a model update that cleans below the
+          difference adds false components, which can stay in the model although
+          the residual becomes small: with 0.5 they had 10 % of the brightest
+          source in a test without noise.
         - ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of
           deconvolution iterations a plane may run in one cycle's model update
           before the next residual update is triggered. ``max_iter_per_cycle =
@@ -590,8 +598,8 @@ def image_cube_single_field(
     single_precision_image : bool
         If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
         images) are single precision (``complex64`` / ``float32``) and the model
-        update runs in single precision; the visibilities always stay double
-        precision. If ``False`` the image-domain arrays are double precision.
+        update runs in single precision. If ``False`` they are double precision.
+        The visibilities that a gridder predicts always have double precision.
     thread_info : dict, optional
         Thread information as returned by
         :func:`~astroviper.utils.data_partitioning.get_thread_info`. Queried
@@ -767,7 +775,8 @@ def image_cube_single_field(
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
-        symmetric and turn on the sky with the parallactic angle.
+        symmetric and turn on the sky with the parallactic angle. Cube imaging
+        takes them as ``beam_models``.
     clean_mask : str or None, optional
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and

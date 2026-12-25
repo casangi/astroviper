@@ -73,6 +73,21 @@ THRESHOLD_TOLERANCE = 0.02
 # level for all planes, makes none, but leaves nine times the residual of 0.1 in Q, U
 # and V (0.066 against 0.007 mJy, 0.87 against 0.10 mJy).
 POLARIZATION_THRESHOLD_FRACTION = 0.0
+# Defaults with beam models.
+WIDE_FIELD_CYCLE_CONTROL = {
+    # Below 5 % of the beam the sky is known badly: the noise of the flat sky image is 20
+    # times that at its centre.
+    "primary_beam_limit": 0.05,
+    # Leakage puts a pattern of 1 to 3 % of a source of Stokes I into Q, U and V, which only
+    # the next residual update takes away. A plane that is cleaned below this pattern gets
+    # false components. Measured without noise with four sources of 0.3 to 1 Jy in one field
+    # (leakage up to 8 %). The largest error in the model after 14 updates with a PSF
+    # fraction of 0.33 was 26 mJy with 0, 6 mJy with 0.1, 0.7 mJy with 0.2 and less than
+    # 0.001 mJy with 0.3, 0.5 and 1. With a PSF fraction of 0.25 and a threshold of 0.001 mJy
+    # it was 9 mJy with 0.1, 0.3 mJy with 0.3 and 0.002 mJy with 0.5 and 1. The number of
+    # updates was not higher with 0.5 than with 0.1.
+    "polarization_threshold_fraction": 0.5,
+}
 
 
 def psf_fraction(max_psf_sidelobe, psf_sidelobe_factor=PSF_SIDELOBE_FACTOR):

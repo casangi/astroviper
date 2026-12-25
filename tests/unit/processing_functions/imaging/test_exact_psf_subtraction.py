@@ -481,7 +481,7 @@ def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
         **options,
     )
     expected = _empty_image(n)
-    expected_timing = imaging_setup_single_field(
+    expected_timing, _ = imaging_setup_single_field(
         _processing_set(),
         expected,
         IMAGE_PARAMS,

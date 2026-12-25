@@ -29,6 +29,8 @@ def imaging_cycle(
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder="anti_alias",
+    beam_models=None,
+    beam_params=None,
 ):
     """Run the imaging cycle loop of one single-field image chunk.
 
@@ -172,14 +174,14 @@ def imaging_cycle(
           ``psf_fraction * peak_residual`` (below) of the polarization planes of
           its time and channel, a finite number in ``[0, 1]``. With ``0`` every
           plane has its own level, with ``1`` they all share the highest one. A
-          wide field needs a value above 0, for example 0.1: a model update leaves
+          wide field needs a value above 0, for example 0.5: a model update leaves
           a part of a bright source of Stokes I there, and the polarized response
           of the beam puts some of it into Q, U and V, which get false emission if
           they are cleaned below this pattern. A plane whose peak is not above the
           raised value waits until the brighter plane is cleaned further. If that
           plane is finished first, the waiting plane ends above its ``threshold``,
-          with the no progress stop code (4). Default 0
-          (``POLARIZATION_THRESHOLD_FRACTION`` of
+          with the no progress stop code (4). Default 0, with ``beam_models`` 0.5
+          (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
           No CASA equivalent.
         - ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold
@@ -192,7 +194,11 @@ def imaging_cycle(
           mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
           Pixels where the primary beam is below this fraction are excluded
           from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
+          imaging reads this key (default 0). With ``beam_models`` the default is
+          0.05 and 0 is refused, because the sky is not known where no beam
+          reaches. Strong sources in the sidelobes of the beam need a lower limit,
+          such as 0.005: a source that is not cleaned leaves its sidelobes in the
+          whole image. Continuum imaging instead takes
           the top-level ``primary_beam_limit`` (default 0.2) and injects it into
           cycle control so cleaning and PB correction use one cutoff.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
@@ -203,7 +209,11 @@ def imaging_cycle(
           setting how deep one model update cleans (see
           ``threshold_per_cycle``). Larger values trigger the next residual
           update sooner; smaller values clean deeper before each residual
-          update.
+          update. With ``beam_models`` take about 2. Every source has its own
+          point spread function there, and a model update that cleans below the
+          difference adds false components, which can stay in the model although
+          the residual becomes small: with 0.5 they had 10 % of the brightest
+          source in a test without noise.
         - ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of
           deconvolution iterations a plane may run in one cycle's model update
           before the next residual update is triggered. ``max_iter_per_cycle =
@@ -367,8 +377,8 @@ def imaging_cycle(
     single_precision_image : bool, optional
         If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
         images) are single precision (``complex64`` / ``float32``) and the model
-        update runs in single precision; the visibilities always stay double
-        precision. If ``False`` the image-domain arrays are double precision.
+        update runs in single precision. If ``False`` they are double precision.
+        The visibilities that a gridder predicts always have double precision.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -503,7 +513,8 @@ def imaging_cycle(
         models: ``airy_disk_model(telescope, func="casa_airy")`` and
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
-        symmetric and turn on the sky with the parallactic angle.
+        symmetric and turn on the sky with the parallactic angle. Cube imaging
+        takes them as ``beam_models``.
     clean_mask : numpy.ndarray or None, optional
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
@@ -639,6 +650,42 @@ def imaging_cycle(
         number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
         hold the sum of the imaging weights, those of the other gridders that sum
         times the kernel's stencil sums.
+    beam_models : list of dict or xarray.Dataset, or None, optional
+        Beams of the antennas, as ``simulate_processing_set`` takes them
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
+        dicts, beam polynomial datasets and aperture (Zernike) models, which have a
+        full Jones matrix. ``None`` (default): no beam enters the prediction of the
+        visibilities, and the primary beam is that of ``primary_beam_params``.
+        With beam models every pixel of the sky model is a point source, and its
+        visibilities are the exact sum: through the Jones matrices of the two
+        antennas, each with its own pointing and parallactic angle, with the ``w``
+        term. The gridder makes only the images. So the residual is zero where the
+        sky model is right, also with beams that are different, turn on the sky or
+        mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
+        (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
+        the same in all Stokes planes. The residual, the sky model and the apparent
+        restored image are the sky times this beam and have flat noise in Stokes I;
+        the primary beam corrected image is the sky. Q and U refer to north at each
+        pixel. The time of the sum is proportional to the visibilities times the
+        pixels of the sky model that are not zero. ``kernels`` chooses its implementation
+        (``vis``), and ``single_precision_image`` sets the precision of its result.
+        The visibilities must be corrected for the parallactic angle of each antenna
+        at the phase centre, which must be one, at the centre of the image. The
+        processing functions need them with their geometry, from
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
+        A sample with a weight that is not positive in one correlation counts as
+        flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings
+        and deconvolvers and the other options work as without beam models.
+    beam_params : dict or None, optional
+        Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
+        of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"extrapolate"`` (default), the far field of the
+        fitted aperture field, with sidelobes at the right places, but not measured
+        there, or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        models and beam polynomials always end at their own radius.
 
     Returns
     -------
@@ -647,7 +694,9 @@ def imaging_cycle(
         ``task_id``, ``n_channels`` and ``n_cycles`` (the model updates).
         With ``exact_psf_subtraction`` (and ``max_iter > 0``) it also holds
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
-        size, which ``T_prep`` includes.
+        size, which ``T_prep`` includes. With ``beam_models`` it also holds
+        ``T_prep_wide_field_products`` and ``T_flat_noise``, which ``T_prep`` and
+        ``T_residual_update`` include.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
@@ -694,6 +743,7 @@ def imaging_cycle(
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
         check_convergence,
+        complete_cycle_control_params,
         copy_residual_statistics,
         ensure_planes,
         get_per_cycle_limits,
@@ -716,6 +766,9 @@ def imaging_cycle(
     # the first model update are the first iteration of the loop below.
     logger.debug("Processing chunk " + str(task_id))
 
+    cycle_control_params = complete_cycle_control_params(
+        cycle_control_params, wide_field=beam_models is not None
+    )
     cycle_control_state = make_cycle_control_state_from_params(cycle_control_params)
     combined_imaging_dict = {}
 
@@ -737,6 +790,8 @@ def imaging_cycle(
         kernels=kernels,
         input_checked=True,
         gridder=gridder,
+        beam_models=beam_models,
+        beam_params=beam_params,
     )
     T_setup = time.time() - start
 
@@ -781,6 +836,7 @@ def imaging_cycle(
             kernels=kernels,
             input_checked=True,
             gridder=gridder,
+            setup_products=setup_products,
         )
         t_residual_update = time.time() - start
         timing["T_residual_update"] += t_residual_update
@@ -841,6 +897,7 @@ def imaging_cycle(
             img_xds,
             cycle_control_params,
             processing_set_data_group_name=processing_set_data_group_name,
+            normalization_xds=setup_products.get("normalization_xds"),
         )
         stopcode, stopdesc = check_convergence(
             cycle_control_state, residual_imaging_dict

@@ -166,6 +166,10 @@ CHAIN = {
     ): KEYWORD,
     (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_single_field"): KEYWORD,
     (
+        f"{IM}/imaging_setup/wide_field_products.py",
+        "make_wide_field_products",
+    ): KEYWORD,
+    (
         f"{IM}/imaging_setup/make_point_spread_function.py",
         "make_point_spread_function_single_field",
     ): KEYWORD,
@@ -193,6 +197,10 @@ CHAIN = {
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
     (f"{SIM}/calculate_visibilities.py", "calculate_visibilities"): KEYWORD,
     (f"{SIM}/calculate_visibilities.py", "calculate_visibilities.kernel"): CLOSURE,
+    (
+        f"{IM}/residual_update/predict_sky_model.py",
+        "predict_sky_model_visibilities",
+    ): KEYWORD,
     (f"{VP}/point_source_visibilities.py", "add_point_source_visibilities"): KEYWORD,
     (f"{VP}/calculate_visibilities_cpp.py", "calculate_visibilities_cpp"): KEYWORD,
     # the deconvolvers (hogbom, asp): the interfaces and their implementations
@@ -594,8 +602,6 @@ ROOTS = {
     ),
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
-    # No imager calls it yet.
-    (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"),
 }
 
 POINTER = [

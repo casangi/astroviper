@@ -110,7 +110,7 @@ def mvc_grid_inputs(monkeypatch):
             ),
             "UVW": (("time", "baseline", "uvw_label"), np.zeros((1, 1, 3))),
         },
-        coords={"frequency": [1e9, 1.1e9]},
+        coords={"frequency": [1e9, 1.1e9], "polarization": ["XX"]},
         attrs={
             "data_groups": {
                 "base": {

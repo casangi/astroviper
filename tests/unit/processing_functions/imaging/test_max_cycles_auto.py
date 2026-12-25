@@ -407,7 +407,7 @@ def _sensitivity(noise=NOISE, n_antenna=8, n_time=16):
 
 
 class TestResolveAutoMaxCycles:
-    def _resolve(self, xds, ps_xdt, threshold=0.0):
+    def _resolve(self, xds, ps_xdt, threshold=0.0, normalization_xds=None):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             build_residual_imaging_dict,
         )
@@ -422,7 +422,23 @@ class TestResolveAutoMaxCycles:
             xds,
             params,
             processing_set_data_group_name="base",
+            normalization_xds=normalization_xds,
         )
+
+    def test_level_is_the_sensitivity_of_a_flat_noise_image(self):
+        """With beam models the weights are not read, and every plane has its own."""
+        xds, _ = _dirty_dataset(with_mask=True)
+        peaks = np.abs(xds.SKY_RESIDUAL.values[0, 0, :, 3:8, 4:16]).max(axis=(-2, -1))
+        sensitivity = [2e-3, 5e-5]
+        normalization_xds = xr.Dataset(
+            {"SENSITIVITY": (("frequency", "polarization"), [sensitivity])}
+        )
+        controller, _ = self._resolve(xds, None, normalization_xds=normalization_xds)
+        assert controller["max_cycles_auto"] == {
+            (0, 0, pol): NOISY_CYCLE_SAFETY
+            * predicted_imaging_cycles(peaks[pol], sensitivity[pol], 0.2)
+            for pol in range(2)
+        }
 
     def test_level_is_the_sensitivity_of_the_weights(self, monkeypatch):
         """``L`` of a plane with threshold 0 is the ``SENSITIVITY`` of the

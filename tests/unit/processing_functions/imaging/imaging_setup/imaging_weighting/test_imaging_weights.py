@@ -687,6 +687,20 @@ class TestFlaggedCorrelationsOfFourCorrelationData(unittest.TestCase):
                 ),
             )
 
+    def test_the_weights_do_not_depend_on_the_order_of_the_correlations(self):
+        w = np.random.default_rng(1).uniform(0.5, 2.0, (2, 3, 2, 4))
+        w[0, 1, 0, 1] = np.nan
+        w[1, 2, 1, 3] = np.nan
+        for casa_weighting_implementation in (True, False):
+            np.testing.assert_array_equal(
+                _equalize_parallel_hand_weights(
+                    w[..., [0, 3, 1, 2]],
+                    casa_weighting_implementation,
+                    ["RR", "LL", "RL", "LR"],
+                ),
+                _equalize_parallel_hand_weights(w, casa_weighting_implementation),
+            )
+
     def test_natural_weights_drop_the_sample_for_every_correlation(self):
         ps_xdt = _make_ps_xdt(n_pol=4, weight_per_pol=[1.0, 1.0, 1.0, 1.0])
         ms = ps_xdt["ms_0"]

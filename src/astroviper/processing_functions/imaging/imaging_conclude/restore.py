@@ -1435,6 +1435,8 @@ def restore_image(
     if correct:
         img_xds[corrected_sky_name] = residual_da.copy(data=corrected)
         img_xds[corrected_sky_name].attrs["type"] = "sky"
+        if "sky_convention" in residual_da.attrs:
+            img_xds[corrected_sky_name].attrs["sky_convention"] = "flat_sky"
 
     if consume and model_sky_name != restored_sky_name:
         # The model buffer now lives on as the restored sky; drop the stale

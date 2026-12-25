@@ -97,7 +97,7 @@ def test_psf_taylor_gridding_uses_output_views_and_reuses_order_zero_weights(
                 np.zeros((1, 1, 3), dtype=np.float64),
             ),
         },
-        coords={"frequency": [90.0, 110.0]},
+        coords={"frequency": [90.0, 110.0], "polarization": ["XX"]},
         attrs={
             "data_groups": {
                 "base": {
@@ -333,7 +333,12 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
                 model_grid,
             )
         },
-        coords={"taylor_term": [0, 1], "l": [0.0, 1.0], "m": [0.0, 1.0]},
+        coords={
+            "taylor_term": [0, 1],
+            "polarization": ["XX"],
+            "l": [0.0, 1.0],
+            "m": [0.0, 1.0],
+        },
         attrs={"data_groups": {"model": {"visibility": "MODEL_UV"}}},
     )
     captured = []
@@ -1157,7 +1162,7 @@ def test_mvc_grid_accumulates_child_into_full_image_frequency_axis(
                 np.zeros((1, 1, 3)),
             ),
         },
-        coords={"frequency": child_frequencies},
+        coords={"frequency": child_frequencies, "polarization": ["XX"]},
         attrs={
             "data_groups": {
                 "base": {
@@ -1225,7 +1230,7 @@ def test_mvc_grid_preserves_frequency_boundaries_across_children(grid_dtype):
             ),
             "UVW": (("time", "baseline", "uvw_label"), np.zeros((1, 1, 3))),
         },
-        coords={"frequency": observed},
+        coords={"frequency": observed, "polarization": ["XX"]},
         attrs={
             "data_groups": {
                 "base": {
@@ -1307,7 +1312,7 @@ def test_mfs_grid_accumulates_normalization_across_processing_children(monkeypat
                     np.zeros((1, 1, 3), dtype=np.float64),
                 ),
             },
-            coords={"frequency": [1.0e9]},
+            coords={"frequency": [1.0e9], "polarization": ["XX"]},
             attrs={
                 "data_groups": {
                     "base": {

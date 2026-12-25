@@ -19,6 +19,10 @@ def _coordinates(**sizes):
 MS = _coordinates(time=3, frequency=2, polarization=2)
 
 
+def _with_correlations(*labels):
+    return xr.Dataset(coords={"polarization": list(labels)})
+
+
 def test_every_visibility_time_maps_onto_the_one_image_time():
     time_map = get_time_map(_coordinates(time=1), MS)
     np.testing.assert_array_equal(time_map, [0, 0, 0])
@@ -30,19 +34,40 @@ def test_an_image_of_several_times_is_refused():
         get_time_map(_coordinates(time=2), MS)
 
 
-def test_the_correlations_map_onto_the_planes_in_their_order():
-    polarization_map = get_polarization_map(_coordinates(polarization=2), MS)
-    np.testing.assert_array_equal(polarization_map, [0, 1])
+@pytest.mark.parametrize(
+    "image, data, expected",
+    [
+        (("XX", "XY", "YX", "YY"), ("XX", "XY", "YX", "YY"), [0, 1, 2, 3]),
+        (("RR", "RL", "LR", "LL"), ("RR", "LL", "LR", "RL"), [0, 3, 2, 1]),
+        (("RL", "RR", "LL", "LR"), ("RR", "RL", "LR", "LL"), [1, 0, 3, 2]),
+        # The grids of a Stokes image have the correlations RR, LL or XX, XY, YX, YY.
+        (("I", "V"), ("RR", "LL"), [0, 1]),
+        (("I", "V"), ("LL", "RR"), [1, 0]),
+        (("I", "Q", "U", "V"), ("YY", "XX", "YX", "XY"), [3, 0, 2, 1]),
+    ],
+)
+def test_each_correlation_maps_onto_the_plane_with_its_label(image, data, expected):
+    polarization_map = get_polarization_map(
+        _with_correlations(*image), _with_correlations(*data)
+    )
+    np.testing.assert_array_equal(polarization_map, expected)
     assert polarization_map.dtype == np.int64
 
 
-def test_an_image_of_other_polarizations_is_refused():
-    message = (
-        "the image polarization axis must match the measurement set: 4 image "
-        "polarizations for 2 visibility polarizations."
-    )
+@pytest.mark.parametrize(
+    "image, message",
+    [
+        (
+            ("XX", "XY", "YX", "YY"),
+            "the image polarization axis must match the measurement set: 4 image "
+            "polarizations for 2 visibility polarizations.",
+        ),
+        (("XX", "YY"), r"correlations \['XX', 'YY'\] and .* \['RR', 'LL'\]"),
+    ],
+)
+def test_an_image_of_other_polarizations_is_refused(image, message):
     with pytest.raises(ValueError, match=message):
-        get_polarization_map(_coordinates(polarization=4), MS)
+        get_polarization_map(_with_correlations(*image), _with_correlations("RR", "LL"))
 
 
 def test_checked_maps_are_contiguous_int64():

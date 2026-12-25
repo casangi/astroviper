@@ -428,6 +428,7 @@ def _three_channel_datasets(gridder):
     rng = np.random.default_rng(3)
     shape = ms["VISIBILITY"].shape
     ms["VISIBILITY"].values[...] = rng.standard_normal(shape)
+    ms = ms.assign_coords(polarization=["XX", "YY"])
     image = image.assign_coords(time=[0.0], polarization=["XX", "YY"])
     if gridder == "anti_alias":
         shape = image["SKY_MODEL"].shape
