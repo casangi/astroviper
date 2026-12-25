@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.signal
 import xarray as xr
 
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
@@ -1451,6 +1452,42 @@ class TestDeconvolveAsp:
             },
         )
         assert len(rd) == nt * nf * npol
+
+    def test_only_stokes_i_has_one_sign(self):
+        """``asp_residual_component_positive_only`` None: Stokes I as with True and the
+        other planes as with False, the same bits and the same record. Then a negative
+        plane is cleaned as a positive one."""
+        name = "asp_residual_component_positive_only"
+        l, m = np.arange(-24, 24)[:, None], np.arange(-24, 24)  # noqa: E741
+        psf = np.exp(-(l**2 + m**2) / 8) - 0.02 * np.exp(-(l**2 + m**2) / 200)
+        sky = 1.0 * np.exp(-((l - 4) ** 2 + (m + 5) ** 2) / 50)
+        sky -= 0.6 * np.exp(-((l + 9) ** 2 + (m - 8) ** 2) / 32)
+        plane = scipy.signal.fftconvolve(sky, psf, mode="same")
+        xds = _make_img_xds(nf=2, npol=4, ny=48, nx=48, with_mask=True)
+        xds["POINT_SPREAD_FUNCTION"].values[:] = psf / psf.max()
+        for channel, factor in enumerate((1.0, 0.7)):
+            for polarization, sign in enumerate((1, 1, -1, 1)):
+                xds["RESIDUAL"].values[0, channel, polarization] = sign * factor * plane
+        results = {}
+        for value in (True, False, None):
+            img_xds = xds.copy(deep=True)
+            params = {"gain": 0.3, "max_iter": 40, "threshold": 1.0, name: value}
+            params["record_iteration_history"] = True
+            record = deconvolve(img_xds, "asp", params)
+            results[value] = (img_xds.SKY_MODEL, img_xds.RESIDUAL, record)
+        for k in range(2):
+            found, positive_only, both = (results[v][k] for v in (None, True, False))
+            assert np.array_equal(found[:, :, :1], positive_only[:, :, :1])
+            assert np.array_equal(found[:, :, 1:], both[:, :, 1:])
+            assert abs(positive_only - both).max(["l", "m"]).min() > 0.01
+            assert np.array_equal(
+                found.sel(polarization="U"), -found.sel(polarization="Q")
+            )
+        for key, fields in results[None][2].items():
+            np.testing.assert_equal(fields, results[key.pol == 0][2][key])
+        with pytest.raises(ValueError, match="does not know the Stokes parameters"):
+            cubes = (xds.RESIDUAL, xds.POINT_SPREAD_FUNCTION, xds.RESIDUAL)
+            asp_clean(*[cube.values.copy() for cube in cubes], {name: None})
 
     def test_diverged_model_update_reaches_the_controller(self):
         xds = _make_img_xds(dtype=np.float64)

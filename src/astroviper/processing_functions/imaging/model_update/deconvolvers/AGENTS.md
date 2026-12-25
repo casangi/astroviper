@@ -43,6 +43,11 @@ terms of one image are solved together. All results have the same form.
   also cleans smooth emission below the threshold that is significant at its
   scale. The imager sets the two on; `AspOptions` in `include/asp_clean.hpp`
   has them off.
+- In Stokes I the components that have the shape of the residual are only for
+  positive residual. Q, U and V can be negative. If these wide components had one
+  sign there, they would add false flux on the scales that no baseline measures.
+  So with beam models `asp_residual_component_positive_only` is `None`: only
+  Stokes I has one sign.
 - `src/asp_clean.cpp` lists where the algorithm is different from CASA's
   `AspMatrixCleaner` and why.
 

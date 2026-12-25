@@ -95,14 +95,17 @@ def test_one_region_is_the_model_update_of_the_image(deconvolver):
     of_region = of_image.copy(deep=True)
     n_l, n_m = of_image.sizes["l"], of_image.sizes["m"]
     with_regions = {"region_psf_xds": _region_psfs([psf], [(0, n_l, 0, n_m)])}
-    without = {}
+    without, controls = {}, {"gain": 0.2}
     if deconvolver == "hogbom":
         without["exact_psf_subtraction"] = True
         shape = (1, 1, 2, *psf.shape)
         without["subtraction_psf_cube"] = np.broadcast_to(psf, shape).copy()
+    else:
+        # In Q, where the source is negative, another value than in I.
+        controls["asp_residual_component_positive_only"] = None
     for threshold, max_iter in ((0.2, 1000), (0.02, 1000), (0.001, 30)):
         params = {
-            "gain": 0.2,
+            **controls,
             "max_iter_per_cycle_updated": max_iter,
             "threshold_per_cycle": threshold,
         }

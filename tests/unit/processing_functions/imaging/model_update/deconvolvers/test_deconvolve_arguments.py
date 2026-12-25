@@ -31,7 +31,7 @@ def test_pixel_deconvolvers_pass_every_argument_by_keyword(
         "residual_cube": object(),
         "psf_cube": object(),
         "model_cube": object(),
-        "deconvolve_params": object(),
+        "deconvolve_params": {"gain": 0.2},
         "processing_function_threads": 7,
         "mask_cube": object(),
         "kernels": object(),

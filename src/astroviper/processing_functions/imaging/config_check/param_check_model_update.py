@@ -175,7 +175,9 @@ def check_model_update(config, *, mode, require_complete=False):
     # --- Defaults with beam models ---
     # The imagers fill them in after this check; the configuration does not change.
     controls = complete_cycle_control_params(
-        controls, wide_field=config.get("beam_models") is not None
+        controls,
+        wide_field=config.get("beam_models") is not None,
+        deconvolver=deconvolver,
     )
 
     for name in ("threshold", "threshold_per_cycle"):
@@ -375,11 +377,14 @@ def check_model_update(config, *, mode, require_complete=False):
         "asp_residual_components",
         "asp_scale_significance",
         "asp_residual_component_floor_at_threshold",
-        "asp_residual_component_positive_only",
     )
     for name in boolean_controls:
         if name in controls:
             require_boolean(name, controls[name])
+    # None: the value depends on the Stokes parameter.
+    name = "asp_residual_component_positive_only"
+    if controls.get(name) is not None:
+        require_boolean(name, controls[name])
     for name in ("record_iteration_history", "exact_psf_subtraction"):
         if name in controls:
             check_deconvolver_capability(deconvolver, name, controls[name], mode=mode)

@@ -45,6 +45,9 @@ from typing import Any
 import numpy as np
 
 from astroviper.processing_functions.image_analysis import image_statistics as imgstats
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     EXTRA_CYCLES,
     NOISY_CYCLE_SAFETY,
@@ -633,7 +636,7 @@ def validate_entropy_params(cycle_control_params):
     )
 
 
-def complete_cycle_control_params(cycle_control_params, wide_field):
+def complete_cycle_control_params(cycle_control_params, wide_field, deconvolver=None):
     """The cycle controls with the defaults that depend on the beam models.
 
     All layers need the same values, so each calls this function at its entry. The
@@ -644,15 +647,23 @@ def complete_cycle_control_params(cycle_control_params, wide_field):
     cycle_control_params : dict
     wide_field : bool
         Whether the imager has ``beam_models``.
+    deconvolver : str, optional
+        The deconvolver of the model updates. It gets no control that only another one
+        takes, because the checks refuse these. ``None`` (default): all controls.
 
     Returns
     -------
     dict
-        A new dict. With ``wide_field`` a missing ``primary_beam_limit``,
-        ``polarization_threshold_fraction`` or ``min_psf_fraction`` is that of
-        :data:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics.WIDE_FIELD_CYCLE_CONTROL`.
+        A new dict. With ``wide_field`` the keys of
+        :data:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics.WIDE_FIELD_CYCLE_CONTROL`
+        that are missing have the values from there.
     """
-    defaults = WIDE_FIELD_CYCLE_CONTROL if wide_field else {}
+    defaults = dict(WIDE_FIELD_CYCLE_CONTROL) if wide_field else {}
+    if deconvolver in DECONVOLVERS:
+        own_controls = DECONVOLVERS[deconvolver].own_controls
+        for other in DECONVOLVERS.values():
+            for name in set(other.own_controls).difference(own_controls):
+                defaults.pop(name, None)
     return {**defaults, **cycle_control_params}
 
 

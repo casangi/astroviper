@@ -1,5 +1,7 @@
 """Clean the planes of a mosaic region by region, each region with its own PSF."""
 
+import functools
+
 import numpy as np
 import toolviper.utils.logger as logger
 
@@ -83,7 +85,8 @@ def model_update_by_regions(
         source in a square with a low level would be cleaned against the side lobes of
         those that another square leaves.
     deconvolve_params : dict
-        The other controls of the deconvolver.
+        The other controls of the deconvolver. ``asp_residual_component_positive_only`` can
+        be a tuple with one value for each polarization.
     processing_function_threads : int, optional
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
@@ -108,7 +111,9 @@ def model_update_by_regions(
 
     has_double_size_psf = DECONVOLVERS[deconvolver].subtracts_double_size_psf
 
-    def clean(residual, psf, model, mask, max_iter, threshold, with_history=False):
+    def clean(
+        params, residual, psf, model, mask, max_iter, threshold, with_history=False
+    ):
         """The counts and the stop code, and the RMS inside the mask after each iteration."""
         shape = (2 if has_double_size_psf else 1) * np.array(residual.shape)
         results = DECONVOLVERS[deconvolver].deconvolve(
@@ -116,7 +121,7 @@ def model_update_by_regions(
             psf_cube=cut_psf(psf, shape).astype(residual.dtype)[None, None, None],
             model_cube=model[None, None, None],
             deconvolve_params={
-                **deconvolve_params,
+                **params,
                 "max_iter_per_cycle_updated": max_iter,
                 "threshold_per_cycle": threshold,
                 "record_iteration_history": with_history,
@@ -140,10 +145,14 @@ def model_update_by_regions(
         for name in ("iterations_performed", "stop_code", "n_diverged_windows")
     }
     squares = region_psf_xds.SQUARE_PIXELS.values
+    positive_only = "asp_residual_component_positive_only"
     for plane in np.ndindex(planes):
-        time, channel, _ = plane
+        time, channel, polarization = plane
+        params = dict(deconvolve_params)
+        if isinstance(params.get(positive_only), tuple):
+            params[positive_only] = params[positive_only][polarization]
         found = _clean_plane(
-            clean,
+            functools.partial(clean, params),
             residual_cube[plane],
             region_psf_xds.POINT_SPREAD_FUNCTION.values[time, channel],
             model_cube[plane],

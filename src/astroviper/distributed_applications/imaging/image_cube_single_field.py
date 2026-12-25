@@ -483,7 +483,7 @@ def image_cube_single_field(
           signed peak of the residual inside the clean mask before the
           component (the peak the threshold test sees; for MT-MFS that of
           Taylor term zero, and for a residual-shaped component of Asp with
-          ``asp_residual_component_positive_only``, the default, the largest
+          ``asp_residual_component_positive_only`` the largest
           positive residual), the RMS of that residual inside the clean mask
           after it, the model flux after it, and the component: its pixel
           along ``l`` and ``m``, its scale in pixels (0 for a point, -1 for an
@@ -549,6 +549,12 @@ def image_cube_single_field(
           stay. In a test their largest residual was 3e-3 of the brightest
           source, and 1e-6 with ``False``.
           Asp only. Default ``True``. No CASA equivalent.
+        - ``asp_residual_component_positive_only`` : If ``True``, the components
+          shaped by the residual are only for positive residual. With ``None``
+          this is so for Stokes I, and the other planes get both signs: a plane
+          that can be negative gets a false flux on the scales that no baseline
+          measures if these wide components have only one sign. Asp only.
+          Default ``True``, with ``beam_models`` ``None``. No CASA equivalent.
         - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
           the residual smoothed with each of its initial scales and, once the
           peak is below ``threshold_per_cycle``, goes on cleaning the most
@@ -1432,7 +1438,9 @@ def image_cube_single_field(
     )
 
     cycle_control_params = complete_cycle_control_params(
-        cycle_control_params, wide_field=beam_models is not None
+        cycle_control_params,
+        wide_field=beam_models is not None,
+        deconvolver=deconvolver,
     )
 
     from astroviper.utils.io.image_store import check_image_output_destination

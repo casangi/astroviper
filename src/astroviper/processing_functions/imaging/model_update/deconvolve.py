@@ -829,6 +829,10 @@ def deconvolve(
 
     max_psf_fraction = deconvolve_params["max_psf_fraction"]
     min_psf_fraction = deconvolve_params["min_psf_fraction"]
+    positive_only = "asp_residual_component_positive_only"
+    if deconvolve_params.get(positive_only, True) is None:
+        stokes = img_xds.polarization.values.tolist()
+        deconvolve_params[positive_only] = tuple(name == "I" for name in stokes)
 
     # CLEAN mutates the residual/model numpy buffers in place. A lazy
     # (dask-backed) DataArray returns a *fresh* array from ``.values`` on every
@@ -1497,7 +1501,11 @@ def asp_clean(
         - ``asp_residual_component_positive_only`` : bool, the residual-shaped
           components take only positive residual (their peak is the largest
           positive residual in the mask); the Asp iterations clean the
-          negative residual. Default ``True``.
+          negative residual. Default ``True``. :func:`deconvolve` also takes
+          ``None``: ``True`` for Stokes I, and ``False`` for the other planes,
+          which can be negative. If these wide components had only one sign
+          there, they would add false flux on the scales that no baseline
+          measures.
         - ``asp_no_change_tolerance`` : float, an Asp iteration that changes
           the peak residual by less than this fraction of the previous peak
           counts as no change, and two such iterations switch to a Hogbom
@@ -1624,6 +1632,13 @@ def asp_clean(
 
         clean_cube = resolve(kernels, "asp", "clean_cube")
 
+    positive_only = deconvolve_params.get("asp_residual_component_positive_only", True)
+    if positive_only is None:
+        raise ValueError(
+            "asp_residual_component_positive_only must be True or False here, got None: "
+            "asp_clean does not know the Stokes parameters of its planes."
+        )
+
     return clean_cube(
         residual=residual_cube,
         psf=psf_cube,
@@ -1672,9 +1687,7 @@ def asp_clean(
         asp_significance_gain=float(
             deconvolve_params.get("asp_significance_gain", 0.3)
         ),
-        asp_residual_component_positive_only=bool(
-            deconvolve_params.get("asp_residual_component_positive_only", True)
-        ),
+        asp_residual_component_positive_only=bool(positive_only),
         asp_no_change_tolerance=float(
             deconvolve_params.get("asp_no_change_tolerance", 0.0)
         ),

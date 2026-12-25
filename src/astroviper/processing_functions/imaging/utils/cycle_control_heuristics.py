@@ -96,6 +96,14 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # declination 0 two of nine such fields still had 2e-6 and 3e-6 Jy in the restored image
     # with 0.52, and none had more than 1e-7 Jy with 0.6.
     "min_psf_fraction": 0.5,
+    # Only Stokes I. Asp starts with wide components that have the shape of the residual. In
+    # a plane with both signs they add false flux, on the scales that no baseline measures,
+    # if only the positive part gets them. Measured without noise on a nebula with structure
+    # of both signs in Q and U (true flux of I, Q and U: 168, 2.1 and 0.3 Jy). After 14
+    # updates the model had 5.4 and 4.3 Jy in Q and U with positive components and 0.9 and
+    # -0.4 Jy with both signs; with the wrong beam 1.0 and -0.1 Jy in V, which was empty. In
+    # I it had 29 Jy with positive components and 18 Jy with both signs.
+    "asp_residual_component_positive_only": None,
 }
 
 

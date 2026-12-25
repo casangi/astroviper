@@ -4015,18 +4015,22 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
 def test_defaults_with_beam_models():
     """They fill what the user did not give, in a new dict."""
     given = {"gain": 0.1, "primary_beam_limit": 0.2}
-    assert complete_cycle_control_params(given, wide_field=False) == given
-    assert complete_cycle_control_params(given, wide_field=True) == {
-        **given,
+    others = {
         "polarization_threshold_fraction": 0.5,
         "min_psf_fraction": 0.5,
+        "asp_residual_component_positive_only": None,
     }
+    assert complete_cycle_control_params(given, wide_field=False) == given
+    assert complete_cycle_control_params(given, wide_field=True) == given | others
     assert complete_cycle_control_params({}, wide_field=True) == {
         "primary_beam_limit": 0.05,
-        "polarization_threshold_fraction": 0.5,
-        "min_psf_fraction": 0.5,
+        **others,
     }
     assert given == {"gain": 0.1, "primary_beam_limit": 0.2}
+    # The check refuses a control that only another deconvolver has.
+    for deconvolver, n_of_others in (("asp", 0), ("hogbom", 1)):
+        completed = complete_cycle_control_params(given, True, deconvolver)
+        assert len(completed) == len(given | others) - n_of_others
 
 
 def test_plot_convergence_history_of_two_cycles():

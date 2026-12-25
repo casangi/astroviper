@@ -1,5 +1,7 @@
 """Adaptive Scale Pixel (Asp) CLEAN."""
 
+import numpy as np
+
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     DeconvolverPixels,
 )
@@ -47,16 +49,65 @@ class DeconvolverAsp(DeconvolverPixels):
         kernels: str | dict | None = None,
         input_checked=False,
     ):
-        """:meth:`DeconvolverPixels.deconvolve` by :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`."""
+        """:meth:`DeconvolverPixels.deconvolve` by :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.
+
+        ``asp_residual_component_positive_only`` can also be a tuple with one value for
+        each polarization plane.
+        """
         from astroviper.processing_functions.imaging.model_update import deconvolve
 
-        return deconvolve.asp_clean(
-            residual_cube=residual_cube,
-            psf_cube=psf_cube,
-            model_cube=model_cube,
-            deconvolve_params=deconvolve_params,
-            processing_function_threads=processing_function_threads,
-            mask_cube=mask_cube,
-            kernels=kernels,
-            input_checked=input_checked,
-        )
+        params = deconvolve_params or {}
+        name = "asp_residual_component_positive_only"
+        if not isinstance(params.get(name), tuple):
+            return deconvolve.asp_clean(
+                residual_cube=residual_cube,
+                psf_cube=psf_cube,
+                model_cube=model_cube,
+                deconvolve_params=params,
+                processing_function_threads=processing_function_threads,
+                mask_cube=mask_cube,
+                kernels=kernels,
+                input_checked=input_checked,
+            )
+
+        # One call has one value. Its planes must follow each other in memory.
+        positive_only, shape = params[name], residual_cube.shape[:3]
+        limits = ("max_iter_per_cycle_updated", "threshold_per_cycle")
+        per_plane = [key for key in limits if np.ndim(params.get(key)) == 3]
+        edges = [0, *np.flatnonzero(np.diff(positive_only)) + 1, shape[2]]
+        parts = []
+        for time, channel in np.ndindex(shape[:2]):
+            for first, last in zip(edges[:-1], edges[1:], strict=True):
+                planes = np.s_[time : time + 1, channel : channel + 1, first:last]
+                parts.append(
+                    deconvolve.asp_clean(
+                        residual_cube=residual_cube[planes],
+                        psf_cube=psf_cube[
+                            planes if psf_cube.shape[2] > 1 else planes[:2]
+                        ],
+                        model_cube=model_cube[planes],
+                        deconvolve_params={
+                            **params,
+                            **{key: params[key][planes] for key in per_plane},
+                            name: positive_only[first],
+                        },
+                        processing_function_threads=processing_function_threads,
+                        mask_cube=None if mask_cube is None else mask_cube[planes],
+                        kernels=kernels,
+                        input_checked=input_checked,
+                    )
+                )
+        return {key: _join([part[key] for part in parts], shape) for key in parts[0]}
+
+
+def _join(parts, shape):
+    """One result of the kernel for all planes, from those of the parts of a cube: an array,
+    or for the iteration history a list for each time, channel and polarization."""
+    if isinstance(parts[0], np.ndarray):
+        return np.concatenate(parts, axis=2).reshape(shape)
+    of_planes = iter([of_plane for part in parts for of_plane in part[0][0]])
+    n_time, n_channel, n_polarization = shape
+    return [
+        [[next(of_planes) for _ in range(n_polarization)] for _ in range(n_channel)]
+        for _ in range(n_time)
+    ]
