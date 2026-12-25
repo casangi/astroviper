@@ -50,6 +50,12 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
 )
+
+# The imager imports this module in a call. If that were the first import, while a test has
+# replaced a function that the module imports, it would keep the replacement.
+from astroviper.processing_functions.imaging.residual_update import (  # noqa: F401
+    predict_sky_model,
+)
 from astroviper.processing_functions.imaging.utils.plane_mapping import (
     get_polarization_map,
     get_time_map,
