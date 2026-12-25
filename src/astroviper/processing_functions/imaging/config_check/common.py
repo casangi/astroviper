@@ -92,12 +92,12 @@ def require_integer(name, value, *, minimum=0, allow_minus_one=False):
     from numbers import Integral
 
     if isinstance(value, bool) or not isinstance(value, Integral):
-        raise TypeError(f"{name} must be an integer.")
+        raise TypeError(f"{name} must be an integer, got {value!r}.")
     if allow_minus_one and value == -1:
         return
     if value < minimum:
         suffix = ", or -1" if allow_minus_one else ""
-        raise ValueError(f"{name} must be >= {minimum}{suffix}.")
+        raise ValueError(f"{name} must be >= {minimum}{suffix}, got {value!r}.")
 
 
 def require_boolean(name, value):
