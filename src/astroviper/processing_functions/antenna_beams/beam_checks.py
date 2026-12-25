@@ -242,6 +242,12 @@ def check_elevations(
         logger.warning(
             f"{np.mean(elevation < 0):.1%} of the pointings (each antenna at each time) "
             f"are below the horizon, the lowest at the elevation {elevation.min():.1f} deg."
+            + (
+                " The times, the positions of the antennas and the directions do not fit "
+                "each other."
+                if elevation.max() < 0
+                else ""
+            )
         )
     for i_model in np.unique(beam_model_map):
         grid = np.degrees(packed_beam_models[i_model].get("elevation", [0.0]))

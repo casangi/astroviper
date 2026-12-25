@@ -177,6 +177,7 @@ class ImagerCubeSingleField(ImagerCube):
         from astroviper.processing_functions.imaging.residual_update.predict_sky_model import (
             predict_sky_model_visibilities,
         )
+        from astroviper.utils.io.image_store import SKY_CONVENTIONS
 
         if image_data_variables_keep is None:
             image_data_variables_keep = []
@@ -311,7 +312,9 @@ class ImagerCubeSingleField(ImagerCube):
             residual_name = img_xds.attrs["data_groups"][image_data_group_out_name][
                 "sky"
             ]
-            img_xds[residual_name].attrs["sky_convention"] = "flat_noise"
+            img_xds[residual_name].attrs["sky_convention"] = SKY_CONVENTIONS[
+                "sky_residual"
+            ]
             T_flat_noise = time.time() - start
 
         return_df = pd.DataFrame(

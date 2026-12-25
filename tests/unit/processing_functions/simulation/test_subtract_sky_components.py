@@ -84,14 +84,17 @@ def _beam_models(basis):
 
 @pytest.mark.parametrize("basis", CENTERS)
 def test_only_the_other_sources_are_left(basis, monkeypatch):
-    """Also in single precision, in blocks of integrations and with a missing row."""
+    """Also in single precision, in blocks of integrations, with a missing row, and of
+    lazy data."""
     expected, observed, components = _observation(
         basis, (2.92e9, 2.94e9, 3.07e9), n_time=3, sources=field.SOURCES[:1]
     )
     single = observed.isel(polarization=[3, 0]).copy(deep=True)
     single["VISIBILITY"] = single.VISIBILITY.astype(np.complex64)
     single.UVW.values[1, 4] = np.nan
-    ps_xdt = {"all": observed.copy(deep=True), "single": single}
+    lazy = observed.copy(deep=True)
+    lazy.dataset = lazy.dataset.chunk(baseline_id=9)
+    ps_xdt = {"lazy": lazy, "single": single}
     visibility = single.VISIBILITY.values
     monkeypatch.setattr(module, "BLOCK_SAMPLES", 2 * observed.VISIBILITY[0].size)
     subtract_sky_components(
@@ -107,7 +110,7 @@ def test_only_the_other_sources_are_left(basis, monkeypatch):
     )
     assert abs(observed.VISIBILITY - expected.VISIBILITY).max() > 0.1
     np.testing.assert_allclose(
-        ps_xdt["all"].VISIBILITY, expected.VISIBILITY, rtol=0, atol=1e-9
+        ps_xdt["lazy"].VISIBILITY, expected.VISIBILITY, rtol=0, atol=1e-9
     )
     assert ps_xdt["single"].VISIBILITY.values is visibility
     difference = visibility - expected.VISIBILITY.values[..., [3, 0]]
@@ -134,6 +137,22 @@ def test_the_image_of_a_field_with_strong_sources_outside():
     assert max(values.max() for values in error.values()) < 1e-6, error
     assert timing_df.n_cycles.item() <= 14
     assert without["residual"].max() > 1e-3 and without["model"].max() > 1e-2, without
+
+
+def test_the_parameters_of_the_beams_act():
+    """The data come from simpler beams, which the parameters make of the beam models."""
+    models = [field.at_one_frequency_without_leakage(m) for m in field.BEAM_MODELS]
+    ms_xdt = field.observe(n_time=3, sources=[POINT], models=models)
+    assert np.abs(ms_xdt.VISIBILITY).max() > 0.1
+    subtract_sky_components(
+        {"ms_0": ms_xdt},
+        field.empty_image(field.CORRELATIONS["circular"]),
+        _observation()[2][:1],
+        _beam_models("circular"),
+        field.SIMPLER_BEAMS,
+        "base",
+    )
+    assert np.abs(ms_xdt.VISIBILITY).max() < 1e-9
 
 
 def test_a_beam_that_ends_before_the_sources():

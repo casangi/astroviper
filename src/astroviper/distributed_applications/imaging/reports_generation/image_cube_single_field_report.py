@@ -203,6 +203,7 @@ def image_cube_single_field_report(
         add_parameters_section,
         add_processing_section,
         add_report_time,
+        add_tree,
         report_files_directory,
         report_path,
     )
@@ -229,8 +230,23 @@ def image_cube_single_field_report(
             defaults=parameter_defaults,
             derived=_derived_parameters(parameters, grid),
         )
+        if return_dict.get("measurement_equation") is not None:
+            add_tree(
+                document,
+                return_dict["measurement_equation"],
+                caption="What the imaging with the beam models assumed, and how far "
+                "it used them (return_dict['measurement_equation']).",
+            )
         add_kernels_section(document, kernels, return_dict, kernel_selection)
-        _guarded(document, "The input section", _add_input, parameters)
+        _guarded(
+            document,
+            "The input section",
+            _add_input,
+            parameters,
+            image_store,
+            output_image_format,
+            available,
+        )
         add_processing_section(
             document,
             return_dict,
@@ -321,13 +337,16 @@ def image_cube_single_field_report(
     return path
 
 
-def _add_input(document, parameters):
+def _add_input(document, parameters, image_store, output_image_format, available):
     """The input processing set: its summary, the data groups of its MSv4s,
     and the field and phase direction against the image's."""
     from astropy.coordinates import SkyCoord
     from xradio.measurement_set import open_processing_set
 
     from astroviper.distributed_applications.reports.report import add_tree
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
     from astroviper.utils.data_tree import release_data_tree
     from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
 
@@ -379,16 +398,13 @@ def _add_input(document, parameters):
             f"The centre field {centre} (of {combined.sizes.get('field_name', 1)}) has "
             f"its phase centre at {field.to_string('hmsdms', precision=3)} ({frame})"
         )
-        phase_direction = (parameters.get("image_params") or {}).get("phase_direction")
-        if phase_direction is not None:
-            image = SkyCoord(
-                *np.ravel(np.asarray(phase_direction, dtype=np.float64))[:2],
-                unit="rad",
-                frame=frame,
-            )
+        if available:
+            img_xds = _open_variable(image_store, output_image_format, min(available))
+            direction, image_frame = image_reference_direction(img_xds)
+            image = SkyCoord(*direction, unit="rad", frame=image_frame)
             text += (
-                f"; the image's phase direction (image_params) is "
-                f"{image.to_string('hmsdms', precision=3)}, "
+                f"; the image's phase direction is "
+                f"{image.to_string('hmsdms', precision=3)} ({image_frame}), "
                 f'{field.separation(image).arcsec:.4g}" from it'
             )
         document.text(text + ".")
@@ -596,8 +612,8 @@ def _grid(parameters):
 
 
 def _derived_parameters(parameters, grid):
-    """The image grid, the imaging transform, the w term and the uv grid of
-    the run, worked out from its parameters."""
+    """The image grid, the imaging transform, the w term, the uv grid and the model
+    visibilities of the run, worked out from its parameters."""
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
         uv_grid_limit,
     )
@@ -640,6 +656,11 @@ def _derived_parameters(parameters, grid):
                 f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} kilo "
                 "wavelengths are gridded"
             )
+    if parameters.get("beam_models") is not None:
+        derived["model visibilities"] = (
+            "the direct sum over the pixels of the sky model, through the beam models "
+            "of the antennas, with the w term"
+        )
     return derived
 
 
@@ -766,6 +787,7 @@ def _add_uv_grid_coverage(document, return_dict, grid):
     """The samples beyond the uv grid, which the gridders leave out (the
     ``uv_grid_*`` columns of the node task timing of a run with a report)."""
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        largest_cell,
         uv_grid_limit,
     )
 
@@ -815,9 +837,7 @@ def _add_uv_grid_coverage(document, return_dict, grid):
     )
     if uv_max and grid is not None and "n_uv" in grid:
         # The cell at which the farthest sample is gridded (same grid size).
-        keep = min(
-            (n // 2 - grid["support"] // 2 - 0.5) / (n * uv_max) for n in grid["n_uv"]
-        )
+        keep = largest_cell(uv_max, grid["n_uv"], grid["support"])
         text += (
             f" The samples reach {uv_max / 1e3:.6g} kilo wavelengths: a cell of at "
             f'most {keep * _ARCSEC:.4g}" keeps them all.'

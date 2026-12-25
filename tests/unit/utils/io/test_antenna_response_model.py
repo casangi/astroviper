@@ -10,8 +10,10 @@ from astroviper.utils.io.antenna_response_model import (
 
 
 def test_default_and_named_models(tmp_path):
+    attrs = {"type": "zernike_polynomial_coefficients"}
     models = {
-        name: xr.Dataset({"X": ("x", [value])}) for name, value in (("a", 1), ("b", 2))
+        name: xr.Dataset({"X": ("x", [value])}, attrs=attrs)
+        for name, value in (("a", 1), ("b", 2))
     }
     store = str(tmp_path / "models.arm.zarr")
     root = xr.Dataset(attrs={"default_node": "b"})
@@ -29,5 +31,13 @@ def test_default_and_named_models(tmp_path):
     with pytest.raises(KeyError, match=r"default_node.*\['a', 'b'\]"):
         load_antenna_response_model(without_default)
     for missing in (str(tmp_path / "missing.arm.zarr"), store + "/c"):
-        with pytest.raises(FileNotFoundError):
-            load_antenna_response_model(missing)
+        with pytest.raises(FileNotFoundError) as error:
+            load_beam_models([airy_disk, missing])
+        assert error.value.__notes__ == ["This is about beam_models[1]."]
+
+    # The data in the place of the beams.
+    processing_set = str(tmp_path / "data.ps.zarr")
+    xr.DataTree.from_dict({"ms_0": xr.Dataset({"UVW": 0})}).to_zarr(processing_set)
+    for other in (processing_set, processing_set + "/ms_0"):
+        with pytest.raises(ValueError, match=f"{other} has no antenna response model"):
+            load_antenna_response_model(other)

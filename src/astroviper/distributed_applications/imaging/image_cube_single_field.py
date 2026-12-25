@@ -205,6 +205,12 @@ def image_cube_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    beam_models: list | None = None,
+    beam_model_map: list | dict | None = None,
+    beam_params: dict | None = None,
+    pointing: str = "pointing_table",
+    parallactic_angle_site: str | None = None,
+    sky_components: list | None = None,
 ):  # -> Tuple[xr.Dataset, dict]:
     """
     Create a spectral cube.
@@ -237,8 +243,9 @@ def image_cube_single_field(
     image_store : str
         Path/URL of the on-disk Zarr image cube.
     image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
         ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
         ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
         the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -249,6 +256,10 @@ def image_cube_single_field(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
+        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+        with ``beam_models`` takes that of the phase centre of the data by default, and
+        its node task needs it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -369,10 +380,11 @@ def image_cube_single_field(
           Pixels where the primary beam is below this fraction are excluded
           from cleaning. A masking cutoff, distinct from ``threshold``. Cube
           imaging reads this key (default 0). With ``beam_models`` the default is
-          0.05 and less than 1e-4 is refused, because the sky is not known where
-          no beam reaches. Strong sources in the sidelobes of the beam need a
-          lower limit, such as 0.005: a source that is not cleaned leaves its
-          sidelobes in the whole image. Continuum imaging instead takes
+          0.05 and less than 0.005 is refused: where the beams are weaker, the
+          errors and the noise of the image make false sources, which grow in every
+          cycle. Strong sources in the sidelobes of the beam need a lower limit
+          than 0.05: a source that is not cleaned leaves its sidelobes in the
+          whole image. Continuum imaging instead takes
           the top-level ``primary_beam_limit`` (default 0.2) and injects it into
           cycle control so cleaning and PB correction use one cutoff.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
@@ -785,7 +797,9 @@ def image_cube_single_field(
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        imaging within it. With ``beam_models`` its pixels where
+        ``PRIMARY_BEAM`` is below 0.005 are not cleaned, and a warning tells their
+        number. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional
@@ -920,8 +934,9 @@ def image_cube_single_field(
     msv2_open_options : dict, optional
         Options of XRADIO's ``xradio_msv2`` engine for a Measurement Set v2
         ``ps_store`` (ignored for a processing set); they override the
-        driver's defaults: ``with_pointing=False`` (the imaging does not read
-        the pointing) and ``partition_cache="read"`` unless the environment
+        driver's defaults: ``with_pointing=False`` (``True`` with ``beam_models``
+        and ``pointing="pointing_table"``, which refuse ``False``: other imaging
+        does not read the pointing) and ``partition_cache="read"`` unless the environment
         variable ``XRADIO_MSV2_PARTITION_CACHE`` is set (partitions stored in
         the Measurement Set by an earlier open are used, but none are stored:
         the run never writes into its input). A ``partition_cache`` mode that
@@ -972,7 +987,8 @@ def image_cube_single_field(
         store version 3): per channel the primary-beam limit mask at the
         ``primary_beam_limit`` of ``cycle_control_params`` (0.2,
         findContinuum's default, when the key is absent, although cube
-        imaging then cleans to a limit of 0) and the spectrum mask above
+        imaging then cleans to a limit of 0; with ``beam_models`` both take
+        0.05) and the spectrum mask above
         0.21 inside it, their tile occupancy, the count, minimum and maximum
         of the finite residual and the count and minimum of the finite
         primary beam inside the limit, and with the Dask backend the
@@ -1032,6 +1048,100 @@ def image_cube_single_field(
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
 
+    beam_models : list of str, dict or xarray.Dataset, or None, optional
+        Beams of the antennas, as ``simulate_processing_set`` takes them
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
+        dicts, beam polynomial datasets and aperture (Zernike) models, which have a
+        full Jones matrix. The distributed application and the node task also take an
+        aperture model as its path: ``<name>.arm.zarr`` for the default model of a
+        store, or ``<name>.arm.zarr/<model>``. Give paths where you can: a dataset goes
+        to every task through the graph, and a path is opened there. ``None`` (default):
+        no beam enters the prediction of the visibilities, and the primary beam is that
+        of ``primary_beam_params``.
+        With beam models every pixel of the sky model is a point source, and its
+        visibilities are the exact sum: through the Jones matrices of the two
+        antennas, each with its own pointing and parallactic angle, with the ``w``
+        term. The gridder makes only the images. So the residual is zero where the
+        sky model is right, also with beams that are different, turn on the sky or
+        mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
+        (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
+        the same in all Stokes planes. The residual, the sky model and the apparent
+        restored image are the sky times this beam and have flat noise in Stokes I;
+        the primary beam corrected image is the sky. Q and U refer to north at each
+        pixel. The time of the sum is proportional to the visibilities times the
+        pixels of the sky model that are not zero. ``kernels`` chooses its implementation
+        (``vis``), and ``single_precision_image`` sets the precision of its result. One
+        thread of the reference does about 2e7 visibilities times pixels in a second. A
+        model that holds noise, or the wide components of Asp, fills the image and makes
+        every prediction slow: give a ``threshold`` of some times the noise, or a mask.
+        The visibilities must be corrected for the parallactic angle of each antenna
+        at the phase centre, which must be one, at the centre of the image. The
+        processing functions need them with their geometry, from
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
+        which the node task calls. A sample counts as flagged if in one correlation its
+        weight is not positive or its visibility not finite, or if its ``uvw`` is not
+        finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
+        deconvolvers and masks and the other options work as without beam models, also
+        ``report`` and ``find_continuum_first_round`` of the application. The other
+        imaging applications do not take beam models.
+        A warning tells of channels without a valid sample, and of a strong source where
+        ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
+        sidelobes stay in the whole image.
+        The imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above
+        0.16 turns at the farthest pixel that the sky model can use, given by
+        ``primary_beam_limit`` or ``clean_mask``; above 0.07 turns the cycles are slow
+        and the sky model can keep false components. The attribute
+        ``measurement_equation`` of the image tells this phase, the radius up to which
+        the beams were used, and what was assumed
+        (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
+    beam_model_map : dict of int, sequence of int, or None, optional
+        Number in ``beam_models`` of the beam model of each antenna:
+        ``{antenna name: number}``, or a list in the order of the antennas of the data.
+        The names are those of ``antenna_xds``; XRADIO calls the antennas of a
+        Measurement Set v2 ``<antenna>_<station>``. A dict serves Measurement Sets with
+        different antennas, and may have more antennas than the data; a list needs the
+        same antennas in all of them.
+        ``None`` (default): all antennas have the one model of ``beam_models``.
+    beam_params : dict or None, optional
+        Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
+        of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an
+        image from two correlations); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"extrapolate"`` (default), the far field of the
+        fitted aperture field, with sidelobes at the right places, but not measured
+        there (the attribute ``measurement_equation`` of the image tells how far it
+        was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        models and beam polynomials always end at their own radius.
+    pointing : {"pointing_table", "phase_center"}, optional
+        Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
+        each antenna points where the pointing table of the data (``pointing_xds``)
+        tells, interpolated to the times of the visibilities; data without a pointing
+        table are refused. ``"phase_center"``: every antenna points at the phase
+        centre.
+    parallactic_angle_site : {"antenna", "array"} or None, optional
+        Place whose vertical is the azimuth axis of the antennas, for their
+        parallactic angles and elevations: ``"antenna"``, each antenna stands on
+        its own horizon, or ``"array"``, all mounts are parallel to the vertical at
+        the reference position of the array, so that all antennas have one
+        parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
+        ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
+        axis of an equatorial mount is that of the Earth.
+    sky_components : list of dict or None, optional
+        Known sources that are subtracted from the data once, before the imaging; the
+        images do not hold them. It is for strong sources outside of the image: the sky
+        model has only the pixels of the image, and the sidelobes of such a source would
+        stop the cycles. Needs ``beam_models``, through which the sources are seen as in
+        the prediction. The components are those of ``simulate_processing_set``
+        (:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame
+        of the image. ``flux`` is the true flux density in Jy, not that behind the
+        primary beam: a scalar for a source without polarization, or the four
+        correlations, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
+        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones, not Stokes parameters. Its
+        axis of the frequency is that of the image channels, or has length 1; an axis of
+        the time must have length 1. ``None`` (default): nothing is subtracted.
+
     Returns
     -------
     dict
@@ -1076,12 +1186,19 @@ def image_cube_single_field(
           planes ``(frequency, polarization)`` of each image variable had no
           beam fit before the run filled its ``BEAMS`` rows; ``None`` for
           Zarr), ``parameters`` (a copy of the call's arguments, those of a
-          ``parameters_file`` included), ``kernels`` (the value the node
+          ``parameters_file`` included; a dataset in ``beam_models`` is its
+          name), ``kernels`` (the value the node
           tasks were given), ``parameter_defaults`` (the defaults of this
           function's signature), ``kernel_selection`` (``{kernel:
           implementation}`` of ``kernels``; ``None`` without),
           ``known_sky_image`` (``report_known_sky_image``), ``fft_backend``
           and ``processing_function_threads`` (as resolved).
+        * ``"measurement_equation"``, with ``beam_models``: what the imaging
+          assumed and how far it used the beam models, from
+          :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`.
+          A Zarr image has it as an attribute. There each image of the sky also has
+          the attribute ``sky_convention``: ``"flat_noise"``, the sky times
+          ``PRIMARY_BEAM``, or ``"flat_sky"``.
         * ``"report"`` is the path of the report file written (``None``
           without one, for ``report="notebook"`` and when the report failed;
           :func:`make_report` makes it later from this dict). With a report
@@ -1091,7 +1208,8 @@ def image_cube_single_field(
           ``find_continuum_first_round=True``) is ``{"store",
           "primary_beam_limit", "complete", "moments_complete"}``: the path of
           the first-round store, the ``primary_beam_limit`` of
-          ``cycle_control_params`` (0.2 when the key is absent), ``True``, and
+          ``cycle_control_params`` (when the key is absent 0.2, or 0.05 with
+          ``beam_models``), ``True``, and
           per spectral window whether its moments are in the store (every
           channel added exactly once, every slot saved and merged; never with
           MPI); ``None`` when a chunk or its first round could not be
@@ -1152,7 +1270,14 @@ def image_cube_single_field(
     """
     # The call as made, for the report: a copy, which the caller's later
     # changes do not reach and which shares no default list of this function.
-    call_parameters = copy.deepcopy(dict(locals()))
+    call_parameters = dict(locals())
+    if beam_models is not None:
+        from astroviper.processing_functions.imaging.config_check.wide_field import (
+            describe_beam_models,
+        )
+
+        call_parameters["beam_models"] = describe_beam_models(beam_models)
+    call_parameters = copy.deepcopy(call_parameters)
     from astroviper.utils.data_partitioning import resolve_processing_function_threads
 
     processing_function_threads = resolve_processing_function_threads(
@@ -1172,6 +1297,14 @@ def image_cube_single_field(
             )
 
             check_find_continuum_first_round(image_params, output_image_format)
+
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        complete_cycle_control_params,
+    )
+
+    cycle_control_params = complete_cycle_control_params(
+        cycle_control_params, wide_field=beam_models is not None
+    )
 
     from astroviper.utils.io.image_store import check_image_output_destination
 
@@ -1262,6 +1395,8 @@ def image_cube_single_field(
             open_processing_set_msv2,
         )
 
+        if beam_models is not None and pointing == "pointing_table":
+            msv2_open_options = {**(msv2_open_options or {}), "with_pointing": True}
         ps_xdt = open_processing_set_msv2(
             ps_store, scan_intents=scan_intents, msv2_open_options=msv2_open_options
         )
@@ -1271,8 +1406,22 @@ def image_cube_single_field(
     timing_distributed_application["T_open_processing_set"] = time.time() - start
     if len(ps_xdt) == 0:
         raise ValueError("The Processing Set is empty after the requested selection.")
-    # One beam for all tasks.
-    primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)
+    if beam_models is None:
+        # One beam for all tasks.
+        primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)
+    else:
+        from astroviper.processing_functions.coordinates.observation_geometry import (
+            phase_center_frame,
+        )
+
+        # The antennas point in the frame of the image. ICRS and FK5 differ by up to
+        # 0.03 arcsec: by default it is that of the data.
+        image_params = {
+            "direction_reference": phase_center_frame(
+                next(iter(ps_xdt.values())), processing_set_data_group_name
+            ),
+            **image_params,
+        }
 
     # Create an empty image on disk with the correct coordinates and dimensions.
     img_xds = make_empty_image_xds(
@@ -1302,6 +1451,16 @@ def image_cube_single_field(
             ),
             fft_padding=image_params.get("fft_padding"),
             gridder=gridder,
+            visibility_bytes=(
+                0
+                if beam_models is None
+                else _largest_visibility_bytes(
+                    ps_xdt,
+                    img_xds.frequency.values,
+                    processing_set_data_group_name,
+                    correlation_coords,
+                )
+            ),
         )
     )
 
@@ -1366,6 +1525,12 @@ def image_cube_single_field(
     input_params["output_image_format"] = output_image_format
     input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
     input_params["report_statistics"] = report is not None
+    input_params["beam_models"] = beam_models
+    input_params["beam_model_map"] = beam_model_map
+    input_params["beam_params"] = beam_params
+    input_params["pointing"] = pointing
+    input_params["parallactic_angle_site"] = parallactic_angle_site
+    input_params["sky_components"] = None
 
     node_task_data_mapping = map_tasks_to_input(
         parallel_coords,
@@ -1399,7 +1564,10 @@ def image_cube_single_field(
 
         start = time.time()
         add_lazy_input_data(
-            ps_xdt, node_task_data_mapping, processing_set_data_group_name
+            ps_xdt,
+            node_task_data_mapping,
+            processing_set_data_group_name,
+            load_sub_datasets=beam_models is not None,
         )
         timing_distributed_application["T_add_lazy_input_data"] = time.time() - start
 
@@ -1414,6 +1582,20 @@ def image_cube_single_field(
         timing=timing_distributed_application,
     )
     img_xds.attrs["input_validation"] = spectral_diagnostics
+    if beam_models is not None:
+        from astroviper.node_tasks.imaging.config_check import (
+            preflight_wide_field_inputs,
+        )
+
+        start = time.time()
+        img_xds.attrs["measurement_equation"] = preflight_wide_field_inputs(
+            ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}
+        )
+        if sky_components is not None:
+            _give_sky_components_to_tasks(
+                node_task_data_mapping, sky_components, img_xds
+            )
+        timing_distributed_application["T_input_preflight"] += time.time() - start
 
     # The chunk engine's node-task loader reconstructs the processing set from the
     # data group's variables only, so it needs the resolved role->variable
@@ -1446,7 +1628,11 @@ def image_cube_single_field(
             parallel_coords=parallel_coords,
             compressor=compressor,
             double_precision=not single_precision_image,
-            data_variable_definitions="imaging",
+            data_variable_definitions=(
+                "imaging"
+                if beam_models is None
+                else _definitions_with_sky_conventions(single_precision_image)
+            ),
             image_chunking=image_chunking,
             image_sharding=image_sharding,
         )
@@ -1582,11 +1768,22 @@ def image_cube_single_field(
     # task's own dict, whose monitor series are folded in here as the reduce
     # folds them in.
     imaging_dict["input_validation"] = spectral_diagnostics
+    if beam_models is not None:
+        imaging_dict["measurement_equation"] = img_xds.attrs["measurement_equation"]
     imaging_dict["compute_resources"] = compute_resources
     imaging_dict["timing_node_tasks"] = with_resource_usage(
         imaging_dict["timing_node_tasks"], imaging_dict.pop("resource_usage", None)
     )
     _log_uv_grid_coverage(imaging_dict["timing_node_tasks"])
+    if beam_models is not None:
+        from astroviper.processing_functions.imaging.utils.wide_field_record import (
+            wide_field_warnings,
+        )
+
+        for message in wide_field_warnings(
+            imaging_dict["deconvolution"], cycle_control_params["primary_beam_limit"]
+        ):
+            logger.warning(message)
 
     timing_distributed_application["T_find_continuum_first_round_write"] = 0.0
     timing_distributed_application["T_find_continuum_first_round_drain"] = 0.0
@@ -1904,6 +2101,107 @@ def _kept_image_variables(
             if variable not in image_data_variables_keep
         ]
     return image_data_variables_keep
+
+
+def _give_sky_components_to_tasks(node_task_data_mapping, sky_components, img_xds):
+    """Check the known sources and give each task those of its image channels.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The node tasks by task ID. Changed in place: each task gets the key
+        ``"sky_components"``.
+    sky_components : list of dict
+        The known sources of the run.
+    img_xds : xarray.Dataset
+        The image of the run.
+    """
+    from astroviper.processing_functions.simulation.sky_components import (
+        normalize_sky_components,
+        slice_sky_components,
+    )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
+
+    _, frame = image_reference_direction(img_xds)
+    components = normalize_sky_components(
+        sky_components, 1, img_xds.sizes["frequency"], frame
+    )
+    for task in node_task_data_mapping.values():
+        task["sky_components"] = slice_sky_components(
+            components, slice(None), task["task_coords"]["frequency"]["slice"]
+        )
+
+
+def _largest_visibility_bytes(
+    ps_xdt, image_frequencies, data_group_name, correlation_coords
+):
+    """The memory of the visibilities of the image channel that has the most of them.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        The processing set. Only the metadata is read.
+    image_frequencies : numpy.ndarray
+        Frequencies of the image channels in Hz.
+    data_group_name : str
+        Data group that is imaged.
+    correlation_coords : list of str
+        The correlations that the tasks load.
+
+    Returns
+    -------
+    float
+        Bytes in a node task that images this channel with beam models.
+    """
+    import numpy as np
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    # For a time, baseline, data channel and correlation, by the precision of the stored
+    # visibilities: the data, the model, the residual, the exact sum and the work of the
+    # gridder. Measured with w_projection; the other gridders took two thirds of it.
+    sample_bytes = {"complex64": 101, "complex128": 130}
+    total = np.zeros(len(image_frequencies))
+    for ms_xdt in ps_xdt.values():
+        visibility = ms_xdt[
+            ms_xdt.attrs["data_groups"][data_group_name]["correlated_data"]
+        ]
+        n_sample = (
+            visibility.sizes["time"]
+            * visibility.sizes["baseline_id"]
+            * len(correlation_coords)
+        )
+        # The rule by which a task selects its data.
+        image_channel = map_to_nearest_coordinate(
+            ms_xdt.frequency.values, image_frequencies
+        )
+        np.add.at(
+            total,
+            image_channel[image_channel >= 0],
+            n_sample * sample_bytes[visibility.dtype.name],
+        )
+    return total.max()
+
+
+def _definitions_with_sky_conventions(single_precision_image):
+    """The definitions of the stored image variables, in which each image of the sky has
+    the attribute ``sky_convention`` that the imager gives it with beam models."""
+    from astroviper.utils.io.image_store import (
+        SKY_CONVENTIONS,
+        imaging_data_variables_and_dims_double_precision,
+        imaging_data_variables_and_dims_single_precision,
+    )
+
+    definitions = (
+        imaging_data_variables_and_dims_single_precision
+        if single_precision_image
+        else imaging_data_variables_and_dims_double_precision
+    )
+    return definitions | {
+        key: {**definitions[key], "attrs": {"sky_convention": convention}}
+        for key, convention in SKY_CONVENTIONS.items()
+    }
 
 
 def _create_empty_fits_images(
@@ -2326,6 +2624,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
     exact_psf_subtraction=False,
     fft_padding=None,
     gridder="anti_alias",
+    visibility_bytes=0,
 ):
     """Determine the mapping parallelism (number of frequency chunks) for cube
     imaging.
@@ -2364,6 +2663,8 @@ def calculate_mapping_parallelism_for_cube_imaging(
         The gridder's name. One that has a kernel and accumulates images
         (``"w_projection"``) also holds a double precision plane of the padded
         grid. Default ``"anti_alias"``.
+    visibility_bytes : float, optional
+        Memory of the visibilities of a channel, in bytes. Default 0.
 
     Returns
     -------
@@ -2392,6 +2693,9 @@ def calculate_mapping_parallelism_for_cube_imaging(
             * img_xds.sizes["polarization"]
             * img_xds.sizes["time"]
         )
+        # The images need no term of their own with beam models: with four
+        # polarizations in single precision a channel takes 126 bytes per image pixel
+        # with them and 119 without them (measured), of 173.
         fudge_factor = 1.2
         if single_precision_image:
             memory_singleton_chunk = fudge_factor * (
@@ -2434,6 +2738,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
                 + n_grid * (img_xds.sizes["polarization"] + 4) * complex_bytes
             )
             memory_singleton_chunk += fudge_factor * subtraction_bytes / (1024**3)
+        memory_singleton_chunk += fudge_factor * visibility_bytes / (1024**3)
 
         logger.info(
             "Memory required for a single frequency channel: "

@@ -4,6 +4,7 @@ import os
 from functools import cache
 
 import numpy as np
+import xarray as xr
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.beam_models import beam_model_kind
@@ -36,14 +37,23 @@ from astroviper.utils.polarization_labels import polarization_basis
 W_PHASE_WARNING = 0.07
 W_PHASE_LIMIT = 0.16
 
-# Where no beam reaches, PRIMARY_BEAM is not 0 but about 1e-5.
-_SMALLEST_PRIMARY_BEAM_LIMIT = 1e-4
+# The sky model has no flux where PRIMARY_BEAM is smaller: there the cycles make false
+# sources of the errors of the image and of its noise, which grow without an end.
+SMALLEST_PRIMARY_BEAM_LIMIT = 5e-3
+
+# Largest distance (rad) of the edge of an image from its centre. The sky ends at 1, and an
+# image of all of it can be a little larger.
+_LARGEST_HALF_WIDTH = 2.0
 
 # Largest distance of the centre of the image from the phase centre, in cells.
 _CENTER_TOLERANCE = 0.01
 
 # The radius of a beam is calculated at frequencies with this step in their logarithm.
 _FREQUENCY_STEP = 0.02
+
+# Largest difference between the dish of a beam model and that of its antennas, as a part of
+# the latter. Analytic models have an effective diameter, 11 % smaller for ALMA.
+_DISH_TOLERANCE = 0.2
 
 
 def resolve_imaging_beam_params(beam_params):
@@ -69,6 +79,25 @@ def resolve_imaging_beam_params(beam_params):
     )
 
 
+def describe_beam_models(beam_models):
+    """Beam models for a record of the parameters of a run.
+
+    Parameters
+    ----------
+    beam_models : list of str, dict or xarray.Dataset
+
+    Returns
+    -------
+    list
+        Paths and analytic dicts as they are. A dataset, which can be large, is its name:
+        that of its group in the store, or the telescope and the type of the antenna.
+    """
+    return [
+        _name_of_dataset(model) if isinstance(model, xr.Dataset) else model
+        for model in beam_models
+    ]
+
+
 def check_wide_field_params(config):
     """Check ``beam_models`` and the parameters that belong to them.
 
@@ -80,7 +109,7 @@ def check_wide_field_params(config):
 
     Raises
     ------
-    TypeError, ValueError
+    KeyError, TypeError, ValueError
     """
     beam_models = config.get("beam_models")
     if beam_models is None:
@@ -123,11 +152,32 @@ def check_wide_field_params(config):
     limit = (config.get("cycle_control_params") or {}).get("primary_beam_limit")
     if limit is not None:
         check_primary_beam_limit(limit)
-        if limit < _SMALLEST_PRIMARY_BEAM_LIMIT:
+        if limit < SMALLEST_PRIMARY_BEAM_LIMIT:
             raise ValueError(
                 "cycle_control_params['primary_beam_limit'] must be at least "
-                f"{_SMALLEST_PRIMARY_BEAM_LIMIT} with beam_models, got {limit}: the sky "
-                "is not known where no beam reaches, and PRIMARY_BEAM is not 0 there."
+                f"{SMALLEST_PRIMARY_BEAM_LIMIT} with beam_models, got {limit}: where the "
+                "beams are weaker, the sky model gets false sources."
+            )
+
+    # --- Frame of the image ---
+    # A node task makes its image before it loads the data: it cannot take their frame.
+    image_params = config.get("image_params", {})
+    if "task_coords" in config and "direction_reference" not in image_params:
+        raise KeyError(
+            "With beam_models a node task needs image_params['direction_reference'], the "
+            "frame of phase_direction, 'fk5' or 'icrs'."
+        )
+
+    # --- Size of the image ---
+    if "image_size" in image_params and "cell_size" in image_params:
+        half_width = 0.5 * np.multiply(
+            image_params["image_size"], np.abs(image_params["cell_size"])
+        )
+        if half_width.max() > _LARGEST_HALF_WIDTH:
+            raise ValueError(
+                "image_params['image_size'] times 'cell_size' reaches "
+                f"{half_width.max():.3g} rad from the centre of the image, and the sky "
+                "ends at 1: cell_size is in radians."
             )
 
     # --- Mueller matrix ---
@@ -136,7 +186,6 @@ def check_wide_field_params(config):
     selection = resolve_imaging_beam_params(config.get("beam_params"))[
         "mueller_selection"
     ]
-    image_params = config.get("image_params", {})
     if (
         "polarization_coords" in image_params
         and "instrument_polarization_basis" in config
@@ -195,59 +244,32 @@ def observation_geometry(ms_name, ms_xdt, image_frame):
     return geometry_xds
 
 
-def check_wide_field_data(
-    ps_xdt, img_xds, config, *, largest_w=None, log_warnings=True
-):
-    """Check that the data of one field fit the image, the beam models and the gridder.
-
-    Nothing is changed. The radius up to which the image uses the beams, and with it the
-    phase of the w term, are estimates: from the largest ``|w|`` of all samples, also
-    flagged ones, and the power beam of the widest beam model of each Measurement Set. A
-    part of the data does not get larger values than all.
+def observation_geometries(ps_xdt, img_xds, one_phase_center=True):
+    """The ``observation_geometry_xds`` of all Measurement Sets of an image.
 
     Parameters
     ----------
     ps_xdt : xarray.DataTree or dict
-        Measurement Sets ``{name: node}`` with the channels that the image uses, and with
-        the sub-datasets ``antenna_xds`` and ``observation_geometry_xds``.
+        Measurement Sets ``{name: node}``.
     img_xds : xarray.Dataset
         The image. Its coordinates and its reference direction are read.
-    config : mapping
-        The parameters of the caller: ``beam_models`` in memory, ``beam_params``,
-        ``gridder``, ``clean_mask`` (an array or ``None``),
-        ``processing_set_data_group_name``, and ``cycle_control_params`` with the defaults of
-        :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
-    largest_w : dict of float, optional
-        The largest ``|w|`` (m) of each Measurement Set (:func:`largest_abs_w`). ``None``
-        (default): from ``uvw``, which is then in memory.
-    log_warnings : bool, optional
-        False for a function that sees only one channel of many. Its image has the record.
+    one_phase_center : bool, optional
+        True (default): all data must have one phase centre, that of the image. The
+        gridders and the setup of one field need this.
 
     Returns
     -------
-    dict
-        The attribute ``measurement_equation`` of the image, with values for JSON:
-
-        - ``prediction``, ``polarization_frame``, ``parallactic_angle_correction`` and
-          ``primary_beam``: what they mean, in words,
-        - ``parallactic_angle_site``: the one that was used,
-        - ``beam_models``: for each one that an antenna has, its ``number`` and ``name``,
-          its valid radius ``max_rad_1GHz`` (``None`` for a model without one), the
-          largest radius that the image uses, ``largest_used_rad_1GHz``, and whether it
-          was ``extrapolated``. Both radii are in rad at 1 GHz, from the direction in
-          which the antenna points,
-        - ``largest_w_phase``: ``|w| (1 - n)`` at the farthest pixel that the sky model
-          can use, in turns.
+    dict of xarray.Dataset
+        By the name of the Measurement Set.
 
     Raises
     ------
     KeyError
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
-        If the image has no reference direction or one in another frame than the data, if
-        there is more than one phase centre or it is not the centre of the image, if a
-        beam model has other receptors than the data, and if the gridder leaves out a w
-        term that is too large.
+        If the image has no reference direction or one in another frame than the data, and,
+        with ``one_phase_center``, if there is more than one phase centre or it is not the
+        centre of the image.
     """
     reference = image_reference_direction(img_xds)
     if reference is None:
@@ -259,12 +281,85 @@ def check_wide_field_data(
         ms_name: observation_geometry(ms_name, ms_xdt, reference[1])
         for ms_name, ms_xdt in ps_xdt.items()
     }
-    _check_phase_center(geometry.values(), img_xds, reference)
+    if one_phase_center:
+        _check_phase_center(geometry.values(), img_xds, reference)
+    return geometry
 
+
+def check_wide_field_data(
+    ps_xdt, img_xds, config, *, largest_w=None, log_warnings=True
+):
+    """Check that the data of one field fit the image, the beam models and the gridder.
+
+    Nothing is changed. The radius up to which the image uses the beams, and with it the
+    phase of the w term, are estimates: from the largest ``|w|`` of all samples, also
+    flagged ones, and the power beam of the widest beam model of each Measurement Set. A
+    part of the data does not get larger values than all.
+
+    A warning is about what can be meant so, but is often a mistake: a gridder without the
+    w term, a beam model that is used beyond the radius for which it was made, that has
+    leakage which the image does not show, or that is for another dish, antennas that point
+    elsewhere, and known sources behind the end of a beam.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}`` with the channels that the image uses, and with
+        the sub-datasets ``antenna_xds`` and ``observation_geometry_xds``.
+    img_xds : xarray.Dataset
+        The image. Its coordinates and its reference direction are read.
+    config : mapping
+        The parameters of the caller: ``beam_models`` in memory, ``beam_params``,
+        ``gridder``, ``clean_mask`` (an array or ``None``), ``sky_components``,
+        ``processing_set_data_group_name``, and ``cycle_control_params`` with the defaults of
+        :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
+    largest_w : dict of float, optional
+        The largest ``|w|`` (m) of each Measurement Set (:func:`largest_abs_w`). ``None``
+        (default): from ``uvw``, which is then in memory.
+    log_warnings : bool, optional
+        False for a function that sees only one channel of many. Its image has the record.
+
+    Returns
+    -------
+    dict
+        The attribute ``measurement_equation`` of the image, with values for JSON. It tells
+        how the image was made:
+
+        - ``prediction``, ``polarization_frame``, ``parallactic_angle_correction`` and
+          ``primary_beam``: what they mean, in words,
+        - ``gridder``, ``beam_params``, ``primary_beam_limit`` and
+          ``polarization_threshold_fraction``: the parameters with their defaults,
+        - ``pointing`` and ``parallactic_angle_site``: those that were used,
+        - ``pointing_offset``: 90 % of the pointings, each antenna at each time, are at
+          most so far (rad) from the phase centre,
+        - ``beam_models``: for each one that an antenna has, its ``number`` and ``name``,
+          the number of these antennas, ``n_antenna``, its valid radius ``max_rad_1GHz``
+          (``None`` for a model without one), the largest radius at which the image or a
+          known source uses it, ``largest_used_rad_1GHz``, and whether it was
+          ``extrapolated``. Both radii are in rad at 1 GHz, from the direction in which
+          the antenna points,
+        - ``largest_w_phase``: ``|w| (1 - n)`` at the farthest pixel that the sky model
+          can use, in turns,
+        - ``sky_components``, if the caller has this parameter: the known sources that are
+          subtracted from the data, with ``kind``, ``name``, ``ra_dec`` (rad) and
+          ``largest_flux``, the largest Stokes I of a channel (Jy).
+
+    Raises
+    ------
+    KeyError
+        If a Measurement Set has no ``observation_geometry_xds``.
+    ValueError
+        As for :func:`observation_geometries`, if a beam model has other receptors than
+        the data, for a known source that is not valid, and if the gridder leaves out a w
+        term that is too large.
+    """
+    geometry = observation_geometries(ps_xdt, img_xds)
     beam_models = config["beam_models"]
     beam_params = resolve_imaging_beam_params(config.get("beam_params"))
+    controls = config["cycle_control_params"]
+    limit = controls["primary_beam_limit"]
     clean_mask = config.get("clean_mask")
-    limit = config["cycle_control_params"]["primary_beam_limit"]
+    gridder = config.get("gridder", "anti_alias")
     if largest_w is None:
         group = config.get("processing_set_data_group_name", "corrected")
         largest_w = {
@@ -273,70 +368,112 @@ def check_wide_field_data(
             )
             for ms_name, ms_xdt in ps_xdt.items()
         }
+    antennas = _observing_antennas(ps_xdt, geometry, len(beam_models))
+    pointing_offset = max(of_ms["pointing_offset"] for of_ms in antennas.values())
     used_radius, w_phase = _used_radius_and_w_phase(
         ps_xdt,
-        geometry,
+        antennas,
         beam_models,
         beam_params,
         # The mask of a user takes the place of the limit.
-        limit if clean_mask is None else 0.0,
+        limit if clean_mask is None else SMALLEST_PRIMARY_BEAM_LIMIT,
         _farthest_pixel(img_xds, clean_mask),
         largest_w,
     )
-    # Packed without parameters, a model has its own valid radius.
-    frequency = float(np.min(img_xds.frequency.values))
+    # A beam is smallest at the highest frequency. Packed without parameters, a model has
+    # its own valid radius.
+    frequency = float(np.max(img_xds.frequency.values))
     packed_models = pack_beam_models(beam_models, np.array([frequency]))
     for ms_xdt in ps_xdt.values():
         for i_model in used_radius:
             check_receptors(
                 packed_models[i_model], polarization_basis(ms_xdt.polarization.values)
             )
-    of_beam_models = [
-        {
-            "number": i_model,
-            "name": _name_of_beam_model(beam_models[i_model], packed_models[i_model]),
-            "max_rad_1GHz": _finite_or_none(packed_models[i_model]["max_rad_1GHz"]),
-            "largest_used_rad_1GHz": float(f"{radius:.4g}"),
-            "extrapolated": packed_models[i_model]["kind"] == "aperture"
+    sky_components, distance = _known_sources(config.get("sky_components"), img_xds)
+    distance_1ghz = (distance + pointing_offset) * frequency / 1e9
+    of_beam_models = []
+    for i_model, radius in sorted(used_radius.items()):
+        packed_model = packed_models[i_model]
+        valid_radius = float(packed_model["max_rad_1GHz"])
+        goes_on = (
+            packed_model["kind"] == "aperture"
             and beam_params["beyond_valid_radius"] == "extrapolate"
-            and radius > packed_models[i_model]["max_rad_1GHz"],
-        }
-        for i_model, radius in sorted(used_radius.items())
-    ]
+        )
+        of_sources = float(np.max(distance_1ghz, initial=0.0))
+        radius = max(radius, of_sources if goes_on else min(of_sources, valid_radius))
+        of_beam_models.append(
+            {
+                "number": i_model,
+                "name": _name_of_beam_model(beam_models[i_model], packed_model),
+                "n_antenna": len(_antennas_of_model(antennas, i_model)),
+                "max_rad_1GHz": _finite_or_none(valid_radius),
+                "largest_used_rad_1GHz": float(f"{radius:.4g}"),
+                "extrapolated": goes_on and radius > valid_radius,
+            }
+        )
+    # Also without warnings, this refuses a phase that is too large.
     messages = _check_w_phase(
         w_phase,
-        config.get("gridder", "anti_alias"),
+        gridder,
         "in the clean mask"
         if clean_mask is not None
         else f"where the primary beam is above {limit}",
     )
-    messages += [
-        _extrapolation(model, frequency)
-        for model in of_beam_models
-        if model["extrapolated"]
-    ]
-    if img_xds.sizes["polarization"] == 2:
-        messages += _leakage(
-            [model["name"] for model in of_beam_models],
-            [packed_models[model["number"]] for model in of_beam_models],
-            beam_params["mueller_selection"],
-        )
     if log_warnings:
         import toolviper.utils.logger as logger
 
+        for model in of_beam_models:
+            messages += _end_of_the_beam(
+                model, frequency, sky_components, distance_1ghz
+            )
+        if img_xds.sizes["polarization"] == 2:
+            messages += _leakage(
+                [model["name"] for model in of_beam_models],
+                [packed_models[model["number"]] for model in of_beam_models],
+                beam_params["mueller_selection"],
+            )
+        messages += _other_dishes(of_beam_models, beam_models, packed_models, antennas)
+        messages += _pointing_elsewhere(ps_xdt, antennas, beam_models, beam_params)
         for message in messages:
             logger.warning(message)
-    return {
+    record = {
         "prediction": "direct sum over the pixels of the sky model",
+        "gridder": gridder,
+        "beam_models": of_beam_models,
+        "beam_params": {
+            **beam_params,
+            "mueller_selection": beam_params["mueller_selection"].tolist(),
+        },
+        **{
+            name: ", ".join(sorted({xds.attrs[name] for xds in geometry.values()}))
+            for name in ("pointing", "parallactic_angle_site")
+        },
+        "pointing_offset": float(f"{pointing_offset:.3g}"),
         "polarization_frame": "north at the pixel",
         "parallactic_angle_correction": "assumed: each antenna at its phase centre",
-        "parallactic_angle_site": ", ".join(
-            sorted({xds.attrs["parallactic_angle_site"] for xds in geometry.values()})
+        "primary_beam": (
+            "smallest noise of Stokes I, corrected for the beams, over its noise at the "
+            "pixel: 1 at the most sensitive place, which can be outside of the image"
         ),
-        "primary_beam": "min(sigma_I) / sigma_I of inv(D) N inv(D)^T",
-        "beam_models": of_beam_models,
+        "primary_beam_limit": float(limit),
+        "polarization_threshold_fraction": float(
+            controls["polarization_threshold_fraction"]
+        ),
         "largest_w_phase": float(f"{w_phase:.3g}"),
     }
+    if "sky_components" in config:
+        record["sky_components"] = [
+            {
+                "kind": component["kind"],
+                "name": component["name"],
+                "ra_dec": component["ra_dec"][0].tolist(),
+                "largest_flux": float(
+                    np.abs(component["flux"][..., [0, 3]].mean(axis=-1)).max()
+                ),
+            }
+            for component in sky_components
+        ]
+    return record
 
 
 def largest_abs_w(uvw):
@@ -361,13 +498,22 @@ def _check_phase_center(geometries, img_xds, reference):
         raise ValueError(
             "The data of one field must have one phase centre, got "
             f"{len(ra_dec)} of them, up to {distance:.3g} cells from the centre of the "
-            "image. Select the data of one."
+            "image. Give the data of one field alone, for example those of "
+            "xr_ps.query(field_name=...) of the processing set."
         )
     raise ValueError(
         "The centre of the image must be the phase centre of the data, but it is "
         f"{distance:.3g} cells away: image_params['phase_direction'] must be "
         f"{ra_dec[0].tolist()} rad ({frame}), got {direction.tolist()}."
     )
+
+
+def _distance(center, ra_dec):
+    """``sqrt(l**2 + m**2)`` of directions from a centre, [..., 2] in rad, and 1 for the
+    other half of the sky."""
+    offset = direction_offset(center, ra_dec)
+    distance = np.hypot(offset[..., 0], offset[..., 1])
+    return np.where(offset[..., 2] > -1.0, distance, 1.0)
 
 
 def _farthest_pixel(img_xds, clean_mask):
@@ -387,30 +533,78 @@ def _farthest_pixel(img_xds, clean_mask):
     return float(np.max(radius, initial=0.0, where=clean_mask.any(axis=1)))
 
 
+def _observing_antennas(ps_xdt, geometry, n_beam_model):
+    """What the checks need of the antennas that have a baseline, for each Measurement Set.
+
+    ``name``, ``beam_model`` (its number) and ``dish_diameter`` (m, NaN if it is not known)
+    are [n_antenna]; 90 % of the pointings are at most ``pointing_offset`` (rad) from the
+    phase centre: a few antennas that point elsewhere do not make the image larger.
+    """
+    antennas = {}
+    for ms_name, xds in geometry.items():
+        antenna_xds = ps_xdt[ms_name]["antenna_xds"].dataset
+        observing = np.unique(np.concatenate(baseline_antennas(ps_xdt[ms_name])))
+        beam_model_map = xds.BEAM_MODEL_MAP.values
+        beam_model_map = check_beam_model_map(
+            beam_model_map, n_beam_model, beam_model_map.size
+        )
+        dish_diameter = np.full(beam_model_map.size, np.nan)
+        if "ANTENNA_DISH_DIAMETER" in antenna_xds:
+            dish_diameter = antenna_xds.ANTENNA_DISH_DIAMETER.values
+        offset = _distance(
+            xds.PHASE_CENTER_RA_DEC.values[:, None],
+            xds.POINTING_RA_DEC.values[:, observing],
+        )
+        antennas[ms_name] = {
+            "name": antenna_xds.antenna_name.values[observing],
+            "beam_model": beam_model_map[observing],
+            "dish_diameter": dish_diameter[observing],
+            "pointing_offset": float(np.quantile(offset, 0.9)),
+        }
+    return antennas
+
+
+def _antennas_of_model(antennas, i_model):
+    """``{name: dish diameter}`` of the antennas that have a beam model, in any of the
+    Measurement Sets of :func:`_observing_antennas`."""
+    return {
+        str(name): float(diameter)
+        for of_ms in antennas.values()
+        for name, number, diameter in zip(
+            of_ms["name"], of_ms["beam_model"], of_ms["dish_diameter"], strict=True
+        )
+        if number == i_model
+    }
+
+
+def _known_sources(sky_components, img_xds):
+    """The checked ``sky_components``, and their distances (rad) from the centre of the
+    image, which is the phase centre."""
+    # The simulator uses this module.
+    from astroviper.processing_functions.simulation.sky_components import (
+        normalize_sky_components,
+    )
+
+    direction, frame = image_reference_direction(img_xds)
+    components = normalize_sky_components(
+        sky_components, 1, img_xds.sizes["frequency"], frame
+    )
+    ra_dec = np.array([component["ra_dec"][0] for component in components])
+    return components, _distance(direction, ra_dec.reshape(-1, 2))
+
+
 def _used_radius_and_w_phase(
-    ps_xdt, geometry, beam_models, beam_params, limit, farthest, largest_w
+    ps_xdt, antennas, beam_models, beam_params, limit, farthest, largest_w
 ):
     """The largest radius (rad at 1 GHz) that the image uses of each beam model that an
     antenna has, by its number, and the largest ``|w| (1 - n)`` (turns).
 
-    ``limit`` is that of the primary beam and ``farthest`` (rad) the farthest pixel.
+    ``antennas`` come from :func:`_observing_antennas`. ``limit`` is that of the primary
+    beam and ``farthest`` (rad) the farthest pixel.
     """
-    models_of, pointing_offset = {}, {}
-    for ms_name, xds in geometry.items():
-        antennas = np.unique(np.concatenate(baseline_antennas(ps_xdt[ms_name])))
-        beam_model_map = xds.BEAM_MODEL_MAP.values
-        beam_model_map = check_beam_model_map(
-            beam_model_map, len(beam_models), beam_model_map.size
-        )
-        models_of[ms_name] = np.unique(beam_model_map[antennas]).tolist()
-        # A few antennas that point elsewhere do not make the image larger.
-        offset = direction_offset(
-            xds.PHASE_CENTER_RA_DEC.values[:, None],
-            xds.POINTING_RA_DEC.values[:, antennas],
-        )
-        offset = np.hypot(offset[..., 0], offset[..., 1])
-        pointing_offset[ms_name] = float(np.quantile(offset, 0.9))
-    farthest_from_pointing = farthest + max(pointing_offset.values())
+    farthest_from_pointing = farthest + max(
+        of_ms["pointing_offset"] for of_ms in antennas.values()
+    )
 
     @cache
     def beam_radius(i_model, step):
@@ -424,7 +618,8 @@ def _used_radius_and_w_phase(
 
     used_radius = {}
     w_phase = 0.0
-    for ms_name, offset in pointing_offset.items():
+    for ms_name, of_ms in antennas.items():
+        offset = of_ms["pointing_offset"]
         frequency = ps_xdt[ms_name].frequency.values
         # Within one step of the frequency the radius is proportional to the wavelength.
         # The steps do not depend on the data: a task finds for its channels what an
@@ -433,7 +628,7 @@ def _used_radius_and_w_phase(
             np.round(np.log(frequency) / _FREQUENCY_STEP), return_inverse=True
         )
         radius = np.zeros(frequency.size)
-        for i_model in models_of[ms_name]:
+        for i_model in np.unique(of_ms["beam_model"]).tolist():
             of_model = np.array([beam_radius(i_model, step) for step in steps])
             of_model = (of_model * np.exp(_FREQUENCY_STEP * steps))[step_of_channel]
             of_model = np.minimum(of_model / frequency, farthest + offset)
@@ -451,34 +646,45 @@ def _used_radius_and_w_phase(
 def _beam_radius(beam_model, beam_params, frequency, limit, farthest):
     """Radius (rad) around the pointing from which on the power beam at ``frequency`` (Hz)
     is below ``limit`` of its peak, at most a little more than ``farthest`` (rad)."""
-    packed_model = pack_beam_models(
-        [beam_model],
-        np.array([frequency]),
-        beam_params["frequency_interpolation"],
-        beam_params["beyond_valid_radius"],
-    )[0]
+    packed_model = _pack(beam_model, beam_params, frequency)
     diameter = (
         2.0 * np.max(packed_model["radius"] * np.maximum(packed_model["axis_ratio"], 1))
         if packed_model["kind"] == "aperture"
         else packed_model["dish_diameter"]
     )
     # 20 points in the width of a sidelobe, up to 2 % more than the farthest radius: so
-    # that the radius can be scaled to the other frequencies of the step.
+    # that the radius can be scaled to the other frequencies of the step. The sky ends at 1.
     step = 0.05 * SPEED_OF_LIGHT / (frequency * diameter)
-    radius = step * np.arange(np.ceil(1.02 * farthest / step) + 1)
-    angle = np.arange(16) * np.pi / 8.0
-    lm = radius[:, None, None] * np.stack([np.cos(angle), np.sin(angle)], axis=-1)
-    jones = sample_jones(
-        packed_model, lm.reshape(-1, 2), np.array([frequency]), np.pi / 4
-    )
-    power = np.sum(np.abs(jones) ** 2, axis=(1, 2)).reshape(radius.size, angle.size)
-    power = power.max(axis=1) / power.max()
+    radius = step * np.arange(np.ceil(1.02 * min(farthest, 1.0) / step) + 1)
+    power = _power_beam(packed_model, radius, frequency)
+    power = power / power.max()
     last = np.flatnonzero(power >= limit)[-1]
     found = radius[last]
     if last < radius.size - 1:
         found = np.interp(limit, power[[last + 1, last]], radius[[last + 1, last]])
     # A beam that is cut ends at its own radius, between two of the points.
     return float(min(found, packed_model["max_rad_1GHz"] * 1e9 / frequency))
+
+
+def _pack(beam_model, beam_params, frequency):
+    """A beam model at one frequency (Hz), with the parameters of the imager."""
+    return pack_beam_models(
+        [beam_model],
+        np.array([frequency]),
+        beam_params["frequency_interpolation"],
+        beam_params["beyond_valid_radius"],
+    )[0]
+
+
+def _power_beam(packed_model, radius, frequency):
+    """The largest power on each circle of ``radius`` ([n], rad) around the pointing."""
+    angle = np.arange(16) * np.pi / 8.0
+    lm = radius[:, None, None] * np.stack([np.cos(angle), np.sin(angle)], axis=-1)
+    jones = sample_jones(
+        packed_model, lm.reshape(-1, 2), np.array([frequency]), np.pi / 4
+    )
+    power = np.sum(np.abs(jones) ** 2, axis=(1, 2)).reshape(radius.size, angle.size)
+    return power.max(axis=1)
 
 
 def _check_w_phase(w_phase, gridder, where):
@@ -501,16 +707,46 @@ def _check_w_phase(w_phase, gridder, where):
     ]
 
 
-def _extrapolation(model, frequency):
-    """The warning of a beam model that is used beyond its valid radius. ``model`` is its
-    entry in the record; the radii of the text are those at ``frequency`` (Hz)."""
+def _end_of_the_beam(model, frequency, sky_components, distance_1ghz):
+    """The warning, in a list, of a beam model that is used beyond its valid radius, or
+    that ends before a known source.
+
+    ``model`` is its entry in the record, and ``distance_1ghz`` has the distances of
+    ``sky_components`` from the pointing, in rad at 1 GHz. The radii of the text are those
+    at ``frequency`` (Hz).
+    """
+    if model["max_rad_1GHz"] is None:
+        return []
+    beyond = [
+        f"{i}" if component["name"] is None else f"{i} ({component['name']})"
+        for i, component in enumerate(sky_components)
+        if distance_1ghz[i] > model["max_rad_1GHz"]
+    ]
     to_arcmin = np.degrees(60.0) * 1e9 / frequency
-    return (
-        f"The beam model {model['number']} ({model['name']}) is for a radius of "
-        f"{model['max_rad_1GHz'] * to_arcmin:.3g} arcmin at {frequency / 1e9:.4g} GHz, and "
-        f"the image uses it to {model['largest_used_rad_1GHz'] * to_arcmin:.3g} arcmin. "
-        "Beyond the first radius it is extrapolated."
-    )
+    valid_radius = f"{model['max_rad_1GHz'] * to_arcmin:.3g} arcmin"
+    at_frequency = f"at {frequency / 1e9:.4g} GHz"
+    name = f"The beam model {model['number']} ({model['name']})"
+    if model["extrapolated"]:
+        text = (
+            f"{name} is for a radius of {valid_radius} {at_frequency}, and the image uses "
+            f"it to {model['largest_used_rad_1GHz'] * to_arcmin:.3g} arcmin. Beyond the "
+            "first radius it is extrapolated."
+        )
+        if beyond:
+            text += (
+                f" The sky_components {', '.join(beyond)} are beyond it. Data that were "
+                "simulated with beam_params={'beyond_valid_radius': 'zero'}, the default of "
+                "simulate_processing_set, do not have them: give the imager the same."
+            )
+        return [text]
+    if beyond:
+        return [
+            f"{name} ends {valid_radius} from the pointing {at_frequency}, before the "
+            f"sky_components {', '.join(beyond)}: there they are not subtracted from the "
+            "data. The beam goes on with beam_params={'beyond_valid_radius': "
+            "'extrapolate'}, that of an analytic model with a larger max_rad_1GHz."
+        ]
+    return []
 
 
 def _leakage(names, packed_models, selection):
@@ -533,15 +769,77 @@ def _leakage(names, packed_models, selection):
     ]
 
 
+def _other_dishes(of_beam_models, beam_models, packed_models, antennas):
+    """A warning for each beam model that is for another dish than some of its antennas.
+
+    ``of_beam_models`` are the entries of the record. A dish whose diameter the model or
+    the data do not tell is not compared.
+    """
+    messages = []
+    for model in of_beam_models:
+        i_model = model["number"]
+        if packed_models[i_model]["kind"] == "aperture":
+            diameter = beam_models[i_model].attrs.get("dish_diameter", {}).get("data")
+        else:
+            diameter = packed_models[i_model]["dish_diameter"]
+        if not diameter:
+            continue
+        others = {
+            name: of_antenna
+            for name, of_antenna in _antennas_of_model(antennas, i_model).items()
+            if of_antenna > 0
+            and abs(diameter - of_antenna) > _DISH_TOLERANCE * of_antenna
+        }
+        if others:
+            sizes = " or ".join(f"{size:g}" for size in sorted(set(others.values())))
+            messages.append(
+                f"The beam model {i_model} ({model['name']}) is for a dish of {diameter:g} "
+                f"m, and the antennas {', '.join(sorted(others))} have {sizes} m. "
+                "beam_model_map gives each antenna its own model."
+            )
+    return messages
+
+
+def _pointing_elsewhere(ps_xdt, antennas, beam_models, beam_params):
+    """The warning, in a list, of antennas most of which do not see the phase centre with
+    half of the power of their beam, as with the pointing table of another field."""
+    highest = {ms_name: ps_xdt[ms_name].frequency.values.max() for ms_name in antennas}
+    ms_name = max(
+        antennas, key=lambda name: antennas[name]["pointing_offset"] * highest[name]
+    )
+    offset, frequency = antennas[ms_name]["pointing_offset"], float(highest[ms_name])
+    power = [
+        _power_beam(
+            _pack(beam_models[i_model], beam_params, frequency),
+            np.array([0.0, offset]),
+            frequency,
+        )
+        for i_model in np.unique(antennas[ms_name]["beam_model"])
+    ]
+    power = max(at_offset / at_center for at_center, at_offset in power)
+    if power >= 0.5:
+        return []
+    return [
+        f"Most antennas of the Measurement Set {ms_name!r} point about "
+        f"{np.degrees(60.0 * offset):.3g} arcmin from the phase centre, where their beam has "
+        f"{power:.2g} of its peak at {frequency / 1e9:.4g} GHz. If its pointing table does "
+        "not belong to the field, use pointing='phase_center'."
+    ]
+
+
 def _name_of_beam_model(beam_model, packed_model):
     """What the record calls a beam model: the group of its store, or what it describes."""
     if packed_model["kind"] == "analytic":
         return f"{packed_model['func']}, {packed_model['dish_diameter']:g} m"
+    return _name_of_dataset(beam_model)
+
+
+def _name_of_dataset(beam_model):
     if "source" in beam_model.encoding:
         return os.path.basename(beam_model.encoding["source"].rstrip("/"))
     return " ".join(
         str(beam_model.attrs[key])
-        for key in ("telescope_name", "antenna_type")
+        for key in ("telescope_name", "antenna_type", "band", "model_method")
         if key in beam_model.attrs
     )
 

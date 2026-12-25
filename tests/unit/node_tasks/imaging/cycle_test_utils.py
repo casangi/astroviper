@@ -19,10 +19,16 @@ def _is_lazy_tree(obj):
     return all(not variable._in_memory for variable in data_variables.values())
 
 
+def _is_astropy(obj):
+    """True for an object of Astropy: a ``Time`` or a unit refers to itself once
+    it took part in a transformation of coordinates (some hundred bytes)."""
+    return type(obj).__module__.startswith("astropy.")
+
+
 def cyclic_garbage(garbage):
     """Types of the objects in ``garbage`` (what a collection found, kept with
-    ``gc.DEBUG_SAVEALL``) that are not part of a lazy tree xarray dropped,
-    counted.
+    ``gc.DEBUG_SAVEALL``) that are not part of a lazy tree xarray dropped or of
+    an object of Astropy, counted.
 
     ``xr.open_datatree`` builds the backend's tree of every group of a zarr
     store and, while creating the default indexes, maps it onto a new tree
@@ -42,7 +48,7 @@ def cyclic_garbage(garbage):
     in_garbage = {id(obj) for obj in garbage}
     explained = set()
     for root in garbage:
-        if not _is_lazy_tree(root):
+        if not (_is_lazy_tree(root) or _is_astropy(root)):
             continue
         explained.add(id(root))
         stack = [root]

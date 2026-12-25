@@ -131,6 +131,9 @@ and parallactic angle.
 - `config_check/wide_field.py` compares the data with the image, the beam models
   and the gridder before anything changes. The attribute `measurement_equation`
   of the image has its result: what was assumed and how far the beams were used.
+  After the cycles `utils/wide_field_record.py` adds to the convergence record what
+  they could not do: a channel without a valid sample, a strong source below
+  `primary_beam_limit`. A run logs each of these warnings once, for all its channels.
 - A small residual does not prove that the model is right. Tests compare the
   model and the restored image with the true sky (`exact_small_field.py`).
 

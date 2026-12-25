@@ -2,7 +2,7 @@
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.imaging.config_check.wide_field import (
-    observation_geometry,
+    observation_geometries,
     resolve_imaging_beam_params,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
@@ -16,9 +16,6 @@ from astroviper.processing_functions.imaging.primary_beam.make_primary_beam impo
 )
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     make_antenna_response,
-)
-from astroviper.processing_functions.visibility_prediction.image_point_sources import (
-    image_reference_direction,
 )
 
 
@@ -73,19 +70,16 @@ def make_wide_field_products(
     KeyError
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
-        If the image has no reference direction, or one in another frame than an
-        ``observation_geometry_xds``; for an unknown key or value of ``beam_params``;
-        and as for the functions named above.
+        If the data have more than one phase centre, or one that is not the centre of the
+        image, and in the other cases of
+        :func:`~astroviper.processing_functions.imaging.config_check.wide_field.observation_geometries`;
+        for an unknown key or value of ``beam_params``; and as for the functions named
+        above.
     """
     params = resolve_imaging_beam_params(beam_params)
-    reference = image_reference_direction(img_xds)
-    if reference is None:
-        raise ValueError(
-            "beam_models need an image with a reference direction "
-            "(coordinate_system_info)."
-        )
+    geometry = observation_geometries(ps_xdt, img_xds)
     antenna_responses = {
-        ms_name: _antenna_response(ms_name, ms_xdt, reference[1], beam_models, params)
+        ms_name: _antenna_response(ms_xdt, geometry[ms_name], beam_models, params)
         for ms_name, ms_xdt in ps_xdt.items()
     }
     normalization_xds = make_normalization(
@@ -112,9 +106,8 @@ def make_wide_field_products(
     }
 
 
-def _antenna_response(ms_name, ms_xdt, image_frame, beam_models, beam_params):
+def _antenna_response(ms_xdt, geometry, beam_models, beam_params):
     """The antenna response of a Measurement Set, from its ``observation_geometry_xds``."""
-    geometry = observation_geometry(ms_name, ms_xdt, image_frame)
     return make_antenna_response(
         ms_xdt.polarization.values,
         geometry.PHASE_CENTER_RA_DEC.values,

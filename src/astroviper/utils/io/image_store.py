@@ -131,6 +131,15 @@ imaging_data_variables_and_dims_double_precision = {
     },
 }
 
+# The attribute sky_convention of the images of a cube with beam models: "flat_noise", the
+# sky times PRIMARY_BEAM, or "flat_sky".
+SKY_CONVENTIONS = {
+    "sky_residual": "flat_noise",
+    "sky_model": "flat_noise",
+    "sky_restored": "flat_noise",
+    "sky_restored_primary_beam_corrected": "flat_sky",
+}
+
 
 def _single_precision(definitions):
     """The definitions with float32 and complex64 for the large arrays.

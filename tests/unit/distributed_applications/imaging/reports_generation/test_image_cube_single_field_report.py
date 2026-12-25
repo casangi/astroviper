@@ -753,6 +753,43 @@ def test_report_of_a_w_projection_run(processing_set, tmp_path):
     assert "uv_grid_samples" in result["timing_node_tasks"]
 
 
+def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
+    """The report tells how the model visibilities were made and what was assumed. The
+    image is in FK5 and the data are in ICRS, which differ by 0.03 arcsec here."""
+    import html
+    import re
+
+    center = SkyCoord(*PC, unit="rad", frame="icrs").fk5
+    result = _image(
+        processing_set,
+        str(tmp_path / "beam_models.img.zarr"),
+        image_params={
+            "image_size": [64, 64],
+            "cell_size": np.array([-8.0, 8.0]) * ARCSEC,
+            "phase_direction": np.array([center.ra.rad, center.dec.rad]),
+            "direction_reference": "fk5",
+            "frequency_coords": [3e9, 3.4e9],
+            "polarization_coords": ["I", "Q"],
+            "time_coords": [0],
+            "fft_padding": 1.2,
+        },
+        beam_models=[airy_disk_model("vla_nvss")],
+        pointing="phase_center",
+        cycle_control_params={**CYCLE_CONTROL_PARAMS, "max_iter": 0},
+        image_data_variables_keep=["sky_residual"],
+        restore=False,
+        restoration_output="apparent",
+        report="html",
+    )
+    text = html.unescape(_text(result["report"]))
+    assert "the direct sum over the pixels of the sky model" in text
+    assert "What the imaging with the beam models assumed" in text
+    assert result["measurement_equation"]["primary_beam"] in text
+    assert float(re.search(r'([\d.e-]+)" from it', text)[1]) < 1e-6
+    coordinates = xr.open_zarr(tmp_path / "beam_models.img.zarr").coordinate_system_info
+    assert coordinates["reference_direction"]["attrs"]["frame"] == "fk5"
+
+
 def test_html_report_of_fits_output_lists_the_files(processing_set, tmp_path):
     """FITS output: the output section lists the files with their main header
     keys and checks the dataset XRADIO opens from them."""

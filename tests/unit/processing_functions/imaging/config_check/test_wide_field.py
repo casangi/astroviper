@@ -4,6 +4,7 @@ The image has 48 x 64 pixels: its farthest pixel is 40 cells from the centre.
 """
 
 import json
+import re
 
 import numpy as np
 import pytest
@@ -18,6 +19,9 @@ from astroviper.processing_functions.imaging.config_check import (
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     check_wide_field_data,
     resolve_imaging_beam_params,
+)
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    complete_cycle_control_params,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 
@@ -52,8 +56,11 @@ WAVELENGTH = speed_of_light / field.FREQUENCY
         ({"beam_models": []}, ValueError, "an empty list"),
         ({"beam_models": [AIRY, 25.0]}, TypeError, "Unsupported beam model"),
         ({"primary_beam_params": {"telescope": "vla"}}, ValueError, "must be None with"),
-        ({"cycle_control_params": {"primary_beam_limit": 0}}, ValueError, "at least 0.0001"),
-        ({"cycle_control_params": {"primary_beam_limit": 1e-5}}, ValueError, "at least 0.0001"),
+        ({"cycle_control_params": {"primary_beam_limit": 0}}, ValueError, "at least 0.005"),
+        ({"cycle_control_params": {"primary_beam_limit": 4e-3}}, ValueError, "at least 0.005"),
+        ({"task_coords": {}}, KeyError, "a node task needs .*direction_reference"),
+        # 20 arcsec, but in arcsec
+        ({"image_params": {"image_size": [48, 64], "cell_size": [-20.0, 20.0]}}, ValueError, "640 rad.*cell_size is in radians"),
         ({"beam_params": {"beyond_radius": "zero"}}, ValueError, "unknown keys"),
         ({"beam_params": {"beyond_valid_radius": "cut"}}, ValueError, "beyond_valid_radius"),
         ({"beam_params": ["zero"]}, TypeError, "beam_params must be a mapping"),
@@ -73,7 +80,9 @@ def test_parameters_that_are_refused(changed, error, message):
         {},
         {"beam_models": ["evla_s.arm.zarr", AIRY], "beam_model_map": {"ea01": 1}},
         {"beam_params": {"mueller_selection": [0, 3, 12, 15]}, "image_params": IV},
-        {"cycle_control_params": {"primary_beam_limit": 1e-4}},
+        {"cycle_control_params": {"primary_beam_limit": 5e-3}},
+        # A little more than the whole sky.
+        {"image_params": {"image_size": [100, 100], "cell_size": [-0.025, 0.025]}},
         {"beam_models": None, "beam_params": None, "pointing": "pointing_table"},
     ],
 )
@@ -100,7 +109,14 @@ def check(observed):
     """``check_wide_field_data`` for a Measurement Set that ``change`` can change. The
     keywords are parameters of the imager and those of :func:`field.empty_image`."""
 
-    def run(change=None, largest_w=None, log_warnings=True, image=None, **config):
+    def run(
+        change=None,
+        largest_w=None,
+        log_warnings=True,
+        image=None,
+        cycle_control_params=None,
+        **config,
+    ):
         ms_xdt = observed.copy(deep=True)
         geometry = ms_xdt["observation_geometry_xds"]
         # Every antenna points at the phase centre.
@@ -112,7 +128,9 @@ def check(observed):
             field.empty_image(ms_xdt.polarization.values, **(image or {})),
             {
                 "beam_models": [AIRY, AIRY],
-                "cycle_control_params": {"primary_beam_limit": 0.05},
+                "cycle_control_params": complete_cycle_control_params(
+                    cycle_control_params or {}, wide_field=True
+                ),
                 "processing_set_data_group_name": "base",
                 "gridder": "w_projection",
                 **config,
@@ -207,19 +225,28 @@ def test_the_beam_is_used_up_to_the_limit_of_the_primary_beam(check):
     assert record["beam_models"][1] == {
         "number": 1,
         "name": "airy, 25 m",
+        "n_antenna": 4,
         "max_rad_1GHz": None,
         "largest_used_rad_1GHz": pytest.approx(HALF_POWER, rel=2e-3),
         "extrapolated": False,
     }
     assert record["largest_w_phase"] == pytest.approx(0.1, rel=5e-3)
 
-    # The beams are 5 cells from the centre of the image, but for one antenna once.
+    # The beams are 5 cells from the centre of the image, but for one antenna once and for
+    # another one that has no baseline.
     def point_elsewhere(ms_xdt):
         pointing = ms_xdt["observation_geometry_xds"].POINTING_RA_DEC
         pointing[:, :, 1] += 5 * field.CELL
         pointing[1, 4, 1] += 1.0
+        pointing[:, 1, 1] += 1.0
+        name = ms_xdt["antenna_xds"].antenna_name.values[1]
+        ms_xdt.dataset = ms_xdt.dataset.isel(
+            baseline_id=(ms_xdt.baseline_antenna1_name.values != name)
+            & (ms_xdt.baseline_antenna2_name.values != name)
+        )
 
     moved = check(point_elsewhere, largest_w=w_of_phase(0.1, cells + 5), **limit)
+    record["beam_models"][1]["n_antenna"] -= 1
     assert moved["beam_models"] == record["beam_models"]
     assert moved["largest_w_phase"] == pytest.approx(0.1, rel=5e-3)
 
@@ -281,6 +308,43 @@ def test_a_clean_mask_takes_the_place_of_the_limit(check):
     assert largest_w_phase(w_of_phase(0.1, 30)) == pytest.approx(0.1, rel=5e-3)
 
 
+def test_the_record_tells_how_the_image_is_made(check):
+    """All parameters, with their defaults, and the known sources."""
+    direction = field.source_ra_dec(field.CENTER, (60.3, 32.0))  # 36.3 cells away
+    flux = np.array([[1.0, 0.2j, -0.2j, 2.0], [4.0, 0.0, 0.0, 3.0]])
+    record = check(
+        image={"frequency": (2.9e9, field.FREQUENCY)},
+        beam_params={"mueller_selection": [0, 5, 10, 15]},
+        cycle_control_params={"primary_beam_limit": 0.3},
+        sky_components=[
+            {"kind": "point", "flux": flux, "ra_dec": direction, "name": "3C 0"},
+            {"kind": "disk", "flux": 0.5, "ra_dec": field.CENTER, "major": 1e-4, "minor": 1e-4},
+        ],
+    )  # fmt: skip
+    assert json.loads(json.dumps(record)) == record
+    assert {
+        name: record[name]
+        for name in ("gridder", "beam_params", "pointing", "pointing_offset", "parallactic_angle_site", "primary_beam_limit", "polarization_threshold_fraction", "polarization_frame", "sky_components")
+    } == {
+        "gridder": "w_projection",
+        "beam_params": {"mueller_selection": [0, 5, 10, 15], "frequency_interpolation": "linear", "beyond_valid_radius": "extrapolate"},
+        "pointing": "pointing_table",
+        "pointing_offset": 0.0,
+        "parallactic_angle_site": "antenna",
+        "primary_beam_limit": 0.3,
+        "polarization_threshold_fraction": 0.5,
+        "polarization_frame": "north at the pixel",
+        "sky_components": [
+            {"kind": "point", "name": "3C 0", "ra_dec": direction.tolist(), "largest_flux": 3.5},
+            {"kind": "disk", "name": None, "ra_dec": list(field.CENTER), "largest_flux": 0.5},
+        ],
+    }  # fmt: skip
+    # The known source is beyond the radius at which the beam falls to 0.3.
+    used = [model["largest_used_rad_1GHz"] for model in record["beam_models"]]
+    assert used == pytest.approx([36.3 * 3.0 * field.CELL] * 2, rel=1e-3)
+    assert "sky_components" not in check()
+
+
 def test_a_beam_beyond_its_valid_radius(check, diagnostic_warnings):
     options = {
         "beam_models": [field.beam_dataset(m, "circular") for m in field.BEAM_MODELS],
@@ -299,15 +363,97 @@ def test_a_beam_beyond_its_valid_radius(check, diagnostic_warnings):
     assert model["extrapolated"] is True
     assert model["max_rad_1GHz"] == pytest.approx(15 * field.ARCMIN)
     assert model["largest_used_rad_1GHz"] == pytest.approx(120 * field.CELL, rel=1e-3)
-    assert json.loads(json.dumps(record)) == record
-    assert record["parallactic_angle_site"] == "antenna"
-    assert record["polarization_frame"] == "north at the pixel"
 
     with diagnostic_warnings() as messages:
         record = check(beam_params={"beyond_valid_radius": "zero"}, **options)
     model = record["beam_models"][0]
     assert not messages and model["extrapolated"] is False
     assert model["largest_used_rad_1GHz"] == pytest.approx(15 * field.ARCMIN, rel=1e-3)
+
+
+def pointing_at(arcmin):
+    """A change of the data: all antennas point so far from the centre of the image."""
+
+    def change(ms_xdt):
+        ms_xdt["observation_geometry_xds"].POINTING_RA_DEC[..., 1] += (
+            arcmin * field.ARCMIN
+        )
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "options, message, used",
+    [
+        ({}, r"it to 18.* extrapolated. The sky_components 1 \(far\) are beyond it. .*'zero'", 18),
+        ({"beam_params": {"beyond_valid_radius": "zero"}}, r"ends 15 arcmin .*, before the sky_components 1 \(far\)", 15),
+        ({"beam_models": [{**AIRY, "max_rad_1GHz": 45 * field.ARCMIN}] * 2}, r"ends 15 arcmin .* larger max_rad_1GHz", 15),
+        ({"beam_models": [AIRY, AIRY]}, None, 18),
+    ],
+)  # fmt: skip
+def test_known_sources_beyond_the_radius_of_a_beam(
+    check, diagnostic_warnings, options, message, used
+):
+    """The second source is 14 arcmin from the centre and up to 18 from a pointing."""
+    models = [
+        field.beam_dataset(m, "circular", valid_radius=15 * field.ARCMIN)
+        for m in field.BEAM_MODELS
+    ]
+    near, far = (
+        {
+            "kind": "point",
+            "flux": 1.0,
+            "ra_dec": field.source_ra_dec(field.CENTER, (24, 32 + 3 * arcmin)),
+            "name": name,
+        }
+        for name, arcmin in (("near", 10), ("far", 14))
+    )
+    with diagnostic_warnings() as messages:
+        record = check(
+            pointing_at(4),
+            **{"beam_models": models, "largest_w": 0.0, **options},
+            sky_components=[near, far],
+        )
+    assert record["beam_models"][0]["largest_used_rad_1GHz"] == pytest.approx(
+        3 * used * field.ARCMIN, rel=1e-3
+    )
+    messages = [item.message for item in messages]
+    assert len(messages) == (0 if message is None else 2)
+    for i, found in enumerate(messages):
+        assert found.startswith(f"The beam model {i} (") and re.search(message, found)
+
+
+def test_antennas_that_do_not_point_at_the_field(check, diagnostic_warnings):
+    """The power of the beam is 0.5 at 7 arcmin."""
+    with diagnostic_warnings() as messages:
+        record = check(pointing_at(6), largest_w=w_of_phase(0.1, 40))
+    assert not messages
+    assert record["pointing_offset"] == pytest.approx(6 * field.ARCMIN, rel=1e-2)
+    # The beams reach beyond the farthest pixel.
+    assert record["largest_w_phase"] == pytest.approx(0.1, rel=5e-3)
+    with diagnostic_warnings(
+        match="'ms_0' point about 10 arcmin .* 0.2.* pointing='phase_center'"
+    ):
+        check(pointing_at(10))
+
+
+def test_a_beam_model_for_another_dish(check, diagnostic_warnings):
+    """The effective diameter of an analytic model of ALMA is 10.7 m."""
+
+    def with_dishes(ms_xdt):
+        antenna_xds = ms_xdt["antenna_xds"].dataset
+        diameter = np.array([12.0, 7.0, 12.0, 7.0, 25.0, 12.0, 25.0, np.nan, 0.0])
+        ms_xdt["antenna_xds"].dataset = antenna_xds.assign(
+            ANTENNA_DISH_DIAMETER=("antenna_name", diameter)
+        )
+
+    model = field.beam_dataset(field.BEAM_MODELS[0], "circular", valid_radius=1.0)
+    with diagnostic_warnings() as messages:
+        check(with_dishes, beam_models=[{**AIRY, "dish_diameter": 10.7}, model])
+    (of_airy_disk, of_dataset) = (item.message for item in messages)
+    assert "(airy, 10.7 m) is for a dish of 10.7 m" in of_airy_disk
+    assert "the antennas ea03 have 7 m. beam_model_map" in of_airy_disk
+    assert "for a dish of 25 m, and the antennas ea01 have 7 m" in of_dataset
 
 
 def test_leakage_from_stokes_parameters_that_the_image_does_not_have(
@@ -340,15 +486,18 @@ def test_leakage_from_stokes_parameters_that_the_image_does_not_have(
 # ----------------------------------------------------------------------------
 # imager
 # ----------------------------------------------------------------------------
-def test_the_image_has_the_record_and_the_log_has_no_warning(
-    observed, diagnostic_warnings
+@pytest.mark.parametrize("log_warnings", [True, False])
+def test_the_image_has_the_record_and_the_log_the_warnings(
+    observed, diagnostic_warnings, log_warnings
 ):
     """A node task images each channel by itself: its warnings would come once for each."""
     with diagnostic_warnings() as messages:
-        img_xds, _, _ = field.image([observed], cycle_controls={"max_iter": 0})
+        img_xds, _, _ = field.image(
+            [observed], cycle_controls={"max_iter": 0}, log_warnings=log_warnings
+        )
     record = img_xds.attrs["measurement_equation"]
     assert [model["extrapolated"] for model in record["beam_models"]] == [True, True]
-    assert not messages
+    assert len(messages) == (2 if log_warnings else 0)
 
 
 @pytest.mark.parametrize(

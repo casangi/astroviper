@@ -37,6 +37,12 @@ def test_workflow_schema_rejected(options):
         {"io_engine": "xradio", "write_visibility_model_to_ps": True},
         {"io_engine": "chunk", "write_visibility_model_to_ps": True},
         {"io_engine": "chunk", "write_imaging_weights_to_ps": True},
+        # Without the table of the MSv2 the pointing of its antennas is not known.
+        {
+            "ps_store": "Measurement Set",
+            "beam_models": ["evla_s.arm.zarr"],
+            "msv2_open_options": {"with_pointing": False},
+        },
     ],
 )
 def test_msv2_storage_restrictions(options):
@@ -58,6 +64,14 @@ def test_msv2_read_only_supported_path():
 
     check_input_storage({"io_engine": "chunk"}, input_is_msv2=True)
     check_input_storage({"io_engine": "xradio"}, input_is_msv2=True)
+    check_input_storage(
+        {
+            "beam_models": ["evla_s.arm.zarr"],
+            "pointing": "phase_center",
+            "msv2_open_options": {"with_pointing": False},
+        },
+        input_is_msv2=True,
+    )
     with pytest.raises(ValueError, match="convert"):
         check_input_storage(
             {"io_engine": "chunk"}, input_is_msv2=True, allow_msv2=False

@@ -7,6 +7,7 @@ from functools import cache
 
 import numpy as np
 import pytest
+import toolviper.utils.logger as logger
 import xarray as xr
 
 from tests.unit.processing_functions.imaging import exact_small_field as field
@@ -211,6 +212,7 @@ def test_flags_and_a_channel_without_data():
     for plane, fields in record.items():
         description = np.ravel(fields["stop_description"])[-1]
         assert description.startswith(("Reached threshold", "Zero mask")[plane.chan])
+        assert np.isfinite(fields["sensitivity"]) == (plane.chan == 0)
 
 
 def test_a_sample_that_is_not_finite_counts_as_flagged():
@@ -235,11 +237,65 @@ def test_a_sample_that_is_not_finite_counts_as_flagged():
     xr.testing.assert_equal(first, second)
 
 
+def test_a_strong_source_that_is_not_cleaned(monkeypatch):
+    """``PRIMARY_BEAM`` is 0.15 at its pixel."""
+    messages = []
+    monkeypatch.setattr(logger, "warning", messages.append)
+    pixel = (3, 61)
+    ms_xdt = field.observe(sources=[*field.SOURCES, (pixel, (20.0, -12.0, 0.0, 0.0))])
+
+    def cycles(cycle_controls, **options):
+        messages.clear()
+        _, _, record = field.image(
+            [ms_xdt], cycle_controls=cycle_controls, restore=False, **options
+        )
+        residual = max(fields["peakres_nomask"][-1] for fields in record.values())
+        return residual, record, [text for text in messages if "sky_components" in text]
+
+    not_cleaned = {"primary_beam_limit": 0.2}
+    residual, record, (message,) = cycles(not_cleaned)
+    assert message.startswith("In 2 of 4 image planes ")
+    in_i, in_q = record.pop((0, 0, 0)), record.pop((0, 1, 0))
+    assert not any("uncleaned_residual" in others for others in record.values())
+    assert residual == in_i["uncleaned_residual"] > 0.5 > 0 > in_q["uncleaned_residual"]
+    for fields in (in_i, in_q):
+        place = [fields["uncleaned_ra"], fields["uncleaned_dec"]]
+        np.testing.assert_allclose(
+            place,
+            field.source_ra_dec(field.CENTER, pixel),
+            rtol=0,
+            atol=0.1 * field.CELL,
+        )
+        assert fields["uncleaned_primary_beam"] == pytest.approx(0.153, abs=1e-3)
+
+    residual, _, messages_of_all = cycles({"primary_beam_limit": 0.05})
+    assert residual < 1e-6 * 20.0 and messages_of_all == []
+    # The automatic mask leaves out the negative source for another reason.
+    automatic = cycles({"primary_beam_limit": 0.05}, auto_mask_params={})
+    assert automatic[0] > 0.1 and automatic[2] == []
+    # The mask of a user says itself what is cleaned.
+    clean_mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
+    assert cycles(not_cleaned, clean_mask=clean_mask)[2] == []
+    # Without a model update no source is cleaned.
+    for limit in ("max_iter", "max_cycles"):
+        assert cycles({**not_cleaned, limit: 0})[2] == []
+    assert cycles(not_cleaned, log_warnings=False)[2] == []
+
+
 def _around_the_sources():
     mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
     for (i_l, i_m), _ in field.SOURCES:
         mask[i_l - 2 : i_l + 3, i_m - 2 : i_m + 3] = True
     return mask
+
+
+BEAMS_WITH_AN_END = {
+    "beam_models": [
+        field.beam_dataset(model, "circular", valid_radius=10 * field.ARCMIN)
+        for model in field.BEAM_MODELS
+    ],
+    "beam_params": {"beyond_valid_radius": "zero"},
+}
 
 
 @pytest.mark.parametrize(
@@ -255,18 +311,13 @@ def _around_the_sources():
         },
         {"cycle_controls": {"max_cycles": "auto", "threshold": 0.0}},
         {"weighting": {"weighting": "uniform"}, "clean_mask": _around_the_sources()},
-        {
-            "beam_models": [
-                field.beam_dataset(model, "circular", valid_radius=10 * field.ARCMIN)
-                for model in field.BEAM_MODELS
-            ],
-            "beam_params": {"beyond_valid_radius": "zero"},
-        },
+        BEAMS_WITH_AN_END,
+        {**BEAMS_WITH_AN_END, "clean_mask": np.ones(field.IMAGE_SIZE, dtype=bool)},
     ],
-    ids=["exact PSF", "automatic cycles", "mask", "end of the beam"],
+    ids=["exact PSF", "automatic cycles", "mask", "end of the beam", "mask of all"],
 )
 def test_options_lead_to_the_same_sky(options):
-    img_xds, _, _ = field.image(
+    img_xds, _, record = field.image(
         [_observation("circular")], gridder="direct_fourier_transform", **options
     )
     error = _largest(field.errors(img_xds))
@@ -279,3 +330,10 @@ def test_options_lead_to_the_same_sky(options):
     )
     if "clean_mask" not in options:
         np.testing.assert_array_equal(img_xds.MASK, ~outside)
+        return
+    # The mask of a user has no pixel where no beam reaches.
+    no_beam = img_xds.PRIMARY_BEAM.values < 5e-3
+    np.testing.assert_array_equal(img_xds.MASK, options["clean_mask"] & ~no_beam)
+    assert {fields["clean_mask_pixels_left_out"] for fields in record.values()} == {
+        np.count_nonzero(no_beam[0, 0, 0] & options["clean_mask"])
+    }

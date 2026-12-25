@@ -275,6 +275,33 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   `plot_convergence_history`, `matches` and `ends_with_stop_test`; import
   those from their modules.
 
+#### 3.4 With `beam_models`
+The layers, the stages and the cycles are the same. What is different:
+
+- **Driver** — no Airy disk is looked up. The image has the frame of the data
+  (`phase_center_frame`). After the input preflight
+  `preflight_wide_field_inputs` (`node_tasks/imaging/config_check.py`) compares
+  the data with the image and the beam models; its result becomes the attribute
+  `measurement_equation` of the image. The warnings on the finished images
+  (`wide_field_warnings`) come after the graph.
+- **Node task** — `_prepare_wide_field`, once before the loop over the
+  channels: it opens the beam models, gives the data the geometry of the
+  observation (`coordinates/observation_geometry.py::add_observation_geometry`)
+  and takes the known sources out of them
+  (`simulation/subtract_sky_components.py`).
+- **Setup** — `imaging_setup/wide_field_products.py::make_wide_field_products`
+  makes the responses of the antennas, the weight matrix and from it the
+  primary beam, in the place of `make_primary_beam_single_field`. The residual
+  updates get them in `setup_products`.
+- **Residual update** — `residual_update/predict_sky_model.py::predict_sky_model_visibilities`
+  sums over the pixels of the model, in the place of
+  `predict_model_visibilities_single_field`: there is no FFT and no degridding.
+  After the turn back to Stokes
+  `normalization/weight_matrix.py::apply_flat_noise_matrix` takes the beams out
+  of the residual image and leaves it with flat noise.
+- **After the loop** — `utils/wide_field_record.py::add_wide_field_record` adds
+  to the convergence record what the cycles could not clean.
+
 ### 4 Key processing functions & gridders
 > Naming convention: single-field imaging functions put the `single_field`
 > qualifier **at the end** (`make_point_spread_function_single_field`,
@@ -382,7 +409,10 @@ run at the grid precision, and the resulting images are `float32`. (The
 w-projection gridder keeps the padded plane of a layer in `complex128` in both
 cases.) The degridder widens each (possibly `complex64`) model-grid cell to `complex128` and
 writes `complex128` model visibilities, so `residual = observed − model` is
-formed in double precision. Threading the precision: the distributed application sets
+formed in double precision. With `beam_models` the sum over the pixels is made in
+double precision too, but with `single_precision_image` the model visibilities are
+then rounded to `complex64`, by 6e-8 of their value.
+Threading the precision: the distributed application sets
 `input_params["single_precision_image"]`. The setup (`imaging_setup_single_field`)
 derives `complex_dtype`/`float_dtype` from it and forwards `complex_dtype` to
 the PSF builder (`make_point_spread_function_single_field`:

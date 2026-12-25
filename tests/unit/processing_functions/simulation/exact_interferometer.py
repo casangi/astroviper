@@ -11,6 +11,7 @@ no Bessel function. It is slow, and good to about 1e-13.
 
 from __future__ import annotations
 
+from functools import cache
 from math import factorial, isqrt
 
 import numpy as np
@@ -106,6 +107,13 @@ def zernike_polynomial(j, rho, theta):
     return norm * radial * (np.cos(a * theta) if m >= 0 else np.sin(a * theta))
 
 
+@cache
+def zernike_basis(index):
+    """The points of :func:`disc_points` and the polynomials ``index`` (a tuple) there."""
+    points = disc_points()
+    return points, np.stack([zernike_polynomial(j, *points[:2]) for j in index])
+
+
 def aperture_transform(illumination, points, k_x, k_y):
     """``integral of illumination(x, y) exp(i (k_x x + k_y y)) dx dy`` over the points."""
     rho, theta, weight = points
@@ -146,8 +154,7 @@ def jones_matrix(model, l, m, frequency, elevation):  # noqa: E741
     coefficients = np.einsum("e,f,efacj->acj", at_elevation, at_frequency, relative)
     radius = at_elevation @ model["radius"] @ at_frequency
     axis_ratio = at_elevation @ model["axis_ratio"] @ at_frequency
-    points = disc_points()
-    basis = np.stack([zernike_polynomial(int(j), *points[:2]) for j in model["index"]])
+    points, basis = zernike_basis(tuple(int(j) for j in model["index"]))
     illumination = np.tensordot(coefficients, basis, axes=1)
     return aperture_transform(
         illumination, points, k * radius * l, k * radius * axis_ratio * m

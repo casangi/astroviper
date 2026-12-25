@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from astroviper.utils.data_tree import release_data_tree
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -224,8 +225,9 @@ def make_point_spread_function_single_field(
         must already exist. Changed in place: ``UV_SAMPLING`` and
         ``POINT_SPREAD_FUNCTION`` are added.
     image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
         ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
         ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
         the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -236,6 +238,10 @@ def make_point_spread_function_single_field(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
+        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+        with ``beam_models`` takes that of the phase centre of the data by default, and
+        its node task needs it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -597,8 +603,9 @@ def make_subtraction_point_spread_function_single_field(
         Image whose ``l``, ``m`` sizes and ``frequency`` coordinate the PSF
         follows. Not modified.
     image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
         ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
         ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
         the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -609,6 +616,10 @@ def make_subtraction_point_spread_function_single_field(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
+        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+        with ``beam_models`` takes that of the phase centre of the data by default, and
+        its node task needs it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -823,6 +834,9 @@ def _first_correlation(ps_xdt, ms_data_group_in_name):
     first = {}
     for ms_name, ms_xdt in ps_xdt.items():
         ms_first = ms_xdt.isel(polarization=slice(0, 1))
+        # The PSF needs no sub-datasets: their links to ``ms_first`` would keep its
+        # weights in memory until a full garbage collection.
+        release_data_tree(ms_first)
         name = ms_first.attrs["data_groups"][ms_data_group_in_name]["weight_imaging"]
         ms_first[name] = ms_first[name].copy(
             data=np.ascontiguousarray(ms_first[name].values)
@@ -1033,8 +1047,9 @@ def make_point_spread_function_continuum_single_field(
         Changed in place: ``UV_SAMPLING`` and ``UV_SAMPLING_NORMALIZATION``,
         with a ``psf_taylor_order`` dimension, are added.
     image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
         ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
         ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
         the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -1045,11 +1060,15 @@ def make_point_spread_function_continuum_single_field(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
+        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+        with ``beam_models`` takes that of the phase centre of the data by default, and
+        its node task needs it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
-        Continuum imaging also requires ``frequency_coords``,
-        ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+        Continuum imaging also requires
+        ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and

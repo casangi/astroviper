@@ -111,6 +111,7 @@ CHAIN = {
     ): CLOSURE,
     # node tasks
     (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
+    (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): KEYWORD,
     (
         f"{NT}/imaging/image_continuum_single_field.py",
         "residual_update_continuum_single_field",
@@ -503,6 +504,10 @@ DOCUMENTED_BY = {
     (f"{GR}/gridder_base.py", "Gridder.grid_uv_sampling"): (
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
+    ),
+    (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): (
+        ":func:`image_cube_single_field`",
+        (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"),
     ),
     (f"{IM}/normalization/weight_matrix.py", "_add_mueller_matrices"): (
         ":func:`make_weight_sums`",

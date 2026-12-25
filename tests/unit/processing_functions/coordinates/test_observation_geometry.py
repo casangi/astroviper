@@ -15,6 +15,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
     baseline_antennas,
     calculate_observation_geometry,
+    phase_center_frame,
 )
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     make_empty_visibility_xds,
@@ -145,7 +146,7 @@ def test_the_zenith_is_that_of_astropy(layout, site):
 def test_every_antenna_points_at_the_phase_center_without_a_table():
     ms_xdt = measurement_set()
     del ms_xdt["pointing_xds"]
-    message = "without a pointing table.*'with_pointing': True.*pointing='phase_center'"
+    message = "no pointing table.*pointing='phase_center'.*'with_pointing': True"
     with pytest.raises(ValueError, match=message):
         calculate_observation_geometry(ms_xdt, "base", "fk5")
     geometry = calculate_observation_geometry(
@@ -365,6 +366,16 @@ def test_unknown_choices_are_refused(choice, error, message):
         calculate_observation_geometry(measurement_set(), **arguments)
 
 
+def test_the_frame_of_the_phase_centers():
+    ms_xdt = measurement_set(frame="icrs")
+    assert phase_center_frame(ms_xdt, "base") == "icrs"
+    ms_xdt["field_and_source_base_xds"].FIELD_PHASE_CENTER_DIRECTION.attrs["frame"] = (
+        "galactic"
+    )
+    with pytest.raises(ValueError, match="frame icrs or fk5, got 'galactic'"):
+        phase_center_frame(ms_xdt, "base")
+
+
 # ----------------------------------------------------------------------------
 # the geometry as a sub-dataset
 # ----------------------------------------------------------------------------
@@ -489,7 +500,7 @@ def test_a_refused_processing_set_is_not_changed():
     ps_xdt = processing_set()
     del ps_xdt["alma"]["pointing_xds"]
     children = {name: set(ms_xdt.children) for name, ms_xdt in ps_xdt.items()}
-    with pytest.raises(ValueError, match="without a pointing table") as error:
+    with pytest.raises(ValueError, match="no pointing table") as error:
         keep_geometry(ps_xdt)
     assert "'alma'" in error.value.__notes__[0]
     with pytest.raises(ValueError, match=r"the antennas \['A011', 'A001'"):

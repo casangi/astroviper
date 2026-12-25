@@ -407,6 +407,7 @@ def test_performance_measures_table_keeps_the_finite_rows():
 def test_parameters_section_parts_the_call_from_the_defaults():
     """The parameters the call set, those at their defaults and the derived
     values, each value a short text (arrays and data sets summarised)."""
+    import astropy.units as u
     import xarray as xr
 
     from astroviper.distributed_applications.reports.report import (
@@ -438,6 +439,7 @@ def test_parameters_section_parts_the_call_from_the_defaults():
     dataset = xr.Dataset(coords={"antenna_name": np.arange(148)})
     assert parameter_text(dataset) == "Dataset (antenna_name: 148)"
     assert parameter_text(list(range(20))) == "20 items [0, 1, 2, ..., 19]"
+    assert parameter_text([{"major": 2.5 * u.arcsec}]) == "[{major: 2.5 arcsec}]"
     assert len(parameter_text("x" * 1000)) == 300
 
     document = _Document()

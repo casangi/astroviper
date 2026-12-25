@@ -14,7 +14,8 @@ def make_empty_image_xds(
     ----------
     image_params : dict
         The image's ``phase_direction``, ``image_size``, ``cell_size``,
-        ``frequency_coords``, ``polarization_coords`` and ``time_coords``.
+        ``frequency_coords``, ``polarization_coords`` and ``time_coords``, and
+        optionally its ``direction_reference``.
     image_data_variables_keep : list of str
         The image variables the run keeps.
     application_name : str
@@ -43,6 +44,7 @@ def make_empty_image_xds(
         frequency_coords=image_params["frequency_coords"],
         pol_coords=image_params["polarization_coords"],
         time_coords=image_params["time_coords"],
+        direction_reference=image_params.get("direction_reference", "fk5"),
         do_sky_coords=False,
         **sky_image_options,
     )

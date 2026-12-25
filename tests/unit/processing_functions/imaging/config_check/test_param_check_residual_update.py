@@ -137,6 +137,8 @@ def test_increasing_and_single_channel_axes_are_accepted_unchanged(mode, frequen
         ({"cell_size": [1e-5]}, "cell_size"),
         ({"phase_direction": [0.0, np.pi]}, "phase_direction"),
         ({"phase_direction": [0.0]}, "phase_direction"),
+        ({"direction_reference": "galactic"}, "direction_reference.*'galactic'"),
+        ({"direction_reference": "ICRS"}, "direction_reference.*'ICRS'"),
         ({"fft_padding": 11.0}, "fft_padding"),
         ({"fft_padding": 0.9}, "fft_padding"),
     ],

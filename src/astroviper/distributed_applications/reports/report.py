@@ -786,6 +786,8 @@ def _value_text(value):
     if hasattr(value, "sizes") and hasattr(value, "dims"):  # an xarray object
         sizes = ", ".join(f"{dim}: {size}" for dim, size in dict(value.sizes).items())
         return f"{type(value).__name__} ({sizes})"
+    if hasattr(value, "unit"):  # an astropy Quantity, which has no list
+        return str(value)
     if isinstance(value, np.ndarray):
         if value.size <= 8:
             return _value_text(value.tolist())

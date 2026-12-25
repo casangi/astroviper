@@ -172,10 +172,10 @@ def calculate_observation_geometry(
     if pointing == "pointing_table":
         if "pointing_xds" not in ms_xdt.children:
             raise ValueError(
-                "The data were loaded without a pointing table (pointing_xds). If they "
-                "are a Measurement Set v2 that has one, open it with "
-                "msv2_open_options={'with_pointing': True}. "
-                "pointing='phase_center' lets every antenna point at the phase centre."
+                "The data have no pointing table (pointing_xds), or an empty one. With "
+                "pointing='phase_center' every antenna points at the phase centre. A "
+                "Measurement Set v2 that has the table must be opened with "
+                "msv2_open_options={'with_pointing': True}."
             )
         observing = np.unique([antenna1, antenna2])
         pointing_ra_dec[:, observing] = _antenna_pointings(
@@ -228,6 +228,34 @@ def baseline_antennas(ms_xdt: xr.DataTree) -> tuple[np.ndarray, np.ndarray]:
         for name in ("baseline_antenna1_name", "baseline_antenna2_name")
     )
     return antenna1, antenna2
+
+
+def phase_center_frame(ms_xdt: xr.DataTree, ms_data_group_in_name: str) -> str:
+    """Frame of the phase centres of an MSv4, that of an image around them.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        One Measurement Set v4 with ``antenna_xds`` and the field and source dataset
+        of the data group.
+    ms_data_group_in_name : str
+        Data group whose ``field_and_source`` names the dataset of the phase centres.
+
+    Returns
+    -------
+    {"icrs", "fk5"}
+
+    Raises
+    ------
+    KeyError
+        If ``ms_xdt`` does not have a dataset or a coordinate that
+        :func:`calculate_observation_geometry` needs, or no phase centres.
+    ValueError
+        If the phase centres are in another frame.
+    """
+    field_xdt = ms_xdt[_field_dataset_name(ms_xdt, ms_data_group_in_name)]
+    name = "FIELD_PHASE_CENTER_DIRECTION"
+    return _read_angles(field_xdt[name], "sky_dir_label", name)[1]
 
 
 def add_observation_geometry(

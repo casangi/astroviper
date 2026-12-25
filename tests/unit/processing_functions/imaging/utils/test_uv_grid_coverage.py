@@ -11,6 +11,7 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
 from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid_size
 from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     SPEED_OF_LIGHT,
+    largest_cell,
     uv_extremes,
     uv_grid_coverage,
     uv_grid_limit,
@@ -139,3 +140,7 @@ def test_uv_grid_limit():
     limit = uv_grid_limit((-2 * ARCSEC, 4 * ARCSEC), (n_u, n_v), 7)
     assert limit[0] == pytest.approx((15 - 3 - 0.5) / (n_u * 2 * ARCSEC))
     assert limit[1] == pytest.approx((20 - 3 - 0.5) / (n_v * 4 * ARCSEC))
+    # The axis with fewer points decides on the cell that keeps all samples.
+    for n_uv in ((30, 40), (40, 30)):
+        cell = largest_cell(5e4, n_uv, 7)
+        assert cell == pytest.approx((15 - 3 - 0.5) / (30 * 5e4))

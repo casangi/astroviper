@@ -46,6 +46,16 @@
         "psf_fitting_method": { "type": "string", "allowed": ["astroviper", "casa"] },
         "gridding_kernel_params": { "type": ["dict"], "nullable": true },
         "primary_beam_params": { "type": ["dict"], "nullable": true },
+        "beam_models": { "type": ["list"], "nullable": true },
+        "beam_model_map": { "type": ["list", "ndarray", "dict"], "nullable": true },
+        "beam_params": { "type": ["dict"], "nullable": true },
+        "pointing": { "type": ["str"], "allowed": ["pointing_table", "phase_center"] },
+        "parallactic_angle_site": {
+            "type": ["str"],
+            "allowed": ["antenna", "array"],
+            "nullable": true
+        },
+        "sky_components": { "type": ["list"], "nullable": true },
         "clean_mask": { "type": ["str"], "nullable": true },
         "auto_mask_params": { "type": ["dict"], "nullable": true },
         "io_engine": { "type": ["str"], "allowed": ["chunk", "xradio"] },

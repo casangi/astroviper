@@ -105,8 +105,9 @@ class ImagerContinuum(Imager):
             MVC frequency UV-sampling products, the primary beam, and continuum
             metadata).
         image_params : dict
-            Image geometry and output coordinates: ``image_size``, ``cell_size``,
-            ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+            Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+            and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+            channels (Hz), ``time_coords``, ``polarization_coords`` and the
             ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
             ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
             the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -117,11 +118,15 @@ class ImagerContinuum(Imager):
             (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
             datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
             Times must be finite and nonempty; validation preserves the supplied values.
+            ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+            ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+            with ``beam_models`` takes that of the phase centre of the data by default, and
+            its node task needs it.
             Distributed single-field imagers require exactly one image time plane and
             an explicit ``fft_padding``. Designed kernels, including the default,
             require padding at least 1.05; CASA's fixed kernel permits 1.0.
-            Continuum imaging also requires ``frequency_coords``,
-            ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+            Continuum imaging also requires
+            ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
             ``spectral_reference``
             sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
             selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
@@ -365,8 +370,9 @@ class ImagerContinuum(Imager):
             predicts from images, the Taylor model images in the correlation
             basis). This is only used after the first imaging cycle.
         image_params : dict
-            Image geometry and output coordinates: ``image_size``, ``cell_size``,
-            ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+            Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+            and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+            channels (Hz), ``time_coords``, ``polarization_coords`` and the
             ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
             ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
             the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -377,11 +383,15 @@ class ImagerContinuum(Imager):
             (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
             datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
             Times must be finite and nonempty; validation preserves the supplied values.
+            ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+            ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+            with ``beam_models`` takes that of the phase centre of the data by default, and
+            its node task needs it.
             Distributed single-field imagers require exactly one image time plane and
             an explicit ``fft_padding``. Designed kernels, including the default,
             require padding at least 1.05; CASA's fixed kernel permits 1.0.
-            Continuum imaging also requires ``frequency_coords``,
-            ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+            Continuum imaging also requires
+            ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
             ``spectral_reference``
             sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
             selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and

@@ -254,6 +254,13 @@ def check_residual_update(config, *, mode, require_complete=False):
             raise ValueError(
                 "phase_direction must be [right ascension, declination] in radians with |declination| <= pi/2."
             )
+    if "direction_reference" in image_params:
+        frame = image_params["direction_reference"]
+        if not isinstance(frame, str) or frame not in ("fk5", "icrs"):
+            raise ValueError(
+                "image_params['direction_reference'], the frame of phase_direction, "
+                f"must be 'fk5' or 'icrs', got {frame!r}."
+            )
 
     # --- FFT padding ---
     # The supported padding range must not be changed by a later grid setup.

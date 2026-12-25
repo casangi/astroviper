@@ -1,7 +1,7 @@
-"""Every application hands on its thread count and resolves 0; six runs keep their bits.
+"""Every application hands on its thread count and resolves 0; seven runs keep their bits.
 
 Each distributed application hands its ``processing_function_threads`` to every
-C++ kernel and Python FFT that takes a count, and resolves ``0``. Six runs of
+C++ kernel and Python FFT that takes a count, and resolves ``0``. Seven runs of
 the cube, continuum and simulator applications give the same results with 1 and
 3 threads. The anti-alias gridders are left out of the identity: they add into
 shared grid cells with atomic adds, so their sums depend on the order of the
@@ -155,8 +155,9 @@ REACHED = {
     "I4": DFT_KERNELS | MTMFS | SPATIAL_HESSIAN,
     "I5": {VISIBILITY_KERNEL, DFT_PREDICT},
     "I6": {VISIBILITY_KERNEL, AA_DEGRID, IMAGE_FFT2},
+    "I7": DFT_KERNELS - {DFT_PREDICT} | {VISIBILITY_KERNEL, "hogbom.clean_cube"},
 }
-IDENTITY_RUNS = ("I1", "I2", "I3", "I4", "I5", "I6")
+IDENTITY_RUNS = ("I1", "I2", "I3", "I4", "I5", "I6", "I7")
 
 
 def _signature_parameters(function):
@@ -305,11 +306,8 @@ def inputs(tmp_path_factory):
     return {"ps": ps_store, "model": model_store, **feather_stores}
 
 
-def _simulate(ps_store, threads, **kwargs):
-    antenna_xds = read_telescope_layout(
-        "alma.cycle8.1", antenna_selection=list(range(6))
-    )
-    sky_components = [
+def _sky_components():
+    return [
         {
             "kind": "point",
             "flux": flux,
@@ -319,6 +317,12 @@ def _simulate(ps_store, threads, **kwargs):
         }
         for flux, offset in SOURCES
     ]
+
+
+def _simulate(ps_store, threads, **kwargs):
+    antenna_xds = read_telescope_layout(
+        "alma.cycle8.1", antenna_selection=list(range(6))
+    )
     with dask.config.set(scheduler="synchronous"):
         return distributed_applications.simulation.simulate_processing_set(
             ps_store=ps_store,
@@ -335,7 +339,7 @@ def _simulate(ps_store, threads, **kwargs):
                 "channel_width": 2e6,
             },
             polarization=["XX", "YY"],
-            sky_components=sky_components,
+            sky_components=_sky_components(),
             phase_center_ra_dec=PHASE_CENTER[None, :],
             beam_models=[airy_disk_model("alma")],
             beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
@@ -364,7 +368,9 @@ def _image_params(ps_store, n_taylor_terms=None):
     return params
 
 
-def _cube(inputs, threads, directory, weighting=NATURAL, **kwargs):
+def _cube(
+    inputs, threads, directory, weighting=NATURAL, primary_beam_limit=0.0, **kwargs
+):
     store = str(directory / "cube.img.zarr")
     with dask.config.set(scheduler="synchronous"):
         result = distributed_applications.imaging.image_cube_single_field(
@@ -372,7 +378,10 @@ def _cube(inputs, threads, directory, weighting=NATURAL, **kwargs):
             image_store=store,
             image_params=_image_params(inputs["ps"]),
             imaging_weights_params=weighting,
-            cycle_control_params={**CONTROLS, "primary_beam_limit": 0.0},
+            cycle_control_params={
+                **CONTROLS,
+                "primary_beam_limit": primary_beam_limit,
+            },
             image_data_variables_keep=[
                 "sky_residual",
                 "sky_model",
@@ -398,6 +407,21 @@ def _cube_with_known_sky(inputs, threads, directory, **kwargs):
         report="html",
         report_known_sky_image=inputs["model"],
         **kwargs,
+    )
+
+
+def _cube_with_beam_models(inputs, threads, directory):
+    """``_cube`` through the beams of the antennas. The second source is a known one. The
+    weight matrix, the prediction and the subtraction hand the count to one kernel."""
+    return _cube(
+        inputs,
+        threads,
+        directory,
+        primary_beam_limit=0.05,
+        gridder=DFT,
+        beam_models=[airy_disk_model("alma")],
+        pointing="phase_center",
+        sky_components=_sky_components()[1:],
     )
 
 
@@ -526,6 +550,7 @@ RUNS = {
     "I4": partial(_continuum, continuum_mode="mfs", gridder=DFT, deconvolver="mtmfs"),
     "I5": partial(_simulator, sky_model_image_predict={"predict": "dft"}),
     "I6": partial(_simulator, **GRIDDED_PREDICTION),
+    "I7": _cube_with_beam_models,
 }
 ZERO_RUNS = {
     "cube": partial(_cube, gridder=DFT),

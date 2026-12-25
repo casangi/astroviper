@@ -23,7 +23,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-__all__ = ["uv_extremes", "uv_grid_coverage", "uv_grid_limit"]
+__all__ = ["largest_cell", "uv_extremes", "uv_grid_coverage", "uv_grid_limit"]
 
 
 # Elements (times x baselines x channels) of the blocks of uv_grid_coverage.
@@ -56,6 +56,13 @@ def uv_grid_limit(cell_size, n_uv, support):
         (int(n) // 2 - half - 0.5) / (int(n) * abs(float(cell)))
         for n, cell in zip(n_uv, cell_size, strict=True)
     )
+
+
+def largest_cell(uv_max, n_uv, support):
+    """The largest image cell (radians) with which a padded grid of the size
+    ``n_uv`` keeps every sample up to ``|u|`` and ``|v|`` of ``uv_max``
+    (wavelengths); ``support`` as for :func:`uv_grid_limit`."""
+    return min(uv_grid_limit([uv_max] * len(n_uv), n_uv, support))
 
 
 def uv_extremes(uvw):

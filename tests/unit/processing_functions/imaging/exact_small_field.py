@@ -10,13 +10,34 @@ from __future__ import annotations
 
 import numpy as np
 import xarray as xr
+import zarr
 from xradio.image import make_empty_sky_image
 
 from astroviper.processing_functions.antenna_beams.aperture_models import (
     make_aperture_model_xds,
 )
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    baseline_antennas,
+    calculate_observation_geometry,
+)
 from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
+)
+from astroviper.processing_functions.simulation.calculate_uvw import (
+    calculate_antenna_uvw,
+)
+from astroviper.processing_functions.simulation.measurement_set_layout import (
+    make_empty_visibility_xds,
+    make_field_and_source_xds,
+    make_frequency_coordinate,
+    make_pointing_xds,
+    make_time_coordinate,
+)
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from astroviper.utils.io.measurement_set_v4 import (
+    create_empty_measurement_set_v4_on_disk,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
@@ -44,6 +65,11 @@ SOURCES = (
     ((40, 45), (0.3, 0.05, 0.02, 0.04)),
 )
 DIMS = ("time", "baseline_id", "frequency", "polarization")
+# The stored field is high above the VLA at the time of the data. Its first source has
+# this spectrum over the channels of the image; the others have a flat one.
+VLA_CENTER = (4.9, 0.3)  # rad
+STORED_FREQUENCY = np.array([3.0e9, 3.1e9])
+SPECTRUM = np.array([1.0, 1.5])
 
 
 def beam_model(seed):
@@ -213,10 +239,159 @@ def observe(
                 "BEAM_MODEL_MAP": ("antenna_name", geometry["beam_model_map"]),
             },
             coords={"antenna_name": names},
-            attrs={"frame": "icrs", "parallactic_angle_site": "antenna"},
+            attrs={
+                "frame": "icrs",
+                "pointing": "pointing_table",
+                "parallactic_angle_site": "antenna",
+            },
         )
     )
     return ms_xdt
+
+
+def write_small_field(folder):
+    """Write the field as the VLA sees it, in two Measurement Sets with different antennas,
+    times and channels, and its beam models.
+
+    Antennas with an odd number on their arm have the second beam model, another dish
+    diameter and turned receptors. A flag in one correlation hides four wrong samples.
+
+    Returns the arguments of the application ``image_cube_single_field`` for an image of
+    :data:`STORED_FREQUENCY`, of which the first channel gets two of the second set. The
+    first source is a known one: the image holds the others.
+    """
+    ps_store = str(folder / "small_field.ps.zarr")
+    names = [f"{arm}{number:02d}" for arm in "NEW" for number in range(1, 7)]
+    beam_model_map = {name: int(name[1:]) % 2 for name in names}
+    for ms_name, first_channel, n_channel, n_time, antennas in (
+        ("first", 3.03e9, 2, 7, ["N01", "W03", "E02", "N04", "W05", "E05", "N06", "W04"]),
+        ("second", 2.98e9, 3, 5, ["W01", "E05", "N03", "E04", "N06", "W04"]),
+    ):  # fmt: skip
+        _write_measurement_set(
+            ps_store,
+            ms_name,
+            {name: beam_model_map[name] for name in antennas},
+            first_channel + 5e7 * np.arange(n_channel),
+            n_time,
+        )
+    zarr.consolidate_metadata(ps_store)
+    beam_models = []
+    for number, model in enumerate(BEAM_MODELS):
+        path = str(folder / f"dish_{number}.arm.zarr")
+        beam_dataset(model, "circular").to_zarr(path, group="model", consolidated=False)
+        beam_models.append(f"{path}/model")
+    pixel, stokes = SOURCES[0]
+    flux = TO_CORRELATIONS["circular"] @ stokes
+    return {
+        "ps_store": ps_store,
+        "beam_models": beam_models,
+        "beam_model_map": beam_model_map,
+        "sky_components": [
+            {
+                "kind": "point",
+                "flux": SPECTRUM[:, None] * flux,
+                "ra_dec": source_ra_dec(VLA_CENTER, pixel),
+            }
+        ],
+        "image_params": {
+            "image_size": IMAGE_SIZE,
+            "cell_size": np.array([-CELL, CELL]),
+            "phase_direction": np.array(VLA_CENTER),
+            "polarization_coords": list("IQUV"),
+            "frequency_coords": STORED_FREQUENCY,
+            "time_coords": [0],
+            "fft_padding": 1.2,
+        },
+        "imaging_weights_params": {"weighting": "natural"},
+        "cycle_control_params": CYCLE_CONTROLS,
+        "instrument_polarization_basis": "circular",
+        "processing_set_data_group_name": "base",
+        "restore": True,
+        "restoration_output": "both",
+    }
+
+
+def _write_measurement_set(ps_store, ms_name, beam_model_map, frequency, n_time):
+    """One Measurement Set v4 of :func:`write_small_field`. ``beam_model_map`` has the names
+    of its antennas."""
+    antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
+    antenna_xds = antenna_xds.sel(antenna_name=list(beam_model_map))
+    n_antenna = len(beam_model_map)
+    numbers = np.array(list(beam_model_map.values()))
+    receptor_angle = np.array([0.7, -1.2])[numbers]
+    antenna_xds["ANTENNA_RECEPTOR_ANGLE"][:] = receptor_angle[:, None]
+    # No Airy disk of a telescope fits these antennas.
+    antenna_xds["ANTENNA_DISH_DIAMETER"][:] = np.array([25.0, 18.0])[numbers]
+    time = make_time_coordinate(
+        {
+            "time_start": "2026-03-01T11:10:00",
+            "time_delta": 3e4 / n_time,
+            "n_samples": n_time,
+        }
+    )
+    channels = {
+        "freq_start": frequency[0],
+        "freq_delta": frequency[1] - frequency[0],
+        "n_channels": len(frequency),
+    }
+    rng = np.random.default_rng(n_time)
+    pointing = rng.normal(0.0, 0.3 * ARCMIN, (n_time, n_antenna, 2))
+    pointing = VLA_CENTER + pointing / [np.cos(VLA_CENTER[1]), 1.0]
+    path = create_empty_measurement_set_v4_on_disk(
+        ps_store,
+        ms_name,
+        make_empty_visibility_xds(
+            time,
+            make_frequency_coordinate(channels),
+            CORRELATIONS["circular"],
+            antenna_xds,
+            np.full(n_time, "field"),
+        ),
+        antenna_xds,
+        make_field_and_source_xds(np.array(["field"]), np.array([VLA_CENTER]), "icrs"),
+        parallel_coords={},
+        double_precision=False,
+        pointing_xds=make_pointing_xds(
+            pointing, time, antenna_xds.antenna_name.values, "icrs"
+        ),
+    )
+    ms_xdt = xr.open_datatree(path, engine="zarr", consolidated=False)
+    position = antenna_xds.ANTENNA_POSITION.values
+    uvw = calculate_antenna_uvw(
+        position, position.mean(axis=0), ms_xdt.time.values, VLA_CENTER
+    )
+    antenna1, antenna2 = baseline_antennas(ms_xdt)
+    uvw = uvw[:, antenna1] - uvw[:, antenna2]
+    zenith = calculate_observation_geometry(ms_xdt, "base", "icrs")["zenith_direction"]
+
+    def visibilities(sources):
+        return exact.mueller_terms(
+            uvw,
+            antenna1,
+            antenna2,
+            frequency,
+            True,
+            np.array([TO_CORRELATIONS["circular"] @ stokes for _, stokes in sources]),
+            np.array([source_ra_dec(VLA_CENTER, pixel) for pixel, _ in sources]),
+            np.tile(VLA_CENTER, (n_time, 1)),
+            pointing,
+            zenith,
+            receptor_angle,
+            BEAM_MODELS,
+            numbers,
+        ).sum(axis=-1)
+
+    image_channel = np.abs(frequency[:, None] - STORED_FREQUENCY).argmin(axis=1)
+    visibility = SPECTRUM[image_channel][:, None] * visibilities(SOURCES[:1])
+    visibility += visibilities(SOURCES[1:])
+    flag = np.zeros(visibility.shape, bool)
+    flag[1, 2, 0, 1] = True
+    visibility[1, 2, 0] = 100.0
+    group = zarr.open_group(path, mode="r+")
+    group["VISIBILITY"][:] = visibility
+    group["UVW"][:] = uvw
+    group["WEIGHT"][:] = rng.uniform(1.0, 2.0, visibility.shape)
+    group["FLAG"][:] = flag
 
 
 def source_ra_dec(center, pixel):
@@ -274,8 +449,6 @@ def image_arguments(
         "single_precision_image": False,
         "image_data_variables_keep": ["sky_residual", "sky_model"],
         "restoration_output": "both",
-        # The other method needs as many pixels along l as along m.
-        "psf_fitting_method": "casa",
         **options,
     }
     arguments = (

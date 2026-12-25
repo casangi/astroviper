@@ -2382,8 +2382,9 @@ def image_continuum_single_field(
         Sampling interval in seconds for per-task CPU, memory, and I/O resource
         monitoring. ``None`` disables sampling.
     image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
         ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
         ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
         the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -2394,11 +2395,15 @@ def image_continuum_single_field(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
+        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+        with ``beam_models`` takes that of the phase centre of the data by default, and
+        its node task needs it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
-        Continuum imaging also requires ``frequency_coords``,
-        ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+        Continuum imaging also requires
+        ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
@@ -2653,10 +2658,11 @@ def image_continuum_single_field(
           Pixels where the primary beam is below this fraction are excluded
           from cleaning. A masking cutoff, distinct from ``threshold``. Cube
           imaging reads this key (default 0). With ``beam_models`` the default is
-          0.05 and less than 1e-4 is refused, because the sky is not known where
-          no beam reaches. Strong sources in the sidelobes of the beam need a
-          lower limit, such as 0.005: a source that is not cleaned leaves its
-          sidelobes in the whole image. Continuum imaging instead takes
+          0.05 and less than 0.005 is refused: where the beams are weaker, the
+          errors and the noise of the image make false sources, which grow in every
+          cycle. Strong sources in the sidelobes of the beam need a lower limit
+          than 0.05: a source that is not cleaned leaves its sidelobes in the
+          whole image. Continuum imaging instead takes
           the top-level ``primary_beam_limit`` (default 0.2) and injects it into
           cycle control so cleaning and PB correction use one cutoff.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
@@ -2930,7 +2936,9 @@ def image_continuum_single_field(
         greater than 0.5) for the layers below. It selects the pixels of every
         residual plane that the model update cleans: in cube imaging in place
         of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        imaging within it. With ``beam_models`` its pixels where
+        ``PRIMARY_BEAM`` is below 0.005 are not cleaned, and a warning tells their
+        number. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional

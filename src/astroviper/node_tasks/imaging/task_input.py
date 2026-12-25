@@ -40,6 +40,7 @@ def make_task_image(image_params, task_coords, instrument_polarization_basis):
             image_params["polarization_coords"], instrument_polarization_basis
         ),
         time_coords=image_params["time_coords"],
+        direction_reference=image_params.get("direction_reference", "fk5"),
         spectral_reference=image_params.get("spectral_reference", "lsrk"),
         do_sky_coords=False,
     )

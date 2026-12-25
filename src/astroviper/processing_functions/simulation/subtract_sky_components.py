@@ -7,7 +7,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
-    observation_geometry,
+    observation_geometries,
     resolve_imaging_beam_params,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
@@ -53,10 +53,11 @@ def subtract_sky_components(
     Parameters
     ----------
     ps_xdt : xarray.DataTree or dict
-        Measurement Sets ``{name: node}`` in memory, with the sub-datasets ``antenna_xds``
-        and ``observation_geometry_xds`` (from
+        Measurement Sets ``{name: node}`` with the sub-datasets ``antenna_xds`` and
+        ``observation_geometry_xds`` (from
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`).
-        Changed in place: the visibilities of the data group.
+        Changed in place: the visibilities of the data group, which are read into memory
+        if they are lazy.
     img_xds : xarray.Dataset
         The image that is made of the data. Its channels and the frame of its reference
         direction are read.
@@ -85,25 +86,24 @@ def subtract_sky_components(
     KeyError
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
-        For a component that is not valid or whose axes do not fit, and for a channel of
-        the data that belongs to no image channel. The data are then unchanged.
+        For an image without a reference direction or with one in another frame than the
+        data, for a component that is not valid or whose axes do not fit, and for a channel
+        of the data that belongs to no image channel. The data are then unchanged.
     """
+    # The pointings of a mosaic have their own phase centres.
+    geometry = observation_geometries(ps_xdt, img_xds, one_phase_center=False)
     _, frame = image_reference_direction(img_xds)
     beam_params = resolve_imaging_beam_params(beam_params)
     components = normalize_sky_components(
         sky_components, 1, img_xds.sizes["frequency"], frame
     )
-    of_measurement_sets = {
-        ms_name: (
-            observation_geometry(ms_name, ms_xdt, frame),
-            slice_sky_components(
-                components, slice(None), get_frequency_map(img_xds, ms_xdt)
-            ),
+    components_of = {
+        ms_name: slice_sky_components(
+            components, slice(None), get_frequency_map(img_xds, ms_xdt)
         )
         for ms_name, ms_xdt in ps_xdt.items()
     }
-    for ms_name, (geometry_xds, ms_components) in of_measurement_sets.items():
-        ms_xdt = ps_xdt[ms_name]
+    for ms_name, ms_xdt in ps_xdt.items():
         data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
         frequency = ms_xdt.frequency.values
         packed_beam_models = pack_beam_models(
@@ -114,15 +114,17 @@ def subtract_sky_components(
         )
         antenna1, antenna2 = baseline_antennas(ms_xdt)
         uvw = ms_xdt[data_group["uvw"]].transpose("time", "baseline_id", ...).values
+        # The values of a lazy array are a copy, and a change of them would be lost.
         visibility = (
             ms_xdt[data_group["correlated_data"]]
+            .load()
             .transpose("time", "baseline_id", "frequency", "polarization")
             .values
         )
         n_time = max(1, BLOCK_SAMPLES // max(1, visibility[0].size))
         for start in range(0, len(visibility), n_time):
             block = slice(start, start + n_time)
-            geometry = geometry_xds.isel(time=block)
+            geometry_xds = geometry[ms_name].isel(time=block)
             visibility[block] -= calculate_visibilities(
                 # A missing row has no uvw (NaN) and is not imaged.
                 np.where(np.isfinite(uvw[block]), uvw[block], 0.0),
@@ -132,14 +134,14 @@ def subtract_sky_components(
                 ms_xdt.polarization.values,
                 None,
                 None,
-                geometry.PHASE_CENTER_RA_DEC.values,
-                geometry.POINTING_RA_DEC.values,
-                geometry.BEAM_MODEL_MAP.values,
+                geometry_xds.PHASE_CENTER_RA_DEC.values,
+                geometry_xds.POINTING_RA_DEC.values,
+                geometry_xds.BEAM_MODEL_MAP.values,
                 packed_beam_models,
-                geometry.ZENITH_DIRECTION.values,
+                geometry_xds.ZENITH_DIRECTION.values,
                 beam_params["mueller_selection"],
-                geometry.ANTENNA_RECEPTOR_ANGLE.values,
+                geometry_xds.ANTENNA_RECEPTOR_ANGLE.values,
                 processing_function_threads,
-                sky_components=ms_components,
+                sky_components=components_of[ms_name],
                 kernels=kernels,
             )

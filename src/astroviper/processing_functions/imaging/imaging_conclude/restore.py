@@ -7,6 +7,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from astroviper.utils.io.image_store import SKY_CONVENTIONS
 from astroviper.utils.io.planes_without_fit import NO_FIT_BEAM, fill_planes_without_fit
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -1436,7 +1437,9 @@ def restore_image(
         img_xds[corrected_sky_name] = residual_da.copy(data=corrected)
         img_xds[corrected_sky_name].attrs["type"] = "sky"
         if "sky_convention" in residual_da.attrs:
-            img_xds[corrected_sky_name].attrs["sky_convention"] = "flat_sky"
+            img_xds[corrected_sky_name].attrs["sky_convention"] = SKY_CONVENTIONS[
+                "sky_restored_primary_beam_corrected"
+            ]
 
     if consume and model_sky_name != restored_sky_name:
         # The model buffer now lives on as the restored sky; drop the stale

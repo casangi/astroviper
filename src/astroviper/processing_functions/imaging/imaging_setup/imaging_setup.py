@@ -685,8 +685,9 @@ def imaging_setup_single_field(
         Image dataset to populate with the PSF and primary beam. Changed in
         place: it gains them, in the Stokes basis.
     image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
         ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
         ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
         the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
@@ -697,6 +698,10 @@ def imaging_setup_single_field(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
+        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
+        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
+        with ``beam_models`` takes that of the phase centre of the data by default, and
+        its node task needs it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -890,8 +895,12 @@ def imaging_setup_single_field(
         Beams of the antennas, as ``simulate_processing_set`` takes them
         (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
         dicts, beam polynomial datasets and aperture (Zernike) models, which have a
-        full Jones matrix. ``None`` (default): no beam enters the prediction of the
-        visibilities, and the primary beam is that of ``primary_beam_params``.
+        full Jones matrix. The distributed application and the node task also take an
+        aperture model as its path: ``<name>.arm.zarr`` for the default model of a
+        store, or ``<name>.arm.zarr/<model>``. Give paths where you can: a dataset goes
+        to every task through the graph, and a path is opened there. ``None`` (default):
+        no beam enters the prediction of the visibilities, and the primary beam is that
+        of ``primary_beam_params``.
         With beam models every pixel of the sky model is a point source, and its
         visibilities are the exact sum: through the Jones matrices of the two
         antennas, each with its own pointing and parallactic angle, with the ``w``
@@ -904,15 +913,24 @@ def imaging_setup_single_field(
         the primary beam corrected image is the sky. Q and U refer to north at each
         pixel. The time of the sum is proportional to the visibilities times the
         pixels of the sky model that are not zero. ``kernels`` chooses its implementation
-        (``vis``), and ``single_precision_image`` sets the precision of its result.
+        (``vis``), and ``single_precision_image`` sets the precision of its result. One
+        thread of the reference does about 2e7 visibilities times pixels in a second. A
+        model that holds noise, or the wide components of Asp, fills the image and makes
+        every prediction slow: give a ``threshold`` of some times the noise, or a mask.
         The visibilities must be corrected for the parallactic angle of each antenna
         at the phase centre, which must be one, at the centre of the image. The
         processing functions need them with their geometry, from
-        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
-        A sample with a weight that is not positive in one correlation counts as
-        flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings
-        and deconvolvers and the other options work as without beam models. But the
-        imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
+        which the node task calls. A sample counts as flagged if in one correlation its
+        weight is not positive or its visibility not finite, or if its ``uvw`` is not
+        finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
+        deconvolvers and masks and the other options work as without beam models, also
+        ``report`` and ``find_continuum_first_round`` of the application. The other
+        imaging applications do not take beam models.
+        A warning tells of channels without a valid sample, and of a strong source where
+        ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
+        sidelobes stay in the whole image.
+        The imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above
         0.16 turns at the farthest pixel that the sky model can use, given by
         ``primary_beam_limit`` or ``clean_mask``; above 0.07 turns the cycles are slow
         and the sky model can keep false components. The attribute

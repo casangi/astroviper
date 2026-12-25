@@ -1,0 +1,392 @@
+"""``image_cube_single_field`` with the beams of the antennas, on stored visibilities of
+the exact interferometer."""
+
+import functools
+import re
+
+import numpy as np
+import pytest
+import toolviper.utils.logger as logger
+import xarray as xr
+from scipy.constants import speed_of_light
+from xradio.measurement_set import open_processing_set
+
+import astroviper.node_tasks.imaging as node_tasks
+import astroviper.processing_functions as pf
+from astroviper.distributed_applications.imaging import image_cube_single_field
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    add_observation_geometry,
+)
+from astroviper.processing_functions.simulation.subtract_sky_components import (
+    subtract_sky_components,
+)
+from astroviper.utils.io.measurement_set_v2 import write_measurement_set_v2
+from astroviper.utils.io.measurement_set_v2_input import msv2_engine_available
+from tests.unit.processing_functions.imaging import exact_small_field as field
+
+_ENGINE_AVAILABLE, _ENGINE_REASON = msv2_engine_available()
+
+KEEP = ["sky_residual", "sky_model", "primary_beam"]
+# The first source is subtracted before the imaging.
+SOURCES = field.SOURCES[1:]
+
+
+def image(small_field, image_store, **options):
+    """Image the stored field. A task has one thread: with more of them the last bits of
+    an image change from run to run."""
+    arguments = {
+        **small_field,
+        "image_store": str(image_store),
+        "image_data_variables_keep": KEEP,
+        **options,
+    }
+    result = image_cube_single_field(**arguments)
+    return xr.open_zarr(image_store).load(), result
+
+
+def loaded(small_field, first, second):
+    """The stored data with these channels of the two Measurement Sets."""
+    ps_xdt = open_processing_set(small_field["ps_store"]).load()
+    return {
+        "first": ps_xdt["first"].isel(frequency=first),
+        "second": ps_xdt["second"].isel(frequency=second),
+    }
+
+
+def assert_exact(img_xds):
+    for name, error in field.errors(img_xds, SOURCES).items():
+        assert error.max() < 1e-6, name
+
+
+@pytest.fixture(scope="module")
+def run(stored_small_field, tmp_path_factory):
+    """The image of the field in two tasks, the answer of the application and the
+    arguments of its node tasks. One beam model is a dataset, the other a path."""
+    tasks = []
+    original = node_tasks.image_cube_single_field
+
+    # GraphVIPER hands over only the arguments that the signature has.
+    @functools.wraps(original)
+    def node_task(**arguments):
+        tasks.append(arguments)
+        return original(**arguments)
+
+    _, path = stored_small_field["beam_models"]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(node_tasks, "image_cube_single_field", node_task)
+        img_xds, result = image(
+            stored_small_field,
+            tmp_path_factory.mktemp("run") / "field.img.zarr",
+            beam_models=[field.beam_dataset(field.BEAM_MODELS[0], "circular"), path],
+            find_continuum_first_round=True,
+        )
+    return img_xds, result, sorted(tasks, key=lambda task: task["task_id"])
+
+
+def test_the_images_show_the_sky(run):
+    img_xds, result, tasks = run
+    assert len(tasks) == 2
+    assert_exact(img_xds)
+    timing_df = result["timing_node_tasks"]
+    assert (timing_df["T_observation_geometry"] > 0).all()
+    assert (timing_df["T_subtract_sky_components"] > 0).all()
+
+
+def test_the_image_tells_how_it_was_made(run):
+    img_xds, result, _ = run
+    record = img_xds.attrs["measurement_equation"]
+    assert record == result["measurement_equation"]
+    assert record["parallactic_angle_site"] == "array"
+    assert [model["name"] for model in record["beam_models"]] == ["synthetic", "model"]
+    name, path = result["report_arguments"]["parameters"]["beam_models"]
+    assert isinstance(name, str) and name == "synthetic"
+    assert path.endswith("dish_1.arm.zarr/model")
+    assert img_xds.coordinate_system_info["reference_direction"]["attrs"]["frame"] == (
+        "icrs"
+    )
+    assert {
+        name: image.attrs["sky_convention"]
+        for name, image in img_xds.data_vars.items()
+        if "sky_convention" in image.attrs
+    } == {
+        "SKY_RESIDUAL": "flat_noise",
+        "SKY_MODEL": "flat_noise",
+        "SKY_RESTORED": "flat_noise",
+        "SKY_RESTORED_PRIMARY_BEAM_CORRECTED": "flat_sky",
+    }
+
+
+def test_the_bits_are_those_of_the_processing_function(run, stored_small_field):
+    """Which channels of the data belong to an image channel is written by hand."""
+    (component,) = stored_small_field["sky_components"]
+    for channel, first, second in ((0, [0], [0, 1]), (1, [1], [2])):
+        ps_xdt = loaded(stored_small_field, first, second)
+        add_observation_geometry(
+            ps_xdt, "base", "icrs", 2, stored_small_field["beam_model_map"]
+        )
+        arguments, options = field.image_arguments(
+            list(ps_xdt.values()),
+            center=field.VLA_CENTER,
+            frequency=field.STORED_FREQUENCY[[channel]],
+            single_precision_image=True,
+            image_data_variables_keep=KEEP,
+        )
+        frequency = field.STORED_FREQUENCY[channel]
+        arguments[1].frequency.attrs["frequency_boundaries"] = {
+            str(frequency): [frequency - 0.05e9, frequency + 0.05e9]
+        }
+        known_source = {**component, "flux": component["flux"][[channel]]}
+        subtract_sky_components(
+            *arguments[:2], [known_source], options["beam_models"], None, "base"
+        )
+        pf.imaging.image_cube_single_field(*arguments, **options)
+        for name, image in run[0].isel(frequency=[channel]).data_vars.items():
+            np.testing.assert_array_equal(image, arguments[1][name], err_msg=name)
+            assert image.attrs.get("sky_convention") == arguments[1][name].attrs.get(
+                "sky_convention"
+            )
+
+
+def test_the_settings_reach_the_processing_functions(
+    stored_small_field, tmp_path, monkeypatch
+):
+    """The settings that the other tests leave at their defaults, through the application
+    and the node task."""
+    settings = {"pointing": "phase_center", "parallactic_angle_site": "antenna"}
+    beam_params = {"beyond_valid_radius": "zero"}
+    given = []
+
+    def subtract(
+        ps_xdt, img_xds, sky_components, beam_models, *arguments, kernels=None
+    ):
+        given.append(arguments[0])
+
+    def image_channel(ps_xdt, *arguments, **options):
+        given.append(options["beam_params"])
+        for ms_xdt in ps_xdt.values():
+            attrs = ms_xdt["observation_geometry_xds"].attrs
+            given.append({name: attrs[name] for name in settings})
+        raise InterruptedError
+
+    monkeypatch.setattr(
+        "astroviper.processing_functions.simulation.subtract_sky_components"
+        ".subtract_sky_components",
+        subtract,
+    )
+    monkeypatch.setattr(pf.imaging, "image_cube_single_field", image_channel)
+    with pytest.raises(InterruptedError):
+        image(
+            stored_small_field,
+            tmp_path / "none.img.zarr",
+            n_mapping_parallelism={"frequency": 1},
+            beam_params=beam_params,
+            **settings,
+        )
+    assert given == [beam_params, beam_params, settings, settings]
+
+
+@pytest.mark.parametrize("stokes, shift", [("IQUV", 0), ("IV", 1)])
+def test_the_parallelism_counts_the_visibilities(
+    stored_small_field, tmp_path, monkeypatch, stokes, shift
+):
+    """The first image channel of the field has the most of them: 7 times of 28 baselines
+    in one channel and 5 times of 15 baselines in two. As the second channel of an image it
+    has the same, and other data are left out. A correlation takes 101 bytes (measured),
+    and the images take 6 planes for each polarization."""
+    image_params = {
+        **stored_small_field["image_params"],
+        "polarization_coords": list(stokes),
+        "frequency_coords": field.STORED_FREQUENCY
+        - shift * np.diff(field.STORED_FREQUENCY),
+    }
+    seen = []
+
+    def chunking(n_frequency, memory_per_frequency, **_):
+        seen.append(memory_per_frequency)
+        raise InterruptedError
+
+    monkeypatch.setattr(
+        "astroviper.utils.data_partitioning.calculate_frequency_chunking", chunking
+    )
+    with pytest.raises(InterruptedError):
+        image(stored_small_field, tmp_path / "none.img.zarr", image_params=image_params)
+    visibility_bytes = 101 * len(stokes) * (7 * 28 + 5 * 15 * 2)
+    image_bytes = 3 * (8 + 4) * len(stokes) * 48 * 64
+    assert seen == [pytest.approx(1.2 * (image_bytes + visibility_bytes) / 1024**3)]
+
+
+def test_one_task_that_reads_with_xradio(run, stored_small_field, tmp_path):
+    one_task, _ = image(
+        stored_small_field,
+        tmp_path / "one_task.img.zarr",
+        io_engine="xradio",
+        n_mapping_parallelism={"frequency": 1},
+    )
+    xr.testing.assert_equal(one_task, run[0][list(one_task.data_vars)])
+
+
+def test_a_node_task_alone(run, stored_small_field, tmp_path):
+    """It writes its whole image, completes the settings as the application does, and does
+    not change data that it is given. Its second image channel has no data of its own and
+    is made from all data of the task, here those of the first. The statistics of a dirty
+    image, which has no mask, are those above ``primary_beam_limit``."""
+    img_xds, result, (_, arguments) = run
+    limit = arguments["cycle_control_params"]["primary_beam_limit"]
+    assert limit == result["find_continuum_first_round"]["primary_beam_limit"] == 0.05
+    frequency = field.STORED_FREQUENCY[1] + np.array([0.0, 0.2e9])
+    (component,) = arguments["sky_components"]
+    input_data = loaded(stored_small_field, [1], [2])
+    before = {name: ms_xdt.copy(deep=True) for name, ms_xdt in input_data.items()}
+    image_store = str(tmp_path / "alone.img.zarr")
+    task = {
+        "input_data": input_data,
+        "task_coords": {"frequency": {"data": frequency, "slice": slice(0, 2)}},
+        "sky_components": [{**component, "flux": component["flux"][:, [0, 0]]}],
+        "cycle_control_params": field.CYCLE_CONTROLS,
+        "image_store": image_store,
+        "graph_mode": False,
+        "input_checked": False,
+    }
+    node_tasks.image_cube_single_field(**{**arguments, **task})
+    alone = xr.open_zarr(image_store).load()
+    assert_exact(alone)
+    for name, expected in img_xds.data_vars.items():
+        np.testing.assert_array_equal(alone[name][:, 0], expected[:, 1], err_msg=name)
+    for name, ms_xdt in before.items():
+        xr.testing.assert_equal(input_data[name], ms_xdt)
+    task["cycle_control_params"] = {**field.CYCLE_CONTROLS, "max_iter": 0}
+    task["image_store"] = str(tmp_path / "dirty.img.zarr")
+    dirty = node_tasks.image_cube_single_field(**{**arguments, **task})
+    statistics = dirty["image_statistics"]["sky_residual"]
+    assert statistics.attrs["mask_source"] == "PRIMARY_BEAM > 0.05"
+
+
+@pytest.fixture
+def warnings_of_a_dirty_image(stored_small_field, tmp_path, monkeypatch):
+    """A function that makes only the dirty image and gives it and the logged warnings."""
+    messages = []
+    monkeypatch.setattr(logger, "warning", lambda text, **_: messages.append(text))
+
+    def run(**options):
+        messages.clear()
+        img_xds, _ = image(
+            stored_small_field,
+            tmp_path / "field.img.zarr",
+            overwrite=True,
+            cycle_control_params={**field.CYCLE_CONTROLS, "max_iter": 0},
+            restore=False,
+            **options,
+        )
+        return img_xds, list(messages)
+
+    return run
+
+
+def test_pixels_of_the_clean_mask_without_a_beam(warnings_of_a_dirty_image, tmp_path):
+    """A warning for both tasks, with the number of the channel that has more of them."""
+    clean_mask = str(tmp_path / "mask.npy")
+    np.save(clean_mask, np.ones(field.IMAGE_SIZE))
+    img_xds, messages = warnings_of_a_dirty_image(
+        clean_mask=clean_mask, beam_params={"beyond_valid_radius": "zero"}
+    )
+    without_beam = (img_xds.PRIMARY_BEAM.isel(time=0, polarization=0) < 5e-3).sum(
+        ("l", "m")
+    )
+    assert 0 < without_beam[0] < without_beam[1]
+    (message,) = (text for text in messages if "clean_mask" in text)
+    assert message.startswith(f"{without_beam[1].item()} pixels ")
+    assert "in image channel 1," in message
+
+
+def test_samples_beyond_the_uv_grid(warnings_of_a_dirty_image, stored_small_field):
+    """The warning has their share, and the cell with which there are none."""
+    (component,) = stored_small_field["sky_components"]
+
+    def warnings_of(cell):
+        _, messages = warnings_of_a_dirty_image(
+            image_params={
+                **stored_small_field["image_params"],
+                "frequency_coords": field.STORED_FREQUENCY[1:],
+                "cell_size": np.array([-cell, cell]),
+            },
+            sky_components=[{**component, "flux": component["flux"][1:]}],
+        )
+        return [text for text in messages if "uv grid" in text]
+
+    cell = 1.5 * field.CELL
+    (message,) = warnings_of(cell)
+    # The nearest point of the grid must be at least 4 points, half of the kernel, from
+    # its edge.
+    n_uv = np.array([60, 80])
+    uv = np.concatenate(
+        [
+            ms_xdt.UVW.values[..., :2].reshape(-1, 2) * ms_xdt.frequency.item()
+            for ms_xdt in loaded(stored_small_field, [1], [2]).values()
+        ]
+    )
+    uv /= speed_of_light
+    nearest = np.floor(uv * [cell, -cell] * n_uv + n_uv // 2 + 0.5)
+    outside = np.any((nearest < 4) | (nearest >= n_uv - 4), axis=1)
+    assert f" {outside.sum()} samples ({outside.mean():.3%} of the samples," in message
+    largest_cell = float(re.search(r"cell_size of at most (\S+) rad", message)[1])
+    assert field.CELL < largest_cell < cell
+    assert warnings_of(largest_cell) == []
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"beam_models": None, "input_checked": False}, "beam_model_map"),
+        ({"beam_model_map": {"N01": 1}}, "no beam model for the antennas"),
+    ],
+)
+def test_wrong_settings_stop_a_node_task(options, message, run):
+    """They are not a failed read, after which a run goes on without the task."""
+    with pytest.raises(ValueError, match=message):
+        node_tasks.image_cube_single_field(**{**run[2][0], **options})
+
+
+@pytest.mark.skipif(not _ENGINE_AVAILABLE, reason=_ENGINE_REASON or "no open_msv2")
+def test_a_measurement_set_v2(stored_small_field, tmp_path):
+    """XRADIO gives other names to its antennas; a list needs no names."""
+    ps_store, beam_model_map = (
+        stored_small_field[name] for name in ("ps_store", "beam_model_map")
+    )
+    antennas = open_processing_set(ps_store)["first"]["antenna_xds"].antenna_name.values
+    path = write_measurement_set_v2(ps_store, str(tmp_path / "first.ms"), "first")
+    image_params = {
+        **stored_small_field["image_params"],
+        "frequency_coords": [3.03e9],
+    }
+    (component,) = stored_small_field["sky_components"]
+    img_xds, _ = image(
+        stored_small_field,
+        tmp_path / "first.img.zarr",
+        ps_store=path,
+        scan_intents=None,
+        image_params=image_params,
+        beam_model_map=[beam_model_map[name] for name in antennas],
+        sky_components=[{**component, "flux": component["flux"][:1]}],
+    )
+    assert_exact(img_xds)
+
+
+@pytest.mark.parametrize(
+    "options, error, message",
+    [
+        ({"beam_model_map": [0, 1, 0, 0, 1, 1, 0, 0]}, ValueError, "beam_model_map"),
+        ({"beam_model_map": {"N01": 1}}, ValueError, "no beam model for the antennas"),
+        ({"beam_models": ["none.arm.zarr", "none.arm.zarr"]}, FileNotFoundError, "none.arm"),
+        ({"beam_models": None}, ValueError, "beam_model_map"),
+        ({"primary_beam_params": {}}, ValueError, "primary_beam_params"),
+        ({"sky_components": [{"kind": "point", "flux": np.ones((3, 4)), "ra_dec": [4.9, 0.3]}]}, ValueError, "flux"),
+    ],
+)  # fmt: skip
+def test_a_refused_call_leaves_the_old_image(
+    options, error, message, stored_small_field, tmp_path
+):
+    image_store = tmp_path / "old.img.zarr"
+    xr.Dataset({"SKY": ("l", [1.0])}).to_zarr(image_store)
+    with pytest.raises(error, match=message):
+        image(stored_small_field, image_store, overwrite=True, **options)
+    assert list(xr.open_zarr(image_store)) == ["SKY"]

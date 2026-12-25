@@ -266,7 +266,10 @@ def test_channel_without_visibilities_next_to_a_mapped_channel(
     assert len(both_result["deconvolution"]) == 2 * len(alone_dict)
 
 
-def test_node_task_releases_everything_by_reference_counting(node_task_inputs):
+@pytest.mark.parametrize("with_beam_models", [False, True])
+def test_node_task_releases_everything_by_reference_counting(
+    node_task_inputs, with_beam_models
+):
     """With the garbage collector off, a node task (graph mode, as the
     distributed application runs it) leaves no object in a reference cycle,
     and no garbage collection runs inside it (a ``gc.collect()`` call
@@ -279,6 +282,9 @@ def test_node_task_releases_everything_by_reference_counting(node_task_inputs):
 
     from astroviper.node_tasks.imaging.image_cube_single_field import (
         image_cube_single_field,
+    )
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
     )
 
     # A Dask cluster still running in this process (one an earlier test did
@@ -296,6 +302,24 @@ def test_node_task_releases_everything_by_reference_counting(node_task_inputs):
         "was handed running)"
     )
 
+    if with_beam_models:
+        node_task_inputs = {
+            **node_task_inputs,
+            "image_params": {
+                **node_task_inputs["image_params"],
+                "direction_reference": "icrs",
+            },
+            "cycle_control_params": {
+                **node_task_inputs["cycle_control_params"],
+                "exact_psf_subtraction": True,
+            },
+            "primary_beam_params": None,
+            "beam_models": [airy_disk_model("alma")],
+            "pointing": "phase_center",
+            "sky_components": [
+                {"kind": "point", "flux": [[0.1, 0, 0, 0.1]], "ra_dec": PHASE_CENTER}
+            ],
+        }
     # first use (imports, caches) outside the measured call
     image_cube_single_field(**copy.deepcopy(node_task_inputs))
     kwargs = copy.deepcopy(node_task_inputs)

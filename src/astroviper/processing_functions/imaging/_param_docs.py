@@ -18,8 +18,9 @@ that name their own description of the parameter, in place of the shared one.
 """
 
 _IMAGE_PARAMS_DOC = (
-    "Image geometry and output coordinates: ``image_size``, ``cell_size``,\n"
-    "``phase_direction``, ``time_coords``, ``polarization_coords`` and the\n"
+    "Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``\n"
+    "and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image\n"
+    "channels (Hz), ``time_coords``, ``polarization_coords`` and the\n"
     "``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is\n"
     '``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image\n'
     'the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four\n'
@@ -30,14 +31,18 @@ _IMAGE_PARAMS_DOC = (
     "(UTC) days, numeric strings, ISO time strings, datetime64 values, Python\n"
     "datetime objects, or Astropy Time, as scalars or one-dimensional sequences.\n"
     "Times must be finite and nonempty; validation preserves the supplied values.\n"
+    "``direction_reference``, the frame of ``phase_direction`` and of the image, is\n"
+    '``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``\n'
+    "with ``beam_models`` takes that of the phase centre of the data by default, and\n"
+    "its node task needs it.\n"
     "Distributed single-field imagers require exactly one image time plane and\n"
     "an explicit ``fft_padding``. Designed kernels, including the default,\n"
     "require padding at least 1.05; CASA's fixed kernel permits 1.0."
 )
 
 _CONTINUUM_IMAGE_PARAMS_DOC = (
-    _IMAGE_PARAMS_DOC + "\nContinuum imaging also requires ``frequency_coords``,\n"
-    "``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.\n"
+    _IMAGE_PARAMS_DOC + "\nContinuum imaging also requires\n"
+    "``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.\n"
     "``spectral_reference``\n"
     'sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``\n'
     "selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and\n"
@@ -196,8 +201,12 @@ _IMAGER_BEAM_MODELS_DOC = (
     "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
     "(:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic\n"
     "dicts, beam polynomial datasets and aperture (Zernike) models, which have a\n"
-    "full Jones matrix. ``None`` (default): no beam enters the prediction of the\n"
-    "visibilities, and the primary beam is that of ``primary_beam_params``.\n"
+    "full Jones matrix. The distributed application and the node task also take an\n"
+    "aperture model as its path: ``<name>.arm.zarr`` for the default model of a\n"
+    "store, or ``<name>.arm.zarr/<model>``. Give paths where you can: a dataset goes\n"
+    "to every task through the graph, and a path is opened there. ``None`` (default):\n"
+    "no beam enters the prediction of the visibilities, and the primary beam is that\n"
+    "of ``primary_beam_params``.\n"
     "With beam models every pixel of the sky model is a point source, and its\n"
     "visibilities are the exact sum: through the Jones matrices of the two\n"
     "antennas, each with its own pointing and parallactic angle, with the ``w``\n"
@@ -210,15 +219,24 @@ _IMAGER_BEAM_MODELS_DOC = (
     "the primary beam corrected image is the sky. Q and U refer to north at each\n"
     "pixel. The time of the sum is proportional to the visibilities times the\n"
     "pixels of the sky model that are not zero. ``kernels`` chooses its implementation\n"
-    "(``vis``), and ``single_precision_image`` sets the precision of its result.\n"
+    "(``vis``), and ``single_precision_image`` sets the precision of its result. One\n"
+    "thread of the reference does about 2e7 visibilities times pixels in a second. A\n"
+    "model that holds noise, or the wide components of Asp, fills the image and makes\n"
+    "every prediction slow: give a ``threshold`` of some times the noise, or a mask.\n"
     "The visibilities must be corrected for the parallactic angle of each antenna\n"
     "at the phase centre, which must be one, at the centre of the image. The\n"
     "processing functions need them with their geometry, from\n"
-    ":func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.\n"
-    "A sample with a weight that is not positive in one correlation counts as\n"
-    "flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings\n"
-    "and deconvolvers and the other options work as without beam models. But the\n"
-    "imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above\n"
+    ":func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,\n"
+    "which the node task calls. A sample counts as flagged if in one correlation its\n"
+    "weight is not positive or its visibility not finite, or if its ``uvw`` is not\n"
+    "finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,\n"
+    "deconvolvers and masks and the other options work as without beam models, also\n"
+    "``report`` and ``find_continuum_first_round`` of the application. The other\n"
+    "imaging applications do not take beam models.\n"
+    "A warning tells of channels without a valid sample, and of a strong source where\n"
+    "``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its\n"
+    "sidelobes stay in the whole image.\n"
+    "The imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above\n"
     "0.16 turns at the farthest pixel that the sky model can use, given by\n"
     "``primary_beam_limit`` or ``clean_mask``; above 0.07 turns the cycles are slow\n"
     "and the sky model can keep false components. The attribute\n"
@@ -238,6 +256,36 @@ _IMAGER_BEAM_PARAMS_DOC = (
     "there (the attribute ``measurement_equation`` of the image tells how far it\n"
     'was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic\n'
     "models and beam polynomials always end at their own radius."
+)
+_IMAGER_BEAM_MODEL_MAP_DOC = (
+    "Number in ``beam_models`` of the beam model of each antenna:\n"
+    "``{antenna name: number}``, or a list in the order of the antennas of the data.\n"
+    "The names are those of ``antenna_xds``; XRADIO calls the antennas of a\n"
+    "Measurement Set v2 ``<antenna>_<station>``. A dict serves Measurement Sets with\n"
+    "different antennas, and may have more antennas than the data; a list needs the\n"
+    "same antennas in all of them.\n"
+    "``None`` (default): all antennas have the one model of ``beam_models``."
+)
+_IMAGER_POINTING_DOC = (
+    'Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):\n'
+    "each antenna points where the pointing table of the data (``pointing_xds``)\n"
+    "tells, interpolated to the times of the visibilities; data without a pointing\n"
+    'table are refused. ``"phase_center"``: every antenna points at the phase\n'
+    "centre."
+)
+_IMAGER_SKY_COMPONENTS_DOC = (
+    "Known sources that are subtracted from the data once, before the imaging; the\n"
+    "images do not hold them. It is for strong sources outside of the image: the sky\n"
+    "model has only the pixels of the image, and the sidelobes of such a source would\n"
+    "stop the cycles. Needs ``beam_models``, through which the sources are seen as in\n"
+    "the prediction. The components are those of ``simulate_processing_set``\n"
+    "(:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame\n"
+    "of the image. ``flux`` is the true flux density in Jy, not that behind the\n"
+    "primary beam: a scalar for a source without polarization, or the four\n"
+    "correlations, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and\n"
+    "``[I + Q, U + iV, U - iV, I - Q]`` for linear ones, not Stokes parameters. Its\n"
+    "axis of the frequency is that of the image channels, or has length 1; an axis of\n"
+    "the time must have length 1. ``None`` (default): nothing is subtracted."
 )
 _IMAGERS_WITH_BEAM_MODELS = (
     "image_cube_single_field",
@@ -798,6 +846,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         f"{function}.beam_params": _IMAGER_BEAM_PARAMS_DOC
         for function in _IMAGERS_WITH_BEAM_MODELS
     },
+    "image_cube_single_field.beam_model_map": _IMAGER_BEAM_MODEL_MAP_DOC,
+    "image_cube_single_field.pointing": _IMAGER_POINTING_DOC,
+    "image_cube_single_field.sky_components": _IMAGER_SKY_COMPONENTS_DOC,
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
@@ -1013,10 +1064,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  Pixels where the primary beam is below this fraction are excluded\n"
         "  from cleaning. A masking cutoff, distinct from ``threshold``. Cube\n"
         "  imaging reads this key (default 0). With ``beam_models`` the default is\n"
-        "  0.05 and less than 1e-4 is refused, because the sky is not known where\n"
-        "  no beam reaches. Strong sources in the sidelobes of the beam need a\n"
-        "  lower limit, such as 0.005: a source that is not cleaned leaves its\n"
-        "  sidelobes in the whole image. Continuum imaging instead takes\n"
+        "  0.05 and less than 0.005 is refused: where the beams are weaker, the\n"
+        "  errors and the noise of the image make false sources, which grow in every\n"
+        "  cycle. Strong sources in the sidelobes of the beam need a lower limit\n"
+        "  than 0.05: a source that is not cleaned leaves its sidelobes in the\n"
+        "  whole image. Continuum imaging instead takes\n"
         "  the top-level ``primary_beam_limit`` (default 0.2) and injects it into\n"
         "  cycle control so cleaning and PB correction use one cutoff.\n"
         "- ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the\n"
@@ -1458,7 +1510,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "greater than 0.5) for the layers below. It selects the pixels of every\n"
         "residual plane that the model update cleans: in cube imaging in place\n"
         "of the primary-beam mask of ``primary_beam_limit``, in continuum\n"
-        "imaging within it. Asp measures the noise of its significance test\n"
+        "imaging within it. With ``beam_models`` its pixels where\n"
+        "``PRIMARY_BEAM`` is below 0.005 are not cleaned, and a warning tells their\n"
+        "number. Asp measures the noise of its significance test\n"
         "(``asp_scale_significance``) outside the pixels it cleans. Without\n"
         "``auto_mask_params``, ``None`` keeps the primary-beam mask."
     ),
@@ -1544,6 +1598,13 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Jupyter notebook."
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
+    "log_warnings": (
+        "Whether a cube with ``beam_models`` logs its warnings on the data and on the\n"
+        "images. Default ``True``. ``False`` is for a caller with a part of the\n"
+        "channels: it gets their record, from which the warnings of the whole run\n"
+        "come\n"
+        "(:mod:`~astroviper.processing_functions.imaging.utils.wide_field_record`)."
+    ),
     "task_coords": (
         "Per-chunk coordinate mapping; ``task_coords[<parallel dim>]`` supplies\n"
         'this chunk\'s parallel coordinate values (``"data"``) and its\n'

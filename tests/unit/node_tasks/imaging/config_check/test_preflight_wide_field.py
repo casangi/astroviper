@@ -8,6 +8,9 @@ import xarray as xr
 from dask import delayed
 
 from astroviper.node_tasks.imaging import config_check
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    complete_cycle_control_params,
+)
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     make_empty_visibility_xds,
     make_field_and_source_xds,
@@ -85,7 +88,7 @@ def preflight(ps_xdt, frequency=(3.0e9, 3.1e9), center=CENTER, **config):
             "beam_model_map": {name: int(name.startswith("N")) for name in names},
             "gridder": "w_projection",
             "processing_set_data_group_name": "base",
-            "cycle_control_params": {"primary_beam_limit": 0.05},
+            "cycle_control_params": complete_cycle_control_params({}, wide_field=True),
             **config,
         },
     )
@@ -161,10 +164,10 @@ def test_warnings_come_once_for_all_measurement_sets(warnings):
     preflight(ps_xdt, frequency=(5.0e9, 5.1e9), pointing="phase_center")
     of_the_channels, of_the_radius = warnings
     assert "is for 2.5 to 3.6 GHz and the channels span 5 to 5.1 GHz" in of_the_channels
-    assert "is for a radius of 3 arcmin at 5 GHz" in of_the_radius
+    assert "is for a radius of 2.94 arcmin at 5.1 GHz" in of_the_radius
 
 
 def test_a_field_below_the_horizon(warnings):
     center = [CENTER[0] + np.pi, -CENTER[1]]
     preflight({"ms_0": measurement_set(center=center)}, center=center)
-    assert "100.0% of the pointings" in warnings[0] and "horizon" in warnings[0]
+    assert "100.0% of the pointings" in warnings[0] and "do not fit" in warnings[0]

@@ -9,9 +9,11 @@ conftest), so fixtures shared by several unit-test directories live here.
   request it are skipped.
 * ``imageable_msv2_ps``: the same Measurement Set converted to a processing set
   with XRADIO's converter (``partition_scheme=[]``, the engine's default).
+* ``stored_small_field``: exact visibilities of a small field through the beams of
+  different antennas, as a processing set, with the arguments that image it.
 
-Tests must not write into ``imageable_msv2``: one that needs to change the
-Measurement Set works on a copy.
+Tests must not write into these: one that needs to change a Measurement Set
+works on a copy.
 
 Only the standard library and pytest are imported at module level, so the
 ``--doctest-modules`` collection never needs the optional packages.
@@ -193,6 +195,15 @@ def imageable_msv2_ps(imageable_msv2, tmp_path_factory):
     convert_msv2_to_processing_set(ms_copy, ps_store, partition_scheme=[])
     shutil.rmtree(os.path.dirname(ms_copy))
     return ps_store
+
+
+@pytest.fixture(scope="session")
+def stored_small_field(tmp_path_factory):
+    """The arguments of ``image_cube_single_field`` for the stored field of
+    ``exact_small_field.write_small_field``."""
+    from tests.unit.processing_functions.imaging import exact_small_field
+
+    return exact_small_field.write_small_field(tmp_path_factory.mktemp("small_field"))
 
 
 @pytest.fixture

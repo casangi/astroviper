@@ -17,8 +17,10 @@ A field in neither set is kept as a single value. Such fields are
 ``stop_description`` (``check_convergence``, native MT-MFS), ``stokes``,
 ``frequency`` and ``time`` (``create_imaging_dict``, native MT-MFS),
 ``min_psf_fraction`` and ``max_psf_fraction`` (``create_imaging_dict``),
-and ``scales``, ``hessian_condition_number`` and
-``taylor_hessian_condition_number`` (native MT-MFS).
+``scales``, ``hessian_condition_number`` and
+``taylor_hessian_condition_number`` (native MT-MFS), and those of a cube with
+beam models: ``sensitivity``, ``clean_mask_pixels_left_out`` and
+``uncleaned_*`` (``add_wide_field_record``).
 """
 
 from collections import namedtuple

@@ -503,7 +503,8 @@ def test_two_measurement_sets(linear_ps_store, tmp_path, io_engine, changes, n_r
 
 def test_both_io_engines_and_fits_write_the_same_cube(tmp_path):
     """The xradio and chunk engines write the same point spread function cube,
-    and the chunk engine's FITS files hold the same values."""
+    and the chunk engine's FITS files hold the same values, in the frame that
+    ``image_params`` asks for."""
     from xradio.image import open_image
     from xradio.measurement_set import open_processing_set
 
@@ -520,6 +521,11 @@ def test_both_io_engines_and_fits_write_the_same_cube(tmp_path):
         single_precision_image=False,
         n_mapping_parallelism={"frequency": 3},
     )
+    image_params = {
+        **_image_params(frequency_coords),
+        "polarization_coords": ["I", "Q"],
+        "direction_reference": "icrs",
+    }
     stores = {}
     for name, options in {
         "xradio": dict(io_engine="xradio"),
@@ -529,7 +535,7 @@ def test_both_io_engines_and_fits_write_the_same_cube(tmp_path):
         stores[name] = str(tmp_path / f"psf_{name}")
         psf_module.point_spread_function_cube_single_field(
             ps_store,
-            {**_image_params(frequency_coords), "polarization_coords": ["I", "Q"]},
+            image_params,
             {"weighting": "natural"},
             image_store=stores[name],
             **options,
@@ -549,6 +555,9 @@ def test_both_io_engines_and_fits_write_the_same_cube(tmp_path):
         rtol=0,
         atol=1e-12,
     )
+    for img_xds in (xradio, chunk, fits):
+        coordinates = img_xds.coordinate_system_info["reference_direction"]
+        assert coordinates["attrs"]["frame"] == "icrs"
 
 
 def _spy_fft_backends(monkeypatch):

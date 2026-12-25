@@ -10,7 +10,9 @@ The distributed application creates the stores.
   the empty image of an imaging task and loads its visibilities. Use them in a
   new imaging task. A task that needs the antennas, phase centres and pointings
   loads the processing set with `load_sub_datasets=True` and calls
-  `add_observation_geometry` once, before it selects channels.
+  `add_observation_geometry` once, before it selects channels. With `beam_models`
+  the cube task also opens the models and subtracts the known sources at this place
+  (`_prepare_wide_field`).
 - `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
   (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
   the same output.
@@ -20,7 +22,8 @@ The distributed application creates the stores.
   images one frequency channel at a time, and each channel has its own imaging
   cycles.
 - Release a large object as soon as it is not necessary. `utils/data_tree.py`
-  helps with trees that hold references to themselves.
+  helps with trees that hold references to themselves: that is each Measurement
+  Set with sub-datasets, also one that `isel` made.
 
 ## Return value
 
@@ -29,7 +32,8 @@ The distributed application creates the stores.
   has the functions for this (`with_resource_usage`, `gather_timing`,
   `reduce_record`). The reports read these columns.
 - A cube task that cannot read or write its chunk records the failure and
-  returns. The other tasks continue.
+  returns. The other tasks continue. An error of the settings or of the beam
+  models stops the run.
 
 ## Caches of the continuum imager
 

@@ -1,7 +1,12 @@
 """User-supplied CLEAN masks of the imaging applications."""
 
 
-def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
+def install_clean_mask(
+    img_xds,
+    clean_mask,
+    image_data_group_name="residual",
+    smallest_primary_beam=None,
+):
     """Install a 2-D CLEAN mask on every residual plane of an image.
 
     The mask is written to ``MASK`` with the dimensions of ``SKY_RESIDUAL`` and
@@ -17,6 +22,9 @@ def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
         :func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`); ``None`` is a no-op.
     image_data_group_name : str, optional
         Data group that gets the mask. Default ``"residual"``.
+    smallest_primary_beam : float, optional
+        The mask of a plane has no pixel where its ``PRIMARY_BEAM`` is below this value.
+        ``None`` (default): the mask is installed as it is.
 
     Raises
     ------
@@ -55,6 +63,9 @@ def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
 
     expanded = mask_plane.reshape((1,) * (residual.ndim - 2) + mask_plane.shape)
     mask_values = np.broadcast_to(expanded, residual.shape).copy()
+    if smallest_primary_beam is not None:
+        primary_beam = img_xds["PRIMARY_BEAM"].transpose(*residual.dims)
+        mask_values &= primary_beam.values >= smallest_primary_beam
     img_xds["MASK"] = xr.DataArray(
         mask_values,
         dims=residual.dims,

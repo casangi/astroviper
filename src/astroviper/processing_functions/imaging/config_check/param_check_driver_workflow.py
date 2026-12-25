@@ -616,7 +616,8 @@ def check_input_storage(config, *, input_is_msv2, allow_msv2=True):
     Parameters
     ----------
     config : mapping
-        Input path, execution-engine switch, and requested writes to input data.
+        Input path, execution-engine switch, requested writes to input data, and, for
+        imaging with beam models, the pointing and the options of the MSv2 engine.
     input_is_msv2 : bool
         Format classification already determined by the caller.
     allow_msv2 : bool, optional
@@ -640,6 +641,17 @@ def check_input_storage(config, *, input_is_msv2, allow_msv2=True):
     ):
         raise ValueError(
             f"write_visibility_model_to_ps and write_imaging_weights_to_ps must be False for a Measurement Set v2 ps_store ({store}): an imaging run never writes into its input Measurement Set."
+        )
+    options = config.get("msv2_open_options") or {}
+    if (
+        config.get("beam_models") is not None
+        and config.get("pointing", "pointing_table") == "pointing_table"
+        and not options.get("with_pointing", True)
+    ):
+        raise ValueError(
+            f"pointing='pointing_table' needs the pointing table of {store}, which "
+            "msv2_open_options={'with_pointing': False} leaves out. Use "
+            "pointing='phase_center' if every antenna points at the phase centre."
         )
 
 

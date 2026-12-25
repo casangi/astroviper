@@ -73,5 +73,11 @@ There are two levels: the tasks of the graph, and the threads of one task.
 - `image_cube_single_field` also takes a Measurement Set v2. XRADIO's
   `xradio_msv2` engine reads it. Run such an input with processes, not threads:
   python-casacore holds the GIL.
+- With `beam_models`, `image_cube_single_field` compares the stored data with the
+  image and the models before the first write (`preflight_wide_field_inputs` of
+  the node tasks). The result is the attribute `measurement_equation` of the
+  image and a key of the returned dictionary. The image has the frame of the phase
+  centre of the data. The tasks open the models by their paths; the report keeps
+  only the name of a model that is given as a dataset.
 - `imaging/find_continuum/findContinuum.py` is a copy of ALMA pipeline code. Keep
   it near its source; Ruff does not format it.

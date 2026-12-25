@@ -141,21 +141,30 @@ merges them without changing the caller's dictionary.
 - `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
   only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site` and
   `sky_components` need `beam_models`. `primary_beam_params` cannot stand beside
-  them, `primary_beam_limit` must be at least 1e-4, and `mueller_selection` must
-  have the elements that take each correlation of the image to itself.
+  them, `primary_beam_limit` must be at least 0.005, and `mueller_selection` must
+  have the elements that take each correlation of the image to itself. A node task
+  needs `direction_reference`, because it makes its image before it loads the data.
+  The image must not be larger than the sky, which finds a `cell_size` in degrees.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
-  turns, with a warning above 0.07. Other warnings: a beam model that is used beyond
-  its valid radius, and leakage from Stokes parameters that the image does not have.
-  It returns the attribute `measurement_equation` of the image.
+  turns, with a warning above 0.07. The other warnings are about what is often a
+  mistake: a beam model that is used beyond its valid radius, that ends before a
+  known source, that is for another dish than that of its antennas, or that has
+  leakage from Stokes parameters that the image does not have, and antennas that do
+  not point at the field. It returns the attribute `measurement_equation` of the
+  image, which tells how the image was made.
 
-`imaging_cycle` calls the second one for its data. For the stored data of a run,
-`preflight_wide_field_inputs` of the node tasks makes the geometry of the
+`check_input_storage` refuses to switch off the pointing table of a Measurement Set v2
+(`msv2_open_options`) that is to be used.
+
+`imaging_cycle` calls `check_wide_field_data` for its data. For the stored data of a
+run, `preflight_wide_field_inputs` of the node tasks makes the geometry of the
 observation, runs the checks of the beam models that the simulator has, and reads
-`uvw` for it. It also logs the warnings, once for the run. The processing function
-runs for each channel, so it does not log them: its image has the record. The errors
-always come.
+`uvw` for it. The errors always come. A run has each warning once: the preflight logs
+those of the data, and the application those of the finished images, from their record
+(`utils/wide_field_record.py`). So the node task, which images each channel by itself,
+calls the processing function with `log_warnings=False`.
 
 ## Units and numerical policies
 

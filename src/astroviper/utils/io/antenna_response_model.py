@@ -29,12 +29,22 @@ def load_antenna_response_model(path: str) -> xr.Dataset:
         If ``path`` does not exist.
     KeyError
         If ``path`` is a store without a default model.
+    ValueError
+        If ``path`` is neither a model nor a store of models.
     """
     import zarr
 
+    def is_model(group):
+        return group.attrs.get("type") == "zernike_polynomial_coefficients"
+
     group = zarr.open_group(path, mode="r")
-    models = sorted(group.group_keys())
-    if models:
+    if not is_model(group):
+        models = sorted(name for name, node in group.groups() if is_model(node))
+        if not models:
+            raise ValueError(
+                f"{path} has no antenna response model: it must be an .arm.zarr store of "
+                "XRADIO, or one of its models."
+            )
         if "default_node" not in group.attrs:
             raise KeyError(
                 f"{path} has no attribute default_node; give the path of one of its "
@@ -57,8 +67,19 @@ def load_beam_models(beam_models: Sequence[str | dict | xr.Dataset]) -> list:
     -------
     list of dict or xarray.Dataset
         In the same order; a dict or a dataset is the same object.
+
+    Raises
+    ------
+    FileNotFoundError, KeyError, ValueError
+        From :func:`load_antenna_response_model`, with the number of the model as a note.
     """
-    return [
-        load_antenna_response_model(model) if isinstance(model, str) else model
-        for model in beam_models
-    ]
+    loaded = []
+    for i_model, model in enumerate(beam_models):
+        if isinstance(model, str):
+            try:
+                model = load_antenna_response_model(model)
+            except Exception as error:
+                error.add_note(f"This is about beam_models[{i_model}].")
+                raise
+        loaded.append(model)
+    return loaded
