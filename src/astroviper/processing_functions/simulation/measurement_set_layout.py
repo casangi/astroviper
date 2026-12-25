@@ -302,10 +302,11 @@ def resolve_fields(
     unique_pc = np.stack(
         [pc_per_time[first[order][i]] for i in range(len(unique_names))]
     )
-    # a field name must map to a single phase centre
+    # A field name stands for one phase centre: only this one is written, and every
+    # reader calculates the phases of the field with it.
     for name, centre in zip(unique_names, unique_pc, strict=True):
         mask = names_per_time == name
-        if not np.allclose(pc_per_time[mask], centre):
+        if np.any(pc_per_time[mask] != centre):
             raise ValueError(f"Field '{name}' is used with more than one phase centre.")
     return names_per_time, unique_names, unique_pc
 

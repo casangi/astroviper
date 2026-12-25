@@ -113,6 +113,9 @@ def test_resolve_fields_single_and_mosaic():
     assert list(uniq) == ["A", "B"]
     with pytest.raises(ValueError):
         resolve_fields(pcs, ["A", "A", "A", "B"], 4)  # 'A' used with two centres
+    close = pcs + np.array([[0, 0], [0, 1e-9], [0, 0], [0, 0]])
+    with pytest.raises(ValueError, match="'A' is used with more than one"):
+        resolve_fields(close, ["A", "A", "B", "B"], 4)
     with pytest.raises(ValueError):
         resolve_fields(pcs[:3], None, 4)
 
