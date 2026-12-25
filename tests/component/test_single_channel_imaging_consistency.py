@@ -410,6 +410,7 @@ def build_sky():
         np.array([FREQUENCY]),
         ["I"],
         [0.0],
+        direction_reference="icrs",
         do_sky_coords=False,
     )
     lm = np.stack([grid.l.values[pixels[:, 0]], grid.m.values[pixels[:, 1]]], axis=-1)

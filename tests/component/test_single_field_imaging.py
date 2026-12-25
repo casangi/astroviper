@@ -1587,6 +1587,7 @@ def common_beam_cube(tmp_path_factory):
         [COMMON_BEAM_FREQUENCY_PARAMS["freq_start"]],
         ["I"],
         [0.0],
+        direction_reference="icrs",
         do_sky_coords=False,
     )
     pixels = np.array([pixel for pixel, _ in COMMON_BEAM_SOURCES])
