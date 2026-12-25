@@ -6,7 +6,7 @@ Beam models are described in
 * :func:`pack_beam_models` flattens a list of models into the plain arrays that
   the visibility kernels take, resolved to the channels of the data;
   :func:`beam_without_end` takes the end from such a model, and
-  :func:`aperture_diameter` is its diameter;
+  :func:`aperture_diameters` gives the diameters of its aperture;
 * :func:`sample_jones` gives the Jones matrix of a packed model in the basis of
   the receptors, at directions in the frame of the antenna, and
   :func:`sample_jones_on_rings` around its axis;
@@ -195,24 +195,6 @@ def pack_beam_models(
     return packed_models
 
 
-def aperture_diameter(packed_model: dict) -> float:
-    """Largest diameter (m) of the aperture of an antenna.
-
-    Parameters
-    ----------
-    packed_model : dict
-        One element of :func:`pack_beam_models`.
-
-    Returns
-    -------
-    float
-    """
-    if packed_model["kind"] != "aperture":
-        return packed_model["dish_diameter"]
-    longer_axis = np.maximum(packed_model["axis_ratio"], 1.0)
-    return float(2.0 * np.max(packed_model["radius"] * longer_axis))
-
-
 def beam_without_end(packed_model: dict) -> dict:
     """A packed beam model that goes on beyond its end, for a beam without a step there.
 
@@ -237,7 +219,7 @@ def beam_without_end(packed_model: dict) -> dict:
     end = packed_model["max_rad_1GHz"]
     if np.isinf(end):
         return packed_model
-    farthest = end + 2.0 * SPEED_OF_LIGHT / 1e9 / aperture_diameter(packed_model)
+    farthest = end + 2.0 * SPEED_OF_LIGHT / 1e9 / aperture_diameters(packed_model)[1]
     longer = {**packed_model, "max_rad_1GHz": farthest}
     # The beam of an analytic model has the same shape at every frequency.
     frequency = packed_model.get("frequency", np.array([1e9]))
@@ -250,6 +232,53 @@ def beam_without_end(packed_model: dict) -> dict:
     grows = (np.diff(power, axis=0) > 0.0) & (at_1ghz >= end)
     longer["max_rad_1GHz"] = float(np.min(at_1ghz, initial=farthest, where=grows))
     return longer
+
+
+def packed_model_at_channel(packed_model: dict, channel: int) -> dict:
+    """The values of a packed beam model at one of its channels.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+    channel : int
+
+    Returns
+    -------
+    dict
+        A packed beam model with one channel.
+    """
+    selected = dict(packed_model)
+    if "frequency" in packed_model:
+        selected["frequency"] = packed_model["frequency"][[channel]]
+    if packed_model["kind"] == "aperture":
+        for name in ("coefficients", "radius", "axis_ratio"):
+            selected[name] = packed_model[name][:, [channel]]
+    elif packed_model["kind"] == "polynomial":
+        selected["coefficients"] = packed_model["coefficients"][[channel]]
+    return selected
+
+
+def aperture_diameters(packed_model: dict) -> tuple[float, float]:
+    """The smallest and the largest diameter of the aperture of an antenna.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+
+    Returns
+    -------
+    tuple of float, m
+        Over the channels, elevations and directions of an aperture model.
+    """
+    if packed_model["kind"] != "aperture":
+        return packed_model["dish_diameter"], packed_model["dish_diameter"]
+    radius, axis_ratio = packed_model["radius"], packed_model["axis_ratio"]
+    return (
+        2.0 * float(np.min(radius * np.minimum(axis_ratio, 1.0))),
+        2.0 * float(np.max(radius * np.maximum(axis_ratio, 1.0))),
+    )
 
 
 def sample_jones(

@@ -65,7 +65,7 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.interpolate import BSpline, CubicSpline, make_interp_spline
 
 from astroviper.processing_functions.antenna_beams.jones_beams import (
-    aperture_diameter,
+    aperture_diameters,
     beam_without_end,
     sample_jones_on_rings,
 )
@@ -374,9 +374,8 @@ def make_weight_sums(
                 round_beam,
                 image_channel[name],
                 frequency / img_xds.frequency.values[image_channel[name]],
-                sin_project(reference_direction, pointing["pointing_ra_dec"][:, 0]),
-                l_raster,
-                m_raster,
+                pointing["pointing_ra_dec"][:, 0],
+                sources[1],
             )
         _add_mueller_matrices(
             matrix_sum,
@@ -743,7 +742,7 @@ def _unit_vectors(l, m):  # noqa: E741
 def _beam_resolution(img_xds, antenna_responses):
     """Wavelength / diameter (rad) of the largest aperture, at the highest frequency."""
     diameter = max(
-        aperture_diameter(model)
+        aperture_diameters(model)[1]
         for response in antenna_responses.values()
         for model in response["beam_models"]
     )
@@ -887,7 +886,7 @@ def _views_of_the_sky(
     numbers, model = np.unique(antenna_response["beam_model_map"], return_inverse=True)
     models = [antenna_response["beam_models"][number] for number in numbers]
     ends = np.array([packed["max_rad_1GHz"] for packed in models])
-    sizes = np.log([ends, [aperture_diameter(packed) for packed in models]])
+    sizes = np.log([ends, [aperture_diameters(packed)[1] for packed in models]])
     _, first_of_kind, kind = np.unique(
         np.round(sizes / _ONE_KIND), axis=1, return_index=True, return_inverse=True
     )
@@ -1031,25 +1030,20 @@ def _part_that_sees(pixels, view):
 
 
 def _round_beam_at_nodes(
-    round_beam, image_channel, frequency_ratio, pointing_lm, l_raster, m_raster
+    round_beam, image_channel, frequency_ratio, pointing_ra_dec, node_ra_dec
 ):
     """The power beam that the gridder applies, as a function of the numbers of
     integrations and of nodes, [n_item] each, with the result [n_item, n_frequency].
 
     The beam of an image channel gets narrower with the frequency of the data, by
-    ``frequency_ratio``. ``pointing_lm`` is [n_time, 2].
+    ``frequency_ratio``. ``pointing_ra_dec`` is [n_time, 2] and ``node_ra_dec`` [n_node,
+    2].
     """
     radius, power_beam = round_beam
-    node_lm = np.stack(np.meshgrid(l_raster, m_raster, indexing="ij"), axis=-1)
-    node_lm = node_lm.reshape(-1, 2)
 
     def beam(time, node):
-        pointing = pointing_lm[time]
-        offset = node_lm[node] - pointing
-        # The gridder has the same distance: on the celestial sphere, to first order.
-        along = np.sum(offset * pointing, axis=-1)
-        n_squared = 1.0 - np.sum(pointing**2, axis=-1)
-        distance = np.sqrt(np.sum(offset**2, axis=-1) + along**2 / n_squared)
+        offset = sin_project(pointing_ra_dec[time], node_ra_dec[node])
+        distance = np.linalg.norm(offset, axis=-1)
         return np.stack(
             [
                 np.interp(distance * ratio, radius, power_beam[channel], right=0.0)

@@ -91,8 +91,7 @@ def test_the_image_of_one_visibility(basis):
         turns = baseline @ (pixel - center) * 1.155e9 / exact.SPEED_OF_LIGHT
         expected[:, i, j] = beam * np.exp(-2j * np.pi * turns) * turned
     assert np.count_nonzero(expected[0]) == 16  # the other 4 pixels are beyond the beam
-    # The distance is exact to first order in the angle from the pointing: 4e-4.
     np.testing.assert_allclose(
-        grid[0, 0] / weight[0, 0, 0, 0], expected, rtol=0, atol=1e-3
+        grid[0, 0] / weight[0, 0, 0, 0], expected, rtol=0, atol=1e-6
     )
     np.testing.assert_allclose(normalization[0, 0], 1.0 + weight[0, 0, 0])

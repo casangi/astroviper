@@ -165,8 +165,17 @@ visibility by the beam at its pointing.
   makes the image less sensitive, but not wrong.
 - `beam_grid_size` gives the size of the uv grid. Leave out the times whose
   beams do not reach the image first.
-- The reference is `GridderPointingImages` in `tests/`, a direct sum. It is
-  checked against a calculation with vectors.
+- `make_aw_term` makes the convolution function: the round beam, or the Jones
+  matrices of each pair of beam models, together with the rest of the w term in
+  a w layer. One table serves all pointings, parallactic angles and uv grids.
+- `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the reference
+  of the kernels. The docstring of their module has the equations and the
+  factors that belong to the image of a w layer.
+- The reference of the gridders is `GridderPointingImages` in `tests/`, a direct
+  sum. It is checked against a calculation with vectors.
+- Compare a gridder and its degridder with an independent calculation, each for
+  itself. The adjoint test does not see two exchanged antennas or a wrong turn
+  of Q and U.
 
 ## Configuration checks
 

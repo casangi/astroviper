@@ -12,6 +12,9 @@ from __future__ import annotations
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    aperture_diameters,
+)
 from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
     sample_jones_cpp,
 )
@@ -79,12 +82,7 @@ def make_round_beam(
                 "elevation must be given: an aperture model depends on the elevation."
             )
         elevation = np.pi / 2
-    diameter = [
-        2.0 * np.min(model["radius"] * np.minimum(model["axis_ratio"], 1.0))
-        if model["kind"] == "aperture"
-        else model["dish_diameter"]
-        for model in models
-    ]
+    diameter = [aperture_diameters(model)[0] for model in models]
     wavelength = SPEED_OF_LIGHT / frequency
     step = wavelength.min() / max(diameter) / _STEPS_PER_RESOLUTION
     n_radius = int(_SEARCH_RADIUS * wavelength.max() / min(diameter) / step) + 1

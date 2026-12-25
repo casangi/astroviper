@@ -57,6 +57,7 @@ def make_mosaic(
     pointing_error=3e-4,
     baseline_length=90.0,
     models=None,
+    zenith_step=0.02,
     seed=1,
 ):
     """An MSv4 with ``n_time`` integrations of each phase centre, in turn over the sky.
@@ -64,7 +65,9 @@ def make_mosaic(
     Returns the MSv4 (``ms_xdt``, data group ``corrected``), its antenna response and
     ``truth``, the arguments of the exact interferometer for the same antennas. All
     correlations of a sample have the same weight. ``order`` are the correlations of the
-    data. The errors of the pointings are in rad, ``baseline_length`` in m.
+    data. The errors of the pointings are in rad. ``baseline_length`` is the largest
+    coordinate of a baseline in m, or that of ``u``, ``v`` and ``w``. The zeniths of two
+    antennas that follow each other have a distance of ``zenith_step`` rad.
     """
     rng = np.random.default_rng(seed)
     models = models or [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
@@ -83,15 +86,15 @@ def make_mosaic(
         ]
     )
     hour_angle = np.linspace(-0.6, 0.6, center.size)[:, None]
-    hour_angle = hour_angle + 0.02 * np.arange(n_antenna)
+    hour_angle = hour_angle + zenith_step * np.arange(n_antenna)
     zenith = exact.unit_vector(
         np.stack([tangent_point[0] + hour_angle, np.full(hour_angle.shape, 0.6)], -1)
     )
-    receptor_angle = np.array([0.7, -1.2])[beam_model_map]
+    receptor_angle = np.array([0.7, -1.2, 0.3])[beam_model_map]
     antenna1, antenna2 = np.triu_indices(n_antenna, 1)
     labels = [CORRELATIONS[basis][i] for i in order]
     shape = (center.size, antenna1.size, len(frequency), len(order))
-    uvw = rng.uniform(-baseline_length, baseline_length, (*shape[:2], 3))
+    uvw = rng.uniform(-1.0, 1.0, (*shape[:2], 3)) * baseline_length
     weight = np.repeat(rng.uniform(1.0, 2.0, (*shape[:3], 1)), len(order), axis=-1)
     weight_imaging = weight * rng.uniform(0.5, 3.0, (*shape[:3], 1))
     antenna_name = np.array([f"ea{i:02d}" for i in range(n_antenna)])
@@ -168,6 +171,41 @@ def make_mosaic(
         order=list(order),
         to_correlations=TO_CORRELATIONS[basis],
     )
+
+
+def axis_m_to_north(tangent_point, direction):
+    """Angle from north to the axis ``m`` of an image, carried from its tangent point to a
+    direction, through east."""
+    start = exact.unit_vector(tangent_point)
+    axis = exact.carried(exact.north_and_east(start)[0], start, direction)
+    north, east = exact.north_and_east(direction)
+    return np.arctan2(axis @ east, axis @ north)
+
+
+def exact_responses(mosaic, tangent_point, lm, elements=tuple(range(16))):
+    """``[n_time, n_baseline, n_frequency, n_correlation, 4, n_direction]`` data of sources
+    with 1 Jy in one Stokes parameter, with Q and U relative to the axis ``m`` of an image.
+
+    ``lm`` ``[n_direction, 2]`` are the direction cosines of the sources at the tangent
+    point, and ``elements`` the elements of the Mueller matrix that the antennas have.
+    """
+    has_element = np.isin(np.arange(16), elements).reshape(4, 4)
+    responses = []
+    for direction in [direction_at(tangent_point, of_source) for of_source in lm]:
+        terms = exact.mueller_terms(
+            flux=np.ones((1, 4)),
+            source_ra_dec=to_ra_dec([direction]),
+            **mosaic.truth,
+        )
+        angle = 2.0 * axis_m_to_north(tangent_point, direction)
+        to_north = np.eye(4)
+        to_north[1:3, 1:3] = [
+            [np.cos(angle), -np.sin(angle)],
+            [np.sin(angle), np.cos(angle)],
+        ]
+        response = (terms * has_element) @ mosaic.to_correlations @ to_north
+        responses.append(response[..., mosaic.order, :])
+    return np.stack(responses, axis=-1)
 
 
 def exact_visibilities(mosaic, directions, stokes):

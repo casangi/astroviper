@@ -158,6 +158,7 @@ def _target_files():
         "processing_functions/imaging/config_check/spatial_hessian.py",
         "processing_functions/imaging/imaging_setup/make_point_spread_function.py",
         "processing_functions/imaging/normalization/weight_matrix.py",
+        "processing_functions/imaging/gridding_convolution_functions/aw_term.py",
         "processing_functions/imaging/residual_update/make_undeconvolved_image.py",
         "processing_functions/imaging/gridders/anti_alias/degrid_visibility_grid.py",
         "processing_functions/imaging/gridders/gridder_base.py",

@@ -25,6 +25,7 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
     make_jones_beam,
     make_mueller_matrix,
     pack_beam_models,
+    packed_model_at_channel,
     receptor_rotation,
     resolve_beam_params,
     sample_jones,
@@ -495,6 +496,24 @@ def test_a_polynomial_without_end_stops_before_it_grows():
     assert beam_without_end(never_grows)["max_rad_1GHz"] == pytest.approx(0.33983, 1e-4)
     grows_at_its_end = {**never_grows, "coefficients": np.array([[1.0, -60.0, 4e3]])}
     assert beam_without_end(grows_at_its_end)["max_rad_1GHz"] == pytest.approx(0.1)
+
+
+def test_a_packed_model_at_one_channel_has_the_beam_of_the_channel():
+    frequency = np.array([1.0e9, 1.1e9, 1.35e9])
+    lm = np.random.default_rng(2).uniform(-0.01, 0.01, (50, 2))
+    models = [
+        airy_disk_model("vla_nvss"),
+        read_beam_polynomial_coefficients("EVLA_"),
+        as_dataset(aperture_model(1, elevation=(0.4, 1.0)), LINEAR),
+    ]
+    for packed_model in pack_beam_models(models, frequency):
+        jones = sample_jones(packed_model, lm, frequency, 0.7)
+        assert np.abs(np.diff(jones[..., 0], axis=1)).max(axis=0).min() > 1e-2
+        for i in range(3):
+            of_channel = packed_model_at_channel(packed_model, i)
+            np.testing.assert_array_equal(
+                sample_jones(of_channel, lm, frequency[[i]], 0.7)[:, 0], jones[:, i]
+            )
 
 
 # ----------------------------------------------------------------------------

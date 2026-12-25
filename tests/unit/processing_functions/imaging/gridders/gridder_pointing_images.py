@@ -43,6 +43,7 @@ class GridderPointingImages(GridderDirectFourierTransform):
         processing_function_threads,
         *,
         kernels=None,
+        fft_backend="scipy",
     ):
         group = ms_xds.attrs["data_groups"][ms_data_group_in_name]
         visibility = ms_xds[group["correlated_data"]].values
@@ -70,8 +71,8 @@ class GridderPointingImages(GridderDirectFourierTransform):
                 continue
             pair, channel = antennas[baseline], frequency_map[i]
             pointing = geometry.POINTING_LM.values[time, pair].mean(axis=0)
-            axes = geometry.ANTENNA_AXES.values[time, pair].mean(axis=0)
-            distance = np.linalg.norm((lm - pointing) @ axes.T, axis=-1)
+            pointing = np.append(pointing, np.sqrt(1.0 - pointing @ pointing))
+            distance = np.linalg.norm(np.cross(lmn, pointing), axis=-1)
             beam = np.interp(
                 distance * frequency[i] / image_frequency[channel],
                 radius,
