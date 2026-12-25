@@ -157,6 +157,12 @@ and parallactic angle.
   change, for each plane alone. A shortened plane has a residual image that is mixed
   from the two, and the visibilities of the whole change. So a run that ends with a
   shortened change makes one more residual update.
+- With beams that turn fast on the sky the images do not see that a change is wrong.
+  So each residual update writes chi squared of the visibilities into the image, for
+  each channel, and the record has it. A channel in which it grows in two residual
+  updates one after the other stops with the best model that it had
+  (`return_to_best_model` in `chi_squared.py`). A residual update after a shortened
+  change does not count: its visibilities are not those of the model.
 - `config_check/wide_field.py` compares the data with the image, the beam models
   and the gridder before anything changes. The attribute `measurement_equation`
   of the image has its result: what was assumed and how far the beams were used.

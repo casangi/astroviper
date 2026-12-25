@@ -1149,6 +1149,10 @@ def image_cube_single_field(
         A model update can change the sky model too much, most of all where the
         emission is extended. Of such a change only the best part stays
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
+        If the residual visibilities of a channel grow all the same, in two model
+        updates one after the other, the channel stops with the sky model that fits
+        the data best
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have

@@ -70,6 +70,7 @@ IMAGING_TIMING_PHASES = [
             ("vis grid (vis->image)", "T_vis_grid"),
             ("fft (grid)", "T_fft_grid"),
             ("flat noise", "T_flat_noise"),
+            ("chi squared", "T_chi_squared"),
         ],
     ),
     ("MODEL STEP (summed over imaging cycles)", "T_model_step", []),

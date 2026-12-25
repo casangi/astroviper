@@ -701,6 +701,10 @@ def image_cube_mosaic(
         A model update can change the sky model too much, most of all where the
         emission is extended. Of such a change only the best part stays
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
+        If the residual visibilities of a channel grow all the same, in two model
+        updates one after the other, the channel stops with the sky model that fits
+        the data best
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is the effective primary beam of all pointings
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. Q and U of the images refer to north at each

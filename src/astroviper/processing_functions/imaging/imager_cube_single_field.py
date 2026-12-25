@@ -138,7 +138,9 @@ class ImagerCubeSingleField(ImagerCube):
         the products of ``beam_models`` in ``setup_products``
         :func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`
         makes the model visibilities, and the image has flat noise; a ``gcf_xds``
-        there takes the place of the gridding kernel.
+        there takes the place of the gridding kernel. Then
+        :func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.add_chi_squared`
+        writes chi squared of the visibilities into the image.
         """
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
@@ -163,6 +165,9 @@ class ImagerCubeSingleField(ImagerCube):
         )
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             calculate_residual_visibilities,
+        )
+        from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+            add_chi_squared,
         )
         from astroviper.processing_functions.imaging.residual_update.make_residual_image import (
             make_residual_image,
@@ -281,6 +286,12 @@ class ImagerCubeSingleField(ImagerCube):
         )
         if model_exists:
             img_xds[model.name] = model
+        if has_beam_models:
+            start = time.time()
+            add_chi_squared(
+                ps_xdt, img_xds, ps_data_group_name, image_data_group_out_name
+            )
+            residual_image_return_df["T_chi_squared"] = time.time() - start
         logger.debug("Memory usage after residual update " + str(get_rss_gb()) + " GB")
 
         return_df = pd.DataFrame(

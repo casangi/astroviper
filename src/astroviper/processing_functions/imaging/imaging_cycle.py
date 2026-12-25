@@ -770,6 +770,10 @@ def imaging_cycle(
         A model update can change the sky model too much, most of all where the
         emission is extended. Of such a change only the best part stays
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
+        If the residual visibilities of a channel grow all the same, in two model
+        updates one after the other, the channel stops with the sky model that fits
+        the data best
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have
@@ -881,11 +885,12 @@ def imaging_cycle(
         With ``exact_psf_subtraction`` (and ``max_iter > 0``) it also holds
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
         size, which ``T_prep`` includes. With ``beam_models`` it also holds
-        ``T_prep_wide_field_products`` and ``T_flat_noise``, which ``T_prep`` and
-        ``T_residual_update`` include, the parts of ``T_degrid``
-        (``T_direct_sum``, ``T_degridder_table``, ``T_degridder`` and
-        ``T_degridder_error``, the measurement of its error), ``T_model_step``, and
-        ``T_polarization_to_north``, the turn of Q and U after the last cycle.
+        ``T_prep_wide_field_products``, which ``T_prep`` includes; ``T_flat_noise``,
+        ``T_chi_squared`` and the parts of ``T_degrid`` (``T_direct_sum``,
+        ``T_degridder_table``, ``T_degridder`` and ``T_degridder_error``, the
+        measurement of its error), which ``T_residual_update`` includes;
+        ``T_model_step``; and ``T_polarization_to_north``, the turn of Q and U after
+        the last cycle.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
@@ -906,14 +911,26 @@ def imaging_cycle(
         component; empty for the closing entry);
         with ``max_cycles="auto"`` it holds ``max_cycles_auto``, the limit
         predicted for the plane (the channel's limit is the largest of its
-        planes'); with ``beam_models`` it has the fields of
-        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`,
-        every entry holds the ``gridded_model_flux`` of the residual update, and once
-        the degridder was used, the plane holds its ``gridded_prediction_error``
-        (``visibility_prediction_params``). With ``beam_models`` and at least one model
-        update it holds ``model_step``, the part of its last change that the sky model
-        of the plane has kept: 1 for the whole change, and 0 if no part of it was
-        useful, which stops the plane as diverged (stop code 5).
+        planes'). With ``beam_models`` it has the fields of
+        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`
+        and ``model_step``, the part of its last change that the sky model of the
+        plane has kept: 1 for the whole change, and 0 if no part of it was
+        useful, which stops the plane as diverged (stop code 5). Every entry holds the
+        ``gridded_model_flux`` of the residual update, and once the degridder was
+        used, the plane holds its ``gridded_prediction_error``
+        (``visibility_prediction_params``).
+        With ``beam_models`` every entry also tells how well the sky model fits
+        the data of the channel, with the same numbers for all its planes:
+        ``chi_squared``, the sum of ``WEIGHT`` times the squared residual
+        visibility after the residual update; ``n_valid``, the samples in this
+        sum; and ``chi_squared_kept``, the sum for the part of the change that
+        the sky model has kept, estimated from the images. Noise alone gives 2
+        ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that stays far above
+        this means that the beams, the calibration or the sky model do not fit
+        the data; the largest residual alone does not show it. If the sum grows
+        in two model updates one after the other, the channel stops as diverged
+        and gets its best sky model back: ``n_model_updates_kept`` tells how
+        many model updates this one has.
     """
     from astroviper.processing_functions.imaging.config_check import check_config
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
@@ -937,6 +954,10 @@ def imaging_cycle(
     import pandas as pd
     import toolviper.utils.logger as logger
 
+    from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+        record_best_model,
+        return_to_best_model,
+    )
     from astroviper.processing_functions.imaging.residual_update.take_model_step import (
         remember_model_step,
         take_model_step,
@@ -1037,10 +1058,15 @@ def imaging_cycle(
     model_exists = False
     n_cycles = 0
     # With beam_models a change of the sky model can be too long. The images from before the
-    # model update, the part of its last change that each plane has kept, and whether the
-    # visibilities are those of a longer one.
-    before_model_update = model_step = None
-    is_shortened = False
+    # model update, the part of its last change that each plane has kept, whether the
+    # visibilities of each channel are those of its sky model and not of a longer change, and
+    # its best sky model by chi squared of the visibilities.
+    before_model_update = None
+    is_exact = np.ones(1, dtype=bool)
+    best_models = {}
+    if beam_models is not None:
+        sensitivity = setup_products["normalization_xds"].SENSITIVITY.values
+        model_step = np.ones((1, *sensitivity.shape))
     while True:
         # ---- Residual-update phase ----
         start = time.time()
@@ -1065,17 +1091,25 @@ def imaging_cycle(
         t_residual_update = time.time() - start
         timing["T_residual_update"] += t_residual_update
         accumulate_timing(timing, residual_return_df)
-        if before_model_update is not None:
+        if beam_models is not None:
             start = time.time()
-            part = take_model_step(img_xds, before_model_update)
-            before_model_update = None
-            is_shortened = bool(np.any(part < 1.0))
-            # The model update did not change the planes that had stopped before it.
-            is_running = cycle_control_state["stop_code_imaging"] == 0
-            model_step = (
-                part if model_step is None else np.where(is_running, part, model_step)
+            is_exact = np.ones(model_step.shape[:2], dtype=bool)
+            chi_squared_excess = np.zeros(is_exact.shape)
+            if before_model_update is not None:
+                part, excess = take_model_step(img_xds, before_model_update)
+                before_model_update = None
+                is_exact = np.all(part == 1.0, axis=2)
+                chi_squared_excess = np.sum(excess / sensitivity**2, axis=2)
+                # The model update did not change the planes that had stopped before it.
+                is_running = cycle_control_state["stop_code_imaging"] == 0
+                model_step = np.where(is_running, part, model_step)
+            has_returned = return_to_best_model(
+                img_xds, best_models, is_exact, n_cycles
             )
             timing["T_model_step"] += time.time() - start
+            if has_returned:
+                # The residual image of the best sky model comes first.
+                continue
         if not model_exists:
             install_clean_mask(
                 img_xds, clean_mask, smallest_primary_beam=smallest_primary_beam
@@ -1128,8 +1162,14 @@ def imaging_cycle(
         )
         record_cycle_time(residual_imaging_dict, "t_residual_update", t_residual_update)
         record_gridded_prediction(residual_imaging_dict, setup_products)
-        if model_step is not None:
-            record_model_step(cycle_control_state, residual_imaging_dict, model_step)
+        if beam_models is not None:
+            record_model_step(
+                cycle_control_state,
+                residual_imaging_dict,
+                model_step,
+                chi_squared_excess,
+            )
+            record_best_model(cycle_control_state, residual_imaging_dict, best_models)
         # max_cycles="auto" becomes a number from the dirty image, the
         # residual of the first cycle, and for a plane with threshold 0 from
         # the sensitivity of the imaging weights (a no-op afterwards, and for
@@ -1143,12 +1183,11 @@ def imaging_cycle(
             processing_set_data_group_name=processing_set_data_group_name,
             normalization_xds=setup_products.get("normalization_xds"),
         )
-        if is_shortened:
+        if not np.all(is_exact):
             # The residual image of a shortened change is a mixture, and the visibilities are
             # those of the whole change. A run does not end with them: if the stop test would
             # end it here, it is made after one more residual update of the shortened model.
             # The trial takes a copy of the state, so that no residual counts twice.
-            is_shortened = False
             trial, _ = check_convergence(
                 copy.deepcopy(cycle_control_state), residual_imaging_dict
             )

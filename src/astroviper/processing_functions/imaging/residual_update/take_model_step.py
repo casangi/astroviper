@@ -41,12 +41,14 @@ def remember_model_step(
         of the sky model that are not zero, as indices into the flat plane, and their values.
     """
     data_groups = img_xds.attrs["data_groups"]
-    residual = _planes(img_xds, data_groups[image_data_group_residual_name])
+    residual = image_planes(img_xds, data_groups[image_data_group_residual_name])
     pixels_and_values = {}
     for plane in np.ndindex(residual.shape[:3]):
         pixels, values = np.empty(0, dtype=int), np.empty(0)
         if image_data_group_model_name in data_groups:
-            model = _planes(img_xds, data_groups[image_data_group_model_name])[plane]
+            model = image_planes(img_xds, data_groups[image_data_group_model_name])[
+                plane
+            ]
             pixels = np.flatnonzero(model)
             values = model.flat[pixels]
         pixels_and_values[plane] = pixels, values
@@ -98,14 +100,18 @@ def take_model_step(
 
     Returns
     -------
-    numpy.ndarray, [n_time, n_frequency, n_polarization]
+    part : numpy.ndarray, [n_time, n_frequency, n_polarization]
         The part of the change that each plane has kept: 1 for the whole change, also where
         there was none, and 0 where no part of it was useful.
+    excess : numpy.ndarray, [n_time, n_frequency, n_polarization]
+        How much larger the weighted sum of the squared residual visibilities is with the
+        whole change than with this part, times the square of the noise (Jy/beam) that the
+        weights give the plane: 0 for a whole change.
     """
     data_groups = img_xds.attrs["data_groups"]
-    models = _planes(img_xds, data_groups[image_data_group_model_name])
-    residuals = _planes(img_xds, data_groups[image_data_group_residual_name])
-    part = np.ones(models.shape[:3])
+    models = image_planes(img_xds, data_groups[image_data_group_model_name])
+    residuals = image_planes(img_xds, data_groups[image_data_group_residual_name])
+    part, excess = np.ones(models.shape[:3]), np.zeros(models.shape[:3])
     for plane in np.ndindex(part.shape):
         model, residual = models[plane], residuals[plane]
         old_residual = previous["residual"][plane]
@@ -115,10 +121,9 @@ def take_model_step(
         old_model = np.zeros(pixels.size)
         old_model[np.searchsorted(pixels, old_pixels)] = old_values
         change = model.flat[pixels] - old_model
-        kept = _part_to_keep(
-            np.sum(change * old_residual.flat[pixels]),
-            np.sum(change * residual.flat[pixels]),
-        )
+        b_0 = np.sum(change * old_residual.flat[pixels])
+        b_1 = np.sum(change * residual.flat[pixels])
+        kept = _part_to_keep(b_0, b_1)
         if kept == 0.0:
             model.flat[pixels] = old_model
             residual[...] = old_residual
@@ -126,8 +131,11 @@ def take_model_step(
             model.flat[pixels] = old_model + kept * change
             residual *= kept
             residual += (1.0 - kept) * old_residual
+        if kept < 1.0:
+            # The integral of the slope from the part to the whole change.
+            excess[plane] = (kept - 1.0) * ((1.0 - kept) * b_0 + (1.0 + kept) * b_1)
         part[plane] = kept
-    return part
+    return part, excess
 
 
 def _part_to_keep(b_0, b_1):
@@ -142,6 +150,6 @@ def _part_to_keep(b_0, b_1):
     return best if best < _SMALLEST_BEST_PART_OF_A_WHOLE_CHANGE else 1.0
 
 
-def _planes(img_xds, data_group):
+def image_planes(img_xds, data_group):
     """The ``sky`` of a data group as an array with the dimensions of the planes first."""
     return img_xds[data_group["sky"]].transpose(*_PLANE_DIMS).values

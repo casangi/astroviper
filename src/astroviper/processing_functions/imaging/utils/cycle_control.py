@@ -57,6 +57,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control_heuristics impo
     predicted_imaging_cycles,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
+    CHI_SQUARED_FIELDS,
     FIELD_ACCUM,
     ITERATION_HISTORY_FIELDS,
     Key,
@@ -81,7 +82,7 @@ IMAGING_CONTINUE = 0  # Continue imaging cycles
 IMAGING_MAX_ITER = 1  # Reached total iteration limit (max_iter)
 IMAGING_THRESHOLD = 2  # Peak residual below global threshold
 IMAGING_NO_PROGRESS = 4  # Model updates subtract nothing from the plane
-IMAGING_DIVERGENCE = 5  # Model update, refreshed residual or model step diverged
+IMAGING_DIVERGENCE = 5  # Model update, residual, model step or chi squared diverged
 IMAGING_ZERO_MASK = 7  # Zero mask (no valid pixels)
 IMAGING_MAX_CYCLES = 9  # Reached imaging cycle limit (max_cycles)
 IMAGING_ENTROPY = 10  # Entropy of the residual passed its maximum (entropy_stop)
@@ -1739,10 +1740,12 @@ def check_convergence(
     5. Divergence (stopcode 5): the plane's last
        ``max_cycles_divergence`` model updates all ended diverged,
        :func:`check_refreshed_residual_divergence` marked its exact
-       refreshed residual as a runaway, or no part of the last change of
-       its sky model was useful (:func:`record_model_step`). The stop is
-       final for the plane: it gets no more iterations and keeps this stop
-       code.
+       refreshed residual as a runaway, no part of the last change of its
+       sky model was useful (:func:`record_model_step`), or its channel got
+       its best sky model back
+       (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.record_best_model`).
+       The stop is final for the plane: it gets no more iterations and
+       keeps this stop code.
     6. Imaging cycle limit (stopcode 9): max_cycles == 0 (if not -1). A
        ``max_cycles="auto"`` has to be resolved first
        (:func:`resolve_max_cycles`).
@@ -2778,6 +2781,8 @@ def build_residual_imaging_dict(
         (:func:`~astroviper.processing_functions.image_analysis.image_statistics.plane_residual_statistics`).
         With ``max_cycles=0`` (no model update follows) the entropy,
         ``residual_snr`` and the residual statistics are NaN, not measured.
+        With ``beam_models`` ``chi_squared`` and ``n_valid`` of the channel
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.add_chi_squared`).
         With ``record_iteration_history`` also an empty array for every field
         of ``ITERATION_HISTORY_FIELDS`` (no iteration ran), so that a merged
         record holds one iteration history per entry of ``iter_done``.
@@ -2832,6 +2837,11 @@ def build_residual_imaging_dict(
             mask=mask,
         )
         residual_statistics = imgstats.cube_residual_statistics(residual, mask)
+    of_channels = {
+        field: img_xds[residual_data_group[field]].values  # (ntime, nfreq)
+        for field in CHI_SQUARED_FIELDS
+        if field in residual_data_group
+    }
     rd = {}
     for tt in range(ntime):
         for nn in range(nfreq):
@@ -2848,6 +2858,10 @@ def build_residual_imaging_dict(
                     **{
                         field: float(values[tt, nn, pp])
                         for field, values in residual_statistics.items()
+                    },
+                    **{
+                        field: float(values[tt, nn])
+                        for field, values in of_channels.items()
                     },
                 }
                 if record_iteration_history:
@@ -2903,7 +2917,7 @@ def record_gridded_prediction(imaging_dict, setup_products):
             fields["gridded_prediction_error"] = float(error[key.chan])
 
 
-def record_model_step(cycle_control_state, imaging_dict, part):
+def record_model_step(cycle_control_state, imaging_dict, part, chi_squared_excess):
     """Record the part of its last change that the sky model of each plane has kept.
 
     If this is 0, no part of the change was useful, and the next model update would propose
@@ -2915,13 +2929,19 @@ def record_model_step(cycle_control_state, imaging_dict, part):
         Cycle control state with the arrays of its planes. Modified in place.
     imaging_dict : dict
         Statistics of the residual after the change
-        (:func:`build_residual_imaging_dict`). Modified in place: ``model_step``.
+        (:func:`build_residual_imaging_dict`). Modified in place: ``model_step`` and
+        ``chi_squared_kept``.
     part : numpy.ndarray, [n_time, n_frequency, n_polarization]
         From :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`.
+    chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
+        How much larger ``chi_squared`` is than that of the sky model that was kept.
     """
+    _ensure_state(cycle_control_state, imaging_dict)
     cycle_control_state["divergence_stopped"][part == 0.0] = True
     for key, fields in imaging_dict.items():
         fields["model_step"] = float(part[_key_index(key)])
+        kept = fields["chi_squared"][-1] - chi_squared_excess[key.time, key.chan]
+        fields["chi_squared_kept"] = [float(kept)]
 
 
 def copy_residual_statistics(imaging_dict, residual_imaging_dict):
@@ -2930,9 +2950,10 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
     A model update reports what the deconvolver did. The statistics of the
     residual it started from belong to the residual update before it, which
     :func:`build_residual_imaging_dict` has measured. This copies ``entropy``,
-    ``residual_snr``, ``t_residual_update``, ``gridded_model_flux`` and
-    ``gridded_prediction_error`` of every plane into ``imaging_dict``, and the
-    residual statistics
+    ``residual_snr``, ``t_residual_update``, ``gridded_model_flux``,
+    ``gridded_prediction_error`` and, if there are any, the fields of chi squared
+    (``CHI_SQUARED_FIELDS``) of every plane into ``imaging_dict``, and the residual
+    statistics
     (:data:`~astroviper.processing_functions.image_analysis.image_statistics.RESIDUAL_STATISTICS`)
     with the prefix ``start_``, so that the merged record holds one value per
     imaging cycle.
@@ -2951,6 +2972,7 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
             "residual_snr",
             "t_residual_update",
             "gridded_model_flux",
+            *CHI_SQUARED_FIELDS,
         )
     }
     copied.update({field: f"start_{field}" for field in imgstats.RESIDUAL_STATISTICS})

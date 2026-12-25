@@ -67,6 +67,12 @@ COMPONENT_COUNT_FIELDS = (
 # update.
 MODEL_FLUX_SIGN_FIELDS = ("model_flux_positive", "model_flux_negative")
 
+# How well the sky model fits the visibilities of the channel after a residual update
+# (beam_models), the same for its polarization planes: the sum of WEIGHT times the squared
+# residual visibility, the number of samples in this sum, and the sum for the sky model
+# that take_model_step has kept.
+CHI_SQUARED_FIELDS = ("chi_squared", "n_valid", "chi_squared_kept")
+
 # Seconds of the residual update a cycle starts with and of its model update.
 CYCLE_TIMING_FIELDS = ("t_residual_update", "t_model_update")
 
@@ -93,6 +99,7 @@ FIELD_ACCUM = {
     *ITERATION_HISTORY_FIELDS,
     *COMPONENT_COUNT_FIELDS,
     *MODEL_FLUX_SIGN_FIELDS,
+    *CHI_SQUARED_FIELDS,
     *CYCLE_TIMING_FIELDS,
 }
 
@@ -105,6 +112,7 @@ FIELD_SINGLE_VALUE = {
     "max_cycles_auto",  # Imaging cycles max_cycles="auto" gives the plane
     "gridded_prediction_error",  # Error of the degridder in its last use (part of 1)
     "model_step",  # Part of its last change that the sky model has kept (beam_models)
+    "n_model_updates_kept",  # Model updates in the sky model that came back (beam_models)
 }
 
 

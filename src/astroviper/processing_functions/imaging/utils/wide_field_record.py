@@ -26,6 +26,11 @@ _SOURCE_TO_NOISE = 10.0
 # A warning lists at most this many ranges of channels.
 _MOST_RANGES = 10
 
+# A channel whose last residual is above this times the smallest one that it had got worse.
+_LARGER_RESIDUAL = 2.0
+# A warning names at most this many channels.
+_MOST_NAMED = 5
+
 
 def add_wide_field_record(
     imaging_dict, img_xds, normalization_xds, clean_mask, cycle_control_params
@@ -100,10 +105,11 @@ def wide_field_warnings(imaging_dict, primary_beam_limit):
     Returns
     -------
     list of str
-        At most one text of each kind: channels without a valid sample, pixels of the clean
-        mask that are left out, and sources that the cycles cannot clean.
+        At most one text of each kind: channels that have diverged, channels that end with a
+        larger residual than they had before, channels without a valid sample, pixels of the
+        clean mask that are left out, and sources that the cycles cannot clean.
     """
-    messages = []
+    messages = _divergence_warnings(imaging_dict)
     empty = sorted(
         {
             key.chan
@@ -160,3 +166,53 @@ def wide_field_warnings(imaging_dict, primary_beam_limit):
             "give the source in sky_components."
         )
     return messages
+
+
+def _divergence_warnings(imaging_dict):
+    """At most one text on the channels that got their best sky model back, and one on those
+    that end with a larger residual than they had before. In a run that converges the peak
+    can grow from one residual image to the next while the sky model gets better, so the
+    second text needs a larger chi squared, too."""
+    n_updates, peaks, chi_squared = {}, {}, {}
+    for key, fields in sorted(imaging_dict.items()):
+        if "n_model_updates_kept" in fields:
+            n_updates[key.chan] = fields["n_model_updates_kept"]
+        # After each residual update, for each polarization.
+        peaks.setdefault(key.chan, []).append(
+            [*fields.get("start_peakres_nomask", []), fields["peakres_nomask"][-1]]
+        )
+        chi_squared[key.chan] = fields["chi_squared"]
+    messages = []
+    if n_updates:
+        texts = [f"channel {c} after {n} model updates" for c, n in n_updates.items()]
+        messages.append(
+            f"{len(texts)} of {len(peaks)} image channels have diverged: the residual "
+            "visibilities got larger in two model updates one after the other. These "
+            "channels have stopped, with the best sky model that they had: "
+            f"{_joined(texts)}."
+        )
+    texts = []
+    for channel, of_planes in peaks.items():
+        peak = np.abs(of_planes).max(axis=0)
+        fits_worse = chi_squared[channel][-1] > min(chi_squared[channel])
+        if fits_worse and peak[-1] > _LARGER_RESIDUAL * peak.min():
+            texts.append(
+                f"channel {channel} with {peak[-1]:.3g} Jy/beam, after {peak.argmin()} "
+                f"model updates it was {peak.min():.3g}"
+            )
+    if texts:
+        messages.append(
+            f"{len(texts)} of {len(peaks)} image channels end with a largest residual that "
+            f"is more than {_LARGER_RESIDUAL:g} times the smallest one that they had: "
+            f"{_joined(texts)}. Model updates that clean less deep (a larger "
+            "min_psf_fraction), or fewer cycles, can give a better image."
+        )
+    return messages
+
+
+def _joined(texts):
+    """The first texts, and how many more there are."""
+    named = texts[:_MOST_NAMED]
+    if len(named) < len(texts):
+        named.append(f"and {len(texts) - len(named)} more")
+    return "; ".join(named)

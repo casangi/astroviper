@@ -758,6 +758,10 @@ def image_cube_single_field(
         A model update can change the sky model too much, most of all where the
         emission is extended. Of such a change only the best part stays
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
+        If the residual visibilities of a channel grow all the same, in two model
+        updates one after the other, the channel stops with the sky model that fits
+        the data best
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have
@@ -865,8 +869,9 @@ def image_cube_single_field(
         With ``exact_psf_subtraction`` (and ``max_iter > 0``) it also holds
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
         size, which ``T_prep`` includes. With ``beam_models`` it also holds
-        ``T_prep_wide_field_products`` and ``T_flat_noise``, which ``T_prep`` and
-        ``T_residual_update`` include, and ``T_model_step``.
+        ``T_prep_wide_field_products``, which ``T_prep`` includes, ``T_flat_noise``
+        and ``T_chi_squared``, which ``T_residual_update`` includes, and
+        ``T_model_step``.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
@@ -887,12 +892,23 @@ def image_cube_single_field(
         component; empty for the closing entry);
         with ``max_cycles="auto"`` it holds ``max_cycles_auto``, the limit
         predicted for the plane (the channel's limit is the largest of its
-        planes'); with ``beam_models`` it has the fields of
-        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`.
-        With ``beam_models`` and at least one model update it holds
-        ``model_step``, the part of its last change that the sky model of the
+        planes'). With ``beam_models`` it has the fields of
+        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`
+        and ``model_step``, the part of its last change that the sky model of the
         plane has kept: 1 for the whole change, and 0 if no part of it was
         useful, which stops the plane as diverged (stop code 5).
+        With ``beam_models`` every entry also tells how well the sky model fits
+        the data of the channel, with the same numbers for all its planes:
+        ``chi_squared``, the sum of ``WEIGHT`` times the squared residual
+        visibility after the residual update; ``n_valid``, the samples in this
+        sum; and ``chi_squared_kept``, the sum for the part of the change that
+        the sky model has kept, estimated from the images. Noise alone gives 2
+        ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that stays far above
+        this means that the beams, the calibration or the sky model do not fit
+        the data; the largest residual alone does not show it. If the sum grows
+        in two model updates one after the other, the channel stops as diverged
+        and gets its best sky model back: ``n_model_updates_kept`` tells how
+        many model updates this one has.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (

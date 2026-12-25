@@ -28,7 +28,8 @@ def measurement_set():
 
 def _whole_changes(img_xds, previous):
     """In place of ``take_model_step``: without the rule."""
-    return np.ones(img_xds.SKY_MODEL.shape[:3])
+    shape = img_xds.SKY_MODEL.shape[:3]
+    return np.ones(shape), np.zeros(shape)
 
 
 def _replace_method(monkeypatch, imager, name, method):
@@ -96,11 +97,17 @@ def test_the_best_part_of_a_change_stays(is_first_update):
     img_xds.SKY_MODEL.values[:] = new.reshape(shape)
     img_xds.SKY_RESIDUAL.values[:] = new_residual.reshape(shape)
 
-    part = take_model_step.take_model_step(img_xds, previous)
+    part, excess = take_model_step.take_model_step(img_xds, previous)
 
     np.testing.assert_allclose(part.reshape(6), expected_part, rtol=1e-12)
     model = img_xds.SKY_MODEL.values.reshape(6, 20)
     residual_of_part = img_xds.SKY_RESIDUAL.values.reshape(6, 20)
+    of_all, of_part = (
+        np.sum((sky - m) @ response * (sky - m), 1) for m in (new, model)
+    )
+    np.testing.assert_allclose(
+        excess.reshape(6)[:5], (of_all - of_part)[:5], rtol=0, atol=1e-12
+    )
     for i in (1, 2):
         assert np.array_equal(model[i], new[i])
         assert np.array_equal(residual_of_part[i], new_residual[i])
@@ -166,7 +173,8 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
     previous = remember_model_step(img_xds)
     img_xds.SKY_MODEL.values[missing_q] = 3.0 * missing
     of_the_whole_change = residual_image()
-    part = take_model_step.take_model_step(img_xds, previous)
+    chi_squared = img_xds.CHI_SQUARED.item()
+    part, excess = take_model_step.take_model_step(img_xds, previous)
     of_the_part = img_xds.SKY_RESIDUAL.values[0, 0].copy()
 
     np.testing.assert_allclose(part[0, 0], [1.0, 1.0 / 3.0, 1.0, 1.0], rtol=1e-2)
@@ -176,12 +184,18 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
     assert np.all(part[0, 0, others] == 1.0)
     assert np.array_equal(of_the_part[others], of_the_whole_change[others])
     np.testing.assert_allclose(of_the_part[1], residual_image()[1], rtol=0, atol=1e-10)
+    # The visibilities also hold the leakage of what is missing in I.
+    decrease = np.sum(
+        excess[0, 0] / products["normalization_xds"].SENSITIVITY.values[0] ** 2
+    )
+    assert chi_squared - img_xds.CHI_SQUARED.item() == pytest.approx(decrease, rel=0.1)
 
 
 def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
     """A Gaussian blob of 3 arcmin in a mosaic, cleaned down to the sidelobes with one PSF
     for the whole image. With whole changes the restored image is at its best after two
-    updates. The last change of the run with the rule is too long, too."""
+    updates, and chi squared after three. The last change of the run with the rule is too
+    long, too."""
     monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
     sources = mosaic.blob((38, 37))
     ms_xdt = mosaic.observe(center=MOSAIC_CENTER, n_time=18, sources=sources)
@@ -228,11 +242,13 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
 
     monkeypatch.setattr(take_model_step, "take_model_step", _whole_changes)
     restored_after_2, residual_after_2, _ = image(2)
-    restored_after_5, residual_after_5, _ = image(5)
-    assert restored_after_5 > 2.5 * restored_after_2
-    assert residual_after_5 > 2.0 * residual_after_2
     assert restored < 0.6 * restored_after_2 and restored < 0.06
     assert residual < 0.2 * residual_after_2
+    restored_after_3, _, record = image(5)
+    assert restored_after_3 > 1.2 * restored_after_2
+    for fields in record.values():
+        assert fields["n_model_updates_kept"] == 3
+        assert fields["chi_squared"][4] > fields["chi_squared"][3]
 
 
 def test_a_run_that_converges_keeps_every_bit(measurement_set, monkeypatch):

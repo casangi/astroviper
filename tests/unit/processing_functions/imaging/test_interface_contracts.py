@@ -607,6 +607,7 @@ SETUP = f"{IMAGING}.imaging_setup.imaging_setup"
 PSF = f"{IMAGING}.imaging_setup.make_point_spread_function"
 VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
 SKY_MODEL_PREDICTION = f"{IMAGING}.residual_update.predict_sky_model"
+CHI_SQUARED = f"{IMAGING}.residual_update.chi_squared"
 TANGENT_PLANE = f"{IMAGING}.imaging_setup.tangent_plane_geometry"
 MOSAIC_BEAM = f"{IMAGING}.imaging_setup.mosaic_beam"
 REGION_PSF = f"{IMAGING}.imaging_setup.make_region_point_spread_functions"
@@ -800,6 +801,7 @@ def _cube_residual_update(stages, beam_models=False):
             (model, {"T_transform_pol": 0.2, "T_degrid": 0.3, **timing}),
         )
         stages.replace(WEIGHT_MATRIX, "apply_flat_noise_matrix", None)
+        stages.replace(CHI_SQUARED, "add_chi_squared", None)
     else:
         stages.replace(
             VISIBILITY_MODEL,
@@ -827,6 +829,7 @@ def _cube_residual_update(stages, beam_models=False):
             "T_transform_pol",
             *(["T_flat_noise"] if beam_models else []),
             "T_vis_grid",
+            *(["T_chi_squared"] if beam_models else []),
         ]
         if beam_models:
             assert timing_df[list(timing)].iloc[0].to_dict() == timing
@@ -941,7 +944,7 @@ def _mosaic_residual_update(stages):
             for name in ("ms_data_group_in_name", "ms_data_group_in_observed")
             if name in call
         ]
-        assert groups == ["tangent_plane", "tangent_plane", "residual"]
+        assert groups == ["tangent_plane", "tangent_plane", "residual", "residual"]
 
     # A mosaic always has beam models.
     return case._replace(check=check, forwarded=())

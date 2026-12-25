@@ -201,6 +201,10 @@ _MODEL_STEP_DOC = (
     "A model update can change the sky model too much, most of all where the\n"
     "emission is extended. Of such a change only the best part stays\n"
     "(:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).\n"
+    "If the residual visibilities of a channel grow all the same, in two model\n"
+    "updates one after the other, the channel stops with the sky model that fits\n"
+    "the data best\n"
+    "(:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).\n"
 )
 _IMAGER_BEAM_MODELS_DOC = (
     "Beams of the antennas, as ``simulate_processing_set`` takes them\n"

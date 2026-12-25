@@ -155,6 +155,7 @@ def observe(
     vertical_spread=0.1,
     phase_center=None,
     image_size=IMAGE_SIZE,
+    longest_hour_angle=1.1,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
 
@@ -164,7 +165,8 @@ def observe(
     the antennas are up to ``vertical_spread`` (rad) from that of the array in each
     coordinate: 0.1 is an array of 1300 km. ``center`` is the centre of the image, whose
     pixels have the sources, and ``phase_center`` ``[n_time, 2]`` (rad) that of each time, by
-    default the same.
+    default the same. ``longest_hour_angle`` (rad) is that of the first and of the last time,
+    at the latitude 0.6.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
@@ -172,7 +174,7 @@ def observe(
     phase_center = np.broadcast_to(
         center if phase_center is None else phase_center, (n_time, 2)
     )
-    hour_angle = np.linspace(-1.1, 1.1, n_time)
+    hour_angle = np.linspace(-longest_hour_angle, longest_hour_angle, n_time)
     # The vertical of each antenna is its own, as on a large array.
     of_antenna = vertical_spread * rng.uniform(-1.0, 1.0, (2, n_antenna))
     vertical = np.stack(

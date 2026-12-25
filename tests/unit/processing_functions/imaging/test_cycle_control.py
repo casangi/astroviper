@@ -410,6 +410,9 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             *COMPONENT_COUNT_FIELDS,
             "model_flux_positive",
             "model_flux_negative",
+            "chi_squared",
+            "n_valid",
+            "chi_squared_kept",
             "t_residual_update",
             "t_model_update",
             "gridded_model_flux",
@@ -426,6 +429,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "max_cycles_auto",
             "gridded_prediction_error",
             "model_step",
+            "n_model_updates_kept",
         }
         self.assertEqual(FIELD_SINGLE_VALUE, expected_fields)
 
@@ -480,6 +484,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
                 "max_cycles_auto": 7,
                 "gridded_prediction_error": 1e-4,
                 "model_step": 0.4,
+                "n_model_updates_kept": 5,
             },
             time=0,
             pol=0,
