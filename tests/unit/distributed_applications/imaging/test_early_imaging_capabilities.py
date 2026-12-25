@@ -77,6 +77,28 @@ def test_unsupported_configuration_fails_before_any_io(
         assert not output.exists()
 
 
+@pytest.mark.parametrize(
+    "key", ["visibility_normalization", "uv_sampling_normalization"]
+)
+def test_mvc_rejects_normalization_before_creating_output(tmp_path, monkeypatch, key):
+    driver, config = options("mvc")
+    config["image_data_variables_keep"].append(key)
+    output = tmp_path / "mvc.img.zarr"
+
+    def unexpected_destination_check(*args, **kwargs):
+        pytest.fail(
+            "MVC reached the output store before checking the requested products"
+        )
+
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.check_image_output_destination",
+        unexpected_destination_check,
+    )
+    with pytest.raises(ValueError, match=rf"MVC.*{key}"):
+        driver(str(tmp_path / "input.ps.zarr"), str(output), **config)
+    assert not output.exists()
+
+
 @pytest.fixture(scope="module")
 def source(tmp_path_factory):
     return helpers.wideband_store.__wrapped__(tmp_path_factory)

@@ -542,6 +542,9 @@ The distributed drivers reject requests to publish `VISIBILITY` or
 `UV_SAMPLING` before creating output. MFS still uses both Taylor grids
 internally, and `visibility_memory_mode="in_place"` still uses a temporary
 observed-grid cache.
+MVC normalizes each channel before reducing its Taylor products. Its driver
+rejects `visibility_normalization` and `uv_sampling_normalization` in
+`image_data_variables_keep` during preflight. Cube and MFS publish both on request.
 
 Continuum automatic cycle limits are resolved from the first dirty Taylor-zero
 image before convergence is checked. Positive thresholds require no extra

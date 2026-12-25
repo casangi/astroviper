@@ -75,6 +75,21 @@ def check_kept_variables(
                 f"UV-grid outputs {sorted(grids)} are not supported by this imaging workflow."
             )
 
+        if (
+            distributed
+            and mode.imaging_kind == "continuum"
+            and makes_channel_images(config, mode=mode)
+        ):
+            normalizations = requested & {
+                "visibility_normalization",
+                "uv_sampling_normalization",
+            }
+            if normalizations:
+                raise ValueError(
+                    f"MVC does not publish {sorted(normalizations)}. "
+                    "Remove these products from image_data_variables_keep."
+                )
+
         # --- Restoration-dependent products ---
         # The keep list must not promise images that the disabled step cannot make.
         restored_products = requested & restored_products
