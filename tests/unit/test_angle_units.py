@@ -18,6 +18,9 @@ EXCEPTIONS = {
     "processing_functions/antenna_beams/airy_disk.py": (
         "the CASA image that it reproduces is rounded in degrees and arcmin"
     ),
+    "processing_functions/antenna_beams/beam_checks.py": (
+        "gives the elevations in its warnings in degrees"
+    ),
     "processing_functions/antenna_beams/beam_models.py": (
         "converts the arcmin of the model files and CASA's constants, in degrees"
     ),

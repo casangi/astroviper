@@ -19,7 +19,8 @@ The science is in `processing_functions/`; the nodes are in `node_tasks/`.
   that a task holds.
 - Send only small objects through the graph. Pass a class by its registry name.
 - Do all checks before the first write. A refused call leaves an existing
-  output as it was, also with `overwrite=True`.
+  output as it was, also with `overwrite=True`. The checks of beam models are in
+  `processing_functions/antenna_beams/beam_checks.py`.
 
 [GraphVIPER tutorial](https://graphviper.readthedocs.io/en/latest/graph_building_tutorial.html)
 

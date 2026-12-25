@@ -444,23 +444,20 @@ def check_receptors(packed_model: dict, polarization_basis: tuple[str, str]) -> 
 
 
 def check_beam_model_map(
-    beam_model_map: Sequence[int], n_beam_models: int, n_antenna: int
+    beam_model_map: Sequence[int], n_beam_model: int, n_antenna: int
 ) -> np.ndarray:
     """The index of the beam model of every antenna, ``int64``.
 
     Raises
     ------
     ValueError
-        If ``beam_model_map`` does not have an index ``0 .. n_beam_models - 1`` for
+        If ``beam_model_map`` does not have an index ``0 .. n_beam_model - 1`` for
         each of the ``n_antenna`` antennas.
     """
     index = np.asarray(beam_model_map)
-    if (
-        index.shape != (n_antenna,)
-        or not np.isin(index, np.arange(n_beam_models)).all()
-    ):
+    if index.shape != (n_antenna,) or not np.isin(index, np.arange(n_beam_model)).all():
         raise ValueError(
-            f"beam_model_map must have an index 0 .. {n_beam_models - 1} of a beam model "
+            f"beam_model_map must have an index 0 .. {n_beam_model - 1} of a beam model "
             f"for each of the {n_antenna} antennas, got {beam_model_map}."
         )
     return index.astype(np.int64)

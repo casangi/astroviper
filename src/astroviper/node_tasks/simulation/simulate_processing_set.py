@@ -308,9 +308,7 @@ def simulate_processing_set(
     from astroviper.processing_functions.simulation.simulate_processing_set import (
         simulate_processing_set as simulate_processing_set_pf,
     )
-    from astroviper.utils.io.antenna_response_model import (
-        load_antenna_response_model,
-    )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
     from astroviper.utils.io.measurement_set_v4 import (
         write_visibility_chunk_to_disk,
     )
@@ -326,10 +324,7 @@ def simulate_processing_set(
         from astroviper.node_tasks.load_data import load_image
 
         model_image = load_image(io_engine, sky_model_image).load()
-    beam_models = [
-        load_antenna_response_model(model) if isinstance(model, str) else model
-        for model in beam_models
-    ]
+    beam_models = load_beam_models(beam_models)
 
     logger.debug(
         f"simulate_processing_set task {task_id}: {len(time_chunk)} times x "

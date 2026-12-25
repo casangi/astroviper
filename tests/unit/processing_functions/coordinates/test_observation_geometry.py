@@ -1,6 +1,9 @@
 """Phase centre, pointing, zenith and receptors of an MSv4, from the inputs of the
 simulator, from vectors and from astropy's horizontal frame."""
 
+import gc
+import weakref
+
 import astropy.units as u
 import numpy as np
 import pytest
@@ -9,6 +12,8 @@ from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 
 from astroviper.processing_functions.coordinates.observation_geometry import (
+    add_observation_geometry,
+    baseline_antennas,
     calculate_observation_geometry,
 )
 from astroviper.processing_functions.simulation.measurement_set_layout import (
@@ -358,3 +363,141 @@ def test_unknown_choices_are_refused(choice, error, message):
     arguments = {"ms_data_group_in_name": "base", "direction_frame": "fk5", **choice}
     with pytest.raises(error, match=message):
         calculate_observation_geometry(measurement_set(), **arguments)
+
+
+# ----------------------------------------------------------------------------
+# the geometry as a sub-dataset
+# ----------------------------------------------------------------------------
+BEAM_MODEL = {
+    **{"W06": 1, "W01": 0, "E01": 2, "W04": 1},  # of the VLA
+    **{"A011": 2, "A001": 2, "A023": 0, "A008": 1},  # of ALMA
+}
+
+
+def processing_set():
+    """An observation of the VLA and one of ALMA."""
+    return xr.DataTree.from_dict(
+        {
+            "vla": measurement_set("vla.d"),
+            "alma": measurement_set("alma.cycle8.3"),
+        }
+    )
+
+
+def keep_geometry(ps_xdt, **changed):
+    settings = {
+        "ms_data_group_in_name": "base",
+        "direction_frame": "icrs",
+        "n_beam_model": 3,
+        "beam_model_map": BEAM_MODEL,
+        **changed,
+    }
+    add_observation_geometry(ps_xdt, **settings)
+
+
+def test_the_geometry_stays_with_the_data():
+    """It is cut with the times and does not know the baselines. The pointing table
+    leaves the memory."""
+    ps_xdt = processing_set()
+    geometry = {
+        name: calculate_observation_geometry(ms_xdt, "base", "icrs")
+        for name, ms_xdt in ps_xdt.items()
+    }
+    pointing_table = weakref.ref(ps_xdt["vla/pointing_xds/POINTING_BEAM"].values)
+    gc.collect()  # the trees from which this one was made
+    keep_geometry(ps_xdt)
+    assert pointing_table() is None
+    for name, site, beam_model in [
+        ("vla", "array", [1, 0, 2, 1]),
+        ("alma", "antenna", [2, 2, 0, 1]),
+    ]:
+        assert set(ps_xdt[name].children) == {
+            "antenna_xds",
+            "field_and_source_base_xds",
+            "observation_geometry_xds",
+        }
+        part = ps_xdt[name].isel(time=slice(1, 4), baseline_id=[1])
+        np.testing.assert_array_equal(baseline_antennas(part), [[0], [2]])
+        xds = part["observation_geometry_xds"].dataset
+        expected = {
+            "PHASE_CENTER_RA_DEC": geometry[name]["phase_center_ra_dec"][1:4],
+            "POINTING_RA_DEC": geometry[name]["pointing_ra_dec"][1:4],
+            "ZENITH_DIRECTION": geometry[name]["zenith_direction"][1:4],
+            "ANTENNA_RECEPTOR_ANGLE": RECEPTOR_ANGLE,
+            "BEAM_MODEL_MAP": beam_model,
+        }
+        assert set(xds.data_vars) == set(expected)
+        for variable, values in expected.items():
+            np.testing.assert_array_equal(xds[variable], values, err_msg=variable)
+        assert xds.POINTING_RA_DEC.dims == ("time", "antenna_name", "sky_dir_label")
+        assert xds.ZENITH_DIRECTION.dims[1:] == ("antenna_name", "cartesian_pos_label")
+        assert xds.attrs == {
+            "frame": "icrs",
+            "field_and_source": "field_and_source_base_xds",
+            "pointing": "pointing_table",
+            "parallactic_angle_site": site,
+        }
+
+
+@pytest.mark.parametrize(
+    "changed, name",
+    [
+        ({"direction_frame": "fk5"}, "vla"),
+        ({"pointing": "phase_center"}, "vla"),
+        ({"parallactic_angle_site": "antenna"}, "vla"),
+        ({"beam_model_map": {**BEAM_MODEL, "A001": 1}}, "alma"),
+        ({"ms_data_group_in_name": "shifted"}, "vla"),
+    ],
+)
+def test_a_geometry_with_other_settings_is_not_taken(changed, name):
+    ps_xdt = processing_set()
+    for ms_xdt in ps_xdt.values():
+        field_xds = ms_xdt["field_and_source_base_xds"].dataset
+        ms_xdt["field_and_source_shifted_xds"] = xr.DataTree(field_xds)
+        ms_xdt.attrs["data_groups"]["shifted"] = {
+            "field_and_source": "field_and_source_shifted_xds"
+        }
+    keep_geometry(ps_xdt)
+    kept = [ms_xdt["observation_geometry_xds"] for ms_xdt in ps_xdt.values()]
+    keep_geometry(ps_xdt)  # the same settings
+    with pytest.raises(ValueError, match="with other settings") as error:
+        keep_geometry(ps_xdt, **changed)
+    assert repr(name) in error.value.__notes__[0]
+    for ms_xdt, before in zip(ps_xdt.values(), kept, strict=True):
+        assert ms_xdt["observation_geometry_xds"] is before
+
+
+def test_numbers_of_beam_models_belong_to_one_order_of_the_antennas():
+    numbers = [1, 0, 2, 1]
+    ps_xdt = {name: measurement_set("vla.d") for name in ("first", "second")}
+    keep_geometry(ps_xdt, beam_model_map=numbers)
+    for ms_xdt in ps_xdt.values():
+        found = ms_xdt["observation_geometry_xds"].BEAM_MODEL_MAP.values
+        np.testing.assert_array_equal(found, numbers)
+
+    other_order = measurement_set("vla.d")
+    antenna_xds = other_order["antenna_xds"].dataset
+    other_order["antenna_xds"] = xr.DataTree(
+        antenna_xds.isel(antenna_name=[1, 0, 2, 3])
+    )
+    with pytest.raises(ValueError, match=r"must be a dict .* got \[1, 0, 2, 1\]"):
+        keep_geometry({**ps_xdt, "third": other_order}, beam_model_map=numbers)
+    assert "observation_geometry_xds" not in other_order.children
+
+
+def test_a_refused_processing_set_is_not_changed():
+    ps_xdt = processing_set()
+    del ps_xdt["alma"]["pointing_xds"]
+    children = {name: set(ms_xdt.children) for name, ms_xdt in ps_xdt.items()}
+    with pytest.raises(ValueError, match="without a pointing table") as error:
+        keep_geometry(ps_xdt)
+    assert "'alma'" in error.value.__notes__[0]
+    with pytest.raises(ValueError, match=r"the antennas \['A011', 'A001'"):
+        keep_geometry(ps_xdt, beam_model_map=dict(list(BEAM_MODEL.items())[:4]))
+    assert {name: set(ms.children) for name, ms in ps_xdt.items()} == children
+    # every antenna at the phase centre needs no table
+    keep_geometry(ps_xdt, pointing="phase_center")
+    for ms_xdt in ps_xdt.values():
+        xds = ms_xdt["observation_geometry_xds"].dataset
+        difference = xds.POINTING_RA_DEC - xds.PHASE_CENTER_RA_DEC
+        assert "pointing_xds" not in ms_xdt.children and not difference.any()

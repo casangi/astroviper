@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 import xarray as xr
 
@@ -41,3 +42,23 @@ def load_antenna_response_model(path: str) -> xr.Dataset:
             )
         path = os.path.join(path, group.attrs["default_node"])
     return xr.load_dataset(path, engine="zarr", consolidated=False)
+
+
+def load_beam_models(beam_models: Sequence[str | dict | xr.Dataset]) -> list:
+    """The beam models of a list with those on disk loaded into memory.
+
+    Parameters
+    ----------
+    beam_models : sequence of str, dict or xarray.Dataset
+        The ``beam_models`` of an application. A ``str`` is a path for
+        :func:`load_antenna_response_model`.
+
+    Returns
+    -------
+    list of dict or xarray.Dataset
+        In the same order; a dict or a dataset is the same object.
+    """
+    return [
+        load_antenna_response_model(model) if isinstance(model, str) else model
+        for model in beam_models
+    ]

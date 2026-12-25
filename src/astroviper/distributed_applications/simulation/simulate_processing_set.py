@@ -498,6 +498,11 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
+    from astroviper.processing_functions.antenna_beams.beam_checks import (
+        check_beam_models,
+        check_elevations,
+        check_mounts,
+    )
     from astroviper.processing_functions.antenna_beams.jones_beams import (
         check_beam_model_map,
         resolve_beam_params,
@@ -540,6 +545,7 @@ def simulate_processing_set(
         get_compute_resources,
         get_thread_info,
     )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
     from astroviper.utils.io.measurement_set_v4 import (
         create_empty_measurement_set_v4_on_disk,
     )
@@ -650,16 +656,16 @@ def simulate_processing_set(
         parallactic_angle_site = default_parallactic_angle_site(telescope_name)
     mount = np.asarray(antenna_xds["mount"].values, dtype=str)
     antenna_receptor_angle = antenna_receptor_angles(antenna_xds, polarization)
-    packed_beam_models = _check_beam_models(
-        beam_models,
+    packed_beam_models = check_beam_models(
+        load_beam_models(beam_models),
         beam_model_map,
         beam_params,
         frequency_coord["data"],
         polarization,
         antenna_xds.antenna_name.values.astype(str),
     )
-    _check_mounts(mount, pointing_ra_dec, packed_beam_models, beam_model_map)
-    _check_elevations(
+    check_mounts(mount, pointing_ra_dec, packed_beam_models, beam_model_map)
+    check_elevations(
         time_coord["data"],
         azimuth_axis_positions(antenna_position, site_position, parallactic_angle_site),
         phase_center_ra_dec[:, None] if pointing_ra_dec is None else pointing_ra_dec,
@@ -1139,131 +1145,6 @@ def _check_extended_source_shapes(
             )
         if np.any(shape[:, :2] < 0):
             raise ValueError("disk_source_shape diameters must be non-negative.")
-
-
-def _check_beam_models(
-    beam_models, beam_model_map, beam_params, frequency, polarization, antenna_name
-):
-    """Refuse beam models that the node tasks cannot use, before anything is written.
-
-    Reports the antennas of each aperture model, which may describe only some of a
-    telescope, and warns of channels outside its frequencies. Returns the packed
-    models at the first and the last channel.
-    """
-    import toolviper.utils.logger as logger
-
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
-        check_receptors,
-        pack_beam_models,
-    )
-    from astroviper.utils.io.antenna_response_model import (
-        load_antenna_response_model,
-    )
-    from astroviper.utils.polarization_labels import polarization_basis
-
-    ends = np.asarray(frequency)[[0, -1]]
-    beam_models = [
-        load_antenna_response_model(model) if isinstance(model, str) else model
-        for model in beam_models
-    ]
-    packed_models = pack_beam_models(
-        beam_models, ends, beam_params["frequency_interpolation"]
-    )
-    for i_model in np.unique(beam_model_map):
-        packed_model = packed_models[i_model]
-        check_receptors(packed_model, polarization_basis(polarization))
-        if packed_model["kind"] != "aperture":
-            continue
-        attrs = beam_models[i_model].attrs
-        described = " ".join(
-            str(attrs[key])
-            for key in ("telescope_name", "antenna_type")
-            if key in attrs
-        )
-        logger.info(
-            f"simulate_processing_set: beam model {i_model} describes the antennas "
-            f"{described or '(not said)'}; it is used for "
-            f"{', '.join(antenna_name[beam_model_map == i_model])}."
-        )
-        first, last = packed_model["frequency_range"]
-        if ends.min() < first or ends.max() > last:
-            logger.warning(
-                f"Beam model {i_model} is for {first / 1e9:.6g} to {last / 1e9:.6g} GHz "
-                f"and the channels span {ends.min() / 1e9:.6g} to {ends.max() / 1e9:.6g} "
-                "GHz: outside it is taken at the nearest end, with the wavelength of the "
-                "channel."
-            )
-    return packed_models
-
-
-def _check_mounts(mount, pointing_ra_dec, packed_beam_models, beam_model_map):
-    """Refuse antennas whose orientation on the sky is needed but not known.
-
-    An aperture model is given in the axes of an altitude azimuth mount. The
-    receptors have the orientation for which the data are corrected at the phase
-    centre; how it differs where an antenna points depends on the mount.
-    """
-    is_aperture = np.array(
-        [model["kind"] == "aperture" for model in packed_beam_models]
-    )
-    of_aperture_models = mount[is_aperture[beam_model_map]]
-    of_own_pointing = mount if pointing_ra_dec is not None else mount[:0]
-    for what, mounts, known in [
-        ("An aperture model", of_aperture_models, ["ALT-AZ"]),
-        ("pointing_ra_dec", of_own_pointing, ["ALT-AZ", "EQUATORIAL"]),
-    ]:
-        unknown = sorted(set(mounts.tolist()) - set(known))
-        if unknown:
-            raise ValueError(
-                f"{what} needs antennas with the mount {' or '.join(known)} "
-                f"(antenna_xds.mount), got {unknown}."
-            )
-
-
-def _check_elevations(
-    time,
-    azimuth_axis_position,
-    pointing,
-    direction_frame,
-    packed_beam_models,
-    beam_model_map,
-):
-    """Warn of antennas below the horizon and outside the elevations of their beam model."""
-    import toolviper.utils.logger as logger
-
-    from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
-        calculate_elevations,
-        calculate_zenith_directions,
-    )
-
-    n_time = len(time)
-    pointing = np.broadcast_to(pointing, (n_time, *pointing.shape[1:]))
-    elevation = np.concatenate(
-        [
-            calculate_elevations(
-                calculate_zenith_directions(
-                    time[block], azimuth_axis_position, direction_frame
-                ),
-                pointing[block],
-            )
-            for block in (slice(i, i + 1000) for i in range(0, n_time, 1000))
-        ]
-    )
-    elevation = np.degrees(elevation)
-    if elevation.min() < 0:
-        logger.warning(
-            f"{np.mean(elevation < 0):.1%} of the pointings (each antenna at each time) "
-            f"are below the horizon, the lowest at the elevation {elevation.min():.1f} deg."
-        )
-    for i_model in np.unique(beam_model_map):
-        grid = np.degrees(packed_beam_models[i_model].get("elevation", [0.0]))
-        of_model = elevation[:, beam_model_map == i_model]
-        if grid.size > 1 and (of_model.min() < grid[0] or of_model.max() > grid[-1]):
-            logger.warning(
-                f"Beam model {i_model} is for elevations of {grid[0]:.1f} to "
-                f"{grid[-1]:.1f} deg and its antennas have {of_model.min():.1f} to "
-                f"{of_model.max():.1f} deg: outside it is taken at the nearest end."
-            )
 
 
 def _check_image_store(image_store, ps_store, sky_model_image):

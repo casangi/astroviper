@@ -19,7 +19,7 @@ Use these. Do not write a second version.
 | Module | Contents |
 | --- | --- |
 | `fft.py` | All FFTs in Python: transforms, shifts, frequencies, `next_fast_len` |
-| `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, aperture fits |
+| `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, aperture fits, checks of the models against the data |
 | `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles, positions of observatories, geometry of an observation |
 | `visibility_prediction/` | Exact visibilities of point sources and pixels through the beams of the antennas (`make_antenna_response`, `add_point_source_visibilities`, `image_point_sources`) |
 | `image_analysis/gaussian_math.py` | Values of a Gaussian, conversions of its parameters |
@@ -38,6 +38,13 @@ Use these. Do not write a second version.
   `symmetric_beam_image` evaluates an Airy disk or a beam polynomial on an
   image; `symmetric_beam_response` at given angles. The imagers and the
   simulator call the same functions.
+- **Geometry of an observation.** `add_observation_geometry` calculates it once
+  and keeps it, with the beam model of each antenna, in the sub-dataset
+  `observation_geometry_xds` of the Measurement Set. The pointing table goes out
+  of the memory. The sub-dataset stays right when channels or baselines are
+  selected; `baseline_antennas` gives the antennas of the baselines that are
+  left. Select times with `ps_xdt[name] = ps_xdt[name].isel(time=...)`: it cuts
+  the sub-dataset, too.
 
 ## C++ kernels
 

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.antenna_beams.beam_checks import (
+    beam_model_of_antennas,
+)
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
     DIRECTION_FRAMES,
     antenna_receptor_angles,
@@ -45,9 +50,11 @@ def calculate_observation_geometry(
 ) -> dict[str, np.ndarray]:
     """Phase centre, pointing, zenith and receptor angle of the antennas of an MSv4.
 
-    These are the arguments of
-    :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`
-    that describe the observation.
+    They describe the observation for
+    :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`
+    and
+    :func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.add_point_source_visibilities`,
+    which have arguments with these names.
 
     Parameters
     ----------
@@ -147,42 +154,13 @@ def calculate_observation_geometry(
         raise ValueError(
             f"pointing must be 'pointing_table' or 'phase_center', got {pointing!r}."
         )
-    data_groups = ms_xdt.attrs.get("data_groups", {})
-    if "field_and_source" not in data_groups.get(ms_data_group_in_name, {}):
-        raise KeyError(
-            f"The data group {ms_data_group_in_name!r} does not name a field_and_source "
-            f"dataset; the data groups are {data_groups}."
-        )
-    field_dataset_name = data_groups[ms_data_group_in_name]["field_and_source"]
+    field_dataset_name = _field_dataset_name(ms_xdt, ms_data_group_in_name)
     ms_xds = ms_xdt.dataset
-    missing = [
-        name
-        for name in ("antenna_xds", field_dataset_name)
-        if name not in ms_xdt.children
-    ] + [
-        name
-        for name in (
-            "time",
-            "field_name",
-            "baseline_antenna1_name",
-            "baseline_antenna2_name",
-            "polarization",
-        )
-        if name not in ms_xds.coords
-    ]
-    if missing:
-        raise KeyError(
-            f"The Measurement Set has no {missing}; the loaders keep the sub-datasets "
-            "and field_name with load_sub_datasets=True."
-        )
     _check_time(ms_xds.time, "time")
     time = ms_xds.time.values
     antenna_xds = ms_xdt["antenna_xds"].dataset
     antenna_name = antenna_xds.antenna_name
-    antenna1, antenna2 = (
-        _positions_of_names(ms_xds[name], antenna_name, "antenna_xds.antenna_name")
-        for name in ("baseline_antenna1_name", "baseline_antenna2_name")
-    )
+    antenna1, antenna2 = baseline_antennas(ms_xdt)
 
     axis_position, horizon_position = _positions_of_verticals(
         antenna_xds, parallactic_angle_site
@@ -220,6 +198,240 @@ def calculate_observation_geometry(
         "antenna1": antenna1,
         "antenna2": antenna2,
     }
+
+
+def baseline_antennas(ms_xdt: xr.DataTree) -> tuple[np.ndarray, np.ndarray]:
+    """Numbers of the two antennas of each baseline, from their names.
+
+    So they are right for any selection of the baselines.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        One Measurement Set v4 with the sub-dataset ``antenna_xds``.
+
+    Returns
+    -------
+    antenna1, antenna2 : np.ndarray, [n_baseline] int64
+        Positions on the axis ``antenna_name`` of ``antenna_xds``, which is also that
+        of :func:`calculate_observation_geometry` and
+        :func:`add_observation_geometry`.
+
+    Raises
+    ------
+    ValueError
+        If ``antenna_xds`` does not have a name, or has it more than once.
+    """
+    antenna_name = ms_xdt["antenna_xds"].dataset.antenna_name
+    antenna1, antenna2 = (
+        _positions_of_names(ms_xdt[name], antenna_name, "antenna_xds.antenna_name")
+        for name in ("baseline_antenna1_name", "baseline_antenna2_name")
+    )
+    return antenna1, antenna2
+
+
+def add_observation_geometry(
+    ps_xdt: xr.DataTree | dict[str, xr.DataTree],
+    ms_data_group_in_name: str,
+    direction_frame: str,
+    n_beam_model: int,
+    beam_model_map: Sequence[int] | Mapping[str, int] | None = None,
+    pointing: str = "pointing_table",
+    parallactic_angle_site: str | None = None,
+) -> None:
+    """Keep the geometry of the observation and the beam model of each antenna with the data.
+
+    Each Measurement Set gets the sub-dataset ``observation_geometry_xds`` and loses
+    ``pointing_xds``, which can be larger than the visibilities. No variable of the
+    sub-dataset has an axis of the frequencies or the baselines: it stays right when
+    channels are selected and autocorrelations are dropped. :func:`baseline_antennas`
+    gives the antennas of the baselines that are left.
+
+    Parameters
+    ----------
+    ps_xdt : xr.DataTree or dict of xr.DataTree
+        Measurement Sets v4 by name, with the sub-datasets that
+        :func:`calculate_observation_geometry` needs. Changed in place, but not a
+        Measurement Set that has ``observation_geometry_xds`` already.
+    ms_data_group_in_name, direction_frame, pointing, parallactic_angle_site
+        As for :func:`calculate_observation_geometry`.
+    n_beam_model : int
+        Number of beam models.
+    beam_model_map : sequence of int, [n_antenna], or dict, or None
+        The number of the beam model of each antenna of ``antenna_xds``, as for
+        :func:`~astroviper.processing_functions.antenna_beams.beam_checks.beam_model_of_antennas`.
+        Measurement Sets with different antennas, or with another order of them, need
+        a dict.
+
+    Raises
+    ------
+    KeyError, ValueError
+        As for :func:`calculate_observation_geometry`, for an antenna without a beam
+        model, for a ``beam_model_map`` that must be a dict and is not, and if a
+        Measurement Set has an ``observation_geometry_xds`` with other settings. Then
+        nothing is changed.
+
+    Notes
+    -----
+    ``observation_geometry_xds`` holds the results of
+    :func:`calculate_observation_geometry` as the variables
+
+    - ``PHASE_CENTER_RA_DEC[time, sky_dir_label]``, rad,
+    - ``POINTING_RA_DEC[time, antenna_name, sky_dir_label]``, rad,
+    - ``ZENITH_DIRECTION[time, antenna_name, cartesian_pos_label]``,
+    - ``ANTENNA_RECEPTOR_ANGLE[antenna_name]``, rad,
+
+    and ``BEAM_MODEL_MAP[antenna_name]``. Its attributes are the settings:
+    ``frame``, ``field_and_source`` (the dataset of the phase centres), ``pointing``
+    and ``parallactic_angle_site``, for ``None`` the one of the telescope.
+    """
+    antennas = {
+        tuple(ms_xdt["antenna_xds"].antenna_name.values.tolist())
+        for ms_xdt in ps_xdt.values()
+        if "antenna_xds" in ms_xdt.children
+    }
+    if len(antennas) > 1 and not isinstance(beam_model_map, Mapping | None):
+        raise ValueError(
+            "The Measurement Sets have different antennas or another order of them: "
+            "beam_model_map must be a dict {antenna name: number of the beam model}, "
+            f"got {beam_model_map}."
+        )
+    geometry_xds = {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        try:
+            xds = _make_geometry_xds(
+                ms_xdt,
+                ms_data_group_in_name,
+                direction_frame,
+                n_beam_model,
+                beam_model_map,
+                pointing,
+                parallactic_angle_site,
+            )
+        except (KeyError, ValueError) as error:
+            error.add_note(f"This is about the Measurement Set {ms_name!r}.")
+            raise
+        if xds is not None:
+            geometry_xds[ms_name] = xds
+    for ms_name, xds in geometry_xds.items():
+        ms_xdt = ps_xdt[ms_name]
+        ms_xdt["observation_geometry_xds"] = xr.DataTree(xds)
+        if "pointing_xds" in ms_xdt.children:
+            del ms_xdt["pointing_xds"]
+
+
+def _make_geometry_xds(
+    ms_xdt,
+    ms_data_group_in_name,
+    direction_frame,
+    n_beam_model,
+    beam_model_map,
+    pointing,
+    parallactic_angle_site,
+):
+    """The dataset of :func:`add_observation_geometry` for an MSv4, or ``None`` if the
+    MSv4 has it with the same settings."""
+    field_dataset_name = _field_dataset_name(ms_xdt, ms_data_group_in_name)
+    antenna_xds = ms_xdt["antenna_xds"].dataset
+    antenna_name = antenna_xds.antenna_name.values
+    beam_model = beam_model_of_antennas(beam_model_map, antenna_name, n_beam_model)
+    settings = {
+        "frame": direction_frame,
+        "field_and_source": field_dataset_name,
+        "pointing": pointing,
+        "parallactic_angle_site": _resolve_parallactic_angle_site(
+            antenna_xds, parallactic_angle_site
+        ),
+    }
+    if "observation_geometry_xds" in ms_xdt.children:
+        xds = ms_xdt["observation_geometry_xds"].dataset
+        present = {**xds.attrs, "beam_model_map": xds.BEAM_MODEL_MAP.values.tolist()}
+        wanted = {**settings, "beam_model_map": beam_model.tolist()}
+        if present != wanted:
+            raise ValueError(
+                "The Measurement Set has an observation_geometry_xds with other "
+                f"settings: {present}, not {wanted}."
+            )
+        return None
+    geometry = calculate_observation_geometry(
+        ms_xdt, ms_data_group_in_name, direction_frame, pointing, parallactic_angle_site
+    )
+    ra_dec = {"type": "sky_coord", "units": "rad", "frame": direction_frame}
+    return xr.Dataset(
+        {
+            "PHASE_CENTER_RA_DEC": (
+                ("time", "sky_dir_label"),
+                geometry["phase_center_ra_dec"],
+                ra_dec,
+            ),
+            "POINTING_RA_DEC": (
+                ("time", "antenna_name", "sky_dir_label"),
+                geometry["pointing_ra_dec"],
+                ra_dec,
+            ),
+            "ZENITH_DIRECTION": (
+                ("time", "antenna_name", "cartesian_pos_label"),
+                geometry["zenith_direction"],
+                {"frame": direction_frame},
+            ),
+            "ANTENNA_RECEPTOR_ANGLE": (
+                "antenna_name",
+                geometry["antenna_receptor_angle"],
+                {"units": "rad"},
+            ),
+            "BEAM_MODEL_MAP": ("antenna_name", beam_model),
+        },
+        coords={
+            "antenna_name": antenna_name,
+            "sky_dir_label": ["ra", "dec"],
+            "cartesian_pos_label": ["x", "y", "z"],
+        },
+        attrs=settings,
+    )
+
+
+def _field_dataset_name(ms_xdt, ms_data_group_in_name):
+    """The name of the field and source dataset of a data group. Refuses an MSv4 without
+    it, without ``antenna_xds`` or without a coordinate of the observation."""
+    data_groups = ms_xdt.attrs.get("data_groups", {})
+    if "field_and_source" not in data_groups.get(ms_data_group_in_name, {}):
+        raise KeyError(
+            f"The data group {ms_data_group_in_name!r} does not name a field_and_source "
+            f"dataset; the data groups are {data_groups}."
+        )
+    field_dataset_name = data_groups[ms_data_group_in_name]["field_and_source"]
+    missing = [
+        name
+        for name in ("antenna_xds", field_dataset_name)
+        if name not in ms_xdt.children
+    ] + [
+        name
+        for name in (
+            "time",
+            "field_name",
+            "baseline_antenna1_name",
+            "baseline_antenna2_name",
+            "polarization",
+        )
+        if name not in ms_xdt.dataset.coords
+    ]
+    if missing:
+        raise KeyError(
+            f"The Measurement Set has no {missing}; the loaders keep the sub-datasets "
+            "and field_name with load_sub_datasets=True."
+        )
+    return field_dataset_name
+
+
+def _telescope_name(antenna_xds):
+    return str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
+
+
+def _resolve_parallactic_angle_site(antenna_xds, parallactic_angle_site):
+    """The site itself, or that of the telescope for ``None``."""
+    if parallactic_angle_site is None:
+        return default_parallactic_angle_site(_telescope_name(antenna_xds))
+    return parallactic_angle_site
 
 
 def _check_time(time, name):
@@ -341,14 +553,10 @@ def _positions_of_verticals(antenna_xds, parallactic_angle_site):
             "antenna_xds.ANTENNA_POSITION is not finite for the antennas "
             f"{antenna_xds.antenna_name.values[not_finite].tolist()}."
         )
-    telescope_name = str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
-    if parallactic_angle_site is None:
-        parallactic_angle_site = default_parallactic_angle_site(telescope_name)
-    site_position = observatory_position(telescope_name, antenna_position)
+    site_position = observatory_position(_telescope_name(antenna_xds), antenna_position)
+    site = _resolve_parallactic_angle_site(antenna_xds, parallactic_angle_site)
     return tuple(
-        azimuth_axis_positions(
-            antenna_position, site_position, parallactic_angle_site, kind
-        )
+        azimuth_axis_positions(antenna_position, site_position, site, kind)
         for kind in (mount, "ALT-AZ")
     )
 

@@ -317,6 +317,7 @@ def test_visibilities_with_stored_models_are_exact(
 def test_unusable_beam_models_are_refused_before_anything_is_written(tmp_path):
     store = write_model_store(tmp_path, ["RR", "RL", "LR", "LL"])
     antennas = read_telescope_layout("vla.d", antenna_selection=list(range(8)))
+    antennas["mount"] = antennas.mount.astype("U10")  # as long as EQUATORIAL
     equatorial, x_y = antennas.copy(deep=True), antennas.copy(deep=True)
     equatorial.mount.values[2] = "EQUATORIAL"
     x_y.mount.values[2] = "X-Y"
@@ -326,8 +327,12 @@ def test_unusable_beam_models_are_refused_before_anything_is_written(tmp_path):
     for error, match, overrides in [
         (FileNotFoundError, "no_such", {"beam_models": ["no_such.arm.zarr"]}),
         (FileNotFoundError, "no_model", {"beam_models": [store + "/no_model"]}),
-        (ValueError, "mount", {"beam_models": [store], "antenna_xds": equatorial}),
-        (ValueError, "mount", {"pointing_ra_dec": PC[None], "antenna_xds": x_y}),
+        (
+            ValueError,
+            "'EQUATORIAL'",
+            {"beam_models": [store], "antenna_xds": equatorial},
+        ),
+        (ValueError, "'X-Y'", {"pointing_ra_dec": PC[None], "antenna_xds": x_y}),
         (ValueError, "need antennas with the receptors", {"antenna_xds": linear}),
         (
             ValueError,
@@ -363,8 +368,8 @@ def test_antennas_of_a_model_are_reported(tmp_path, monkeypatch):
         beam_model_map=np.array([0] * 6 + [1] * 2),
     )
     assert [message for message in messages if "describes" in message] == [
-        "simulate_processing_set: beam model 1 describes the antennas ALMA DA; it is "
-        f"used for {names[6]}, {names[7]}."
+        "Beam model 1 describes the antennas ALMA DA; it is used for "
+        f"{names[6]}, {names[7]}."
     ]
 
 

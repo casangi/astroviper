@@ -3,7 +3,10 @@
 import pytest
 import xarray as xr
 
-from astroviper.utils.io.antenna_response_model import load_antenna_response_model
+from astroviper.utils.io.antenna_response_model import (
+    load_antenna_response_model,
+    load_beam_models,
+)
 
 
 def test_default_and_named_models(tmp_path):
@@ -15,6 +18,11 @@ def test_default_and_named_models(tmp_path):
     xr.DataTree.from_dict({"/": root, **models}).to_zarr(store)
     xr.testing.assert_identical(load_antenna_response_model(store), models["b"])
     xr.testing.assert_identical(load_antenna_response_model(store + "/a"), models["a"])
+
+    airy_disk = {"func": "airy"}
+    loaded = load_beam_models([airy_disk, store, models["a"]])
+    assert loaded[0] is airy_disk and loaded[2] is models["a"]
+    xr.testing.assert_identical(loaded[1], models["b"])
 
     without_default = str(tmp_path / "no_default.arm.zarr")
     xr.DataTree.from_dict(models).to_zarr(without_default)

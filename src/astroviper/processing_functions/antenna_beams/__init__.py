@@ -12,7 +12,10 @@ or a fit to holography maps (:func:`fit_aperture_polynomial_coefficients`).
 * :func:`make_jones_beam` makes the image of the Jones matrix of any of them, for
   the parallactic angles of an antenna, and :func:`make_mueller_matrix` that of
   the Mueller matrix of two antennas;
-* :func:`pack_beam_models` prepares a list of models for the simulator.
+* :func:`pack_beam_models` prepares a list of models for the exact visibilities
+  (:mod:`~astroviper.processing_functions.visibility_prediction`);
+* :mod:`.beam_checks` finds the model of each antenna and checks the models against
+  the data.
 """
 
 from astroviper.processing_functions.antenna_beams.aperture_polynomial_fit import (
