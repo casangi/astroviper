@@ -522,7 +522,8 @@ class _Prediction:
             self.call[name].shape
             for name in ("point_source_ra_dec", "direction_offset", "point_source_flux")
         )
-        n_pair, n_sum = n_time * n_frequency, 1 - (-n_source // _PART)
+        # The sums of the parts, their total, and this once more in single precision, twice.
+        n_pair, n_sum = n_time * n_frequency, 2 - (-n_source // _PART)
         n_offset, n_center = min(offset[0], n_time), 0
         if len(offset) == 2:  # the phase centres
             n_offset, n_center = min(max(offset[0], ra_dec[0]), n_time), n_offset
@@ -593,7 +594,10 @@ class _Prediction:
             total.fill(0)
             for sources in _chunks(self.n_source, n_source):
                 self._add_sources(cp, kernels, there, times, channels, sources, total)
-            visibility = total.get().reshape(shape).transpose(0, 2, 1, 3)[..., places]
+            # In main memory, in one thread, this order of the axes and the rounding would
+            # take as long as the sums.
+            visibility = total.reshape(shape).transpose(0, 2, 1, 3)
+            visibility = visibility.astype(np.complex64, order="C")[..., places].get()
             self.writes = True
             self.call["visibility"][times, :, channels] += visibility
         stats["device_s"] = time.perf_counter() - begin
