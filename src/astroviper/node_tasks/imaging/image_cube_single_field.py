@@ -1021,9 +1021,9 @@ def image_cube_single_field(
           differences between the sources. In tests without noise updates down
           to a quarter of the peak left errors of up to 4e-5 of the brightest
           source in the restored image, with a residual of 1e-7. Take 0.8 if
-          the beams of a part of the antennas end far inside those of the
-          others: a source between the two ends has the point spread function
-          of the other antennas alone.
+          only a part of the baselines sees a source, because it is near the
+          end of the beams or between the ends of two kinds of antennas: it has
+          the point spread function of these baselines alone.
         - ``max_psf_fraction`` [CASA ``maxpsffraction``] : Upper clamp on the
           same PSF fraction; it guarantees a minimum amount of cleaning per
           model update even when the PSF sidelobe level is high.
