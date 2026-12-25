@@ -51,7 +51,7 @@ struct Inputs {
  * Add the visibilities of point sources to
  * visibility[n_time, n_baseline, n_frequency, n_polarization].
  *
- * The equation is that of the Python module calculate_visibilities, of which
+ * The equation is that of the Python module point_source_visibilities, of which
  * this is the multithreaded implementation. The Jones matrices of all antennas
  * are calculated once for each time and source, in blocks of times and sources
  * that take at most kBlockBytes (or one time and source); the baselines then

@@ -70,7 +70,7 @@ REFERENCE_MODULES = [
     "_direct_fourier_transform_ext",
     "processing_functions/imaging/imaging_setup/imaging_weighting/grid_imaging_weights_cpp/"
     "_grid_imaging_weights_ext",
-    "processing_functions/simulation/visibility_kernel_cpp/_visibility_kernel_ext",
+    "processing_functions/visibility_prediction/visibility_kernel_cpp/_visibility_kernel_ext",
 ]
 
 #: The fast-kernel modules, relative to the ``astroviper`` package.

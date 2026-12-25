@@ -49,8 +49,8 @@ def sample_jones_cpp(
 
     Same parameters as the NumPy implementation
     (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.sample_jones`)
-    and the same result to rounding. The visibility kernel of the simulator calls
-    the same C++ function.
+    and the same result to rounding. The visibility kernel calls the same C++
+    function.
     """
     from astroviper.processing_functions.antenna_beams.beam_model_cpp import (
         sample_jones,

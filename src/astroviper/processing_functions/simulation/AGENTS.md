@@ -15,9 +15,12 @@ fills its part of `time` and `frequency`.
   Fourier transform of the image of each kind with its visibility. The images
   come from the flux profiles; the brightness functions (`*_image`) are for
   comparisons and plots.
-- **Visibilities:** the C++ kernel `visibility_kernel_cpp` and the NumPy version
-  in `calculate_visibilities.py` give the same result. The NumPy version is the
-  reference of the tests. Change both together.
+- **Visibilities:** the direct sum is in
+  `processing_functions/visibility_prediction/`. Its C++ kernel
+  `visibility_kernel_cpp` and its NumPy version in `point_source_visibilities.py`
+  give the same result. The NumPy version is the reference of the tests. Change
+  both together. The extended components are here: `calculate_visibilities.py`
+  multiplies the visibility of a point source by that of the profile.
 - **Beams** come from `processing_functions/antenna_beams/`. The kernel compiles
   `beam_model_cpp`, the C++ version of `sample_jones`, which the images of
   `make_jones_beam` use too; tests compare it with the Python function.

@@ -120,7 +120,7 @@ def _run(kind, kwargs):
 
         clean(**kwargs)
     elif kind == "simulation":
-        from astroviper.processing_functions.simulation.visibility_kernel_cpp import (
+        from astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp import (
             calculate_visibilities,
         )
 

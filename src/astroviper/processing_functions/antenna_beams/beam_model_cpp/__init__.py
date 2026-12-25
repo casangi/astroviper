@@ -1,4 +1,4 @@
-"""C++ (pybind11) evaluation of the packed beam models, of the images and of the simulator."""
+"""C++ (pybind11) evaluation of the packed beam models, for images and visibilities."""
 
 try:
     from astroviper.processing_functions.antenna_beams.beam_model_cpp._beam_model_ext import (

@@ -38,13 +38,13 @@ from astroviper.processing_functions.simulation import (
     tapered_power_law_image,
     tapered_power_law_uv_response,
 )
-from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
-    cpp_kernel_available,
-)
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
 from astroviper.processing_functions.simulation.sky_components import (
     component_uv_response,
     normalize_sky_component,
+)
+from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
+    cpp_kernel_available,
 )
 
 # Baselines up to 100 wavelengths, w up to 3000 wavelengths; the components are

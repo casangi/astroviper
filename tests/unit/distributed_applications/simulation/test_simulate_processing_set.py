@@ -32,7 +32,6 @@ from astroviper.processing_functions.coordinates.observatories import (
 from astroviper.processing_functions.simulation import (
     simulate_processing_set as simulate_processing_set_pf,
 )
-from astroviper.processing_functions.simulation import visibility_kernel_cpp
 from astroviper.processing_functions.simulation.calculate_noise import (
     DEFAULT_NOISE_PARAMS,
 )
@@ -40,6 +39,7 @@ from astroviper.processing_functions.simulation.telescope_layout import (
     make_antenna_xds,
     read_telescope_layout,
 )
+from astroviper.processing_functions.visibility_prediction import visibility_kernel_cpp
 from astroviper.utils.data_partitioning import check_compute_resources
 from astroviper.utils.polarization_labels import polarization_basis
 from tests.unit.processing_functions.simulation import exact_interferometer as exact

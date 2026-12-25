@@ -21,6 +21,7 @@ Use these. Do not write a second version.
 | `fft.py` | All FFTs in Python: transforms, shifts, frequencies, `next_fast_len` |
 | `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, aperture fits |
 | `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles, positions of observatories, geometry of an observation |
+| `visibility_prediction/` | Exact visibilities of point sources through the beams of the antennas: the direct sum, its C++ kernel, checks of fluxes and directions |
 | `image_analysis/gaussian_math.py` | Values of a Gaussian, conversions of its parameters |
 | `include/` | C++ headers that all kernels use |
 

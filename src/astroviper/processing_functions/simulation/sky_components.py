@@ -18,7 +18,8 @@ with the keys
     Linear feeds see ``XX = I + Q``, ``XY = U + iV``, ``YX = U - iV``,
     ``YY = I - Q``; circular feeds ``RR = I + V``, ``RL = Q + iU``,
     ``LR = Q - iU``, ``LL = I - V``: the cross hands are complex conjugates
-    of each other (:func:`as_correlation_flux`).
+    of each other
+    (:func:`~astroviper.processing_functions.visibility_prediction.component_flux.as_correlation_flux`).
 ``ra_dec``
     Right ascension and declination in radians, ``[2]`` or ``[n_time | 1, 2]``
     (a moving source), or an :class:`astropy.coordinates.SkyCoord`.
@@ -71,6 +72,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from astroviper.processing_functions.visibility_prediction.component_flux import (
+    as_correlation_flux,
+    check_direction,
+    normalize_flux,
+    normalize_ra_dec,
+)
 
 REQUIRED = object()
 
@@ -213,126 +221,6 @@ def _as_angle(value, name, kind):
     return float(array) if array.ndim == 0 else array
 
 
-def as_correlation_flux(flux, name="flux"):
-    """Correlation fluxes as ``float64``, or ``complex128`` when the cross hands are complex.
-
-    The Stokes parameters of a brightness are real, so the parallel hands
-    (first and last correlation) must be real and the cross hands complex
-    conjugates of each other: ``XY = U + iV`` and ``YX = U - iV`` for linear
-    feeds, ``RL = Q + iU`` and ``LR = Q - iU`` for circular feeds.  Real cross
-    hands must therefore be equal.
-
-    Parameters
-    ----------
-    flux : array_like
-        Fluxes with the four correlations on the last axis, or a real scalar.
-    name : str
-        Name used in error messages.
-
-    Returns
-    -------
-    numpy.ndarray
-        ``float64`` when every value is real, otherwise ``complex128``: ``flux``
-        itself, not a copy, if it has this type.
-    """
-    flux = np.asarray(flux)
-    is_complex = np.iscomplexobj(flux)
-    flux = flux.astype(np.complex128 if is_complex else np.float64, copy=False)
-    if flux.ndim == 0 or flux.shape[-1] != 4:
-        if is_complex:
-            raise ValueError(
-                f"{name}: complex fluxes need the four correlations on the last axis; "
-                f"got shape {flux.shape}."
-            )
-        return flux
-    if flux.size and np.all(np.isfinite(flux)):
-        rows = flux.reshape(-1, 4)
-        tolerance = 1e-12 * max(np.abs(hand).max() for hand in rows.T)
-        for hand in (0, 3) if is_complex else ():
-            imaginary = np.abs(rows[:, hand].imag)
-            if imaginary.max() > tolerance:
-                raise ValueError(
-                    f"{name}: the parallel-hand fluxes (first and last correlation) "
-                    f"must be real; got {rows[imaginary.argmax()]}."
-                )
-        difference = np.abs(rows[:, 1] - np.conj(rows[:, 2]))
-        if difference.max() > tolerance:
-            raise ValueError(
-                f"{name}: the cross-hand fluxes must be complex conjugates of each other "
-                "(XY = U + iV, YX = U - iV; RL = Q + iU, LR = Q - iU); "
-                f"got {rows[difference.argmax()]}."
-            )
-    if is_complex and not np.any(flux.imag):
-        return np.ascontiguousarray(flux.real)
-    return flux
-
-
-def _normalize_flux(flux, kind, n_time, n_frequency):
-    flux = as_correlation_flux(flux, f"{kind} flux")
-    if flux.ndim == 0:
-        flux = np.array([flux, 0.0, 0.0, flux])
-    if flux.ndim == 1:
-        flux = flux[None, None, :]
-    elif flux.ndim == 2:
-        flux = flux[None, :, :]
-    if flux.ndim != 3 or flux.shape[2] != 4:
-        raise ValueError(
-            f"{kind} flux must be a scalar, [4], [n_frequency|1, 4] or [n_time|1, n_frequency|1, 4]; "
-            f"got shape {np.shape(flux)}."
-        )
-    if n_time is not None and flux.shape[0] not in (1, n_time):
-        raise ValueError(
-            f"{kind} flux time axis must be 1 or n_time={n_time}; got {flux.shape[0]}."
-        )
-    if n_frequency is not None and flux.shape[1] not in (1, n_frequency):
-        raise ValueError(
-            f"{kind} flux frequency axis must be 1 or n_frequency={n_frequency}; got {flux.shape[1]}."
-        )
-    if not np.all(np.isfinite(flux)):
-        raise ValueError(f"{kind} flux must be finite.")
-    return flux
-
-
-def _check_direction(ra_dec, name):
-    """Raise ``ValueError`` unless ``[..., 2]`` directions are finite and their declinations possible."""
-    if not np.all(np.isfinite(ra_dec)):
-        raise ValueError(f"{name} must be finite; got {ra_dec}.")
-    declination = ra_dec[..., 1]
-    beyond = np.abs(declination) > np.pi / 2
-    if beyond.any():
-        raise ValueError(
-            f"{name}: the declination must be within -pi/2 .. pi/2 radians; "
-            f"got {declination[beyond][0]}."
-        )
-
-
-def _normalize_ra_dec(ra_dec, kind, n_time, direction_frame):
-    if hasattr(ra_dec, "transform_to"):  # astropy SkyCoord
-        import astropy.units as units
-
-        coord = ra_dec.transform_to(direction_frame)
-        ra_dec = np.stack(
-            [
-                np.atleast_1d(coord.ra.to_value(units.rad)),
-                np.atleast_1d(coord.dec.to_value(units.rad)),
-            ],
-            axis=-1,
-        )
-    ra_dec = np.asarray(ra_dec, dtype=np.float64)
-    if ra_dec.ndim == 1:
-        ra_dec = ra_dec[None, :]
-    if ra_dec.ndim != 2 or ra_dec.shape[1] != 2:
-        raise ValueError(
-            f"{kind} ra_dec must be [2] or [n_time|1, 2] radians; got shape {ra_dec.shape}."
-        )
-    if n_time is not None and ra_dec.shape[0] not in (1, n_time):
-        raise ValueError(
-            f"{kind} ra_dec time axis must be 1 or n_time={n_time}; got {ra_dec.shape[0]}."
-        )
-    _check_direction(ra_dec, f"{kind} ra_dec")
-    return ra_dec
-
-
 def normalize_sky_component(
     component, n_time=None, n_frequency=None, direction_frame="icrs"
 ):
@@ -390,8 +278,8 @@ def normalize_sky_component(
         raise ValueError(f"{kind_name} component is missing {missing}.")
 
     out = {"kind": kind_name, "name": component.get("name")}
-    out["flux"] = _normalize_flux(component["flux"], kind_name, n_time, n_frequency)
-    out["ra_dec"] = _normalize_ra_dec(
+    out["flux"] = normalize_flux(component["flux"], kind_name, n_time, n_frequency)
+    out["ra_dec"] = normalize_ra_dec(
         component["ra_dec"], kind_name, n_time, direction_frame
     )
     for parameter, default in kind.parameters.items():
@@ -497,7 +385,7 @@ def _component_tiles(components, l_axis, m_axis, phase_center_ra_dec, time_index
 
     l_axis, m_axis = (np.asarray(a, dtype=np.float64) for a in (l_axis, m_axis))
     phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64).reshape(2)
-    _check_direction(phase_center, "phase_center_ra_dec")
+    check_direction(phase_center, "phase_center_ra_dec")
     sides = pixel_sides(l_axis, "l_axis"), pixel_sides(m_axis, "m_axis")
     size = np.array([len(l_axis), len(m_axis)])
     first = np.array([l_axis[0], m_axis[0]])
@@ -661,7 +549,8 @@ def stokes_sky_model_images(
     ``Q = (XX - YY)/2``, ``U = (XY + YX)/2``, ``V = (XY - YX)/(2i)``; circular
     feeds ``I = (RR + LL)/2``, ``V = (RR - LL)/2``, ``Q = (RL + LR)/2``,
     ``U = (RL - LR)/(2i)``.  ``V`` for linear feeds and ``U`` for circular
-    feeds need complex cross hands (:func:`as_correlation_flux`).
+    feeds need complex cross hands
+    (:func:`~astroviper.processing_functions.visibility_prediction.component_flux.as_correlation_flux`).
 
     Parameters
     ----------

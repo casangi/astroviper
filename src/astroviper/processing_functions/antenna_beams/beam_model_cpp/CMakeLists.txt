@@ -11,7 +11,7 @@ endif()
 
 include(AstroviperPybind)
 
-# The visibility kernel of the simulator compiles src/beam_model.cpp too.
+# The visibility kernel compiles src/beam_model.cpp too.
 astroviper_add_pybind_module(
     NAME _beam_model_ext
     SOURCES src/beam_model.cpp python/bindings.cpp

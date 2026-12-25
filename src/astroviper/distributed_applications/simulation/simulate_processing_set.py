@@ -522,12 +522,14 @@ def simulate_processing_set(
         resolve_fields,
     )
     from astroviper.processing_functions.simulation.sky_components import (
-        as_correlation_flux,
         describe_sky_components,
         normalize_sky_components,
         sky_components_from_arrays,
         slice_axis,
         slice_sky_components,
+    )
+    from astroviper.processing_functions.visibility_prediction.component_flux import (
+        as_correlation_flux,
     )
     from astroviper.utils.data_partitioning import (
         calculate_data_chunking,

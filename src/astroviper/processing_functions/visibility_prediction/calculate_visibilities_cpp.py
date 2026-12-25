@@ -1,8 +1,8 @@
 """Python wrapper of the multithreaded C++ visibility kernel.
 
 The kernel evaluates the equation of
-:mod:`astroviper.processing_functions.simulation.calculate_visibilities` for point
-sources, as the NumPy implementation there does, with the GIL released.
+:mod:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities`,
+as the NumPy implementation there does, with the GIL released.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
 def cpp_kernel_available() -> bool:
     """True when the compiled ``_visibility_kernel_ext`` module can be imported."""
     try:
-        from astroviper.processing_functions.simulation import (
+        from astroviper.processing_functions.visibility_prediction import (
             visibility_kernel_cpp,  # noqa: F401
         )
     except ImportError:
@@ -51,12 +51,12 @@ def calculate_visibilities_cpp(
     """Visibilities of point sources from the C++ kernel.
 
     Same parameters as the NumPy implementation
-    (:func:`~astroviper.processing_functions.simulation.calculate_visibilities._calculate_visibilities_numpy`)
+    (:func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.calculate_visibilities_numpy`)
     and the same result to rounding: the kernel evaluates the phase as the direct
     Fourier transform does (``cos_sin_of_turns``), the NumPy implementation with
     ``np.exp``. A ``processing_function_threads`` below 1 runs one thread.
     """
-    from astroviper.processing_functions.simulation.visibility_kernel_cpp import (
+    from astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp import (
         calculate_visibilities as _kernel,
     )
 

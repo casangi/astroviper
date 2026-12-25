@@ -32,12 +32,12 @@ from astroviper.processing_functions.simulation.calculate_visibilities import (
     calculate_visibilities,
     source_frame_uvw,
 )
-from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
-    cpp_kernel_available,
-)
 from astroviper.processing_functions.simulation.gaussian_source import FWHM_TO_SIGMA
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
+)
+from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
+    cpp_kernel_available,
 )
 
 ARCSEC = np.pi / (180 * 3600)

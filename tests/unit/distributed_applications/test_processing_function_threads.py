@@ -64,7 +64,7 @@ NATIVE = {
         "fit_psf_beam",
     ),
     f"{PF}.antenna_beams.beam_model_cpp": ("sample_jones",),
-    f"{PF}.simulation.visibility_kernel_cpp": ("calculate_visibilities",),
+    f"{PF}.visibility_prediction.visibility_kernel_cpp": ("calculate_visibilities",),
 }
 NO_COUNT = {
     f"{PF}.imaging.model_update.deconvolvers.mtmfs": ("hessian",),
@@ -81,7 +81,7 @@ EXTENSIONS = {
     "_grid_imaging_weights_ext",
     f"{PF}.image_analysis.psf_gaussian_fit_cpp._psf_gaussian_fit_ext",
     f"{PF}.antenna_beams.beam_model_cpp._beam_model_ext",
-    f"{PF}.simulation.visibility_kernel_cpp._visibility_kernel_ext",
+    f"{PF}.visibility_prediction.visibility_kernel_cpp._visibility_kernel_ext",
 }
 # Callers that hand the FFT module one thread whatever the count.
 ONE_THREAD = {

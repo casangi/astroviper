@@ -11,11 +11,11 @@ from astroviper.processing_functions.simulation import (
     limb_darkened_disk_uv_response,
     simulate_processing_set,
 )
-from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
-    cpp_kernel_available,
-)
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
+)
+from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
+    cpp_kernel_available,
 )
 
 ARCSEC = np.pi / (180 * 3600)

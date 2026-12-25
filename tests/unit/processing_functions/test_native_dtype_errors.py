@@ -68,10 +68,10 @@ def _case(kind):
             residual=point[None], inverse_hessian=np.ones((1, 1))
         )
     if kind == "simulation":
-        from astroviper.processing_functions.simulation.visibility_kernel_cpp import (
+        from astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp import (
             calculate_visibilities,
         )
-        from tests.unit.processing_functions.simulation.test_calculate_visibilities import (
+        from tests.unit.processing_functions.visibility_prediction.test_calculate_visibilities_cpp import (
             _kernel_arguments,
         )
 

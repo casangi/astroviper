@@ -137,5 +137,5 @@ PYBIND11_MODULE(_visibility_kernel_ext, m) {
           py::arg("pointing_ra_dec"), py::arg("beam_model_map"), py::arg("beam_models"),
           py::arg("parallactic_angle"), py::arg("elevation"), py::arg("receptor_position_angle"), py::arg("corrected_angle"),
           py::arg("circular_receptors"), py::arg("mueller_selection"), py::arg("processing_function_threads") = 1,
-          "Accumulate simulated visibilities into `visibility` in place (complex128, C-contiguous).");
+          "Add the visibilities of point sources to `visibility` in place (complex128, C-contiguous).");
 }

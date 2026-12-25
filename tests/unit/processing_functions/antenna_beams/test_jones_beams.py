@@ -35,7 +35,7 @@ from astroviper.processing_functions.antenna_beams.symmetric_beams import (
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     directional_cosines,
 )
-from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
+from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
     cpp_kernel_available,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact

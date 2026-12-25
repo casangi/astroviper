@@ -11,7 +11,7 @@ namespace direct_fourier_transform {
  * Exact direct Fourier transforms between visibilities and an image.
  *
  * Convention (the phase is that of AstroVIPER's simulator,
- * processing_functions/simulation/visibility_kernel_cpp): a sample k of
+ * processing_functions/visibility_prediction/visibility_kernel_cpp): a sample k of
  * baseline coordinates (u_k, v_k, w_k) in wavelengths (uvw in metres times
  * frequency / c) and a pixel of direction cosines (l, m), with
  * n = sqrt(1 - l^2 - m^2), have the phase, in turns,
