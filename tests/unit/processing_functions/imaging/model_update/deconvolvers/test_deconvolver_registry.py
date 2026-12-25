@@ -44,12 +44,13 @@ CONSTANTS = {
 
 
 # (label, n_taylor_terms_range, records_iteration_history,
-# subtracts_double_size_psf, peak_residual_can_rise) of each deconvolver.
+# subtracts_double_size_psf, peak_residual_can_rise,
+# changes_one_pixel_per_iteration) of each deconvolver.
 CAPABILITIES = {
-    "hogbom": ("Högbom", (1, 1), True, True, False),
-    "hogbom_many_threads": ("Högbom (many threads)", (1, 1), True, True, False),
-    "asp": ("Asp", (1, 1), True, False, True),
-    "mtmfs": ("MT-MFS", (2, 4), True, False, False),
+    "hogbom": ("Högbom", (1, 1), True, True, False, True),
+    "hogbom_many_threads": ("Högbom (many threads)", (1, 1), True, True, False, True),
+    "asp": ("Asp", (1, 1), True, False, True, False),
+    "mtmfs": ("MT-MFS", (2, 4), True, False, False, False),
 }
 
 
@@ -62,6 +63,7 @@ def test_every_registered_deconvolver_declares_its_capabilities(name):
         deconvolver.records_iteration_history,
         deconvolver.subtracts_double_size_psf,
         deconvolver.peak_residual_can_rise,
+        deconvolver.changes_one_pixel_per_iteration,
     ) == CAPABILITIES[name]
 
 

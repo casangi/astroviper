@@ -38,12 +38,17 @@ def test_the_radius_and_the_width_of_the_beam():
     # Without the baselines of the last antenna, which is a smaller dish.
     ms_xdt.dataset = ms_xdt.dataset.isel(baseline_id=[0, 1, 3])
     beam_models = [AIRY, {**AIRY, "dish_diameter": 12.0}]
-    arguments = {"ms_0": ms_xdt}, beam_models, None, 2e9
-    resolution = speed_of_light / 2e9 / 25.0
-    radius = round_beam_radius(*arguments)
-    assert radius == pytest.approx(1.21967 * resolution, rel=5e-3)
-    half_of_the_width = default_psf_region_size(*arguments)
-    assert half_of_the_width == pytest.approx(0.50406 * resolution, rel=1e-3)
+    arguments = {"ms_0": ms_xdt}, beam_models, None
+    frequency = np.array([2e9, 8e9, 3e9])
+    resolution = speed_of_light / frequency / 25.0
+    radius = round_beam_radius(*arguments, frequency)
+    np.testing.assert_allclose(radius, 1.21967 * resolution, rtol=5e-3)
+    # That of a channel does not depend on the others, to the last bit.
+    for channel in range(3):
+        alone = round_beam_radius(*arguments, frequency[channel])
+        assert alone == radius[channel]
+    half_of_the_width = default_psf_region_size(*arguments, 2e9)
+    assert half_of_the_width == pytest.approx(0.50406 * resolution[0], rel=1e-3)
 
 
 def gaussian_beam(
@@ -56,9 +61,9 @@ def gaussian_beam(
     antenna_weight,
 ):
     """A power beam in place of that of the antennas."""
-    np.testing.assert_array_equal(frequency, FREQUENCY)
+    width = BEAM_WIDTH[[FREQUENCY.index(of_channel) for of_channel in frequency]]
     radius = np.linspace(0.0, 6.0 * BEAM_WIDTH[0], 8001)
-    return radius, np.exp(-0.5 * (radius / BEAM_WIDTH[:, None]) ** 2)
+    return radius, np.exp(-0.5 * (radius / width[:, None]) ** 2)
 
 
 def psf_of_the_weights(ms_xdt, img_xds):

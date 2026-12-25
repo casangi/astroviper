@@ -23,10 +23,8 @@ FREQUENCY, DATA_FREQUENCY = (2.9e9, 3.3e9), (2.85e9, 2.95e9, 3.3e9)
 IMAGE_SIZE = [48, 56]
 REGION_SIZE = 10.0 * field.ARCMIN  # 2 x 2 regions of 24 x 28 pixels
 # One integration for each of the four phase centres.
-PHASE_CENTER = [
-    field.source_ra_dec(CENTER, pixel, IMAGE_SIZE)
-    for pixel in ((14, 18), (34, 18), (14, 38), (34, 38))
-]
+PIXELS = np.array([(14, 18), (34, 18), (14, 38), (34, 38)])
+PHASE_CENTER = [field.source_ra_dec(CENTER, pixel, IMAGE_SIZE) for pixel in PIXELS]
 OPTIONS = {
     "processing_set_data_group_name": "base",
     "single_precision_image": False,
@@ -114,6 +112,13 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
         img_xds.MAX_SIDELOBE_ALL_REGIONS,
         np.repeat(side_lobe.max("region").values[..., None], 4, axis=-1),
     )
+
+    # An application counts their size before the run. The beam is wider in the first channel.
+    beam = products["gcf_xds"].ROUND_BEAM.isel(frequency=0)
+    pointing_lm = (PIXELS - np.array(IMAGE_SIZE) // 2) * [-field.CELL, field.CELL]
+    arguments = REGION_SIZE, beam.radius.values, beam.values, pointing_lm
+    size = region_psfs.region_psf_bytes(img_xds, *arguments)
+    assert len(img_xds.frequency) * size == psf_xds.POINT_SPREAD_FUNCTION.nbytes
 
     # The fit sees a square there, which gives other lobes than the whole window.
     names = {"region": "polarization", "l_window": "l", "m_window": "m"}

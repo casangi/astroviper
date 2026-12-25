@@ -13,6 +13,7 @@ class DeconvolverHogbom(DeconvolverPixels):
     label = "Högbom"
     records_iteration_history = True
     subtracts_double_size_psf = True
+    changes_one_pixel_per_iteration = True
 
     @staticmethod
     def deconvolve(

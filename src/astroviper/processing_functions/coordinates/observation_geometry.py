@@ -17,7 +17,6 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
     calculate_zenith_directions,
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    direction_offset,
     directional_cosines,
 )
 from astroviper.processing_functions.coordinates.direction_frame_conversion import (
@@ -259,6 +258,35 @@ def phase_center_frame(ms_xdt: xr.DataTree, ms_data_group_in_name: str) -> str:
     return _read_angles(field_xdt[name], "sky_dir_label", name)[1]
 
 
+def phase_centers(
+    ms_xdt: xr.DataTree, ms_data_group_in_name: str, direction_frame: str
+) -> np.ndarray:
+    """The phase centre of each time of an MSv4, without its other data.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        As for :func:`phase_center_frame`.
+    ms_data_group_in_name : str
+        Data group whose ``field_and_source`` names the dataset of the phase centres.
+    direction_frame : {"icrs", "fk5"}
+        Frame of the answer.
+
+    Returns
+    -------
+    np.ndarray, [n_time, 2], rad
+        Right ascension and declination.
+
+    Raises
+    ------
+    KeyError, ValueError
+        As for :func:`phase_center_frame`, and for a phase centre that depends on the time
+        or is not finite.
+    """
+    field_xdt = ms_xdt[_field_dataset_name(ms_xdt, ms_data_group_in_name)]
+    return _phase_centers(ms_xdt.field_name, field_xdt, direction_frame)
+
+
 def add_observation_geometry(
     ps_xdt: xr.DataTree | dict[str, xr.DataTree],
     ms_data_group_in_name: str,
@@ -310,7 +338,8 @@ def add_observation_geometry(
     - ``ZENITH_DIRECTION[time, antenna_name, cartesian_pos_label]``,
     - ``ANTENNA_RECEPTOR_ANGLE[antenna_name]``, rad,
 
-    and ``BEAM_MODEL_MAP[antenna_name]``. Its attributes are the settings:
+    and ``BEAM_MODEL_MAP[antenna_name]``. In a mosaic :func:`drop_times_outside_image`
+    adds ``REACHES_IMAGE[time, image_frequency]``. The attributes are the settings:
     ``frame``, ``field_and_source`` (the dataset of the phase centres), ``pointing``
     and ``parallactic_angle_site``, for ``None`` the one of the telescope.
     """
@@ -351,9 +380,7 @@ def add_observation_geometry(
 
 def drop_times_outside_image(
     ps_xdt: xr.DataTree | dict[str, xr.DataTree],
-    image_center_ra_dec: np.ndarray,
-    image_half_width: np.ndarray,
-    radius: float,
+    reaches_image: Mapping[str, xr.DataArray],
 ) -> int:
     """Leave out the integrations of a mosaic whose beams do not reach the image.
 
@@ -361,50 +388,34 @@ def drop_times_outside_image(
     ----------
     ps_xdt : xr.DataTree or dict of xr.DataTree
         Measurement Sets v4 by name, with the ``observation_geometry_xds`` of
-        :func:`add_observation_geometry`. Changed in place: a time in which no antenna
-        points at a place within ``radius`` of the image is taken out, of the
-        sub-datasets, too. A Measurement Set without a time that is left goes out.
-    image_center_ra_dec : np.ndarray, [2], rad
-        Right ascension and declination of the centre of the image, in the frame of
-        ``observation_geometry_xds``. It is the tangent point of the image, too: ``l``
-        and ``m`` are direction cosines at it.
-    image_half_width : np.ndarray, [2], rad
-        Half of the width of the image along ``l`` and along ``m``.
-    radius : float, rad
-        Radius of the beam at the lowest frequency of the data that are imaged.
+        :func:`add_observation_geometry`. Changed in place: a time in which no beam reaches
+        the image in any of the channels is taken out, of the sub-datasets, too. A
+        Measurement Set without a time that is left goes out.
+    reaches_image : dict of xr.DataArray, [time, image_frequency] bool
+        For each Measurement Set whether a beam reaches the image, from
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`.
+        It is kept in ``observation_geometry_xds`` as the variable ``REACHES_IMAGE``. So the
+        integrations of a channel stay the same when the data that are left are a part of
+        the observation.
 
     Returns
     -------
     int
         Number of the times that were taken out, over all Measurement Sets.
-
-    Raises
-    ------
-    KeyError
-        If a Measurement Set has no ``observation_geometry_xds``. Then nothing is changed.
     """
-    kept = {}
-    for ms_name, ms_xdt in ps_xdt.items():
-        if "observation_geometry_xds" not in ms_xdt.children:
-            raise KeyError(
-                f"The Measurement Set {ms_name!r} has no observation_geometry_xds."
-            )
-        offset = direction_offset(
-            image_center_ra_dec,
-            ms_xdt["observation_geometry_xds"].POINTING_RA_DEC.values,
-        )
-        beyond = np.maximum(np.abs(offset[..., :2]) - image_half_width, 0.0)
-        # The other half of the sky has the same (l, m), with n below 0.
-        reaches = (np.hypot(*np.moveaxis(beyond, -1, 0)) <= radius) & (
-            offset[..., 2] > -1.0
-        )
-        kept[ms_name] = reaches.any(axis=1)
-    for ms_name, is_kept in kept.items():
-        if not is_kept.any():
+    n_dropped = 0
+    for ms_name, reaches in reaches_image.items():
+        times = np.flatnonzero(reaches.any("image_frequency"))
+        n_dropped += reaches.sizes["time"] - times.size
+        if not times.size:
             del ps_xdt[ms_name]
-        elif not is_kept.all():
-            ps_xdt[ms_name] = ps_xdt[ms_name].isel(time=np.flatnonzero(is_kept))
-    return int(sum(np.count_nonzero(~is_kept) for is_kept in kept.values()))
+            continue
+        geometry_xdt = ps_xdt[ms_name]["observation_geometry_xds"]
+        if "REACHES_IMAGE" not in geometry_xdt:
+            geometry_xdt["REACHES_IMAGE"] = reaches
+        if times.size < reaches.sizes["time"]:
+            ps_xdt[ms_name] = ps_xdt[ms_name].isel(time=times)
+    return n_dropped
 
 
 def _make_geometry_xds(

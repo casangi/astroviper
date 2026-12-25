@@ -216,6 +216,5 @@ def test_the_mapping_parallelism_counts_exact_psf_subtraction_and_the_gridder(
             "exact_psf_subtraction": exact_psf_subtraction,
             "fft_padding": 1.2,
             "gridder": "w_projection",
-            "visibility_bytes": 0,
         }
     ]

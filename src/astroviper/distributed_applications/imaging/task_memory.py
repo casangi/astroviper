@@ -1,0 +1,397 @@
+"""Memory that a node task of the cube applications needs beside its images.
+
+The applications choose the number of their tasks with it
+(:func:`~astroviper.distributed_applications.imaging.image_cube_single_field.calculate_mapping_parallelism_for_cube_imaging`).
+The bytes of the deconvolvers and of the visibilities are measured peaks of the resident
+memory, rounded up. Those of the gridder and of the degridder follow from the sizes of their
+arrays.
+"""
+
+import numpy as np
+
+_GIB = 1024**3
+# Asp, for each pixel of a plane that it cleans: 389 bytes with images in single and 411 in
+# double precision, the reference and the fast kernel. Beside the card 225 bytes, and the
+# start of the card takes 0.4 GiB once.
+_ASP_BYTES = 420
+_ASP_BYTES_BESIDE_CARD = 230
+_CARD_START_BYTES = int(0.4 * _GIB)
+# The visibilities of a task with beam models over their size in the store: the arrays of all
+# its channels and the chunks that they are read from, and the work copies of the one channel
+# that it images at a time. Measured with one to eight channels, for one field and a mosaic,
+# two and four correlations, single and double precision.
+_LOADED_DATA = 2.3
+_WORK_COPIES = 2.2
+# What does not grow with the images or the data, and the work arrays for the products of
+# Jones matrices in the weight matrix.
+_WIDE_FIELD_BYTES = int(0.1 * _GIB)
+_JONES_WORK_BYTES = int(0.1 * _GIB)
+# The gridder and the degridder over the sizes of their uv planes and tables.
+_ALL_OF_GRIDDER = 1.2
+
+
+def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
+    """What a node task of a cube application needs beside its images.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Lazy Measurement Sets ``{name: node}`` of the run.
+    img_xds : xarray.Dataset
+        Image of the whole run.
+    config : mapping
+        The parameters of the application, with ``clean_mask`` as an array and
+        ``cycle_control_params`` with the defaults of
+        :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`,
+        and ``correlation_coords``, the correlations that a task loads.
+    mode : ImagingMode
+        One field or a mosaic.
+    asp_on_card : bool, optional
+        Whether Asp runs on the graphics card. Default ``False``.
+
+    Returns
+    -------
+    dict
+        The arguments ``bytes_beside_images``, ``deconvolver_bytes`` and
+        ``degridder_bytes`` of
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.calculate_mapping_parallelism_for_cube_imaging`.
+    """
+    beside_images, of_degridder, of_deconvolver = None, 0, 0
+    # What the deconvolver cleans at a time, in pixels and planes.
+    window = img_xds.sizes["l"] * img_xds.sizes["m"], img_xds.sizes["polarization"]
+    if config["beam_models"] is not None:
+        beside_images, of_degridder, window_of_region = wide_field_bytes(
+            ps_xdt, img_xds, config, mode
+        )
+        if window_of_region is not None:
+            window = window_of_region, 1
+    if _has_model_updates(config["cycle_control_params"]):
+        of_deconvolver = deconvolver_bytes(
+            *window,
+            config["deconvolver"],
+            config["processing_function_threads"],
+            asp_on_card,
+        )
+        if config["beam_models"] is not None:
+            of_models = _kept_models_bytes(img_xds, config)
+            of_deconvolver += of_models
+            of_degridder += of_models
+    return {
+        "bytes_beside_images": beside_images,
+        "deconvolver_bytes": of_deconvolver,
+        "degridder_bytes": of_degridder,
+    }
+
+
+def _has_model_updates(cycle_control_params):
+    return bool(cycle_control_params["max_iter"] and cycle_control_params["max_cycles"])
+
+
+def _n_pixels_of_model(img_xds, clean_mask):
+    """The largest number of the pixels of the sky model in a plane."""
+    if clean_mask is not None:
+        return np.count_nonzero(clean_mask)
+    return img_xds.sizes["l"] * img_xds.sizes["m"]
+
+
+def _kept_models_bytes(img_xds, config):
+    """Largest size of the two sky models that the imaging cycles with beam models keep: the
+    best one, and the one before the last model update. Of each pixel that is not zero they
+    have the position, 8 bytes, and the value."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    n_pixels = _n_pixels_of_model(img_xds, config["clean_mask"])
+    if DECONVOLVERS[config["deconvolver"]].changes_one_pixel_per_iteration:
+        n_pixels = min(n_pixels, config["cycle_control_params"]["max_iter"])
+    of_pixel = 8 + (4 if config["single_precision_image"] else 8)
+    return 2 * img_xds.sizes["polarization"] * int(n_pixels) * of_pixel
+
+
+def deconvolver_bytes(
+    n_pixels, n_planes, deconvolver, processing_function_threads, on_card=False
+):
+    """Largest memory of a model update beside the images of its channel.
+
+    Asp cleans as many planes at a time as it has threads, and each of them has work arrays
+    of the size of the box around its mask. This is their memory for a mask over the whole
+    image. Hogbom works in the images.
+
+    Parameters
+    ----------
+    n_pixels : int
+        Pixels of a plane. For the regions of a mosaic those of their largest window.
+    n_planes : int
+        Planes of an image channel, one for each polarization. The regions of a mosaic are
+        cleaned one after the other: 1.
+    deconvolver : str
+        Name of the deconvolver.
+    processing_function_threads : int
+        Threads of the task.
+    on_card : bool, optional
+        Whether Asp runs on the graphics card, which holds a part of its work arrays. This
+        is the memory beside the card. Default ``False``.
+
+    Returns
+    -------
+    int
+        Bytes.
+    """
+    if deconvolver != "asp":
+        return 0
+    n_at_a_time = min(n_planes, max(1, processing_function_threads))
+    if on_card:
+        return _CARD_START_BYTES + n_at_a_time * n_pixels * _ASP_BYTES_BESIDE_CARD
+    return n_at_a_time * n_pixels * _ASP_BYTES
+
+
+def wide_field_bytes(ps_xdt, img_xds, config, mode):
+    """Memory of a task with beam models beside its images and its deconvolver.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Lazy Measurement Sets ``{name: node}`` of the run. Their sizes, types, frequencies
+        and phase centres are read.
+    img_xds : xarray.Dataset
+        Image of the whole run, with a reference direction.
+    config : mapping
+        Of the parameters of :func:`memory_beside_images`: ``beam_models``, also paths,
+        ``beam_params``, ``gridder``, ``gridding_kernel_params``,
+        ``visibility_prediction_params``, ``deconvolver``, ``cycle_control_params``,
+        ``clean_mask``, ``processing_set_data_group_name``, ``correlation_coords``,
+        ``instrument_polarization_basis``, ``single_precision_image`` and
+        ``processing_function_threads``.
+    mode : ImagingMode
+
+    Returns
+    -------
+    beside_images : dict
+        ``{name: (for_each_channel, once)}`` with the bytes for each image channel of a task
+        and for the task: ``"visibilities"``, those of the image channel with the most of
+        them; ``"uv planes"`` and ``"tables of the beams"`` of a gridder with the beams of
+        the antennas; ``"PSFs of the regions"`` of a mosaic; ``"residual before a model
+        update"``, a copy of the residual image; and ``"libraries"``, which do not grow. A
+        task images one channel at a time.
+    degridder : int
+        What the degridder of the sky model needs more. It is 0 if the sky model cannot get
+        enough pixels for it.
+    window : int or None
+        Pixels of the largest window in which the deconvolver cleans a region of a mosaic,
+        ``None`` without regions.
+    """
+    planes, tables, degridder, region_psfs, window = _beam_bytes(
+        ps_xdt, img_xds, config, mode
+    )
+    residual = 0
+    if _has_model_updates(config["cycle_control_params"]):
+        n_pixels = np.prod([img_xds.sizes[axis] for axis in ("polarization", "l", "m")])
+        residual = int(n_pixels) * (4 if config["single_precision_image"] else 8)
+    beside_images = {
+        "visibilities": _visibility_bytes(
+            ps_xdt,
+            img_xds,
+            config["processing_set_data_group_name"],
+            len(config["correlation_coords"]),
+        ),
+        "uv planes": (0, planes),
+        "tables of the beams": (0, tables),
+        "PSFs of the regions": (0, region_psfs),
+        "residual before a model update": (0, residual),
+        "libraries": (0, _WIDE_FIELD_BYTES),
+    }
+    return beside_images, degridder, window
+
+
+def _visibility_bytes(ps_xdt, img_xds, group_name, n_correlations):
+    """Bytes of the visibilities for each image channel of a task, and once."""
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    # The chunks of the store have all its correlations.
+    n_frequency = img_xds.sizes["frequency"]
+    stored, used = np.zeros(n_frequency), np.zeros(n_frequency)
+    for ms_xdt in ps_xdt.values():
+        data_group = ms_xdt.attrs["data_groups"][group_name]
+        n_baseline = ms_xdt.sizes["time"] * ms_xdt.sizes["baseline_id"]
+        of_sample = sum(
+            ms_xdt[data_group[role]].dtype.itemsize
+            for role in ("correlated_data", "weight", "flag")
+        )
+        channel = map_to_nearest_coordinate(
+            ms_xdt.frequency.values, img_xds.frequency.values
+        )
+        n_channel = np.bincount(channel[channel >= 0], minlength=n_frequency)
+        of_uvw = 3 * ms_xdt[data_group["uvw"]].dtype.itemsize * (n_channel > 0)
+        samples = n_channel * of_sample
+        stored += n_baseline * (samples * ms_xdt.sizes["polarization"] + of_uvw)
+        used += n_baseline * (samples * n_correlations + of_uvw)
+    return int(_LOADED_DATA * stored.max()), int(_WORK_COPIES * used.max())
+
+
+def _beam_bytes(ps_xdt, img_xds, config, mode):
+    """What depends on the beams of the antennas: bytes of the uv planes and of the tables of
+    the gridder, 0 for one without these beams, what the degridder of the sky model needs
+    more, bytes of the PSFs of the regions, and the pixels of the largest window for them."""
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        pack_beam_models,
+        packed_model_at_channels,
+    )
+    from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        resolve_imaging_beam_params,
+        resolve_visibility_prediction_params,
+    )
+    from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
+        aw_projection_bytes,
+    )
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
+        degridder_bytes,
+    )
+    from astroviper.processing_functions.imaging.utils.fft_sizing import (
+        beam_reaches_image,
+    )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
+
+    beam_params = resolve_imaging_beam_params(config["beam_params"])
+    # The beams are widest at the lowest frequency.
+    frequency = np.array(
+        [img_xds.frequency.values.min(), img_xds.frequency.values.max()]
+    )
+    of_both = pack_beam_models(
+        load_beam_models(config["beam_models"]),
+        frequency,
+        beam_params["frequency_interpolation"],
+        beam_params["beyond_valid_radius"],
+    )
+    models = [packed_model_at_channels(model, [0]) for model in of_both]
+    all_models = np.arange(len(models))
+    threads = config["processing_function_threads"]
+    pointing_lm = _phase_center_lm(
+        ps_xdt, img_xds, config["processing_set_data_group_name"]
+    )
+    n_pixels = _n_pixels_of_model(img_xds, config["clean_mask"])
+    planes = tables = of_degridder = region_psfs = 0
+    window = None
+    try:
+        if GRIDDERS[config["gridder"]].applies_beam:
+            # The elevation changes the radius of a beam by little.
+            radius, power_beam = make_round_beam(
+                of_both, all_models, frequency, np.pi / 4, threads
+            )
+            # A task leaves out the other pointings of a mosaic.
+            pointing_lm = pointing_lm[
+                beam_reaches_image(img_xds, pointing_lm, radius[-1])
+            ]
+            elements = (config["gridding_kernel_params"] or {}).get("mueller_selection")
+            planes, tables = aw_projection_bytes(
+                img_xds,
+                pointing_lm,
+                models,
+                img_xds.sizes["polarization"],
+                np.complex64 if config["single_precision_image"] else np.complex128,
+                0 if elements is None else len(elements),
+                processing_function_threads=threads,
+            )
+            if mode.field_layout == "mosaic":
+                region_psfs, window = _region_bytes(
+                    img_xds, config, radius, power_beam, pointing_lm
+                )
+        prediction = resolve_visibility_prediction_params(
+            config["visibility_prediction_params"],
+            {
+                "": {
+                    "mueller_selection": beam_params["mueller_selection"],
+                    "circular_receptors": config["instrument_polarization_basis"]
+                    == "circular",
+                    "beam_model_map": all_models,
+                    "beam_models": models,
+                }
+            },
+        )
+        if (
+            prediction["predict"] == "gridded"
+            and n_pixels > prediction["n_dft_pixels"]
+            and _has_model_updates(config["cycle_control_params"])
+        ):
+            # Each channel of the data in a channel of the image can need its own table.
+            of_data = np.unique(
+                np.concatenate([ms_xdt.frequency.values for ms_xdt in ps_xdt.values()])
+            )
+            channel = map_to_nearest_coordinate(of_data, img_xds.frequency.values)
+            of_degridder = degridder_bytes(
+                img_xds,
+                pointing_lm,
+                models,
+                prediction["convolution_function_tolerance"],
+                np.bincount(channel[channel >= 0], minlength=1).max(),
+                threads,
+            )
+    except ValueError:
+        # There can be no tables, or no pointing reaches the image. The checks of the data
+        # know the beam models that the antennas have: they refuse the run, or the exact
+        # sum predicts the sky model.
+        pass
+    return (
+        int(_ALL_OF_GRIDDER * planes),
+        int(_ALL_OF_GRIDDER * tables) + (_JONES_WORK_BYTES if tables else 0),
+        # The gridder has no uv planes while the degridder works.
+        int(_ALL_OF_GRIDDER * max(0, of_degridder - planes)),
+        region_psfs,
+        window,
+    )
+
+
+def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
+    """Bytes of the PSFs of the regions of a mosaic at its lowest frequency, and the pixels of
+    the largest window in which the deconvolver cleans a region; ``(0, None)`` without
+    regions. ``power_beam`` is the round beam of the gridder at the lowest and at the highest
+    frequency."""
+    from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
+        region_psf_bytes,
+        region_squares,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+        region_size_of_beam,
+    )
+    from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+        largest_window,
+    )
+
+    controls = config["cycle_control_params"]
+    size = controls.get("psf_region_size", region_size_of_beam(radius, power_beam[-1]))
+    if size is None or not _has_model_updates(controls):
+        return 0, None
+    window = largest_window(
+        config["deconvolver"],
+        region_squares(img_xds, size),
+        (img_xds.sizes["l"], img_xds.sizes["m"]),
+    )
+    return region_psf_bytes(img_xds, size, radius, power_beam[0], pointing_lm), window
+
+
+def _phase_center_lm(ps_xdt, img_xds, group_name):
+    """Direction cosines ``[n, 2]`` of the phase centres about the centre of the image."""
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        direction_offset,
+    )
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        phase_centers,
+    )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
+
+    direction, frame = image_reference_direction(img_xds)
+    ra_dec = [
+        np.unique(phase_centers(ms_xdt, group_name, frame), axis=0)
+        for ms_xdt in ps_xdt.values()
+    ]
+    offset = direction_offset(direction, np.unique(np.concatenate(ra_dec), axis=0))
+    # The other half of the sky has the same (l, m), with n below 0.
+    return offset[offset[:, 2] > -1.0, :2]

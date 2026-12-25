@@ -34,6 +34,12 @@ def test_a_full_set_of_values_is_accepted():
     )
 
 
+def test_only_the_negative_threshold_may_be_none():
+    check_auto_mask_params({"negative_threshold": None})
+    with pytest.raises(TypeError, match="noise_threshold"):
+        check_auto_mask_params({"noise_threshold": None})
+
+
 def test_nothing_is_inserted():
     params = {"noise_threshold": 4.25}
     given = copy.deepcopy(params)

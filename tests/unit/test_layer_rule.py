@@ -44,9 +44,25 @@ DIRECT_STAGE_IMPORTS = {
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",
     ): "the continuum's global imaging weights, formed by the application over all tasks",
     (
-        "distributed_applications/imaging/image_cube_single_field.py",
+        "distributed_applications/imaging/task_memory.py",
         "astroviper.processing_functions.imaging.residual_update.degrid_sky_model",
     ): "the size of the degridder's tables, for the memory estimate of a task",
+    (
+        "distributed_applications/imaging/task_memory.py",
+        "astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions",
+    ): "the size of the PSFs of the regions, for the memory estimate of a task",
+    (
+        "distributed_applications/imaging/task_memory.py",
+        "astroviper.processing_functions.imaging.imaging_setup.mosaic_beam",
+    ): "the default size of the regions, for the memory estimate of a task",
+    (
+        "distributed_applications/imaging/task_memory.py",
+        "astroviper.processing_functions.imaging.model_update.model_update_by_regions",
+    ): "the size of the deconvolver's window, for the memory estimate of a task",
+    (
+        "distributed_applications/imaging/task_memory.py",
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry",
+    ): "the constants that the deconvolver classes declare, for the memory estimate of a task",
     (
         "node_tasks/imaging/image_continuum_single_field.py",
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",

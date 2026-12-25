@@ -42,6 +42,9 @@ class Deconvolver(metaclass=Interface):
     peak_residual_can_rise : bool
         Whether a healthy model update can raise the peak residual, so that a
         higher peak after a residual update is no sign of divergence.
+    changes_one_pixel_per_iteration : bool
+        Whether an iteration changes one pixel of the model, so that a model has
+        at most as many pixels that are not zero as it had iterations.
 
     Notes
     -----
@@ -62,6 +65,7 @@ class Deconvolver(metaclass=Interface):
     records_iteration_history = False
     subtracts_double_size_psf = False
     peak_residual_can_rise = False
+    changes_one_pixel_per_iteration = False
 
     @staticmethod
     @abstractmethod

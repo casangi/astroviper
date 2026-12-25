@@ -13,6 +13,9 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
     drop_times_outside_image,
 )
+from astroviper.processing_functions.imaging.config_check.mosaic import (
+    find_times_that_reach_image,
+)
 from astroviper.processing_functions.imaging.image_cube_mosaic import image_cube_mosaic
 from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
@@ -24,7 +27,6 @@ from astroviper.processing_functions.imaging.imaging_setup import (
 from astroviper.processing_functions.imaging.imaging_setup import wide_field_products
 from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
     mean_round_beam,
-    round_beam_radius,
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_data_group,
@@ -235,11 +237,11 @@ def test_the_functions_that_prepare_the_data():
         ps_xdt[f"field_{i}"] = part
     image_center = field.source_ra_dec(center, (88, 82), mosaic.IMAGE_SIZE)
 
+    img_xds = field.empty_image(
+        ms_xdt.polarization.values, image_center, image_size=image_size
+    )
     n_dropped = drop_times_outside_image(
-        ps_xdt,
-        image_center,
-        0.5 * field.CELL * np.array(image_size),
-        round_beam_radius(ps_xdt, beam_models, None, field.FREQUENCY),
+        ps_xdt, find_times_that_reach_image(ps_xdt, img_xds, beam_models, None)
     )
     assert n_dropped == 3 and "field_0" not in ps_xdt
     source = {
@@ -247,7 +249,6 @@ def test_the_functions_that_prepare_the_data():
         "ra_dec": field.source_ra_dec(center, pixel, mosaic.IMAGE_SIZE),
         "flux": field.TO_CORRELATIONS["circular"] @ flux,
     }
-    img_xds = field.empty_image(ms_xdt.polarization.values, image_center)
     # This group has the same visibilities, and other baselines beside those of the data.
     add_tangent_plane_data_group(ps_xdt, img_xds, "base", "tangent_plane")
     subtract_sky_components(
@@ -456,19 +457,32 @@ def test_a_pointing_that_only_the_lower_channel_sees(monkeypatch):
     found = []
     for flags in (False, True):
         ms_xdt.FLAG[1:3] = flags
-        _, img_xds, normalization_xds, residual_image = _setup(
+        ps_xdt, img_xds, normalization_xds, residual_image = _setup(
             "cube_mosaic",
             [ms_xdt],
             frequency=frequency,
             image_size=mosaic.IMAGE_SIZE,
         )
-        primary_beam = img_xds.PRIMARY_BEAM.values[0]
-        found.append([residual_image(), primary_beam, normalization_xds.SENSITIVITY])
-    with_it, without_it = found
-    for name, a, b in zip(("residual", "P", "noise"), with_it, without_it, strict=True):
-        np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-12, err_msg=name)
-    for a, b in zip(with_it[:2], without_it[:2], strict=True):
-        assert np.abs(a[0] - b[0]).max() > 1e-3
+        weight_imaging = ps_xdt["ms_0"].WEIGHT_IMAGING.values
+        found.append(
+            {
+                "residual": residual_image(),
+                "primary beam": img_xds.PRIMARY_BEAM.values[0],
+                "PSF": img_xds.POINT_SPREAD_FUNCTION.values[0],
+                "clean beam": img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0],
+                "noise": normalization_xds.SENSITIVITY.values,
+                "weights": np.nansum(weight_imaging, axis=1).swapaxes(0, 1),
+            }
+        )
+    for name, with_it in found[0].items():
+        without_it = found[1][name]
+        largest = np.abs(with_it).max(axis=tuple(range(1, with_it.ndim)))
+        np.testing.assert_allclose(
+            with_it[1], without_it[1], rtol=0, atol=1e-12 * largest[1], err_msg=name
+        )
+        # The noise is that of the best place, in the middle of the first pointing.
+        if name != "noise":
+            assert np.abs(with_it[0] - without_it[0]).max() > 1e-3 * largest[0], name
 
 
 def test_the_parameters_are_those_of_one_field_and_are_checked_first():

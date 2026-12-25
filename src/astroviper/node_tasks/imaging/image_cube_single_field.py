@@ -528,13 +528,15 @@ def _prepare_wide_field(
     processing_set_data_group_name,
     processing_function_threads,
     *,
+    is_mosaic,
     kernels: str | dict | None = None,
 ):
     """Open the beam models of the task, give its data the geometry of the observation and
-    take the known sources out of them. ``ps_xdt`` is changed in place. ``kernels`` is that
-    of :func:`image_cube_single_field`.
+    take the known sources out of them. In a mosaic leave out the integrations whose beams
+    do not reach the image. ``ps_xdt`` is changed in place. ``kernels`` is that of
+    :func:`image_cube_single_field`.
 
-    Returns the opened beam models and the ``T_*`` times of the two last steps."""
+    Returns the opened beam models and the ``T_*`` times of the steps."""
     import time
 
     from astroviper.processing_functions.coordinates.observation_geometry import (
@@ -560,6 +562,11 @@ def _prepare_wide_field(
         pointing,
         parallactic_angle_site,
     )
+    if is_mosaic:
+        # The data that no channel of the task uses go out of the memory.
+        _drop_times_outside_image(
+            ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+        )
     timing = {"T_observation_geometry": time.time() - start}
     if sky_components is not None:
         start = time.time()
@@ -575,6 +582,29 @@ def _prepare_wide_field(
         )
         timing["T_subtract_sky_components"] = time.time() - start
     return beam_models, timing
+
+
+def _drop_times_outside_image(
+    ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+):
+    """Leave the integrations of a mosaic whose beams reach the image in none of its
+    channels out of ``ps_xdt``, in place, and free the memory of their data."""
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        drop_times_outside_image,
+    )
+    from astroviper.processing_functions.imaging.config_check.mosaic import (
+        find_times_that_reach_image,
+    )
+    from astroviper.utils.data_tree import release_data_tree
+
+    before = dict(ps_xdt.items())
+    reaches_image = find_times_that_reach_image(
+        ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+    )
+    drop_times_outside_image(ps_xdt, reaches_image)
+    for ms_name, ms_xdt in before.items():
+        if ms_name not in ps_xdt or ps_xdt[ms_name] is not ms_xdt:
+            release_data_tree(ms_xdt)
 
 
 def _concat_image_statistics(statistics_chunks):
@@ -636,7 +666,8 @@ UV_GRID_COLUMNS = {
 def _uv_grid(image_params, gridding_kernel_params, gridder, totals):
     """The uv grid of the task's gridding and its counts of the samples beyond
     it (see :func:`_add_uv_grid_coverage`); None for a gridder without a
-    gridding kernel, which has no grid."""
+    gridding kernel, which has no grid. For a gridder with a beam it is the grid of
+    its point spread function: its own one ends at nearly the same place."""
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
@@ -1131,8 +1162,8 @@ def image_cube_single_field(
           image-sized PSF either way. Costs a second PSF per channel (four
           times the pixels, kept through the channel's cycles) and a
           subtraction over the whole image at every iteration. Hogbom
-          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
-          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum
+          imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA
           equivalent.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
@@ -1432,13 +1463,19 @@ def image_cube_single_field(
           the PSF of the image, also with regions (``psf_region_size``).
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
-          relative to the median of the noise sample.
+          relative to the median of the noise sample. A large image has more
+          peaks of the noise: in 600,000 beams about 150 are above 4.0 times
+          the noise and 3 above 5.0. Use 5.0 or more for a mosaic.
         - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
           through the pixels above this times the noise or, when larger, the
           sidelobe level.
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
-          lower, minus the sidelobe level.
+          lower, minus the sidelobe level, and smooths them. With ``None``, the
+          default of the cube applications with ``beam_models``, it takes none
+          in I. In Q, U and V, whose sources have both signs, it treats the
+          negative features as the positive ones: the same thresholds, pruning,
+          smoothing and growth.
         - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
           smoothed with the clean beam scaled by this.
         - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
@@ -1693,8 +1730,9 @@ def image_cube_single_field(
         weight is not positive or its visibility not finite, or if its ``uvw`` is not
         finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. The other
-        imaging applications do not take beam models.
+        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
+        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
+        models.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.
@@ -1942,7 +1980,9 @@ def run_cube_imaging_task(
 ):
     """Image one frequency chunk of a cube with one imager, and write it to disk.
 
-    The body of :func:`image_cube_single_field`, which hands over all its arguments.
+    The body of :func:`image_cube_single_field` and of
+    :func:`~astroviper.node_tasks.imaging.image_cube_mosaic.image_cube_mosaic`, which hand
+    over all their arguments.
 
     Parameters
     ----------
@@ -1959,21 +1999,30 @@ def run_cube_imaging_task(
     dict
         As for :func:`image_cube_single_field`.
     """
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imaging_mode,
+    )
+
+    is_mosaic = imaging_mode(imager).field_layout == "mosaic"
     if not input_checked:
-        # The node checks its workflow and I/O settings; the imaging settings
-        # are checked by the processing function, which it hands input_checked.
+        # The node checks its workflow and I/O settings, and what its own steps with the
+        # beams need; the imaging settings are checked by the processing function, which
+        # it hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             check_driver_workflow,
+        )
+        from astroviper.processing_functions.imaging.config_check.mosaic import (
+            check_mosaic_params,
         )
         from astroviper.processing_functions.imaging.config_check.wide_field import (
             check_wide_field_params,
         )
-        from astroviper.processing_functions.imaging.imager_registry import (
-            imaging_mode,
-        )
 
         check_driver_workflow(locals(), mode=imaging_mode(imager))
         check_wide_field_params(locals())
+        if is_mosaic:
+            check_mosaic_params(locals())
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         complete_cycle_control_params,
     )
@@ -1995,9 +2044,7 @@ def run_cube_imaging_task(
     task_start = time.time()
 
     logger.debug(
-        "Memory usage at start of image_cube_single_field_node_task: "
-        + str(get_rss_gb())
-        + " GB"
+        f"Memory usage at start of the node task of {imager}: {get_rss_gb()} GB"
     )
 
     if image_data_variables_keep is None:
@@ -2060,6 +2107,7 @@ def run_cube_imaging_task(
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         without_frequency_mapping_metadata,
     )
+    from astroviper.utils.data_tree import clear_cached_accessors, release_data_tree
 
     T_load = time.time() - start
     # An error here is one of the settings or of the data, not of a read: it stops the run.
@@ -2084,8 +2132,39 @@ def run_cube_imaging_task(
             sky_components,
             processing_set_data_group_name,
             processing_function_threads,
+            is_mosaic=is_mosaic,
             kernels=kernels,
         )
+    if is_mosaic:
+        from astroviper.processing_functions.imaging.config_check.mosaic import (
+            psf_region_size,
+        )
+        from astroviper.processing_functions.visibility_manipulation.join_measurement_sets import (
+            join_measurement_sets,
+        )
+
+        start = time.time()
+        if "psf_region_size" not in cycle_control_params:
+            # Each channel alone would have regions of another size. The application gives
+            # one size to all of its tasks.
+            cycle_control_params = {
+                **cycle_control_params,
+                "psf_region_size": psf_region_size(
+                    ps_xdt,
+                    img_xds,
+                    beam_models,
+                    beam_params,
+                    cycle_control_params,
+                    processing_function_threads,
+                ),
+            }
+        timing_wide_field["T_observation_geometry"] += time.time() - start
+        start = time.time()
+        joined = join_measurement_sets(ps_xdt)
+        release_data_tree(ps_xdt)
+        ps_xdt = joined
+        joined = None
+        timing_wide_field["T_join_measurement_sets"] = time.time() - start
 
     # ---- Imaging cycle loops, one frequency channel at a time ----
     # The science function is called once per image channel, with the
@@ -2108,7 +2187,6 @@ def run_cube_imaging_task(
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         merge_imaging_dicts,
     )
-    from astroviper.utils.data_tree import clear_cached_accessors, release_data_tree
 
     n_chan = img_xds.sizes["frequency"]
     # Channels per written chunk: the on-disk frequency chunk, clipped to this
@@ -2140,6 +2218,14 @@ def run_cube_imaging_task(
         key
         for key in DEFAULT_STATISTICS_VARIABLES
         if not (no_model_update and key == "sky_model")
+    )
+    image_channel = (
+        pf.imaging.image_cube_mosaic
+        if is_mosaic
+        else pf.imaging.image_cube_single_field
+    )
+    gridded_group_name = (
+        IMAGERS[imager].gridded_data_group_name or processing_set_data_group_name
     )
     frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     # The samples beyond the uv grid are counted (and, for a report, shared
@@ -2208,13 +2294,22 @@ def run_cube_imaging_task(
             # Its input deliberately includes channels assigned to other planes.
             img_chan.frequency.attrs = dict(img_chan.frequency.attrs)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
+        elif is_mosaic:
+            # So a channel has the same data, whatever the other channels of the task.
+            _drop_times_outside_image(
+                ps_chan,
+                img_chan,
+                beam_models,
+                beam_params,
+                processing_function_threads,
+            )
         if accumulator is None:
             accumulator = _ImageChunkAccumulator(
                 img_xds, chan_index, min(chunk_channels, n_chan - chan_index)
             )
         T_channel_bookkeeping += time.time() - start
 
-        timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
+        timing_chan, imaging_dict_chan = image_channel(
             ps_chan,
             img_chan,
             image_params,
@@ -2253,7 +2348,7 @@ def run_cube_imaging_task(
         start = time.time()
         if uv_grid is not None and not use_whole_chunk:
             try:
-                _add_uv_grid_coverage(uv_grid, ps_chan, processing_set_data_group_name)
+                _add_uv_grid_coverage(uv_grid, ps_chan, gridded_group_name)
             except Exception as exc:  # a count never costs the run its images
                 logger.debug(
                     f"The samples beyond the uv grid were not counted: {exc!r}"
@@ -2372,11 +2467,7 @@ def run_cube_imaging_task(
     img_xds = None
     ps_xdt = None
 
-    logger.debug(
-        "Memory usage after image_cube_single_field_node_task: "
-        + str(get_rss_gb())
-        + " GB"
-    )
+    logger.debug(f"Memory usage after the node task of {imager}: {get_rss_gb()} GB")
 
     # Fold the node-task timings (image build, load, write, total) into the
     # per-chunk timing frame produced by the science function.

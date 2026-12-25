@@ -475,7 +475,9 @@ clean:
   `VISIBILITY_MANIPULATION_PARAM_DOCS`, each `{param_name: description}`).
   The codegen merges the four and refuses a name that two of them define. A
   `"<function name>.<parameter name>"` key gives the functions of that name
-  their own description of the parameter. Functions that share these descriptions are
+  their own description of the parameter. The application and the node task
+  `image_cube_mosaic` copy a description that no registry has from those of
+  `image_cube_single_field` (`_TEXTS_FROM`). Functions that share these descriptions are
   marked with `@shares_param_docs`
   (`from astroviper.utils.param_docs import shares_param_docs`). The codegen
   rewrites the matching `Parameters` *descriptions* in the source files —

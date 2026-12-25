@@ -429,8 +429,9 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
 
     residual, _, messages_of_all = cycles({"primary_beam_limit": 0.05})
     assert residual < 1e-6 * 20.0 and messages_of_all == []
-    # The automatic mask leaves out the negative source for another reason.
-    automatic = cycles({"primary_beam_limit": 0.05}, auto_mask_params={})
+    # An automatic mask of positive sources leaves out the negative one for another reason.
+    positive = {"negative_threshold": 0.0}
+    automatic = cycles({"primary_beam_limit": 0.05}, auto_mask_params=positive)
     assert automatic[0] > 0.1 and automatic[2] == []
     # The mask of a user says itself what is cleaned.
     clean_mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
@@ -732,6 +733,26 @@ def test_a_degridder_predicts_the_faint_pixels(basis, gridder, jones_matrices):
         expected = model[plane.pol, faintest].sum()
         np.testing.assert_allclose(flux[-1], expected, tolerance)
         assert 1e-3 < fields["gridded_prediction_error"] < 4e-3
+
+
+def test_the_automatic_mask_has_the_sources_of_both_signs():
+    """Each of Q, U and V has positive and negative sources. With a mask of the positive
+    ones the model misses the others."""
+    default, without_negative = (
+        field.errors(
+            field.image(
+                [_observation("circular")],
+                gridder="direct_fourier_transform",
+                auto_mask_params=auto_mask_params,
+            )[0]
+        )
+        for auto_mask_params in ({}, {"negative_threshold": 0.0})
+    )
+    assert max(_largest(default).values()) < 1e-6, default
+    strongest_negative = -np.min([flux for _, flux in field.SOURCES], axis=0)[1:]
+    np.testing.assert_allclose(
+        without_negative["model"][0, 1:], strongest_negative, rtol=1e-3
+    )
 
 
 def _around(sources):

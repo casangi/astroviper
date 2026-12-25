@@ -111,6 +111,7 @@ def _target_files():
         "utils/io/chunk_io/zarr_chunks.py",
         "processing_functions/imaging/utils/frequency_mapping.py",
         "distributed_applications/imaging/image_cube_single_field.py",
+        "distributed_applications/imaging/image_cube_mosaic.py",
         "distributed_applications/imaging/feather.py",
         "distributed_applications/imaging/find_continuum/find_continuum.py",
         "distributed_applications/imaging/find_continuum_ultra.py",
@@ -123,6 +124,7 @@ def _target_files():
         "node_tasks/imaging/point_spread_function_cube_single_field.py",
         "distributed_applications/imaging/image_continuum_single_field.py",
         "node_tasks/imaging/image_cube_single_field.py",
+        "node_tasks/imaging/image_cube_mosaic.py",
         "node_tasks/imaging/image_continuum_single_field.py",
         "utils/io/measurement_set_v2_input.py",
         "processing_functions/image_analysis/common_beam.py",
@@ -179,6 +181,43 @@ def _target_files():
         "processing_functions/visibility_manipulation/uv_continuum_subtraction.py",
     ]
     return [root / r for r in rel]
+
+
+# The application and the node task of a mosaic have the parameters of those of one field.
+# Their texts come from the docstring in the second file, which is synced first. A key
+# "image_cube_mosaic.<parameter name>" of a registry gives a mosaic its own text.
+_TEXTS_FROM = {
+    "distributed_applications/imaging/image_cube_mosaic.py": (
+        "distributed_applications/imaging/image_cube_single_field.py"
+    ),
+    "node_tasks/imaging/image_cube_mosaic.py": (
+        "node_tasks/imaging/image_cube_single_field.py"
+    ),
+}
+
+
+def _parameter_texts(path):
+    """The descriptions of the parameters of the function with the name of the file, by
+    name, as they stand in its docstring."""
+    import inspect
+    import re
+    import textwrap
+
+    import libcst as cst
+
+    (function,) = (
+        node
+        for node in cst.parse_module(path.read_text()).body
+        if isinstance(node, cst.FunctionDef) and node.name.value == path.stem
+    )
+    docstring = inspect.cleandoc(function.body.body[0].body[0].value.raw_value)
+    section = docstring.split("Parameters\n----------\n")[1].split("\n\nReturns\n")[0]
+    # What stands before the first name, and then in turn a name and its description.
+    _, *entries = re.split(r"^(\w+) *:.*\n", section, flags=re.MULTILINE)
+    return {
+        name: textwrap.dedent(description).strip("\n")
+        for name, description in zip(entries[::2], entries[1::2], strict=True)
+    }
 
 
 def _rewrite_docstring(docstring, registry):
@@ -279,9 +318,12 @@ def sync_param_docs(check=False):
     list of str
         Paths of files changed (``check=False``) or out of sync (``check=True``).
     """
+    import pathlib
+
     import libcst as cst
 
     registry = _load_registry()
+    root = pathlib.Path(__file__).resolve().parents[1]  # src/astroviper
     affected = []
 
     def _has_marker(node):
@@ -303,9 +345,10 @@ def sync_param_docs(check=False):
         return False
 
     class _DocTransformer(cst.CSTTransformer):
-        def __init__(self):
+        def __init__(self, path):
             self.changed = False
             self.classes = []
+            self.path = path
 
         def visit_ClassDef(self, node):
             self.classes.append(node.name.value)
@@ -338,6 +381,9 @@ def sync_param_docs(check=False):
             # "<class name>.<method name>.<parameter name>" key the method of
             # that class.
             function_registry = dict(registry)
+            source = _TEXTS_FROM.get(self.path.relative_to(root).as_posix())
+            if source is not None and node.name.value == self.path.stem:
+                function_registry = {**registry, **_parameter_texts(root / source)}
             prefixes = [node.name.value + "."]
             if self.classes:
                 prefixes.append(f"{self.classes[-1]}.{node.name.value}.")
@@ -364,7 +410,7 @@ def sync_param_docs(check=False):
     for path in _target_files():
         src = path.read_text()
         module = cst.parse_module(src)
-        transformer = _DocTransformer()
+        transformer = _DocTransformer(path)
         new_module = module.visit(transformer)
         if transformer.changed and new_module.code != src:
             affected.append(str(path))

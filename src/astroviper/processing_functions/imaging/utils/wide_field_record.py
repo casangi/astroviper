@@ -72,6 +72,8 @@ def add_wide_field_record(
 ):
     """Add single values to the convergence record of each image plane.
 
+    - ``n_psf_region``: the number of the regions of a mosaic that have a PSF of their own.
+      Only with regions.
     - ``sensitivity``: the noise (Jy/beam) of the residual image that the weights give. It
       is infinite for a plane without a valid sample.
     - ``clean_mask_pixels_left_out``: the number of pixels of ``clean_mask`` that are not
@@ -93,7 +95,8 @@ def add_wide_field_record(
         The convergence record of the planes of ``img_xds``, which ends with the stop test
         after the last residual update. Changed in place.
     img_xds : xarray.Dataset
-        The image, with ``SKY_RESIDUAL``, ``PRIMARY_BEAM`` and ``MASK``.
+        The image, with ``SKY_RESIDUAL``, ``PRIMARY_BEAM`` and ``MASK``, and the attribute
+        ``measurement_equation``.
     normalization_xds : xarray.Dataset
         From :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`.
     clean_mask : numpy.ndarray or None
@@ -112,6 +115,10 @@ def add_wide_field_record(
             normalization_xds.SENSITIVITY.isel(frequency=key.chan, polarization=key.pol)
         )
         fields["sensitivity"] = sensitivity
+        if "n_psf_region" in img_xds.attrs["measurement_equation"]:
+            fields["n_psf_region"] = img_xds.attrs["measurement_equation"][
+                "n_psf_region"
+            ]
         plane_xds = img_xds.isel(
             time=key.time, frequency=key.chan, polarization=key.pol
         )
@@ -143,7 +150,7 @@ def add_wide_field_record(
                 fields["uncleaned_primary_beam"] = float(peak.PRIMARY_BEAM)
 
 
-def wide_field_warnings(imaging_dict, primary_beam_limit):
+def wide_field_warnings(imaging_dict, primary_beam_limit, frequency):
     """The warnings that the record of :func:`add_wide_field_record` gives reason for.
 
     Parameters
@@ -152,6 +159,8 @@ def wide_field_warnings(imaging_dict, primary_beam_limit):
         The convergence record of the image planes of a run.
     primary_beam_limit : float
         That of ``cycle_control_params``.
+    frequency : numpy.ndarray, [n_channel], Hz
+        Of all image channels of the run.
 
     Returns
     -------
@@ -170,7 +179,9 @@ def wide_field_warnings(imaging_dict, primary_beam_limit):
     )
     if empty:
         ranges = [
-            f"{start}" if stop == start + 1 else f"{start} to {stop - 1}"
+            f"{start} ({_in_ghz(frequency[start])})"
+            if stop == start + 1
+            else f"{start} to {stop - 1} ({_in_ghz(*frequency[[start, stop - 1]])})"
             for start, stop in ranges_of_channels(np.array(empty))
         ]
         if len(ranges) > _MOST_RANGES:
@@ -225,6 +236,10 @@ def wide_field_warnings(imaging_dict, primary_beam_limit):
             "give the source in sky_components."
         )
     return messages
+
+
+def _in_ghz(*frequency):
+    return " to ".join(f"{value / 1e9:.9g}" for value in frequency) + " GHz"
 
 
 def _divergence_warnings(imaging_dict):

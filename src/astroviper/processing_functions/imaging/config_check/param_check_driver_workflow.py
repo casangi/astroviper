@@ -56,7 +56,10 @@ def check_driver_workflow(config, *, mode, require_complete=False):
 
     # --- First round of find_continuum ---
     # Its statistics are those of an image of one field.
-    if mode.field_layout == "mosaic" and config.get("find_continuum_first_round"):
+    if mode.field_layout == "mosaic" and (
+        config.get("find_continuum_first_round")
+        or config.get("find_continuum_first_round_params") is not None
+    ):
         raise NotImplementedError(
             "find_continuum_first_round is not implemented for a mosaic."
         )
@@ -249,8 +252,8 @@ def check_driver_workflow(config, *, mode, require_complete=False):
             )
 
     # --- Field-name interface ---
-    # Delphi uses the name for its phase centre. Other drivers retain the
-    # argument for field selection; their input must already contain one field.
+    # Delphi uses the name for its phase centre. Other drivers of one field retain
+    # the argument for field selection; their input must already contain one field.
     field_name = config.get("field_name")
     if field_name is not None and not isinstance(field_name, str):
         raise TypeError("field_name must be a string or None.")

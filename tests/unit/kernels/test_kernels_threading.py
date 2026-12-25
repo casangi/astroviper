@@ -72,6 +72,7 @@ CHAIN = {
     # distributed applications and their graph builders
     (f"{DA}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (f"{DA}/imaging/image_cube_single_field.py", "run_cube_imaging"): KEYWORD,
+    (f"{DA}/imaging/image_cube_mosaic.py", "image_cube_mosaic"): KEYWORD,
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
@@ -113,6 +114,7 @@ CHAIN = {
     # node tasks
     (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (f"{NT}/imaging/image_cube_single_field.py", "run_cube_imaging_task"): KEYWORD,
+    (f"{NT}/imaging/image_cube_mosaic.py", "image_cube_mosaic"): KEYWORD,
     (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): KEYWORD,
     (
         f"{NT}/imaging/image_continuum_single_field.py",
@@ -696,8 +698,6 @@ ROOTS = {
     ),
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
-    # a processing function that no node task calls
-    (f"{IM}/image_cube_mosaic.py", "image_cube_mosaic"),
 }
 
 POINTER = [
@@ -1352,9 +1352,13 @@ def check_forwards(tree):
                 findings.append(f"{where}: {alias} is not only called")
                 continue
         else:
-            # A CHAIN function handed on as a value: the call that takes it
-            # must also take the selection (map: its input_params; the
-            # report and partial: kernels).
+            # A CHAIN function handed on as a value, also as one of two
+            # (``a if c else b``): the call that takes it must also take the
+            # selection (map: its input_params; the report and partial:
+            # kernels).
+            handed = node
+            while isinstance(parent, ast.IfExp) and handed is not parent.test:
+                handed, parent = parent, module.parents[parent]
             if not isinstance(parent, (ast.Call, ast.keyword)):
                 findings.append(f"{where}: handed on outside a call")
                 continue

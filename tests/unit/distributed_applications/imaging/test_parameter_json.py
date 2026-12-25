@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import astroviper.distributed_applications.imaging as imaging
+from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 
 IMAGING = Path(imaging.__file__).resolve().parent
 PARAMETER_JSON = IMAGING / "parameter_json"
@@ -21,6 +22,7 @@ PARAMETER_JSON = IMAGING / "parameter_json"
 SCHEMAS = {
     "find_continuum_ultra": ["find_continuum_ultra", "make_report"],
     "image_continuum_single_field": ["image_continuum_single_field"],
+    "image_cube_mosaic": ["image_cube_mosaic", "make_report"],
     "image_cube_single_field": ["image_cube_single_field", "make_report"],
     "image_cube_single_field_delphi": ["image_cube_single_field_delphi"],
     "point_spread_function_cube_single_field": [
@@ -71,8 +73,28 @@ def test_only_parameter_json_holds_imaging_schemas():
     assert list(IMAGING.glob("*.param.json")) == []
 
 
+def test_a_mosaic_has_the_parameters_of_one_field():
+    """It differs in the gridders, and it needs the beams of the antennas."""
+    mosaic, one_field = (
+        json.loads((PARAMETER_JSON / f"{name}.param.json").read_text())
+        for name in ("image_cube_mosaic", "image_cube_single_field")
+    )
+    parameters = mosaic["image_cube_mosaic"]
+    of_one_field = one_field["image_cube_single_field"]
+    assert list(parameters) == list(of_one_field)
+    assert {
+        name for name, rule in parameters.items() if rule != of_one_field[name]
+    } == {"gridder", "beam_models"}
+    assert parameters["beam_models"]["required"]
+    assert not parameters["beam_models"].get("nullable")
+    gridders = {name for name, gridder in GRIDDERS.items() if gridder.applies_beam}
+    assert set(parameters["gridder"]["allowed"]) == gridders
+    assert mosaic["make_report"] == one_field["make_report"]
+
+
 @pytest.mark.parametrize(
-    "module_name", ["find_continuum_ultra", "image_cube_single_field"]
+    "module_name",
+    ["find_continuum_ultra", "image_cube_mosaic", "image_cube_single_field"],
 )
 @pytest.mark.parametrize(
     "return_dict, report",

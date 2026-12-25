@@ -5,6 +5,7 @@ apart, each at three hour angles. Of the five sources one is 2.3 arcmin beyond t
 """
 
 import numpy as np
+import zarr
 
 from astroviper.processing_functions.imaging.image_cube_mosaic import image_cube_mosaic
 from tests.unit.processing_functions.imaging import exact_small_field as field
@@ -31,14 +32,21 @@ def blob(pixel):
     ]
 
 
+def phase_centers(center):
+    """Right ascension and declination ``[9, 2]`` (rad) of the phase centres."""
+    step = np.array([-1, 0, 1]) * 21
+    pixels = [(36 + i, 40 + j) for j in step for i in step]
+    return np.array(
+        [field.source_ra_dec(center, pixel, IMAGE_SIZE) for pixel in pixels]
+    )
+
+
 def observe(
     basis="circular", center=field.CENTER, n_time=27, sources=SOURCES, **options
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer
     (:func:`exact_small_field.observe`). The phase centres follow each other in time."""
-    step = np.array([-1, 0, 1]) * 21
-    pixels = [(36 + i, 40 + j) for j in step for i in step]
-    phase_center = [field.source_ra_dec(center, pixel, IMAGE_SIZE) for pixel in pixels]
+    phase_center = phase_centers(center)
     return field.observe(
         basis,
         center=center,
@@ -66,3 +74,46 @@ def image(measurement_sets, *args, **kwargs):
     arguments, options = field.image_arguments(measurement_sets, *args, **options)
     timing_df, record = image_cube_mosaic(*arguments, **options)
     return arguments[1], timing_df, record
+
+
+def write_small_mosaic(folder):
+    """Write the mosaic as the VLA sees it, as :func:`exact_small_field.write_small_field`.
+
+    The antennas of ``second`` move over the sky: in each integration they point to another
+    place, up to 2 arcmin from the phase centre. The last two times of ``first`` and the
+    whole of ``third`` are of a place 3 degrees away, where the data are 100 Jy and more.
+
+    Returns the arguments of the application ``image_cube_mosaic``. The first source is a
+    known one: the image holds the others.
+    """
+    ps_store = str(folder / "small_mosaic.ps.zarr")
+    names = [f"{arm}{number:02d}" for arm in "NEW" for number in range(1, 7)]
+    beam_model_map = {name: int(name[1:]) % 2 for name in names}
+    centers = phase_centers(field.VLA_CENTER)
+    away = np.add(field.VLA_CENTER, [0.0, np.radians(3.0)])
+    for ms_name, first_channel, n_channel, antennas, phase_center, n_away, scan in (
+        ("first", 3.03e9, 2, ["N01", "W03", "E02", "N04", "W05", "E05", "N06", "W04"], centers[np.arange(18) % 9], 2, 0),
+        ("second", 2.98e9, 3, ["W01", "E05", "N03", "E04", "N06", "W04"], centers[np.arange(18) * 5 % 9], 0, 2),
+        ("third", 2.98e9, 2, ["W01", "E05", "N03"], centers[:0], 3, 0),
+    ):  # fmt: skip
+        phase_center = np.concatenate([phase_center, np.tile(away, (n_away, 1))])
+        n_time = len(phase_center)
+        field.write_measurement_set(
+            ps_store,
+            ms_name,
+            {name: beam_model_map[name] for name in antennas},
+            first_channel + 5e7 * np.arange(n_channel),
+            n_time,
+            phase_center,
+            scan * field.ARCMIN * np.linspace([-1, 0], [1, 0], n_time),
+            SOURCES,
+            IMAGE_SIZE,
+        )
+        if n_away:
+            visibility = zarr.open_group(f"{ps_store}/{ms_name}", mode="r+")[
+                "VISIBILITY"
+            ]
+            visibility[-n_away:] = 100.0
+    return field.application_arguments(
+        folder, ps_store, beam_model_map, SOURCES, IMAGE_SIZE
+    )

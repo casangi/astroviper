@@ -17,7 +17,7 @@ A key ``"<function name>.<parameter name>"`` gives the decorated functions of
 that name their own description of the parameter, in place of the shared one.
 """
 
-_IMAGE_PARAMS_DOC = (
+_IMAGE_COORDINATES_DOC = (
     "Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``\n"
     "and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image\n"
     "channels (Hz), ``time_coords``, ``polarization_coords`` and the\n"
@@ -31,13 +31,26 @@ _IMAGE_PARAMS_DOC = (
     "(UTC) days, numeric strings, ISO time strings, datetime64 values, Python\n"
     "datetime objects, or Astropy Time, as scalars or one-dimensional sequences.\n"
     "Times must be finite and nonempty; validation preserves the supplied values.\n"
-    "``direction_reference``, the frame of ``phase_direction`` and of the image, is\n"
+)
+_IMAGE_PARAMS_DOC = (
+    _IMAGE_COORDINATES_DOC
+    + "``direction_reference``, the frame of ``phase_direction`` and of the image, is\n"
     '``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``\n'
     "with ``beam_models`` takes that of the phase centre of the data by default, and\n"
     "its node task needs it.\n"
     "Distributed single-field imagers require exactly one image time plane and\n"
     "an explicit ``fft_padding``. Designed kernels, including the default,\n"
     "require padding at least 1.05; CASA's fixed kernel permits 1.0."
+)
+_MOSAIC_IMAGE_PARAMS_DOC = (
+    _IMAGE_COORDINATES_DOC
+    + "``phase_direction`` is the centre of the image. It is the tangent point of all\n"
+    "pointings, too, and can be any place among them. ``direction_reference``, its frame\n"
+    'and that of the image, is ``"fk5"`` or ``"icrs"``. The application takes that of the\n'
+    "phase centres of the data by default, its node task needs it, and the processing\n"
+    'functions take ``"fk5"`` without it. The image has one time plane. ``fft_padding``,\n'
+    "at least 1.05, is required. It pads the grid of the point spread function; the\n"
+    "gridder chooses the size of its own grid from the beams."
 )
 
 _CONTINUUM_IMAGE_PARAMS_DOC = (
@@ -250,8 +263,9 @@ _IMAGER_BEAM_MODELS_DOC = (
     "weight is not positive or its visibility not finite, or if its ``uvw`` is not\n"
     "finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,\n"
     "deconvolvers and masks and the other options work as without beam models, also\n"
-    "``report`` and ``find_continuum_first_round`` of the application. The other\n"
-    "imaging applications do not take beam models.\n"
+    "``report`` and ``find_continuum_first_round`` of the application. Of the imaging\n"
+    "applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam\n"
+    "models.\n"
     "A warning tells of channels without a valid sample, and of a strong source where\n"
     "``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its\n"
     "sidelobes stay in the whole image.\n"
@@ -381,7 +395,37 @@ _MOSAIC_BEAM_MODELS_DOC = (
     "integrations do not reach the image\n"
     "(:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`),\n"
     "and the size (``psf_region_size``, rad) and the number (``n_psf_region``) of the\n"
-    "regions that have a PSF."
+    "regions that have a PSF.\n"
+    "The distributed application and the node task also take an aperture model as its\n"
+    "path: ``<name>.arm.zarr`` for the default model of a store, or\n"
+    "``<name>.arm.zarr/<model>``. Give paths where you can: a dataset goes to every task\n"
+    "through the graph, and a path is opened there."
+)
+_MOSAIC_GRIDDER_DOC = (
+    "Registry name of the gridder (a key of\n"
+    ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`),\n"
+    "one that applies the beam of each pointing (its constant ``applies_beam``):\n"
+    '``"aw_projection"`` (the default), which also has the ``w`` term, or\n'
+    '``"a_projection"`` without it, for data in which that term is small. The imager\n'
+    "refuses it if the phase that it leaves out is above 0.16 turns, and warns above\n"
+    "0.07 turns."
+)
+_MOSAIC_GRIDDING_KERNEL_PARAMS_DOC = (
+    "Parameters of the gridder; ``None`` is all defaults. ``mueller_selection`` is the\n"
+    "beam that it gives to the data: ``None`` (default) for one round beam of all antennas\n"
+    "and correlations, or the numbers 0 to 15 of the elements of the Mueller matrix, for\n"
+    "the Jones matrices of ``beam_models``. Both give the right fluxes, as this beam is\n"
+    "only a weight. With the Jones matrices the noise is the lowest that is possible, also\n"
+    "where the beams are not round or have leakage, but an image of the VLASS takes 5 to 7\n"
+    "times as long, their table needs up to 0.07 GB for each channel and ordered pair of\n"
+    "beam models, and the gridder holds up to four uv grids in place of one. All 16\n"
+    "elements always work. A part of them needs circular receptors, the elements 0, 5, 10\n"
+    "and 15, and with an element ``(ab, cd)`` also ``(ba, dc)``. ``n_w_layers``, only for\n"
+    '``"aw_projection"``, is the number of w layers: it changes the time and the memory,\n'
+    "not the images. ``None`` (default) chooses it from the data. ``type``, ``support``,\n"
+    "``oversampling`` and ``interpolation`` belong to the kernel that grids the point\n"
+    "spread function, as in\n"
+    ":func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`."
 )
 _IMAGERS_WITH_BEAM_MODELS = {
     "image_cube_single_field": _IMAGER_BEAM_MODELS_DOC,
@@ -774,11 +818,11 @@ _REPORT_DOC = (
     "makes with other distributed applications are kept in\n"
     "``<name>_report_files`` next to the output store. It is made after\n"
     "the output is written: a failure while making it is logged and leaves\n"
-    "the results intact. The reports of ``image_cube_single_field`` and\n"
-    "``simulate_processing_set`` start with the parameters of the call and\n"
-    "the kernels that ran: for them a ``kernels`` selection without a\n"
-    '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
-    "results do not change)."
+    "the results intact. The reports of ``image_cube_single_field``,\n"
+    "``image_cube_mosaic`` and ``simulate_processing_set`` start with the\n"
+    "parameters of the call and the kernels that ran: for them a ``kernels``\n"
+    'selection without a ``"trace"`` is traced into\n'
+    "``<name>_report_files/kernels_trace`` (the results do not change)."
 )
 
 IMAGING_PARAM_DOCS = {
@@ -821,6 +865,12 @@ IMAGING_PARAM_DOCS = {
         "not control this cache."
     ),
     "image_cube_single_field.field_name": _FIELD_NAME_DOC,
+    "image_cube_mosaic.field_name": (
+        "Must be ``None``: all fields of the input go into one image. To image some of\n"
+        "them, write a processing set that has only these first.\n"
+        "``ps_xdt.xr_ps.query(field_name=...)`` selects the Measurement Sets that have a\n"
+        "field."
+    ),
     "image_continuum_single_field.field_name": _FIELD_NAME_DOC,
     "point_spread_function_cube_single_field.field_name": _FIELD_NAME_DOC,
     "image_cube_single_field.task_time_kill_switch_seconds": (
@@ -841,6 +891,7 @@ Runtime checks on newly created data always remain active. For graph nodes
 using an input_params dictionary, its input_checked entry also carries this
 flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_params": _IMAGE_PARAMS_DOC,
+    "image_cube_mosaic.image_params": _MOSAIC_IMAGE_PARAMS_DOC,
     "make_continuum_primary_beam_single_field.image_params": (
         _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC
     ),
@@ -1001,15 +1052,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``make_wide_field_products`` also ``"aw_projection"`` and\n'
         '``"a_projection"``.'
     ),
-    "image_cube_mosaic.gridder": (
-        "Registry name of the gridder (a key of\n"
-        ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`),\n"
-        "one that applies the beam of each pointing (its constant ``applies_beam``):\n"
-        '``"aw_projection"`` (the default), which also has the ``w`` term, or\n'
-        '``"a_projection"`` without it, for data in which that term is small. The imager\n'
-        "refuses it if the phase that it leaves out is above 0.16 turns, and warns above\n"
-        "0.07 turns."
-    ),
+    "image_cube_mosaic.gridder": _MOSAIC_GRIDDER_DOC,
+    "image_cube_mosaic.gridding_kernel_params": _MOSAIC_GRIDDING_KERNEL_PARAMS_DOC,
     "make_undeconvolved_image_continuum_single_field.gridder": (
         _UNDECONVOLVED_IMAGE_GRIDDER_DOC
     ),
@@ -1368,8 +1412,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  image-sized PSF either way. Costs a second PSF per channel (four\n"
         "  times the pixels, kept through the channel's cycles) and a\n"
         "  subtraction over the whole image at every iteration. Hogbom\n"
-        '  deconvolvers of cube imaging only: ``deconvolver="asp"`` and\n'
-        "  continuum imaging raise ``ValueError``. Default ``False``. No CASA\n"
+        '  deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum\n'
+        "  imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA\n"
         "  equivalent.\n"
         "- ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends\n"
         "  after each of its Hogbom runs (51 or 510 point components) unless\n"
@@ -1755,13 +1799,19 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  the PSF of the image, also with regions (``psf_region_size``).\n"
         "- ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is\n"
         "  1.4826 times the median absolute deviation; every threshold is\n"
-        "  relative to the median of the noise sample.\n"
+        "  relative to the median of the noise sample. A large image has more\n"
+        "  peaks of the noise: in 600,000 beams about 150 are above 4.0 times\n"
+        "  the noise and 3 above 5.0. Use 5.0 or more for a mosaic.\n"
         "- ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows\n"
         "  through the pixels above this times the noise or, when larger, the\n"
         "  sidelobe level.\n"
         "- ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the\n"
         "  mask takes the pixels below minus this times the noise or, when\n"
-        "  lower, minus the sidelobe level.\n"
+        "  lower, minus the sidelobe level, and smooths them. With ``None``, the\n"
+        "  default of the cube applications with ``beam_models``, it takes none\n"
+        "  in I. In Q, U and V, whose sources have both signs, it treats the\n"
+        "  negative features as the positive ones: the same thresholds, pruning,\n"
+        "  smoothing and growth.\n"
         "- ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is\n"
         "  smoothed with the clean beam scaled by this.\n"
         "- ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions\n"
@@ -1788,16 +1838,31 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "image_store": "Path/URL of the on-disk Zarr image cube.",
     # Shared by every distributed application that makes a report.
-    "report": _REPORT_DOC + " ``None`` (default): no report.",
-    "image_cube_single_field.report": (
-        _REPORT_DOC
-        + "\nThe report of a finished run can also be made later, from the dict\n"
-        "it returns, with\n"
-        ":func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`\n"
-        "(a run without ``report`` records less for it; see its Notes).\n"
-        "``None`` (default): no report."
+    "report": _REPORT_DOC + "\n``None`` (default): no report.",
+    **{
+        f"{application}.report": (
+            _REPORT_DOC
+            + "\nThe report of a finished run can also be made later, from the dict\n"
+            "it returns, with\n"
+            f":func:`~astroviper.distributed_applications.imaging.{application}.make_report`\n"
+            "(a run without ``report`` records less for it; see its Notes).\n"
+            "``None`` (default): no report."
+        )
+        for application in ("image_cube_single_field", "image_cube_mosaic")
+    },
+    "image_cube_mosaic.find_continuum_first_round": (
+        "Must be ``False``: the first round is not implemented for a mosaic."
     ),
-    # The make_report functions of image_cube_single_field and
+    "image_cube_mosaic.find_continuum_first_round_params": (
+        "Must be ``None``: the first round is not implemented for a mosaic."
+    ),
+    "image_cube_mosaic.parameters_file": (
+        'JSON file whose ``"image_cube_mosaic"`` block gives the arguments.\n'
+        "An argument passed in the call replaces the file's value as a whole\n"
+        "(an ``image_params`` given replaces the file's ``image_params``).\n"
+        "``None`` (default): every argument comes from the call."
+    ),
+    # The make_report functions of the cube applications and of
     # find_continuum_ultra.
     "make_report.return_dict": (
         "The dict the distributed application returned, with or without\n"

@@ -9,13 +9,21 @@ import json
 import numpy as np
 import pytest
 import toolviper.utils.logger as logger
+import xarray as xr
 from scipy.constants import speed_of_light
 
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    drop_times_outside_image,
+)
 from astroviper.processing_functions.imaging.config_check import (
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
     check_config,
     check_model_update,
+)
+from astroviper.processing_functions.imaging.config_check.mosaic import (
+    describe_phase_centers,
+    find_times_that_reach_image,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     check_wide_field_data,
@@ -67,6 +75,7 @@ def gridders_with_a_beam(monkeypatch):
             ({"gridder": name}, ValueError, rf"one of \(.*'pointing_images'.*got gridder='{name}'")
             for name in ("anti_alias", "w_projection", "direct_fourier_transform")
         ),
+        ({"field_name": "field_3"}, ValueError, "field_name must be None for a mosaic, got 'field_3'"),
         ({"primary_beam_params": {"telescope": "vla"}}, ValueError, "must be None with"),
         *(
             ({"imaging_weights_params": {"weighting": name, "robust": 0.5}}, NotImplementedError, name)
@@ -88,6 +97,7 @@ def gridders_with_a_beam(monkeypatch):
         # The regions are the default.
         ({"cycle_control_params": {"clean_box": (1, 5, 2, 9)}}, ValueError, "clean_box.*psf_region_size=None"),
         ({"cycle_control_params": {"record_iteration_history": True}}, ValueError, "record_iteration_history.*psf_region_size=None"),
+        ({"find_continuum_first_round_params": {}}, NotImplementedError, "find_continuum_first_round"),
     ],
 )  # fmt: skip
 def test_what_a_mosaic_does_not_have_is_refused(changed, error, message):
@@ -129,6 +139,31 @@ def test_what_works_with_and_without_the_psfs_of_the_regions():
     one_field = {"cycle_control_params": {"psf_region_size": 1e-3}}
     with pytest.raises(ValueError, match="psf_region_size = 0.001 rad is only for a m"):
         check_config(one_field, mode=CUBE_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize(
+    "controls, n_warning",
+    [
+        ({"psf_sidelobe_factor": 0.8}, 1),
+        ({"psf_sidelobe_factor": 0.8, "min_psf_fraction": 0.5}, 0),
+        ({"psf_sidelobe_factor": 1.0}, 0),
+        # Each region has the PSF of its sources.
+        ({"psf_sidelobe_factor": 0.8, "psf_region_size": 1e-3}, 0),
+    ],
+)
+def test_a_deep_model_update_with_one_psf_is_named(controls, n_warning, monkeypatch):
+    """The largest side lobe is not known before the run."""
+    messages = []
+    monkeypatch.setattr(logger, "warning", lambda message: messages.append(message))
+    controls = {
+        **CONFIG["cycle_control_params"],
+        "psf_region_size": None,
+        "min_psf_fraction": 0.05,
+        **controls,
+    }
+    check_config({**CONFIG, "cycle_control_params": controls}, mode=CUBE_MOSAIC)
+    assert len(messages) == n_warning
+    assert all("Take at least 1.5" in message for message in messages)
 
 
 # ----------------------------------------------------------------------------
@@ -196,7 +231,50 @@ def test_the_record_tells_the_tangent_point_and_the_pointings(monkeypatch):
     assert json.loads(json.dumps(record)) == record
     (message,) = messages
     assert "5 of the 12 integrations" in message
-    assert "drop_times_outside_image" in message
+
+
+def test_each_channel_has_its_own_integrations():
+    """The edges of the image are at 8 arcmin along l and at 10.7 arcmin along m, and the
+    beams end 50.3 and 16.8 arcmin from the pointings. A Measurement Set of its own has the
+    data of the third channel."""
+    places = np.array([(0, 0), (-24, 0), (25.5, 0), (20, 22), (0, 60), (0, 62)])
+    ps_xdt = {}
+    for name, frequency in {"low": (1e9, 3e9), "high": (3.1e9,)}.items():
+        ps_xdt[name] = data.make_mosaic(
+            "circular",
+            TANGENT_POINT,
+            places * ARCMIN,
+            frequency=frequency,
+            pointing_error=0.0,
+        ).ms_xdt
+    # Only the last antenna of the array looks at the image, and it has no baseline.
+    low = ps_xdt["low"]
+    low.dataset = low.dataset.isel(
+        baseline_id=low.baseline_antenna2_name.values != "ea03"
+    )
+    low["observation_geometry_xds"].POINTING_RA_DEC[:, 3] = np.array(TANGENT_POINT)
+    img_xds = data.make_image(TANGENT_POINT, 48, 64, CELL, (1e9, 3e9, 3.1e9))
+    expected = {
+        "low": [[1, 1, 0], [1, 1, 0], [1, 0, 0], [1, 1, 0], [1, 0, 0], [0, 0, 0]],
+        "high": [[0, 0, i] for i in (1, 1, 0, 0, 0, 0)],
+    }
+    found = find_times_that_reach_image(ps_xdt, img_xds, [AIRY, AIRY], None)
+    for name, reaches in found.items():
+        np.testing.assert_array_equal(reaches, expected[name] * 3, err_msg=name)
+
+    # What was found with all integrations holds for those that are left.
+    before = {name: ms_xdt.time.values for name, ms_xdt in ps_xdt.items()}
+    assert drop_times_outside_image(ps_xdt, found) == 3 * (1 + 4)
+    img_xds = img_xds.isel(frequency=[1])
+    other_beams = [{**AIRY, "dish_diameter": 100.0}] * 2
+    again = find_times_that_reach_image(
+        {"low": ps_xdt["low"]}, img_xds, other_beams, None
+    )
+    of_time = found["low"].values[np.isin(before["low"], ps_xdt["low"].time), 1:2]
+    np.testing.assert_array_equal(again["low"], of_time)
+    larger = data.make_image(TANGENT_POINT, 50, 64, CELL, (3e9,))
+    with pytest.raises(ValueError, match="called for another image.*'low'"):
+        find_times_that_reach_image(ps_xdt, larger, [AIRY, AIRY], None)
 
 
 def test_a_beam_must_reach_the_image_at_its_highest_frequency():
@@ -273,3 +351,53 @@ def test_the_w_term_is_that_about_the_phase_centres():
     assert phase_without_w(0.06) == pytest.approx(0.06, rel=6e-3)
     with pytest.raises(ValueError, match="0.17 turns .*gridder='aw_projection'"):
         phase_without_w(0.17)
+
+
+def test_the_phase_centers_of_a_mosaic_that_scans():
+    """The antennas move over the sky, and one of them looks elsewhere all the time."""
+    places = np.array([(0.0, 0.0), (0.0, 40.0), (6.0, 0.0)]) * ARCMIN
+    scan = np.array([(-3.0, 0.0), (1.0, 0.0), (4.0, 0.5)]) * ARCMIN  # of the 3 times
+    ps_xdt, reaches_image = {}, {}
+    # The set that comes first was observed last.
+    for name, start in (("late", 100.0), ("early", 0.0)):
+        ms_xdt = data.make_mosaic(
+            "circular", TANGENT_POINT, places, pointing_error=0.0
+        ).ms_xdt
+        geometry = ms_xdt["observation_geometry_xds"]
+        for i in range(9):
+            center = geometry.PHASE_CENTER_RA_DEC.values[i]
+            at = data.to_ra_dec([data.direction_at(center, scan[i // 3])])[0]
+            geometry.POINTING_RA_DEC[i] = at
+        geometry.POINTING_RA_DEC[:, 3] = [2.0, 1.0]
+        ms_xdt.dataset = ms_xdt.dataset.assign_coords(
+            time=("time", start + np.arange(9.0), {"units": "s"})
+        )
+        ps_xdt[name] = ms_xdt
+        reaches_image[name] = xr.DataArray(
+            np.ones((9, 2), bool),
+            dims=("time", "image_frequency"),
+            coords={"image_frequency": [1e9, 2e9]},
+        )
+    # The first time of the first phase centre and all times of the second one are outside.
+    # The second channel does not use the third one, either.
+    reaches_image["early"][[0, 1, 4, 7]] = False
+    reaches_image["early"][[2, 5, 8], 1] = False
+    centers = describe_phase_centers(ps_xdt, reaches_image)
+    assert centers.measurement_set.values.tolist() == ["early"] * 3 + ["late"] * 3
+    np.testing.assert_array_equal(centers.FIRST_TIME, [0, 1, 2, 100, 101, 102])
+    np.testing.assert_array_equal(centers.LAST_TIME, [6, 7, 8, 106, 107, 108])
+    assert centers.FIRST_TIME.attrs["units"] == "s"
+    np.testing.assert_array_equal(centers.frequency, [1e9, 2e9])
+    np.testing.assert_array_equal(
+        centers.N_TIME_USED.T, [[2, 0, 3, 3, 3, 3], [2, 0, 0, 3, 3, 3]]
+    )
+    np.testing.assert_array_equal(centers.N_TIME_OUTSIDE_IMAGE, [1, 3, 0, 0, 0, 0])
+    mean_of_scan = np.array([scan[1:].mean(axis=0)] + [scan.mean(axis=0)] * 5)
+    for i, row in enumerate(np.concatenate([places, places])):
+        center = data.to_ra_dec([data.direction_at(TANGENT_POINT, row)])[0]
+        np.testing.assert_allclose(centers.PHASE_CENTER_RA_DEC[i], center, atol=1e-15)
+        np.testing.assert_allclose(
+            centers.POINTING_RA_DEC[i],
+            data.to_ra_dec([data.direction_at(center, mean_of_scan[i])])[0],
+            atol=1e-14,
+        )

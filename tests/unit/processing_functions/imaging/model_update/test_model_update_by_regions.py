@@ -315,6 +315,16 @@ def test_the_border_of_a_window(only_counts):
     assert call["psf_cube"].shape == (1, 1, 1, 29, 36)
 
 
+def test_the_largest_window(only_counts):
+    """An application counts its size before the run."""
+    only_counts(4 * [1])
+    _clean(_point_psfs(), [1000], "only_counts")
+    windows = [call["residual_cube"][0, 0, 0].size for call in OnlyCounts.calls]
+    assert len(windows) == 4
+    largest = by_regions.largest_window("only_counts", np.array(SQUARES), (20, 24))
+    assert largest == max(windows)
+
+
 @pytest.mark.parametrize(
     "max_iter, n_iter, limits",
     [

@@ -25,6 +25,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
 
     name = "cube_mosaic"
     field_layout = "mosaic"
+    gridded_data_group_name = _DATA_GROUP
 
     @staticmethod
     def imaging_setup(
@@ -54,7 +55,9 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         First the data group ``tangent_plane``, then
         :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`
         with it, in which the PSF is multiplied by the overlap of the beams. With one phase
-        centre it is not: then the PSF is that of the imager of one field.
+        centre it is not: then the PSF is that of the imager of one field. In between the
+        integrations whose beams do not reach the image in a channel lose their weight there
+        (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
         ``gridder`` must be one that applies a beam, and ``beam_models`` must be given.
 
         Then, if model updates follow, the PSFs of the regions of ``psf_region_size``
@@ -82,7 +85,12 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         import time
 
         import numpy as np
+        import xarray as xr
 
+        from astroviper.processing_functions.imaging.config_check.mosaic import (
+            find_times_that_reach_image,
+            psf_region_size,
+        )
         from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
             imaging_setup_single_field,
         )
@@ -90,14 +98,14 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             make_region_point_spread_functions,
             region_margin,
         )
-        from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
-            default_psf_region_size,
-        )
         from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
             add_tangent_plane_data_group,
         )
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             complete_cycle_control_params,
+        )
+        from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+            get_frequency_map,
         )
         from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
@@ -108,22 +116,32 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             ms_data_group_in_name=processing_set_data_group_name,
             ms_data_group_out_name=_DATA_GROUP,
         )
+        reaches_image = find_times_that_reach_image(
+            ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+        )
+        for ms_name, reaches in reaches_image.items():
+            if not reaches.all():
+                ms_xdt = ps_xdt[ms_name]
+                weight = ms_xdt[ms_xdt.attrs["data_groups"][_DATA_GROUP]["weight"]]
+                is_used = reaches.values[:, get_frequency_map(img_xds, ms_xdt)]
+                ms_xdt[weight.name] = weight.where(
+                    xr.DataArray(is_used, dims=("time", "frequency"))
+                )
         T_tangent_plane = time.time() - start
 
-        # The size of the regions; None without them, or if no model update follows.
         controls = complete_cycle_control_params(
             cycle_control_params or {}, wide_field=True
         )
-        psf_region_size, margin = None, 0.0
-        if controls.get("max_iter", 0) > 0 and controls.get("max_cycles") != 0:
-            if "psf_region_size" in controls:
-                psf_region_size = controls["psf_region_size"]
-            else:
-                psf_region_size = default_psf_region_size(
-                    ps_xdt, beam_models, beam_params, img_xds.frequency.values.max()
-                )
-        if psf_region_size is not None:
-            margin = region_margin(img_xds, psf_region_size)
+        # None without regions.
+        region_size = psf_region_size(
+            ps_xdt,
+            img_xds,
+            beam_models,
+            beam_params,
+            controls,
+            processing_function_threads,
+        )
+        margin = 0.0 if region_size is None else region_margin(img_xds, region_size)
 
         phase_center = np.concatenate(
             [
@@ -156,14 +174,14 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         timing_df["T_wide_field_products"] += T_tangent_plane
 
         deconvolve_params = {}
-        if psf_region_size is not None:
+        if region_size is not None:
             start = time.time()
             region_psf_xds = make_region_point_spread_functions(
                 ps_xdt,
                 img_xds,
                 image_params,
                 wide_field_products,
-                psf_region_size,
+                region_size,
                 controls["primary_beam_limit"],
                 _DATA_GROUP,
                 processing_function_threads=processing_function_threads,
@@ -175,13 +193,17 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
                 kernels=kernels,
             )
             img_xds.attrs.setdefault("measurement_equation", {}).update(
-                psf_region_size=float(psf_region_size),
+                psf_region_size=region_size,
                 n_psf_region=region_psf_xds.sizes["region"],
             )
             largest = region_psf_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.max("region")
-            img_xds["MAX_SIDELOBE_ALL_REGIONS"] = largest.expand_dims(
-                polarization=img_xds.polarization, axis=-1
-            ).copy()
+            # Only the values: the coordinates of the image have attributes of their own.
+            img_xds["MAX_SIDELOBE_ALL_REGIONS"] = (
+                ("time", "frequency", "polarization"),
+                np.repeat(
+                    largest.values[..., None], img_xds.sizes["polarization"], axis=-1
+                ),
+            )
             set_data_group_roles_xds(
                 img_xds,
                 image_data_group_out_name,

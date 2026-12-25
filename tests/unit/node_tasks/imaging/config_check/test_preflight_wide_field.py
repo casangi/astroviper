@@ -8,6 +8,10 @@ import xarray as xr
 from dask import delayed
 
 from astroviper.node_tasks.imaging import config_check
+from astroviper.processing_functions.imaging.config_check import (
+    CUBE_MOSAIC,
+    CUBE_SINGLE_FIELD,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     complete_cycle_control_params,
 )
@@ -71,9 +75,11 @@ def measurement_set(antennas=(5, 0, 9, 3), frequency=3.0e9, center=CENTER, w=0.0
     ).copy(deep=False)
 
 
-def preflight(ps_xdt, frequency=(3.0e9, 3.1e9), center=CENTER, **config):
+def preflight(
+    ps_xdt, frequency=(3.0e9, 3.1e9), center=CENTER, mode=CUBE_SINGLE_FIELD, **config
+):
     """The record for the image of the small field, with an aperture model for the
-    antennas that are not on the north arm."""
+    antennas that are not on the north arm, and the phase centres."""
     img_xds = field.empty_image(field.CORRELATIONS["circular"], center, frequency)
     names = {
         name
@@ -91,6 +97,7 @@ def preflight(ps_xdt, frequency=(3.0e9, 3.1e9), center=CENTER, **config):
             "cycle_control_params": complete_cycle_control_params({}, wide_field=True),
             **config,
         },
+        mode=mode,
     )
 
 
@@ -105,7 +112,8 @@ def test_the_record_comes_from_the_metadata_and_uvw(monkeypatch, tmp_path):
     path = tmp_path / "synthetic.arm.zarr"
     model = field.beam_dataset(field.BEAM_MODELS[0], "circular")
     model.to_zarr(path, group="a_dish", consolidated=False)
-    record = preflight(ps_xdt, beam_models=[f"{path}/a_dish", AIRY])
+    record, phase_centers = preflight(ps_xdt, beam_models=[f"{path}/a_dish", AIRY])
+    assert phase_centers is None
     one_minus_n = 1.0 - np.sqrt(1.0 - (40 * field.CELL) ** 2)
     assert record["largest_w_phase"] == pytest.approx(
         400.0 * 3.1e9 / 299792458.0 * one_minus_n, rel=5e-3
@@ -171,3 +179,45 @@ def test_a_field_below_the_horizon(warnings):
     center = [CENTER[0] + np.pi, -CENTER[1]]
     preflight({"ms_0": measurement_set(center=center)}, center=center)
     assert "100.0% of the pointings" in warnings[0] and "do not fit" in warnings[0]
+
+
+def test_only_the_integrations_that_reach_a_mosaic_count(monkeypatch):
+    """The other ones have a larger w, and point below the horizon."""
+    monkeypatch.setattr(config_check, "UVW_ROWS_PER_BLOCK", 7)
+    used = measurement_set(w=400.0)
+    mosaic = {"mode": CUBE_MOSAIC, "gridder": "aw_projection"}
+    expected, _ = preflight({"used": used}, **mosaic)
+    partly = measurement_set(antennas=(2, 7, 20), w=1e5)
+    away = [CENTER[0] + np.pi, -CENTER[1]]
+    partly["pointing_xds"].POINTING_BEAM[-1] = away
+    record, phase_centers = preflight(
+        {
+            "away": measurement_set(center=away, w=1e6),
+            "partly": partly,
+            "used": used,
+        },
+        **mosaic,
+    )
+    assert record["n_time_outside_image"] == N_TIME + 1
+    assert record["largest_w_phase"] == expected["largest_w_phase"] > 0
+    assert dict(
+        zip(
+            phase_centers.measurement_set.values,
+            phase_centers.N_TIME_USED.values.tolist(),
+            strict=True,
+        )
+    ) == {"away": [0, 0], "partly": [N_TIME - 1] * 2, "used": [N_TIME] * 2}
+
+
+def test_a_beam_must_reach_a_mosaic_in_each_of_its_channels():
+    """The channels at 5 GHz have a Measurement Set of their own."""
+    options = {
+        "frequency": (3.0e9, 3.1e9, 5.0e9, 5.1e9),
+        "mode": CUBE_MOSAIC,
+        "gridder": "aw_projection",
+    }
+    ps_xdt = {"low": measurement_set(), "high": measurement_set(frequency=5e9)}
+    preflight(ps_xdt, **options)
+    ps_xdt["high"] = measurement_set(frequency=5e9, center=CENTER + [0.0, 0.05])
+    with pytest.raises(ValueError, match="No beam reaches the image at 5.1 GHz"):
+        preflight(ps_xdt, **options)

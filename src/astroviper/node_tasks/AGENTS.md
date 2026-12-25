@@ -12,7 +12,10 @@ The distributed application creates the stores.
   loads the processing set with `load_sub_datasets=True` and calls
   `add_observation_geometry` once, before it selects channels. With `beam_models`
   the cube task also opens the models and subtracts the known sources at this place
-  (`_prepare_wide_field`).
+  (`_prepare_wide_field`). In the task of a mosaic the integrations whose beams do not
+  reach the image are left out before that, and those that a channel does not use before
+  the channel is imaged. After the subtraction the Measurement Sets that differ only in
+  their times are joined.
 - `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
   (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
   the same output.

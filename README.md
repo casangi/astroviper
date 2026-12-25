@@ -67,6 +67,22 @@ pre-commit install          # installs ruff + nbstripout git hooks
   `scikit-build-core` caches in `build/{wheel_tag}/`; if a build behaves oddly,
   delete `build/` and reinstall. The -e creates an editable Python installation.
 
+## Imaging applications
+
+| Application | For | Result |
+|---|---|---|
+| `image_cube_single_field` | one phase centre | a cube; with `beam_models`, in full polarization with the beam, the pointing and the parallactic angle of each antenna |
+| `image_cube_mosaic` | many phase centres in one image, also an observation that scans | a cube with the beams of the antennas (`beam_models`) and the same noise everywhere |
+| `image_continuum_single_field` | one phase centre | one image of all channels, also with Taylor terms |
+
+All three are in `astroviper.distributed_applications.imaging`. An application images all fields and epochs that its
+processing set holds. To image a part of them, select it before.
+
+`image_cube_mosaic` cleans one image of all pointings. They share one uv grid, and the visibilities of the model
+are predicted for each antenna with its own beam and pointing. Its images `SKY_RESIDUAL`, `SKY_MODEL` and
+`SKY_RESTORED` are the sky times `PRIMARY_BEAM`, so that their noise is flat. `SKY_RESTORED_PRIMARY_BEAM_CORRECTED`
+is the sky, and its noise goes as 1 / `PRIMARY_BEAM`.
+
 ## Fast CPU and GPU kernels
 
 The imaging, point spread function, feather and simulation drivers take an

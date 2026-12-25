@@ -1,0 +1,74 @@
+"""The descriptions of parameters that functions share."""
+
+import inspect
+import re
+
+import pytest
+
+from astroviper.distributed_applications import imaging as applications
+from astroviper.node_tasks import imaging as node_tasks
+from astroviper.utils.param_docs import _load_registry, _parameter_texts
+
+
+def test_the_texts_of_a_function_in_a_file(tmp_path):
+    path = tmp_path / "make_something.py"
+    path.write_text(
+        '''
+def helper(size):
+    """Another function.
+
+    Parameters
+    ----------
+    size : int
+        Not this one.
+    """
+
+
+def make_something(size, name: str = "a"):
+    """Make something.
+
+    Parameters
+    ----------
+    size : int
+        Its size, pixels.
+    name : str, optional
+        One of
+
+        - ``"a"``, and
+        - ``"b"`` : both.
+
+    Returns
+    -------
+    None
+    """
+'''
+    )
+    assert _parameter_texts(path) == {
+        "size": "Its size, pixels.",
+        "name": 'One of\n\n- ``"a"``, and\n- ``"b"`` : both.',
+    }
+
+
+@pytest.mark.parametrize("layer", [applications, node_tasks])
+def test_a_mosaic_takes_the_texts_of_one_field(layer):
+    """All those that it has no text of its own for: the functions have the same
+    parameters."""
+    mosaic, one_field = (
+        dict(
+            re.findall(
+                r"^(\w+) *:.*\n((?:(?: .*)?\n)+)",
+                inspect.getdoc(function).split("Parameters\n----------\n")[1],
+                flags=re.MULTILINE,
+            )
+        )
+        for function in (layer.image_cube_mosaic, layer.image_cube_single_field)
+    )
+    parameters = inspect.signature(layer.image_cube_mosaic).parameters
+    assert set(parameters) <= set(mosaic)
+    registry = _load_registry()
+    of_one_field = [
+        name for name in parameters if f"image_cube_mosaic.{name}" not in registry
+    ]
+    assert of_one_field
+    for name in of_one_field:
+        assert mosaic[name].strip() == one_field[name].strip(), name

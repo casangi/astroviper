@@ -71,3 +71,8 @@ registry, not from a copy.
 
 Do not edit such a description in a docstring: `sync` replaces it. The line
 `name : type, default` stays in the docstring of each function.
+
+The application and the node task of a mosaic have the parameters of those of one
+field. `_TEXTS_FROM` tells `sync` to copy a description that is in no registry from
+there. So write it in the docstring of one field, or, if a mosaic needs its own words,
+in the registry under `"image_cube_mosaic.<parameter>"`.

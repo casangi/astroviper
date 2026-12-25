@@ -17,7 +17,8 @@ terms of one image are solved together. All results have the same form.
 1. Derive from the family that has the correct input. Set the constants:
    `imaging_kinds`, `n_taylor_terms_range`, `own_controls` and those for the
    options (`records_iteration_history`, `subtracts_double_size_psf`,
-   `peak_residual_can_rise`). The configuration checks read them.
+   `peak_residual_can_rise`). The configuration checks read them. The memory
+   estimate of a task reads `changes_one_pixel_per_iteration`.
 2. Add the class to `deconvolver_registry.py`.
 3. Change the residual and the model in place. Do not copy a cube.
 4. Read `threshold_per_cycle` and `max_iter_per_cycle_updated` for each plane,

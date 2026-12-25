@@ -35,6 +35,7 @@ from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.unit.processing_functions.imaging import exact_small_mosaic
 
 PF = "astroviper.processing_functions"
 COUNT = "processing_function_threads"
@@ -166,6 +167,15 @@ REACHED = {
         "fft.ifft2[numpy]",
         "hogbom.clean_cube",
     },
+    "R10": {
+        "aw_projection_grid_cpp.aw_projection_grid",
+        "beam_model_cpp.sample_jones",
+        VISIBILITY_KERNEL,
+        AA_GRID,
+        IMAGE_IFFT2,
+        "hogbom.clean_cube",
+    }
+    | RESTORE,
     "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "I2": DFT_KERNELS | {"hogbom.clean_cube_many_threads"},
     "I3": DFT_KERNELS | {"aspclean.clean_cube"},
@@ -522,6 +532,19 @@ def _feather(inputs, threads, directory):
     return result, store
 
 
+def _mosaic(inputs, threads, directory):
+    store = str(directory / "mosaic.img.zarr")
+    arguments = exact_small_mosaic.write_small_mosaic(directory)
+    controls = {**arguments["cycle_control_params"], "max_cycles": 2}
+    with dask.config.set(scheduler="synchronous"):
+        result = distributed_applications.imaging.image_cube_mosaic(
+            **{**arguments, "cycle_control_params": controls},
+            image_store=store,
+            processing_function_threads=threads,
+        )
+    return result, store
+
+
 def _components(inputs, threads, directory):
     store = str(directory / "simulated.ps.zarr")
     return _simulate(store, threads), store
@@ -566,6 +589,7 @@ RUNS = {
         },
         fft_backend="numpy",
     ),
+    "R10": _mosaic,
     "I1": partial(
         _cube,
         weighting=BRIGGS,
@@ -707,7 +731,7 @@ def test_every_count_consumer_is_reached(three_thread_runs):
 def test_the_count_is_recorded(three_thread_runs):
     """The cube, continuum and simulator results record 3, and so does
     Delphi's parameters file."""
-    for run in ("R1", "R2", "R3", "R6", "I1", "I2", "I3", "I4", "I5", "I6"):
+    for run in ("R1", "R2", "R3", "R6", "R10", *IDENTITY_RUNS):
         resources = three_thread_runs[run]["result"]["compute_resources"]
         assert resources[COUNT] == 3, run
     with open(three_thread_runs["R5"]["output"]) as parameters_file:

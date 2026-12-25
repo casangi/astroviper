@@ -97,6 +97,7 @@ IMAGING_TIMING_PHASES = [
             ("load visibilities", "T_load"),
             ("beam models and geometry", "T_observation_geometry"),
             ("known sources", "T_subtract_sky_components"),
+            ("join of the Measurement Sets", "T_join_measurement_sets"),
             ("channel loop bookkeeping", "T_channel_bookkeeping"),
             ("image statistics", "T_image_statistics"),
             ("find_continuum first round", "T_find_continuum_first_round"),

@@ -92,6 +92,75 @@ def region_margin(img_xds, psf_region_size):
     )
 
 
+def region_squares(img_xds, psf_region_size):
+    """The squares of a mosaic.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image. Its coordinates ``l`` and ``m`` are read.
+    psf_region_size : float, rad
+
+    Returns
+    -------
+    numpy.ndarray, [n_square, 4] int
+        The first pixel of each square and the one after its last along ``l``, and the same
+        along ``m``, from :func:`region_edges`.
+    """
+    edges = [region_edges(img_xds[axis].values, psf_region_size) for axis in ("l", "m")]
+    return np.array(
+        [
+            (*rows, *columns)
+            for rows in pairwise(edges[0])
+            for columns in pairwise(edges[1])
+        ]
+    )
+
+
+def region_psf_bytes(img_xds, psf_region_size, radius, power_beam, pointing_lm):
+    """The size of the PSFs of the regions, before they are made. An application needs it for
+    the number of its tasks.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image. Its coordinates ``l`` and ``m`` are read.
+    psf_region_size : float, rad
+    radius, power_beam : numpy.ndarray, [n_radius]
+        The round beam of the gridder in the channel, and its radii in rad.
+    pointing_lm : numpy.ndarray, [n_pointing, 2]
+        Direction cosines ``(l, m)`` of the pointings about the tangent point.
+
+    Returns
+    -------
+    int
+        Bytes for one channel, with a PSF for each square that a beam reaches. The limit of
+        the primary beam can leave out some of them.
+    """
+    squares = region_squares(img_xds, psf_region_size)
+    first, last = squares[:, ::2], squares[:, 1::2]
+    axes = [img_xds[axis].values for axis in ("l", "m")]
+    cell = np.array([axis[1] - axis[0] for axis in axes])
+    middle = [axis[0] for axis in axes] + 0.5 * (first + last - 1) * cell
+    beyond = np.abs(pointing_lm[:, None] - middle) - 0.5 * (last - first) * abs(cell)
+    distance = np.hypot(*np.moveaxis(np.maximum(beyond, 0.0), -1, 0))
+    n_region = np.count_nonzero((distance < radius[-1]).any(axis=0))
+    n_half = _half_window(axes, squares, round_beam_width(radius, power_beam))
+    return int(n_region * np.prod(2 * n_half) * np.dtype(np.float32).itemsize)
+
+
+def _half_window(axes, squares, beam_width):
+    """``[2]`` half of the pixels of the window of a PSF along ``l`` and ``m``, for a round
+    beam of the width (FWHM) ``beam_width`` (rad)."""
+    n_side = np.max(squares[:, 1::2] - squares[:, ::2], axis=0)
+    cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
+    n_window = np.maximum(
+        _WINDOW_BEAM_WIDTHS * beam_width / cell, _WINDOW_REGIONS * n_side
+    )
+    # No two pixels of the image are farther from each other.
+    return np.minimum(np.ceil(n_window / 2), [axis.size for axis in axes]).astype(int)
+
+
 def make_region_point_spread_functions(
     ps_xdt,
     img_xds,
@@ -180,14 +249,7 @@ def make_region_point_spread_functions(
         If ``psf_region_size`` is smaller than a pixel.
     """
     axes = [img_xds[axis].values for axis in ("l", "m")]
-    edges = [region_edges(axis, psf_region_size) for axis in axes]
-    squares = np.array(
-        [
-            (*rows, *columns)
-            for rows in pairwise(edges[0])
-            for columns in pairwise(edges[1])
-        ]
-    )
+    squares = region_squares(img_xds, psf_region_size)
     data_group = img_xds.attrs["data_groups"][image_data_group_name]
     # The primary beam is the same in all polarization planes.
     primary_beam = img_xds[data_group["primary_beam"]].isel(time=0, polarization=0)
@@ -202,17 +264,15 @@ def make_region_point_spread_functions(
 
     # An even number of pixels for each channel; the array has the largest one.
     n_pixel = np.array([axis.size for axis in axes])
-    n_side = np.max(squares[:, 1::2] - squares[:, ::2], axis=0)
-    n_half = np.empty((n_channel, 2), int)
     gcf_xds = setup_products["gcf_xds"]
-    for channel, power_beam in enumerate(gcf_xds.ROUND_BEAM.values):
-        width = _WINDOW_BEAM_WIDTHS * round_beam_width(
-            gcf_xds.radius.values, power_beam
-        )
-        for i, axis in enumerate(axes):
-            n_window = max(width / abs(axis[1] - axis[0]), _WINDOW_REGIONS * n_side[i])
-            # No two pixels of the image are farther from each other.
-            n_half[channel, i] = min(np.ceil(n_window / 2), n_pixel[i])
+    n_half = np.array(
+        [
+            _half_window(
+                axes, squares, round_beam_width(gcf_xds.radius.values, power_beam)
+            )
+            for power_beam in gcf_xds.ROUND_BEAM.values
+        ]
+    )
     n_l, n_m = n_center = n_half.max(axis=0)
     psf = np.zeros((1, n_channel, n_region, 2 * n_l, 2 * n_m), np.float32)
     side_lobe = np.zeros((1, n_channel, n_region))

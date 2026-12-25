@@ -2,6 +2,7 @@
 the exact interferometer."""
 
 import functools
+import importlib
 import re
 
 import numpy as np
@@ -35,6 +36,10 @@ from astroviper.utils.io.measurement_set_v2_input import msv2_engine_available
 from tests.unit.processing_functions.imaging import exact_small_field as field
 
 _ENGINE_AVAILABLE, _ENGINE_REASON = msv2_engine_available()
+# The package has the function under the name of its module.
+APPLICATION = importlib.import_module(
+    calculate_mapping_parallelism_for_cube_imaging.__module__
+)
 
 KEEP = ["sky_residual", "sky_model", "primary_beam"]
 # The first source is subtracted before the imaging.
@@ -203,8 +208,8 @@ def test_the_parallelism_counts_the_visibilities(
 ):
     """The first image channel of the field has the most of them: 7 times of 28 baselines
     in one channel and 5 times of 15 baselines in two. As the second channel of an image it
-    has the same, and other data are left out. A correlation takes 101 bytes (measured),
-    and the images take 6 planes for each polarization."""
+    has the same, and other data are left out. The store has 8 + 4 + 1 bytes for each of the
+    four correlations of a sample, and 24 for the coordinates of a baseline."""
     image_params = {
         **stored_small_field["image_params"],
         "polarization_coords": list(stokes),
@@ -213,18 +218,19 @@ def test_the_parallelism_counts_the_visibilities(
     }
     seen = []
 
-    def chunking(n_frequency, memory_per_frequency, **_):
-        seen.append(memory_per_frequency)
+    def mapping(*_, bytes_beside_images, **__):
+        seen.append(bytes_beside_images["visibilities"])
         raise InterruptedError
 
     monkeypatch.setattr(
-        "astroviper.utils.data_partitioning.calculate_frequency_chunking", chunking
+        APPLICATION, "calculate_mapping_parallelism_for_cube_imaging", mapping
     )
     with pytest.raises(InterruptedError):
         image(stored_small_field, tmp_path / "none.img.zarr", image_params=image_params)
-    visibility_bytes = 101 * len(stokes) * (7 * 28 + 5 * 15 * 2)
-    image_bytes = 3 * (8 + 4) * len(stokes) * 48 * 64
-    assert seen == [pytest.approx(1.2 * (image_bytes + visibility_bytes) / 1024**3)]
+    n_sample, coordinates = 7 * 28 + 5 * 15 * 2, 24 * (7 * 28 + 5 * 15)
+    stored = 13 * 4 * n_sample + coordinates
+    used = 13 * len(stokes) * n_sample + coordinates
+    assert seen == [(int(2.3 * stored), int(2.2 * used))]
 
 
 @pytest.fixture(scope="module")
@@ -278,12 +284,14 @@ def test_the_parallelism_counts_the_tables_of_the_beams(
     no uv planes while the degridder works."""
     seen = []
 
-    def chunking(*_, constant_memory, **options):
-        seen.append(constant_memory)
+    def mapping(*_, bytes_beside_images, degridder_bytes, **__):
+        parts = ("uv planes", "tables of the beams")
+        seen.extend(bytes_beside_images[part] for part in parts)
+        seen.append(degridder_bytes)
         raise InterruptedError
 
     monkeypatch.setattr(
-        "astroviper.utils.data_partitioning.calculate_frequency_chunking", chunking
+        APPLICATION, "calculate_mapping_parallelism_for_cube_imaging", mapping
     )
     with pytest.raises(InterruptedError):
         image(
@@ -307,8 +315,12 @@ def test_the_parallelism_counts_the_tables_of_the_beams(
     center = np.zeros((1, 2))
     planes, table = aw_projection_bytes(img_xds, center, models, 4, np.complex64, 4)
     degridder = degridder_bytes(img_xds, center, models, 1e-3, n_table_frequency=2)
-    assert planes < degridder
-    assert seen == [pytest.approx(1.2 * (table + degridder) / 1024**3)]
+    # The products of the Jones matrices take 0.1 GiB. Two sky models have at most 12 bytes
+    # for each pixel of the four planes.
+    of_table = int(1.2 * table) + int(0.1 * 1024**3)
+    of_models = 2 * 4 * 48 * 64 * 12
+    of_degridder = int(1.2 * (degridder - planes)) + of_models
+    assert seen == [(0, int(1.2 * planes)), (0, of_table), of_degridder]
 
 
 def test_a_degridder_that_does_not_fit_is_no_error(monkeypatch):
@@ -327,11 +339,13 @@ def test_a_degridder_that_does_not_fit_is_no_error(monkeypatch):
             **memory,
         )
 
-    assert n_task() == n_task(degridder_bytes=10**9) == 4 and not warnings
-    assert n_task(degridder_bytes=2 * 10**9) == 8
-    assert "degridder needs up to 2.24 GiB" in warnings[0]
+    assert n_task() == n_task(degridder_bytes=2**30) == 4 and not warnings
+    # The two never work at the same time.
+    assert n_task(degridder_bytes=2**30, deconvolver_bytes=2**30) == 4 and not warnings
+    assert n_task(degridder_bytes=2**31) == 8
+    assert "The degridder needs up to 2 GiB" in warnings[0]
     with pytest.raises(AssertionError, match="Not enough cluster memory"):
-        n_task(gridder_bytes=2 * 10**9)
+        n_task(bytes_beside_images={"uv planes": (0, 2**31)})
 
 
 def test_one_task_that_reads_with_xradio(run, stored_small_field, tmp_path):

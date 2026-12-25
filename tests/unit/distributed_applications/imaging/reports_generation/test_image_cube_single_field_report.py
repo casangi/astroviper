@@ -323,10 +323,11 @@ def test_report_after_the_run(processing_set, tmp_path):
         restoration_output="apparent",
     )
     assert result["report"] is None
-    # the arguments of the report function but those make_report passes itself
+    # the arguments of the report function but those make_report passes itself, here or
+    # for a mosaic
     assert set(result["report_arguments"]) == set(
         signature(image_cube_single_field_report).parameters
-    ) - {"return_dict", "report", "thread_info"}
+    ) - {"return_dict", "report", "thread_info", "application_name"}
     copied = pickle.loads(pickle.dumps(result))
     path = make_report(copied)
     assert copied.keys() == result.keys() and copied["report"] is None  # not modified

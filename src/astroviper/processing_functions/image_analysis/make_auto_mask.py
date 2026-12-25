@@ -33,6 +33,8 @@ AUTO_MASK_DEFAULTS = {
     "min_percent_change": -1.0,
     "fast_noise": True,
 }
+# Defaults with beam models, which give Q, U and V of sources of both signs.
+WIDE_FIELD_AUTO_MASK = {"negative_threshold": None}
 
 MAD_TO_SIGMA = 1.4826
 # Half width of the smoothing kernel in units of its major axis FWHM.
@@ -101,21 +103,31 @@ def _location_and_noise(plane, support, previous_mask, fast_noise):
     return location, noise
 
 
-def _plane_thresholds(peak, sidelobe, location, noise, params):
-    """Threshold of the mask, of its growth and of negative features.
+def _plane_levels(peak, sidelobe, noise, params, stokes):
+    """How far from the median of a plane the mask starts and grows, and how far below it
+    a negative feature starts.
 
     Returns
     -------
     tuple
-        The mask, growth and negative thresholds as floats, each including the
-        median ``location``, and a bool: the noise sets the mask threshold.
+        The levels of the mask, of its growth and of the negative features, as floats, and
+        a bool: the noise sets the level of the mask. The level of the negative features is
+        ``None`` in a plane whose mask treats them as the positive ones, and inf if it takes
+        none.
     """
     sidelobe_level = sidelobe * params["sidelobe_threshold"] * peak
     noise_level = params["noise_threshold"] * noise
+    negative_threshold = params["negative_threshold"]
+    if negative_threshold is None and stokes in ("Q", "U", "V"):
+        negative_level = None
+    elif negative_threshold:
+        negative_level = max(sidelobe_level, negative_threshold * noise)
+    else:
+        negative_level = math.inf
     return (
-        max(sidelobe_level, noise_level) + location,
-        max(sidelobe_level, params["low_noise_threshold"] * noise) + location,
-        location - max(sidelobe_level, params["negative_threshold"] * noise),
+        max(sidelobe_level, noise_level),
+        max(sidelobe_level, params["low_noise_threshold"] * noise),
+        negative_level,
         noise_level > sidelobe_level,
     )
 
@@ -201,6 +213,7 @@ def _update_plane_mask(
     delta,
     threshold_reached,
     params,
+    stokes,
     fft_backend="scipy",
 ):
     """The mask of one plane after one residual update.
@@ -224,6 +237,8 @@ def _update_plane_mask(
         ``threshold``; only then does ``min_percent_change`` stop its mask.
     params : dict
         Complete ``auto_mask_params``.
+    stokes : str
+        Stokes parameter of the plane.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library of the smoothing.
 
@@ -249,17 +264,15 @@ def _update_plane_mask(
     location, noise = _location_and_noise(
         plane, support, previous_mask, params["fast_noise"]
     )
-    mask_threshold, grow_threshold, negative_threshold, noise_sets_threshold = (
-        _plane_thresholds(
-            max(
-                float(plane.max(where=support, initial=-np.inf)),
-                -float(plane.min(where=support, initial=np.inf)),
-            ),
-            sidelobe,
-            location,
-            noise,
-            params,
-        )
+    mask_level, grow_level, negative_level, noise_sets_level = _plane_levels(
+        max(
+            float(plane.max(where=support, initial=-np.inf)),
+            -float(plane.min(where=support, initial=np.inf)),
+        ),
+        sidelobe,
+        noise,
+        params,
+        stokes,
     )
 
     major_pixels = params["smooth_factor"] * major / delta
@@ -280,21 +293,32 @@ def _update_plane_mask(
         / (4.0 * math.log(2.0) * delta**2)
     )
 
-    mask = plane > mask_threshold
-    if params["min_beam_fraction"] > 0:
-        mask = prune(mask & support, prune_pixels)
-    mask = _smooth_and_cut(mask, kernel, params["cut_threshold"], fft_backend)
+    def features(beyond):
+        """What the mask takes on one side of the median. ``beyond(level)`` are the pixels
+        on this side that are farther from it than ``level``."""
+        found = beyond(mask_level)
+        if params["min_beam_fraction"] > 0:
+            found = prune(found & support, prune_pixels)
+        found = _smooth_and_cut(found, kernel, params["cut_threshold"], fft_backend)
+        if params["grow_iterations"] > 0 and previous_mask.any():
+            grown = _grow(previous_mask, beyond(grow_level), params["grow_iterations"])
+            if params["min_beam_fraction"] > 0 and params["grow_prune"]:
+                grown = prune(grown, prune_pixels)
+            found |= _smooth_and_cut(
+                grown, kernel, params["cut_threshold"], fft_backend
+            )
+        return found
+
+    mask = features(lambda level: plane > location + level)
     mask |= previous_mask
-
-    if params["grow_iterations"] > 0 and previous_mask.any():
-        grown = _grow(previous_mask, plane > grow_threshold, params["grow_iterations"])
-        if params["min_beam_fraction"] > 0 and params["grow_prune"]:
-            grown = prune(grown, prune_pixels)
-        mask |= _smooth_and_cut(grown, kernel, params["cut_threshold"], fft_backend)
-
-    if params["negative_threshold"] > 0:
+    if negative_level is None:
+        mask |= features(lambda level: plane < location - level)
+    elif math.isfinite(negative_level):
         mask |= _smooth_and_cut(
-            plane < negative_threshold, kernel, params["cut_threshold"], fft_backend
+            plane < location - negative_level,
+            kernel,
+            params["cut_threshold"],
+            fft_backend,
         )
 
     mask &= support
@@ -302,7 +326,7 @@ def _update_plane_mask(
     n_previous = int(np.count_nonzero(previous_mask))
     change = abs(n_pixels - n_previous)
     fraction = params["min_percent_change"] / 100.0
-    stop = noise_sets_threshold and (
+    stop = noise_sets_level and (
         n_pixels == 0
         or (
             fraction >= 0
@@ -337,9 +361,10 @@ def make_auto_mask(
     ``min_beam_fraction`` clean beams, smoothed with ``smooth_factor`` clean
     beams and cut at ``cut_threshold`` of the peak of the smoothed mask. A mask
     of the preceding residual update also grows through the pixels above the
-    larger of the sidelobe level and ``low_noise_threshold`` times the noise,
-    and with ``negative_threshold`` above 0 the mask takes the negative features
-    too. A mask never loses pixels, except in ``planes_without_model``.
+    larger of the sidelobe level and ``low_noise_threshold`` times the noise.
+    With ``negative_threshold`` above 0 the mask takes the negative features too,
+    smoothed only. With ``None`` the planes Q, U and V treat them exactly as the
+    positive ones. A mask never loses pixels, except in ``planes_without_model``.
 
     Parameters
     ----------
@@ -454,6 +479,7 @@ def make_auto_mask(
     sidelobe = img_xds[group["max_sidelobe_point_spread_function"]]
     sidelobe = sidelobe.transpose(*plane_dims).values
     delta = abs(float(img_xds.l[1] - img_xds.l[0]))
+    stokes = img_xds.polarization.values
 
     if planes_stopped is None:
         _warn_when_unresolved_sources_are_pruned(sidelobe, params)
@@ -484,6 +510,7 @@ def make_auto_mask(
                 delta,
                 bool(threshold_reached[index]),
                 params,
+                stokes[index[2]],
                 fft_backend,
             )
             planes_stopped[index] = stop and not planes_without_model[index]

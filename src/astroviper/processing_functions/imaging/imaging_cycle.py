@@ -355,8 +355,8 @@ def imaging_cycle(
           image-sized PSF either way. Costs a second PSF per channel (four
           times the pixels, kept through the channel's cycles) and a
           subtraction over the whole image at every iteration. Hogbom
-          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
-          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum
+          imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA
           equivalent.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
@@ -641,13 +641,19 @@ def imaging_cycle(
           the PSF of the image, also with regions (``psf_region_size``).
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
-          relative to the median of the noise sample.
+          relative to the median of the noise sample. A large image has more
+          peaks of the noise: in 600,000 beams about 150 are above 4.0 times
+          the noise and 3 above 5.0. Use 5.0 or more for a mosaic.
         - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
           through the pixels above this times the noise or, when larger, the
           sidelobe level.
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
-          lower, minus the sidelobe level.
+          lower, minus the sidelobe level, and smooths them. With ``None``, the
+          default of the cube applications with ``beam_models``, it takes none
+          in I. In Q, U and V, whose sources have both signs, it treats the
+          negative features as the positive ones: the same thresholds, pruning,
+          smoothing and growth.
         - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
           smoothed with the clean beam scaled by this.
         - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
@@ -800,8 +806,9 @@ def imaging_cycle(
         weight is not positive or its visibility not finite, or if its ``uvw`` is not
         finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. The other
-        imaging applications do not take beam models.
+        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
+        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
+        models.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.
@@ -998,6 +1005,9 @@ def imaging_cycle(
     cycle_control_state = make_cycle_control_state_from_params(cycle_control_params)
     smallest_primary_beam = None
     if beam_models is not None:
+        from astroviper.processing_functions.image_analysis.make_auto_mask import (
+            WIDE_FIELD_AUTO_MASK,
+        )
         from astroviper.processing_functions.imaging.config_check.wide_field import (
             SMALLEST_PRIMARY_BEAM_LIMIT,
             check_wide_field_data,
@@ -1008,6 +1018,8 @@ def imaging_cycle(
             wide_field_warnings,
         )
 
+        if auto_mask_params is not None:
+            auto_mask_params = {**WIDE_FIELD_AUTO_MASK, **auto_mask_params}
         img_xds.attrs["measurement_equation"] = check_wide_field_data(
             ps_xdt, img_xds, locals(), log_warnings=log_warnings, mode=mode
         )
@@ -1304,7 +1316,9 @@ def imaging_cycle(
         )
         if log_warnings:
             for message in wide_field_warnings(
-                combined_imaging_dict, cycle_control_params["primary_beam_limit"]
+                combined_imaging_dict,
+                cycle_control_params["primary_beam_limit"],
+                img_xds.frequency.values,
             ):
                 logger.warning(message)
 

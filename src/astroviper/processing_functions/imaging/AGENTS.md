@@ -149,7 +149,8 @@ and parallactic angle.
   (`polarization_to_north.py`).
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
-  (`WIDE_FIELD_CYCLE_CONTROL`).
+  (`WIDE_FIELD_CYCLE_CONTROL`). So has the automatic mask (`WIDE_FIELD_AUTO_MASK`):
+  it also takes the negative sources of Q, U and V.
 - For the same reason a change of the model can be too long, most of all where the
   emission is extended: then the residual grows from cycle to cycle. `imaging_cycle`
   calls `remember_model_step` before each model update and `take_model_step` after the
@@ -183,15 +184,18 @@ without the w term, `a_projection`. They share the functions of
 FFTs and the factor of the layer.
 
 - `image_cube_mosaic` runs the imaging cycles of one field with `ImagerCubeMosaic`. The
-  caller prepares the data, in this order: `add_observation_geometry`,
-  `drop_times_outside_image` (with the radius from `mosaic_beam.py::round_beam_radius`),
+  caller, in a run of the application its node task, prepares the data in this order:
+  `add_observation_geometry`, `find_times_that_reach_image`, `drop_times_outside_image`,
   `subtract_sky_components`, `join_measurement_sets`.
 - `join_measurement_sets` is there because a gridder makes its FFTs for each
   Measurement Set, and a mosaic often has one for each field. The images are the same
   without it.
-- `drop_times_outside_image` knows the beam of the lowest channel only. In a higher
-  channel a pointing that is left may not reach the image. The gridder and the weight
-  matrix must agree that its data count nothing there (`test_image_cube_mosaic.py`).
+- `config_check/mosaic.py::find_times_that_reach_image` decides, and nothing else, which
+  integrations a channel uses: those whose beams reach the image at its frequency. In the
+  setup of `ImagerCubeMosaic` the others lose their weight in this channel (NaN). So the
+  PSF, the weight matrix, the noise and the gridder count the same samples. The node task
+  also takes them out of the data of a channel before it is imaged: the images are the
+  same to the last bit for each division into tasks.
 - `ImagerCubeMosaic` runs the stages of one field and has three methods of its own. Its
   setup first makes the data group `tangent_plane`, from the group of the user, and its
   residual updates grid this group. So the data group of the user keeps its variables.
@@ -210,7 +214,9 @@ FFTs and the factor of the layer.
   by up to 0.14 of the peak, more than the largest side lobe of the PSF of the image
   (0.11). With this PSF for all sources the cycles diverge there if a model update cleans
   down to the side lobes. So the image has regions, squares of half the width of the beam
-  (`psf_region_size`).
+  (`psf_region_size`). `config_check/mosaic.py::psf_region_size` gives the default from the
+  highest frequency of the image. A run in parts calls it once, for the whole cube: each
+  channel alone would have regions of another size.
 - The PSF of a region is the image of a source in it
   (`make_region_point_spread_functions.py`): predicted like the sky model, and gridded by
   `make_residual_image`, as in a residual update. So it has all that the residual image
@@ -289,7 +295,8 @@ FFTs and the factor of the layer.
   make it fit: an image shows nothing of the error.
 - `aw_projection_bytes` and `degridder_bytes` give the memory of the uv planes and
   the tables, for an estimate of the memory of a task
-  (`_bytes_of_beam_tables` in the application of the cube).
+  (`distributed_applications/imaging/task_memory.py`). `region_psf_bytes` and
+  `largest_window` do the same for the regions of a mosaic.
 - `aw_projection_grid` and `aw_projection_degrid` call the C++ kernel.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are its reference:
   change both together. The docstring of their module has the equations and the

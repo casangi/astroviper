@@ -292,21 +292,34 @@ def write_small_field(folder, models=BEAM_MODELS):
         ("first", 3.03e9, 2, 7, ["N01", "W03", "E02", "N04", "W05", "E05", "N06", "W04"]),
         ("second", 2.98e9, 3, 5, ["W01", "E05", "N03", "E04", "N06", "W04"]),
     ):  # fmt: skip
-        _write_measurement_set(
+        write_measurement_set(
             ps_store,
             ms_name,
             {name: beam_model_map[name] for name in antennas},
             first_channel + 5e7 * np.arange(n_channel),
             n_time,
-            models,
+            models=models,
         )
+    return application_arguments(folder, ps_store, beam_model_map, models=models)
+
+
+def application_arguments(
+    folder,
+    ps_store,
+    beam_model_map,
+    sources=SOURCES,
+    image_size=IMAGE_SIZE,
+    models=BEAM_MODELS,
+):
+    """Write the beam models, and return the arguments that image a stored field without its
+    first source."""
     zarr.consolidate_metadata(ps_store)
     beam_models = []
     for number, model in enumerate(models):
         path = str(folder / f"dish_{number}.arm.zarr")
         beam_dataset(model, "circular").to_zarr(path, group="model", consolidated=False)
         beam_models.append(f"{path}/model")
-    pixel, stokes = SOURCES[0]
+    pixel, stokes = sources[0]
     flux = TO_CORRELATIONS["circular"] @ stokes
     return {
         "ps_store": ps_store,
@@ -316,11 +329,11 @@ def write_small_field(folder, models=BEAM_MODELS):
             {
                 "kind": "point",
                 "flux": SPECTRUM[:, None] * flux,
-                "ra_dec": source_ra_dec(VLA_CENTER, pixel),
+                "ra_dec": source_ra_dec(VLA_CENTER, pixel, image_size),
             }
         ],
         "image_params": {
-            "image_size": IMAGE_SIZE,
+            "image_size": image_size,
             "cell_size": np.array([-CELL, CELL]),
             "phase_direction": np.array(VLA_CENTER),
             "polarization_coords": list("IQUV"),
@@ -337,11 +350,21 @@ def write_small_field(folder, models=BEAM_MODELS):
     }
 
 
-def _write_measurement_set(
-    ps_store, ms_name, beam_model_map, frequency, n_time, models
+def write_measurement_set(
+    ps_store,
+    ms_name,
+    beam_model_map,
+    frequency,
+    n_time,
+    phase_center=VLA_CENTER,
+    pointing_offset=0.0,
+    sources=SOURCES,
+    image_size=IMAGE_SIZE,
+    models=BEAM_MODELS,
 ):
-    """One Measurement Set v4 of :func:`write_small_field`. ``beam_model_map`` has the names
-    of its antennas."""
+    """One Measurement Set v4 of a stored field. ``beam_model_map`` has the names of its
+    antennas, and ``phase_center`` ``[n_time, 2]`` (rad) is that of each time. All antennas
+    point ``pointing_offset`` ``[n_time, 2]`` (rad on the sky) beside it."""
     antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
     antenna_xds = antenna_xds.sel(antenna_name=list(beam_model_map))
     n_antenna = len(beam_model_map)
@@ -362,9 +385,13 @@ def _write_measurement_set(
         "freq_delta": frequency[1] - frequency[0],
         "n_channels": len(frequency),
     }
+    phase_center = np.broadcast_to(phase_center, (n_time, 2))
+    field_center, field_index = np.unique(phase_center, axis=0, return_inverse=True)
+    field_name = np.array([f"field_{i}" for i in range(len(field_center))])
     rng = np.random.default_rng(n_time)
-    pointing = rng.normal(0.0, 0.3 * ARCMIN, (n_time, n_antenna, 2))
-    pointing = VLA_CENTER + pointing / [np.cos(VLA_CENTER[1]), 1.0]
+    pointing = rng.normal(0.0, 0.3 * ARCMIN, (n_antenna, n_time, 2)) + pointing_offset
+    pointing[..., 0] /= np.cos(VLA_CENTER[1])
+    pointing = phase_center[:, None] + pointing.transpose(1, 0, 2)
     path = create_empty_measurement_set_v4_on_disk(
         ps_store,
         ms_name,
@@ -373,10 +400,10 @@ def _write_measurement_set(
             make_frequency_coordinate(channels),
             CORRELATIONS["circular"],
             antenna_xds,
-            np.full(n_time, "field"),
+            field_name[field_index.ravel()],
         ),
         antenna_xds,
-        make_field_and_source_xds(np.array(["field"]), np.array([VLA_CENTER]), "icrs"),
+        make_field_and_source_xds(field_name, field_center, "icrs"),
         parallel_coords={},
         double_precision=False,
         pointing_xds=make_pointing_xds(
@@ -386,7 +413,7 @@ def _write_measurement_set(
     ms_xdt = xr.open_datatree(path, engine="zarr", consolidated=False)
     position = antenna_xds.ANTENNA_POSITION.values
     uvw = calculate_antenna_uvw(
-        position, position.mean(axis=0), ms_xdt.time.values, VLA_CENTER
+        position, position.mean(axis=0), ms_xdt.time.values, phase_center
     )
     antenna1, antenna2 = baseline_antennas(ms_xdt)
     uvw = uvw[:, antenna1] - uvw[:, antenna2]
@@ -400,8 +427,10 @@ def _write_measurement_set(
             frequency,
             True,
             np.array([TO_CORRELATIONS["circular"] @ stokes for _, stokes in sources]),
-            np.array([source_ra_dec(VLA_CENTER, pixel) for pixel, _ in sources]),
-            np.tile(VLA_CENTER, (n_time, 1)),
+            np.array(
+                [source_ra_dec(VLA_CENTER, pixel, image_size) for pixel, _ in sources]
+            ),
+            phase_center,
             pointing,
             zenith,
             receptor_angle,
@@ -410,8 +439,8 @@ def _write_measurement_set(
         ).sum(axis=-1)
 
     image_channel = np.abs(frequency[:, None] - STORED_FREQUENCY).argmin(axis=1)
-    visibility = SPECTRUM[image_channel][:, None] * visibilities(SOURCES[:1])
-    visibility += visibilities(SOURCES[1:])
+    visibility = SPECTRUM[image_channel][:, None] * visibilities(sources[:1])
+    visibility += visibilities(sources[1:])
     flag = np.zeros(visibility.shape, bool)
     flag[1, 2, 0, 1] = True
     visibility[1, 2, 0] = 100.0

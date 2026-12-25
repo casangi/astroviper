@@ -159,7 +159,7 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
     return {"cube_channel_sampling": diagnostics}
 
 
-def preflight_wide_field_inputs(processing_set, img_xds, config):
+def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     """Check what imaging with beam models needs of the stored data, before a run writes.
 
     Of the variables of the Measurement Sets only ``uvw`` is read, in blocks of times.
@@ -177,12 +177,20 @@ def preflight_wide_field_inputs(processing_set, img_xds, config):
         ``processing_function_threads``, ``processing_set_data_group_name``,
         ``clean_mask`` as an array, and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
+    mode : ImagingMode
+        One field or a mosaic.
 
     Returns
     -------
-    dict
-        The attribute ``measurement_equation`` of the image, from
-        :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`.
+    measurement_equation : dict
+        The attribute of this name of the image, from
+        :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`,
+        and for a mosaic with regions ``psf_region_size``, their size (rad) for all tasks,
+        from
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.psf_region_size`.
+    phase_centers : xarray.Dataset or None
+        For a mosaic, from
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.describe_phase_centers`.
 
     Raises
     ------
@@ -212,6 +220,11 @@ def preflight_wide_field_inputs(processing_set, img_xds, config):
     from astroviper.processing_functions.imaging.config_check.common import (
         selected_frequency_mask,
     )
+    from astroviper.processing_functions.imaging.config_check.mosaic import (
+        describe_phase_centers,
+        find_times_that_reach_image,
+        psf_region_size,
+    )
     from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
         check_selected_samples,
     )
@@ -226,7 +239,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config):
 
     beam_models = load_beam_models(config["beam_models"])
     group_name = config.get("processing_set_data_group_name", "corrected")
-    _, frame = image_reference_direction(img_xds)
+    direction, frame = image_reference_direction(img_xds)
 
     # --- Geometry of the observation ---
     # The selection makes new trees, which take the geometry in place of the pointing
@@ -271,10 +284,29 @@ def preflight_wide_field_inputs(processing_set, img_xds, config):
         np.array(list(beam_model_of)),
     )
 
+    is_mosaic = mode.field_layout == "mosaic"
+    reaches_image = phase_centers = None
+    if is_mosaic:
+        reaches_image = find_times_that_reach_image(
+            ps_xdt,
+            img_xds,
+            beam_models,
+            config.get("beam_params"),
+            config.get("processing_function_threads", 1),
+        )
+        phase_centers = describe_phase_centers(ps_xdt, reaches_image)
+
     largest_w = {}
     for ms_name, ms_xdt in ps_xdt.items():
         geometry_xds = ms_xdt["observation_geometry_xds"].dataset
         antenna_xds = ms_xdt["antenna_xds"].dataset
+        uvw = ms_xdt[ms_xdt.attrs["data_groups"][group_name]["uvw"]]
+        if is_mosaic:
+            # The tasks leave out the other integrations.
+            used = np.flatnonzero(reaches_image[ms_name].any("image_frequency"))
+            if not used.size:
+                continue
+            uvw, geometry_xds = uvw.isel(time=used), geometry_xds.isel(time=used)
         pointing = geometry_xds.POINTING_RA_DEC.values
         beam_model_map = geometry_xds.BEAM_MODEL_MAP.values
         check_mounts(
@@ -286,7 +318,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config):
         position = antenna_xds.ANTENNA_POSITION.transpose("antenna_name", ...).values
         telescope_name = str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
         check_elevations(
-            ms_xdt.time.values,
+            uvw.time.values,
             azimuth_axis_positions(
                 position,
                 observatory_position(telescope_name, position),
@@ -298,22 +330,49 @@ def preflight_wide_field_inputs(processing_set, img_xds, config):
             beam_model_map,
         )
         largest_w[ms_name] = _read_largest_w(
-            ms_xdt[ms_xdt.attrs["data_groups"][group_name]["uvw"]]
+            uvw,
+            geometry_xds.PHASE_CENTER_RA_DEC.values if is_mosaic else None,
+            direction,
         )
-    return check_wide_field_data(
-        ps_xdt, img_xds, {**config, "beam_models": beam_models}, largest_w=largest_w
+    measurement_equation = check_wide_field_data(
+        ps_xdt,
+        img_xds,
+        {**config, "beam_models": beam_models},
+        largest_w=largest_w,
+        reaches_image=reaches_image,
+        mode=mode,
     )
+    if is_mosaic:
+        size = psf_region_size(
+            {ms_name: ps_xdt[ms_name] for ms_name in largest_w},
+            img_xds,
+            beam_models,
+            config.get("beam_params"),
+            config["cycle_control_params"],
+            config.get("processing_function_threads", 1),
+        )
+        if size is not None:
+            measurement_equation["psf_region_size"] = size
+    return measurement_equation, phase_centers
 
 
-def _read_largest_w(uvw):
+def _read_largest_w(uvw, phase_center, tangent_point):
     """Largest ``|w|`` (m) of a lazy ``uvw`` ([time, baseline_id, uvw_label]), read in
-    blocks of times."""
+    blocks of times. With the ``phase_center`` of each time ([n_time, 2], rad; else ``None``)
+    that of an image that all of them share, whose centre is ``tangent_point`` ([2], rad)."""
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        tangent_plane_uvw,
+    )
     from astroviper.processing_functions.imaging.config_check.wide_field import (
         largest_abs_w,
     )
 
     n_time = max(1, UVW_ROWS_PER_BLOCK // uvw.sizes["baseline_id"])
-    return max(
-        largest_abs_w(uvw.isel(time=slice(start, start + n_time)).values)
-        for start in range(0, uvw.sizes["time"], n_time)
-    )
+    largest = 0.0
+    for start in range(0, uvw.sizes["time"], n_time):
+        block = slice(start, start + n_time)
+        values = uvw.isel(time=block).values
+        if phase_center is not None:
+            values, _ = tangent_plane_uvw(values, phase_center[block], tangent_point)
+        largest = max(largest, largest_abs_w(values))
+    return largest

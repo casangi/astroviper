@@ -279,6 +279,7 @@ DRIVERS = (
         f"{_APPLICATIONS}.imaging.image_continuum_single_field",
         "image_continuum_single_field",
     ),
+    (f"{_APPLICATIONS}.imaging.image_cube_mosaic", "image_cube_mosaic"),
     (f"{_APPLICATIONS}.imaging.image_cube_single_field", "image_cube_single_field"),
     (
         f"{_APPLICATIONS}.imaging.image_cube_single_field_delphi",

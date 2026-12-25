@@ -14,7 +14,7 @@ from astroviper.processing_functions.image_analysis.make_auto_mask import (
     _bounding_box,
     _grow,
     _location_and_noise,
-    _plane_thresholds,
+    _plane_levels,
     _smooth_and_cut,
     make_auto_mask,
     prune,
@@ -40,7 +40,8 @@ def gaussian(center, peak, fwhm=6.0, n=N):
 
 
 def image(residual, beam=BEAM, sidelobe=0.05, primary_beam=None, mask=None):
-    """Image of ``residual``, an ``(l, m)`` plane or the full five dimensions."""
+    """Image of ``residual``, an ``(l, m)`` plane or the full five dimensions. The Stokes
+    parameters are the first ones of I, Q, U and V."""
     residual = np.asarray(residual, dtype=float)
     if residual.ndim == 2:
         residual = residual[None, None, None]
@@ -63,7 +64,7 @@ def image(residual, beam=BEAM, sidelobe=0.05, primary_beam=None, mask=None):
         coords={
             "time": np.arange(planes[0]),
             "frequency": np.arange(planes[1]),
-            "polarization": np.arange(planes[2]),
+            "polarization": list("IQUV")[: planes[2]],
             "l": np.arange(residual.shape[3]) * PIXEL,
             "m": np.arange(residual.shape[4]) * PIXEL,
         },
@@ -130,21 +131,25 @@ def test_the_noise_stays_inside_the_primary_beam():
 
 
 class TestStatistics:
-    def test_thresholds_set_by_the_sidelobes(self):
-        params = AUTO_MASK_DEFAULTS
-        mask, grow, negative, noise_sets = _plane_thresholds(
-            10.0, 0.1, 1.0, 0.5, params
-        )
-        assert (mask, grow, negative) == pytest.approx((4.0, 4.0, -2.0))
+    def test_levels_set_by_the_sidelobes(self):
+        params = {**AUTO_MASK_DEFAULTS, "negative_threshold": 4.0}
+        *levels, noise_sets = _plane_levels(10.0, 0.1, 0.5, params, "I")
+        assert levels == pytest.approx([3.0, 3.0, 3.0])
         assert not noise_sets
 
-    def test_thresholds_set_by_the_noise(self):
+    def test_levels_set_by_the_noise(self):
         params = {**AUTO_MASK_DEFAULTS, "negative_threshold": 4.0}
-        mask, grow, negative, noise_sets = _plane_thresholds(
-            10.0, 0.01, 1.0, 1.0, params
-        )
-        assert (mask, grow, negative) == pytest.approx((6.0, 2.5, -3.0))
+        *levels, noise_sets = _plane_levels(10.0, 0.01, 1.0, params, "I")
+        assert levels == pytest.approx([5.0, 1.5, 4.0])
         assert noise_sets
+
+    @pytest.mark.parametrize(
+        "given, stokes, expected",
+        [(0.0, "Q", np.inf), (None, "I", np.inf), (None, "V", None)],
+    )
+    def test_level_of_the_negative_features(self, given, stokes, expected):
+        params = {**AUTO_MASK_DEFAULTS, "negative_threshold": given}
+        assert _plane_levels(10.0, 0.01, 1.0, params, stokes)[2] == expected
 
     def test_fast_noise_takes_every_pixel(self):
         plane = noise_plane() + gaussian((40, 40), 300.0, fwhm=14.0)
@@ -369,6 +374,40 @@ class TestMaskOfOnePlane:
         xds = image(plane)
         make_auto_mask(xds, {"negative_threshold": 4.0})
         assert plane_mask(xds)[70, 20]
+
+    def test_only_polarized_planes_take_negative_features_by_themselves(self):
+        """The same features in each Stokes parameter, with a mask level set by the
+        sidelobes in the first channel and by the noise in the second."""
+        plane = noise_plane() + gaussian((40, 60), 50.0) - gaussian((70, 20), 30.0)
+        planes = np.broadcast_to(plane, (1, 2, 4, N, N))
+        masks = {}
+        for threshold in (None, 0.0):
+            xds = image(planes, sidelobe=np.array([0.12, 0.01])[:, None])
+            make_auto_mask(xds, {"negative_threshold": threshold})
+            masks[threshold] = xds.MASK.values[0]
+        assert masks[None][:, 1:, 70, 20].all() and not masks[None][:, 0, 70, 20].any()
+        np.testing.assert_array_equal(masks[None][:, 0], masks[0.0][:, 0])
+
+    @pytest.mark.parametrize("fast_noise", [True, False])
+    def test_a_polarized_plane_has_the_mask_of_its_negative(self, fast_noise):
+        """Over three updates that prune, smooth and grow it; the noise has the beam."""
+        kernel = elliptical_gaussian_kernel(25, 25, 7.0, 5.0, 0.6, np.float64)
+        mask, n_masked = None, []
+        for seed in range(3):
+            plane = scipy.signal.fftconvolve(noise_plane(seed, n=192), kernel, "same")
+            both = np.stack([plane, -plane])[None, :, None]
+            xds = image(
+                np.repeat(both, 4, axis=2),
+                beam=(7 * PIXEL, 5 * PIXEL, 0.6),
+                mask=mask,
+            )
+            params = {"noise_threshold": 3.0, "negative_threshold": None}
+            make_auto_mask(xds, {**params, "fast_noise": fast_noise})
+            mask = xds.MASK.values
+            np.testing.assert_array_equal(mask[:, 0, 1:], mask[:, 1, 1:])
+            n_masked.append(np.count_nonzero(mask[0, 0, 1]))
+        assert 0 < n_masked[0] < n_masked[1] < n_masked[2]
+        assert (mask[:, 0, 0] != mask[:, 1, 0]).any()
 
 
 class TestUpdates:

@@ -530,8 +530,8 @@ def image_cube_single_field(
           image-sized PSF either way. Costs a second PSF per channel (four
           times the pixels, kept through the channel's cycles) and a
           subtraction over the whole image at every iteration. Hogbom
-          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
-          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum
+          imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA
           equivalent.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
@@ -914,13 +914,19 @@ def image_cube_single_field(
           the PSF of the image, also with regions (``psf_region_size``).
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
-          relative to the median of the noise sample.
+          relative to the median of the noise sample. A large image has more
+          peaks of the noise: in 600,000 beams about 150 are above 4.0 times
+          the noise and 3 above 5.0. Use 5.0 or more for a mosaic.
         - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
           through the pixels above this times the noise or, when larger, the
           sidelobe level.
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
-          lower, minus the sidelobe level.
+          lower, minus the sidelobe level, and smooths them. With ``None``, the
+          default of the cube applications with ``beam_models``, it takes none
+          in I. In Q, U and V, whose sources have both signs, it treats the
+          negative features as the positive ones: the same thresholds, pruning,
+          smoothing and growth.
         - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
           smoothed with the clean beam scaled by this.
         - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
@@ -1048,11 +1054,11 @@ def image_cube_single_field(
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. The reports of ``image_cube_single_field`` and
-        ``simulate_processing_set`` start with the parameters of the call and
-        the kernels that ran: for them a ``kernels`` selection without a
-        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
-        results do not change).
+        the results intact. The reports of ``image_cube_single_field``,
+        ``image_cube_mosaic`` and ``simulate_processing_set`` start with the
+        parameters of the call and the kernels that ran: for them a ``kernels``
+        selection without a ``"trace"`` is traced into
+        ``<name>_report_files/kernels_trace`` (the results do not change).
         The report of a finished run can also be made later, from the dict
         it returns, with
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
@@ -1185,8 +1191,9 @@ def image_cube_single_field(
         weight is not positive or its visibility not finite, or if its ``uvw`` is not
         finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. The other
-        imaging applications do not take beam models.
+        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
+        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
+        models.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.
@@ -1538,22 +1545,24 @@ def run_cube_imaging(
 ):
     """Run an application that makes a cube, with one imager.
 
-    The body of :func:`image_cube_single_field`, which hands over all its arguments.
+    The body of :func:`image_cube_single_field` and of
+    :func:`~astroviper.distributed_applications.imaging.image_cube_mosaic.image_cube_mosaic`,
+    which hand over all their arguments.
 
     Parameters
     ----------
     imager : str
         Registry name of the imager (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`), whose
-        image has frequency channels. The application, its node task and its processing
-        function have the name ``"image_" + imager``.
+        image has frequency channels. ``"image_" + imager`` is the name of the application,
+        of its node task, of its processing function and of its block in a parameters file.
 
     The other parameters are those of :func:`image_cube_single_field`.
 
     Returns
     -------
     dict
-        As for :func:`image_cube_single_field`.
+        As for :func:`image_cube_single_field`, and ``"phase_centers"`` for a mosaic.
     """
     # The call as made, for the report: a copy, which the caller's later
     # changes do not reach and which shares no default list of this function.
@@ -1572,9 +1581,16 @@ def run_cube_imaging(
         processing_function_threads, compute_backend
     )
 
+    from astroviper.distributed_applications.imaging.image_cube_mosaic import (
+        image_cube_mosaic,
+    )
+    from astroviper.distributed_applications.imaging.image_cube_mosaic import (
+        make_report as make_mosaic_report,
+    )
     from astroviper.processing_functions.imaging.imager_registry import imaging_mode
 
     mode = imaging_mode(imager)
+    is_mosaic = mode.field_layout == "mosaic"
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import check_config
 
@@ -1728,22 +1744,27 @@ def run_cube_imaging(
     # only consulted entry of n_mapping_parallelism is "frequency" (validated
     # above); None auto-determines the count.
     start = time.time()
+    from astroviper.distributed_applications.imaging.task_memory import (
+        memory_beside_images,
+    )
+
     n_frequency_chunks = (
         None if n_mapping_parallelism is None else n_mapping_parallelism["frequency"]
     )
-    memory_with_beam_models = {"visibility_bytes": 0}
-    if beam_models is not None and n_frequency_chunks is None:
-        memory_with_beam_models = {
-            "visibility_bytes": _largest_visibility_bytes(
-                ps_xdt,
-                img_xds.frequency.values,
-                processing_set_data_group_name,
-                correlation_coords,
-            ),
-            **_bytes_of_beam_tables(
-                ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}
-            ),
-        }
+    memory_of_task = {}
+    if n_frequency_chunks is None:
+        asp_on_card = False
+        if kernels is not None:
+            from astroviper._kernels import parse_kernels
+
+            asp_on_card = parse_kernels(kernels).selection["asp"] == "gpu"
+        memory_of_task = memory_beside_images(
+            ps_xdt,
+            img_xds,
+            {**locals(), "clean_mask": clean_mask_array},
+            mode,
+            asp_on_card,
+        )
     n_frequency_chunks = int(
         calculate_mapping_parallelism_for_cube_imaging(
             img_xds,
@@ -1755,7 +1776,7 @@ def run_cube_imaging(
             ),
             fft_padding=image_params.get("fft_padding"),
             gridder=gridder,
-            **memory_with_beam_models,
+            **memory_of_task,
         )
     )
 
@@ -1882,9 +1903,15 @@ def run_cube_imaging(
         )
 
         start = time.time()
-        img_xds.attrs["measurement_equation"] = preflight_wide_field_inputs(
-            ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}
+        measurement_equation, phase_centers = preflight_wide_field_inputs(
+            ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}, mode=mode
         )
+        img_xds.attrs["measurement_equation"] = measurement_equation
+        if "psf_region_size" in measurement_equation:
+            input_params["cycle_control_params"] = {
+                **cycle_control_params,
+                "psf_region_size": measurement_equation["psf_region_size"],
+            }
         if sky_components is not None:
             _give_sky_components_to_tasks(
                 node_task_data_mapping, sky_components, img_xds
@@ -2000,7 +2027,9 @@ def run_cube_imaging(
     viper_graph = map(
         input_data=ps_xdt,
         node_task_data_mapping=node_task_data_mapping,
-        node_task=node_tasks.imaging.image_cube_single_field,
+        node_task=node_tasks.imaging.image_cube_mosaic
+        if is_mosaic
+        else node_tasks.imaging.image_cube_single_field,
         input_params=input_params,
         in_memory_compute=False,
         monitor_resources_seconds=monitor_resources_seconds,
@@ -2063,7 +2092,24 @@ def run_cube_imaging(
     # folds them in.
     imaging_dict["input_validation"] = spectral_diagnostics
     if beam_models is not None:
-        imaging_dict["measurement_equation"] = img_xds.attrs["measurement_equation"]
+        # A channel can have fewer regions than another one: its beams are smaller.
+        n_psf_region = max(
+            (
+                fields.get("n_psf_region", 0)
+                for fields in imaging_dict["deconvolution"].values()
+            ),
+            default=0,
+        )
+        if n_psf_region:
+            measurement_equation["n_psf_region"] = n_psf_region
+            logger.info(
+                f"{n_psf_region} regions of the mosaic had a point spread function of "
+                "their own. They are squares of "
+                f"{measurement_equation['psf_region_size']:.4g} rad (psf_region_size)."
+            )
+        imaging_dict["measurement_equation"] = measurement_equation
+    if is_mosaic:
+        imaging_dict["phase_centers"] = phase_centers
     imaging_dict["compute_resources"] = compute_resources
     imaging_dict["timing_node_tasks"] = with_resource_usage(
         imaging_dict["timing_node_tasks"], imaging_dict.pop("resource_usage", None)
@@ -2075,7 +2121,9 @@ def run_cube_imaging(
         )
 
         for message in wide_field_warnings(
-            imaging_dict["deconvolution"], cycle_control_params["primary_beam_limit"]
+            imaging_dict["deconvolution"],
+            cycle_control_params["primary_beam_limit"],
+            img_xds.frequency.values,
         ):
             logger.warning(message)
 
@@ -2103,6 +2151,10 @@ def run_cube_imaging(
 
     start = time.time()
     if output_image_format == "zarr":
+        if "n_psf_region" in imaging_dict.get("measurement_equation", {}):
+            zarr.open_group(image_store, mode="r+").attrs["measurement_equation"] = (
+                measurement_equation
+            )
         zarr.consolidate_metadata(image_store)
     timing_distributed_application["T_consolidate_metadata"] = time.time() - start
 
@@ -2172,7 +2224,7 @@ def run_cube_imaging(
             {
                 name: parameter.default
                 for name, parameter in inspect.signature(
-                    image_cube_single_field
+                    image_cube_mosaic if is_mosaic else image_cube_single_field
                 ).parameters.items()
                 if parameter.default is not inspect.Parameter.empty
             }
@@ -2190,7 +2242,10 @@ def run_cube_imaging(
 
         imaging_dict["report"] = (
             astroviper.distributed_applications.reports.report.make_report(
-                make_report, imaging_dict, report=report, thread_info=thread_info
+                make_mosaic_report if is_mosaic else make_report,
+                imaging_dict,
+                report=report,
+                thread_info=thread_info,
             )
         )
     return imaging_dict
@@ -2426,167 +2481,6 @@ def _give_sky_components_to_tasks(node_task_data_mapping, sky_components, img_xd
         task["sky_components"] = slice_sky_components(
             components, slice(None), task["task_coords"]["frequency"]["slice"]
         )
-
-
-def _largest_visibility_bytes(
-    ps_xdt, image_frequencies, data_group_name, correlation_coords
-):
-    """The memory of the visibilities of the image channel that has the most of them.
-
-    Parameters
-    ----------
-    ps_xdt : xarray.DataTree
-        The processing set. Only the metadata is read.
-    image_frequencies : numpy.ndarray
-        Frequencies of the image channels in Hz.
-    data_group_name : str
-        Data group that is imaged.
-    correlation_coords : list of str
-        The correlations that the tasks load.
-
-    Returns
-    -------
-    float
-        Bytes in a node task that images this channel with beam models.
-    """
-    import numpy as np
-    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
-
-    # For a time, baseline, data channel and correlation, by the precision of the stored
-    # visibilities: the data, the model, the residual, the exact sum and the work of the
-    # gridder. Measured with w_projection; the other gridders took two thirds of it.
-    sample_bytes = {"complex64": 101, "complex128": 130}
-    total = np.zeros(len(image_frequencies))
-    for ms_xdt in ps_xdt.values():
-        visibility = ms_xdt[
-            ms_xdt.attrs["data_groups"][data_group_name]["correlated_data"]
-        ]
-        n_sample = (
-            visibility.sizes["time"]
-            * visibility.sizes["baseline_id"]
-            * len(correlation_coords)
-        )
-        # The rule by which a task selects its data.
-        image_channel = map_to_nearest_coordinate(
-            ms_xdt.frequency.values, image_frequencies
-        )
-        np.add.at(
-            total,
-            image_channel[image_channel >= 0],
-            n_sample * sample_bytes[visibility.dtype.name],
-        )
-    return total.max()
-
-
-def _bytes_of_beam_tables(ps_xdt, img_xds, config):
-    """The memory of the uv planes and the tables of the beams, which a gridder that applies
-    the beams has, and the degridder that can predict the sky model.
-
-    The beams are those at the lowest frequency of the image, where they are widest. The
-    antennas point at the phase centre, which is the centre of the image.
-
-    Parameters
-    ----------
-    ps_xdt : xarray.DataTree
-        The processing set. Only its frequencies are read.
-    img_xds : xarray.Dataset
-        The image of the run.
-    config : mapping
-        The parameters of the run: ``beam_models``, ``beam_params``, ``gridder``,
-        ``gridding_kernel_params``, ``visibility_prediction_params``, ``clean_mask`` as an
-        array, ``instrument_polarization_basis``, ``single_precision_image`` and
-        ``processing_function_threads``.
-
-    Returns
-    -------
-    dict of int
-        ``gridder_bytes`` and ``degridder_bytes`` of
-        :func:`calculate_mapping_parallelism_for_cube_imaging`.
-    """
-    import numpy as np
-    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
-
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
-        pack_beam_models,
-    )
-    from astroviper.processing_functions.imaging.config_check.wide_field import (
-        resolve_imaging_beam_params,
-        resolve_visibility_prediction_params,
-    )
-    from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
-        aw_projection_bytes,
-    )
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
-        degridder_bytes,
-    )
-    from astroviper.utils.io.antenna_response_model import load_beam_models
-
-    beam_params = resolve_imaging_beam_params(config["beam_params"])
-    models = pack_beam_models(
-        load_beam_models(config["beam_models"]),
-        np.array([np.min(img_xds.frequency.values)]),
-        beam_params["frequency_interpolation"],
-        beam_params["beyond_valid_radius"],
-    )
-    phase_center = np.zeros((1, 2))
-    threads = config["processing_function_threads"]
-    clean_mask = config["clean_mask"]
-    n_pixels = (
-        img_xds.sizes["l"] * img_xds.sizes["m"]
-        if clean_mask is None
-        else np.count_nonzero(clean_mask)
-    )
-    uv_planes = table = of_degridder = 0
-    try:
-        if GRIDDERS[config["gridder"]].applies_beam:
-            elements = (config["gridding_kernel_params"] or {}).get("mueller_selection")
-            uv_planes, table = aw_projection_bytes(
-                img_xds,
-                phase_center,
-                models,
-                img_xds.sizes["polarization"],
-                np.complex64 if config["single_precision_image"] else np.complex128,
-                0 if elements is None else len(elements),
-                processing_function_threads=threads,
-            )
-        prediction = resolve_visibility_prediction_params(
-            config["visibility_prediction_params"],
-            {
-                "": {
-                    "mueller_selection": beam_params["mueller_selection"],
-                    "circular_receptors": config["instrument_polarization_basis"]
-                    == "circular",
-                    "beam_model_map": np.arange(len(models)),
-                    "beam_models": models,
-                }
-            },
-        )
-        if prediction["predict"] == "gridded" and n_pixels > prediction["n_dft_pixels"]:
-            # Each channel of the data in a channel of the image can need its own table.
-            frequency = np.unique(
-                np.concatenate([ms_xdt.frequency.values for ms_xdt in ps_xdt.values()])
-            )
-            channel = map_to_nearest_coordinate(frequency, img_xds.frequency.values)
-            of_degridder = degridder_bytes(
-                img_xds,
-                phase_center,
-                models,
-                prediction["convolution_function_tolerance"],
-                np.bincount(channel[channel >= 0], minlength=1).max(),
-                threads,
-            )
-    except ValueError:
-        # There can be no tables. The checks of the data know the beam models that the
-        # antennas have: they refuse the run, or the exact sum predicts the sky model.
-        pass
-    return {
-        "gridder_bytes": uv_planes + table,
-        # The gridder has no uv planes while the degridder works.
-        "degridder_bytes": max(0, of_degridder - uv_planes),
-    }
 
 
 def _definitions_with_sky_conventions(single_precision_image):
@@ -3029,8 +2923,8 @@ def calculate_mapping_parallelism_for_cube_imaging(
     exact_psf_subtraction=False,
     fft_padding=None,
     gridder="anti_alias",
-    visibility_bytes=0,
-    gridder_bytes=0,
+    bytes_beside_images=None,
+    deconvolver_bytes=0,
     degridder_bytes=0,
 ):
     """Determine the mapping parallelism (number of frequency chunks) for cube
@@ -3070,22 +2964,32 @@ def calculate_mapping_parallelism_for_cube_imaging(
         The gridder's name. One that has a kernel and accumulates images
         (``"w_projection"``) also holds a double precision plane of the padded
         grid. Default ``"anti_alias"``.
-    visibility_bytes : float, optional
-        Memory of the visibilities of a channel, in bytes. Default 0.
-    gridder_bytes : int, optional
-        Memory of the uv planes and the table of a gridder with the beams of the antennas,
-        in bytes, once for a node task. Default 0.
+    bytes_beside_images : dict, optional
+        What a task with beam models needs beside its images, ``{name: (for each of
+        its channels, once)}``
+        (:func:`~astroviper.distributed_applications.imaging.task_memory.wide_field_bytes`).
+        ``None`` (default): not counted.
+    deconvolver_bytes : int, optional
+        What its model update needs at most, once
+        (:func:`~astroviper.distributed_applications.imaging.task_memory.deconvolver_bytes`).
+        The size of the clean mask sets the true value. Default 0.
     degridder_bytes : int, optional
-        What the degridder for the faint pixels of a sky model needs more, at most, once
-        for a node task. It is used only if the sky model gets many pixels. So if only this
-        does not fit into the memory of a thread, that is a warning and no error, and each
-        task gets one channel. Default 0.
+        What the degridder for the faint pixels of a sky model needs at most, once. It is
+        used only if the sky model gets many pixels. Default 0. The deconvolver and the
+        degridder never work at the same time, so the larger one counts. If only this does
+        not fit into the memory of a thread, that is a warning and no error, and each task
+        gets one channel.
 
     Returns
     -------
     int
         Number of frequency chunks (node tasks) to use for the parallel
         imaging graph.
+
+    Raises
+    ------
+    AssertionError
+        If a thread does not have the memory for a task with one channel.
     """
     import toolviper.utils.logger as logger
 
@@ -3108,9 +3012,9 @@ def calculate_mapping_parallelism_for_cube_imaging(
             * img_xds.sizes["polarization"]
             * img_xds.sizes["time"]
         )
-        # The images need no term of their own with beam models: with four
-        # polarizations in single precision a channel takes 126 bytes per image pixel
-        # with them and 119 without them (measured), of 173.
+        # The images need no more with beam models: with four polarizations in single
+        # precision a channel takes 126 bytes per image pixel with them and 119
+        # without them (measured), of 173.
         fudge_factor = 1.2
         if single_precision_image:
             memory_singleton_chunk = fudge_factor * (
@@ -3124,10 +3028,11 @@ def calculate_mapping_parallelism_for_cube_imaging(
             )
         gridder_class = GRIDDERS[gridder]
         if gridder_class.gcf_terms and "sky" in gridder_class.grid_roles:
-            # The images and one padded plane. Without this plane the estimate for two
-            # polarizations in single precision is 86 bytes per image pixel; a channel
-            # of w_projection takes 79, 91 and 120 at fft_padding 1.2, 1.5 and 2
-            # (measured).
+            # The images and one padded plane. A gridder with a beam needs it for the point
+            # spread function; its other planes are in bytes_beside_images. Without this
+            # plane the estimate for two polarizations in single precision is 86 bytes
+            # per image pixel; a channel of w_projection takes 79, 91 and 120 at
+            # fft_padding 1.2, 1.5 and 2 (measured).
             n_u, n_v = padded_grid_size(
                 [img_xds.sizes["l"], img_xds.sizes["m"]], fft_padding
             )
@@ -3153,17 +3058,35 @@ def calculate_mapping_parallelism_for_cube_imaging(
                 + n_grid * (img_xds.sizes["polarization"] + 4) * complex_bytes
             )
             memory_singleton_chunk += fudge_factor * subtraction_bytes / (1024**3)
-        memory_singleton_chunk += fudge_factor * visibility_bytes / (1024**3)
-        constant_memory = fudge_factor * gridder_bytes / (1024**3)
-        degridder_memory = fudge_factor * degridder_bytes / (1024**3)
-
+        parts = {"images": memory_singleton_chunk}
+        constant_memory = 0.0
+        for name, (each, once) in (bytes_beside_images or {}).items():
+            memory_singleton_chunk += each / 1024**3
+            constant_memory += once / 1024**3
+            parts[name] = (each + once) / 1024**3
+        steps = {
+            "deconvolver": (
+                deconvolver_bytes / 1024**3,
+                "the clean mask grows to the whole image",
+                "With fewer processing_function_threads the deconvolver cleans fewer "
+                "polarizations at a time and needs less.",
+            ),
+            "degridder": (
+                degridder_bytes / 1024**3,
+                "the sky model gets more pixels than n_dft_pixels of "
+                "visibility_prediction_params",
+                "predict='dft' never uses the degridder.",
+            ),
+        }
+        step = max(steps, key=lambda name: steps[name][0])
+        step_memory, condition, advice = steps[step]
         logger.info(
             "Memory required for a single frequency channel: "
             + str(memory_singleton_chunk + constant_memory)
             + " GiB"
             + (
-                f", and up to {degridder_memory} GiB for the degridder of its sky model"
-                if degridder_bytes
+                f", and up to {step_memory} GiB for the {step} of its sky model"
+                if step_memory
                 else ""
             )
         )
@@ -3176,7 +3099,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
             get_thread_info,
         )
 
-        if degridder_bytes:
+        if step_memory:
             if thread_info is None:
                 thread_info = get_thread_info()
             memory_left = (
@@ -3184,26 +3107,35 @@ def calculate_mapping_parallelism_for_cube_imaging(
                 - memory_singleton_chunk
                 - constant_memory
             )
-            if 0 <= memory_left < degridder_memory:
+            if 0 <= memory_left < step_memory:
                 logger.warning(
-                    f"The degridder needs up to {degridder_memory:.3g} GiB, if the sky "
-                    "model gets more pixels than n_dft_pixels of "
-                    "visibility_prediction_params, and a thread has "
-                    f"{memory_left:.3g} GiB left for it. Each task gets one channel. "
-                    "predict='dft' never uses the degridder."
+                    f"The {step} needs up to {step_memory:.3g} GiB, if {condition}, and a "
+                    f"thread has {memory_left:.3g} GiB left for it. Each task gets one "
+                    f"channel. {advice}"
                 )
                 return img_xds.sizes["frequency"]
             if memory_left > 0:
-                constant_memory += degridder_memory
+                constant_memory += step_memory
 
-        n_frequency_chunks = calculate_frequency_chunking(
-            img_xds.sizes["frequency"],
-            memory_singleton_chunk,
-            constant_memory=constant_memory,
-            n_chunks=None,
-            thread_info=thread_info,
-            tasks_per_thread=4,
-        )
+        try:
+            n_frequency_chunks = calculate_frequency_chunking(
+                img_xds.sizes["frequency"],
+                memory_singleton_chunk,
+                constant_memory=constant_memory,
+                n_chunks=None,
+                thread_info=thread_info,
+                tasks_per_thread=4,
+            )
+        except AssertionError as error:
+            largest_first = sorted(parts.items(), key=lambda part: -part[1])
+            raise AssertionError(
+                f"{error} A task with one image channel needs "
+                + ", ".join(
+                    f"{size:.2g} GiB for {name}" for name, size in largest_first
+                )
+                + ". n_mapping_parallelism={'frequency': <number of tasks>} starts the "
+                "tasks without this estimate."
+            ) from error
         logger.info(
             "Auto-determined mapping parallelism (number of frequency "
             "chunks): "

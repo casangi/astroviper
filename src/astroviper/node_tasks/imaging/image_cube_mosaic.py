@@ -1,0 +1,939 @@
+"""Node task of a cube of several pointings in one image."""
+
+from astroviper.node_tasks.imaging.image_cube_single_field import run_cube_imaging_task
+from astroviper.utils.param_docs import shares_param_docs
+
+
+@shares_param_docs
+def image_cube_mosaic(
+    image_params,
+    imaging_weights_params,
+    cycle_control_params,
+    task_coords,
+    data_selection,
+    image_store,
+    input_data_store,
+    processing_set_data_group_name="corrected",
+    deconvolver="hogbom",
+    instrument_polarization_basis="linear",
+    single_precision_image=True,
+    processing_function_threads=1,
+    fft_backend="scipy",
+    image_data_variables_keep=None,
+    restore=False,
+    restoration_output="apparent",
+    restoring_beam=None,
+    psf_fitting_method="astroviper",
+    gridding_kernel_params=None,
+    primary_beam_params=None,
+    clean_mask=None,
+    auto_mask_params=None,
+    memory_mode="in_memory",
+    io_engine="chunk",
+    data_group=None,
+    task_id=0,
+    input_data=None,
+    lazy_input_data=None,
+    graph_mode=True,
+    image_chunking=None,
+    image_sharding=None,
+    output_image_format="zarr",
+    task_time_kill_switch_seconds=None,
+    report_statistics=False,
+    find_continuum_first_round_params=None,
+    *,
+    image_frequency_attrs,
+    kernels: str | dict | None = None,
+    input_checked: bool = False,
+    gridder="aw_projection",
+    beam_models,
+    beam_model_map=None,
+    beam_params=None,
+    visibility_prediction_params=None,
+    pointing="pointing_table",
+    parallactic_angle_site=None,
+    sky_components=None,
+):
+    """Image one frequency chunk of a mosaic and write it to disk.
+
+    As :func:`~astroviper.node_tasks.imaging.image_cube_single_field.image_cube_single_field`,
+    with the science function
+    :func:`~astroviper.processing_functions.imaging.image_cube_mosaic.image_cube_mosaic`.
+    Once, before the channels are imaged, the node task
+
+    1. gives the data the geometry of the observation
+       (:func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`),
+    2. leaves out the integrations in which no antenna points so close to the image that its
+       beam reaches it in one of the channels
+       (:func:`~astroviper.processing_functions.coordinates.observation_geometry.drop_times_outside_image`),
+    3. subtracts ``sky_components``, and
+    4. joins the Measurement Sets that differ only in their times, so that all fields of a
+       mosaic share the FFTs of the gridder
+       (:func:`~astroviper.processing_functions.visibility_manipulation.join_measurement_sets.join_measurement_sets`).
+
+    Before a channel is imaged, the integrations whose beams do not reach the image at its
+    frequency are left out, too.
+
+    Parameters
+    ----------
+    image_params : dict
+        Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
+        and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image
+        channels (Hz), ``time_coords``, ``polarization_coords`` and the
+        ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
+        ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
+        the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
+        correlations (see ``instrument_polarization_basis``). The labels must be a
+        nonempty one-dimensional vector. An xarray DataArray must have exactly
+        the dimension ``polarization``; other dimension names are rejected.
+        ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
+        (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
+        datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
+        Times must be finite and nonempty; validation preserves the supplied values.
+        ``phase_direction`` is the centre of the image. It is the tangent point of all
+        pointings, too, and can be any place among them. ``direction_reference``, its frame
+        and that of the image, is ``"fk5"`` or ``"icrs"``. The application takes that of the
+        phase centres of the data by default, its node task needs it, and the processing
+        functions take ``"fk5"`` without it. The image has one time plane. ``fft_padding``,
+        at least 1.05, is required. It pads the grid of the point spread function; the
+        gridder chooses the size of its own grid from the beams.
+    imaging_weights_params : dict
+        ``weighting`` must be ``"natural"``. The other weightings are not
+        implemented for a mosaic.
+    cycle_control_params : dict
+        CLEAN cycle controls. An **imaging cycle** (below simply a cycle)
+        is one **residual update** (degrid the model, form residual
+        visibilities, grid and inverse FFT them into the residual image)
+        followed by one **model update** (deconvolve the residual image into
+        the sky model). Every limit and threshold is applied independently to
+        each image plane, unless ``polarization_threshold_fraction`` couples
+        the polarization planes: a plane stops when it meets its own criterion.
+        Cube imaging runs the cycle loop separately for every frequency channel
+        (one channel per node task); continuum imaging has one controller for
+        the Taylor stack after reduction across frequency partitions. **Cycle
+        control** is the stop test between the residual update and the model
+        update, which
+        decides whether a plane gets another cycle and sets the limits of its
+        next model update. It is made after every residual update, the first
+        included, on the residual that update has just made, never on the
+        residual a model update ends with, and the residual and restored
+        images written are those of the last residual update. **Iteration
+        control** is the stop test inside the model update, made by the
+        deconvolver at every iteration against those limits. The CASA
+        ``tclean`` equivalent is given in brackets.
+        Keys:
+
+        - ``max_iter`` [CASA ``niter``] : Maximum number of deconvolution
+          iterations (flux components) per plane, summed over all cycles. A
+          plane stops once it has spent this budget. ``max_iter = 0`` makes
+          only the dirty image (no deconvolution). *Differs from CASA*: CASA's
+          ``niter`` is one budget for the whole image; here every plane gets
+          the full value, and no budget is shared or split between planes. The
+          regions of a mosaic (``psf_region_size``) also spend iterations on
+          sources beside them, which are cleaned again in their own region.
+        - ``max_cycles`` [CASA ``nmajor``] : Maximum number of cycles.
+          ``max_cycles = N`` performs at most ``N`` model updates and
+          ``N + 1`` residual updates: the first makes the dirty image, and
+          every model update is followed by a residual update, whose residual
+          the stop test checks; the last one's residual is written. With
+          ``beam_models`` one more follows if the last change of the sky model
+          was too long.
+          ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
+          removes the limit. Cube imaging counts this per frequency channel;
+          continuum imaging counts it once for the reduced Taylor stack.
+          ``max_cycles = "auto"`` predicts the limit of an imaging unit from
+          its dirty image: every plane takes ``P0``, its peak
+          residual at the start of the first cycle (the ``peak_residual``
+          below), ``f``, its PSF fraction (below), and ``L``, its threshold or,
+          when that is 0, its theoretical point source sensitivity, worked out
+          from the imaging weights as the ``SENSITIVITY`` of
+          ``point_spread_function_cube_single_field``;
+          ``n = ceil(ln(P0 / L) / ln(1 / f))`` cycles (at least 1) bring the
+          peak down to ``L``, and the plane's limit is ``n + 3`` against a
+          threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
+          and ``NOISY_CYCLE_SAFETY`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          The sensitivity is the thermal noise of the plane when the weights
+          are absolute (``WEIGHT = 1 / sigma**2``). With unit weights, as a
+          simulation without noise writes them, it is not a noise level but
+          about 1 over the square root of the number of visibilities (natural
+          weighting; 1e-3 for a million) in the units of the data; the limit
+          grows only with ``ln(P0 / L)``, and on the same prediction ``3 * n``
+          cycles bring the peak down to ``P0 * (L / P0)**3``. The imaging unit's
+          ``max_cycles`` is the largest limit of its planes (at least 1; a
+          plane without a pixel in the clean mask, with a peak of 0 or without
+          data is left out) and then counts down like a number. Every plane
+          records its limit as ``max_cycles_auto`` in the returned convergence
+          record. Needs ``max_psf_fraction < 1``.
+        - ``threshold`` [CASA ``threshold``] : Absolute stopping threshold, as a
+          float in Jy, or a list of one float per Stokes plane in the order of
+          ``polarization_coords`` (the floors of the Stokes planes of noise free
+          data scale with their fluxes). The distributed application and the
+          node task also take a nested list of shape (n_frequency,
+          n_polarization), one row per image channel in the order of the image
+          frequency coordinate; each channel gets its row. A plane stops when the
+          peak of its residual inside the clean mask, as the latest residual
+          update made it, falls to or below its threshold times
+          ``1 + threshold_tolerance``; the threshold is
+          also a hard floor on ``threshold_per_cycle``. ``0`` disables the
+          absolute stop. *Differs from CASA*: floats in Jy only, no ``'1mJy'``
+          strings.
+        - ``threshold_tolerance`` : Relative tolerance of the threshold stop,
+          a finite number ``>= 0``: a plane whose threshold is above 0 stops
+          with imaging stop code 2, and gets no iterations while other planes of
+          its channel go on, once the peak of its residual inside the clean mask
+          is at most ``threshold * (1 + threshold_tolerance)``; the model update
+          of a plane that goes on still cleans down to ``threshold_per_cycle``,
+          floored at the threshold itself. Default 0.02 (``THRESHOLD_TOLERANCE`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          No CASA equivalent.
+        - ``polarization_threshold_fraction`` : Lower limit of the
+          ``threshold_per_cycle`` of a plane, as a fraction of the highest
+          ``psf_fraction * peak_residual`` (below) of the polarization planes of
+          its time and channel, a finite number in ``[0, 1]``. With ``0`` every
+          plane has its own level, with ``1`` they all share the highest one. A
+          wide field needs a value above 0, for example 0.5: a model update leaves
+          a part of a bright source of Stokes I there, and the polarized response
+          of the beam puts some of it into Q, U and V, which get false emission if
+          they are cleaned below this pattern. A plane whose peak is not above the
+          raised value waits until the brighter plane is cleaned further. If that
+          plane is finished first, the waiting plane ends above its ``threshold``,
+          with the no progress stop code (4). Default 0, with ``beam_models`` 0.5
+          (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          No CASA equivalent.
+        - ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold
+          per plane, as a multiple of the plane's robust residual rms
+          (``1.4826 * MAD``). The effective threshold of a plane is
+          ``max(threshold, threshold_sigma * rms)`` and it floors
+          ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
+          accepted but not yet implemented.
+        - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
+          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
+          Pixels where the primary beam is below this fraction are excluded
+          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
+          imaging reads this key (default 0). With ``beam_models`` the default is
+          0.05 and less than 0.005 is refused: where the beams are weaker, the
+          errors and the noise of the image make false sources, which grow in every
+          cycle. A gridder that applies a beam needs at least 0.006. Strong sources
+          in the sidelobes of the beam need a lower limit than 0.05: a source that
+          is not cleaned leaves its sidelobes in the whole image. A gridder with a
+          round beam does not see sources beyond the first minimum of the beams:
+          they must be subtracted from the data before the imaging
+          (``sky_components``). Continuum imaging instead takes
+          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
+          cycle control so cleaning and PB correction use one cutoff.
+        - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
+          selected peak flux subtracted from the residual image at each
+          deconvolution iteration (``0 < gain <= 1``).
+        - ``psf_sidelobe_factor`` [CASA ``cyclefactor``] : Multiplier applied to
+          the measured peak PSF sidelobe level (``max_psf_sidelobe``) when
+          setting how deep one model update cleans (see
+          ``threshold_per_cycle``). Larger values trigger the next residual
+          update sooner; smaller values clean deeper before each residual
+          update. With ``beam_models`` take about 2. Every source has its own
+          point spread function there, and a model update that cleans below the
+          difference adds false components, which can stay in the model although
+          the residual becomes small: with 0.5 they had 10 % of the brightest
+          source in a test without noise. The regions of a mosaic
+          (``psf_region_size``) leave a smaller difference, but 2 gives a better
+          model there as well, and with 726 instead of 100,000 iterations in a
+          test with point sources.
+        - ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of
+          deconvolution iterations a plane may run in one cycle's model update
+          before the next residual update is triggered. ``max_iter_per_cycle =
+          -1`` lets the adaptive ``threshold_per_cycle`` govern the depth
+          instead; otherwise the count is clamped to never exceed the plane's
+          remaining ``max_iter``. The regions of a mosaic (``psf_region_size``)
+          share it: none gets more than an equal part of what is left for them,
+          but at least 100.
+        - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
+          fraction defined below. Raising it limits how deep a single model
+          update cleans. With ``beam_models`` it can be left out, the default is
+          0.5: where the sidelobes of the point spread function are low,
+          ``psf_sidelobe_factor`` alone lets an update clean below the
+          differences between the sources. In tests without noise updates down
+          to a quarter of the peak left errors of up to 4e-5 of the brightest
+          source in the restored image, with a residual of 1e-7. Take 0.8 if
+          only a part of the baselines sees a source, because it is near the
+          end of the beams or between the ends of two kinds of antennas: it has
+          the point spread function of these baselines alone.
+        - ``max_psf_fraction`` [CASA ``maxpsffraction``] : Upper clamp on the
+          same PSF fraction; it guarantees a minimum amount of cleaning per
+          model update even when the PSF sidelobe level is high.
+        - ``max_iter_divergence`` : Divergence test of the model update.
+          Number of consecutive deconvolution iterations the RMS of
+          a plane's residual, taken over the clean mask, may be above
+          ``(1 + gain / 10)`` times the lowest RMS it has reached in the model
+          update before that model update is stopped as diverged. For Hogbom
+          a peak above ``(1 + gain)`` times the peak at the start of the
+          model update stops it at once. Asp, whose least-squares components
+          can raise the peak of a healthy residual, has no peak limit and
+          allows ``(1 + gain)`` times the lowest RMS instead. An infinite peak
+          always stops the model update. The next residual update then
+          recomputes the true residual, the stop test is made on it, and the
+          cycles go on (see ``max_cycles_divergence``). In a mosaic with regions
+          (``psf_region_size``) the test is made for each of them, a region that
+          diverges keeps only the components up to its lowest RMS, and the
+          others are cleaned as before. Default 1, the first
+          such iteration; ``-1`` disables the two limits.
+        - ``max_cycles_divergence`` : Divergence stop of the cycle control. A
+          plane whose last ``max_cycles_divergence`` model updates all ended
+          diverged (see ``max_iter_divergence``) gets no more iterations and
+          is stopped with imaging stop code 5 by the stop test after the next
+          residual update (unless a stop that takes precedence applies there:
+          an empty mask, ``max_iter`` spent, the threshold or the entropy
+          stop, codes 7, 1, 2 and 10), while the other planes of its channel
+          carry on. In a mosaic with regions (``psf_region_size``) one region can
+          diverge while the others are cleaned: there a model update counts only
+          if the largest residual of the plane, inside its clean mask, did not
+          get smaller. Default ``-1``, off.
+        - ``entropy_stop`` : If ``True``, a plane stops once the entropy of
+          its residual has passed its maximum. The entropy (Homan, Roth and
+          Pushkarev 2024, AJ 167, 11) measures how much the residual looks
+          like noise everywhere. It rises while the clean removes emission
+          and falls once the clean fits noise. It is worked out after every
+          residual update, and the plane stops when it is lower than in an
+          earlier cycle. The fall is noticed one model update after the
+          maximum and the model of that model update is kept, so a small
+          ``max_iter_per_cycle`` makes the stop sharper. Default ``False``.
+          No CASA equivalent.
+        - ``entropy_max_snr`` : The entropy of a plane is followed once the
+          peak of its residual inside the clean mask is at most this many
+          times the RMS of the residual. Above it the residual is dominated
+          by the pattern of the point spread function. Default 6.
+        - ``entropy_spatial_bins`` : Number of spatial bins along each of the
+          two image axes used for the entropy. Default 7.
+        - ``entropy_flux_bins`` : Number of flux bins per unit of RMS used for
+          the entropy. Default 10.
+        - ``record_iteration_history`` : If ``True``, every model update
+          records, for every plane and every component it subtracts, the
+          signed peak of the residual inside the clean mask before the
+          component (the peak the threshold test sees; for MT-MFS that of
+          Taylor term zero, and for a residual-shaped component of Asp with
+          ``asp_residual_component_positive_only`` the largest
+          positive residual), the RMS of that residual inside the clean mask
+          after it, the model flux after it, and the component: its pixel
+          along ``l`` and ``m``, its scale in pixels (0 for a point, -1 for an
+          Asp residual-shaped component) and its flux, to follow the
+          deconvolution in detail. The returned convergence record holds them
+          as ``iteration_peak_residual``, ``iteration_residual_rms``,
+          ``iteration_model_flux``, ``iteration_component_l``,
+          ``iteration_component_m``, ``iteration_component_scale`` and
+          ``iteration_component_flux``: per plane one array per cycle, with one
+          value per component of that cycle's model update (empty for a cycle
+          without one), so the record grows by seven float64 values per
+          component. Asp counts in ``iter_done`` the iteration that ends a
+          model update on one of its tests, which subtracts nothing. A
+          debugging and tuning tool for every deconvolver: the images are the
+          same to the bit with and without it, and the RMS comes from the sum
+          of squares the peak search makes anyway, so it costs no extra pass
+          over the image per component. Default ``False``. No CASA equivalent.
+        - ``psf_region_size`` : Mosaics only, in rad. Other pointings see each
+          source of a mosaic, so each has its own point spread function (PSF).
+          The image is divided into squares with at most this side, rounded to
+          pixels, and the PSF of a square is the image of a point source in
+          it. A model update cleans the squares one after the other, down to one
+          ``threshold_per_cycle`` with the largest sidelobe of all these PSFs.
+          Smaller squares need fewer cycles for extended emission, but more
+          time and memory for the PSFs. Without this key it is half the width
+          (FWHM) of the beam at the highest frequency of the image. ``None``:
+          one PSF for the whole image, which ``clean_box`` and
+          ``record_iteration_history`` need. No CASA equivalent.
+        - ``exact_psf_subtraction`` : If ``True``, a Hogbom model update
+          subtracts the PSF of every component it finds from the whole residual
+          image, with a PSF of twice the image size made once per channel from
+          the same imaging weights, cell size and gridding kernel. With
+          ``False`` it subtracts the image-sized PSF, which reaches about
+          ``n/2`` pixels either side of the component along each axis
+          (``n`` the image size in pixels), so farther pixels keep the
+          sidelobes of the flux cleaned until the next residual update. The
+          beam fit, ``max_psf_sidelobe`` and the PSF written use the
+          image-sized PSF either way. Costs a second PSF per channel (four
+          times the pixels, kept through the channel's cycles) and a
+          subtraction over the whole image at every iteration. Hogbom
+          deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum
+          imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA
+          equivalent.
+        - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
+          after each of its Hogbom runs (51 or 510 point components) unless
+          the RMS of the residual has fallen, by less than a factor 1.5, since
+          the model update started, as in CASA and LibRA. Their residual drifts
+          from the true one during a model update; the Asp residual of
+          AstroVIPER is the exact one, so with ``False`` the model update goes
+          on to its ``threshold_per_cycle``, its iteration limit or the
+          divergence test, which takes fewer imaging cycles. Asp only.
+          Default ``False``.
+        - ``asp_residual_components`` : If ``True``, each Asp model update
+          starts with components shaped by the residual (Ma, Zhang & Zhang
+          2026, A&A 713, A164) down to ``threshold_per_cycle``, and the Asp
+          iterations go on from there. They remove the ring residuals Asp
+          leaves on resolved emission in far fewer iterations, and take no
+          residual below ``threshold_per_cycle``. Further keys
+          (``asp_residual_component_*``) are described in
+          :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.
+          Take ``False`` for point sources in a mask of a few pixels: these
+          components spread a point over the mask, and some of its sidelobes
+          stay. In a test their largest residual was 3e-3 of the brightest
+          source, and 1e-6 with ``False``.
+          Asp only. Default ``True``. No CASA equivalent.
+        - ``asp_residual_component_positive_only`` : If ``True``, the components
+          shaped by the residual are only for positive residual. With ``None``
+          this is so for Stokes I, and the other planes get both signs: a plane
+          that can be negative gets a false flux on the scales that no baseline
+          measures if these wide components have only one sign. Asp only.
+          Default ``True``, with ``beam_models`` ``None``. No CASA equivalent.
+        - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
+          the residual smoothed with each of its initial scales and, once the
+          peak is below ``threshold_per_cycle``, goes on cleaning the most
+          significant smoothed residual while it is as significant as the
+          threshold is at the smallest scale. The noise is measured on the
+          pixels outside the clean mask, without the outermost row and column
+          of the image, sampling one in every ``max(1, npix // 400000)`` of
+          the ``npix`` pixels of the image (one in 2 at 1024 x 1024, one in 10
+          at 2048 x 2048). With fewer than 100 sampled pixels (a clean mask
+          that covers the image, for example), or a noise of 0 there (a
+          residual that is mostly 0 outside the mask), nothing is cleaned
+          below ``threshold_per_cycle``. Asp only. Default ``True``. No CASA
+          equivalent.
+
+        A plane whose model updates do no iteration any more (two in a row)
+        is stopped with the no progress stop code at the next stop test, so
+        an all-zero plane cannot keep its channel cycling. With a
+        ``polarization_threshold_fraction`` above 0, model updates that subtract
+        nothing from a plane count instead, but not while it waits for a
+        brighter polarization plane. The polarization planes of a time and
+        channel that still go on are all stopped at once, before another model
+        update, when none of them has a peak above its ``threshold_per_cycle``.
+
+        Derived per plane before each model update (not set by the caller):
+        ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,
+        min_psf_fraction, max_psf_fraction)`` is the fraction of the current
+        peak residual down to which one model update cleans, and
+        ``threshold_per_cycle = max(psf_fraction * peak_residual, threshold)``,
+        raised where ``polarization_threshold_fraction`` asks for more, is the
+        stopping threshold of that model update, where
+        ``peak_residual`` is the plane's peak residual inside the clean mask
+        after the residual update of the same cycle (the peak of the stop
+        test), and
+        ``max_iter_per_cycle_updated = min(max_iter_per_cycle,
+        max_iter_remaining)`` is the iteration limit of that model update (0
+        for a plane the entropy or divergence stop has ended), where
+        ``max_iter_remaining`` is what is left of ``max_iter``.
+    task_coords : dict
+        Per-chunk coordinate mapping; ``task_coords[<parallel dim>]`` supplies
+        this chunk's parallel coordinate values (``"data"``) and its
+        ``"slice"`` into the full output array (for cube imaging the
+        parallel dim is ``frequency``).
+    data_selection : dict
+        Per-chunk ``{ms_name: {dim: slice}}`` selection injected by graphviper;
+        used to load this chunk's data and to remap chunk-local channel numbers
+        to global ones.
+    image_store : str
+        Path/URL of the on-disk Zarr image cube.
+    input_data_store : str
+        Path/URL of the processing-set Zarr store to load this chunk's
+        visibilities from (used only when ``input_data`` and
+        ``lazy_input_data`` are ``None``).
+    processing_set_data_group_name : str, optional
+        Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
+    deconvolver : str, optional
+        Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
+        (C++, threaded across *and* within planes -- faster when there are
+        few planes, e.g. single-channel imaging) or ``"asp"``. The regions of a
+        mosaic (``psf_region_size``) are cleaned one plane after the other, where
+        ``"hogbom"`` has one thread only.
+    instrument_polarization_basis : str, optional
+        Correlation (instrument) polarization basis the gridding is performed in:
+        ``"linear"`` or ``"circular"``. The residual update grids and degrids the
+        correlations of this basis and the model update deconvolves in the
+        Stokes basis, in which the image is written. The Stokes planes requested
+        in ``image_params["polarization_coords"]`` fix the correlations that are
+        loaded and gridded: the two parallel hands give ``I, Q`` (linear) or
+        ``I, V`` (circular), all four correlations give ``I, Q, U, V``. A sample
+        is used only if none of its loaded correlations is flagged.
+    single_precision_image : bool, optional
+        If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
+        images) are single precision (``complex64`` / ``float32``) and the model
+        update runs in single precision. If ``False`` they are double precision.
+        The visibilities that a gridder predicts always have double precision.
+    processing_function_threads : int, optional
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+    fft_backend : str, optional
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+    image_data_variables_keep : list of str, optional
+        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        The distributed cube writer does not publish UV grids; standalone
+        processing functions may retain their working grids in memory.
+    restore : bool, optional
+        If ``True`` produce a restored image after deconvolution: the model
+        convolved with the clean beam (the Gaussian fit to the PSF) plus the
+        residual, written to the ``sky_restored`` (``SKY_RESTORED``) variable.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
+        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
+        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
+        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
+        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
+        Cube corrects the model and residual by the channel power primary beam
+        before convolution. MFS divides their Taylor polynomials; MVC divides
+        by its common power primary beam. Corrected pixels below
+        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
+        selector only when ``restore=True``.
+    restoring_beam : list of float or None, optional
+        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
+        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
+        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
+        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
+        target beam, and the residual with the Gaussian that takes the plane's
+        PSF beam to the target, times the ratio of the beam areas, so it is in
+        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
+        beam the target does not contain, or that has no PSF fit, keeps its
+        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
+        warning. The continuum imager refuses a target that does not contain its
+        PSF beam, and any target when its PSF fit failed, right after that fit
+        in its first imaging cycle: the residual update has run, but no model
+        update. With primary-beam correction a restore cutoff below 1e-3 is
+        refused (``primary_beam_limit``; in cube imaging that of
+        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        the target, the float32 rounding of the residual divided by the primary
+        beam, large near its nulls, would spread over the corrected image. The
+        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
+        ``tclean``'s ``restoringbeam='common'``, see
+        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+    psf_fitting_method : str, optional
+        Beam-fit algorithm for the PSF: ``"astroviper"`` (default) or
+        ``"casa"``, the C++ port of CASA's ``StokesImageUtil::FitGaussianPSF``
+        (the fit behind ``tclean``'s restoring beam).
+    gridding_kernel_params : dict, optional
+        Parameters of the gridder; ``None`` is all defaults. ``mueller_selection`` is the
+        beam that it gives to the data: ``None`` (default) for one round beam of all antennas
+        and correlations, or the numbers 0 to 15 of the elements of the Mueller matrix, for
+        the Jones matrices of ``beam_models``. Both give the right fluxes, as this beam is
+        only a weight. With the Jones matrices the noise is the lowest that is possible, also
+        where the beams are not round or have leakage, but an image of the VLASS takes 5 to 7
+        times as long, their table needs up to 0.07 GB for each channel and ordered pair of
+        beam models, and the gridder holds up to four uv grids in place of one. All 16
+        elements always work. A part of them needs circular receptors, the elements 0, 5, 10
+        and 15, and with an element ``(ab, cd)`` also ``(ba, dc)``. ``n_w_layers``, only for
+        ``"aw_projection"``, is the number of w layers: it changes the time and the memory,
+        not the images. ``None`` (default) chooses it from the data. ``type``, ``support``,
+        ``oversampling`` and ``interpolation`` belong to the kernel that grids the point
+        spread function, as in
+        :func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`.
+    primary_beam_params : dict, optional
+        Must be ``None``: the primary beam is that of ``beam_models``.
+    clean_mask : numpy.ndarray or None, optional
+        Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
+        the path of a NumPy ``.npy`` file for the distributed applications and
+        the bool plane loaded from it
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
+        greater than 0.5) for the layers below. It selects the pixels of every
+        residual plane that the model update cleans: in cube imaging in place
+        of the primary-beam mask of ``primary_beam_limit``, in continuum
+        imaging within it. With ``beam_models`` its pixels where
+        ``PRIMARY_BEAM`` is below 0.005 are not cleaned, and a warning tells their
+        number. Asp measures the noise of its significance test
+        (``asp_scale_significance``) outside the pixels it cleans. Without
+        ``auto_mask_params``, ``None`` keeps the primary-beam mask.
+    auto_mask_params : dict or None, optional
+        Automatic CLEAN mask (CASA ``usemask='auto-multithresh'``, Kepley et
+        al. 2020, PASP 132, 024505). ``None`` makes no automatic mask; a dict,
+        empty for the defaults, updates the mask of every plane from its
+        residual after every residual update, before the stop test. It is
+        refused together with ``clean_mask``. A mask never loses pixels and
+        holds none outside ``primary_beam_limit``; a plane with an empty mask
+        stops with stop code 7. With a ``polarization_threshold_fraction`` above
+        0 a polarization plane without a sky model gets a new mask after every
+        residual update, also when it had none: the beams bring emission of the
+        brighter planes into its residual, which goes when they are cleaned.
+        A plane whose last two model updates did no
+        iteration gets stop code 4 when its mask grows onto pixels above the
+        threshold, and is cleaned again only if another plane keeps the imaging
+        cycles going. Continuum imaging makes the mask from Taylor term zero
+        and applies it to every term. *Differs from CASA*: the clean beam and
+        the largest PSF sidelobe are those of each plane, not of the whole
+        cube; a plane stops updating on its own, from its own
+        ``threshold_per_cycle``, not with its channel or the peak of the cube;
+        ``max_iter = 0`` makes a mask, ``niter=0`` none; and the mask written
+        includes the update after the last model update.
+        Keys, with the default and the CASA name in brackets:
+
+        - ``sidelobe_threshold`` (3.0) [``sidelobethreshold``] : The mask starts
+          from the pixels above this times the largest PSF sidelobe times the
+          peak residual (the sidelobe level) or, when larger,
+          ``noise_threshold`` times the noise. In a mosaic this is the sidelobe of
+          the PSF of the image, also with regions (``psf_region_size``).
+        - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
+          1.4826 times the median absolute deviation; every threshold is
+          relative to the median of the noise sample. A large image has more
+          peaks of the noise: in 600,000 beams about 150 are above 4.0 times
+          the noise and 3 above 5.0. Use 5.0 or more for a mosaic.
+        - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
+          through the pixels above this times the noise or, when larger, the
+          sidelobe level.
+        - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
+          mask takes the pixels below minus this times the noise or, when
+          lower, minus the sidelobe level, and smooths them. With ``None``, the
+          default of the cube applications with ``beam_models``, it takes none
+          in I. In Q, U and V, whose sources have both signs, it treats the
+          negative features as the positive ones: the same thresholds, pruning,
+          smoothing and growth.
+        - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
+          smoothed with the clean beam scaled by this.
+        - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
+          smaller than this fraction of the clean beam area are removed before
+          smoothing; 0 keeps them. An unresolved source is removed whatever its
+          signal to noise when ``sidelobe_threshold`` times the largest PSF
+          sidelobe is above exp(-``min_beam_fraction``), and a warning is logged.
+        - ``cut_threshold`` (0.01) [``cutthreshold``] : A smoothed mask is cut
+          at this fraction of its peak, in (0, 1).
+        - ``grow_iterations`` (75) [``growiterations``] : Largest number of
+          binary dilation steps in one update, before smoothing; 0 does not
+          grow it.
+        - ``grow_prune`` (``True``) [``dogrowprune``] : Remove small regions
+          from the grown mask too.
+        - ``min_percent_change`` (-1.0) [``minpercentchange``] : At or above 0,
+          a plane whose threshold is set by the noise stops updating its mask
+          once the ``threshold_per_cycle`` of its model update is the absolute
+          ``threshold`` and the mask then did not change or changed by less
+          than this percentage. Whatever the value, such a plane stops updating
+          when its mask is empty.
+        - ``fast_noise`` (``True``) [``fastnoise``] : Measure the noise on every
+          pixel inside ``primary_beam_limit``. ``False`` measures it outside the
+          mask or, without a mask, on the pixels Chauvenet's criterion leaves.
+    memory_mode : str, optional
+        Only ``"in_memory"`` is implemented.  Default ``"in_memory"``.
+    io_engine : {"chunk", "xradio"}, optional
+        I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
+        blobs (and FITS data blocks) directly by byte offset
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
+        loaders and xarray and writes with zarr-python. A Measurement Set v2
+        and CASA or FITS images are read through XRADIO by both. Default
+        ``"chunk"``.
+    data_group : dict, optional
+        Resolved role->variable mapping for ``processing_set_data_group_name``
+        (e.g. ``{"correlated_data": "VISIBILITY", "uvw": "UVW", ...}``), supplied
+        by the distributed graph; only used when ``io_engine`` is ``"chunk"``.
+    task_id : int, optional
+        Identifier of the parallel chunk being processed.
+    input_data : dict, optional
+        Pre-loaded data for this chunk (supplied by the data-loading layer); when
+        ``None`` (default) the data is loaded from ``input_data_store``. With
+        ``beam_models`` each Measurement Set needs its sub-datasets, as the loaders
+        keep them with ``load_sub_datasets=True``, or has the
+        ``observation_geometry_xds`` of the same settings already; the given data stay
+        as they are.
+    lazy_input_data : dict, optional
+        ``{ms_name: xarray.Dataset}``: this chunk's data, not yet read. For a
+        Measurement Set v2 ``ps_store`` the distributed application opens the
+        Measurement Set with XRADIO's ``xradio_msv2`` engine and gives every
+        task, per MSv4 of its ``data_selection``, the data group's variables
+        already restricted to that selection (lazily indexed arrays; see
+        :func:`~astroviper.utils.io.measurement_set_v2_input.add_lazy_input_data`).
+        The task reads them with
+        :func:`~astroviper.utils.io.measurement_set_v2_input.load_processing_set_msv2`
+        (used only when ``input_data`` is ``None``; ``io_engine`` and
+        ``data_group`` are not consulted for the read). Any read error skips
+        the chunk, as for the other inputs, except
+        ``xradio.measurement_set.MSv2ChangedError``: the Measurement Set
+        changed after the distributed application opened it, so the graph no
+        longer describes it and the error is raised, aborting the run. ``None``
+        (default): the data is loaded from ``input_data_store``.
+    graph_mode : bool, optional
+        If ``True`` (default) each kept variable's slice is written into the
+        pre-allocated Zarr store with
+        :func:`~astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.  If
+        ``False`` the whole chunk image is written with ``to_zarr``.
+    image_chunking : dict, optional
+        On-disk chunk shape of the image store as ``{dimension_name:
+        chunk_size}`` (see the distributed application). Only its
+        ``"frequency"`` entry matters here: finished channels are gathered into
+        chunks of that many channels and every complete chunk is written -- and
+        freed -- right away, so the task holds at most one chunk plus the
+        channel being imaged (a one-channel chunk is written without any copy).
+        ``None`` (default) writes the whole task as one chunk.
+    image_sharding : dict, optional
+        Shard shape of the (Zarr v3 sharded) image store as ``{dimension_name:
+        shard_size}``; when set together with ``io_engine="chunk"`` the chunks are
+        written with
+        :func:`~astroviper.utils.io.chunk_io.write_zarr_sharded`.
+        ``None`` (default) selects the unsharded writer.
+    output_image_format : str, optional
+        On-disk format of the image store this task writes into: ``"zarr"``
+        (default) or ``"fits"``.  With ``"fits"`` the chunk is ``pwrite``-en
+        directly into the pre-created XRADIO-conformant FITS files
+        (:func:`~astroviper.utils.io.chunk_io.write_fits`;
+        the driver created them with
+        :func:`~astroviper.utils.io.chunk_io.create_empty_fits_images`).
+    task_time_kill_switch_seconds : float, optional
+        Watchdog: if a node task's total wall time exceeds this many seconds, it
+        writes an error log with that task's full timing breakdown and then raises,
+        aborting the whole distributed computation. Use to fail fast (and capture
+        the offending task) when a node hits a pathological I/O / compute stall
+        instead of hanging the run. ``None`` (default) disables the watchdog.
+    report_statistics : bool, optional
+        The statistics only a report of the run needs; the distributed
+        application sets it when it makes one. With ``True`` the image
+        statistics of the residual also hold ``entropy``, the entropy of the
+        residual of every plane as the entropy stop works it out
+        (:func:`~astroviper.processing_functions.image_analysis.image_statistics.image_residual_entropy`
+        with the ``entropy_*`` settings of ``cycle_control_params``; not a
+        number for a plane whose peak is above ``entropy_max_snr`` times its
+        RMS), and a gridded task's timing row holds ``uv_grid_samples``,
+        ``uv_grid_samples_outside``, ``uv_grid_weight``,
+        ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
+        those beyond the uv grid, which the gridders leave out, their imaging
+        weights and the farthest sample (wavelengths)
+        (:func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.uv_grid_coverage`;
+        without a report the task only logs a warning about them). Default
+        ``False``.
+    find_continuum_first_round_params : dict, optional
+        Must be ``None``: the first round is not implemented for a mosaic.
+
+    image_frequency_attrs : dict
+        The attributes of the whole image's ``frequency`` coordinate (from the
+        distributed application's empty image): the task's image takes them, and
+        its velocities are computed from their ``rest_frequency``, so every task's
+        velocities match the image store's.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``), the imaging-weight gridder (``weights``) and the visibilities
+        of point sources with the beam of each antenna (``vis``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,
+        which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give
+        ``grid=ref1``'s bits on the calls they take; a call they decline (a
+        float32 ``weight`` or a strided ``vis_data``, for example: see
+        :mod:`astroviper._kernels.fast.grid`) runs the reference as given, on
+        ``processing_function_threads`` threads. ``vis=gpu`` calculates in single
+        precision only: where double precision is needed, as in the simulator, it
+        runs ``vis=fast``.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+    input_checked : bool, optional
+        Skip configuration checks already performed by the calling layer.
+        Runtime checks on newly created data always remain active. For graph nodes
+        using an input_params dictionary, its input_checked entry also carries this
+        flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`),
+        one that applies the beam of each pointing (its constant ``applies_beam``):
+        ``"aw_projection"`` (the default), which also has the ``w`` term, or
+        ``"a_projection"`` without it, for data in which that term is small. The imager
+        refuses it if the phase that it leaves out is above 0.16 turns, and warns above
+        0.07 turns.
+
+    beam_models : list of str, dict or xarray.Dataset
+        Beams of the antennas, as ``simulate_processing_set`` takes them
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
+        dicts, beam polynomial datasets and aperture (Zernike) models, which have a
+        full Jones matrix. Every pixel of the sky model is a point source, and its
+        visibilities are the exact sum: through the Jones matrices of the two
+        antennas, each with its own pointing and parallactic angle, with the ``w``
+        term about the phase centre of the time. If there are many pixels, a degridder
+        predicts the faint ones (``visibility_prediction_params``). The time of the sum
+        is proportional to the visibilities times the pixels that it takes.
+        A model update can change the sky model too much, most of all where the
+        emission is extended. Of such a change only the best part stays
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
+        If the residual visibilities of a channel grow all the same, in two model
+        updates one after the other, the channel stops with the sky model that fits
+        the data best
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
+        ``PRIMARY_BEAM`` is the effective primary beam of all pointings
+        (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
+        the same in all Stokes planes. Q and U of the images refer to north at each
+        pixel. During the imaging cycles they refer to the axis ``m`` of the image,
+        which is north at its centre: so do the thresholds, the automatic masks and the
+        record of the cycles in these two planes.
+        The visibilities must be corrected for the parallactic angle of each antenna
+        at the phase centre of the time. A sample with a weight that is not positive
+        in one correlation counts as flagged. The attribute ``measurement_equation``
+        of the image tells what was assumed, how far the beams were used, how many
+        integrations do not reach the image
+        (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`),
+        and the size (``psf_region_size``, rad) and the number (``n_psf_region``) of the
+        regions that have a PSF.
+        The distributed application and the node task also take an aperture model as its
+        path: ``<name>.arm.zarr`` for the default model of a store, or
+        ``<name>.arm.zarr/<model>``. Give paths where you can: a dataset goes to every task
+        through the graph, and a path is opened there.
+    beam_model_map : dict of int, sequence of int, or None, optional
+        Number in ``beam_models`` of the beam model of each antenna:
+        ``{antenna name: number}``, or a list in the order of the antennas of the data.
+        The names are those of ``antenna_xds``; XRADIO calls the antennas of a
+        Measurement Set v2 ``<antenna>_<station>``. A dict serves Measurement Sets with
+        different antennas, and may have more antennas than the data; a list needs the
+        same antennas in all of them.
+        ``None`` (default): all antennas have the one model of ``beam_models``.
+    beam_params : dict or None, optional
+        Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
+        of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an
+        image from two correlations); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"extrapolate"`` (default), the far field of the
+        fitted aperture field, with sidelobes at the right places, but not measured
+        there (the attribute ``measurement_equation`` of the image tells how far it
+        was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        models and beam polynomials always end at their own radius.
+    visibility_prediction_params : dict or None, optional
+        How the visibilities of the sky model are predicted with ``beam_models``;
+        ``None`` without them. ``None`` or a dict with some of these keys:
+
+        - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+          are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+          with the largest absolute value in any Stokes parameter or channel, and a
+          degridder for the others. The degridder is that of
+          ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+          every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+          table of the beams, else ``"dft"``. There is none for a beam model that
+          depends on the elevation, for a ``mueller_selection`` without all 16
+          elements for linear receptors, or with an element ``(ab, cd)`` but not
+          ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+          many beam models, or for a beam that ends with an edge, as beam polynomials
+          do, with a small tolerance.
+        - ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not
+          used. For one channel of the VLASS (303000 visibilities, an image of 7200 x
+          7200 pixels, 4 threads) the sum with its fast kernel takes about as long for
+          this number as the degridder. With the reference kernel this is so for 60000
+          pixels, and in a smaller image for fewer, too. 0: no sum.
+        - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+          of the degridder, rms, in units of the visibilities of its pixels. It sets
+          the steps, the support and the radius of the tables of the beams, and their
+          number: with the default nearly each channel of the data has its own.
+
+        One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+        GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+        of the image after the other, and has at most 2 GiB of them in the memory at a
+        time.
+
+        The degridder takes the mean of the pointings and of the parallactic angles of
+        two antennas. If they differ, its error is larger than the tolerance: for the
+        VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+        more for antennas with different beams. Each prediction measures the error
+        with a part of the data. There is a warning if it is more than 10 times the
+        tolerance in units of the visibilities of all pixels. The record of the
+        deconvolution has the error in units of the visibilities of the faint pixels
+        as ``gridded_prediction_error`` (NaN: not measured), and as
+        ``gridded_model_flux`` the flux that went through the degridder.
+    pointing : {"pointing_table", "phase_center"}, optional
+        Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
+        each antenna points where the pointing table of the data (``pointing_xds``)
+        tells, interpolated to the times of the visibilities; data without a pointing
+        table are refused. ``"phase_center"``: every antenna points at the phase
+        centre.
+    parallactic_angle_site : {"antenna", "array"} or None, optional
+        Place whose vertical is the azimuth axis of the antennas, for their
+        parallactic angles and elevations: ``"antenna"``, each antenna stands on
+        its own horizon, or ``"array"``, all mounts are parallel to the vertical at
+        the reference position of the array, so that all antennas have one
+        parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
+        ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
+        axis of an equatorial mount is that of the Earth.
+    sky_components : list of dict or None, optional
+        Known sources that are subtracted from the data once, before the imaging; the
+        images do not hold them. It is for strong sources outside of the image: the sky
+        model has only the pixels of the image, and the sidelobes of such a source would
+        stop the cycles. Needs ``beam_models``, through which the sources are seen as in
+        the prediction. The components are those of ``simulate_processing_set``
+        (:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame
+        of the image. ``flux`` is the true flux density in Jy, not that behind the
+        primary beam: a scalar for a source without polarization, or the four
+        correlations, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
+        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones, not Stokes parameters. Its
+        axis of the frequency is that of the image channels, or has length 1; an axis of
+        the time must have length 1. ``None`` (default): nothing is subtracted.
+
+    Returns
+    -------
+    dict
+        As for :func:`~astroviper.node_tasks.imaging.image_cube_single_field.image_cube_single_field`.
+
+    Raises
+    ------
+    ValueError
+        If no beam reaches the image in the data of this task.
+    """
+    return run_cube_imaging_task(
+        "cube_mosaic",
+        image_params=image_params,
+        imaging_weights_params=imaging_weights_params,
+        cycle_control_params=cycle_control_params,
+        task_coords=task_coords,
+        data_selection=data_selection,
+        image_store=image_store,
+        input_data_store=input_data_store,
+        processing_set_data_group_name=processing_set_data_group_name,
+        deconvolver=deconvolver,
+        instrument_polarization_basis=instrument_polarization_basis,
+        single_precision_image=single_precision_image,
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+        image_data_variables_keep=image_data_variables_keep,
+        restore=restore,
+        restoration_output=restoration_output,
+        restoring_beam=restoring_beam,
+        psf_fitting_method=psf_fitting_method,
+        gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params=primary_beam_params,
+        clean_mask=clean_mask,
+        auto_mask_params=auto_mask_params,
+        memory_mode=memory_mode,
+        io_engine=io_engine,
+        data_group=data_group,
+        task_id=task_id,
+        input_data=input_data,
+        lazy_input_data=lazy_input_data,
+        graph_mode=graph_mode,
+        image_chunking=image_chunking,
+        image_sharding=image_sharding,
+        output_image_format=output_image_format,
+        task_time_kill_switch_seconds=task_time_kill_switch_seconds,
+        report_statistics=report_statistics,
+        find_continuum_first_round_params=find_continuum_first_round_params,
+        image_frequency_attrs=image_frequency_attrs,
+        kernels=kernels,
+        input_checked=input_checked,
+        gridder=gridder,
+        beam_models=beam_models,
+        beam_model_map=beam_model_map,
+        beam_params=beam_params,
+        visibility_prediction_params=visibility_prediction_params,
+        pointing=pointing,
+        parallactic_angle_site=parallactic_angle_site,
+        sky_components=sky_components,
+    )

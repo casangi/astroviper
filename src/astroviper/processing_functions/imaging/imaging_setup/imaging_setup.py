@@ -970,8 +970,9 @@ def imaging_setup_single_field(
         weight is not positive or its visibility not finite, or if its ``uvw`` is not
         finite. ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. The other
-        imaging applications do not take beam models.
+        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
+        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
+        models.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.

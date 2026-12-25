@@ -2801,8 +2801,8 @@ def image_continuum_single_field(
           image-sized PSF either way. Costs a second PSF per channel (four
           times the pixels, kept through the channel's cycles) and a
           subtraction over the whole image at every iteration. Hogbom
-          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
-          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum
+          imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA
           equivalent.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
@@ -3044,13 +3044,19 @@ def image_continuum_single_field(
           the PSF of the image, also with regions (``psf_region_size``).
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
-          relative to the median of the noise sample.
+          relative to the median of the noise sample. A large image has more
+          peaks of the noise: in 600,000 beams about 150 are above 4.0 times
+          the noise and 3 above 5.0. Use 5.0 or more for a mosaic.
         - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
           through the pixels above this times the noise or, when larger, the
           sidelobe level.
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
-          lower, minus the sidelobe level.
+          lower, minus the sidelobe level, and smooths them. With ``None``, the
+          default of the cube applications with ``beam_models``, it takes none
+          in I. In Q, U and V, whose sources have both signs, it treats the
+          negative features as the positive ones: the same thresholds, pruning,
+          smoothing and growth.
         - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
           smoothed with the clean beam scaled by this.
         - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions

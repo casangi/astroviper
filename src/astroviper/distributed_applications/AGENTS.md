@@ -72,17 +72,29 @@ There are two levels: the tasks of the graph, and the threads of one task.
 - `imaging/driver_steps.py` has the steps that the imaging applications share.
 - `run_cube_imaging(imager, ...)` is the body of a cube application. The public
   function has the decorators, the signature with its defaults and the docstring,
-  and hands over all its arguments. The body takes from the name of the imager what
-  belongs to one application: `"image_" + imager` is the name of the application, of
-  its node task and of its block in a parameters file.
+  and hands over all its arguments. `"image_" + imager` is the name of the
+  application, of its node task, of its processing function and of its block in a
+  parameters file. The bodies write these names out where they choose between them:
+  `tests/unit/kernels/test_kernels_threading.py` follows the names.
 - `image_cube_single_field` also takes a Measurement Set v2. XRADIO's
   `xradio_msv2` engine reads it. Run such an input with processes, not threads:
   python-casacore holds the GIL.
-- With `beam_models`, `image_cube_single_field` compares the stored data with the
+- With `beam_models`, a cube application compares the stored data with the
   image and the models before the first write (`preflight_wide_field_inputs` of
   the node tasks). The result is the attribute `measurement_equation` of the
   image and a key of the returned dictionary. The image has the frame of the phase
   centre of the data. The tasks open the models by their paths; the report keeps
   only the name of a model that is given as a dataset.
+- `image_cube_mosaic` images all that the processing set holds in one image. It does
+  not choose fields or epochs: a user selects them before. An error tells the user to
+  give `pointing="phase_center"` if the data have no pointing table; it is never
+  assumed. `return_dict["phase_centers"]` tells where and when each Measurement Set
+  observed, and how many of its integrations each image channel uses.
+- `calculate_mapping_parallelism_for_cube_imaging` chooses the number of tasks from
+  the memory of one task. `imaging/task_memory.py` has what a task needs beside its
+  images: the deconvolver and, with `beam_models`, the visibilities, the uv planes, the
+  tables of the beams, the PSFs of the regions of a mosaic and the sky models that the
+  cycles keep. The numbers of the deconvolver and of the visibilities are measured, the
+  others follow from the sizes of the arrays. Measure again after a change of a stage.
 - `imaging/find_continuum/findContinuum.py` is a copy of ALMA pipeline code. Keep
   it near its source; Ruff does not format it.

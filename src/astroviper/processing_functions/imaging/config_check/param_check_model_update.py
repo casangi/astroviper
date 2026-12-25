@@ -318,6 +318,13 @@ def check_model_update(config, *, mode, require_complete=False):
     for name in ("threshold_sigma", "threshold_tolerance", "psf_sidelobe_factor"):
         if name in controls:
             check_nonnegative(name, controls[name], scalar=True)
+    # The regions of a mosaic have the PSFs of their sources.
+    if mode.field_layout == "mosaic" and controls.get("psf_region_size", 0) is None:
+        from astroviper.processing_functions.imaging.config_check.mosaic import (
+            warn_of_deep_model_updates,
+        )
+
+        warn_of_deep_model_updates(controls)
 
     # ========================================================================
     # 5. Component geometry and spatial scales

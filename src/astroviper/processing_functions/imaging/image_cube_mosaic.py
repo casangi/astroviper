@@ -51,10 +51,10 @@ def image_cube_mosaic(
     - :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
       in the frame of the image,
     - :func:`~astroviper.processing_functions.coordinates.observation_geometry.drop_times_outside_image`,
-      with the radius from
-      :func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.round_beam_radius`
-      at the lowest frequency of the image. The times that it leaves out add nothing to
-      the image, but cost time and make the grid larger,
+      with the answer of
+      :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`.
+      The times that it leaves out have no weight in the image, but cost time and make the
+      grid larger,
     - :func:`~astroviper.processing_functions.simulation.subtract_sky_components.subtract_sky_components`,
       if there are strong sources outside of the image,
     - :func:`~astroviper.processing_functions.visibility_manipulation.join_measurement_sets.join_measurement_sets`,
@@ -97,13 +97,13 @@ def image_cube_mosaic(
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
-        ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
-        Distributed single-field imagers require exactly one image time plane and
-        an explicit ``fft_padding``. Designed kernels, including the default,
-        require padding at least 1.05; CASA's fixed kernel permits 1.0.
+        ``phase_direction`` is the centre of the image. It is the tangent point of all
+        pointings, too, and can be any place among them. ``direction_reference``, its frame
+        and that of the image, is ``"fk5"`` or ``"icrs"``. The application takes that of the
+        phase centres of the data by default, its node task needs it, and the processing
+        functions take ``"fk5"`` without it. The image has one time plane. ``fft_padding``,
+        at least 1.05, is required. It pads the grid of the point spread function; the
+        gridder chooses the size of its own grid from the beams.
     imaging_weights_params : dict
         ``weighting`` must be ``"natural"``. The other weightings are not
         implemented for a mosaic.
@@ -359,8 +359,8 @@ def image_cube_mosaic(
           image-sized PSF either way. Costs a second PSF per channel (four
           times the pixels, kept through the channel's cycles) and a
           subtraction over the whole image at every iteration. Hogbom
-          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
-          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          deconvolvers of cube imaging only: ``deconvolver="asp"``, continuum
+          imaging and a mosaic raise ``ValueError``. Default ``False``. No CASA
           equivalent.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
@@ -514,61 +514,21 @@ def image_cube_mosaic(
         ``"casa"``, the C++ port of CASA's ``StokesImageUtil::FitGaussianPSF``
         (the fit behind ``tclean``'s restoring beam).
     gridding_kernel_params : dict, optional
-        The gridding convolution kernel the gridder and degridder use:
-        ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
-        approximation of the ``m = 6``, ``alpha = 1`` function with its
-        analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
-        the generalised prolate spheroidal function of Schwab 1984 with its
-        bandwidth and weight exponent chosen for the image region the
-        ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
-        exponential of a semicircle of Barnett et al. 2019 and Arras et al.
-        2021 shaped for that region; or
-        ``"least_misfit"``, the table that minimises the map error over that
-        region for the lookup used, after Ye et al. 2020), ``support`` (the
-        odd number of grid points the kernel spans along one axis; 7 for the
-        ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
-        ``oversampling`` (samples of the kernel table per uv cell) and
-        ``interpolation`` (how the gridders read the table at a stencil
-        point: ``"nearest"`` takes the nearest sample, so the lookup error,
-        and with it the floor the imaging cycle converges to, falls as 1 over
-        the oversampling; ``"linear"`` interpolates the two neighbouring
-        samples and the error falls as 1 over its square). Missing keys take
-        the defaults ``{"type": "least_misfit", "support": 9,
-        "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
-        Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
-        range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
-        package, other paddings solve it at run time); ``None`` is all
-        defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
-        take CASA's values instead, so that type alone is CASA's kernel and
-        sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
-        "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
-        analytic correction. A ``prolate_spheroidal``,
-        ``exponential_semicircle`` or ``least_misfit`` kernel whose image
-        plane correction falls below 1e-6 of its centre value at the edge of
-        the image kept (a support too large for the ``fft_padding``, e.g. 17
-        at 1.05) is refused. ``"w_projection"`` divides by the corrections of
-        three axes and refuses narrower kernels, e.g. a support of 13 at 1.05.
-        The kernel of the
-        former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
-        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
-        For ``"aw_projection"`` and ``"a_projection"`` this is the kernel of the point
-        spread function only. They have other keys for the images of the sky.
-        ``mueller_selection`` is the beam that they give to the data: ``None``
-        (default) for one round beam for all antennas and correlations, or a list of
-        elements of the Mueller matrix, 0 to 15, for the Jones matrices of the beam
-        models. The round beam is the right choice for most images: the weight matrix
-        and the prediction of the sky model have the Jones matrices in any case, so
-        the sky is the same. With Jones matrices in the gridder an image of the VLASS
-        takes 5 to 7 times as long, and their table needs up to 0.07 GB for each
-        channel and pair of beam models. Where the image reaches the end of beams that
-        turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default
-        with beam models is 0.5). All 16 elements always work. A part of them needs
-        circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two
-        correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.
-        ``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It
-        changes the time and the memory, not the result, and ``None`` (default)
-        chooses it from the data.
+        Parameters of the gridder; ``None`` is all defaults. ``mueller_selection`` is the
+        beam that it gives to the data: ``None`` (default) for one round beam of all antennas
+        and correlations, or the numbers 0 to 15 of the elements of the Mueller matrix, for
+        the Jones matrices of ``beam_models``. Both give the right fluxes, as this beam is
+        only a weight. With the Jones matrices the noise is the lowest that is possible, also
+        where the beams are not round or have leakage, but an image of the VLASS takes 5 to 7
+        times as long, their table needs up to 0.07 GB for each channel and ordered pair of
+        beam models, and the gridder holds up to four uv grids in place of one. All 16
+        elements always work. A part of them needs circular receptors, the elements 0, 5, 10
+        and 15, and with an element ``(ab, cd)`` also ``(ba, dc)``. ``n_w_layers``, only for
+        ``"aw_projection"``, is the number of w layers: it changes the time and the memory,
+        not the images. ``None`` (default) chooses it from the data. ``type``, ``support``,
+        ``oversampling`` and ``interpolation`` belong to the kernel that grids the point
+        spread function, as in
+        :func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`.
     primary_beam_params : None
         Must be ``None``: the primary beam is that of ``beam_models``.
     clean_mask : numpy.ndarray or None, optional
@@ -614,13 +574,19 @@ def image_cube_mosaic(
           the PSF of the image, also with regions (``psf_region_size``).
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
-          relative to the median of the noise sample.
+          relative to the median of the noise sample. A large image has more
+          peaks of the noise: in 600,000 beams about 150 are above 4.0 times
+          the noise and 3 above 5.0. Use 5.0 or more for a mosaic.
         - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
           through the pixels above this times the noise or, when larger, the
           sidelobe level.
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
-          lower, minus the sidelobe level.
+          lower, minus the sidelobe level, and smooths them. With ``None``, the
+          default of the cube applications with ``beam_models``, it takes none
+          in I. In Q, U and V, whose sources have both signs, it treats the
+          negative features as the positive ones: the same thresholds, pruning,
+          smoothing and growth.
         - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
           smoothed with the clean beam scaled by this.
         - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
@@ -719,6 +685,10 @@ def image_cube_mosaic(
         (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`),
         and the size (``psf_region_size``, rad) and the number (``n_psf_region``) of the
         regions that have a PSF.
+        The distributed application and the node task also take an aperture model as its
+        path: ``<name>.arm.zarr`` for the default model of a store, or
+        ``<name>.arm.zarr/<model>``. Give paths where you can: a dataset goes to every task
+        through the graph, and a path is opened there.
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others

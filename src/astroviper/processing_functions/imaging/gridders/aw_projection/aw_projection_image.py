@@ -16,6 +16,8 @@ The uv grid is wide enough that no copy of a beam reaches the image
 have a beam that reaches the image in one channel only. In the other channels its
 visibilities are not gridded, but their weights count in the normalization, as in
 :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_weight_sums`.
+The imager of a mosaic takes these weights away before
+(:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
 
 The table for predictions can have several frequencies for a channel of the image. Each
 channel of the data then takes the nearest, from the same uv planes.

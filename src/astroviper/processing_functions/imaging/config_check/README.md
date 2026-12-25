@@ -70,7 +70,8 @@ continuum MPI, continuum graph visualization, and cube global
 weighting. The cube Dask graph visualization and cube MPI setup remain supported.
 `field_name` is retained as a string or `None` in all driver interfaces. Delphi
 uses it to determine the phase centre; the standard cube and continuum drivers
-reserve it for future field selection. Input must already be single-field.
+reserve it for future field selection, and their input must already be single-field.
+A mosaic images all fields of its input and refuses a name.
 `mpi_cluster_setup` is retained on all drivers and ignored outside the cube MPI
 backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
 
@@ -144,7 +145,8 @@ remains part of deconvolution.
 
 The model-update checker owns `auto_mask_params`: known keys, values in range, and
 no `clean_mask` beside it. Keys left out take the defaults of `make_auto_mask`, which
-merges them without changing the caller's dictionary.
+merges them without changing the caller's dictionary. With `beam_models`, those of
+`WIDE_FIELD_AUTO_MASK` come first (`imaging_cycle`): Q, U and V have sources of both signs.
 
 ## Beam models of the antennas
 
@@ -185,10 +187,10 @@ A mosaic (`mosaic.py`, called from the two parts) has other rules:
 - Only a mosaic has regions with their own PSFs (`psf_region_size`, at least one pixel and
   at most pi rad). They are the default. A model update cleans them one after the other, so
   `clean_box` and `record_iteration_history` need `psf_region_size=None`.
-- The phase centres can be anywhere. But the beam of at least one pointing must reach
-  the image at its highest frequency, or `phase_direction` is wrong. Integrations that
-  reach it at no frequency are only counted: `drop_times_outside_image` removes them
-  before the imaging. They add nothing to the image, so the check leaves them out.
+- The phase centres can be anywhere. But in each channel the beam of at least one
+  pointing must reach the image, or `phase_direction` is wrong.
+  `find_times_that_reach_image` finds the integrations that a channel uses. Those that
+  no channel uses are only counted: they are not a part of the check.
 - The w term is that of the baselines about the tangent point, at the distance from a
   phase centre.
 
@@ -202,6 +204,11 @@ observation, runs the checks of the beam models that the simulator has, and read
 those of the data, and the application those of the finished images, from their record
 (`utils/wide_field_record.py`). So the node task, which images each channel by itself,
 calls the processing function with `log_warnings=False`.
+
+For a mosaic, `preflight_wide_field_inputs` reads `uvw` only of the integrations that a
+channel uses. It also returns what `describe_phase_centers` finds: the place, the mean
+pointing, the times, the number of integrations that each channel uses and the number of
+those that are left out, for each phase centre of each Measurement Set.
 
 ## Units and numerical policies
 

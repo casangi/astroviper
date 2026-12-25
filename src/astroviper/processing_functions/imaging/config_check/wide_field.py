@@ -30,7 +30,9 @@ from astroviper.processing_functions.imaging.config_check.common import (
     require_mapping,
 )
 from astroviper.processing_functions.imaging.config_check.gridding import check_gridder
-from astroviper.processing_functions.imaging.config_check.mosaic import check_pointings
+from astroviper.processing_functions.imaging.config_check.mosaic import (
+    find_times_that_reach_image,
+)
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_primary_beam_limit,
 )
@@ -456,6 +458,7 @@ def check_wide_field_data(
     config,
     *,
     largest_w=None,
+    reaches_image=None,
     log_warnings=True,
     mode=CUBE_SINGLE_FIELD,
 ):
@@ -466,8 +469,8 @@ def check_wide_field_data(
     flagged ones, and the power beam of the widest beam model of each Measurement Set. A
     part of the data does not get larger values than all.
 
-    In a mosaic the integrations whose beams do not reach the image at its lowest frequency
-    add nothing to it. They do not count here.
+    In a mosaic the integrations whose beams reach the image in none of its channels add
+    nothing to it. They do not count here.
 
     A warning is about what can be meant so, but is often a mistake: a gridder without the
     w term, a beam model that is used beyond the radius for which it was made, that has
@@ -493,6 +496,10 @@ def check_wide_field_data(
         mosaic that of the baselines from
         :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.tangent_plane_uvw`.
         ``None`` (default): from ``uvw``, which is then in memory.
+    reaches_image : dict of xarray.DataArray, optional
+        For a mosaic, from
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`.
+        ``None`` (default): it is called here.
     log_warnings : bool, optional
         False for a function that sees only one channel of many. Its image has the record.
     mode : ImagingMode, optional
@@ -528,15 +535,15 @@ def check_wide_field_data(
 
         In a mosaic also ``tangent_point_ra_dec`` (rad) and ``tangent_point_frame``, the
         number of different phase centres, ``n_phase_center``, and that of the
-        integrations that do not reach the image, ``n_time_outside_image``.
+        integrations that reach the image in none of its channels, ``n_time_outside_image``.
 
     Raises
     ------
     KeyError
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
-        As for :func:`observation_geometries`, if no beam of a mosaic reaches the image at
-        its highest frequency, if a beam model or ``instrument_polarization_basis`` has
+        As for :func:`observation_geometries`, if no beam of a mosaic reaches the image in
+        one of its channels, if a beam model or ``instrument_polarization_basis`` has
         other receptors than the data, for a known source that is not valid, and if the
         gridder leaves out a w term that is too large.
         Also if there can be no beam for a gridder that applies one, or no table of the
@@ -552,12 +559,21 @@ def check_wide_field_data(
     controls = config["cycle_control_params"]
     limit = controls["primary_beam_limit"]
     if is_mosaic:
-        reaches = check_pointings(
-            ps_xdt, geometry, img_xds, reference, beam_models, beam_params
-        )
+        if reaches_image is None:
+            reaches_image = find_times_that_reach_image(
+                ps_xdt,
+                img_xds,
+                beam_models,
+                beam_params,
+                config.get("processing_function_threads", 1),
+            )
+        is_used = {
+            ms_name: reaches.any("image_frequency").values
+            for ms_name, reaches in reaches_image.items()
+        }
         geometry = {
             ms_name: geometry[ms_name].isel(time=of_times)
-            for ms_name, of_times in reaches.items()
+            for ms_name, of_times in is_used.items()
             if of_times.any()
         }
         # The other Measurement Sets are not imaged.
@@ -574,7 +590,7 @@ def check_wide_field_data(
             "tangent_point_ra_dec": reference[0].tolist(),
             "tangent_point_frame": reference[1],
             "n_phase_center": len(centers),
-            "n_time_outside_image": int(sum(np.sum(~of) for of in reaches.values())),
+            "n_time_outside_image": int(sum(np.sum(~of) for of in is_used.values())),
         }
     clean_mask = config.get("clean_mask")
     gridder = config.get("gridder", "anti_alias")
@@ -586,7 +602,7 @@ def check_wide_field_data(
             data_group = ms_xdt.attrs["data_groups"][group]
             uvw = ms_xdt[data_group.get("uvw_phase_center", data_group["uvw"])]
             if is_mosaic:
-                uvw = uvw.transpose("time", ...).isel(time=reaches[ms_name])
+                uvw = uvw.transpose("time", ...).isel(time=is_used[ms_name])
                 uvw, _ = tangent_plane_uvw(
                     uvw.values, xds.PHASE_CENTER_RA_DEC.values, reference[0]
                 )
@@ -682,8 +698,8 @@ def check_wide_field_data(
         if of_mosaic.get("n_time_outside_image"):
             logger.info(
                 f"The beams of {of_mosaic['n_time_outside_image']} of the "
-                f"{sum(of.size for of in reaches.values())} integrations do not reach the "
-                "image and add nothing to it. drop_times_outside_image leaves them out."
+                f"{sum(of.size for of in is_used.values())} integrations do not reach the "
+                "image. They are left out."
             )
     record = {
         "prediction": prediction,

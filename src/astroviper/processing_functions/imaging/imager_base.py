@@ -34,6 +34,9 @@ class Imager(metaclass=Interface):
     own_params : tuple of str
         The keys of ``imager_params`` that the imager reads: options that the
         other imagers do not have.
+    gridded_data_group_name : str or None
+        The data group of the Measurement Sets that the imager makes and
+        grids. ``None``: it grids the data group that the user names.
 
     Notes
     -----
@@ -59,3 +62,4 @@ class Imager(metaclass=Interface):
     continuum_mode = None
     images_channels = None
     own_params = ()
+    gridded_data_group_name = None

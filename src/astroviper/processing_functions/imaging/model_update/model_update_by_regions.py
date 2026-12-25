@@ -182,6 +182,44 @@ def model_update_by_regions(
     return results
 
 
+def largest_window(deconvolver, squares, shape):
+    """The largest image that the deconvolver cleans at a time. An application needs it for
+    the memory of a task.
+
+    Parameters
+    ----------
+    deconvolver : str
+        Name of a deconvolver of pixels.
+    squares : numpy.ndarray, [n_square, 4]
+        ``SQUARE_PIXELS`` of the PSFs of the regions.
+    shape : sequence of int, [2]
+        Pixels of the image along ``l`` and ``m``.
+
+    Returns
+    -------
+    int
+        Number of its pixels, with the border.
+    """
+    if len(squares) == 1:
+        return int(np.prod(shape))
+    start, stop, border = _limits_of_window(
+        squares[:, ::2],
+        squares[:, 1::2],
+        shape,
+        not DECONVOLVERS[deconvolver].subtracts_double_size_psf,
+    )
+    return int(np.prod(stop - start + 2 * border, axis=-1).max())
+
+
+def _limits_of_window(first, last, shape, with_border):
+    """The first pixel of the window of a square (from ``first`` to before ``last``) and the
+    one after its last, and the width of the border around it, each ``[..., 2]``."""
+    beside = (last - first + 1) // 2
+    start = np.maximum(first - beside, 0)
+    stop = np.minimum(last + beside, shape)
+    return start, stop, (stop - start) // 2 * with_border
+
+
 def _clean_plane(
     clean,
     residual,
@@ -218,10 +256,9 @@ def _clean_plane(
         if len(squares) == 1:
             found, _ = clean(residual, psf, model, mask, n_iter, threshold)
         else:
-            beside = (last[square] - first[square] + 1) // 2
-            start = np.maximum(first[square] - beside, 0)
-            stop = np.minimum(last[square] + beside, residual.shape)
-            border = (stop - start) // 2 if with_border else np.zeros(2, int)
+            start, stop, border = _limits_of_window(
+                first[square], last[square], residual.shape, with_border
+            )
             part, part_mask = _window(residual, mask, start, stop, border)
             components = np.zeros_like(part)
             found, rms = clean(

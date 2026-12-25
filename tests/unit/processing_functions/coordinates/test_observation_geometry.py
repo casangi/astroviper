@@ -532,32 +532,34 @@ def test_a_refused_processing_set_is_not_changed():
 # ----------------------------------------------------------------------------
 # a mosaic for a small image
 # ----------------------------------------------------------------------------
-def mosaic():
-    """The VLA, with all antennas at the antipode of the field "east" at the time 3; ALMA,
-    with one antenna at this field at the time 2; and two times that do not see it."""
+def test_times_whose_beams_do_not_reach_the_image_are_dropped():
+    """The image has two channels, and the second one uses other times."""
     ps_xdt = processing_set()
     keep_geometry(ps_xdt, direction_frame="fk5")
     ps_xdt["other"] = ps_xdt["vla"].isel(time=[2, 3]).copy(deep=True)
-    antipode = FIELD_RA_DEC[1] * [1, -1] + [np.pi, 0]
-    ps_xdt["vla/observation_geometry_xds/POINTING_RA_DEC"][3] = antipode
-    ps_xdt["alma/observation_geometry_xds/POINTING_RA_DEC"][2, 1] = FIELD_RA_DEC[1]
-    return ps_xdt
-
-
-def test_times_whose_beams_do_not_reach_the_image_are_dropped():
-    """The other fields are 0.01 rad to the north and to the south. A beam ends 0.007 rad
-    from the middle of the image in this direction, and farther to the east and west."""
-    ps_xdt = mosaic()
     time = ps_xdt["vla"].time.values
-    n_dropped = drop_times_outside_image(ps_xdt, FIELD_RA_DEC[1], [0.02, 2e-3], 5e-3)
-    assert n_dropped == 2 + 1 + 2
+    reaches_image = {
+        name: xr.DataArray(
+            np.array(reaches, dtype=bool),
+            dims=("time", "image_frequency"),
+            coords={"image_frequency": [1e9, 2e9]},
+        )
+        for name, reaches in (
+            ("vla", [[1, 0], [1, 1], [0, 0], [0, 0], [0, 1]]),
+            ("alma", [[1, 1]] * N_TIME),
+            ("other", [[0, 0]] * 2),
+        )
+    }
+    assert drop_times_outside_image(ps_xdt, reaches_image) == 2 + 2
     assert set(ps_xdt.children) == {"vla", "alma"}
-    np.testing.assert_array_equal(ps_xdt["alma"].time, time[[0, 1, 2, 4]])
-    # Only the antipode, with the same l and m as the field, is outside of a larger image.
-    of_larger = mosaic()
-    n_dropped = drop_times_outside_image(of_larger, FIELD_RA_DEC[1], [0.02, 9e-3], 5e-3)
-    assert n_dropped == 1 and "other" in of_larger.children
-    np.testing.assert_array_equal(of_larger["vla"].time, time[[0, 1, 2, 4]])
+    assert ps_xdt["alma"].sizes["time"] == N_TIME
+    chosen = ps_xdt["vla"]["observation_geometry_xds"].REACHES_IMAGE
+    np.testing.assert_array_equal(chosen, [[1, 0], [1, 1], [0, 1]])
+    # The times of the first channel alone.
+    of_channel = {"vla": ps_xdt["vla"].copy()}
+    first = {"vla": chosen.sel(image_frequency=[1e9])}
+    assert drop_times_outside_image(of_channel, first) == 1
+    np.testing.assert_array_equal(of_channel["vla"].time, time[:2])
 
     # What is left still belongs together: visibilities against the exact interferometer.
     kept = [0, 1, 4]
@@ -608,11 +610,3 @@ def test_times_whose_beams_do_not_reach_the_image_are_dropped():
     ).sum(axis=-1)[kept]
     assert np.abs(expected).max() > 0.1
     np.testing.assert_allclose(visibility, expected, rtol=0, atol=1e-10)
-
-
-def test_no_time_is_dropped_without_a_geometry():
-    ps_xdt = mosaic()
-    del ps_xdt["alma"]["observation_geometry_xds"]
-    with pytest.raises(KeyError, match="'alma' has no observation_geometry_xds"):
-        drop_times_outside_image(ps_xdt, FIELD_RA_DEC[1], [0.02, 2e-3], 5e-3)
-    assert [ms_xdt.sizes["time"] for ms_xdt in ps_xdt.values()] == [5, 5, 2]

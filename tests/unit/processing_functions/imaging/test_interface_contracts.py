@@ -608,6 +608,7 @@ PSF = f"{IMAGING}.imaging_setup.make_point_spread_function"
 VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
 SKY_MODEL_PREDICTION = f"{IMAGING}.residual_update.predict_sky_model"
 CHI_SQUARED = f"{IMAGING}.residual_update.chi_squared"
+MOSAIC_CHECKS = f"{IMAGING}.config_check.mosaic"
 TANGENT_PLANE = f"{IMAGING}.imaging_setup.tangent_plane_geometry"
 MOSAIC_BEAM = f"{IMAGING}.imaging_setup.mosaic_beam"
 REGION_PSF = f"{IMAGING}.imaging_setup.make_region_point_spread_functions"
@@ -874,7 +875,7 @@ def _mosaic_imaging_setup(stages, with_regions=True):
     group = {"max_sidelobe_point_spread_function": "SIDE_LOBE"}
     img_xds = xr.Dataset(
         {"SIDE_LOBE": side_lobe},
-        coords={"frequency": [1.4e9, 1.5e9]},
+        coords={"frequency": ("frequency", [1.4e9, 1.5e9], {"units": "Hz"})},
         attrs={"data_groups": {DISTINCT["image_data_group_out_name"]: group}},
     )
     region_psf_xds = xr.Dataset(
@@ -886,6 +887,7 @@ def _mosaic_imaging_setup(stages, with_regions=True):
         }
     )
     stages.replace(TANGENT_PLANE, "add_tangent_plane_data_group", None)
+    stages.replace(MOSAIC_CHECKS, "find_times_that_reach_image", {})
     if with_regions:
         controls = {"max_iter": 5, "primary_beam_limit": 0.3}
         stages.replace(MOSAIC_BEAM, "default_psf_region_size", 0.01)
@@ -903,13 +905,13 @@ def _mosaic_imaging_setup(stages, with_regions=True):
         assert ("T_region_psf" in timing_df) == with_regions
         deconvolve_params = {"region_psf_xds": region_psf_xds} if with_regions else {}
         assert setup_products == {"deconvolve_params": deconvolve_params, **products}
-        add_group, *of_size, setup = stages.calls[: 4 if with_regions else 2]
+        add_group, _, *of_size, setup = stages.calls[: 5 if with_regions else 3]
         assert add_group["ms_data_group_out_name"] == "tangent_plane"
         assert setup["processing_set_data_group_name"] == "tangent_plane"
         assert setup["psf_beam_overlap"] is True
         assert setup["margin"] == (0.002 if with_regions else 0.0)
         if with_regions:
-            make_psfs = stages.calls[4]
+            make_psfs = stages.calls[5]
             assert of_size[0]["frequency"] == 1.5e9
             assert of_size[1]["psf_region_size"] == make_psfs["psf_region_size"] == 0.01
             assert make_psfs["ms_data_group_in_name"] == "tangent_plane"
@@ -917,6 +919,7 @@ def _mosaic_imaging_setup(stages, with_regions=True):
             largest = img_xds.MAX_SIDELOBE_ALL_REGIONS
             assert largest.dims == img_xds.SIDE_LOBE.dims
             assert largest.values.tolist() == [[4 * [0.3], 4 * [0.5]]]
+            assert img_xds.frequency.attrs == {"units": "Hz"}
 
     two_phase_centers = (("time", "sky_dir_label"), [[1.0, 0.5], [1.01, 0.5]])
     geometry_xds = xr.Dataset({"PHASE_CENTER_RA_DEC": two_phase_centers})

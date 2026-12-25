@@ -84,8 +84,9 @@ def image_cube_single_field_report(
     *,
     fft_backend,
     processing_function_threads,
+    application_name="image_cube_single_field",
 ):
-    """Make the report of an ``image_cube_single_field`` run.
+    """Make the report of an ``image_cube_single_field`` or ``image_cube_mosaic`` run.
 
     The run section gives the parameters of the call
     (:func:`~astroviper.distributed_applications.reports.report.add_parameters_section`, with the image
@@ -185,6 +186,9 @@ def image_cube_single_field_report(
         :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`):
         the threads of those FFTs. numpy.fft takes no count: under
         ``"numpy"`` they run one thread.
+    application_name : str, optional
+        Name of the application that made the run, for the title. Default
+        ``"image_cube_single_field"``.
 
     Returns
     -------
@@ -219,7 +223,7 @@ def image_cube_single_field_report(
     grid = _grid(parameters)
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     with Report(
-        "image_cube_single_field report",
+        f"{application_name} report",
         report,
         path,
         subtitle=f"Image store {image_store}, report made {stamp}.",
