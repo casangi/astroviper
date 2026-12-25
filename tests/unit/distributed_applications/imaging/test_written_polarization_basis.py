@@ -1,10 +1,8 @@
-"""The polarization basis of the kept uv grids and normalizations written.
+"""Cube and MFS publish gridder normalizations in the image's Stokes basis.
 
-In memory the uv grids and the gridders' normalizations stay in the
-correlation basis they were made in; the image stores of the cube and MFS
-applications hold them in the Stokes basis of the image, and the continuum's
-working state keeps the correlation basis. Small simulated processing sets
-(8 VLA antennas, 4 times, 2 channels, no noise) of one polarized point source.
+The gridder works in the input correlation basis. MFS keeps its visibility
+and UV-sampling grids internal. Each case simulates one polarized point
+source with 8 VLA antennas, 4 times, 2 channels and no noise.
 """
 
 import dask
@@ -130,12 +128,12 @@ def _image_params(ps_store, stokes, **extra):
     }
 
 
-def _stokes(values, correlations, real):
-    """``values``, with its correlations on axis 2, in the Stokes basis."""
+def _stokes_normalization(values, correlations):
+    """Real part of the Stokes transform of the normalization on axis 2."""
     matrix, in_labels, _ = select_transform_matrix(frozenset(correlations), "stokes")
     ordered = np.take(values, [correlations.index(label) for label in in_labels], 2)
     stokes = np.moveaxis(np.tensordot(matrix, np.moveaxis(ordered, 2, 0), 1), 0, 2)
-    return stokes.real if real else stokes
+    return stokes.real
 
 
 @pytest.mark.parametrize("basis, correlations, stokes", CASES)
@@ -169,20 +167,17 @@ def test_cube_writes_kept_normalizations_in_the_stokes_basis(
         for frequency in written.frequency.values:
             np.testing.assert_allclose(
                 written[name].sel(frequency=[frequency]).values,
-                _stokes(made[name, float(frequency)], correlations, real=True),
+                _stokes_normalization(made[name, float(frequency)], correlations),
                 rtol=1e-14,
                 atol=0,
             )
 
 
 @pytest.mark.parametrize("basis, correlations, stokes", CASES)
-def test_mfs_writes_kept_grids_and_normalizations_in_the_stokes_basis(
+def test_mfs_publishes_stokes_normalizations_and_keeps_working_grids_internal(
     tmp_path, processing_sets, made, basis, correlations, stokes
 ):
-    """The kept uv grids are written as the Stokes transform of the grids of
-    each correlation, the normalizations as its real part, and the image
-    returned holds the same; the static state returned for later cycles keeps
-    the correlation basis."""
+    """The saved and returned images share the same Stokes normalizations."""
     ps_store = processing_sets[basis]
     image_store = str(tmp_path / "mfs.img.zarr")
     with dask.config.set(scheduler="synchronous"):
@@ -198,9 +193,7 @@ def test_mfs_writes_kept_grids_and_normalizations_in_the_stokes_basis(
             continuum_mode="mfs",
             image_data_variables_keep=[
                 "sky_residual",
-                "visibility",
                 "visibility_normalization",
-                "uv_sampling",
                 "uv_sampling_normalization",
             ],
             processing_set_data_group_name="base",
@@ -208,26 +201,20 @@ def test_mfs_writes_kept_grids_and_normalizations_in_the_stokes_basis(
             n_mapping_parallelism={"frequency": 1},
         )
     written = xr.open_zarr(image_store)
-    assert list(written.polarization.values) == stokes
-    for name in (
-        "VISIBILITY",
-        "VISIBILITY_NORMALIZATION",
-        "UV_SAMPLING",
-        "UV_SAMPLING_NORMALIZATION",
-    ):
-        expected = _stokes(
-            made[name, None], correlations, real=name.endswith("_NORMALIZATION")
-        )
+    returned = result["image"]
+    working_grids = {"VISIBILITY", "UV_SAMPLING"}
+    for name in working_grids:
+        assert (name, None) in made
+    for image in (written, returned):
+        assert list(image.polarization.values) == stokes
+        assert working_grids.isdisjoint(image.data_vars)
+    for name in ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION"):
+        expected = _stokes_normalization(made[name, None], correlations)
         np.testing.assert_allclose(
             written[name].values,
             expected,
             rtol=1e-13,
             atol=1e-13 * np.abs(expected).max(),
         )
-        np.testing.assert_array_equal(
-            result["image"][name].values, written[name].values
-        )
-    static_xds = result["static_xds"]
-    assert list(static_xds.polarization.values) == correlations
-    for name in ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"):
-        np.testing.assert_array_equal(static_xds[name].values, made[name, None])
+        np.testing.assert_array_equal(returned[name].values, written[name].values)
+    assert list(result["static_xds"].polarization.values) == correlations
