@@ -464,6 +464,7 @@ class ImagerCube(Imager):
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
     ):
@@ -471,7 +472,7 @@ class ImagerCube(Imager):
 
         Parameters
         ----------
-        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
+        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, n_planes_at_once, input_checked
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_cube_single_field`.
         kernels : str, dict or None, optional

@@ -112,6 +112,7 @@ class DeconvolverPixels(Deconvolver):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -134,6 +135,10 @@ class DeconvolverPixels(Deconvolver):
             Threads of the C++ kernel.
         mask_cube : numpy.ndarray or None, optional
             Clean mask, shaped like the residual; ``None`` for none.
+        n_planes_at_once : int or None, optional
+            The most planes cleaned at the same time, at least 1; ``None`` for
+            as many as threads. The result does not depend on it. A
+            deconvolver that cleans all planes together does not use it.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -170,6 +175,7 @@ class DeconvolverTaylorTerms(Deconvolver):
         image_data_group_out_name,
         processing_function_threads=1,
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -195,6 +201,11 @@ class DeconvolverTaylorTerms(Deconvolver):
             Data group of the model.
         processing_function_threads : int, optional
             Threads of the C++ kernel.
+        n_planes_at_once : int or None, optional
+            The most planes (time, polarization) cleaned at the same time, at
+            least 1; ``None`` for as many as threads. The result does not
+            depend on it. A deconvolver that cleans one after the other does
+            not use it.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.

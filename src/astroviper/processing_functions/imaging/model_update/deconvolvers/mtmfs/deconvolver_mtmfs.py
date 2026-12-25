@@ -30,6 +30,7 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
         image_data_group_out_name,
         processing_function_threads=1,
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -41,6 +42,9 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
 
         Parameters
         ----------
+        n_planes_at_once : int or None, optional
+            Not used: the planes are cleaned one after the other, each with all
+            threads.
         kernels : str, dict or None, optional
             Not used: no kernel of the MT-MFS model update has other
             implementations (see :mod:`astroviper._kernels`).

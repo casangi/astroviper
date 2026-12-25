@@ -54,6 +54,7 @@
 
 #include "../../include/clean_mask.hpp"
 #include "../../include/plane_stop_test.hpp"
+#include "../../include/planes_at_once.hpp"
 
 namespace aspclean {
 
@@ -224,11 +225,13 @@ AspResult aspclean_plane(T* residual, T* model, const T* psf, const CleanMask<T>
                          int processing_function_threads = 1, const AspOptions& options = AspOptions{});
 
 // Run aspclean_plane independently on every (time, frequency, polarization)
-// plane of a 5-D cube [nt, nf, np, ny, nx], in place, across `processing_function_threads`
-// worker threads (one plane per thread; when there are more threads than
-// planes, each plane's transforms share the rest). The PSF cube may have np_psf == np_img or np_psf == 1
-// (Stokes-I broadcast); polarizations with the same PSF share its spectra. `results`
-// must have length nt*nf*np_img.
+// plane of a 5-D cube [nt, nf, np, ny, nx], in place. At most `n_planes_at_once` (at
+// least 1) planes are cleaned at the same time, one on each worker thread, and never more
+// than there are threads (`processing_function_threads`); the threads that are left go to
+// the transforms of these planes. Each plane in work has its own work arrays, so fewer
+// planes at once need less memory; the results do not depend on their number. The PSF
+// cube may have np_psf == np_img or np_psf == 1 (Stokes-I broadcast); polarizations with
+// the same PSF share its spectra. `results` must have length nt*nf*np_img.
 //
 // Iteration control is independent per plane: `threshold_per_cycle` and
 // `max_iter_per_cycle_updated` are per-plane arrays of length nt*nf*np_img in
@@ -242,7 +245,7 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
                    double asp_fused_threshold, double asp_psf_width, int asp_largest_scale,
                    int asp_stop_point_mode, int asp_scale_normalization_method,
                    bool asp_stop_after_hogbom_run, int processing_function_threads,
-                   const deconvolvers::DivergenceControl<double>& divergence,
+                   int n_planes_at_once, const deconvolvers::DivergenceControl<double>& divergence,
                    AspResult* results, const AspOptions& options = AspOptions{});
 
 }  // namespace aspclean

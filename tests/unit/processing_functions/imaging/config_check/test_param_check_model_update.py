@@ -103,6 +103,14 @@ def test_model_option_refusals_are_specific_and_nonmutating(config, message):
     assert config == original
 
 
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "2"])
+def test_the_planes_at_once_are_a_count_or_none(value):
+    for accepted in (None, 1, np.int64(3)):
+        check_model_update({"n_planes_at_once": accepted}, mode=CUBE_SINGLE_FIELD)
+    with pytest.raises((TypeError, ValueError), match="n_planes_at_once"):
+        check_model_update({"n_planes_at_once": value}, mode=CUBE_SINGLE_FIELD)
+
+
 @pytest.mark.parametrize("size", [[0, 32], [32], [[32, 32]]])
 def test_scale_support_rejects_invalid_image_extents(size):
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (

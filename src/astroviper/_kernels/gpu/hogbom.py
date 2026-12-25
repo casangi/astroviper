@@ -28,10 +28,11 @@ the host. The kernel scans and sums as the reference does (see its source)
 and runs the iterations in cooperative launches of about ``TARGET_MS`` each
 (fewer iterations at first), so that no launch keeps the GPU for long. Its
 grid barrier has a watchdog: a wait of more than ``SPIN_LIMIT`` spins aborts
-the launch. ``processing_function_threads`` does not change the GPU's
-results; it keeps its meaning for the calls that run on the CPU. Every call
-ends by freeing the cached blocks of CuPy's default memory pool (any other
-CuPy code's too), so that the device memory goes back between calls.
+the launch. ``processing_function_threads`` and ``n_planes_at_once`` do not
+change the GPU's results; they keep their meaning for the calls that run on
+the CPU. Every call ends by freeing the cached blocks of CuPy's default memory
+pool (any other CuPy code's too), so that the device memory goes back between
+calls.
 
 Each call takes one path, reported to the kernel switch for its trace line:
 
@@ -149,6 +150,7 @@ _ABORT = _BARRIER + 2
 
 #: The reference's parameters, in order, with their defaults (the first three
 #: have none; the per-plane arrays' defaults are rejected by the reference).
+#: The last one is that of ``clean_cube`` alone.
 _PARAMETERS = {
     "residual_cube": None,
     "psf_cube": None,
@@ -164,8 +166,12 @@ _PARAMETERS = {
     "divergence_rms_factor": 1.0,
     "divergence_peak_factor": 1.0,
     "record_iteration_history": False,
+    "n_planes_at_once": None,
 }
-_NAMES = tuple(_PARAMETERS)
+_NAMES = {
+    "clean_cube": tuple(_PARAMETERS),
+    "clean_cube_many_threads": tuple(_PARAMETERS)[:-1],
+}
 _HISTORY = (
     "iteration_peak_residual",
     "iteration_residual_rms",
@@ -415,6 +421,15 @@ def _int(value):
     return None
 
 
+def _count(value):
+    """``value``, an optional count: None is no limit; or None where the reference
+    refuses ``value`` (a number below 1) or the GPU entries do not take it."""
+    if value is None:
+        return _INT_MAX
+    number = _int(value)
+    return number if number is not None and number >= 1 else None
+
+
 def _float(value):
     """pybind11's conversion of ``value`` to a C double, or None."""
     if type(value) in (int, bool, float) or isinstance(
@@ -452,14 +467,15 @@ def _bind(entry, args, kwargs):
     """The call as the GPU runs it, or None: for every call that the reference
     binding would not run exactly as given, and for the argument forms the
     GPU entries do not convert themselves (see the module docstring)."""
-    if len(args) > len(_NAMES):
+    names = _NAMES[entry]
+    if len(args) > len(names):
         return None
-    bound = dict(zip(_NAMES, args, strict=False))
+    bound = dict(zip(names, args, strict=False))
     for name, value in kwargs.items():
-        if name not in _PARAMETERS or name in bound:
+        if name not in names or name in bound:
             return None
         bound[name] = value
-    if any(name not in bound for name in _NAMES[:3]):
+    if any(name not in bound for name in names[:3]):
         return None
     arrays = [bound.get(name) for name in ("residual_cube", "model_cube", "psf_cube")]
     arrays += [
@@ -549,6 +565,7 @@ def _bind(entry, args, kwargs):
         threads,
         max_iter_divergence,
         record,
+        _count(get["n_planes_at_once"]),
     )
     if any(v is None for v in scalars):
         return None

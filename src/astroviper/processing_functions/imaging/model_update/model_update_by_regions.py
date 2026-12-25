@@ -39,6 +39,7 @@ def model_update_by_regions(
     deconvolve_params,
     processing_function_threads=1,
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
 ):
     """Run one model update of a mosaic, in place, with the PSFs of its regions.
@@ -89,6 +90,8 @@ def model_update_by_regions(
         The other controls of the deconvolver. ``asp_residual_component_positive_only`` can
         be a tuple with one value for each polarization.
     processing_function_threads : int, optional
+    n_planes_at_once : int or None, optional
+        Handed to the deconvolver, which gets one plane at a time here.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -133,6 +136,7 @@ def model_update_by_regions(
             },
             processing_function_threads=processing_function_threads,
             mask_cube=None if mask is None else mask[None, None, None],
+            n_planes_at_once=n_planes_at_once,
             kernels=kernels,
             input_checked=True,
         )

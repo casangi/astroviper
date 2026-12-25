@@ -503,12 +503,13 @@ class TestCube:
     def test_cube_identical_for_every_thread_count(self, n_planes):
         """On 2 and 3 planes, 3 and 7 threads (as many as or more than the
         planes) give the residual, the model and every returned array of one
-        thread (fewer than the planes), bit for bit."""
+        thread (fewer than the planes), bit for bit, also with at most one or
+        two planes at the same time."""
         psf, resid = self._make_cube(1, n_planes, 1, 64, 64)
         threshold = np.full((1, n_planes, 1), 0.05, dtype=np.float64)
         max_iter = np.full((1, n_planes, 1), 80, dtype=np.int32)
 
-        def run(threads):
+        def run(threads, n_planes_at_once=None):
             residual, model = resid.copy(), np.zeros_like(resid)
             out = aspclean.clean_cube(
                 residual,
@@ -519,13 +520,14 @@ class TestCube:
                 max_iter_per_cycle_updated=max_iter,
                 asp_fused_threshold=0.1,
                 processing_function_threads=threads,
+                n_planes_at_once=n_planes_at_once,
             )
             return residual, model, out
 
         residual_1, model_1, out_1 = run(1)
         assert model_1.any()
-        for threads in (3, 7):
-            residual, model, out = run(threads)
+        for threads, n_planes_at_once in ((3, None), (7, None), (7, 1), (7, 2)):
+            residual, model, out = run(threads, n_planes_at_once)
             np.testing.assert_array_equal(residual, residual_1)
             np.testing.assert_array_equal(model, model_1)
             assert out.keys() == out_1.keys()

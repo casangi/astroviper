@@ -46,6 +46,7 @@ class DeconvolverAsp(DeconvolverPixels):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -66,6 +67,7 @@ class DeconvolverAsp(DeconvolverPixels):
                 deconvolve_params=params,
                 processing_function_threads=processing_function_threads,
                 mask_cube=mask_cube,
+                n_planes_at_once=n_planes_at_once,
                 kernels=kernels,
                 input_checked=input_checked,
             )
@@ -93,6 +95,7 @@ class DeconvolverAsp(DeconvolverPixels):
                         },
                         processing_function_threads=processing_function_threads,
                         mask_cube=None if mask_cube is None else mask_cube[planes],
+                        n_planes_at_once=n_planes_at_once,
                         kernels=kernels,
                         input_checked=input_checked,
                     )

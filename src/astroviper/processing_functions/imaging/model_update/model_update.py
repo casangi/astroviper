@@ -11,6 +11,7 @@ def model_update_cube_single_field(
     image_data_group_in_name="residual",
     image_data_group_out_name="model",
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -78,6 +79,18 @@ def model_update_cube_single_field(
         Data group that the updated sky model is registered under.  Default
         ``"model"``.
 
+    n_planes_at_once : int or None, optional
+        The most image planes (one for each time, frequency and polarization)
+        that a model update cleans at the same time, at least 1. ``None``
+        (default) cleans as many as ``processing_function_threads``. The images
+        do not depend on it. With ``asp`` every plane that is being cleaned has
+        work arrays of its own, so fewer planes at once need less memory; the
+        threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
+        ``kernels`` it is also the largest number of planes on the device.
+        ``hogbom`` has no such arrays, and fewer planes at once only take longer.
+        ``hogbom_many_threads`` cleans all planes together, and ``mtmfs`` and a
+        mosaic with the PSFs of its regions (``psf_region_size``) one after the
+        other; they do not use it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -193,8 +206,9 @@ def model_update_cube_single_field(
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
         processing_function_threads=processing_function_threads,
-        input_checked=True,
+        n_planes_at_once=n_planes_at_once,
         kernels=kernels,
+        input_checked=True,
     )
     T_deconvolve = time.time() - start
 
@@ -214,6 +228,7 @@ def model_update_continuum_single_field(
     image_data_group_in_name="residual",
     image_data_group_out_name="model",
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
     product_config=None,
@@ -307,6 +322,18 @@ def model_update_continuum_single_field(
     image_data_group_out_name : str, optional
         Name of the output model data group.
 
+    n_planes_at_once : int or None, optional
+        The most image planes (one for each time, frequency and polarization)
+        that a model update cleans at the same time, at least 1. ``None``
+        (default) cleans as many as ``processing_function_threads``. The images
+        do not depend on it. With ``asp`` every plane that is being cleaned has
+        work arrays of its own, so fewer planes at once need less memory; the
+        threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
+        ``kernels`` it is also the largest number of planes on the device.
+        ``hogbom`` has no such arrays, and fewer planes at once only take longer.
+        ``hogbom_many_threads`` cleans all planes together, and ``mtmfs`` and a
+        mosaic with the PSFs of its regions (``psf_region_size``) one after the
+        other; they do not use it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -440,8 +467,9 @@ def model_update_continuum_single_field(
             image_data_group_in_name,
             image_data_group_out_name,
             processing_function_threads,
-            input_checked=True,
+            n_planes_at_once=n_planes_at_once,
             kernels=kernels,
+            input_checked=True,
         )
 
     # One Taylor term is one image plane, which the deconvolvers of the image
@@ -491,6 +519,7 @@ def model_update_continuum_single_field(
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
+        n_planes_at_once=n_planes_at_once,
         kernels=kernels,
         input_checked=True,
     )

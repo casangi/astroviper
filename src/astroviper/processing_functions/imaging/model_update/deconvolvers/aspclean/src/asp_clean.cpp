@@ -1670,7 +1670,7 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
                    const int* max_iter_per_cycle_updated, double asp_fused_threshold,
                    double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
                    int asp_scale_normalization_method, bool asp_stop_after_hogbom_run,
-                   int processing_function_threads,
+                   int processing_function_threads, int n_planes_at_once,
                    const deconvolvers::DivergenceControl<double>& divergence,
                    AspResult* results, const AspOptions& options) {
     check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode,
@@ -1679,11 +1679,11 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
     if (nplanes <= 0) return;
     const std::size_t plane = static_cast<std::size_t>(ny) * nx;
 
-    // Planes run concurrently, one per worker thread; the transforms of each
-    // plane share all processing_function_threads with the planes still
-    // running, so threads beyond the plane count, and those of workers that
-    // have run out of planes, go to the planes left.
-    const int nthreads = astroviper::thread_count(processing_function_threads, nplanes);
+    // At most n_planes_at_once planes run concurrently, one per worker
+    // thread; the transforms of each plane share all processing_function_threads
+    // with the planes still running, so threads beyond the workers, and those
+    // of workers that have run out of planes, go to the planes left.
+    const int nthreads = astroviper::thread_count(std::min(processing_function_threads, n_planes_at_once), nplanes);
     std::atomic<int> active(nthreads);
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
 
@@ -1735,13 +1735,13 @@ template AspResult aspclean_plane<double>(double*, double*, const double*, const
                                           const AspOptions&);
 template void aspclean_cube<float>(float*, float*, const float*, const CleanMask<float>&, int,
                                    int, int, int, int, int, double, const double*,
-                                   const int*, double, double, int, int, int, bool, int,
+                                   const int*, double, double, int, int, int, bool, int, int,
                                    const deconvolvers::DivergenceControl<double>&,
                                    AspResult*, const AspOptions&);
 template void aspclean_cube<double>(double*, double*, const double*, const CleanMask<double>&,
                                     int, int, int, int, int, int, double,
                                     const double*, const int*, double, double, int,
-                                    int, int, bool, int,
+                                    int, int, bool, int, int,
                                     const deconvolvers::DivergenceControl<double>&,
                                     AspResult*, const AspOptions&);
 

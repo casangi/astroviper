@@ -42,6 +42,10 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   box, also for the scales of MT-MFS.
 - Planes with one PSF share the spectra of this PSF (`PsfSpectra` in
   `aspclean/include/asp_storage.hpp`).
+- Each plane that is being cleaned has work arrays of its own.
+  `n_planes_at_once` limits their number (`include/planes_at_once.hpp`), and the
+  threads that are left go to the FFTs of these planes. The result must not
+  depend on it.
 - A sum over an image is in the order of its rows. An array is not necessary for
   that: `irfft_rows_in_order` gives the rows in their order.
 

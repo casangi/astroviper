@@ -13,6 +13,10 @@ from astroviper.processing_functions.imaging.model_update import (
     model_update_by_regions as by_regions,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolve import deconvolve
+from astroviper.processing_functions.imaging.model_update.deconvolvers import (
+    aspclean,
+    hogbom,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
 )
@@ -131,6 +135,41 @@ def test_one_region_is_the_model_update_of_the_image(deconvolver, lower_level):
             assert found[plane] == {**fields, "n_diverged_windows": [0]}
             level = fields.get("refinement_threshold_per_cycle")
             assert level == (lower_level and [lower_level * threshold])
+
+
+@pytest.mark.parametrize("with_regions", [False, True])
+@pytest.mark.parametrize(
+    "deconvolver, kernel, controls",
+    [
+        # I and Q are cleaned in calls of their own.
+        ("asp", aspclean, {"asp_residual_component_positive_only": None}),
+        # A search, and a step at the known sources.
+        ("hogbom", hogbom, {"refinement_threshold_per_cycle": 0.02}),
+    ],
+)
+def test_every_call_of_a_kernel_gets_the_limit_of_the_planes(
+    deconvolver, kernel, controls, with_regions, monkeypatch
+):
+    clean_cube, limits = kernel.clean_cube, []
+
+    def recorder(**arguments):
+        limits.append(arguments["n_planes_at_once"])
+        return clean_cube(**arguments)
+
+    monkeypatch.setattr(kernel, "clean_cube", recorder)
+    img_xds, psf = _image()
+    params = {
+        **controls,
+        "max_iter_per_cycle_updated": 1000,
+        "threshold_per_cycle": 0.2,
+    }
+    if with_regions:
+        square = (0, img_xds.sizes["l"], 0, img_xds.sizes["m"])
+        params["region_psf_xds"] = _region_psfs([psf], [square])
+    IMAGERS["cube_mosaic"].model_update(
+        img_xds, deconvolver, params, n_planes_at_once=3
+    )
+    assert len(limits) >= 2 and set(limits) == {3}
 
 
 @pytest.mark.parametrize(

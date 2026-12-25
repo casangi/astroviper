@@ -72,7 +72,7 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
                    int np_psf, int nx, int ny, double gain, const double* threshold_per_cycle,
                    const int* max_iter_per_cycle_updated, double asp_fused_threshold, double asp_psf_width,
                    int asp_largest_scale, int asp_stop_point_mode, int asp_scale_normalization_method,
-                   bool asp_stop_after_hogbom_run, int processing_function_threads,
+                   bool asp_stop_after_hogbom_run, int processing_function_threads, int n_planes_at_once,
                    const deconvolvers::DivergenceControl<double>& divergence, AspResult* results,
                    const AspOptions& options = AspOptions{}, const ReferencePlanes& reference = {});
 

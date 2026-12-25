@@ -139,8 +139,8 @@ def _make_img_xds(
         "time": np.arange(nt, dtype=np.float64),
         "frequency": 1.0e9 + 1.0e6 * np.arange(nf),
         "polarization": ["I", "Q", "U", "V"][:npol],
-        "l": np.linspace(-0.01, 0.01, nx),
-        "m": np.linspace(-0.01, 0.01, ny),
+        "l": np.linspace(-0.01, 0.01, ny),
+        "m": np.linspace(-0.01, 0.01, nx),
     }
 
     data_vars = {
@@ -1514,6 +1514,96 @@ class TestDeconvolveAsp:
         (entry,) = imaging_dict.values()
         assert entry["iter_done"] == [6]
         assert entry["stop_code"] == StopCode(IMAGING_CONTINUE, MODEL_UPDATE_DIVERGENCE)
+
+
+# ---------------------------------------------------------------------------
+# n_planes_at_once
+# ---------------------------------------------------------------------------
+
+
+@requires_hogbom
+@requires_asp
+class TestPlanesAtOnce:
+    """At most ``n_planes_at_once`` planes are cleaned at the same time."""
+
+    @staticmethod
+    def _image():
+        """Four planes, each with sources and noise of its own, seen with a PSF
+        that has sidelobes."""
+        ny, nx = 48, 60
+        xds = _make_img_xds(nf=2, npol=2, ny=ny, nx=nx, with_mask=True)
+        y, x = np.indices((ny, nx))
+        r2 = (y - ny // 2) ** 2 + (x - nx // 2) ** 2
+        psf = np.exp(-r2 / 8.0) + 0.1 * np.cos(0.6 * np.sqrt(r2)) * np.exp(-r2 / 400.0)
+        xds["POINT_SPREAD_FUNCTION"].values[...] = psf / psf.max()
+        rng = np.random.default_rng(3)
+        for plane in np.ndindex(1, 2, 2):
+            sky = rng.normal(0.0, 0.01, (ny, nx))
+            sky[rng.integers(12, 36, 5), rng.integers(12, 48, 5)] += 1.0
+            xds["RESIDUAL"].values[plane] = np.fft.irfft2(
+                np.fft.rfft2(sky) * np.fft.rfft2(np.fft.ifftshift(psf)), s=(ny, nx)
+            )
+        xds["MASK_RESIDUAL"].values[..., :6, :] = False
+        return xds
+
+    @pytest.mark.parametrize("kernels", [None, "fast"])
+    @pytest.mark.parametrize("deconvolver", ["hogbom", "hogbom_many_threads", "asp"])
+    def test_the_result_does_not_depend_on_it(self, deconvolver, kernels):
+        if kernels == "fast":
+            pytest.importorskip("astroviper._kernels.fast.aspclean")
+            pytest.importorskip("astroviper._kernels.fast.hogbom")
+        results = []
+        for count in (None, 1, 2, 4):
+            xds = self._image()
+            record = deconvolve(
+                img_xds=xds,
+                deconvolver=deconvolver,
+                deconvolve_params={
+                    "gain": 0.2,
+                    "max_iter": 40,
+                    "threshold": 0.05,
+                    "record_iteration_history": True,
+                },
+                processing_function_threads=4,
+                n_planes_at_once=count,
+                kernels=kernels,
+            )
+            assert all(entry["iter_done"][0] > 5 for entry in record.values())
+            results.append((xds["RESIDUAL"].values, xds["SKY_MODEL"].values, record))
+        for result in results[1:]:
+            np.testing.assert_equal(result, results[0])
+
+    @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+    def test_it_reaches_the_kernel(self, monkeypatch, deconvolver):
+        from astroviper.processing_functions.imaging.model_update import deconvolvers
+
+        kernel = getattr(deconvolvers, {"asp": "aspclean"}.get(deconvolver, "hogbom"))
+        clean_cube, counts = kernel.clean_cube, []
+
+        def spy(*args, n_planes_at_once, **kwargs):
+            counts.append(n_planes_at_once)
+            return clean_cube(*args, n_planes_at_once=n_planes_at_once, **kwargs)
+
+        monkeypatch.setattr(kernel, "clean_cube", spy)
+        for count in (None, 3):
+            deconvolve(self._image(), deconvolver=deconvolver, n_planes_at_once=count)
+        assert counts == [None, 3]
+
+    @pytest.mark.parametrize(
+        "clean", [hogbom_clean, hogbom_clean_many_threads, asp_clean]
+    )
+    def test_no_plane_at_once_is_refused_before_a_change(self, clean):
+        xds = self._image()
+        residual = xds["RESIDUAL"].values
+        before, model = residual.copy(), np.zeros_like(residual)
+        with pytest.raises(ValueError, match="n_planes_at_once"):
+            clean(
+                residual,
+                xds["POINT_SPREAD_FUNCTION"].values,
+                model,
+                n_planes_at_once=0,
+            )
+        assert np.array_equal(residual, before) and not model.any()
 
 
 # ---------------------------------------------------------------------------

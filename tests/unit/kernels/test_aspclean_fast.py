@@ -948,6 +948,18 @@ def test_cube_dtypes_and_psfs(dtype, broadcast):
     _check(_cube(dtype, broadcast), threads=(1, 5, 12), entry="clean_cube", **CORAL)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_the_planes_at_once_do_not_change_the_result(dtype):
+    """Six planes, of which 1, 2 or 4 are cleaned at the same time by 5 threads."""
+    cube = _cube(dtype, broadcast=True)
+    expected = _call(REFERENCE["clean_cube"], cube, REFERENCE_THREADS, CORAL)
+    for count in (1, 2, 4):
+        options = CORAL | {"n_planes_at_once": count}
+        for entries in (REFERENCE, FAST):
+            got = _call(entries["clean_cube"], cube, 5, options)
+            _assert_same(got, expected, f"{count} planes at once")
+
+
 # ---------------------------------------------------------------- declined calls
 def _nan(sign, payload):
     """The quiet NaN with this sign bit and payload."""
@@ -1224,13 +1236,16 @@ def test_empty_planes(entry, ny, nx):
 # ---------------------------------------------------------------- the entries
 def test_entries_are_the_references():
     """The same names, parameters (types, defaults, order: asp_min_mask_coverage
-    = 0.995 last) and documentation, as pybind11 writes them."""
+    = 0.995 last, and after it the cube's n_planes_at_once) and documentation, as
+    pybind11 writes them."""
+    last = {"clean": "", "clean_cube": r", n_planes_at_once: [^,]+ = None"}
     for entry in ENTRIES:
         assert FAST[entry].__name__ == REFERENCE[entry].__name__ == entry
         assert FAST[entry].__doc__ == REFERENCE[entry].__doc__
         signature = FAST[entry].__doc__.splitlines()[0]
         assert re.search(
-            r", asp_min_mask_coverage: [^,]+ = 0\.995\) -> dict$", signature
+            rf", asp_min_mask_coverage: [^,]+ = 0\.995{last[entry]}\) -> dict$",
+            signature,
         )
     assert ext.ISA == "generic"
 
@@ -1292,6 +1307,8 @@ def test_the_isa_option_is_checked_and_selects_the_baseline_routines(entry):
         ("asp_largest_scale", -2),
         ("asp_stop_point_mode", 0),
         ("asp_scale_normalization_method", 3),
+        ("n_planes_at_once", 0),
+        ("n_planes_at_once", 2.0),
     ],
 )
 def test_refused_values_raise_the_references_errors(entry, name, value):

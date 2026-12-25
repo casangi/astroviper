@@ -768,6 +768,24 @@ def test_many_small_planes_at_every_thread_count(entry, dtype):
     _check(entry, case, threads=(1, 2, 3, 4, 5, 6, 8, 12, 16, 24))
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("n", [40, 128, 190])
+def test_the_planes_at_once_do_not_change_the_result(n, dtype):
+    """Six planes, each with its own mask, of which at most 1, 2 or 4 are cleaned
+    at the same time by 6 threads: planes of the direct pass, planes that are
+    split and cleaned side by side, and planes for a crew of several threads."""
+    case = _case(n, n + 4, dtype, planes=(1, 2, 3), np_psf=1, niter=90, seed=79)
+    rng = np.random.default_rng(79)
+    case["kwargs"]["mask_cube"] = np.stack(
+        [_mask(kind, n, n + 4, rng) for kind in ("disk", *MASKS[:5])]
+    ).reshape(1, 2, 3, n, n + 4)
+    expected = _run(REFERENCE["clean_cube"], case)
+    for function in (REFERENCE["clean_cube"], FAST["clean_cube"]):
+        for count in (1, 2, 4):
+            actual = _run(function, case, 6, n_planes_at_once=count)
+            _assert_same(expected, actual)
+
+
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_thread_counts_below_one_count_as_one(entry):
     case = _case(64, 64, np.float32, planes=(1, 2, 2), niter=80, seed=33)
@@ -1490,12 +1508,22 @@ def _threads_seen(call):
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="needs /proc")
+@pytest.mark.parametrize(
+    "clean_cube, n_planes_at_once, more",
+    [
+        (FAST["clean_cube"], None, 3),
+        (FAST["clean_cube"], 2, 1),
+        (REFERENCE["clean_cube"], 2, 1),
+    ],
+)
 @pytest.mark.parametrize("n", [64, 128])
-def test_small_planes_start_no_more_threads_than_planes_with_a_budget(n):
+def test_small_planes_start_no_more_threads_than_planes(
+    n, clean_cube, n_planes_at_once, more
+):
     """12 planes of 64 x 64 (the direct pass) or 128 x 128 (split) with budgets
     on 4, at 24 threads: at most 4 threads (the caller and 3 more), as many as
     the reference clean_cube starts for 4 planes; more would only wait for the
-    final passes."""
+    final passes. With 2 planes at once both have 2 threads."""
     case = _case(
         n,
         n,
@@ -1507,8 +1535,10 @@ def test_small_planes_start_no_more_threads_than_planes_with_a_budget(n):
         seed=76,
     )
     case["kwargs"]["max_iter_per_cycle_updated"].flat[4:] = 0
-    before, most = _threads_seen(lambda: _run(FAST["clean_cube"], case, 24))
-    assert before + 1 < most <= before + 1 + 3, (before, most)
+    before, most = _threads_seen(
+        lambda: _run(clean_cube, case, 24, n_planes_at_once=n_planes_at_once)
+    )
+    assert before + 1 < most <= before + 1 + more, (before, most)
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/task"), reason="needs /proc")
@@ -1798,7 +1828,7 @@ def _declined_calls():
         }
 
     def too_many():
-        return tuple(_arguments().values()) + (1,), {}
+        return tuple(_arguments().values()) + (1, 1), {}
 
     base = _arguments()
     shape = base["residual_cube"].shape
@@ -1841,6 +1871,8 @@ def _declined_calls():
         "str gain": keywords(gain="0.1"),
         "float thread count": keywords(processing_function_threads=2.5),
         "thread count of 2**40": keywords(processing_function_threads=2**40),
+        "no plane at once": keywords(n_planes_at_once=0),
+        "float planes at once": keywords(n_planes_at_once=2.0),
         "list residual": keywords(residual_cube=base["residual_cube"].tolist()),
         "list budgets": keywords(max_iter_per_cycle_updated=[[[5, 5]]]),
         "model is the residual": lambda: ((), _sharing("model_cube")),

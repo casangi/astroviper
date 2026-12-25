@@ -1991,8 +1991,9 @@ MUTANTS = {
     "a registry call without kernels": (
         "forwards",
         f"{IM}/model_update/deconvolve.py",
-        "            mask_cube=mask_cube,\n            kernels=kernels,\n",
-        "            mask_cube=mask_cube,\n",
+        "            mask_cube=mask_cube,\n            n_planes_at_once=n_planes_at_once,\n"
+        "            kernels=kernels,\n",
+        "            mask_cube=mask_cube,\n            n_planes_at_once=n_planes_at_once,\n",
         "deconvolve.clean -> DeconvolverHogbom.deconvolve: kernels is not passed on",
     ),
     "a registry read into a name, its method called without kernels": (

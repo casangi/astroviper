@@ -34,6 +34,7 @@ def test_pixel_deconvolvers_pass_every_argument_by_keyword(
         "deconvolve_params": {"gain": 0.2},
         "processing_function_threads": 7,
         "mask_cube": object(),
+        "n_planes_at_once": object(),
         "kernels": object(),
     }
     results = DECONVOLVERS[name].deconvolve(**arguments, input_checked=input_checked)

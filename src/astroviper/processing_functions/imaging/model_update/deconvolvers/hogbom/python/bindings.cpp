@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -421,6 +422,7 @@ py::dict hclean_cube_impl(
     py::array threshold_per_cycle,
     T speedup,
     int processing_function_threads,
+    int n_planes_at_once,  // of clean_cube; the many-threads kernel cleans all planes together
     int max_iter_divergence,
     double divergence_rms_factor,
     T divergence_peak_factor,
@@ -545,7 +547,7 @@ py::dict hclean_cube_impl(
                 ny, nx, psf_ny, psf_nx,
                 xbeg, xend, ybeg, yend,
                 max_iter_ptr, gain, thres_ptr, speedup,
-                processing_function_threads, iter_out.data(),
+                processing_function_threads, n_planes_at_once, iter_out.data(),
                 divergence, stop_out.data(), history_ptr);
         }
     }
@@ -686,8 +688,10 @@ static py::dict clean_cube_dispatch(
     int max_iter_divergence,
     double divergence_rms_factor,
     double divergence_peak_factor,
-    bool record_iteration_history
+    bool record_iteration_history,
+    std::optional<int> n_planes_at_once
 ) {
+    const int at_once = deconvolvers::planes_at_once(n_planes_at_once, processing_function_threads);
     auto dt = residual_cube.dtype();
     if (dt.equal(py::dtype::of<float>())) {
         return hclean_cube_impl<float>(
@@ -696,7 +700,7 @@ static py::dict clean_cube_dispatch(
             static_cast<float>(gain),
             threshold_per_cycle,
             static_cast<float>(speedup),
-            processing_function_threads,
+            processing_function_threads, at_once,
             max_iter_divergence,
             divergence_rms_factor,
             static_cast<float>(divergence_peak_factor),
@@ -707,7 +711,7 @@ static py::dict clean_cube_dispatch(
             residual_cube, psf_cube, model_cube, mask_cube,
             clean_box, max_iter_per_cycle_updated,
             gain, threshold_per_cycle, speedup,
-            processing_function_threads,
+            processing_function_threads, at_once,
             max_iter_divergence, divergence_rms_factor, divergence_peak_factor,
             record_iteration_history,
             /*many_threads=*/false);
@@ -745,7 +749,7 @@ static py::dict clean_cube_many_threads_dispatch(
             static_cast<float>(gain),
             threshold_per_cycle,
             static_cast<float>(speedup),
-            processing_function_threads,
+            processing_function_threads, processing_function_threads,
             max_iter_divergence,
             divergence_rms_factor,
             static_cast<float>(divergence_peak_factor),
@@ -756,7 +760,7 @@ static py::dict clean_cube_many_threads_dispatch(
             residual_cube, psf_cube, model_cube, mask_cube,
             clean_box, max_iter_per_cycle_updated,
             gain, threshold_per_cycle, speedup,
-            processing_function_threads,
+            processing_function_threads, processing_function_threads,
             max_iter_divergence, divergence_rms_factor, divergence_peak_factor,
             record_iteration_history,
             /*many_threads=*/true);
@@ -819,7 +823,9 @@ PYBIND11_MODULE(_hogbom_ext, m) {
     // np_psf == 1 (broadcast across polarization).
     m.def("clean_cube", &clean_cube_dispatch,
           "Hogbom CLEAN over a 5D (time, frequency, polarization, y, x) "
-          "cube, parallelized across planes with std::thread. The "
+          "cube, parallelized across planes with std::thread, at most "
+          "n_planes_at_once of them at the same time (None: as many as "
+          "processing_function_threads); the results do not depend on it. The "
           "residual and model cubes are modified in place; the PSF cube "
           "may be single-polarization to broadcast across image pols. "
           "The PSF, peak at (psf_ny/2, psf_nx/2), has the (y, x) size of the "
@@ -862,7 +868,8 @@ PYBIND11_MODULE(_hogbom_ext, m) {
           py::arg("max_iter_divergence") = -1,
           py::arg("divergence_rms_factor") = 1.0,
           py::arg("divergence_peak_factor") = 1.0,
-          py::arg("record_iteration_history") = false);
+          py::arg("record_iteration_history") = false,
+          py::arg("n_planes_at_once") = py::none());
 
     // clean_cube_many_threads: same as clean_cube but the parallelism spans
     // both the (time, frequency, polarization) planes AND the rows within each

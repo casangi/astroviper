@@ -36,10 +36,11 @@ pocketfft's own plans: the bits of the header the reference transforms with)
 driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
 
 ``"psf"``
-    The padded PSF spectrum of the setup (rfft2_half of the padded grid, good_fft_size((3 n + 1) / 2) a side, that holds the PSF at its
-    origin), kept in the slot; the host's copy is made only when a host pass
-    reads it (a scale update, the residual phase's write-back, the objective's
-    padded branch).
+    The padded PSF spectrum of the setup (rfft2_half of the padded grid,
+    good_fft_size((3 n + 1) / 2) a side, that holds the PSF at its origin),
+    kept in the slot; the host's copy is made only when a host pass reads it
+    (a scale update, the residual phase's write-back, the objective's padded
+    branch).
 ``"masks"``
     The scale masks s >= 1 of the setup (the convolution of the mask with each
     initial scale on the mask's rows, its threshold, the borders and each
@@ -79,9 +80,9 @@ plane whose passes only read the residual moves neither):
     its copy back first.
 ``"residual_phase"``
     The box convolutions of the residual-shaped components
-    (residualComponentPhase's boxConvolve: each of its 1-3 box images on the
-    scale-0 box's grid, good_fft_size(2 b - 1) a side, times the PSF cutout's
-    spectrum, which goes up once per phase); every other line of the phase
+    (residualComponentPhase's convolve: a component or a derivative of it on
+    the scale-0 box's grid, good_fft_size(2 b - 1) a side, times the PSF
+    cutout's spectrum, which goes up once per phase); every other line of the phase
     (the components with their tanh, the misfits, the Jacobian's scaling,
     every sum and the fit) stays the host's.
 ``"padded_convolve"``
@@ -118,9 +119,11 @@ A call holds the device for its whole run (``_runtime.claim``: a call made
 while another holds it runs on the CPU, ``reason="device_busy"``). It gives
 the host module a device table (:class:`Table`): W slots, W = the planes a
 call cleans at once that may use the device (one for ``clean``; for
-``clean_cube`` its workers, min(processing_function_threads, planes), and no
-more than the planes that have at least ``gpu_min_size`` pixels, a budget and
-a search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
+``clean_cube`` its workers, min(processing_function_threads, n_planes_at_once,
+planes), and no more than the planes that have at least ``gpu_min_size``
+pixels, a budget and a search box; :func:`n_slots` tells them before a call),
+each of
+D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
 (:func:`slot_sizes`; one PSF buffer for all when the planes share one PSF
 plane), cut to what fits, a stream each; with passes placed, each slot has
 D2 = D1 + the placed passes' buffers too (:func:`slot_sizes`: the model b N,
@@ -130,10 +133,12 @@ and spectrum buffers, their inputs and outputs, tables and the global rows'
 work 16 n B), cut first by D2 and, when not one D2 slot fits, by the D2 of
 the placed passes but those of the largest arenas, dropped one at a time (the
 residual phase's first at a whole-plane box), down to D1 with every pass on
-the host. A plane takes a free slot at its first device pass or its first write (with its replay
-snapshot, 2 b N bytes of host memory, at its first write) and returns it at
-its end; a plane that finds none stays on the host, with no snapshot. The call
-frees its buffers and the pool's cached blocks at its end.
+the host. ``clean_cube`` then cleans at most W planes at once, so each of them
+has a slot: a plane without one needs the host memory of ``asp=fast``, and
+more time than its turn on the device takes. A plane takes its slot at its
+first device pass or its first write (with its replay snapshot, 2 b N bytes of
+host memory, at its first write) and returns it at its end. The call frees its
+buffers and the pool's cached blocks at its end.
 
 Each call takes one path, reported to the kernel switch for its trace line:
 
@@ -165,9 +170,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
         A device failure in an earlier call of the process (see Errors).
     ``"fp_state"``
         The calling thread's floating-point state is not the default one
-        (MXCSR flush-to-zero, denormals-are-zero or directed rounding): the
-        device never flushes, and ``asp=fast``'s bits in such a state are
-        the reference's at 1 thread (see ``astroviper._kernels.fast.aspclean``).
+        (MXCSR flush-to-zero, denormals-are-zero or directed rounding), which
+        the device does not have and ``asp=fast`` takes over
+        (see ``astroviper._kernels.fast.aspclean``).
     ``"device_busy"``
         Another call holds the device (``_runtime.claim``: a call does not wait).
     ``"self_test"``
@@ -248,7 +253,7 @@ import numpy as np
 
 from astroviper._kernels._switch import impl, report_path
 from astroviper._kernels.gpu import _runtime
-from astroviper._kernels.gpu.hogbom import _bool, _float, _int
+from astroviper._kernels.gpu.hogbom import _bool, _count, _float, _int
 
 __all__ = [
     "DECLINED",
@@ -267,6 +272,7 @@ __all__ = [
     "clean",
     "clean_cube",
     "kernels",
+    "n_slots",
     "prepare",
     "require_device",
     "self_test",
@@ -852,9 +858,11 @@ _INT_MAX = 2**31 - 1
 _INT32 = np.dtype(np.intc)
 _BOOL = np.dtype(bool)
 _ARRAY = "array"
-_CONVERT = {int: _int, float: _float, bool: _bool}
+_COUNT = "count"
+_CONVERT = {int: _int, float: _float, bool: _bool, _COUNT: _count}
 #: The reference binding's parameters of each entry, in order, with their
-#: kind (a C++ scalar type, or an array) and default (None: required).
+#: kind (a C++ scalar type, an optional count, or an array) and default (None:
+#: a required array, or no limit).
 _PARAMETERS = {
     "clean": {
         "residual": (_ARRAY, None),
@@ -921,6 +929,7 @@ _PARAMETERS = {
         "asp_no_change_tolerance": (float, 0.0),
         "record_iteration_history": (bool, False),
         "asp_min_mask_coverage": (float, 0.995),
+        "n_planes_at_once": (_COUNT, None),
     },
 }
 
@@ -1041,8 +1050,13 @@ def _bind(entry, args, kwargs):
             j != i and np.may_share_memory(arrays[i], a) for j, a in enumerate(arrays)
         ):
             return None
-    threads = values["processing_function_threads"]
-    workers = 1 if entry == "clean" else max(1, min(threads, planes))
+    workers = 1
+    if entry == "clean_cube":
+        threads, at_once = (
+            values["processing_function_threads"],
+            values["n_planes_at_once"],
+        )
+        workers = max(1, min(threads, at_once, planes))
     return _Call(
         entry,
         dtype,
@@ -1186,6 +1200,70 @@ def _layout(device, call, boxes, passes=(), stage2=None, limit=None):
     """The call's first :class:`_Layout` (:func:`_layouts`), or None when not
     one slot fits."""
     return next(_layouts(device, call, boxes, passes, stage2, limit), None)
+
+
+def n_slots(
+    dtype,
+    shape,
+    *,
+    mask_box=None,
+    one_psf=False,
+    gpu_min_size=None,
+    gpu_memory_limit=None,
+):
+    """How many planes a call of ``clean_cube`` can clean at once on the device now.
+
+    A call cleans no more planes at once than it has slots, so a caller that plans
+    its memory gives ``deconvolver_bytes`` the smaller of this number and its own
+    ``n_planes_at_once``. Where it is 0 the memory is up to that of ``asp=fast``. The
+    first use in a process opens the device and compiles the kernels.
+
+    Parameters
+    ----------
+    dtype : numpy.dtype or type
+        Type of the images, single or double precision.
+    shape : sequence of int
+        ``(planes, ny, nx)``: the most planes of interest and their pixels.
+    mask_box : sequence of int or None
+        Rows and columns of the largest box around the pixels of a plane's mask. None:
+        the whole plane.
+    one_psf : bool
+        Whether the call has one PSF plane, which its slots share.
+    gpu_min_size, gpu_memory_limit : int, int or str, or None
+        The options of :func:`bind`.
+
+    Returns
+    -------
+    int
+        The slots, at most ``planes``, that hold every pass which the placement table
+        gives the device. 0 where such a slot does not fit, where the planes are
+        smaller than ``gpu_min_size``, and where the device is busy or has failed.
+    """
+    planes, ny, nx = (int(n) for n in shape)
+    rows, columns = (ny, nx) if mask_box is None else (int(n) for n in mask_box)
+    floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
+    floor = DEFAULT_MIN_SIZE if floor is None else floor
+    if ny * nx < floor or planes * rows * columns == 0:
+        return 0
+    boxes = [(rows, rows * columns, columns)] * planes
+    call = _Call(
+        "clean_cube",
+        np.dtype(dtype),
+        (planes, ny, nx),
+        mask=None,
+        max_iter=None,
+        workers=planes,
+        one_psf=one_psf,
+        route=None,
+    )
+    device = require_device()
+    with _runtime.claim(device, "asp") as held:
+        if not held or _failure is not None or prepare(device, call.dtype) is None:
+            return 0
+        passes = _placed(call, _placement("auto"), boxes)
+        stage2 = stage2_kernels(device) if passes else None
+        layout = _layout(device, call, boxes, passes, stage2, limit)
+    return layout.slots if layout is not None and layout.passes == passes else 0
 
 
 def _report(path, **fields):
@@ -1358,7 +1436,12 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
     buffers and the pool's cached blocks freed, and the trace reported (the
     path by INTEGRATION P5, extended to stage 2 (D-L6b-2): ``"gpu"`` when a
     plane ran device steps or a device pass). A device failure during the call
-    (the host module completed it) routes the process's later calls."""
+    (the host module completed it) routes the process's later calls. A cube has
+    no more planes at once than slots."""
+    if entry == "clean_cube":
+        if len(args) == len(_PARAMETERS[entry]):  # with n_planes_at_once, the last one
+            args = args[:-1]
+        kwargs = {**kwargs, "n_planes_at_once": layout.slots}
     stats = None
     try:
         with table:

@@ -138,6 +138,11 @@ def check_model_update(config, *, mode, require_complete=False):
 
         check_kernels(config["kernels"])
 
+    # --- Planes cleaned at the same time ---
+    # None cleans as many as there are threads.
+    if config.get("n_planes_at_once") is not None:
+        require_integer("n_planes_at_once", config["n_planes_at_once"], minimum=1)
+
     # --- Cube spectral model ---
     # Cube planes are independent images; a multi-term continuum model is invalid.
     if mode.imaging_kind == "cube" and "n_taylor_terms" in image_params:

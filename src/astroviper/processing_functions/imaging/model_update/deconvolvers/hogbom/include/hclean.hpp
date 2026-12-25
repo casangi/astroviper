@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../include/plane_stop_test.hpp"
+#include "../../include/planes_at_once.hpp"
 
 namespace hclean {
 
@@ -194,6 +195,8 @@ void clean(T* limage, T* limagestep, const T* lpsf,
  *              nt*nf*np_img in (t, f, p) C-order
  * @param cspeedup adaptive threshold speedup (0 disables)
  * @param processing_function_threads number of worker threads; clamped to [1, nplanes]
+ * @param n_planes_at_once the most planes cleaned at the same time (at least 1),
+ *              one on each worker thread; the results do not depend on it
  * @param iter_out output iterations performed per plane, flat
  *                 array of length nt*nf*np_img in (t, f, p) C-order
  * @param divergence divergence test applied to every plane (DivergenceControl)
@@ -210,7 +213,7 @@ void clean_cube(T* residual_cube, T* model_cube, const T* psf_cube,
                 int ny, int nx, int psf_ny, int psf_nx,
                 int xbeg, int xend, int ybeg, int yend,
                 const int* max_iter_per_cycle_updated, T gain, const T* thres, T cspeedup,
-                int processing_function_threads, int* iter_out,
+                int processing_function_threads, int n_planes_at_once, int* iter_out,
                 const DivergenceControl<T>& divergence, int* stop_out,
                 IterationHistory* history);
 
@@ -273,7 +276,7 @@ extern template void clean_cube<float>(float* residual_cube, float* model_cube,
                                        int ny, int nx, int psf_ny, int psf_nx,
                                        int xbeg, int xend, int ybeg, int yend,
                                        const int* max_iter_per_cycle_updated, float gain, const float* thres, float cspeedup,
-                                       int processing_function_threads, int* iter_out,
+                                       int processing_function_threads, int n_planes_at_once, int* iter_out,
                 const DivergenceControl<float>& divergence, int* stop_out,
                 IterationHistory* history);
 
@@ -284,7 +287,7 @@ extern template void clean_cube<double>(double* residual_cube, double* model_cub
                                         int ny, int nx, int psf_ny, int psf_nx,
                                         int xbeg, int xend, int ybeg, int yend,
                                         const int* max_iter_per_cycle_updated, double gain, const double* thres, double cspeedup,
-                                        int processing_function_threads, int* iter_out,
+                                        int processing_function_threads, int n_planes_at_once, int* iter_out,
                 const DivergenceControl<double>& divergence, int* stop_out,
                 IterationHistory* history);
 

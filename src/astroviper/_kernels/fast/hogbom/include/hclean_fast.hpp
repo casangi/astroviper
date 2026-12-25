@@ -56,8 +56,10 @@
 // then sleep. Every thread of a call has ended when it returns. Unlike the
 // reference clean_cube, which runs one thread per plane, the fast one puts
 // several threads on one plane when that is faster: the same results, from
-// more cores at once. The results never depend on the number of threads or on
-// the instruction set.
+// more cores at once. clean_cube iterates at most n_planes_at_once planes at
+// the same time, each on a thread or a crew, which then gets the threads that
+// its plane justifies. The results never depend on the number of threads, on
+// the planes at once or on the instruction set.
 //
 // Memory: besides its inputs and the iteration history, a call keeps the
 // plans of its split planes with a budget (a few bytes per row and per
@@ -102,6 +104,7 @@ struct Cube {
     T gain, speedup;
     DivergenceControl<T> divergence;
     int threads;  // processing_function_threads
+    int planes_at_once;  // the most planes that iterate at the same time, at least 1
     astroviper::fast::Isa isa;  // the routines of the call (the entry's isa option)
     // The results, per plane. The history is null when it is not recorded.
     int* iterations;

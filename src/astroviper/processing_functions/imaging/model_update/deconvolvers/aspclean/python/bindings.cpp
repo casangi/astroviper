@@ -5,6 +5,7 @@
 #include <pybind11/stl.h>
 
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -211,9 +212,10 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
                           py::array max_iter_per_cycle_updated, double asp_fused_threshold,
                           double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
                           int asp_scale_normalization_method,
-                          int processing_function_threads, int max_iter_divergence,
-                          double divergence_rms_factor, double divergence_peak_factor,
-                          bool asp_stop_after_hogbom_run, const aspclean::AspOptions& options) {
+                          int processing_function_threads, int n_planes_at_once,
+                          int max_iter_divergence, double divergence_rms_factor,
+                          double divergence_peak_factor, bool asp_stop_after_hogbom_run,
+                          const aspclean::AspOptions& options) {
     const int nt = static_cast<int>(residual.shape(0));
     const int nf = static_cast<int>(residual.shape(1));
     const int np_img = static_cast<int>(residual.shape(2));
@@ -264,7 +266,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
             static_cast<const T*>(pi.ptr), clean_mask, nt, nf, np_img, np_psf, nx,
             ny, gain, thr_ptr, nit_ptr, asp_fused_threshold, asp_psf_width, asp_largest_scale,
             asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run,
-            processing_function_threads, divergence, results.data(), options);
+            processing_function_threads, n_planes_at_once, divergence, results.data(), options);
     }
 
     py::array_t<int> iters({nt, nf, np_img});
@@ -355,7 +357,9 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                     bool asp_residual_component_floor_at_threshold,
                                     bool asp_residual_component_positive_only,
                                     double asp_significance_gain, double asp_no_change_tolerance,
-                                    bool record_iteration_history, double asp_min_mask_coverage) {
+                                    bool record_iteration_history, double asp_min_mask_coverage,
+                                    std::optional<int> n_planes_at_once) {
+    const int at_once = deconvolvers::planes_at_once(n_planes_at_once, processing_function_threads);
     aspclean::AspOptions options;
     options.asp_scale_significance = asp_scale_significance;
     options.asp_significance = asp_significance;
@@ -378,14 +382,14 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
         return cube_impl<float>(residual, psf, model, mask, gain, threshold_per_cycle,
                                 max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
                                 asp_largest_scale, asp_stop_point_mode,
-                                asp_scale_normalization_method, processing_function_threads,
+                                asp_scale_normalization_method, processing_function_threads, at_once,
                                 max_iter_divergence, divergence_rms_factor,
                                 divergence_peak_factor, asp_stop_after_hogbom_run, options);
     if (dt.equal(py::dtype::of<double>()))
         return cube_impl<double>(residual, psf, model, mask, gain, threshold_per_cycle,
                                  max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
                                  asp_largest_scale, asp_stop_point_mode,
-                                 asp_scale_normalization_method, processing_function_threads,
+                                 asp_scale_normalization_method, processing_function_threads, at_once,
                                  max_iter_divergence, divergence_rms_factor,
                                  divergence_peak_factor, asp_stop_after_hogbom_run, options);
     throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
@@ -515,8 +519,11 @@ PYBIND11_MODULE(_aspclean_ext, m) {
 
     m.def("clean_cube", &clean_cube_dispatch,
           "Run the Asp model update independently on every (time, frequency, "
-          "polarization) plane of a 5D cube in place, across processing_function_threads worker "
-          "threads. The PSF cube may be single-polarization (broadcast). "
+          "polarization) plane of a 5D cube in place, across processing_function_threads "
+          "threads. At most n_planes_at_once planes (None: as many as there are threads) are "
+          "cleaned at the same time, each with work arrays of its own; the threads that are "
+          "left go to the transforms of these planes. The results do not depend on it. "
+          "The PSF cube may be single-polarization (broadcast). "
           "Iteration control is independent per plane: threshold_per_cycle "
           "(float64) and max_iter_per_cycle_updated (int32) are (nt, nf, np) "
           "arrays giving each plane its own threshold and iteration limit; the "
@@ -543,7 +550,7 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           py::arg("asp_residual_component_positive_only") = false,
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
-          py::arg("asp_min_mask_coverage") = 0.995);
+          py::arg("asp_min_mask_coverage") = 0.995, py::arg("n_planes_at_once") = py::none());
 
     m.def("psf_gaussian_width", &psf_width_helper,
           "Estimate the PSF Gaussian width (mean FWHM in pixels) used to seed "

@@ -6,8 +6,12 @@ every residual update followed by the record of the stop test, a model update
 after each but the last, and the conclusion last. The cycle takes the imaging
 mode from the imager: that of a mosaic is refused without ``beam_models``. An
 imager of another imaging kind, or a name that is not registered, is refused
-before any imaging.
+before any imaging. The limit of the planes that a model update cleans at once
+goes from the functions of the cubes through the cycle to every model update.
 """
+
+import importlib
+import inspect
 
 import numpy as np
 import pytest
@@ -33,6 +37,7 @@ from tests.unit.processing_functions.imaging.test_max_cycles_auto import (
 )
 
 CALLS = []
+PLANES_AT_ONCE = []
 
 
 class _RecordingImager(ImagerCube):
@@ -57,6 +62,7 @@ class _RecordingImager(ImagerCube):
     @staticmethod
     def model_update(*args, **kwargs):
         CALLS.append("model_update")
+        PLANES_AT_ONCE.append(kwargs["n_planes_at_once"])
         return ImagerCubeSingleField.model_update(*args, **kwargs)
 
     @staticmethod
@@ -74,6 +80,7 @@ class _ContinuumImager(ImagerContinuum):
 def test_the_stages_run_through_the_imager_in_order(monkeypatch):
     monkeypatch.setitem(IMAGERS, "recording", _RecordingImager)
     CALLS.clear()
+    PLANES_AT_ONCE.clear()
     timing_df, _ = imaging_cycle(
         "recording",
         _processing_set(),
@@ -85,6 +92,7 @@ def test_the_stages_run_through_the_imager_in_order(monkeypatch):
         fft_backend="scipy",
         primary_beam_params={"telescope": "alma"},
         restore=True,
+        n_planes_at_once=3,
     )
     n_cycles = int(timing_df["n_cycles"].iloc[0])
     assert n_cycles > 0
@@ -93,6 +101,25 @@ def test_the_stages_run_through_the_imager_in_order(monkeypatch):
         + ["residual_update", "residual_imaging_dict", "model_update"] * n_cycles
         + ["residual_update", "residual_imaging_dict", "imaging_conclude"]
     )
+    assert PLANES_AT_ONCE == [3] * n_cycles
+
+
+@pytest.mark.parametrize("name", ["image_cube_single_field", "image_cube_mosaic"])
+def test_the_functions_of_the_cubes_hand_on_the_limit_of_the_planes(monkeypatch, name):
+    package = imaging_cycle.__module__.rpartition(".")[0]
+    function = getattr(importlib.import_module(f"{package}.{name}"), name)
+    monkeypatch.setattr(
+        importlib.import_module(imaging_cycle.__module__),
+        "imaging_cycle",
+        lambda *args, **kwargs: kwargs["n_planes_at_once"],
+    )
+    required = [
+        p.name
+        for p in inspect.signature(function).parameters.values()
+        if p.default is p.empty
+    ]
+    arguments = dict.fromkeys(required) | {"n_planes_at_once": 3}
+    assert function(**arguments, input_checked=True) == 3
 
 
 def test_the_automatic_number_of_cycles_gets_the_noise_of_the_flat_noise_image(

@@ -227,6 +227,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
     ):
@@ -246,6 +247,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             processing_function_threads=processing_function_threads,
             image_data_group_in_name=image_data_group_in_name,
             image_data_group_out_name=image_data_group_out_name,
+            n_planes_at_once=n_planes_at_once,
             kernels=kernels,
             input_checked=True,
         )

@@ -59,8 +59,9 @@ using hclean_fast::Entry;
 
 namespace {
 
-// The reference's parameters, in order; the first kRequired have no default.
-constexpr std::array<const char*, 14> kParameters = {
+// The reference's parameters, in order; the first kRequired have no default,
+// and the last is clean_cube's alone.
+constexpr std::array<const char*, 15> kParameters = {
     "residual_cube",
     "psf_cube",
     "model_cube",
@@ -74,7 +75,8 @@ constexpr std::array<const char*, 14> kParameters = {
     "max_iter_divergence",
     "divergence_rms_factor",
     "divergence_peak_factor",
-    "record_iteration_history"};
+    "record_iteration_history",
+    "n_planes_at_once"};
 constexpr std::size_t kRequired = 3;
 
 enum Parameter : std::size_t {
@@ -92,23 +94,25 @@ enum Parameter : std::size_t {
     kRmsFactor,
     kPeakFactor,
     kHistory,
+    kPlanesAtOnce,
 };
 
 using Bound = std::array<py::handle, kParameters.size()>;
 
-// The arguments matched to the parameters as pybind11 matches them, or false
-// where the reference's call would fail. Names are compared in place, so that
-// matching allocates nothing and cannot raise (an unencodable name declines).
-bool match(const py::args& args, const py::kwargs& kwargs, Bound& bound) {
-    if (args.size() > kParameters.size()) return false;
+// The arguments matched to the entry's parameters as pybind11 matches them, or
+// false where the reference's call would fail. Names are compared in place, so
+// that matching allocates nothing and cannot raise (an unencodable name declines).
+bool match(Entry entry, const py::args& args, const py::kwargs& kwargs, Bound& bound) {
+    const auto* const end = kParameters.end() - (entry == Entry::clean_cube ? 0 : 1);
+    if (args.size() > static_cast<std::size_t>(end - kParameters.begin())) return false;
     for (std::size_t i = 0; i < args.size(); ++i) bound[i] = args[i].ptr();
     for (const auto& [key, value] : kwargs) {
         const auto* found =
-            std::find_if(kParameters.begin(), kParameters.end(), [&](const char* name) {
+            std::find_if(kParameters.begin(), end, [&](const char* name) {
                 return PyUnicode_Check(key.ptr()) &&
                        PyUnicode_CompareWithASCIIString(key.ptr(), name) == 0;
             });
-        if (found == kParameters.end()) return false;
+        if (found == end) return false;
         py::handle& slot = bound[static_cast<std::size_t>(found - kParameters.begin())];
         if (slot) return false;  // given by position and by name
         slot = value;
@@ -382,8 +386,12 @@ py::object run(Entry entry, astroviper::fast::Isa isa, const Bound& bound, bool&
     const std::optional<double> rms_factor = scalar<double>(bound[kRmsFactor], 1.0);
     const std::optional<double> peak_factor = scalar<double>(bound[kPeakFactor], 1.0);
     const std::optional<bool> record = scalar<bool>(bound[kHistory], false);
+    // None, the default: no limit.
+    const bool limited = bound[kPlanesAtOnce] && !bound[kPlanesAtOnce].is_none();
+    const std::optional<int> planes_at_once =
+        scalar<int>(limited ? bound[kPlanesAtOnce] : py::handle(), INT_MAX);
     if (!gain || !speedup || !threads || !max_iter_divergence || !rms_factor || !peak_factor ||
-        !record) {
+        !record || !planes_at_once || *planes_at_once < 1) {
         return py::none();
     }
 
@@ -415,6 +423,7 @@ py::object run(Entry entry, astroviper::fast::Isa isa, const Bound& bound, bool&
         cube.divergence.rms_factor = *rms_factor;
         cube.divergence.peak_factor = static_cast<T>(*peak_factor);
         cube.threads = *threads;
+        cube.planes_at_once = *planes_at_once;
         cube.isa = isa;
         cube.iterations = b.iterations.mutable_data();
         cube.stop_code = b.stop_code.mutable_data();
@@ -470,7 +479,7 @@ py::object call(Entry entry, const std::string& isa, const py::args& args,
     bool written = false;
     try {
         Bound bound{};
-        if (!match(args, kwargs, bound)) return py::none();
+        if (!match(entry, args, kwargs, bound)) return py::none();
         const std::optional<py::array> residual = ndarray(bound[kResidual]);
         if (!residual) return py::none();
         if (of_type<float>(*residual)) return run<float>(entry, routines, bound, written);

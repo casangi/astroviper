@@ -852,6 +852,7 @@ class ImagerContinuum(Imager):
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
         *,
+        n_planes_at_once: int | None = None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         product_config=None,
@@ -864,7 +865,7 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked, product_config, hessian_cache
+        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, n_planes_at_once, input_checked, product_config, hessian_cache
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`.
         kernels : str, dict or None, optional
@@ -889,6 +890,7 @@ class ImagerContinuum(Imager):
             processing_function_threads=processing_function_threads,
             image_data_group_in_name=image_data_group_in_name,
             image_data_group_out_name=image_data_group_out_name,
+            n_planes_at_once=n_planes_at_once,
             kernels=kernels,
             input_checked=input_checked,
             product_config=product_config,

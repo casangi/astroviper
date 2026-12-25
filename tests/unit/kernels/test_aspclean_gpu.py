@@ -1845,16 +1845,15 @@ def _point_cube(
 def test_cubes(gpu, dtype, broadcast):
     """T6: cubes with a PSF per plane and with one broadcast PSF (the slots
     then share one PSF buffer); at 2 and 6 threads several planes hold a
-    slot at once."""
+    slot at once, but no more than n_planes_at_once."""
     inputs, fused = _point_cube(dtype=dtype, broadcast=broadcast)
-    _, runs = _check_gpu(
-        gpu,
-        inputs,
-        entry="clean_cube",
-        **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
-    )
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    _, runs = _check_gpu(gpu, inputs, entry="clean_cube", **options)
     assert [r["slots"] for r in runs] == [1, 2, 3]
-    assert all(r["device_planes"] == 3 for r in runs)
+    options["n_planes_at_once"] = 2
+    _, two = _check_gpu(gpu, inputs, threads=(6,), entry="clean_cube", **options)
+    assert [r["slots"] for r in two] == [2]
+    assert all(r["device_planes"] == 3 for r in (*runs, *two))
 
 
 def test_two_planes_with_slots_at_once(gpu):
@@ -2598,8 +2597,8 @@ def test_the_bound_parameters_are_the_bindings(entry):
     """asp=gpu binds the arguments by the binding's own parameters, in order,
     with its defaults."""
     expected = [
-        (name, None if default is None else _printed(default))
-        for name, (_, default) in gpu_asp._PARAMETERS[entry].items()
+        (name, None if (kind, default) == ("array", None) else _printed(default))
+        for name, (kind, default) in gpu_asp._PARAMETERS[entry].items()
     ]
     assert _signature(DEV[entry]) == expected
     assert _signature(fast_suite.REFERENCE[entry]) == expected
@@ -2622,8 +2621,9 @@ class _FakeDevice:
 
 
 def test_the_slots_are_d1_and_cut_to_the_memory():
-    """W = min(the planes cleaned at once, the planes that may use the device)
-    slots of D1 (DESIGN §10), with one PSF buffer for a cube with one PSF
+    """W = min(the planes cleaned at once: at most the threads and
+    n_planes_at_once; the planes that may use the device) slots of D1 (DESIGN
+    §10), with one PSF buffer for a cube with one PSF
     plane; cut to what the memory holds, after a reclaim when it does not
     hold them all; None when none fits."""
     n = 64
@@ -2662,6 +2662,11 @@ def test_the_slots_are_d1_and_cut_to_the_memory():
     cube = cube | {k: cube[k].copy() for k in ("residual", "model")}
     per_plane = gpu_asp._bind("clean_cube", (), cube)
     assert not per_plane.one_psf and per_plane.workers == 1
+    counts = {"processing_function_threads": 6, "n_planes_at_once": 2}
+    call = gpu_asp._bind("clean_cube", (), inputs | counts)
+    assert call.workers == 2
+    assert gpu_asp._layout(_FakeDevice(1 << 30), call, boxes).slots == 2
+    assert gpu_asp._bind("clean_cube", (), inputs | {"n_planes_at_once": 0}) is None
     assert (
         gpu_asp._bind("clean_cube", (), _point_cube(n=n)[0]) is None
     )  # read-only residual

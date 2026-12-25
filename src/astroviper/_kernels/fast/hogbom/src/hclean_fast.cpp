@@ -1167,26 +1167,27 @@ bool stops_at_once(const Cube<T>& c, const Plane<T>& p, const Kernels& kernels) 
     return stop_test.check(scan.peak, scan.sum_squares, threshold, c.divergence) != STOP_NONE;
 }
 
-// How the planes share a team of `team` threads, given the planes with a
-// budget (`active`), those of them that iterate at all (`iterating`: the
-// others stop at their first search, by the hint of iterates()) and the
-// largest work of a pass among those (pixels).
+// How the planes share a team of `team` threads, given the most planes that
+// may iterate at the same time (`at_once`), the planes with a budget
+// (`active`), those of them that iterate at all (`iterating`: the others stop
+// at their first search, by the hint of iterates()) and the largest work of a
+// pass among those (pixels).
 struct Schedule {
     int crews = 1;      // crews that iterate planes side by side
     int crew_size = 1;  // threads per crew
     bool deferred = false;  // the planes' final passes wait for the whole team
 };
 
-Schedule schedule(int team, int active, int iterating, long largest_work) {
+Schedule schedule(int team, int at_once, int active, int iterating, long largest_work) {
     Schedule s;
     if (iterating == 0) {
         // Every plane stops at its first search: one pass each, on threads of
         // their own, then the final passes on the whole team.
-        s.crews = std::clamp(team, 1, std::max(active, 1));
+        s.crews = std::clamp(std::min(team, at_once), 1, std::max(active, 1));
         s.deferred = true;
         return s;
     }
-    if (iterating >= 2 * team) {
+    if (iterating >= 2 * team && at_once >= team) {
         // At least two iterating planes per thread: whole planes per thread,
         // as the reference clean_cube runs them (a crew of one synchronises
         // nothing).
@@ -1199,7 +1200,7 @@ Schedule schedule(int team, int active, int iterating, long largest_work) {
     // while the others iterate (Stokes V beside I).
     const long justified = std::clamp(largest_work / kPixelsPerThread, 1L, static_cast<long>(team));
     const int useful = static_cast<int>(justified);
-    s.crews = std::clamp(team / useful, 1, iterating);
+    s.crews = std::clamp(std::min(team / useful, at_once), 1, iterating);
     // One crew runs the planes one after another: every thread for planes
     // that justify more than half of the team, and for a lone iterating
     // plane as many as its pass keeps busy (kLonePixelsPerThread each), as
@@ -1394,6 +1395,7 @@ bool clean_cube(const Cube<T>& c) {
             if (side_by_side) threads = std::min(threads, std::max(active, 1));
         }
         if (side_by_side) {
+            threads = std::min(threads, c.planes_at_once);  // a plane on each
             const bool by_columns = column_planes(c, unsplit, most_iterations);
             scratch.resize(unsplit && !by_columns ? 0 : static_cast<size_t>(threads));
             for (Scratch<T>& own : scratch) {
@@ -1435,7 +1437,7 @@ bool clean_cube(const Cube<T>& c) {
                     ++iterating;
                     largest = std::max(largest, p.plan.work);
                 }
-                return schedule(team->size(), active, iterating, largest);
+                return schedule(team->size(), c.planes_at_once, active, iterating, largest);
             };
             s = schedule_iterating();
             if (s.crews > 1) {

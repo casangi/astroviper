@@ -1652,6 +1652,19 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one\n'
         "thread."
     ),
+    "n_planes_at_once": (
+        "The most image planes (one for each time, frequency and polarization)\n"
+        "that a model update cleans at the same time, at least 1. ``None``\n"
+        "(default) cleans as many as ``processing_function_threads``. The images\n"
+        "do not depend on it. With ``asp`` every plane that is being cleaned has\n"
+        "work arrays of its own, so fewer planes at once need less memory; the\n"
+        "threads that are left go to the FFTs of these planes. With ``asp=gpu`` in\n"
+        "``kernels`` it is also the largest number of planes on the device.\n"
+        "``hogbom`` has no such arrays, and fewer planes at once only take longer.\n"
+        "``hogbom_many_threads`` cleans all planes together, and ``mtmfs`` and a\n"
+        "mosaic with the PSFs of its regions (``psf_region_size``) one after the\n"
+        "other; they do not use it."
+    ),
     "encode_and_write.processing_function_threads": (
         "Number of variables in a batch, encoded concurrently by as many threads\n"
         "(at most ``len(variables)``). With 1, a count below 1 or a single\n"

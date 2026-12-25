@@ -292,7 +292,7 @@ void clean(T* limage, T* limagestep, const T* lpsf,
 /**
  * Templated cube driver. Runs clean<T> on each (time, frequency,
  * polarization) plane of a 5D input cube and dispatches planes across
- * std::thread workers using an atomic index. The per-plane inputs are
+ * std::thread workers, at most n_planes_at_once, using an atomic index. The per-plane inputs are
  * non-overlapping slices of the same contiguous cube buffer, so no
  * synchronization is needed beyond the atomic work counter.
  */
@@ -303,7 +303,7 @@ void clean_cube(T* residual_cube, T* model_cube, const T* psf_cube,
                 int ny, int nx, int psf_ny, int psf_nx,
                 int xbeg, int xend, int ybeg, int yend,
                 const int* max_iter_per_cycle_updated, T gain, const T* thres, T cspeedup,
-                int processing_function_threads, int* iter_out,
+                int processing_function_threads, int n_planes_at_once, int* iter_out,
                 const DivergenceControl<T>& divergence, int* stop_out,
                 IterationHistory* history) {
 
@@ -359,8 +359,9 @@ void clean_cube(T* residual_cube, T* model_cube, const T* psf_cube,
         }
     };
 
-    astroviper::run_threads(astroviper::thread_count(processing_function_threads, nplanes),
-                            [&](int) { worker(); });
+    astroviper::run_threads(
+        astroviper::thread_count(std::min(processing_function_threads, n_planes_at_once), nplanes),
+        [&](int) { worker(); });
 }
 
 /**
@@ -729,7 +730,7 @@ template void clean_cube<float>(float* residual_cube, float* model_cube,
                                 int ny, int nx, int psf_ny, int psf_nx,
                                 int xbeg, int xend, int ybeg, int yend,
                                 const int* max_iter_per_cycle_updated, float gain, const float* thres, float cspeedup,
-                                int processing_function_threads, int* iter_out,
+                                int processing_function_threads, int n_planes_at_once, int* iter_out,
                                 const DivergenceControl<float>& divergence, int* stop_out,
                                 IterationHistory* history);
 
@@ -740,7 +741,7 @@ template void clean_cube<double>(double* residual_cube, double* model_cube,
                                  int ny, int nx, int psf_ny, int psf_nx,
                                  int xbeg, int xend, int ybeg, int yend,
                                  const int* max_iter_per_cycle_updated, double gain, const double* thres, double cspeedup,
-                                 int processing_function_threads, int* iter_out,
+                                 int processing_function_threads, int n_planes_at_once, int* iter_out,
                                 const DivergenceControl<double>& divergence, int* stop_out,
                                 IterationHistory* history);
 

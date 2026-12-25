@@ -2843,7 +2843,7 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
                    int np_psf, int nx, int ny, double gain, const double* threshold_per_cycle,
                    const int* max_iter_per_cycle_updated, double asp_fused_threshold, double asp_psf_width,
                    int asp_largest_scale, int asp_stop_point_mode, int asp_scale_normalization_method,
-                   bool asp_stop_after_hogbom_run, int processing_function_threads,
+                   bool asp_stop_after_hogbom_run, int processing_function_threads, int n_planes_at_once,
                    const deconvolvers::DivergenceControl<double>& divergence, AspResult* results,
                    const AspOptions& options, const ReferencePlanes& reference) {
     check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
@@ -2851,7 +2851,7 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
     const int nplanes = nt * nf * np_img;
     if (nplanes <= 0) return;
     const std::size_t plane = static_cast<std::size_t>(ny) * nx;
-    const int nthreads = std::max(1, std::min(processing_function_threads, nplanes));
+    const int nthreads = astroviper::thread_count(std::min(processing_function_threads, n_planes_at_once), nplanes);
     std::atomic<int> active(nthreads);
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
     const std::size_t npsf = plane * nt * nf * np_psf, nimg = plane * nplanes;
@@ -3016,12 +3016,12 @@ template AspResult aspclean_plane<double>(double*, double*, const double*, const
                                           double, int, double, double, int, int, int, bool, bool,
                                           const deconvolvers::DivergenceControl<double>&, int, const AspOptions&);
 template void aspclean_cube<float>(float*, float*, const float*, const CleanMask<float>&, int, int, int, int, int, int,
-                                   double, const double*, const int*, double, double, int, int, int, bool, int,
+                                   double, const double*, const int*, double, double, int, int, int, bool, int, int,
                                    const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                    const ReferencePlanes&);
 template void aspclean_cube<double>(double*, double*, const double*, const CleanMask<double>&, int, int, int, int, int,
                                     int, double, const double*, const int*, double, double, int, int, int, bool, int,
-                                    const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
+                                    int, const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                     const ReferencePlanes&);
 
 // Lane U1, tests only (_aspclean_fast_ext._pass_check): the box pass on given values, beside the reference's serial

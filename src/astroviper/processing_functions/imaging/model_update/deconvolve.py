@@ -1,3 +1,5 @@
+import functools
+
 import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
@@ -637,6 +639,7 @@ def deconvolve(
     image_data_group_out_name: str = "model",
     image_data_group_out_modified: dict | None = None,
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -684,6 +687,12 @@ def deconvolve(
     image_data_group_out_modified : dict, optional
         Mapping from logical names to data-variable names for the output
         data group. Defaults to ``{"sky": "SKY_MODEL"}``.
+    n_planes_at_once : int or None, optional
+        The most planes cleaned at the same time, at least 1; ``None``
+        (default) for as many as ``processing_function_threads``. The result
+        does not depend on it. With fewer planes at once ``asp`` needs less
+        memory, and its FFTs get the threads that are left; ``hogbom`` only
+        takes longer.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -761,7 +770,11 @@ def deconvolve(
         )
 
         check_model_update(
-            {"deconvolver": deconvolver, "deconvolve_params": deconvolve_params or {}},
+            {
+                "deconvolver": deconvolver,
+                "deconvolve_params": deconvolve_params or {},
+                "n_planes_at_once": n_planes_at_once,
+            },
             mode=CUBE_SINGLE_FIELD,
         )
         check_kernels(kernels)
@@ -921,6 +934,7 @@ def deconvolve(
                 threshold_per_cycle,
                 deconvolve_params,
                 processing_function_threads,
+                n_planes_at_once=n_planes_at_once,
                 kernels=kernels,
             )
         return DECONVOLVERS[deconvolver].deconvolve(
@@ -934,6 +948,7 @@ def deconvolve(
             },
             processing_function_threads=processing_function_threads,
             mask_cube=mask_cube,
+            n_planes_at_once=n_planes_at_once,
             kernels=kernels,
             input_checked=True,
         )
@@ -1170,6 +1185,7 @@ def _hogbom_clean(
     mask_cube,
     input_checked,
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
 ):
     """The body of :func:`hogbom_clean` and :func:`hogbom_clean_many_threads`.
@@ -1179,6 +1195,9 @@ def _hogbom_clean(
 
     Parameters
     ----------
+    n_planes_at_once : int or None, optional
+        The most planes that ``clean_cube`` cleans at the same time; the
+        many-threads kernel cleans all planes together.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -1193,7 +1212,11 @@ def _hogbom_clean(
         )
 
         check_model_update(
-            {"deconvolver": deconvolver, "deconvolve_params": deconvolve_params or {}},
+            {
+                "deconvolver": deconvolver,
+                "deconvolve_params": deconvolve_params or {},
+                "n_planes_at_once": n_planes_at_once,
+            },
             mode=CUBE_SINGLE_FIELD,
         )
         check_kernels(kernels)
@@ -1230,6 +1253,8 @@ def _hogbom_clean(
         from astroviper._kernels import resolve
 
         clean_cube = resolve(kernels, "hogbom", entry)
+    if entry == "clean_cube":
+        clean_cube = functools.partial(clean_cube, n_planes_at_once=n_planes_at_once)
 
     return _run_hogbom(
         clean_cube,
@@ -1254,6 +1279,7 @@ def hogbom_clean(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -1304,6 +1330,10 @@ def hogbom_clean(
         accepts the buffer directly without a copy). Pixels with mask
         value ``True`` are considered in the peak search; others are
         ignored. ``None`` disables masking.
+    n_planes_at_once : int or None, optional
+        The most planes cleaned at the same time, at least 1; ``None``
+        (default) for as many as ``processing_function_threads``. The result
+        does not depend on it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -1404,6 +1434,7 @@ def hogbom_clean(
         processing_function_threads,
         mask_cube,
         input_checked,
+        n_planes_at_once=n_planes_at_once,
         kernels=kernels,
     )
 
@@ -1416,6 +1447,7 @@ def hogbom_clean_many_threads(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -1438,6 +1470,8 @@ def hogbom_clean_many_threads(
         the planes times their rows. Default 1.
     mask_cube : numpy.ndarray, optional
         As for :func:`hogbom_clean`.
+    n_planes_at_once : int or None, optional
+        Not used: all planes are cleaned together, with a few bytes for each.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -1460,6 +1494,7 @@ def hogbom_clean_many_threads(
         processing_function_threads,
         mask_cube,
         input_checked,
+        n_planes_at_once=n_planes_at_once,
         kernels=kernels,
     )
 
@@ -1472,6 +1507,7 @@ def asp_clean(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -1611,15 +1647,21 @@ def asp_clean(
     processing_function_threads : int, optional
         Number of ``std::thread`` workers used to run per-plane CLEAN in
         parallel. ``processing_function_threads <= 1`` disables threading.
-        Threads beyond the number of planes go to the FFTs of each plane
-        (``processing_function_threads // n_planes`` per plane), so a
-        single-channel model update uses them too. Default 1.
+        Threads beyond the number of planes that are cleaned at the same time
+        go to the FFTs of these planes, in equal shares, so a single-channel
+        model update uses them too. Default 1.
     mask_cube : numpy.ndarray, optional
         5-D mask array with the same shape as ``residual_cube``, which is
         convolved with each scale internally. A C-contiguous ``bool`` mask is
         read where it lies; a mask of numbers is converted to the dtype of the
         images, a copy where it has another one. ``None`` cleans the whole
         image.
+    n_planes_at_once : int or None, optional
+        The most planes cleaned at the same time, at least 1; ``None``
+        (default) for as many as ``processing_function_threads``. Each of them
+        has work arrays of its own, up to about 80 bytes per pixel, so fewer
+        planes at once need less memory. The result does not depend on it.
+        With ``asp=gpu`` also the largest number of planes on the device.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -1668,7 +1710,11 @@ def asp_clean(
         )
 
         check_model_update(
-            {"deconvolver": "asp", "deconvolve_params": deconvolve_params or {}},
+            {
+                "deconvolver": "asp",
+                "deconvolve_params": deconvolve_params or {},
+                "n_planes_at_once": n_planes_at_once,
+            },
             mode=CUBE_SINGLE_FIELD,
         )
         check_kernels(kernels)
@@ -1742,6 +1788,7 @@ def asp_clean(
             "asp_scale_normalization_method", 1
         ),
         processing_function_threads=int(processing_function_threads),
+        n_planes_at_once=n_planes_at_once,
         asp_stop_after_hogbom_run=bool(
             deconvolve_params.get("asp_stop_after_hogbom_run", False)
         ),
