@@ -1189,6 +1189,9 @@ def combine_continuum_chunks(input_data, input_params):
     caches Boolean channel support together with the fixed spectral moments.
     None of those MVC products has a frequency dimension.
 
+    The first MFS cycle sums ``MFS_WEIGHT_MOMENTS`` across chunks for the
+    requested public ``VISIBILITY_NORMALIZATION``. These are the signed sums
+    for PSF orders 0 through 2n-2, where n is the number of Taylor terms.
     MFS also carries ``PRIMARY_BEAM_REFERENCE`` with dimensions
     ``(time, polarization, l, m)`` as a non-additive static product. When
     restoration is requested, first-cycle map tasks additionally form the
@@ -1214,7 +1217,8 @@ def combine_continuum_chunks(input_data, input_params):
             Defaults to
 
             ``("VISIBILITY", "VISIBILITY_NORMALIZATION",
-            "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")``.
+            "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")``, plus
+            ``MFS_WEIGHT_MOMENTS`` when supplied by the map tasks.
 
         ``strict`` : bool, optional
             If ``True``, every additive variable must exist in every input and
@@ -1489,6 +1493,9 @@ def combine_continuum_chunks(input_data, input_params):
             "result['image'] must be an xarray.Dataset; received "
             f"{type(first_image).__name__}."
         )
+
+    if "additive_variables" not in input_params and "MFS_WEIGHT_MOMENTS" in first_image:
+        additive_variables += ("MFS_WEIGHT_MOMENTS",)
 
     # Make a copy for the combined image
     # In this way, dimensions, shapes, metadata and coordinates are going to be correct
@@ -2209,6 +2216,13 @@ def image_continuum_single_field(
     model update after reduction across frequency partitions: Högbom and Asp
     update Taylor term zero, while MT-MFS jointly updates all Taylor terms.
     Higher terms never run independent imaging-cycle loops.
+
+    To write the MFS gridded weight sums, include ``"visibility_normalization"``
+    in ``image_data_variables_keep``. For n Taylor terms, the saved
+    ``VISIBILITY_NORMALIZATION`` has 2n-1 planes on ``frequency_polynomial_moment``.
+    Plane k sums the imaging weights multiplied by
+    ``((frequency - reference_frequency) / reference_frequency) ** k``,
+    including the gridder's stencil weights when using anti-alias gridding.
 
     ``imaging_weights_params`` also accepts ``weighting_scope``, the uv
     weight density that uniform and Briggs weights are made from:

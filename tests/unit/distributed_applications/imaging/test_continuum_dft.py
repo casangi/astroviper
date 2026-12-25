@@ -378,6 +378,7 @@ def test_the_gridder_reaches_the_map_tasks_and_the_append_node(
         "VISIBILITY_NORMALIZATION",
         "POINT_SPREAD_FUNCTION",
         "UV_SAMPLING_NORMALIZATION",
+        "MFS_WEIGHT_MOMENTS",
         "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
         "MFS_PRIMARY_BEAM_FIT_MOMENTS",
     )

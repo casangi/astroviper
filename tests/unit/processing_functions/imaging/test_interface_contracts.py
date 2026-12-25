@@ -445,7 +445,7 @@ NOT_FORWARDED = {
         },
         "combine": {
             "config": "read",
-            "static_xds": "unused",
+            "static_xds": "read",
             "initialize_static_products": "read",
         },
         "static_products": {
@@ -850,14 +850,26 @@ def _mfs_combine(stages):
 
 def _mfs_static_products(stages):
     stages.replace(MFS, "finalize_reference_primary_beam", None)
+    moments = xr.DataArray([8.0, -2.0, 1.5], dims="psf_taylor_order")
+    image = xr.Dataset({"MFS_WEIGHT_MOMENTS": moments})
 
     def check(result):
         image_names, names = _tuple(result, 2)
         assert (
-            image_names == names == ("SKY", "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
+            image_names
+            == names
+            == (
+                "SKY",
+                "UV_SAMPLING",
+                "UV_SAMPLING_NORMALIZATION",
+                "VISIBILITY_NORMALIZATION",
+            )
         )
+        xr.testing.assert_equal(image.VISIBILITY_NORMALIZATION, moments)
+        assert "MFS_WEIGHT_MOMENTS" not in image
 
     overrides = {
+        "img_xds": image,
         "config": {
             "image_data_variables_keep": ["uv_sampling"],
             "reference_frequency": 1.4e9,

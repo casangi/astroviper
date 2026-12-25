@@ -111,6 +111,50 @@ def workflow_arguments(tmp_path, observation, mode, restore):
     return arguments
 
 
+@pytest.mark.parametrize(
+    "gridder,n_terms", [("anti_alias", 2), ("direct_fourier_transform", 3)]
+)
+def test_mfs_writes_visibility_normalization_moments(
+    tmp_path, observation, gridder, n_terms
+):
+    """The reduced MFS moments equal the weighted sums of the cube channels."""
+    keep = ["sky_residual", "visibility_normalization"]
+    cube_args = workflow_arguments(tmp_path, observation, "cube", restore=False)
+    cube_args["image_store"] = str(tmp_path / "channels.img.zarr")
+    cube_args["image_data_variables_keep"] = keep
+    cube_args["cycle_control_params"].update(max_cycles=0, max_iter=0)
+    mfs_args = workflow_arguments(tmp_path, observation, "mfs", restore=False)
+    mfs_args["image_data_variables_keep"] = keep
+    # An off-centre reference makes the signed first moment measurable.
+    reference = 3.1e9
+    mfs_args["image_params"].update(
+        n_taylor_terms=n_terms, reference_frequency=reference
+    )
+    with dask.config.set(scheduler="synchronous"):
+        applications.imaging.image_cube_single_field(gridder=gridder, **cube_args)
+        applications.imaging.image_continuum_single_field(
+            continuum_mode="mfs", deconvolver="mtmfs", gridder=gridder, **mfs_args
+        )
+
+    image = load_image(mfs_args["image_store"])
+    issues = check_image(image)
+    assert not issues, str(issues)
+    moments = image.VISIBILITY_NORMALIZATION
+    axis = "frequency_polynomial_moment"
+    assert moments.dims == ("time", axis, "polarization")
+    assert moments.attrs["type"] == "visibility_normalization_polynomial"
+    orders = np.arange(2 * n_terms - 1)
+    np.testing.assert_array_equal(moments[axis], orders)
+
+    channels = load_image(cube_args["image_store"]).VISIBILITY_NORMALIZATION
+    offsets = (channels.frequency - reference) / reference
+    for order in orders:
+        expected = (channels * offsets**order).sum("frequency")
+        np.testing.assert_allclose(
+            moments.isel({axis: order}), expected, rtol=1e-12, atol=1e-12
+        )
+
+
 @pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
 @pytest.mark.parametrize(
     "restore,target,output",

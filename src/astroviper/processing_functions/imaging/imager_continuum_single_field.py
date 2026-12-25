@@ -453,6 +453,9 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 gcf_xds=gcf_xds,
                 kernels=config["kernels"],
             )
+        elif "VISIBILITY_NORMALIZATION" in static_xds:
+            # uv_to_image has consumed this cycle's residual grid normalization.
+            img_xds["VISIBILITY_NORMALIZATION"] = static_xds["VISIBILITY_NORMALIZATION"]
 
     @staticmethod
     def static_products(img_xds, config, static_image_variable_names):
@@ -465,6 +468,12 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
         if "uv_sampling" in config["image_data_variables_keep"]:
             static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
+        if "MFS_WEIGHT_MOMENTS" in img_xds:
+            # Both grid normalizations have now been applied. Keep the signed
+            # PSF weight moments for publication and reuse on subsequent cycles.
+            img_xds["VISIBILITY_NORMALIZATION"] = img_xds["MFS_WEIGHT_MOMENTS"]
+            del img_xds["MFS_WEIGHT_MOMENTS"]
+            static_image_variable_names += ("VISIBILITY_NORMALIZATION",)
         static_variable_names = static_image_variable_names
         return static_image_variable_names, static_variable_names
 
@@ -524,6 +533,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             )
             + (
                 (
+                    "MFS_WEIGHT_MOMENTS",
                     "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
                     "MFS_PRIMARY_BEAM_FIT_MOMENTS",
                 )
