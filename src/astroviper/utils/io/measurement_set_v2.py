@@ -45,6 +45,9 @@ _FREQUENCY_FRAME_CODE = {
     "rest": 0, "lsrk": 1, "lsrd": 2, "bary": 3, "geo": 4, "topo": 5, "galacto": 6,
 }  # fmt: skip
 
+# casacore MDirection reference of the frames of an MSv4.
+_DIRECTION_FRAME_NAME = {"fk5": "J2000", "icrs": "ICRS"}
+
 _MAIN_DATA_COLUMN_DESC = {
     "DATA": {
         "comment": "Complex visibilities",
@@ -110,6 +113,15 @@ def _require_arcae():
             "'astroviper[casacore]'"
         ) from error
     return Table
+
+
+def _put_directions(table, columns, directions, frame):
+    """Fill the columns ``columns`` with ``directions``, rad, and name their frame."""
+    for column in columns:
+        table.putcol(column, directions)
+        keywords = table.getcolkeywords(column)
+        keywords["MEASINFO"]["Ref"] = _DIRECTION_FRAME_NAME[frame]
+        table.putcolkeywords(column, keywords)
 
 
 def write_measurement_set_v2(ps_store, ms_path, ms_name=None, overwrite=False):
@@ -303,15 +315,17 @@ def write_measurement_set_v2(ps_store, ms_path, ms_name=None, overwrite=False):
     data_description.close()
 
     # ---------------- FIELD ----------------
-    field_direction = np.asarray(
-        field_xds.FIELD_PHASE_CENTER_DIRECTION.values, dtype=np.float64
-    ).reshape(len(field_names), 1, 2)
+    field_direction = field_xds.FIELD_PHASE_CENTER_DIRECTION
     field = Table.ms_from_descriptor(ms_path, "FIELD")
     field.addrows(len(field_names))
     field.putcol("NAME", np.array(field_names))
     field.putcol("CODE", np.array([""] * len(field_names)))
-    for column in ("PHASE_DIR", "DELAY_DIR", "REFERENCE_DIR"):
-        field.putcol(column, field_direction)
+    _put_directions(
+        field,
+        ("PHASE_DIR", "DELAY_DIR", "REFERENCE_DIR"),
+        field_direction.values.astype(np.float64).reshape(len(field_names), 1, 2),
+        field_direction.attrs["frame"],
+    )
     field.putcol("TIME", np.full(len(field_names), time_mjd[0]))
     field.putcol("NUM_POLY", np.zeros(len(field_names), dtype=np.int32))
     field.putcol("SOURCE_ID", np.zeros(len(field_names), dtype=np.int32))
@@ -372,8 +386,6 @@ def write_measurement_set_v2(ps_store, ms_path, ms_name=None, overwrite=False):
             "time", "antenna_name", "local_sky_dir_label"
         )
         n_pointing = n_time * n_antenna
-        direction = np.asarray(direction.values, dtype=np.float64)
-        direction = direction.reshape(n_pointing, 1, 2)
         pointing = Table.ms_from_descriptor(ms_path, "POINTING")
         pointing.addrows(n_pointing)
         pointing.putcol(
@@ -384,8 +396,12 @@ def write_measurement_set_v2(ps_store, ms_path, ms_name=None, overwrite=False):
         pointing.putcol("INTERVAL", np.full(n_pointing, integration_time))
         pointing.putcol("NAME", np.array([""] * n_pointing))
         pointing.putcol("NUM_POLY", np.zeros(n_pointing, dtype=np.int32))
-        for column in ("DIRECTION", "TARGET"):
-            pointing.putcol(column, direction)
+        _put_directions(
+            pointing,
+            ("DIRECTION", "TARGET"),
+            direction.values.astype(np.float64).reshape(n_pointing, 1, 2),
+            direction.attrs["frame"],
+        )
         pointing.putcol("TRACKING", np.ones(n_pointing, dtype=bool))
         pointing.close()
 

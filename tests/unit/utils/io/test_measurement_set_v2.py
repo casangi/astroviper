@@ -181,6 +181,8 @@ def test_subtables(simulated_ms):
     polarization.close()
     field = Table.from_filename(f"{ms_path}::FIELD")
     assert field.nrow() == 1
+    for column in ("PHASE_DIR", "DELAY_DIR", "REFERENCE_DIR"):  # simulated in ICRS
+        assert field.getcolkeywords(column)["MEASINFO"]["Ref"] == "ICRS"
     field.close()
 
 
@@ -201,6 +203,7 @@ def test_receptor_angles_and_pointing(simulated_ms):
     antenna, time = pointing.getcol("ANTENNA_ID"), pointing.getcol("TIME")
     direction = pointing.getcol("DIRECTION")
     np.testing.assert_array_equal(pointing.getcol("INTERVAL"), 60.0)
+    assert pointing.getcolkeywords("DIRECTION")["MEASINFO"]["Ref"] == "ICRS"
     pointing.close()
     assert direction.shape == (18, 1, 2)
     for t, unix_time in enumerate(ms.time.values):
