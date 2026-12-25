@@ -24,6 +24,10 @@ fills its part of `time` and `frequency`.
   components are here: `calculate_visibilities.py` multiplies the visibility of a
   point source by that of the profile. It sums each group of points and each
   component in an array of its own: the order of the additions gives the last bits.
+- **Known sources:** the imager takes strong sources outside of the image out of
+  the data before it starts (`subtract_sky_components.py`). Their visibilities are
+  those of `calculate_visibilities`; the geometry, the beams and their defaults
+  are those of the imager.
 - **Beams** come from `processing_functions/antenna_beams/`. The kernel compiles
   `beam_model_cpp`, the C++ version of `sample_jones`, which the images of
   `make_jones_beam` use too; tests compare it with the Python function.

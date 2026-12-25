@@ -119,6 +119,9 @@ and parallactic angle.
 - The model visibilities are the exact sum over the pixels of the model
   (`predict_sky_model.py`). The gridder makes only images. It needs no beam and
   its errors do not stay in the result, because the residual goes to zero.
+- Strong sources outside of the image are subtracted from the data before the
+  cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
+  of the image, and their sidelobes would stop the cycles.
 - The residual, the model and the apparent restored image are the sky times
   `PRIMARY_BEAM`, with flat noise. The attribute `sky_convention` of an image of
   the sky is `flat_noise`, or `flat_sky` after the primary beam correction.

@@ -197,6 +197,7 @@ CHAIN = {
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
     (f"{SIM}/calculate_visibilities.py", "calculate_visibilities"): KEYWORD,
     (f"{SIM}/calculate_visibilities.py", "calculate_visibilities.kernel"): CLOSURE,
+    (f"{SIM}/subtract_sky_components.py", "subtract_sky_components"): KEYWORD,
     (
         f"{IM}/residual_update/predict_sky_model.py",
         "predict_sky_model_visibilities",
