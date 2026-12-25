@@ -226,7 +226,13 @@ def image_cube_single_field(
           remaining ``max_iter``.
         - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
           fraction defined below. Raising it limits how deep a single model
-          update cleans.
+          update cleans. With ``beam_models`` take 0.5: where the sidelobes of
+          the point spread function are low, ``psf_sidelobe_factor`` alone lets
+          an update clean below the differences between the sources, and in
+          tests without noise false components stayed in the model. Take 0.8 if
+          the beams of a part of the antennas end far inside those of the
+          others: a source between the two ends has the point spread function
+          of the other antennas alone.
         - ``max_psf_fraction`` [CASA ``maxpsffraction``] : Upper clamp on the
           same PSF fraction; it guarantees a minimum amount of cleaning per
           model update even when the PSF sidelobe level is high.
@@ -673,7 +679,8 @@ def image_cube_single_field(
         sky model is right, also with beams that are different, turn on the sky or
         mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
-        the same in all Stokes planes. The residual, the sky model and the apparent
+        the same in all Stokes planes. It is 0 where the beams of the antennas have
+        ended: nothing is cleaned there. The residual, the sky model and the apparent
         restored image are the sky times this beam and have flat noise in Stokes I;
         the primary beam corrected image is the sky. Q and U of the images refer to
         north at each pixel. During the imaging cycles they refer to the axis ``m`` of

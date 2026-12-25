@@ -454,7 +454,8 @@ def check_wide_field_data(
         "parallactic_angle_correction": "assumed: each antenna at its phase centre",
         "primary_beam": (
             "smallest noise of Stokes I, corrected for the beams, over its noise at the "
-            "pixel: 1 at the most sensitive place, which can be outside of the image"
+            "pixel, times the part of the baselines with a beam there: 1 at the most "
+            "sensitive place, which can be outside of the image"
         ),
         "primary_beam_limit": float(limit),
         "polarization_threshold_fraction": float(

@@ -88,16 +88,23 @@ def test_the_prediction_is_that_of_the_exact_interferometer(
     assert T_transform_pol >= 0.0 and T_degrid > 0.0
 
 
-def test_flux_where_no_antenna_sees_the_sky_is_refused(observation):
+def test_the_model_loses_flux_where_no_antenna_sees_the_sky(observation):
+    """An extended component can reach beyond the ends of the beams."""
     ms_xdt, img_xds, products = (part.copy() for part in observation)
-    (i_l, i_m), _ = field.SOURCES[0]
-    img_xds["PRIMARY_BEAM"] = img_xds.PRIMARY_BEAM.copy(deep=True)
-    img_xds.PRIMARY_BEAM.values[..., i_l, i_m] = 0.0
-    with pytest.raises(ValueError, match="primary_beam is 0 .* 1 of the 4 pixels"):
-        predict_sky_model_visibilities(
-            {"ms_0": ms_xdt},
-            img_xds,
-            products,
-            "base",
-            instrument_polarization_basis="linear",
-        )
+    img_xds = img_xds.copy(deep=True)
+    beyond = np.zeros(field.IMAGE_SIZE, dtype=bool)
+    beyond[:4] = True
+    img_xds.PRIMARY_BEAM.values[..., beyond] = 0.0
+    img_xds.SKY_MODEL.values[..., beyond] = 7.0
+    model, _, _ = predict_sky_model_visibilities(
+        {"ms_0": ms_xdt},
+        img_xds,
+        products,
+        "base",
+        instrument_polarization_basis="linear",
+        complex_dtype=np.complex128,
+    )
+    np.testing.assert_allclose(
+        ms_xdt.VISIBILITY_MODEL, ms_xdt.VISIBILITY, rtol=0.0, atol=1e-11
+    )
+    assert not model.values[..., beyond].any() and model.any()

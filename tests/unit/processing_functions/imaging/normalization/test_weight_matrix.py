@@ -21,6 +21,7 @@ from astroviper.processing_functions.imaging.gridders.gridder_registry import GR
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
     apply_flat_noise_matrix,
+    cut_primary_beam,
     effective_primary_beam,
     make_normalization,
     make_weight_sums,
@@ -495,6 +496,70 @@ def test_beams_that_are_not_those_of_an_aperture(beam_model):
     np.testing.assert_allclose(primary_beam[strong], power[strong], atol=1e-3)
     np.testing.assert_allclose(primary_beam, power, atol=1e-2)
     assert primary_beam.min() >= 0.0
+
+
+@pytest.mark.parametrize("scan_step", [0.0, 4e-3])
+def test_the_primary_beam_ends_with_the_beams_of_the_antennas(scan_step, monkeypatch):
+    """The beams end where they have 0.7 of their power: a step for the splines. There,
+    pointing errors as large as a pixel hide a source from a part of the baselines, and
+    its flux in the image is smaller by this part. In the second channel the beams end
+    nearer to the pointing.
+
+    In a scan the antennas look at four places of the sky. Then the part is that of the
+    place whose data see most of the source, and the primary beam is never too small."""
+    monkeypatch.setattr(weight_matrix, "_BLOCK_PIXELS", 10)
+    frequency = (1.1e9, 1.21e9)
+    model = {**MODELS[0], "max_radius_1ghz": 0.0088}
+    observation = _observation(
+        "circular", CENTER[1], [0] * 13, 6e-4, frequency=frequency, scan_step=scan_step
+    )
+    observation.truth["models"] = [model]
+    observation.response["beam_models"] = pack_beam_models(
+        [as_dataset(model, CORRELATIONS["circular"])], frequency
+    )
+    # The last antenna has no data, and its pointing is not known.
+    of_last = np.any([observation.truth[f"antenna{i}"] == 12 for i in (1, 2)], axis=0)
+    observation.ms_xdt.FLAG[:, of_last] = True
+    observation.used[:, of_last] = False
+    pointing = observation.response["pointing_ra_dec"].copy()
+    pointing[:, 12] = np.nan
+    observation.response["pointing_ra_dec"] = pointing
+    # The scan is along m, from -16 to -4 mrad.
+    empty = _image(CENTER, 3, 40, 5e-4, frequency)
+    ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
+    _, normalization = _normalization(observation, empty, n_power=1)
+    primary_beam = effective_primary_beam(normalization, empty)
+    assert primary_beam.min() > 0.1
+    of_parts = primary_beam.copy()
+    cut_primary_beam(primary_beam, ps_xdt, empty, responses, "base", 2)
+    # The same data in a Measurement Set for each channel, and one without a valid sample.
+    ps_xdt = {i: observation.ms_xdt.isel(frequency=[i]) for i in (0, 1)}
+    ps_xdt["flagged"] = observation.ms_xdt.copy(deep=True)
+    ps_xdt["flagged"].FLAG[:] = True
+    responses = dict.fromkeys(ps_xdt, observation.response)
+    cut_primary_beam(of_parts, ps_xdt, empty, responses, "base")
+    np.testing.assert_allclose(of_parts, primary_beam, atol=0.02)
+
+    stokes = np.array([1.0, 0.3, -0.5, 0.2])  # relative to the axis m
+    pixels = np.arange(2, 8) if scan_step == 0.0 else np.arange(6, 32, 3)
+    found = []
+    for pixel in pixels:
+        direction = _direction(CENTER, empty.l.values[1], empty.m.values[pixel])
+        flux = _axis_to_north(CENTER, direction) @ stokes
+        img_xds = _image_a_source(observation, empty, direction, flux)
+        apply_flat_noise_matrix(img_xds, normalization)
+        found.append(img_xds.SKY_RESIDUAL.values[0, :, :, 1, pixel])
+    found = np.array(found)
+    beam = primary_beam[:, 1, pixels].T
+    end = 0 if scan_step == 0.0 else -1
+    assert not beam[end].any() and not found[end].any()
+    if scan_step == 0.0:
+        assert 0.0 < beam[2, 0] < 0.5 * beam[3, 0] and 0.0 < beam[3, 1] < 0.1
+        np.testing.assert_allclose(found, beam[..., None] * stokes, atol=0.02)
+    else:
+        seen = beam > 0.0
+        part = found[..., 0][seen] / beam[seen]
+        assert part.max() < 1.0 and part.min() > 0.3, part
 
 
 def test_only_sums_with_one_raster_can_be_added():

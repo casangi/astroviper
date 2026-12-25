@@ -383,6 +383,88 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
     assert cycles(not_cleaned, log_warnings=False)[2] == []
 
 
+def _beams_that_end(ends, basis="circular"):
+    """The beam models of the two kinds of antenna, which end at two radii (arcmin), and
+    what the imager gets for them."""
+    ends = [end * field.ARCMIN for end in ends]
+    return [field.beam_model(seed, end) for seed, end in enumerate(ends, 1)], {
+        "gridder": "direct_fourier_transform",
+        "beam_models": [
+            field.beam_dataset(model, basis, valid_radius=end)
+            for model, end in zip(field.BEAM_MODELS, ends, strict=True)
+        ],
+        "beam_params": {"beyond_valid_radius": "zero"},
+    }
+
+
+@pytest.mark.parametrize(
+    "basis, ends, primary_beam, n_time, options",
+    [
+        ("linear", (8.0, 8.0), 0.55, 12, {}),
+        (
+            "circular",
+            (7.1, 7.1),
+            0.4,
+            12,
+            {"clean_mask": np.ones(field.IMAGE_SIZE, dtype=bool)},
+        ),
+        # Three sources are seen by 10 of the 36 baselines, and have another PSF.
+        (
+            "linear",
+            (8.0, 4.0),
+            0.16,
+            36,
+            {
+                "cycle_controls": {
+                    "min_psf_fraction": 0.8,
+                    "max_psf_fraction": 0.8,
+                    "max_cycles": 60,
+                }
+            },
+        ),
+    ],
+    ids=["one end", "clean mask beyond the end", "two ends"],
+)
+def test_beams_that_end_where_they_have_power(
+    basis, ends, primary_beam, n_time, options
+):
+    """The antennas see nothing beyond the end of their beams. The farthest source is just
+    within it, with this primary beam; in the second case its pointing errors hide it from
+    a third of the baselines. Nothing may be cleaned beyond the end, where the residual
+    tells nothing of a false component, also if a clean mask goes on there."""
+    center = CENTERS[basis]
+    beam_models, beams = _beams_that_end(ends, basis)
+    observation = field.observe(basis, center=center, n_time=n_time, models=beam_models)
+    img_xds, _, _ = field.image([observation], basis, center, **beams, **options)
+    error = _largest(field.errors(img_xds))
+    assert max(error.values()) < 1e-6, error
+    beam = img_xds.PRIMARY_BEAM.values
+    assert beam[0, 0, 0, 40, 45] == pytest.approx(primary_beam, abs=0.02)
+    distance = np.hypot(*np.meshgrid(img_xds.l, img_xds.m, indexing="ij"))
+    # The pointing errors are below 1.2 arcmin.
+    assert not beam[..., distance > (max(ends) + 1.2) * field.ARCMIN].any()
+    assert beam[..., distance < (min(ends) - 1.2) * field.ARCMIN].min() > 0.5
+    # A clean mask is used down to 0.005.
+    np.testing.assert_array_equal(
+        img_xds.MASK, beam >= (0.005 if "clean_mask" in options else 0.05)
+    )
+    components = np.count_nonzero(img_xds.SKY_MODEL.any(dim="polarization"))
+    assert components == len(field.SOURCES)
+    np.testing.assert_array_equal(
+        np.isnan(img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED), beam < 0.05
+    )
+
+
+def test_an_end_outside_of_the_image_changes_nothing():
+    images = []
+    for beyond_valid_radius in ("extrapolate", "zero"):
+        _, options = _beams_that_end((20.0, 20.0))
+        options["beam_params"] = {"beyond_valid_radius": beyond_valid_radius}
+        options["cycle_controls"] = {"max_cycles": 2}
+        images.append(field.image([_observation("circular")], **options)[0])
+    xr.testing.assert_equal(*images)
+
+
 def _around_the_sources():
     mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
     for (i_l, i_m), _ in field.SOURCES:

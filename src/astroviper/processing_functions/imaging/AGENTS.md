@@ -125,6 +125,9 @@ and parallactic angle.
 - The residual, the model and the apparent restored image are the sky times
   `PRIMARY_BEAM`, with flat noise. The attribute `sky_convention` of an image of
   the sky is `flat_noise`, or `flat_sky` after the primary beam correction.
+- `PRIMARY_BEAM` is 0 where the beams of the antennas have ended. The residual
+  does not tell anything about the sky there, so no component may be there: the
+  masks and the prediction leave these pixels out.
 - During the cycles Q and U refer to the axis `m` of the image, carried from its
   centre to the pixel. A source then has one angle in all sidelobes of its image,
   as a model update subtracts it. `imaging_conclude` restores in this frame, too,

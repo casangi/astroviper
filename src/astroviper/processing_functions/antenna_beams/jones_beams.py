@@ -4,7 +4,8 @@ Beam models are described in
 :mod:`astroviper.processing_functions.antenna_beams.beam_models`.
 
 * :func:`pack_beam_models` flattens a list of models into the plain arrays that
-  the visibility kernels take, resolved to the channels of the data;
+  the visibility kernels take, resolved to the channels of the data, and
+  :func:`beam_without_end` takes the end from such a model;
 * :func:`sample_jones` gives the Jones matrix of a packed model in the basis of
   the receptors, at directions in the frame of the antenna;
 * :func:`receptor_rotation` turns the polarization of the sky into the basis of
@@ -186,6 +187,40 @@ def pack_beam_models(
             if packed_model["kind"] == "aperture":
                 packed_model["max_rad_1GHz"] = np.inf
     return packed_models
+
+
+def beam_without_end(packed_model: dict) -> dict:
+    """A packed beam model that goes on beyond its end, for a beam without a step there.
+
+    An aperture model, an Airy disk and ``"none"`` have a value in every direction. The
+    table of CASA's Airy disk gets twice the radius. A beam polynomial goes on to the
+    radius from which its power grows in one of the channels, at most to three times its
+    own: beyond, it can grow without limit.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+
+    Returns
+    -------
+    dict
+        The model with another ``max_rad_1GHz``. Within its own radius the response is the
+        same; only the steps in the table of CASA's Airy disk are twice as long.
+    """
+    end = packed_model["max_rad_1GHz"]
+    if packed_model["kind"] == "polynomial":
+        radius = end * np.linspace(1.0, 3.0, 401)
+        power = np.polynomial.polynomial.polyval(
+            radius**2, packed_model["coefficients"].T
+        )
+        grows = np.any(np.diff(np.maximum(power, 0.0)) > 0, axis=0)
+        end = radius[np.argmax(np.append(grows, True))]
+    elif packed_model.get("func") == "casa_airy":
+        end = 2.0 * end
+    else:
+        end = np.inf
+    return {**packed_model, "max_rad_1GHz": end}
 
 
 def sample_jones(

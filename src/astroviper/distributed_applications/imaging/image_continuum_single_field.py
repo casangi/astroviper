@@ -2686,7 +2686,13 @@ def image_continuum_single_field(
           remaining ``max_iter``.
         - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
           fraction defined below. Raising it limits how deep a single model
-          update cleans.
+          update cleans. With ``beam_models`` take 0.5: where the sidelobes of
+          the point spread function are low, ``psf_sidelobe_factor`` alone lets
+          an update clean below the differences between the sources, and in
+          tests without noise false components stayed in the model. Take 0.8 if
+          the beams of a part of the antennas end far inside those of the
+          others: a source between the two ends has the point spread function
+          of the other antennas alone.
         - ``max_psf_fraction`` [CASA ``maxpsffraction``] : Upper clamp on the
           same PSF fraction; it guarantees a minimum amount of cleaning per
           model update even when the PSF sidelobe level is high.

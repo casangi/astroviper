@@ -61,7 +61,9 @@ def predict_sky_model_visibilities(
         gets ``VISIBILITY_MODEL``, in the data group ``"model"``.
     img_xds : xarray.Dataset
         Image in Stokes parameters with one time. Changed in place: the model is taken
-        out of it, and it is turned to the correlations.
+        out of it, and it is turned to the correlations. The model becomes 0 where the
+        primary beam is 0: an extended component of a deconvolver can reach beyond the
+        ends of the beams, where no antenna sees it.
     setup_products : dict
         ``antenna_responses`` from
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
@@ -91,7 +93,7 @@ def predict_sky_model_visibilities(
     Raises
     ------
     ValueError
-        If the primary beam is 0 or not finite at a pixel with flux.
+        If the primary beam or the model is not finite at a pixel with flux.
     """
     data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
     model = img_xds[data_group["sky"]]
@@ -100,6 +102,8 @@ def predict_sky_model_visibilities(
     # The primary beam is the same in all polarization planes.
     primary_beam = img_xds[data_group["primary_beam"]].isel(time=0, polarization=0)
     primary_beam = primary_beam.transpose("frequency", "l", "m").values
+    for of_channel, beam in zip(planes, primary_beam, strict=True):
+        of_channel[:, beam == 0.0] = 0.0
     reference_direction, frame = image_reference_direction(img_xds)
     del img_xds[model.name]
 

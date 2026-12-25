@@ -7,6 +7,7 @@ from astroviper.processing_functions.imaging.config_check.wide_field import (
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
+    cut_primary_beam,
     effective_primary_beam,
     make_normalization,
     make_weight_sums,
@@ -43,7 +44,9 @@ def make_wide_field_products(
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`).
     img_xds : xarray.Dataset
         Image with one time. Changed in place: the data group gets ``PRIMARY_BEAM``, the
-        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.effective_primary_beam`,
+        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.effective_primary_beam`
+        up to the ends of the beams
+        (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.cut_primary_beam`),
         which is the same in all polarization planes.
     beam_models : list of dict or xarray.Dataset
     beam_params : dict or None
@@ -93,9 +96,18 @@ def make_wide_field_products(
         ),
         GRIDDERS[gridder].n_power,
     )
+    primary_beam = effective_primary_beam(normalization_xds, img_xds)
+    cut_primary_beam(
+        primary_beam,
+        ps_xdt,
+        img_xds,
+        antenna_responses,
+        ms_data_group_in_name,
+        processing_function_threads,
+    )
     add_primary_beam(
         img_xds,
-        effective_primary_beam(normalization_xds, img_xds),
+        primary_beam,
         {"method": "weight_matrix"},
         image_data_group_name,
         image_data_group_name,

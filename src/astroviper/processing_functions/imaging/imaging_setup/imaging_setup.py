@@ -908,7 +908,8 @@ def imaging_setup_single_field(
         sky model is right, also with beams that are different, turn on the sky or
         mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
-        the same in all Stokes planes. The residual, the sky model and the apparent
+        the same in all Stokes planes. It is 0 where the beams of the antennas have
+        ended: nothing is cleaned there. The residual, the sky model and the apparent
         restored image are the sky times this beam and have flat noise in Stokes I;
         the primary beam corrected image is the sky. Q and U of the images refer to
         north at each pixel. During the imaging cycles they refer to the axis ``m`` of

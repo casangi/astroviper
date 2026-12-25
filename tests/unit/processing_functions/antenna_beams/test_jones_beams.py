@@ -20,6 +20,7 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     MAP_MUELLER_TO_JONES,
     apply_mueller,
+    beam_without_end,
     check_receptors,
     make_jones_beam,
     make_mueller_matrix,
@@ -427,6 +428,53 @@ def test_only_aperture_models_are_extrapolated():
     assert extrapolated == [*own[:2], np.inf]
     with pytest.raises(ValueError, match="beyond_valid_radius must be .* got 'cut'"):
         pack_beam_models(models[:1], 1.4e9, beyond_valid_radius="cut")
+
+
+_ROUND = {"dish_diameter": 14.0, "blockage_diameter": 1.0, "max_rad_1GHz": 0.0088}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        as_dataset({**aperture_model(1), "max_radius_1ghz": 0.0088}, LINEAR),
+        {"func": "airy", **_ROUND},
+        {"func": "casa_airy", **_ROUND},
+        {"func": "none", **_ROUND},
+    ],
+    ids=["aperture", "airy", "casa_airy", "none"],
+)
+def test_a_beam_without_end_has_no_step(model):
+    """The model ends where it has more than half of its power."""
+    frequency = np.array([1.1e9, 1.4e9])
+    packed = pack_beam_models([model], frequency)[0]
+    for i, end in enumerate(packed["max_rad_1GHz"] / (frequency / 1e9)):
+        lm = end * np.array([[0.5, 0.0], [0.999, 0.0], [1.001, 0.0], [1.02, 0.0]])
+        own, without_end = (
+            np.abs(sample_jones(beam, lm, frequency, 0.7)[:, i, 0]) ** 2
+            for beam in (packed, beam_without_end(packed))
+        )
+        assert own[1] > 0.5 and not own[2:].any()
+        np.testing.assert_allclose(without_end[:2], own[:2], atol=1e-3)
+        np.testing.assert_allclose(without_end[2:], own[1], atol=0.03)
+
+
+def test_a_polynomial_without_end_stops_before_it_grows():
+    """One channel has the smallest power, 0.1, at the radius 0.03**0.5, and the other one
+    falls through 0."""
+    packed = {
+        "kind": "polynomial",
+        "frequency": np.array([1.0e9, 2.0e9]),
+        "coefficients": np.array([[1.0, -60.0, 1000.0], [1.0, -80.0, 0.0]]),
+        "dish_diameter": 25.0,
+        "max_rad_1GHz": 0.1,
+        "n_sample": None,
+    }
+    assert beam_without_end(packed)["max_rad_1GHz"] == pytest.approx(0.03**0.5, 5e-3)
+    # The power of 0 does not grow, and a polynomial that never grows gets another end.
+    packed["coefficients"] = packed["coefficients"][1:]
+    assert beam_without_end(packed)["max_rad_1GHz"] == pytest.approx(0.3)
+    grows_at_its_end = {**packed, "coefficients": np.array([[1.0, -60.0, 4000.0]])}
+    assert beam_without_end(grows_at_its_end)["max_rad_1GHz"] == 0.1
 
 
 # ----------------------------------------------------------------------------

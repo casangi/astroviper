@@ -74,14 +74,17 @@ STORED_FREQUENCY = np.array([3.0e9, 3.1e9])
 SPECTRUM = np.array([1.0, 1.5])
 
 
-def beam_model(seed):
-    """Plain form of an aperture model of a 25 m antenna, for the exact interferometer."""
+def beam_model(seed, end=np.inf):
+    """Plain form of an aperture model of a 25 m antenna, for the exact interferometer.
+
+    An antenna has no beam from ``end`` (rad) on, at :data:`FREQUENCY`.
+    """
     model = aperture_model(seed, elevation=(0.4, 0.9, 1.5))
     return {
         **model,
         "frequency": np.array([2.5e9, 3.1e9, 3.6e9]),
         "radius": model["radius"] * 12.5 / 7.0,
-        "max_radius_1ghz": np.inf,
+        "max_radius_1ghz": end * FREQUENCY / 1e9,
     }
 
 
@@ -145,8 +148,9 @@ def observe(
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
 
-    ``order`` are the correlations of the data. The baselines are those of antennas on
-    the ground, 20 to 370 m long, and no two weights are equal.
+    ``order`` are the correlations of the data, and ``beam_models`` are :data:`BEAM_MODELS`
+    or two others. The baselines are those of antennas on the ground, 20 to 370 m long,
+    and no two weights are equal.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
@@ -538,14 +542,15 @@ def errors(img_xds, sources=SOURCES):
         along = (l * np.sin(angle) + m * np.cos(angle)) / major
         across = (l * np.cos(angle) - m * np.sin(angle)) / minor
         restored += flux * np.exp(-4.0 * np.log(2.0) * (along**2 + across**2))
-    primary_beam = planes.PRIMARY_BEAM.values
+    strong = planes.PRIMARY_BEAM.values > 0.1
+    primary_beam = np.where(strong, planes.PRIMARY_BEAM.values, 1.0)
     found = {
         "residual": (planes.SKY_RESIDUAL.values, 0.0),
         "model": (planes.SKY_MODEL.values / primary_beam, model),
         "restored": (planes.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values, restored),
     }
     return {
-        name: np.max(np.abs(image - truth) * (primary_beam > 0.1), axis=(2, 3))
+        name: np.max(np.where(strong, np.abs(image - truth), 0.0), axis=(2, 3))
         / model.max()
         for name, (image, truth) in found.items()
     }
