@@ -313,6 +313,9 @@ FFTs and the factor of the layer.
   `w_projection_predict` for the gridding kernel. They take any number of
   Measurement Sets, and a factor for each image and channel, for Taylor terms. The
   methods of the gridders read and write the Measurement Sets, and call them.
+- `gridder_bytes` counts the main memory of these methods from the sizes of the image, the
+  uv plane and the data. Count a new array of one of these sizes there, too: the test
+  compares the numbers with the resident memory (`test_gridder_bytes.py`).
 - The FFTs of the layers have no shifts, which take longer than a large FFT in threads:
   `centred_image=False` of `ifft_uv_to_lm` and `fft_lm_to_uv`. They also leave out the
   rows without pixels and the columns without samples. `utils/image_blocks.py` gives the

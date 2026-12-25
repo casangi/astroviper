@@ -28,6 +28,7 @@ channel of the data then takes the nearest, from the same uv planes.
 """
 
 import heapq
+import math
 from itertools import batched, groupby, repeat
 from typing import NamedTuple
 
@@ -485,7 +486,12 @@ def predict_aw_projection_visibilities(
         )
         for (name, part), samples in zip(parts, sample_sets, strict=True):
             values = output_visibilities[name][:, :, part.channels]
-            values[part.samples] = samples.visibility[part.samples]
+            np.copyto(
+                values,
+                samples.visibility,
+                casting="same_kind",
+                where=part.samples[..., None],
+            )
             output_visibilities[name][:, :, part.channels] = values
 
 
@@ -565,7 +571,7 @@ def aw_projection_bytes(
         beam_radius = radius[-1]
     n_uv = beam_grid_size(img_xds, pointing_lm, beam_radius)
     dtype = np.result_type(complex_dtype, np.complex64)
-    n_plane = _planes_in_one_call(n_uv, dtype, n_element, n_polarization)
+    n_plane = uv_planes_at_once(n_element > 0, n_polarization, n_uv, dtype)
     table = 0
     if n_element:
         pixel = [abs(float(img_xds[axis][1] - img_xds[axis][0])) for axis in ("l", "m")]
@@ -728,6 +734,8 @@ def _parts_of_data(
                     },
                 )
             )
+        # This function waits at the yield until the images are made.
+        del w, w_of_table
         yield from parts
 
 
@@ -863,19 +871,19 @@ def _allocate_uv_planes(gcf_xds, n_image, n_uv, image_dtype):
     """``[n_plane, n_u, n_v]``, the uv planes of one call of a kernel, in the precision of
     the images."""
     dtype = np.result_type(image_dtype, np.complex64)
-    n_plane = _planes_in_one_call(
-        n_uv, dtype, gcf_xds.sizes["mueller_element"], n_image
+    has_jones_matrices = gcf_xds.sizes["mueller_element"] > 0
+    return np.empty(
+        (uv_planes_at_once(has_jones_matrices, n_image, n_uv, dtype), *n_uv), dtype
     )
-    return np.empty((n_plane, *n_uv), dtype)
 
 
-def _planes_in_one_call(n_uv, dtype, n_element, n_image):
-    """One plane for a round beam, and those that fit into the memory for Jones matrices. The
-    images do not depend on the number."""
-    if not n_element:
+def uv_planes_at_once(has_jones_matrices, n_image, n_uv, dtype):
+    """The number of uv planes of one call of a kernel: one for a round beam, and those that
+    fit into the memory for Jones matrices. The images do not depend on it."""
+    if not has_jones_matrices:
         return 1
-    n_plane = _UV_PLANES_BYTES // (int(np.prod(n_uv)) * dtype.itemsize)
-    return min(max(1, n_plane), n_image)
+    of_plane = math.prod(n_uv) * np.dtype(dtype).itemsize
+    return min(n_image, max(1, _UV_PLANES_BYTES // of_plane))
 
 
 def _fft_options(
