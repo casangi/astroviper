@@ -81,6 +81,11 @@ SHIMS = {
         "_direct_fourier_transform_ext",
         ("dft_image", "dft_image_uv_sampling"),
     ),
+    "vis": (
+        "astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp",
+        "_visibility_kernel_ext",
+        ("calculate_visibilities",),
+    ),
 }
 
 #: kernel -> (module, switched entries, modules that import the entries by
@@ -95,7 +100,9 @@ SELF_HOOKED = {
 }
 
 #: Selection that names every kernel and runs the reference everywhere.
-ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref"
+ALL_REF = (
+    "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref,vis=ref"
+)
 
 #: Source of ``tiny_hogbom(kernels=None)``: one small ``hogbom.clean_cube`` call
 #: through the shim, or through the entry that ``resolve`` gives for
@@ -281,6 +288,49 @@ def tiny_weights(kernels=None):
     out, briggs = np.zeros((1, 1, 1, 1)), np.array([[[0.5]], [[1.0]]])
     degrid_weights(out, grid, briggs, *axes, np.zeros(1, np.int64), weights, *plane)
     return grid, sum_weight, out
+"""
+
+
+#: Source of ``tiny_vis(kernels=None, dtype=complex)``: one ``calculate_visibilities``
+#: call through the shim (or through ``resolve``, as ``tiny_hogbom``) of one source and
+#: one baseline without a beam. ``dtype`` is that of the visibilities.
+TINY_VIS = """
+def tiny_vis(kernels=None, dtype=complex):
+    import numpy as np
+
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        pack_beam_models,
+    )
+    from astroviper.processing_functions.visibility_prediction import (
+        visibility_kernel_cpp as shim,
+    )
+
+    calculate_visibilities = shim.calculate_visibilities
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        calculate_visibilities = resolve(kernels, "vis", "calculate_visibilities")
+    frequency = np.array([1.0e9])
+    beam = {"func": "none", "dish_diameter": 25.0, "max_rad_1GHz": 1.0}
+    vis = np.zeros((1, 1, 1, 1), dtype)
+    calculate_visibilities(
+        vis,
+        np.array([[[10.0, 20.0, 5.0]]]),
+        np.array([0]),
+        np.array([1]),
+        frequency,
+        np.array([0]),
+        np.ones((1, 1, 1, 4), np.complex128),
+        np.array([[[1.0e-3, 2.0e-3, -2.5e-6]]]),
+        np.array([[[1.0e-3, 2.0e-3]]]),
+        np.zeros((1, 1, 2)),
+        np.zeros(2, np.int64),
+        pack_beam_models([beam], frequency),
+        *[np.zeros((1, 2))] * 4,  # the angles of the antennas
+        False,
+        np.arange(16),
+    )
+    return vis
 """
 
 

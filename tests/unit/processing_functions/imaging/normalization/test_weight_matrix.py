@@ -1,5 +1,6 @@
 """Weight matrix, flat noise and flat sky against the exact interferometer."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -33,6 +34,7 @@ from astroviper.processing_functions.visibility_prediction import (
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     make_antenna_response,
 )
+from tests.unit.kernels.vis_cases import needs_fast_kernel
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
     aperture_model,
@@ -280,6 +282,24 @@ def test_matrices_are_those_of_the_exact_beams(basis, declination, monkeypatch):
     xr.testing.assert_allclose(sums, first, rtol=1e-12)
 
 
+@needs_fast_kernel
+def test_fast_kernel_gives_the_same_sums(tmp_path):
+    observation = _observation("circular", -0.35, [0, 1], 5e-3)
+    arguments = (
+        {"a": observation.ms_xdt},
+        _image(CENTER, 7, 4, 4e-3),
+        {"a": observation.response},
+        "base",
+    )
+    kernels = {"selection": "vis=fast", "trace": str(tmp_path)}
+    sums = make_weight_sums(*arguments, kernels=kernels)
+    calls = [json.loads(line) for path in tmp_path.iterdir() for line in path.open()]
+    assert {(call["kernel"], call["path"]) for call in calls} == {("vis", "fast")}
+    expected = make_weight_sums(*arguments)
+    scale = float(abs(expected.WEIGHT_MATRIX_SUM).max())
+    xr.testing.assert_allclose(sums, expected, rtol=1e-12, atol=1e-12 * scale)
+
+
 def _normalization(observation, img_xds, n_power=0):
     ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
     sums = make_weight_sums(ps_xdt, img_xds, responses, "base")
@@ -512,9 +532,9 @@ def test_integrations_that_see_the_same_beam_are_one(
     observation = _observation("circular", -0.35, [0, 1], 0.0, 60, scan_step=step)
     times = set()
 
-    def add_point_source_visibilities(*arguments):
+    def add_point_source_visibilities(*arguments, **options):
         times.update(arguments[7]["parallactic_angle"][:, 0])
-        point_source_visibilities.add_point_source_visibilities(*arguments)
+        point_source_visibilities.add_point_source_visibilities(*arguments, **options)
 
     monkeypatch.setattr(
         weight_matrix, "add_point_source_visibilities", add_point_source_visibilities

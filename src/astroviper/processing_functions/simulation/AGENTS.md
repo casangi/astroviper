@@ -18,11 +18,12 @@ fills its part of `time` and `frequency`.
 - **Visibilities:** the direct sum is `add_point_source_visibilities` in
   `processing_functions/visibility_prediction/`. Its C++ kernel
   `visibility_kernel_cpp` and its NumPy version in `point_source_visibilities.py`
-  give the same result. The NumPy version is the reference of the tests. Change
-  both together. The extended components are here: `calculate_visibilities.py`
-  multiplies the visibility of a point source by that of the profile. It sums each
-  group of points and each component in an array of its own: the order of the
-  additions gives the last bits.
+  give the same result. The NumPy version is the reference of the tests.
+  `_kernels/fast/vis` and `_kernels/gpu/vis.py` (`kernels="vis=fast"` and
+  `"vis=gpu"`) have the same equation. Change all of them together. The extended
+  components are here: `calculate_visibilities.py` multiplies the visibility of a
+  point source by that of the profile. It sums each group of points and each
+  component in an array of its own: the order of the additions gives the last bits.
 - **Beams** come from `processing_functions/antenna_beams/`. The kernel compiles
   `beam_model_cpp`, the C++ version of `sample_jones`, which the images of
   `make_jones_beam` use too; tests compare it with the Python function.

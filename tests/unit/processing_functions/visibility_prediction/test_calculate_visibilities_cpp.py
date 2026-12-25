@@ -58,6 +58,11 @@ def _kernel_arguments():
 
 def test_cpp_kernel_refuses_what_it_cannot_use_in_place():
     """Never a copy: a wrong dtype, layout or shape and an index out of range raise."""
+    # Not from the package, where the test plugin can put in vis=fast: it takes complex64.
+    from astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp._visibility_kernel_ext import (
+        calculate_visibilities as kernel,
+    )
+
     read_only = np.zeros((1, 1, 1, 1), complex)
     read_only.flags.writeable = False
     polynomial, aperture = _kernel_arguments()["beam_models"][1:]

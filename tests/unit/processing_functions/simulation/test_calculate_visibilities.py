@@ -36,6 +36,7 @@ from astroviper.processing_functions.simulation.telescope_layout import (
 from astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp import (
     cpp_kernel_available,
 )
+from tests.unit.kernels.vis_cases import needs_fast_kernel
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.simulation.legacy_fixtures import load_legacy
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
@@ -242,6 +243,18 @@ def test_antenna_sees_nothing_outside_of_its_beam(observation, implementation):
             for value in offset
         ]
         np.testing.assert_array_equal(np.any(visibility, axis=(1, 2, 3, 4)), expected)
+
+
+@needs_cpp_kernel
+@needs_fast_kernel
+def test_fast_kernel_gives_the_visibilities_of_the_exact_interferometer(observation):
+    arguments, terms = observation
+    np.testing.assert_allclose(
+        calculate_visibilities(**arguments, kernels="vis=fast"),
+        terms.sum(axis=-1),
+        rtol=0,
+        atol=ROUNDING_OF_DIRECTIONS,
+    )
 
 
 @needs_cpp_kernel

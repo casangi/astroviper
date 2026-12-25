@@ -25,16 +25,17 @@ kernel         entries                           implementations
                ``degrid_imaging_weights``
 ``dft_image``  ``dft_image``,                    ``ref``, ``fast``, ``gpu``
                ``dft_image_uv_sampling``
+``vis``        ``calculate_visibilities``        ``ref``, ``fast``, ``gpu``
 =============  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
 ``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``,
-``dft_image=fast`` and ``dft_image=gpu`` (which writes the bytes of
-``dft_image=fast``'s engine IR), which agree with it to rounding, and
-``grid=fast`` and ``grid=gpu``, which give, on the calls they take,
-``grid=ref1``'s grids and normalizations bit for bit (the reference gridder
-at one thread; the reference's grids at more than one thread change from run
-to run), and the reference's degridded visibilities. A call they decline
+``dft_image=fast``, ``dft_image=gpu`` (which writes the bytes of
+``dft_image=fast``'s engine IR), ``vis=fast`` and ``vis=gpu``, which agree with
+it to rounding, and ``grid=fast`` and ``grid=gpu``, which give, on the calls they
+take, ``grid=ref1``'s grids and normalizations bit for bit (the reference
+gridder at one thread; the reference's grids at more than one thread change
+from run to run), and the reference's degridded visibilities. A call they decline
 runs the reference as given, on ``processing_function_threads`` threads
 (``_kernels.fast.grid`` lists the rules). ``grid=fast`` reads ``vis_data`` and
 ``weight`` in single or double precision with any strides, as the reference
@@ -68,6 +69,15 @@ tiles it evaluates the w term with the function that the reference's
 Taylor polynomial truncates (small-angle mode ``"P"``), which agrees
 to rounding. A call that the reference would not run as given, or
 that it cannot take, runs the reference.
+The ``vis`` entry (the visibilities of point sources with the beam and the
+pointing of each antenna) is that of
+``processing_functions/visibility_prediction/visibility_kernel_cpp``. ``vis=fast``
+(``_kernels.fast.vis``) takes a ``visibility`` of complex128, where it agrees
+with the reference to 1e-12 of the sum of the absolute fluxes, and one of
+complex64, which the reference refuses, with an error below 1e-6 Jy for a
+source of 1 Jy out to 10 degrees from the phase centre. ``vis=gpu``
+(``_kernels.gpu.vis``) has the same bound for complex64, and hands complex128,
+in which the simulator and the weight matrix calculate, over to ``vis=fast``.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
 ``processing_function_threads=1`` wherever the binding takes the count it is
@@ -85,13 +95,13 @@ a selection::
     token     := <impl>              (allowed only as the first token)
                | <kernel>=<impl>
     <impl>    := ref | fast | gpu | ref1
-    <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image
+    <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image | vis
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
 ``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``,
-``weights=fast`` and ``dft_image=fast``, ``"gpu"`` selects ``dft=gpu``,
-``hogbom=gpu``, ``asp=gpu``, ``fft=gpu``, ``grid=gpu``, ``weights=gpu`` and
-``dft_image=gpu``, and ``"ref1"`` selects ``grid=ref1``); each
+``weights=fast``, ``dft_image=fast`` and ``vis=fast``, ``"gpu"`` selects ``dft=gpu``,
+``hogbom=gpu``, ``asp=gpu``, ``fft=gpu``, ``grid=gpu``, ``weights=gpu``,
+``dft_image=gpu`` and ``vis=gpu``, and ``"ref1"`` selects ``grid=ref1``); each
 ``<kernel>=<impl>`` then sets one kernel; kernels that no token names stay
 ``ref``. The grammar is strict: lowercase, no spaces, no kernel named twice,
 and ``""`` is refused. A bare token covers the kernels registered when it is
@@ -120,15 +130,18 @@ default, any other key is refused, and the dict is never modified:
     ``weights``, the samples of a call (n_time x n_baseline x n_vis_chan;
     default 6,000,000); ``dft_image``, the terms of a call (its kept samples x
     the image's pixels, n_l n_m, polarizations not counted; default
-    20,000,000). ``0`` sends every call the GPU can take to the GPU. An entry
-    for a kernel not selected as ``gpu`` has no effect.
+    20,000,000); ``vis``, the sources x the visibilities of a call (n_time x
+    n_baseline x n_chan, polarizations not counted; default 2,000,000). ``0``
+    sends every call the GPU can take to the GPU. An entry for a kernel not
+    selected as ``gpu`` has no effect.
 ``"gpu_memory_limit"`` (int, str or None, default None)
     The most device memory a ``gpu`` call may use, counting what CuPy's memory
     pool of the process already holds: a byte count ``> 0`` or ``"<p>%"``
     (``0 < p <= 100``) of the device's memory (at least one byte). A call
     whose device memory does not fit in it or in the free device memory,
-    once the cuFFT plans that ``fft=gpu`` keeps are dropped, runs on the CPU,
-    decided before it writes anything: ``fft`` with the reference, counting
+    once what the GPU kernels keep between their calls (such as the cuFFT
+    plans of ``fft=gpu``) is dropped, runs on the CPU, decided before it
+    writes anything: ``fft`` with the reference, counting
     the work area of the call's cuFFT plan; ``hogbom`` with ``hogbom=fast``;
     ``asp`` with ``asp=fast``, its slots first cut to those that fit
     (``"no_slot"`` when none does); ``grid`` on its CPU path (``grid=fast``,
@@ -136,7 +149,7 @@ default, any other key is refused, and the dict is never modified:
     ``dft`` with ``dft=fast`` (the reference for the calls that it declines);
     ``weights`` with ``weights=fast`` (the reference when it is not built);
     ``dft_image`` with ``dft_image=fast``'s engine IR (the reference for the
-    calls that it declines).
+    calls that it declines); ``vis`` with ``vis=fast``.
     CuPy's own pool limit, when set, applies as well; the pool's limit itself
     is never changed, so other CuPy code of the process is not limited by
     this option. None: no limit beyond CuPy's.
@@ -213,6 +226,11 @@ run faster, that do not fit or that find the device busy run with that
 engine IR on the CPU, and the calls that the fast imager declines (those the
 reference must run) with the reference. A call on the GPU may give its last
 rows to a CPU thread meanwhile (engine IR, the same bytes).
+``vis=gpu`` (see ``_kernels.gpu.vis``) needs ``vis=fast`` (its module,
+``_vis_fast_ext``), which runs the calls in complex128, those below its
+``gpu_min_size``, those with a beam model that the GPU does not take and those
+that do not fit. It keeps a table of Bessel functions on the device (0.3 MB),
+which a GPU call that would not fit otherwise drops.
 
 The trace
 ---------

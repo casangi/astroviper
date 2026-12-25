@@ -1,12 +1,14 @@
-"""The forwards of ``kernels`` from one distributed application to another,
-run rather than read (``test_kernels_threading.py`` checks them statically,
-and the test plugin's parameter path sets every driver's default, so it does
-not see them).
+"""The forwards of ``kernels`` from one distributed application to another, and
+from the simulator to its kernel, run rather than read
+(``test_kernels_threading.py`` checks them statically, and the test plugin's
+parameter path sets every driver's default, so it does not see them).
 
 * ``image_cube_single_field_delphi`` hands its value to its PSF pass and to
   both refits, writes it into its parameters file (and its provenance), and
   ``image_cube_single_field(parameters_file=...)`` replays it from the file.
 * The report of ``simulate_processing_set`` hands it to its PSF driver call.
+* ``simulate_processing_set`` hands it to the kernel ``vis``, through its node task
+  and the processing functions.
 
 The PSF driver is the stand-in of the delphi tests (``psf_calls``), on their
 small simulated processing set (``ps_store``).
@@ -31,6 +33,9 @@ from tests.unit.distributed_applications.imaging.test_image_cube_single_field_de
     delphi_module,
     ps_store,
     psf_calls,
+)
+from tests.unit.distributed_applications.simulation.test_simulate_processing_set import (
+    run as simulate,
 )
 
 #: A value with every key, as a user may give it (``"ref"``: nothing to build).
@@ -129,3 +134,20 @@ def test_the_simulate_report_forwards_kernels_to_its_psf_driver(monkeypatch, tmp
             )
         (call,) = calls
         assert call["kernels"] is KERNELS
+
+
+def test_the_simulator_forwards_kernels_to_the_visibility_kernel(tmp_path):
+    """Each of the two node tasks calls the kernel once with the driver's value,
+    which writes a line of the trace."""
+    trace = tmp_path / "trace"
+    simulate(
+        tmp_path,
+        n_time_chunks=1,
+        n_frequency_chunks=2,
+        kernels=KERNELS | {"trace": str(trace)},
+    )
+    lines = [line for path in trace.iterdir() for line in path.open()]
+    calls = [json.loads(line) for line in lines]
+    assert [(call["kernel"], call["entry"], call["impl"]) for call in calls] == [
+        ("vis", "calculate_visibilities", "ref")
+    ] * 2

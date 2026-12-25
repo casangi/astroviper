@@ -21,6 +21,8 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
                         exact DFT imaging on the device, the fast imager's
                         engine IR bytes; needs that imager, whose engine IR
                         runs the calls it routes)
+    gpu/vis.py          vis=gpu: calculate_visibilities (cuda/vis.cu, in single
+                        precision; needs vis=fast, which runs the calls it routes)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
     gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact

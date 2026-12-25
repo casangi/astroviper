@@ -5,9 +5,10 @@ The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
 ``ifft_norm_img_xds``, ``fft_norm_img_xds``, ``feather_core``, the gridder's
 ``add_visibility_grid_single_field``, ``add_uv_sampling_grid_single_field``
 and ``get_visibility_grid_single_field``, the imaging-weight wrappers
-``grid_imaging_weights`` and ``degrid_imaging_weights``, and the DFT imager's
+``grid_imaging_weights`` and ``degrid_imaging_weights``, the DFT imager's
 ``add_visibility_grid_single_field`` and
-``add_uv_sampling_grid_continuum_single_field``; the ``[dft]`` sites with
+``add_uv_sampling_grid_continuum_single_field``, and the simulator's
+``calculate_visibilities``; the ``[dft]`` sites with
 ``gridder="direct_fourier_transform"``)
 are called in one fresh interpreter on tiny inputs, first with their
 defaults, and ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
@@ -39,6 +40,7 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.imaging import feather
 from astroviper.processing_functions.imaging.model_update import deconvolve
 from astroviper.processing_functions.imaging.normalization import normalize_image as fft
@@ -71,6 +73,9 @@ from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_fun
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
+)
+from astroviper.processing_functions.simulation.calculate_visibilities import (
+    calculate_visibilities,
 )
 from astroviper.utils.data_group_tools import modify_data_groups_xds
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
@@ -432,6 +437,27 @@ def weights_inputs(degrid):
     return make
 
 
+def vis_inputs():
+    """One source at two times on the three baselines of three Airy disks."""
+    frequency = np.array([1.0e9, 1.1e9])
+    airy = {"func": "airy", "dish_diameter": 12.0, "max_rad_1GHz": 0.1}
+    return {
+        "uvw": np.random.default_rng(6).normal(0, 100, (2, 3, 3)),
+        "antenna1": np.array([0, 0, 1]),
+        "antenna2": np.array([1, 2, 2]),
+        "frequency": frequency,
+        "polarization": ["XX", "YY"],
+        "point_source_flux": np.array([[[[1.0, 0.1, 0.1, 0.9]]]]),
+        "point_source_ra_dec": np.array([[[1.001, 0.501]]]),
+        "phase_center_ra_dec": np.array([[1.0, 0.5]]),
+        "pointing_ra_dec": None,
+        "beam_model_map": np.zeros(3, int),
+        "packed_beam_models": pack_beam_models([airy], frequency),
+        "zenith_direction": np.broadcast_to([0.6, 0.0, 0.8], (2, 3, 3)),
+        "mueller_selection": np.arange(16),
+    }
+
+
 def array_peak(name):
     def effect(inputs, result):
         return float(np.abs(inputs[name] if result is None else result).max())
@@ -502,6 +528,7 @@ SITES = {
         dft_image_inputs(True),
         peak("POINT_SPREAD_FUNCTION", "img_xds"),
     ),
+    "calculate_visibilities": (calculate_visibilities, vis_inputs, array_peak(None)),
 }
 
 
@@ -592,6 +619,7 @@ SITES = (
     "degrid_imaging_weights",
     "add_visibility_grid_single_field[dft]",
     "add_uv_sampling_grid_continuum_single_field[dft]",
+    "calculate_visibilities",
 )
 
 
@@ -622,6 +650,7 @@ TRACES = {
     "add_uv_sampling_grid_continuum_single_field[dft]": _trace(
         "dft_image", "dft_image_uv_sampling", 2
     ),
+    "calculate_visibilities": _trace("vis", "calculate_visibilities"),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"

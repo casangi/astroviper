@@ -42,6 +42,9 @@ left out, as it is in imaging.
 The multithreaded C++ kernel
 (:mod:`~astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp`)
 and the vectorised NumPy implementation here, the reference of the tests, evaluate it.
+``kernels`` can select a faster kernel: ``vis=fast`` for the CPU
+(:mod:`astroviper._kernels.fast.vis`) or ``vis=gpu``
+(:mod:`astroviper._kernels.gpu.vis`).
 """
 
 from __future__ import annotations
@@ -75,6 +78,8 @@ def add_point_source_visibilities(
     antenna_response: dict,
     processing_function_threads: int = 1,
     implementation: str = "cpp",
+    *,
+    kernels: str | dict | None = None,
 ) -> None:
     """Add the visibilities of point sources, by the equation of the module docstring.
 
@@ -84,7 +89,9 @@ def add_point_source_visibilities(
     ----------
     visibility : np.ndarray, [n_time, n_baseline, n_frequency, n_correlation], Jy
         Changed in place: the visibilities of the sources are added. ``complex64``
-        or ``complex128``; the sum over the sources has double precision.
+        or ``complex128``. The sum over the sources has double precision, except for
+        ``complex64`` with ``vis=fast`` or ``vis=gpu``: there a source of 1 Jy has an
+        error below 1e-6 Jy out to 10 degrees from the phase centre.
     uvw : np.ndarray, [n_time, n_baseline, 3], m
         About the phase centre of each time.
     antenna1, antenna2 : np.ndarray, [n_baseline] int
@@ -99,13 +106,20 @@ def add_point_source_visibilities(
     processing_function_threads : int
         Threads of the C++ kernel. The NumPy implementation has one.
     implementation : {"cpp", "numpy"}
+        ``kernels`` applies to ``"cpp"`` only.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Raises
     ------
     ValueError
         For another implementation, a wrong dtype or shape, an antenna that
-        ``antenna_response`` does not have, or a beam model that was packed for other
-        channels. ``visibility`` is then unchanged.
+        ``antenna_response`` does not have, a beam model that was packed for other
+        channels, or a kernel that does not exist. ``visibility`` is then unchanged.
+    TypeError, ImportError
+        For ``kernels`` of a wrong type, or if the selected kernel is not built.
+        ``visibility`` is then unchanged.
     """
     if implementation not in ("numpy", "cpp"):
         raise ValueError(
@@ -161,6 +175,11 @@ def add_point_source_visibilities(
                 f"{np.array2string(packed_for, threshold=6)} Hz, but frequency is "
                 f"{np.array2string(frequency, threshold=6)} Hz."
             )
+    kernel = "ref"
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        kernel = parse_kernels(kernels).selection["vis"]
     if sizes["n_source"] == 0:
         return
     of_antennas = dict(antenna_response)
@@ -175,9 +194,12 @@ def add_point_source_visibilities(
         "point_source_ra_dec": ra_dec,
         **of_antennas,
     }
-    # The kernel adds to contiguous complex128 only; otherwise its sum is made apart.
-    in_place = visibility.dtype == np.complex128 and visibility.flags.c_contiguous
-    total = visibility if in_place else np.zeros(visibility.shape, np.complex128)
+    # NumPy and the reference kernel have double precision only, and no kernel adds to
+    # an array that is not contiguous: then the sum is made apart.
+    double_only = implementation == "numpy" or kernel == "ref"
+    dtype = np.complex128 if double_only else visibility.dtype
+    in_place = visibility.dtype == dtype and visibility.flags.c_contiguous
+    total = visibility if in_place else np.zeros(visibility.shape, dtype)
     if implementation == "numpy":
         calculate_visibilities_numpy(total, **arguments)
     else:
@@ -186,7 +208,10 @@ def add_point_source_visibilities(
         )
 
         calculate_visibilities_cpp(
-            total, **arguments, processing_function_threads=processing_function_threads
+            total,
+            **arguments,
+            processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
     if not in_place:
         visibility += total

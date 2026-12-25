@@ -9,8 +9,8 @@ module of every selected implementation, runs the module's own
 ``grid=gpu`` and ``weights=gpu``: CuPy, NVRTC and the CUDA headers;
 ``fft=gpu``: those and cuFFT; ``asp=gpu``: those and its host module
 ``_aspclean_dev_ext``; ``dft_image=gpu``: those and the fast imager,
-``_dft_image_fast_ext``, built in this build's small-angle mode; no device is
-touched) and, when the value sets a
+``_dft_image_fast_ext``, built in this build's small-angle mode; ``vis=gpu``:
+those and ``vis=fast``; no device is touched) and, when the value sets a
 trace, checks that its directory can be written, so that a
 typo, a missing module or an unwritable trace fails before a long run starts
 (a driver may import the kernels only late, in its workers). Prints the
@@ -40,6 +40,7 @@ FAST_MODULES = {
     "dft_image": "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
     "grid": "astroviper._kernels.fast.grid._grid_fast_ext",
     "hogbom": "astroviper._kernels.fast.hogbom._hogbom_fast_ext",
+    "vis": "astroviper._kernels.fast.vis._vis_fast_ext",
     "weights": "astroviper._kernels.fast.weights._weights_fast_ext",
 }
 DEV_MODULE = "astroviper._kernels.fast.aspclean._aspclean_dev_ext"

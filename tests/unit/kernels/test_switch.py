@@ -43,6 +43,7 @@ ALL_REFERENCE = {
     "grid": "ref",
     "weights": "ref",
     "dft_image": "ref",
+    "vis": "ref",
 }
 
 
@@ -111,6 +112,7 @@ def test_registry_holds_the_reference_pairs():
         "grid": {"ref", "fast", "gpu", "ref1"},
         "weights": {"ref", "fast", "gpu"},
         "dft_image": {"ref", "fast", "gpu"},
+        "vis": {"ref", "fast", "gpu"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -417,7 +419,7 @@ def test_check_command(run_python):
     last = out.strip().splitlines()[-1]
     assert last == (
         f"kernels={ALL_REF!r}: asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
-        "hogbom=ref, weights=ref"
+        "hogbom=ref, vis=ref, weights=ref"
     )
     done = run_python("-m", "astroviper._kernels", "--check", "asp=ref1", check=False)
     assert done.returncode == 1
@@ -520,7 +522,7 @@ INVALID_VALUES = [
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, dft_image, fft, grid, hogbom, weights",
+        "kernels: asp, dft, dft_image, fft, grid, hogbom, vis, weights",
     ),
     *[
         (
@@ -605,7 +607,7 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights",
+            "kernels with one: asp, dft, dft_image, fft, grid, hogbom, vis, weights",
         )
         for kernel in ("hogbum",)
     ],
@@ -683,51 +685,56 @@ def test_none_is_not_parsed():
 
 
 #: The registered kernels, in the order of the expected selections below.
-KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image")
+KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image", "vis")
 
 
 @pytest.mark.parametrize(
     "value, selection",
     [
-        ("ref", "ref ref ref ref ref ref ref"),
-        ("fast", "fast fast fast ref fast fast fast"),
-        ("gpu", "gpu gpu gpu gpu gpu gpu gpu"),
-        ("gpu,fft=ref", "gpu gpu gpu ref gpu gpu gpu"),
-        ("asp=gpu", "ref ref gpu ref ref ref ref"),
-        ("fast,asp=gpu", "fast fast gpu ref fast fast fast"),
-        ("gpu,asp=fast", "gpu gpu fast gpu gpu gpu gpu"),
-        ("dft=gpu", "gpu ref ref ref ref ref ref"),
-        ("gpu,dft=fast", "fast gpu gpu gpu gpu gpu gpu"),
-        ("fast,dft=gpu", "gpu fast fast ref fast fast fast"),
-        ("fast,hogbom=gpu", "fast gpu fast ref fast fast fast"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast fast"),
-        ("dft=fast", "fast ref ref ref ref ref ref"),
-        ("ref,hogbom=fast", "ref fast ref ref ref ref ref"),
-        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref ref"),
-        ({}, "ref ref ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast fast"),
-        ("grid=ref1", "ref ref ref ref ref1 ref ref"),
-        ("ref1", "ref ref ref ref ref1 ref ref"),
-        ("ref1,grid=ref", "ref ref ref ref ref ref ref"),
-        ("fast,grid=ref1", "fast fast fast ref ref1 fast fast"),
-        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 gpu gpu"),
-        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref fast fast"),
-        ("weights=ref", "ref ref ref ref ref ref ref"),
-        ("grid=fast", "ref ref ref ref fast ref ref"),
-        ("fast,grid=ref", "fast fast fast ref ref fast fast"),
-        ("weights=fast", "ref ref ref ref ref fast ref"),
-        ("fast,weights=ref", "fast fast fast ref fast ref fast"),
-        ("grid=gpu", "ref ref ref ref gpu ref ref"),
-        ("gpu,grid=ref", "gpu gpu gpu gpu ref gpu gpu"),
-        ("weights=gpu", "ref ref ref ref ref gpu ref"),
-        ("gpu,weights=fast", "gpu gpu gpu gpu gpu fast gpu"),
-        ("dft_image=fast", "ref ref ref ref ref ref fast"),
-        ("fast,dft_image=ref", "fast fast fast ref fast fast ref"),
-        ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast"),
-        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu gpu fast"),
-        ("dft_image=gpu", "ref ref ref ref ref ref gpu"),
-        ("gpu,dft_image=ref", "gpu gpu gpu gpu gpu gpu ref"),
-        ("fast,dft_image=gpu", "fast fast fast ref fast fast gpu"),
+        ("ref", "ref ref ref ref ref ref ref ref"),
+        ("fast", "fast fast fast ref fast fast fast fast"),
+        ("gpu", "gpu gpu gpu gpu gpu gpu gpu gpu"),
+        ("gpu,fft=ref", "gpu gpu gpu ref gpu gpu gpu gpu"),
+        ("asp=gpu", "ref ref gpu ref ref ref ref ref"),
+        ("fast,asp=gpu", "fast fast gpu ref fast fast fast fast"),
+        ("gpu,asp=fast", "gpu gpu fast gpu gpu gpu gpu gpu"),
+        ("dft=gpu", "gpu ref ref ref ref ref ref ref"),
+        ("gpu,dft=fast", "fast gpu gpu gpu gpu gpu gpu gpu"),
+        ("fast,dft=gpu", "gpu fast fast ref fast fast fast fast"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast fast fast fast"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast fast fast"),
+        ("dft=fast", "fast ref ref ref ref ref ref ref"),
+        ("ref,hogbom=fast", "ref fast ref ref ref ref ref ref"),
+        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref ref ref"),
+        ({}, "ref ref ref ref ref ref ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast fast fast"),
+        ("grid=ref1", "ref ref ref ref ref1 ref ref ref"),
+        ("ref1", "ref ref ref ref ref1 ref ref ref"),
+        ("ref1,grid=ref", "ref ref ref ref ref ref ref ref"),
+        ("fast,grid=ref1", "fast fast fast ref ref1 fast fast fast"),
+        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 gpu gpu gpu"),
+        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref fast fast fast"),
+        ("weights=ref", "ref ref ref ref ref ref ref ref"),
+        ("grid=fast", "ref ref ref ref fast ref ref ref"),
+        ("fast,grid=ref", "fast fast fast ref ref fast fast fast"),
+        ("weights=fast", "ref ref ref ref ref fast ref ref"),
+        ("fast,weights=ref", "fast fast fast ref fast ref fast fast"),
+        ("grid=gpu", "ref ref ref ref gpu ref ref ref"),
+        ("gpu,grid=ref", "gpu gpu gpu gpu ref gpu gpu gpu"),
+        ("weights=gpu", "ref ref ref ref ref gpu ref ref"),
+        ("gpu,weights=fast", "gpu gpu gpu gpu gpu fast gpu gpu"),
+        ("dft_image=fast", "ref ref ref ref ref ref fast ref"),
+        ("fast,dft_image=ref", "fast fast fast ref fast fast ref fast"),
+        ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast ref"),
+        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu gpu fast gpu"),
+        ("dft_image=gpu", "ref ref ref ref ref ref gpu ref"),
+        ("gpu,dft_image=ref", "gpu gpu gpu gpu gpu gpu ref gpu"),
+        ("fast,dft_image=gpu", "fast fast fast ref fast fast gpu fast"),
+        ("vis=fast", "ref ref ref ref ref ref ref fast"),
+        ("fast,vis=ref", "fast fast fast ref fast fast fast ref"),
+        ("vis=gpu", "ref ref ref ref ref ref ref gpu"),
+        ("gpu,vis=fast", "gpu gpu gpu gpu gpu gpu gpu fast"),
+        ("fast,vis=gpu", "fast fast fast ref fast fast fast gpu"),
     ],
     ids=str,
 )
@@ -910,6 +917,7 @@ def test_the_real_gpu_modules_take_their_options(fresh):
         ("dft", ("dft_predict",)),
         ("weights", ("grid_imaging_weights",)),
         ("dft_image", ("dft_image", "dft_image_uv_sampling")),
+        ("vis", ("calculate_visibilities",)),
     ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:
@@ -1159,14 +1167,14 @@ def test_check_command_of_a_value(fresh, tmp_path, capsys):
     assert check_main(["--check", "ref"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
         "kernels='ref': asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
-        "hogbom=ref, weights=ref"
+        "hogbom=ref, vis=ref, weights=ref"
     )
     trace = tmp_path / "trace"
     value = json.dumps({"selection": "ref", "trace": str(trace)})
     assert check_main(["--check", value]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
         f"kernels={value!r}: asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
-        "hogbom=ref, weights=ref"
+        "hogbom=ref, vis=ref, weights=ref"
     )
     assert trace.is_dir()
     for value, reason in [

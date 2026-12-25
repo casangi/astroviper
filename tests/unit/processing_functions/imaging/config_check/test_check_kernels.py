@@ -86,7 +86,7 @@ INVALID = [
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, dft_image, fft, grid, hogbom, weights",
+        "kernels: asp, dft, dft_image, fft, grid, hogbom, vis, weights",
     ),
     (
         "pol=fast",
@@ -142,7 +142,7 @@ INVALID = [
         {"gpu_min_size": {"hogbum": 0}},
         ValueError,
         "kernels['gpu_min_size']: kernel 'hogbum' has no gpu implementation; "
-        "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights",
+        "kernels with one: asp, dft, dft_image, fft, grid, hogbom, vis, weights",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},

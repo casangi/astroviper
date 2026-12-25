@@ -70,10 +70,11 @@ pre-commit install          # installs ruff + nbstripout git hooks
 ## Fast CPU and GPU kernels
 
 The imaging, point spread function, feather and simulation drivers take an
-optional `kernels` parameter. It selects other implementations of seven
+optional `kernels` parameter. It selects other implementations of eight
 compute kernels: the DFT prediction (`dft`), the Hogbom and Asp model updates
 (`hogbom`, `asp`), the uv <-> lm FFTs (`fft`), the gridder (`grid`), the
-imaging-weight gridder (`weights`) and the DFT imaging (`dft_image`). The
+imaging-weight gridder (`weights`), the DFT imaging (`dft_image`) and the
+visibilities of point sources with the beam of each antenna (`vis`). The
 default, `None`, runs the reference kernels, as without the parameter.
 
 | kernel      | implementations              |
@@ -85,6 +86,7 @@ default, `None`, runs the reference kernels, as without the parameter.
 | `grid`      | `ref`, `fast`, `gpu`, `ref1` |
 | `weights`   | `ref`, `fast`, `gpu`         |
 | `dft_image` | `ref`, `fast`, `gpu`         |
+| `vis`       | `ref`, `fast`, `gpu`         |
 
 ```python
 image_cube_single_field(..., kernels="fast")  # every fast CPU kernel
@@ -100,17 +102,19 @@ image_cube_single_field(
 
 - The `fast` kernels are built with the package (Linux x86_64 and aarch64, macOS arm64). The `gpu` kernels need
   CuPy, which the `gpu` extra installs on Linux x86_64 and aarch64: `pip install "astroviper[gpu]"`.
-  `asp=gpu` also needs its host module, `_aspclean_dev_ext`, and
-  `dft_image=gpu` the fast imager, `dft_image=fast`; both are built with the
-  fast kernels on Linux. `python -m astroviper._kernels --report` shows what an installation holds.
+  `asp=gpu` also needs its host module, `_aspclean_dev_ext`,
+  `dft_image=gpu` the fast imager, `dft_image=fast`, and `vis=gpu` needs
+  `vis=fast`; all three are built with the fast kernels on Linux.
+  `python -m astroviper._kernels --report` shows what an installation holds.
 - Results: bit for bit the reference's, except `dft=fast`, `dft=gpu` (which
   writes `dft=fast`'s bytes, or the reference's when `dft=fast` is not
   built), `fft=gpu`, `dft_image=fast` (its engine XA, on
   image grids that fold into mirror classes, and its engine IR on a call with
   a kept sample with w != 0, whose small-angle tiles it evaluates in
   small-angle mode "P", with the function that the reference's Taylor
-  polynomial truncates) and `dft_image=gpu` (which writes the bytes of
-  `dft_image=fast`'s engine IR), which agree with it to rounding.
+  polynomial truncates), `dft_image=gpu` (which writes the bytes of
+  `dft_image=fast`'s engine IR), `vis=fast` and `vis=gpu`, which agree with it
+  to rounding.
   `grid=fast` and `grid=gpu` give the grids of `grid=ref1`, the reference
   gridder at one thread, bit for bit on the calls they take (the reference's
   grids at more than one thread change from run to run). A call they decline
@@ -120,7 +124,9 @@ image_cube_single_field(
   (natural weighting of data converted from an MSv2) and cube imaging's
   strided per-channel `vis_data`.
 - A `gpu` call below its `gpu_min_size`, or that does not fit in its
-  `gpu_memory_limit` or in the free device memory, runs on the CPU.
+  `gpu_memory_limit` or in the free device memory, runs on the CPU. So do all
+  calls of the simulator with `vis=gpu`: they are in double precision, which
+  `vis=gpu` hands over to `vis=fast`.
 - Every option that a driver takes is a field of its `kernels` parameter
   (the selection, `gpu_min_size`, `gpu_memory_limit` and `trace`), not an
   environment variable. The fast kernels' instruction-set option, `isa`, is

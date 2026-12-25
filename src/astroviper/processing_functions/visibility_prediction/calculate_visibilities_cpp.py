@@ -45,6 +45,8 @@ def calculate_visibilities_cpp(
     circular_receptors,
     mueller_selection,
     processing_function_threads: int = 1,
+    *,
+    kernels: str | dict | None = None,
 ) -> None:
     """Add the visibilities of point sources with the C++ kernel.
 
@@ -52,11 +54,25 @@ def calculate_visibilities_cpp(
     (:func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.calculate_visibilities_numpy`)
     and the same result to rounding: the kernel evaluates the phase as the direct
     Fourier transform does (``cos_sin_of_turns``), the NumPy implementation with
-    ``np.exp``. A ``processing_function_threads`` below 1 runs one thread.
+    ``np.exp``. With ``vis=fast`` or ``vis=gpu``, ``visibility`` can also be
+    ``complex64``. In addition:
+
+    Parameters
+    ----------
+    processing_function_threads : int
+        Threads of the kernel. A count below 1 runs one thread.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     from astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp import (
         calculate_visibilities as _kernel,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        _kernel = resolve(kernels, "vis", "calculate_visibilities")
 
     def floats(values):
         return np.ascontiguousarray(values, dtype=np.float64)

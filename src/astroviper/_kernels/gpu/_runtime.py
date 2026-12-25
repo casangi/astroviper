@@ -29,8 +29,8 @@ AstroVIPER, matter here:
     (zarr imports it): :func:`check_environment` (and :func:`check_cufft`),
     and so ``--check``, fails without it and names the directory.
 
-Device memory that a GPU kernel keeps between its calls (``fft=gpu``'s cuFFT
-plans) is registered with :func:`register_cache`, so that a call of another
+Device memory that a GPU kernel keeps between its calls (such as ``fft=gpu``'s
+cuFFT plans) is registered with :func:`register_cache`, so that a call of another
 kernel that would not fit frees it first (:meth:`Device.reclaim`).
 
 The device lock. One GPU kernel call at a time runs per process: it holds
@@ -43,8 +43,8 @@ under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes, and
 not wait for a lock that another call holds: it takes it with :func:`claim`
 and, when that yields ``False``, runs the call on its CPU path and reports
 ``report_path(kernel, "routed", reason=DEVICE_BUSY)``, so that the threads of
-one Dask worker do not stall each other for a whole call. ``hogbom`` and
-``fft`` keep waiting (``with device.lock``): their CPU paths do not give the
+one Dask worker do not stall each other for a whole call. ``hogbom``, ``fft``
+and ``vis`` keep waiting (``with device.lock``): their CPU paths do not give the
 GPU's bits.
 
 Kernel sources. :meth:`Device.module` compiles ``cuda/<name>.cu``, after the

@@ -107,6 +107,8 @@ def calculate_visibilities(
     gaussian_ring_source_ra_dec: np.ndarray | None = None,
     gaussian_ring_source_shape: np.ndarray | None = None,
     sky_components: list | None = None,
+    *,
+    kernels: str | dict | None = None,
 ) -> np.ndarray:
     """Simulate the visibilities of point sources and analytic extended components for one in-memory chunk.
 
@@ -146,6 +148,7 @@ def calculate_visibilities(
     processing_function_threads : int
         Threads used by the C++ kernel (ignored by the NumPy implementation).
     implementation : {"numpy", "cpp"}
+        The kernel for the point sources. ``kernels`` applies to ``"cpp"`` only.
     gaussian_source_flux : np.ndarray, [n_gaussian, n_time | 1, n_frequency | 1, 4], Jy, optional
         Integrated flux of each Gaussian source in the four instrumental
         correlations.  ``None`` (default) simulates no Gaussian sources.
@@ -186,6 +189,9 @@ def calculate_visibilities(
         :func:`~astroviper.processing_functions.simulation.sky_components.normalize_sky_components`).
         The ``<kind>_source_*`` arrays above are the bulk form of the same
         components and may be combined with this list.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -250,6 +256,7 @@ def calculate_visibilities(
             antenna_response,
             processing_function_threads=processing_function_threads,
             implementation=implementation,
+            kernels=kernels,
         )
         return visibility
 

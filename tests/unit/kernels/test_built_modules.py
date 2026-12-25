@@ -3,7 +3,7 @@
 CMake writes ``astroviper/_kernels/_build_info.py``: each fast kernel module built,
 or skipped with its reason. These tests hold the manifest to what is installed,
 and, with ``--kernels-expect-fast`` (the CI jobs of every supported platform),
-require every module the platform should have: the six fast modules on Linux
+require every module the platform should have: the seven fast modules on Linux
 x86-64 and aarch64 and on macOS arm64, and asp=gpu's host module on Linux.
 """
 

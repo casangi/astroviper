@@ -256,7 +256,7 @@ def check_kernels(kernels):
         A malformed value (the message names ``kernels``).
     ImportError
         A selected implementation is not built (or, for ``asp=gpu``, its host
-        module ``_aspclean_dev_ext``).
+        module ``_aspclean_dev_ext``, and for ``vis=gpu``, ``vis=fast``).
     RuntimeError
         A selected ``gpu`` implementation cannot find CuPy, NVRTC, the CUDA headers
         or cuFFT, or, for ``dft_image=gpu``, the fast imager built in this

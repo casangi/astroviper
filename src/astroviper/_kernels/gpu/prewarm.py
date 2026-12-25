@@ -16,17 +16,19 @@ production signature, on a small grid (``grid._prewarm_calls``), the DFT's
 ``dft_predict`` at each cos/sin variant that its "auto" rule can choose on the
 device, for a real and a complex model of 64 x 64 pixels with w != 0
 (``dft.prewarm_call``), each imaging-weight entry for each density-grid dtype
-and cell rule (``weights._prewarm_calls``), and the DFT imager's two entries
+and cell rule (``weights._prewarm_calls``), the DFT imager's two entries
 for each image dtype, on 64 x 64 pixels with w != 0, then the kernels that
-its "auto" rule chooses for 160 x 160 pixels (``dft_image.prewarm_call``),
-then prints the timings as one JSON line. Without ``--kernels`` every
-available GPU implementation is prewarmed, with no memory limit but CuPy's.
+its "auto" rule chooses for 160 x 160 pixels (``dft_image.prewarm_call``), and
+the visibilities of 300 sources with all Mueller elements and with those of the
+diagonal (``vis._prewarm``), then prints the timings as one JSON line. Without
+``--kernels`` every available GPU implementation is prewarmed, with no memory
+limit but CuPy's.
 Exits with status 1 and the reason on standard error when the GPU cannot run
 them (an invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, asp=gpu's
-host module, weights=fast or dft_image=gpu's fast imager, ``dft_image=fast``,
-not built, a compile error, a failed self-test, a
-plane or a gridder call that does not fit in the device memory that is free
-and allowed).
+host module, weights=fast, vis=fast or dft_image=gpu's fast imager,
+``dft_image=fast``, not built, a compile error, a failed self-test, a
+plane, a gridder or a visibility call that does not fit in the device memory
+that is free and allowed).
 :func:`prewarm` does the same in the calling process, which then pays none of it at its first
 call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``
 with ``--preload-argv --kernels KERNELS``, or Dask's configuration keys
@@ -57,6 +59,7 @@ from astroviper._kernels.gpu import (
     fft,
     grid,
     hogbom,
+    vis,
     weights,
 )
 
@@ -66,7 +69,7 @@ from astroviper._kernels.gpu import (
 #: none: grid=gpu runs without grid=fast; asp's needs ``_aspclean_dev_ext``;
 #: dft's says whether CuPy is installed; weights=gpu's GPU path needs
 #: ``_weights_fast_ext``; dft_image's says whether CuPy is installed and the
-#: fast imager, ``_dft_image_fast_ext``, is built).
+#: fast imager, ``_dft_image_fast_ext``, is built; vis=gpu needs ``_vis_fast_ext``).
 MODULES = {
     "hogbom": hogbom,
     "fft": fft,
@@ -75,6 +78,7 @@ MODULES = {
     "dft": dft,
     "weights": weights,
     "dft_image": dft_image,
+    "vis": vis,
 }
 
 
@@ -201,6 +205,8 @@ def prewarm(kernels=None):
         )  # RuntimeError unless the GPU runs each call (at a floor of 0)
     if "dft_image" in kernels:
         dft_image.prewarm_call(limit=limit)  # RuntimeError unless on the GPU
+    if "vis" in kernels:
+        vis._prewarm(limit)  # RuntimeError unless the GPU runs each call
     t2 = time.perf_counter()
     return {
         "kernels": kernels,

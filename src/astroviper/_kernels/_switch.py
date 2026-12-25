@@ -28,7 +28,7 @@ from typing import NamedTuple
 #: Every implementation name the grammar knows.
 IMPLEMENTATIONS = ("ref", "fast", "gpu", "ref1")
 #: Kernel names that are planned but not switched yet; selecting one is an error.
-RESERVED = ("pol", "mtmfs", "vis", "ring", "psf_fit", "pb")
+RESERVED = ("pol", "mtmfs", "ring", "psf_fit", "pb")
 
 _IMAGING = "astroviper.processing_functions.imaging"
 
@@ -42,6 +42,7 @@ _ENTRIES = {
     "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
     "weights": ("grid_imaging_weights", "degrid_imaging_weights"),
     "dft_image": ("dft_image", "dft_image_uv_sampling"),
+    "vis": ("calculate_visibilities",),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: defines them, which is then their shim (the others' shims are the packages
@@ -92,6 +93,12 @@ _REGISTRY = {
         "fast": "astroviper._kernels.fast.dft_image",
         "gpu": "astroviper._kernels.gpu.dft_image",
     },
+    "vis": {
+        "ref": "astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp"
+        "._visibility_kernel_ext",
+        "fast": "astroviper._kernels.fast.vis",
+        "gpu": "astroviper._kernels.gpu.vis",
+    },
 }
 
 #: The unit of ``kernels["gpu_min_size"][kernel]`` for each kernel with a
@@ -104,6 +111,7 @@ GPU_MIN_SIZE_UNITS = {
     "dft": "terms (samples x image pixels)",
     "weights": "samples",
     "dft_image": "terms (kept samples x image pixels)",
+    "vis": "sources x visibilities (polarizations not counted)",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")
@@ -454,11 +462,11 @@ def check(kernels):
     Imports every selected implementation (with its options), runs its
     module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC
     and the CUDA headers, and also cuFFT for ``fft``, the host module
-    ``_aspclean_dev_ext`` for ``asp`` and the fast imager
+    ``_aspclean_dev_ext`` for ``asp``, the fast imager
     ``_dft_image_fast_ext``, in this build's small-angle mode, for
-    ``dft_image``; no device is touched) and checks that
-    a trace file can be created in ``trace``, making the directory when it is
-    missing (as the first trace line would). ``config_check`` and
+    ``dft_image`` and ``vis=fast`` for ``vis``; no device is touched) and
+    checks that a trace file can be created in ``trace``, making the directory
+    when it is missing (as the first trace line would). ``config_check`` and
     ``python -m astroviper._kernels --check KERNELS`` call it.
 
     Returns
@@ -473,7 +481,7 @@ def check(kernels):
         that a module checks.
     ImportError
         A selected implementation is not built (or, for ``asp=gpu``, its host
-        module ``_aspclean_dev_ext``).
+        module ``_aspclean_dev_ext``, and for ``vis=gpu``, ``vis=fast``).
     RuntimeError
         A selected implementation cannot run here (for ``gpu``: CuPy, NVRTC,
         the CUDA headers or cuFFT is missing, or, for ``dft_image=gpu``, the

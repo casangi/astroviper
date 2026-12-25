@@ -1243,7 +1243,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
         "the DFT imaging (``dft_image``), the Hogbom and Asp model updates\n"
         "(``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder\n"
-        "(``grid``) and the imaging-weight gridder (``weights``). It does not\n"
+        "(``grid``), the imaging-weight gridder (``weights``) and the visibilities\n"
+        "of point sources with the beam of each antenna (``vis``). It does not\n"
         "choose the gridding convolution kernel (the table that ``grid``\n"
         "convolves with). ``None`` (default) calls the reference kernels, as\n"
         "without this parameter. A string selects implementations: an optional\n"
@@ -1251,11 +1252,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named\n'
         'stay ``"ref"``. ``fast`` and ``gpu`` give the reference\'s results\n'
         "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,\n"
-        "``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and\n"
-        "``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the\n"
-        "calls they take; a call they decline (a float32 ``weight`` or a strided\n"
-        "``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs\n"
-        "the reference as given, on ``processing_function_threads`` threads.\n"
+        "``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,\n"
+        "which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give\n"
+        "``grid=ref1``'s bits on the calls they take; a call they decline (a\n"
+        "float32 ``weight`` or a strided ``vis_data``, for example: see\n"
+        ":mod:`astroviper._kernels.fast.grid`) runs the reference as given, on\n"
+        "``processing_function_threads`` threads. ``vis=gpu`` calculates in single\n"
+        "precision only: where double precision is needed, as in the simulator, it\n"
+        "runs ``vis=fast``.\n"
         "``grid=ref1`` is the reference gridder at one thread, whose grids do\n"
         'not change from run to run. A dict holds the string under ``"selection"``\n'
         'with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each\n'

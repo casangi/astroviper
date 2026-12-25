@@ -102,6 +102,7 @@ _GRID_DEGRID = {"grid": ("anti_alias_degrid",)}
 _WEIGHTS = {"weights": ("grid_imaging_weights", "degrid_imaging_weights")}
 _DFT_IMAGE = {"dft_image": ("dft_image", "dft_image_uv_sampling")}
 _DFT_IMAGE_UV = {"dft_image": ("dft_image_uv_sampling",)}
+_VIS = {"vis": ("calculate_visibilities",)}
 
 #: ``{test file: {kernel: entries}}``: the files whose calls (in process or in
 #: Dask workers) execute these hooked entries, measured on the sharded
@@ -110,7 +111,8 @@ _DFT_IMAGE_UV = {"dft_image": ("dft_image_uv_sampling",)}
 #: the uv <-> lm transforms and feather, measured under ``fft=gpu``; for ``grid`` and
 #: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
 #: 3c2b3ec0; for ``dft_image``, the sharded run with ``dft_image=fast`` and a run
-#: of the two component files that image by the DFT). A switched session
+#: of the two component files that image by the DFT; for ``vis``, the files of the
+#: simulator, of the exact prediction and of the weight matrix). A switched session
 #: fails when a collected file listed here executes none of the selected
 #: implementation of one of its entries for an explicitly selected kernel (or,
 #: for the files of ``DECLINED_BY_DESIGN``, reaches none). Other files are
@@ -141,10 +143,11 @@ MANIFEST = {
     f"{_DA}/imaging/test_point_spread_function_cube_single_field.py": _DFT_IMAGE_UV
     | _GRID_UV,
     f"{_DA}/imaging/test_restoring_beam.py": _GRID,
-    f"{_DA}/simulation/test_simulate_processing_set.py": _DFT | _GRID_UV,
+    f"{_DA}/simulation/test_simulate_processing_set.py": _DFT | _GRID_UV | _VIS,
     f"{_NT}/imaging/test_continuum.py": _ASP_CUBE,
     f"{_NT}/imaging/test_node_task_science.py": _GRID | _HOGBOM_CUBE,
     f"{_NT}/imaging/test_point_spread_function_cube_single_field.py": _GRID_UV,
+    f"{_NT}/simulation/test_simulate_processing_set_node_task.py": _VIS,
     f"{_PF}/imaging/config_check/test_spatial_hessian.py": _GRID_UV,
     f"{_PF}/imaging/gridders/test_anti_alias_degrid_cpp.py": _GRID_DEGRID,
     f"{_PF}/imaging/gridders/test_anti_alias_grid_cpp.py": {
@@ -171,6 +174,7 @@ MANIFEST = {
     f"{_PF}/imaging/test_feather.py": _FFT,
     f"{_PF}/imaging/normalization/test_fft_ifft.py": _FFT,
     f"{_PF}/imaging/normalization/test_fft_plane_dimensions.py": _FFT,
+    f"{_PF}/imaging/normalization/test_weight_matrix.py": _VIS,
     f"{_PF}/imaging/residual_update/test_get_visibility_grid.py": _GRID_DEGRID,
     f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_clean.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/model_update/test_hogbom_many_threads.py": _HOGBOM_BOTH,
@@ -181,7 +185,14 @@ MANIFEST = {
     f"{_PF}/imaging/residual_update/test_residual_update.py": _GRID,
     f"{_PF}/imaging/imaging_setup/test_weighting_frequency_policy.py": _WEIGHTS,
     f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
-    f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT | _GRID_DEGRID,
+    f"{_PF}/simulation/test_calculate_visibilities.py": _VIS,
+    f"{_PF}/simulation/test_extended_components.py": _VIS,
+    f"{_PF}/simulation/test_limb_darkened_disk.py": _VIS,
+    f"{_PF}/simulation/test_sky_components.py": _VIS,
+    f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT | _GRID_DEGRID | _VIS,
+    f"{_PF}/simulation/test_w_term_and_gaussian_ring.py": _VIS,
+    f"{_PF}/visibility_prediction/test_calculate_visibilities_cpp.py": _VIS,
+    f"{_PF}/visibility_prediction/test_point_source_visibilities.py": _VIS,
     f"{_PF}/test_serialized_buffers.py": _GRID | _WEIGHTS,
     "tests/component/test_extended_source_simulated.py": _DFT | _DFT_IMAGE,
     "tests/component/test_single_channel_imaging_consistency.py": _DFT
@@ -194,10 +205,12 @@ _HISTORY = (
     "which asp=gpu routes to asp=fast by design: an exact sum of squares at every "
     "iteration (asp-gpu DESIGN §9; measured under asp=gpu, L5 step 4)"
 )
+_DOUBLE = "its calls are in double precision, which vis=gpu hands over to vis=fast"
 
 #: ``{(kernel, impl): {test file: reason}}``: files of ``MANIFEST`` whose calls
 #: all decline that implementation by design (measured under that selection;
-#: ``asp=gpu``: its calls that run no device step are routed to ``asp=fast``):
+#: ``asp=gpu``: its calls that run no device step are routed to ``asp=fast``;
+#: ``vis=gpu``: its calls in double precision are routed to ``vis=fast``):
 #: their calls are parity evidence, so instead of an executed call they need
 #: one call of the implementation that did not raise (on any path, declined
 #: included), which shows that their calls go through the hook. The others
@@ -207,6 +220,9 @@ DECLINED_BY_DESIGN = {
     ("asp", "gpu"): {
         f"{_PF}/imaging/model_update/test_iteration_history.py": _HISTORY,
         f"{_PF}/imaging/test_max_cycles_auto.py": _HISTORY,
+    },
+    ("vis", "gpu"): {
+        file: _DOUBLE for file, kernels in MANIFEST.items() if "vis" in kernels
     },
 }
 
@@ -247,6 +263,9 @@ SHIMS = {
     ),
     f"{_IMAGING}.imaging_setup.imaging_weighting.grid_imaging_weights_cpp": (
         ("weights", ("grid_imaging_weights", "degrid_imaging_weights")),
+    ),
+    "astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp": (
+        ("vis", ("calculate_visibilities",)),
     ),
 }
 
@@ -352,20 +371,21 @@ def _records(trace_dir, since):
 #: executes on the path named after it. A ``dft=fast`` call executes it on
 #: path ``"S"`` or ``"B"``; one that ``declined`` ran the reference behind the
 #: fast entry's checks: parity evidence, not an execution of the fast kernel.
-#: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu``, ``grid=gpu``, ``dft=gpu`` or
-#: ``weights=gpu`` call that was ``routed`` or ``declined`` ran on the CPU (an
-#: ``asp=gpu`` call is ``"gpu"`` only when a plane ran device steps, INTEGRATION
-#: P5; a ``grid=gpu`` degrid whose later rows the CPU ran is still ``"gpu"``; a
-#: ``dft=gpu`` call executes it on the device, path ``"gpu"`` or ``"gpu_s"``, and
-#: one on ``"B"`` was run by ``dft=fast``, with a plane on another engine than R;
-#: L4b's G7, M: gpu_s in 6 of the 8 MANIFEST DFT files). ``grid=ref1`` reports no
-#: path: each of its calls executes it, on path ``"ref1"``. A ``dft_image=fast``
-#: call executes it on path ``"I"`` (engine IR) or ``"X"`` (engine XA, where the
-#: grid folds; L9b's G7, M: 7 MANIFEST entries ran on "X" only); one that
-#: ``declined`` ran the reference. A ``dft_image=gpu`` call executes it on the
-#: device, path ``"gpu"``; a ``routed`` one ran the fast imager's engine IR on
-#: the CPU (or the reference), a ``declined`` one the reference (R2i's G7, M:
-#: "gpu" for every entry of the 8 MANIFEST imager files).
+#: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu``, ``grid=gpu``, ``dft=gpu``,
+#: ``weights=gpu`` or ``vis=gpu`` call that was ``routed`` or ``declined`` ran
+#: on the CPU (an ``asp=gpu`` call is ``"gpu"`` only when a plane ran device
+#: steps, INTEGRATION P5; a ``grid=gpu`` degrid whose later rows the CPU ran is
+#: still ``"gpu"``; a ``dft=gpu`` call executes it on the device, path ``"gpu"``
+#: or ``"gpu_s"``, and one on ``"B"`` was run by ``dft=fast``, with a plane on
+#: another engine than R; L4b's G7, M: gpu_s in 6 of the 8 MANIFEST DFT files).
+#: ``grid=ref1`` reports no path: each of its calls executes it, on path
+#: ``"ref1"``. A ``dft_image=fast`` call executes it on path ``"I"`` (engine IR)
+#: or ``"X"`` (engine XA, where the grid folds; L9b's G7, M: 7 MANIFEST entries
+#: ran on "X" only); one that ``declined`` ran the reference. A
+#: ``dft_image=gpu`` call executes it on the device, path ``"gpu"``; a
+#: ``routed`` one ran the fast imager's engine IR on the CPU (or the reference),
+#: a ``declined`` one the reference (R2i's G7, M: "gpu" for every entry of the 8
+#: MANIFEST imager files).
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
@@ -376,6 +396,7 @@ EXECUTED_PATHS = {
     ("dft_image", "fast"): ("I", "X"),
     ("weights", "gpu"): ("gpu",),
     ("dft_image", "gpu"): ("gpu",),
+    ("vis", "gpu"): ("gpu",),
 }
 
 

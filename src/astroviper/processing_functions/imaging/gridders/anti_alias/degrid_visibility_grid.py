@@ -93,7 +93,8 @@ def degrid_visibility_grid_single_field(
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
         (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
-        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        (``grid``), the imaging-weight gridder (``weights``) and the visibilities
+        of point sources with the beam of each antenna (``vis``). It does not
         choose the gridding convolution kernel (the table that ``grid``
         convolves with). ``None`` (default) calls the reference kernels, as
         without this parameter. A string selects implementations: an optional
@@ -101,11 +102,14 @@ def degrid_visibility_grid_single_field(
         tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
         stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
         bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
-        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
-        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
-        calls they take; a call they decline (a float32 ``weight`` or a strided
-        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
-        the reference as given, on ``processing_function_threads`` threads.
+        ``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,
+        which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give
+        ``grid=ref1``'s bits on the calls they take; a call they decline (a
+        float32 ``weight`` or a strided ``vis_data``, for example: see
+        :mod:`astroviper._kernels.fast.grid`) runs the reference as given, on
+        ``processing_function_threads`` threads. ``vis=gpu`` calculates in single
+        precision only: where double precision is needed, as in the simulator, it
+        runs ``vis=fast``.
         ``grid=ref1`` is the reference gridder at one thread, whose grids do
         not change from run to run. A dict holds the string under ``"selection"``
         with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each

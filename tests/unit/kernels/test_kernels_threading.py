@@ -21,8 +21,9 @@ The tests check that:
   selection on: ``kernels=kernels``, a dict holding it, or, from a dict node,
   ``kernels=input_params.get("kernels")`` (or ``config["kernels"]``); a
   ``CHAIN`` function read into a name (``grid_method = ...``) is only called;
-- a ``CHAIN`` function handed to a graph (``map(node_task=...)``) or to the
-  report goes with a dict, or a ``kernels`` argument, that carries the value;
+- a ``CHAIN`` function handed to a graph (``map(node_task=...)``), to the
+  report or to ``partial`` goes with a dict, or a ``kernels`` argument, that
+  carries the value;
 - every function anywhere in ``src`` that calls or hands on a ``CHAIN``
   function is itself in ``CHAIN``, so a new caller cannot silently run the
   reference;
@@ -51,6 +52,7 @@ DA = "distributed_applications"
 NT = "node_tasks"
 IM = "processing_functions/imaging"
 SIM = "processing_functions/simulation"
+VP = "processing_functions/visibility_prediction"
 GR = f"{IM}/gridders"
 DC = f"{IM}/model_update/deconvolvers"
 
@@ -151,6 +153,8 @@ CHAIN = {
     (f"{IM}/model_update/deconvolve.py", "asp_clean"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "ifft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "fft_norm_img_xds"): KEYWORD,
+    (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"): KEYWORD,
+    (f"{IM}/normalization/weight_matrix.py", "_add_mueller_matrices"): KEYWORD,
     (f"{IM}/feather.py", "feather_core"): KEYWORD,
     (
         f"{IM}/model_update/model_update.py",
@@ -187,6 +191,10 @@ CHAIN = {
     (f"{SIM}/sky_image_visibilities.py", "_predict"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
+    (f"{SIM}/calculate_visibilities.py", "calculate_visibilities"): KEYWORD,
+    (f"{SIM}/calculate_visibilities.py", "calculate_visibilities.kernel"): CLOSURE,
+    (f"{VP}/point_source_visibilities.py", "add_point_source_visibilities"): KEYWORD,
+    (f"{VP}/calculate_visibilities_cpp.py", "calculate_visibilities_cpp"): KEYWORD,
     # the deconvolvers (hogbom, asp): the interfaces and their implementations
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"): KEYWORD,
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"): KEYWORD,
@@ -487,6 +495,10 @@ DOCUMENTED_BY = {
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
     ),
+    (f"{IM}/normalization/weight_matrix.py", "_add_mueller_matrices"): (
+        ":func:`make_weight_sums`",
+        (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"),
+    ),
 }
 
 #: Keyword functions that take ``kernels`` and do not read it: their entry.
@@ -528,6 +540,9 @@ _SHIMS = "astroviper.processing_functions.imaging"
 _DFT_SHIM = f"{_SHIMS}.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
 _GRID_SHIM = f"{_SHIMS}.gridders.anti_alias.anti_alias_grid_cpp"
 _WEIGHTS_SHIM = f"{_SHIMS}.imaging_setup.imaging_weighting.grid_imaging_weights_cpp"
+_VIS_SHIM = (
+    "astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp"
+)
 ENTRIES = {
     (_DFT_SHIM, "dft_predict"): "dft",
     (f"{_SHIMS}.model_update.deconvolvers.hogbom", "clean_cube"): "hogbom",
@@ -543,6 +558,7 @@ ENTRIES = {
     (_WEIGHTS_SHIM, "degrid_imaging_weights"): "weights",
     (_DFT_SHIM, "dft_image"): "dft_image",
     (_DFT_SHIM, "dft_image_uv_sampling"): "dft_image",
+    (_VIS_SHIM, "calculate_visibilities"): "vis",
 }
 
 #: Shared bodies that read their kernel entry by name: (file, function) ->
@@ -578,6 +594,8 @@ ROOTS = {
     ),
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
+    # No imager calls it yet.
+    (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"),
 }
 
 POINTER = [
@@ -1234,7 +1252,7 @@ def check_forwards(tree):
         else:
             # A CHAIN function handed on as a value: the call that takes it
             # must also take the selection (map: its input_params; the
-            # report: kernels).
+            # report and partial: kernels).
             if not isinstance(parent, (ast.Call, ast.keyword)):
                 findings.append(f"{where}: handed on outside a call")
                 continue
@@ -1246,7 +1264,7 @@ def check_forwards(tree):
             elif callee_name == "map":
                 values = [k.value for k in call.keywords if k.arg == "input_params"]
                 ok = len(values) == 1 and getattr(values[0], "id", None) in carriers
-            elif callee_name == "make_report":
+            elif callee_name in ("make_report", "partial"):
                 ok = _passes_selection(call, kind, carriers)
             elif (
                 callee_name == "delayed"
@@ -1761,6 +1779,16 @@ MUTANTS = {
         '"kernels": kernels,',
         "",
         "feather -> feather: handed to map() without kernels",
+    ),
+    "a partial without kernels": (
+        "forwards",
+        f"{SIM}/simulate_processing_set.py",
+        "        implementation=implementation,\n        kernels=kernels,\n    )\n"
+        "    visibility = visibilities_of(",
+        "        implementation=implementation,\n    )\n"
+        "    visibility = visibilities_of(",
+        "simulate_processing_set -> calculate_visibilities: handed to partial() "
+        "without kernels",
     ),
     "the parameters file without kernels": (
         "forwards",

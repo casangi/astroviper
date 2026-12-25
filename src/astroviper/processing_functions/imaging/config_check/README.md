@@ -567,8 +567,9 @@ validates, as `check_fft_backend` does. `None`, the default, returns at once and
 imports nothing. A string or dict is parsed strictly, every implementation it
 selects must be built, a `gpu` implementation must find CuPy, NVRTC and the
 CUDA headers (`fft=gpu` also cuFFT, `asp=gpu` its host module
-`_aspclean_dev_ext`, and `dft_image=gpu` the fast imager `_dft_image_fast_ext`
-built in this build's small-angle mode) without touching the device, and a
+`_aspclean_dev_ext`, `dft_image=gpu` the fast imager `_dft_image_fast_ext`
+built in this build's small-angle mode, and `vis=gpu` the module of `vis=fast`,
+`_vis_fast_ext`) without touching the device, and a
 `trace` directory must be writable (it is made when it is missing). The
 residual-update and model-update validators each call it when `kernels` is
 supplied and not `None`; feather, simulate, delphi and the four deconvolution

@@ -109,6 +109,8 @@ def make_weight_sums(
     antenna_responses,
     ms_data_group_in_name,
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Sum the weights and the Mueller matrices of the data at the nodes of a raster.
 
@@ -152,6 +154,35 @@ def make_weight_sums(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``), the imaging-weight gridder (``weights``) and the visibilities
+        of point sources with the beam of each antenna (``vis``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,
+        which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give
+        ``grid=ref1``'s bits on the calls they take; a call they decline (a
+        float32 ``weight`` or a strided ``vis_data``, for example: see
+        :mod:`astroviper._kernels.fast.grid`) runs the reference as given, on
+        ``processing_function_threads`` threads. ``vis=gpu`` calculates in single
+        precision only: where double precision is needed, as in the simulator, it
+        runs ``vis=fast``.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -265,6 +296,7 @@ def make_weight_sums(
             np.add.reduceat(pair_weight, np.unique(group, return_index=True)[1]),
             ms_xdt.frequency.values,
             processing_function_threads,
+            kernels=kernels,
         )
 
     noise_matrix = np.einsum(
@@ -648,6 +680,8 @@ def _add_mueller_matrices(
     pair_weight,
     frequency,
     processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Add ``sum W M T`` of an MSv4 to ``matrix_sum``, [n_node, n_image_channel,
     n_correlation, n_stokes], in place.
@@ -655,6 +689,7 @@ def _add_mueller_matrices(
     The weights, [n_time, n_pair, n_frequency, n_correlation], have the times and the
     pairs of antennas of the antenna response. The prediction adds up its sources, so
     each node with each Stokes parameter at each time is there a time of its own.
+    ``kernels`` is that of :func:`make_weight_sums`.
     """
     flux, ra_dec = sources
     n_node, n_stokes, _ = flux.shape
@@ -680,6 +715,7 @@ def _add_mueller_matrices(
             np.repeat(ra_dec[node], n_stokes, axis=0)[:, None],
             response,
             processing_function_threads,
+            kernels=kernels,
         )
         visibility = visibility.reshape(len(item), n_stokes, n_pair, *plane)
         np.add.at(

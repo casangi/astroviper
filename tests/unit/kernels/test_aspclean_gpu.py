@@ -3728,10 +3728,11 @@ def test_the_default_prewarm_set_has_asp_where_its_module_is_built(monkeypatch):
     fast = ["weights"] if prewarm.MODULES["weights"].available() else []  # weights=fast
     # CuPy and the fast imager
     image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
-    every = ["hogbom", "fft", "asp", "grid", *dft, *fast, *image]
-    assert prewarm.prewarm_kernels() == every
+    vis = ["vis"] if prewarm.MODULES["vis"].available() else []  # vis=fast
+    others = [*dft, *fast, *image, *vis]
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "asp", "grid", *others]
     monkeypatch.setattr(gpu_asp, "available", lambda: False)
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "grid", *dft, *fast, *image]
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "grid", *others]
     assert prewarm.prewarm_kernels("asp=gpu") == ["asp"]
 
 

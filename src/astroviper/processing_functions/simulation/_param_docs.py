@@ -201,6 +201,7 @@ SIMULATION_PARAM_DOCS = {
     ),
     "implementation": (
         'Visibility kernel implementation: ``"cpp"`` (multithreaded C++, default) or\n'
-        '``"numpy"`` (vectorised NumPy reference).'
+        '``"numpy"`` (vectorised NumPy reference).  ``vis`` in ``kernels`` applies to\n'
+        '``"cpp"`` only.'
     ),
 }
