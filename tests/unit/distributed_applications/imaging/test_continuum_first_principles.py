@@ -46,9 +46,13 @@ from xradio.measurement_set import load_processing_set
 
 from astroviper.distributed_applications.imaging import image_continuum_single_field
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import airy_disk_model
-from astroviper.utils.coordinate_transforms import inverse_sin_project
-from astroviper.utils.telescope_layout import read_telescope_layout
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
 
 # Use every antenna in the SED notebook's Cycle 8 C-3 configuration.
 ALMA_LAYOUT = "alma.cycle8.3"
