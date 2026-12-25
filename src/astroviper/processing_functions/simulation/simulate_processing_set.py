@@ -273,9 +273,13 @@ def simulate_processing_set(
     beam_params : dict, optional
         Beam evaluation parameters: ``mueller_selection``, the row-major indices of
         the elements of the 4x4 Mueller matrix of a baseline to apply, the others
-        being zero (default all 16), and ``frequency_interpolation``, how an
-        aperture model is taken between its frequencies: ``"linear"`` (default) or
-        ``"nearest"``.
+        being zero (default all 16); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"zero"`` (default) or ``"extrapolate"``, the far
+        field of the fitted aperture field, with sidelobes at the right places, but
+        not measured there.  Analytic models and beam polynomials always end at their
+        own radius.
     pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], radians, optional
         Direction of the beam centre of every antenna (per time or fixed);
         ``None`` points every antenna at the phase centre.
@@ -444,7 +448,10 @@ def simulate_processing_set(
 
     start = _time.time()
     packed_models = pack_beam_models(
-        beam_models, frequency, params["frequency_interpolation"]
+        beam_models,
+        frequency,
+        params["frequency_interpolation"],
+        params["beyond_valid_radius"],
     )
     zenith_direction = calculate_zenith_directions(
         time,

@@ -378,6 +378,57 @@ def test_sample_jones_of_an_aperture_model_ends_at_its_radius():
     )
 
 
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_extrapolated_aperture_model_is_the_integral_of_its_illumination(
+    implementation,
+):
+    """Also at 2.7 times the valid radius; the bits inside of it do not change. The
+    zenith is in the north: the azimuth increases to the west."""
+    model = aperture_model(2, (0.4, 0.9, 1.3))
+    frequency, elevation = np.array([1.1e9, 1.4e9]), 0.7
+    l, m = np.array([0.02, -0.035, 0.1]), np.array([-0.01, 0.06])  # noqa: E741
+    zero, extrapolated = (
+        make_jones_beam(
+            as_dataset(model, LINEAR), frequency, l, m, LINEAR, elevation=elevation,
+            beyond_valid_radius=beyond, implementation=implementation,
+        ).JONES.values[0].transpose(0, 2, 3, 1)
+        for beyond in ("zero", "extrapolate")
+    )  # fmt: skip
+    without_limit = {**model, "max_radius_1ghz": np.inf}
+    expected = [
+        [
+            [exact.jones_matrix(without_limit, -x, y, f, elevation).ravel() for y in m]
+            for x in l
+        ]
+        for f in frequency
+    ]
+    np.testing.assert_allclose(extrapolated, expected, rtol=0, atol=1e-12)
+    radius = model["max_radius_1ghz"] / (frequency[:, None, None] / 1e9)
+    inside = np.hypot(l[:, None], m) < radius
+    assert inside.any() and not inside.all()
+    np.testing.assert_array_equal(zero, np.where(inside[..., None], extrapolated, 0.0))
+
+
+def test_only_aperture_models_are_extrapolated():
+    """The radius of an analytic model or of a beam polynomial is a part of it."""
+    models = [
+        airy_disk_model("alma", func="casa_airy"),
+        read_beam_polynomial_coefficients("EVLA_"),
+        as_dataset(aperture_model(1), LINEAR),
+    ]
+    own, extrapolated = (
+        [
+            packed["max_rad_1GHz"]
+            for packed in pack_beam_models(models, 1.4e9, **options)
+        ]
+        for options in ({}, {"beyond_valid_radius": "extrapolate"})
+    )
+    assert np.isfinite(own).all()
+    assert extrapolated == [*own[:2], np.inf]
+    with pytest.raises(ValueError, match="beyond_valid_radius must be .* got 'cut'"):
+        pack_beam_models(models[:1], 1.4e9, beyond_valid_radius="cut")
+
+
 # ----------------------------------------------------------------------------
 # polarization
 # ----------------------------------------------------------------------------
@@ -429,6 +480,7 @@ def test_resolve_beam_params():
     params = resolve_beam_params({"mueller_selection": [15, 0, 0]})
     np.testing.assert_array_equal(params["mueller_selection"], [0, 15])
     assert params["frequency_interpolation"] == "linear"
+    assert params["beyond_valid_radius"] == "zero"
     for bad, message in [
         ({"mueller_selection": []}, "0 to 15"),
         ({"mueller_selection": [16]}, "0 to 15"),
@@ -436,6 +488,7 @@ def test_resolve_beam_params():
         ({"mueller_selection": [-1]}, "0 to 15"),
         ({"mueller_selection": np.eye(4, dtype=bool).ravel()}, "0 to 15"),
         ({"frequency_interpolation": "cubic"}, "frequency_interpolation must be one"),
+        ({"beyond_valid_radius": "cut"}, "beyond_valid_radius must be one"),
         ({"image_size": [500, 500]}, "unknown keys"),
     ]:
         with pytest.raises(ValueError, match=message):

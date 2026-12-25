@@ -302,9 +302,13 @@ def simulate_processing_set(
     beam_params : dict, optional
         Beam evaluation parameters: ``mueller_selection``, the row-major indices of
         the elements of the 4x4 Mueller matrix of a baseline to apply, the others
-        being zero (default all 16), and ``frequency_interpolation``, how an
-        aperture model is taken between its frequencies: ``"linear"`` (default) or
-        ``"nearest"``.
+        being zero (default all 16); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"zero"`` (default) or ``"extrapolate"``, the far
+        field of the fitted aperture field, with sidelobes at the right places, but
+        not measured there.  Analytic models and beam polynomials always end at their
+        own radius.
     field_name : list of str [n_time | 1] or str, optional
         Field name per time (mosaics) or a single name; ``None`` names distinct
         phase centres ``field_0``, ``field_1``, ...  Written as the MSv4

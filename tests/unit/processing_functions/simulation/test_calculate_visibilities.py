@@ -617,6 +617,61 @@ def test_beam_at_the_nearest_frequency_of_the_model():
     assert np.abs(linear - only).min() > 1e-3
 
 
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_beam_beyond_the_valid_radius_of_the_model(implementation):
+    """A source at 1.4 times the radius is not in the data, or it has the exact beam
+    of the fitted aperture field. The bits of a source inside do not change."""
+    time = np.array(["2026-03-01T14:00:00.000", "2026-03-01T17:00:00.000"])
+    layout = read_telescope_layout("vla.d", antenna_selection=[0, 8, 17])
+    antenna_position = layout.ANTENNA_POSITION.values
+    phase_center = np.array([[5.2, 0.6]])
+    flux = np.array([[1.2, 0.3 - 0.2j, 0.3 + 0.2j, 0.8]])
+    model = aperture_model(1)
+
+    def simulated(offset, beyond_valid_radius):
+        return simulate_processing_set(
+            time,
+            np.array([1.2e9]),
+            CORRELATIONS["circular"],
+            antenna_position,
+            antenna_position[0],
+            flux[:, None, None],
+            phase_center[None] + [0.0, offset],
+            phase_center,
+            [as_dataset(model, CORRELATIONS["circular"])],
+            np.zeros(3, int),
+            beam_params={"beyond_valid_radius": beyond_valid_radius},
+            implementation=implementation,
+        )[0]
+
+    inside, beyond = 0.01, 1.4 * model["max_radius_1ghz"] / 1.2
+    np.testing.assert_array_equal(
+        simulated(inside, "extrapolate").VISIBILITY,
+        simulated(inside, "zero").VISIBILITY,
+    )
+    assert not simulated(beyond, "zero").VISIBILITY.values.any()
+    xds = simulated(beyond, "extrapolate")
+    expected = exact.mueller_terms(
+        xds.UVW.values,
+        [0, 0, 1],
+        [1, 2, 2],
+        [1.2e9],
+        True,
+        flux,
+        phase_center + [0.0, beyond],
+        np.tile(phase_center, (2, 1)),
+        np.tile(phase_center, (2, 3, 1)),
+        calculate_zenith_directions(time, antenna_position),
+        np.zeros(3),
+        [{**model, "max_radius_1ghz": np.inf}],
+        np.zeros(3, int),
+    ).sum(axis=-1)
+    assert np.abs(expected).max() > 1e-3
+    np.testing.assert_allclose(
+        xds.VISIBILITY.values, expected, rtol=0, atol=ROUNDING_OF_DIRECTIONS
+    )
+
+
 # ----------------------------------------------------------------------------
 # the C++ kernel
 # ----------------------------------------------------------------------------

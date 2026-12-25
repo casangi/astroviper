@@ -59,9 +59,12 @@ MAP_MUELLER_TO_JONES = np.array(
 # The Jones matrices that make_jones_beam holds before they go into the image.
 _IMAGE_BLOCK_BYTES = 8 << 20
 
+BEYOND_VALID_RADIUS = ("zero", "extrapolate")
+
 DEFAULT_BEAM_PARAMS = {
     "mueller_selection": list(range(16)),
     "frequency_interpolation": "linear",
+    "beyond_valid_radius": "zero",
 }
 
 
@@ -101,7 +104,8 @@ def resolve_beam_params(beam_params: dict | None) -> dict:
     Parameters
     ----------
     beam_params : dict, optional
-        ``mueller_selection`` and ``frequency_interpolation``.
+        ``mueller_selection``, and ``frequency_interpolation`` and
+        ``beyond_valid_radius`` for :func:`pack_beam_models`.
 
     Returns
     -------
@@ -123,11 +127,14 @@ def resolve_beam_params(beam_params: dict | None) -> dict:
     params["mueller_selection"] = np.unique(
         mueller_elements(params["mueller_selection"])
     )
-    if params["frequency_interpolation"] not in FREQUENCY_INTERPOLATIONS:
-        raise ValueError(
-            "beam_params: frequency_interpolation must be one of "
-            f"{FREQUENCY_INTERPOLATIONS}, got {params['frequency_interpolation']!r}."
-        )
+    for name, allowed in (
+        ("frequency_interpolation", FREQUENCY_INTERPOLATIONS),
+        ("beyond_valid_radius", BEYOND_VALID_RADIUS),
+    ):
+        if params[name] not in allowed:
+            raise ValueError(
+                f"beam_params: {name} must be one of {allowed}, got {params[name]!r}."
+            )
     return params
 
 
@@ -135,6 +142,7 @@ def pack_beam_models(
     beam_models: Sequence,
     frequency: np.ndarray,
     frequency_interpolation: str = "linear",
+    beyond_valid_radius: str = "zero",
 ) -> list[dict]:
     """The plain values of beam models at the channels of the data, for the visibility kernels.
 
@@ -147,6 +155,11 @@ def pack_beam_models(
     frequency_interpolation : {"linear", "nearest"}
         For the aperture models
         (:func:`~astroviper.processing_functions.antenna_beams.aperture_models.pack_aperture_model`).
+    beyond_valid_radius : {"zero", "extrapolate"}
+        The beam of an aperture model beyond its ``max_radius_1ghz``: zero, or the
+        far field of the fitted aperture field, with sidelobes at the right places,
+        but not measured there. Analytic models and beam polynomials always end at
+        their own radius, which is a part of the model.
 
     Returns
     -------
@@ -157,12 +170,22 @@ def pack_beam_models(
         frequency belongs to channel ``i``, and ``frequency`` holds the channels. An
         analytic model has neither: it holds for every frequency.
     """
-    return [
+    if beyond_valid_radius not in BEYOND_VALID_RADIUS:
+        raise ValueError(
+            f"beyond_valid_radius must be one of {BEYOND_VALID_RADIUS}, "
+            f"got {beyond_valid_radius!r}."
+        )
+    packed_models = [
         pack_aperture_model(model, frequency, frequency_interpolation)
         if beam_model_kind(model) == "zernike_polynomial_coefficients"
         else pack_symmetric_beam_model(model, frequency)
         for model in beam_models
     ]
+    if beyond_valid_radius == "extrapolate":
+        for packed_model in packed_models:
+            if packed_model["kind"] == "aperture":
+                packed_model["max_rad_1GHz"] = np.inf
+    return packed_models
 
 
 def sample_jones(
@@ -283,6 +306,7 @@ def make_jones_beam(
     antenna_receptor_angle: float = 0.0,
     elevation: float | None = None,
     frequency_interpolation: str = "linear",
+    beyond_valid_radius: str = "zero",
     processing_function_threads: int = 1,
     implementation: str = "cpp",
 ) -> xr.Dataset:
@@ -313,7 +337,8 @@ def make_jones_beam(
     elevation : float, rad, optional
         Needed for an aperture model that depends on the elevation.
     frequency_interpolation : {"linear", "nearest"}
-        For an aperture model.
+    beyond_valid_radius : {"zero", "extrapolate"}
+        For an aperture model, see :func:`pack_beam_models`.
     processing_function_threads : int
         Threads of the C++ kernel (the NumPy implementation does not use it).
     implementation : {"cpp", "numpy"}
@@ -324,7 +349,7 @@ def make_jones_beam(
     -------
     xr.Dataset
         ``JONES[parallactic_angle, frequency, polarization, l, m]`` (complex128),
-        zero beyond the valid radius of the model.
+        zero beyond the valid radius of the model, if it is not extrapolated.
     """
     polarization = normalize_polarization(polarization)
     basis = polarization_basis(polarization)
@@ -332,7 +357,9 @@ def make_jones_beam(
     angles = np.atleast_1d(np.asarray(parallactic_angle, dtype=np.float64))
     l = np.asarray(l, dtype=np.float64)  # noqa: E741
     m = np.asarray(m, dtype=np.float64)
-    packed_model = pack_beam_models([beam_model], frequency, frequency_interpolation)[0]
+    packed_model = pack_beam_models(
+        [beam_model], frequency, frequency_interpolation, beyond_valid_radius
+    )[0]
     check_receptors(packed_model, basis)
     if elevation is None:
         if packed_model["kind"] == "aperture" and packed_model["elevation"].size > 1:
