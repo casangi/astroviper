@@ -10,6 +10,7 @@ import xarray as xr
 from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
     KnownSkyComparison,
     add_known_sky_comparison,
+    known_sky_rows,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     channel_text,
@@ -386,6 +387,9 @@ def test_channels_of_a_line(tmp_path):
     comparison = _comparison(img_xds, path, noise)
     assert (comparison.brightest, comparison.worst) == (6, 8)
     assert comparison.statistics["channel"].values.tolist() == [2, 3, 4, 5, 6, 7, 8]
+    # The faint channel does not count for the largest error.
+    largest = known_sky_rows(comparison)[0][1]
+    assert largest.replace("\N{NO-BREAK SPACE}", " ") == "I 2 % (6 of 12 channels)"
     document = RecordedReport()
     add_known_sky_comparison(document, comparison)
     figures = _figures(document)

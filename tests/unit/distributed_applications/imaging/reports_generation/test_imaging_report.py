@@ -553,6 +553,43 @@ def test_fit_of_the_model():
 
 
 @pytest.mark.parametrize(
+    "controls, expected",
+    [
+        ({"threshold": 0.015}, "is below it or at most 2 % above it."),
+        (
+            {"threshold": [0.016, 0.02, 0.01, 0.01], "threshold_tolerance": 0.001},
+            "is below it or at most 0.1 % above it.",
+        ),
+        ({"threshold": 0.02, "threshold_tolerance": 0}, "is below it."),
+        ({"threshold": 0.0}, "The run had no threshold (0)."),
+        ({}, "The noise is the robust rms of the residual."),
+    ],
+)
+def test_threshold_of_the_run(controls, expected):
+    """The table of the planes has the threshold of each plane, and tells how far above it
+    a plane may end."""
+    run = _run(
+        _dataset(1),
+        {"deconvolution": _deconvolution()},
+        {"cycle_control_params": controls},
+    )
+    document = RecordedReport()
+    run.add_convergence(document)
+    ((table, caption),) = [
+        (args[0], options["caption"].replace("\N{NO-BREAK SPACE}", " "))
+        for name, args, options in document.calls
+        if name == "table" and "why it ended" in args[0]
+    ]
+    assert caption.endswith(expected)
+    column = [name for name in table if name.startswith("threshold")]
+    assert len(column) == ("threshold" in controls)
+    if column:
+        np.testing.assert_allclose(
+            table[column[0]], np.broadcast_to(1e3 * np.array(controls["threshold"]), 4)
+        )
+
+
+@pytest.mark.parametrize(
     "parameters, expected",
     [
         (

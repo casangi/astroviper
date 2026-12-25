@@ -430,6 +430,17 @@ def _errors_of_all_channels(comparison):
     return largest, np.sqrt((statistics["RMS_ERROR"] ** 2).mean("frequency")).values
 
 
+def _channels_of_the_errors(comparison):
+    """The channels of :func:`_errors_of_all_channels` in words, ``""`` for an image with
+    one channel."""
+    n_channels, n_bright = len(comparison.frequency), int(comparison.bright.sum())
+    if n_channels == 1:
+        return ""
+    if n_bright == n_channels:
+        return " (all channels)"
+    return f" ({n_bright} of {n_channels} channels)"
+
+
 def known_sky_rows(comparison):
     """The errors against the known sky, for the table of
     :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
@@ -444,7 +455,8 @@ def known_sky_rows(comparison):
             ", ".join(
                 f"{label} {part_text(error)}"
                 for label, error in zip(comparison.stokes, errors, strict=True)
-            ),
+            )
+            + _channels_of_the_errors(comparison),
         )
         for quantity, errors in zip(
             (
@@ -476,8 +488,8 @@ def _known_sky_summary(comparison):
         f"The restored image against the true sky {comparison.known_sky_image}. "
         f"{comparison.restored_name}. {brought} The error is F = (restored image "
         "\N{MINUS SIGN} true sky with the beam) / peak, with the largest value of the "
-        f"true sky with the beam in {_peak_name(comparison)} as the peak. Largest |F|: "
-        f"{errors}."
+        f"true sky with the beam in {_peak_name(comparison)} as the peak. Largest |F|"
+        f"{_channels_of_the_errors(comparison)}: {errors}."
     )
 
 

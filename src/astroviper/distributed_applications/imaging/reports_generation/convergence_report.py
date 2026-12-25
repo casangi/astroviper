@@ -68,6 +68,27 @@ def _threshold(parameters, shape):
         return None
 
 
+def _threshold_text(parameters, threshold):
+    """What a reader must know of the threshold in the table of the planes: a plane may end
+    a little above it."""
+    from astroviper.distributed_applications.reports.figure_style import part_text
+    from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
+        THRESHOLD_TOLERANCE,
+    )
+
+    if threshold is None:
+        return ""
+    if not np.any(threshold > 0):
+        return " The run had no threshold (0)."
+    controls = parameters["cycle_control_params"]
+    tolerance = controls.get("threshold_tolerance", THRESHOLD_TOLERANCE)
+    above = f" or at most {part_text(tolerance)} above it" if tolerance else ""
+    return (
+        " The threshold is that of the run; a plane has reached it when its largest "
+        f"residual inside of the mask is below it{above}."
+    )
+
+
 def _record(return_dict, stokes):
     """The deconvolution record of time 0, one row for each plane, or None. ``stokes``
     holds the labels of the image's planes: the record of a plane without a model update
@@ -387,7 +408,7 @@ def _why(row):
         return _stop_text(row.get("stop_description"), code, IMAGING_STOP_DESCRIPTIONS)
 
 
-def _add_record(document, record, threshold, noise, stokes, parts):
+def _add_record(document, record, parameters, threshold, noise, stokes, parts):
     """The deconvolution record as tables of the planes, of a long record the worst and the
     median of every Stokes plane.
 
@@ -404,8 +425,8 @@ def _add_record(document, record, threshold, noise, stokes, parts):
         _deconvolution_table(shown, threshold, noise, stokes),
         caption=f"{which} The largest residual without its sign: inside of the mask at "
         "the start of the first model update and at the end, and in the whole image at "
-        "the end. The threshold is that of the run, the noise the robust rms of the "
-        "residual.",
+        f"the end. The noise is the robust rms of the residual."
+        f"{_threshold_text(parameters, threshold)}",
     )
     document.table(
         _model_table(shown, parts),
@@ -796,6 +817,7 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         "The tables of the deconvolution",
         _add_record,
         record,
+        parameters,
         threshold,
         noise,
         stokes,
