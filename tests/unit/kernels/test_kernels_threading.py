@@ -238,6 +238,8 @@ CHAIN = {
     ): KEYWORD,
     (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"): KEYWORD,
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): KEYWORD,
+    # reads the selection: the memory of a model update depends on it
+    (f"{DC}/deconvolver_bytes.py", "deconvolver_bytes"): KEYWORD,
     # the imagers: the interfaces of the families and their implementations
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"): KEYWORD,
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"): KEYWORD,
@@ -783,6 +785,7 @@ ROOTS = {
             ),
         )
     ),
+    (f"{DC}/deconvolver_bytes.py", "deconvolver_bytes"),
 }
 
 POINTER = [

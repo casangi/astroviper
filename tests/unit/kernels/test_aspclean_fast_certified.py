@@ -57,14 +57,14 @@ FAST, REFERENCE = fast_suite.FAST, fast_suite.REFERENCE
 THREADS = (1, 3, 6, 0, -1)
 REPO = Path(__file__).parents[3]
 DIRECTORY = REPO / "src/astroviper/_kernels/fast/aspclean"
-#: The device code this lane must leave as it is: that of asp=gpu's last head it
-#: merged (L6b's handed-off head, c8d5d30a; L5's gated 48dc46c9 before that
-#: merge), then #499's AArch64 floating-point state (b5084819). It moves with
-#: each merge of a lane that changes device code.
-DEVICE_BASE = "b5084819"
-#: The device-only files (check_device_blocks.py's DEVICE_ONLY, but
-#: asp_device.hpp, compared below, and the tool itself), byte for byte.
+#: A change of the fast kernel must leave the device code as it is in this
+#: revision. The revision moves with each change of the device code.
+DEVICE_BASE = "e0debadd"
+#: The device-only files (check_device_blocks.py's DEVICE_ONLY, but the tool
+#: itself) and the header with the certified passes of both.
 DEVICE_FILES = (
+    "include/asp_device.hpp",
+    "include/asp_certified.hpp",
     "include/cuda_driver.hpp",
     "probe_dev.cpp",
     "dev_exports.map",
@@ -74,8 +74,6 @@ DEVICE_FILES = (
     "include/pocketfft_plans.hpp",
     "python/pocketfft_entries.hpp",
 )
-#: The first line of the pocketfft licence notice in two of ``DEVICE_FILES``.
-NOTICE_START = "// Derived from pocketfft"
 STATS = (
     "planes",
     "certified_planes",
@@ -991,35 +989,10 @@ def _device_branches(text):
     return bodies
 
 
-def _without_pocketfft_notice(text):
-    """``text`` without pocketfft's copyright and licence notice, which was
-    added after ``DEVICE_BASE`` to pocketfft_plans.hpp and pocketfft_entries.hpp
-    (comments only; the built modules did not change). Removed: the ``//``
-    lines from ``NOTICE_START``, the ``/*`` ... ``*/`` block and the one blank
-    line after it. Nothing else is removed, so every other byte is still
-    compared; a text without the notice is returned as it is."""
-    lines = text.splitlines(keepends=True)
-    starts = [i for i, line in enumerate(lines) if line.startswith(NOTICE_START)]
-    if not starts:
-        return text
-    assert len(starts) == 1, starts
-    first = last = starts[0]
-    while lines[last].startswith("// "):
-        last += 1
-    assert lines[last] == "/*\n", lines[last]
-    end = lines.index("*/\n", last)
-    assert not any("*/" in line for line in lines[last + 1 : end])
-    assert lines[end + 1] == "\n"
-    return "".join(lines[:first] + lines[end + 2 :])
-
-
 def test_the_lane_changed_no_device_code():
     """T1u: the device branches of the two sources with device sites, in
-    order, and the device-only files are ``DEVICE_BASE``'s byte for byte (but
-    for pocketfft's notice), and so are asp_device.hpp and asp_certified.hpp.
-    (Up to c8d5d30a the base had part 1 of asp_device.hpp, which 29b41c33 moved
-    verbatim into asp_certified.hpp; since #499's b5084819 the base has the
-    moved form, so both headers are compared as they are.)"""
+    order, and the files of ``DEVICE_FILES`` are ``DEVICE_BASE``'s byte for
+    byte."""
     _device_base()
     where = DIRECTORY.relative_to(REPO)
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
@@ -1028,10 +1001,6 @@ def test_the_lane_changed_no_device_code():
         assert _device_branches(now) == _device_branches(base), path
         assert _device_branches(base), path
     for path in DEVICE_FILES:
-        base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
-        now = (DIRECTORY / path).read_text()
-        assert _without_pocketfft_notice(now) == _without_pocketfft_notice(base), path
-    for path in ("include/asp_device.hpp", "include/asp_certified.hpp"):
         base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
         assert (DIRECTORY / path).read_text() == base, path
 

@@ -62,8 +62,8 @@ Hogbom runs on the device), with the floor at 0:
   the edges, both dtypes; stops inside runs (threshold, budget, divergence
   with f = 1.0001, stop point mode, significance exit); cubes with one PSF
   plane (one shared PSF buffer) and a PSF per plane, several planes holding
-  slots at once, one slot for three planes, and planes the device never takes
-  beside ones it does; misaligned arrays;
+  slots at once, three planes one after the other in one slot, and planes the
+  device never takes beside ones it does; misaligned arrays;
 * T7: the test knobs (``_force``'s ``radius_scale``, ``nonfinite_at``,
   ``fail_at``, ``poison``) force each fallback, the bits stay the reference's,
   and the replays are counted by reason; after a device failure the later
@@ -89,8 +89,8 @@ Hogbom runs on the device), with the floor at 0:
   thread routes the call (``"device_busy"``);
 * T12, in a subprocess: on 1024^2 planes (a plane, a cube of two planes in
   two slots sharing one PSF buffer, and that cube in one slot) the host
-  memory asp=gpu adds at its peak is at most asp=fast's + 2 b N per plane
-  with a slot + 5 %, and the pool's high-water is W D1 (DESIGN §10);
+  memory asp=gpu adds at its peak is at most asp=fast's for one plane + 2 b N,
+  + 5 %, for each slot, and the pool's high-water is W D1 (DESIGN §10);
 * T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
   cause (also on a build without the fast kernels, in a subprocess whose
   import finder hides them), the prewarm's default set (P8) and its cube on
@@ -128,6 +128,9 @@ import pytest
 
 from astroviper._kernels import resolve
 from astroviper._kernels.gpu import aspclean as gpu_asp
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
+    deconvolver_bytes,
+)
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_aspclean_fast as fast_suite
 from tests.unit.kernels.conftest import patch_device
@@ -139,16 +142,10 @@ dev = pytest.importorskip(
 
 REPO = Path(__file__).parents[3]
 TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.py"
-#: The base of T1: the last revision that changed the fast Asp sources (the
-#: base moves with each merge of a lane that changes them: lane U1, asp=fast's
-#: box pass, at its conversion to the kernels parameter after the merge of
-#: L6b, which brought the params rework's and main's changes to them; then the
-#: package's import of its extension by module path, so that a build without
-#: it skips its tests; then #499's AArch64 floating-point state, b5084819;
-#: then #499's macOS and packaging changes to the build files, 1500efaf;
-#: then the cube driver's workers on run_threads, e627a735).
-#: Its device-only files (the tool's DEVICE_ONLY) are listed, not compared.
-BASE = "e627a735"
+#: The base of T1: the last revision that changed the fast Asp sources (it
+#: moves with each change of them). Its device-only files (the tool's
+#: DEVICE_ONLY) are listed, not compared.
+BASE = "e0debadd"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
@@ -1869,11 +1866,63 @@ def test_two_planes_with_slots_at_once(gpu):
     assert runs[0]["slots"] == 2 and runs[0]["device_planes"] == 2
 
 
+@pytest.mark.parametrize("broadcast", [False, True], ids=["np_img_psfs", "np_psf_1"])
+def test_a_caller_knows_the_slots_before_the_call(gpu, device, monkeypatch, broadcast):
+    """T6: ``n_slots`` gives the slots of a call, for the limits of the device memory
+    that hold three, two and one of them. It gives 0 where a slot does not hold every
+    placed pass (the call then runs one on the host), for planes under the floor, for
+    empty masks, and while another call holds the device."""
+    n, planes = 128, 3
+    inputs, fused = _point_cube(n, planes, broadcast, masks=["edge_box"], max_iter=[20])
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    written = {k: inputs[k].copy() for k in ("residual", "model")}
+    threads = {"processing_function_threads": planes}
+    call = gpu_asp._bind("clean_cube", (), inputs | written | options | threads)
+    boxes = gpu_asp._boxes(call)
+    placed = gpu_asp._placed(call, gpu_asp._placement("auto"), boxes)
+    assert gpu_asp.prepare(device, np.float64) is not None
+    sizes = gpu_asp._sizes(call, boxes, placed, gpu_asp.stage2_kernels(device))
+    slot = sum(sizes.values())
+    next_slot = slot - sizes["psf"] if broadcast else slot  # one PSF buffer for all
+
+    def told(limit=None, floor=0, mask_box=boxes[0][::2]):
+        return gpu_asp.n_slots(
+            np.float64,
+            (planes, n, n),
+            mask_box=mask_box,
+            one_psf=broadcast,
+            gpu_min_size=floor,
+            gpu_memory_limit=limit,
+        )
+
+    run, layouts = gpu_asp._run, []
+    monkeypatch.setattr(gpu_asp, "_run", lambda *a: (layouts.append(a[2]), run(*a))[1])
+    used = device.pool.used_bytes()  # the module's table fixture
+    for slots, memory in {
+        3: slot + 2 * next_slot,
+        2: slot + 2 * next_slot - 1,
+        1: slot + next_slot - 1,
+        0: slot - 1,
+    }.items():
+        assert told(used + memory) == slots
+        function = gpu_asp.bind(
+            "clean_cube", gpu_min_size=0, gpu_memory_limit=used + memory
+        )
+        fast_suite._call(function, inputs, planes, options)
+        layout = layouts.pop()
+        assert (layout.slots, layout.passes) == (slots, placed) or slots == 0, layout
+        assert (layout.passes == placed) == (slots > 0), layout
+        assert gpu.pop()["device_planes"] == planes
+    assert told() == planes
+    assert told(floor=n * n + 1) == told(mask_box=(0, 0)) == 0
+    with device.lock:  # another call holds the device
+        assert told() == 0
+
+
 def test_planes_with_and_without_slots(gpu, monkeypatch):
-    """T6: one slot for three planes cleaned at once (a plane that finds it
-    taken at its first write stays on the host, with no snapshot; a plane
-    that starts after the slot is free again may take it), and planes the
-    device never takes in the same cube: one without a budget, one whose mask
+    """T6: one slot for three planes and more threads (they are cleaned one after
+    the other, each in the slot, so that none needs the host's arrays), and planes
+    the device never takes in the same cube: one without a budget, one whose mask
     is below the search threshold, one declined (a PSF that is not finite,
     which the reference cleans)."""
     real = gpu_asp._layouts
@@ -1885,8 +1934,8 @@ def test_planes_with_and_without_slots(gpu, monkeypatch):
     inputs, fused = _point_cube(planes=3)
     options = KERNEL_CUBE | {"asp_fused_threshold": fused}
     _, runs = _check_gpu(gpu, inputs, threads=(3, 6), entry="clean_cube", **options)
-    assert all(r["slots"] == 1 and r["device_planes"] >= 1 for r in runs)
-    assert all(r["device_planes"] <= r["snapshots"] <= 3 for r in runs), runs
+    assert all(r["slots"] == 1 for r in runs)
+    assert all(r["device_planes"] == r["snapshots"] == 3 for r in runs), runs
     monkeypatch.setattr(gpu_asp, "_layouts", real)
     inputs, fused = _point_cube(planes=6, max_iter=(150, 0, 120, 100, 90, 80))
     edited = dict(inputs)
@@ -3505,24 +3554,24 @@ print("RESULT", json.dumps(out))
 """
 
 
-def _check_memory(c, reference, entry, slots):
-    """A T12 asp=gpu call: device steps on every slot's plane, one snapshot
-    each, no replay, the reference's bits."""
+def _check_memory(c, reference, entry, planes, slots):
+    """A T12 asp=gpu call: device steps on every plane, one snapshot each, no
+    replay, the reference's bits."""
     assert (c["path"], c["reason"], c["replays"]) == ("gpu", None, 0), c
-    assert (c["slots"], c["device_planes"]) == (slots, slots), c
-    assert c["snapshots"] == slots, c
+    assert (c["slots"], c["device_planes"]) == (slots, planes), c
+    assert c["snapshots"] == planes, c
     assert c["device_iterations"] > 0, c
     assert c["digest"] == reference, entry
 
 
 def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
-    """T12 (DESIGN §10): on 1024^2 float64 planes asp=gpu adds at most
-    asp=fast's host memory + 2 b N per plane with a slot (its replay snapshot)
-    + 5 %, and the pool's high-water is W D1 (+ 5 % at most; the 8 N PSF counted
+    """T12 (DESIGN §10): on 1024^2 float64 planes asp=gpu adds, for each slot, at
+    most asp=fast's host memory for one plane + 2 b N (its replay snapshot), + 5 %,
+    and the pool's high-water is W D1 (+ 5 % at most; the 8 N PSF counted
     once in the cube of one PSF plane); every call ran device steps without a
-    replay, with the reference's bits. The cube also runs with
-    one slot for its two planes (W cut below the planes cleaned at once): one
-    snapshot, so one 2 b N, and one D1. D1 is stage 1's slot: the calls with
+    replay, with the reference's bits. The cube also runs with one slot for its
+    two planes: they are cleaned one after the other, with the memory of one and
+    one D1. D1 is stage 1's slot: the calls with
     every stage-2 pass on the host (``_place="host"``) have it (and
     ``slot_sizes`` without a pass gives this D1). The calls at the placement
     table (the default) place the residual phase's and the objective's passes
@@ -3547,7 +3596,7 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
     d1 += layout["row_bytes"] * height + layout["result_bytes"]
     plane = max(c["added"] for c in result["clean"]["fast"])
     result["one_slot"]["reference"] = result["clean_cube"]["reference"]
-    # entry: (planes, slots); a slot per plane but in "one_slot"
+    # entry: (planes, slots); a slot for each plane but in "one_slot"
     for entry, (planes, slots) in {
         "clean": (1, 1),
         "clean_cube": (2, 2),
@@ -3558,9 +3607,9 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
         pool = slots * d1 - (slots - 1) * 8 * n  # one PSF buffer for every slot
         for kernel in ("gpu_host", "gpu"):
             for c in calls[kernel]:
-                _check_memory(c, calls["reference"], entry, slots)
-                bound = 1.05 * (fast_added + slots * 2 * b * n)
-                assert c["added"] <= bound, (entry, c["added"], fast_added, bound)
+                _check_memory(c, calls["reference"], entry, planes, slots)
+                bound = 1.05 * slots * (plane + 2 * b * n)
+                assert c["added"] <= bound, (entry, c["added"], plane, bound)
         for c in calls["gpu_host"]:
             assert pool <= c["pool_peak"] <= 1.05 * pool, (entry, c["pool_peak"], pool)
         # the slots at the placement table: D2 (slot_sizes with its passes), one PSF buffer for every slot
@@ -3578,6 +3627,21 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
             assert c["digest"] == calls["reference"], entry
             assert c["pool_peak"] == 0, c
             assert c["added"] <= 1.05 * fast_added, (entry, c["added"], fast_added)
+
+    # The estimate that a caller of the model update gets, with the slots of the call.
+    for entry, slots in (("clean", 1), ("clean_cube", 2), ("one_slot", 1)):
+        estimate = deconvolver_bytes(
+            "asp",
+            (1, 1, 2, 1024, 1024),
+            np.float64,
+            {"asp_residual_components": False},
+            mask_box=(height, width),
+            processing_function_threads=2,
+            n_planes_at_once=slots,
+            kernels="asp=gpu",
+        )
+        for c in result[entry]["gpu"]:
+            assert c["added"] <= estimate, (entry, c["added"], estimate)
 
 
 # ---------------------------------------------------------------- T13: --check and the prewarm

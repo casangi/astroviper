@@ -23,6 +23,7 @@ terms of one image are solved together. All results have the same form.
 3. Change the residual and the model in place. Do not copy a cube.
 4. Read `threshold_per_cycle` and `max_iter_per_cycle_updated` for each plane,
    and return a stop code for each plane.
+5. Add the memory that it needs beside the images to `deconvolver_bytes.py`.
 
 ## Shared parts
 
@@ -30,7 +31,8 @@ terms of one image are solved together. All results have the same form.
   depend on the loop gain. The components of Asp can increase the peak of a
   healthy residual, so Asp has no limit on the peak.
 - `include/clean_mask.hpp` has the mask that a caller gives: one byte for each
-  pixel (bool), or numbers of the type of the image. No kernel copies it.
+  pixel (bool), or numbers of the type of the image. No kernel copies it, except
+  where it shares memory with the residual or the model.
 - `processing_functions/include/fft.hpp` and `fft_passes.hpp` have the FFTs.
 
 ## Memory
@@ -42,15 +44,19 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   box, also for the scales of MT-MFS.
 - Planes with one PSF share the spectra of this PSF (`PsfSpectra` in
   `aspclean/include/asp_storage.hpp`).
-- Each plane that is being cleaned has work arrays of its own.
-  `n_planes_at_once` limits their number (`include/planes_at_once.hpp`), and the
-  threads that are left go to the FFTs of these planes. The result must not
-  depend on it.
+- Each plane that `asp` cleans has work arrays of its own. `n_planes_at_once`
+  limits the number of these planes (`include/planes_at_once.hpp`), and the threads
+  that are left go to their FFTs. The result must not depend on it. `hogbom` has
+  no such arrays: fewer planes at once only take longer.
 - A sum over an image is in the order of its rows. An array is not necessary for
   that: `irfft_rows_in_order` gives the rows in their order.
-- malloc can keep the arrays that a step before the kernel has freed. A kernel
-  with large arrays gives this memory back first (`give_back_free_memory` in
-  `processing_functions/include/work_buffer.hpp`).
+- malloc can keep arrays that are freed, those of the steps before the kernel too.
+  A kernel gives this memory back before it takes large arrays
+  (`give_back_free_memory` in `processing_functions/include/work_buffer.hpp`).
+- `deconvolver_bytes` tells a caller the largest memory of a model update, and
+  `auto_mask_bytes` (`image_analysis/make_auto_mask.py`) that of the automatic mask
+  before it. When an array changes, change the formula too. The tests compare both
+  with measured peaks.
 
 ## Asp
 
@@ -58,6 +64,9 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   with L-BFGS (`include/asp_lbfgs.hpp`, exposed as `aspclean.lbfgs_minimize`).
 - Convolutions are linear. A component near an edge has no response at the
   opposite edge.
+- A search keeps the spectrum of the residual beside its products with the scales
+  (`work_`, 16 bytes for each pixel), so one transform of the residual is enough
+  for all scales. The fits and the updates use the same array.
 - `asp_min_mask_coverage` is the smallest part of the flux of a component that
   must be inside the mask.
 - `asp_residual_components` starts a model update with components that have the

@@ -1,0 +1,275 @@
+"""The memory that a model update takes beside its images."""
+
+import math
+from collections.abc import Sequence
+
+import numpy as np
+
+from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.image_statistics import MAD_SAMPLES
+
+# What does not grow with the image: the libraries that the first model update of a
+# process loads, the stacks of the threads of the FFTs, the plans of the transforms, small
+# blocks that malloc keeps. Asp has more of them for each plane at once, whose thread has
+# its own arena. Not in it is the check of ``kernels``, which loads the code of all kernels
+# once in a process, those of the gridders, too.
+FIXED_BYTES = 8_000_000
+_FIXED_BYTES_OF_AN_ASP_PLANE = 5_000_000
+# Arrays of the kernels from this size on have mappings of their own, smaller ones come
+# from malloc (kMappedBytes in work_buffer.hpp).
+_SMALLEST_MAPPED_ARRAY = 4 << 20
+# The rows that Asp moves to and from the device at a time, for each of its planes
+# (kStagingBytes in asp_gpu_exec.hpp).
+_DEVICE_STAGING_BYTES = 8 << 20
+
+
+def deconvolver_bytes(
+    deconvolver: str,
+    residual_shape: Sequence[int],
+    dtype,
+    deconvolve_params: dict | None = None,
+    *,
+    mask_box: Sequence[int] | None = None,
+    processing_function_threads: int = 1,
+    n_planes_at_once: int | None = None,
+    kernels: str | dict | None = None,
+) -> int:
+    """Largest memory that a model update takes above the arrays it receives.
+
+    The arrays it receives are the residual, the point spread function, the model and the
+    mask. The number is an upper limit for the resident memory of the process. With it a
+    caller that knows how much memory it has can choose ``n_planes_at_once``.
+
+    Parameters
+    ----------
+    deconvolver : str
+        Name of the deconvolver.
+    residual_shape : sequence of int
+        Shape of the residual: ``(time, frequency, polarization, l, m)``, for ``mtmfs``
+        ``(time, taylor_term, polarization, l, m)``.
+    dtype : numpy.dtype or type
+        Type of the images, single or double precision.
+    deconvolve_params : dict or None, optional
+        Parameters of the model update. Those with an effect here are ``scales`` and
+        ``mask_threshold`` for ``mtmfs``, ``asp_residual_components`` for ``asp``, and for
+        ``asp=gpu`` those that keep a call off the device.
+    mask_box : sequence of int or None, optional
+        Rows and columns of the smallest box around the pixels of the clean mask, of the
+        plane where it is largest. ``None`` (default) for a box over the whole image, the
+        largest that a mask can have.
+    processing_function_threads : int, optional
+        Threads of the model update.
+    n_planes_at_once : int or None, optional
+        The most planes that are cleaned at the same time; ``None`` (default) for as many as
+        threads.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    int
+        Bytes of main memory.
+
+    Raises
+    ------
+    KeyError
+        The deconvolver has no estimate.
+
+    Notes
+    -----
+    The number was above the measured peak of each of about 190 model updates of images
+    from 300 x 324 to 5400 x 5400 and up to 16001 x 101 pixels. It is 1.01 to 1.2 times
+    the peak for images of 2000 x 2000 pixels and more whose mask is the whole image, if
+    Asp has its residual-shaped components. Elsewhere it is up to about 3 times the peak:
+    it counts arrays that a model update does not always need, or not all at the same
+    time, as with a smaller mask, with points as the only components or with four planes
+    at once. Images of some hundred pixels need less than the part that does not grow
+    with the image.
+
+    The mask is one of bools or of the type of the images, which is read where it lies.
+    One of another type takes an array of the type of the images more.
+
+    With ``asp=gpu`` a model update cleans no more planes at once than have a place on the
+    device: ``astroviper._kernels.gpu.aspclean.n_slots`` tells how many these are, and the
+    smaller of the two is the ``n_planes_at_once`` for this function. Where no place holds
+    all the arrays of a plane, or another call uses the device, the planes need up to the
+    memory of ``asp=fast``. The start of the device in a process takes about 0.2 GB once,
+    which is not in the number.
+    """
+    if deconvolver not in _BYTES:
+        raise KeyError(
+            f"No estimate for the deconvolver {deconvolver!r}; there is one for: "
+            f"{', '.join(_BYTES)}."
+        )
+    residual_shape = tuple(residual_shape)
+    # Only the kernels of Asp differ in their memory.
+    kernel, placement = "ref", None
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        choice = parse_kernels(kernels)
+        kernel = choice.selection.get("asp", "ref")
+        if kernel == "gpu":
+            from astroviper._kernels.gpu import aspclean
+
+            least = choice.gpu_min_size.get("asp", aspclean.DEFAULT_MIN_SIZE)
+            if math.prod(residual_shape[-2:]) >= least:
+                placement = aspclean.PLACEMENT
+    threads = max(1, processing_function_threads)
+    at_once = threads if n_planes_at_once is None else n_planes_at_once
+    planes = min(threads, at_once, math.prod(residual_shape[:-2]))
+    images = _BYTES[deconvolver](
+        residual_shape,
+        np.dtype(dtype).itemsize,
+        deconvolve_params or {},
+        residual_shape[-2:] if mask_box is None else tuple(mask_box),
+        threads,
+        planes,
+        kernel,
+        placement,
+    )
+    return FIXED_BYTES + int(images)
+
+
+def _half_spectrum(shape, itemsize=8):
+    """The half spectrum of an image of real numbers."""
+    return 2 * itemsize * shape[0] * (shape[1] // 2 + 1)
+
+
+def _fft_buffers(threads, shape, itemsize=8):
+    """The 16 rows or columns that each thread transforms at a time (fft_passes.hpp),
+    with what pocketfft needs for them. Where the block of the columns has a mapping of
+    its own, malloc keeps a smaller one of another grid beside it."""
+    buffers = itemsize * (40 * shape[0] + 20 * shape[1])
+    is_mapped = 32 * itemsize * shape[0] >= _SMALLEST_MAPPED_ARRAY
+    return threads * (buffers + is_mapped * _SMALLEST_MAPPED_ARRAY)
+
+
+def _asp_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):
+    """Each plane that is being cleaned is in the phase of the residual-shaped components,
+    whose arrays have the size of the box of the mask, or in the iterations after it. Its
+    spectra of the PSF count for it alone: planes with the same PSF share them only where
+    their masks or their components give the same grids."""
+    image, pixels, in_box = shape[-2:], math.prod(shape[-2:]), math.prod(box)
+    padded = [fft.next_fast_len((3 * n + 1) // 2, real=False) for n in image]
+    box_grid = [fft.next_fast_len(max(1, 2 * n - 1), real=False) for n in box]
+
+    # The device keeps the arrays of the passes that it runs, each from a size of its
+    # grid on. It does not take every call.
+    on_device = (
+        placement is not None
+        and not params.get("record_iteration_history", False)
+        and not params.get("asp_stop_after_hogbom_run", False)
+        and params.get("asp_fused_threshold", 0.0) >= 0
+    )
+
+    def placed(grid, *passes):
+        return on_device and all(
+            math.prod(grid) >= (placement[p] or math.inf) for p in passes
+        )
+
+    # The phase: the masks of the scales in a byte for each pixel, four images of the
+    # box, the rows of the spectrum of one, and the spectrum of the PSF, which the device
+    # gets before the images.
+    images, psf = 32 * in_box, _half_spectrum(box_grid)
+    if placed(box_grid, "residual_phase"):
+        phase = pixels + max(images, psf)
+    else:
+        phase = pixels + images + _half_spectrum((box[0], box_grid[1])) + psf
+
+    # The iterations: the masks; a copy of the residual and the model (not the reference);
+    # one array for two spectra of the image in a search, the rows of a padded one in an
+    # update, or these and an image in a fit; and the spectra of the PSF, that on the padded
+    # grid and those on the grids of the fits, which together are not larger (PsfSpectra).
+    copies = 0 if kernel == "ref" else 2 * itemsize * pixels
+    rows, psf = _half_spectrum((image[0], padded[1])), _half_spectrum(padded)
+    work = max(
+        0 if placed(image, "masks", "noise", "search") else 2 * _half_spectrum(image),
+        0 if placed(padded, "scale_update", "padded_convolve") else rows,
+        0 if placed(padded, "objective") else rows + 8 * pixels,
+    )
+    psf_on_device = placed(
+        padded, "psf", "scale_update", "padded_convolve", "objective"
+    )
+    iterations = pixels + copies + work + (1 if psf_on_device else 2) * psf
+
+    if not params.get("asp_residual_components", True):
+        phase = 0
+    plane = max(phase, iterations) + _FIXED_BYTES_OF_AN_ASP_PLANE
+    if on_device:
+        plane += _DEVICE_STAGING_BYTES
+    longest = np.maximum(padded, box_grid).tolist()
+    return planes * plane + _fft_buffers(threads, longest)
+
+
+def _hogbom_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):
+    """The images are cleaned in place. The statistics of the residual at the end take
+    more: four arrays of the pixels of the median (plane_residual_statistics)."""
+    step = math.ceil(math.sqrt(math.prod(shape[-2:]) / MAD_SAMPLES))
+    return 32 * math.prod(math.ceil(n / step) for n in shape[-2:])
+
+
+def _mtmfs_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):
+    """The planes are cleaned one after the other, after a check of the Taylor Hessian in
+    the Fourier plane. The parts are those of ``mtmfs_clean.cpp``."""
+    terms, image, pixels = shape[1], shape[-2:], math.prod(shape[-2:])
+    scales = [s for s in params.get("scales", ()) if s <= min(image) // 2]
+    scales = sorted({0.0, *scales})
+    spectrum = _half_spectrum(image, itemsize)
+    is_binary = params.get("mask_threshold", 0.9) > 0
+    weight = 1 if is_binary else itemsize
+
+    # The pixels that are searched for each scale: the box of the mask grows by the
+    # scale, and a border of the image is left out.
+    boxes = [
+        [
+            max(0, min(n - 2 * int(1.5 * s), b + 2 * math.ceil(s) if is_binary else n))
+            for n, b in zip(image, box, strict=True)
+        ]
+        for s in scales
+    ]
+    searched = [math.prod(b) for b in boxes]
+    # The scales around their centre, and the PSF and its convolutions with two scales
+    # around its peak, these only as far as two searched pixels are from each other.
+    support = [min(n, int(20 * math.hypot(4, scales[-1]))) for n in image]
+    reach = [max(1, 2 * max(sides) - 1) for sides in zip(*boxes, strict=True)]
+    scale_patches = len(scales) * math.prod(support) * itemsize
+    psf_patches = (2 * terms - 1) * math.comb(len(scales) + 1, 2) * itemsize
+    psf_patches *= math.prod(min(n, r) for n, r in zip(support, reach, strict=True))
+
+    set_up = (len(scales) + 2) * spectrum + weight * sum(searched)
+    masks = set_up + weight * pixels
+    right_hand_sides = max(
+        (terms + 1 + len(scales) - s) * spectrum
+        + terms * itemsize * sum(searched[: s + 1])
+        + weight * sum(searched)
+        for s in range(len(scales))
+    )
+    iterations = (terms + 1) * itemsize * sum(searched) + terms * itemsize * pixels
+    iterations += weight * sum(searched)
+    residual_after_them = (terms + 2) * spectrum
+    clean = scale_patches + max(
+        masks,
+        psf_patches + max(set_up, right_hand_sides, iterations),
+        residual_after_them,
+    )
+
+    # The check has the spectra of the PSF and three arrays of the size of an image. It
+    # frees them, but malloc can keep them. The kernel gives this memory back before it
+    # maps its arrays; those from malloc do not always fit into it.
+    check = (2 * terms + 2) * spectrum
+    kept = check if spectrum < _SMALLEST_MAPPED_ARRAY else 0
+    return (
+        max(check, kept + clean)
+        + (shape[0] * shape[2] + 1) * pixels  # the search regions of the planes
+        + _fft_buffers(threads, image, itemsize)
+    )
+
+
+_BYTES = {
+    "hogbom": _hogbom_bytes,
+    "hogbom_many_threads": _hogbom_bytes,
+    "asp": _asp_bytes,
+    "mtmfs": _mtmfs_bytes,
+}
