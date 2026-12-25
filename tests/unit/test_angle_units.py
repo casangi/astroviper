@@ -27,6 +27,9 @@ EXCEPTIONS = {
     "processing_functions/imaging/config_check/mosaic.py": (
         "gives the distances of the pointings in its error in arcmin"
     ),
+    "processing_functions/imaging/config_check/predicates.py": (
+        "gives the sizes of the pixels in its error in arcsec"
+    ),
     "processing_functions/imaging/config_check/wide_field.py": (
         "gives the radii of the beams in its warning in arcmin"
     ),

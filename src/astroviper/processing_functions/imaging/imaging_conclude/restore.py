@@ -1359,7 +1359,7 @@ def restore_image(
 
     Notes
     -----
-    A square pixel grid (``|delta_l| == |delta_m|``) is assumed, as in the PSF
+    A square pixel grid (``|delta_l| == |delta_m|``) is required, as in the PSF
     Gaussian fit.  Frequencies whose beam-fit parameters are non-finite or
     non-positive have no defined clean beam; without ``restoring_beam`` their
     restored plane falls back to the residual (the model cannot be restored
@@ -1382,6 +1382,10 @@ def restore_image(
     spreads over the corrected image.
     """
     import pandas as pd
+
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        require_square_pixels,
+    )
 
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check.predicates import (
@@ -1479,9 +1483,9 @@ def restore_image(
     # = [major, minor, pa] FWHM/angle in radians.
     beam = img_xds[beam_name].values
 
-    # Pixel size in radians (square pixels assumed, as in the PSF fit).
-    l = img_xds["l"].values
-    delta = abs(float(l[1] - l[0]))
+    delta = require_square_pixels(
+        [img_xds[axis].values[1] - img_xds[axis].values[0] for axis in ("l", "m")]
+    )
     products, array_timing = restore_image_arrays(
         residual,
         model,
@@ -2001,6 +2005,9 @@ def prepare_continuum_restoration(
         ``(time, taylor_term, polarization, beam_params)``; ``pixel_size`` in
         radians.
     """
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        require_square_pixels,
+    )
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
     )
@@ -2070,7 +2077,9 @@ def prepare_continuum_restoration(
         )
     beam_taylor = beam_taylor.transpose(*expected_beam_dims)
 
-    pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
+    pixel_size = require_square_pixels(
+        [img_xds[axis].values[1] - img_xds[axis].values[0] for axis in ("l", "m")]
+    )
 
     return {
         "residual_da": residual_da,

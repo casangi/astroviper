@@ -50,7 +50,8 @@ _MOSAIC_IMAGE_PARAMS_DOC = (
     "phase centres of the data by default, its node task needs it, and the processing\n"
     'functions take ``"fk5"`` without it. The image has one time plane. ``fft_padding``,\n'
     "at least 1.05, is required. It pads the grid of the point spread function; the\n"
-    "gridder chooses the size of its own grid from the beams."
+    "gridder chooses the size of its own grid from the beams. ``cell_size`` is in radians.\n"
+    "A restored image and an automatic mask need square pixels."
 )
 
 _CONTINUUM_IMAGE_PARAMS_DOC = (

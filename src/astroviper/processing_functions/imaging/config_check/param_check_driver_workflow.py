@@ -40,7 +40,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         If the primary-beam limit is not a real scalar.
     ValueError
         If memory mode, backend, output policy, FFT library or restoring beam is
-        invalid.
+        invalid, or if the pixels of a restored image are not square.
     NotImplementedError
         If no imager has the mode (a continuum mosaic), or for the first round of
         ``find_continuum`` in a mosaic.
@@ -126,6 +126,17 @@ def check_driver_workflow(config, *, mode, require_complete=False):
                 image_params["image_size"],
                 image_params["cell_size"],
             )
+
+    # --- Square pixels ---
+    # A dirty image and a model image may have others.
+    if config.get("restore", False) or config.get("auto_mask_params") is not None:
+        image_params = require_mapping("image_params", config.get("image_params", {}))
+        if "cell_size" in image_params:
+            from astroviper.processing_functions.imaging.config_check.predicates import (
+                require_square_pixels,
+            )
+
+            require_square_pixels(image_params["cell_size"])
 
     # --- Cutoff of a primary-beam corrected restore to a target ---
     # Below 1e-3 the float32 rounding of the residual divided by the primary

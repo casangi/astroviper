@@ -433,12 +433,13 @@ def make_auto_mask(
         with ``min_percent_change`` at or above 0 and ``threshold_reached``,
         did not change or changed by less than that percentage.
     """
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check.predicates import (
-            check_auto_mask_params,
-            check_primary_beam_limit,
-        )
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        check_auto_mask_params,
+        check_primary_beam_limit,
+        require_square_pixels,
+    )
 
+    if not input_checked:
         check_auto_mask_params(auto_mask_params)
         check_primary_beam_limit(primary_beam_limit)
         fft.check_fft_backend(fft_backend)
@@ -478,7 +479,9 @@ def make_auto_mask(
     beam = beam.transpose(*plane_dims, ...).values
     sidelobe = img_xds[group["max_sidelobe_point_spread_function"]]
     sidelobe = sidelobe.transpose(*plane_dims).values
-    delta = abs(float(img_xds.l[1] - img_xds.l[0]))
+    delta = require_square_pixels(
+        [img_xds[axis].values[1] - img_xds[axis].values[0] for axis in ("l", "m")]
+    )
     stokes = img_xds.polarization.values
 
     if planes_stopped is None:

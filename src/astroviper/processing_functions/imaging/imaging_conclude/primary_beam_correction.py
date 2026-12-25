@@ -91,6 +91,9 @@ def correct_sky_by_primary_beam(
     import pandas as pd
     import xarray as xr
 
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        require_square_pixels,
+    )
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         clean_beam_grid,
         clean_beam_kernel_ft,
@@ -139,8 +142,9 @@ def correct_sky_by_primary_beam(
     residual = residual_da.values
     beam = img_xds[residual_group[beam_fit_params_key]].values
     nt, nf, npol, ny, nx = residual.shape
-    l = img_xds["l"].values
-    delta = abs(float(l[1] - l[0]))
+    delta = require_square_pixels(
+        [img_xds[axis].values[1] - img_xds[axis].values[0] for axis in ("l", "m")]
+    )
     workers = processing_function_threads
 
     corrected = np.empty_like(residual)

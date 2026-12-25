@@ -182,6 +182,34 @@ def check_restoration_output(value):
         )
 
 
+def require_square_pixels(cell_size):
+    """Return the one size of the pixels along ``l`` and ``m``.
+
+    The clean beam of a restored image and the kernel of an automatic mask have one size
+    of a pixel. With another one along ``m`` the beam gets a wrong area, and with it the
+    integrated flux of every source is wrong by the ratio of the two sizes.
+
+    Parameters
+    ----------
+    cell_size : sequence of float
+        Cell sizes along ``l`` and ``m`` in radians; their signs are ignored.
+
+    Returns
+    -------
+    float
+        The size along ``l``, in radians.
+    """
+    along_l, along_m = (abs(float(size)) for size in cell_size)
+    if not math.isclose(along_l, along_m, rel_tol=1e-6):
+        arcsec = [round(math.degrees(size) * 3600.0, 6) for size in (along_l, along_m)]
+        raise ValueError(
+            "A restored image and an automatic mask need square pixels, not pixels of "
+            f"{arcsec[0]} x {arcsec[1]} arcsec: give both axes of "
+            "image_params['cell_size'] the same size."
+        )
+    return along_l
+
+
 def check_restoring_beam(value):
     """Require an explicit target beam ``[major, minor, pa]`` in radians.
 

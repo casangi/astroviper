@@ -122,6 +122,9 @@ of the primary beam spreads over the corrected image. The cutoff is
 `primary_beam_limit` for continuum imaging and direct restore calls; cube
 imaging restores at `cycle_control_params['primary_beam_limit']`, or at 0.2
 for 0.
+A restore and an automatic mask need square pixels, because their beam has one
+size of a pixel: `require_square_pixels` refuses other ones in the drivers and
+where the beam is made.
 `beam_fit_params_sky_restored` can be kept only with `restore=True`. Whether
 the target contains a plane's PSF beam, and whether that plane has a PSF fit,
 is known only after the PSF fit: the cube restore keeps the residual of such a

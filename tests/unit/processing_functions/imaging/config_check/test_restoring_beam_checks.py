@@ -128,8 +128,8 @@ def test_a_target_requires_restore(mode):
 
 @pytest.mark.parametrize("mode", MODES)
 def test_the_major_axis_must_be_smaller_than_the_image(mode):
-    # 40 x 32 pixels of 1 by 2 arcsec: the smaller extent is 32 arcsec.
-    image_params = {"image_size": [40, 32], "cell_size": [-2 * ARCSEC, ARCSEC]}
+    # 40 x 32 pixels of 1 arcsec: the smaller extent is 32 arcsec.
+    image_params = {"image_size": [40, 32], "cell_size": [-ARCSEC, ARCSEC]}
     below = [np.nextafter(32 * ARCSEC, 0.0), ARCSEC, 0.0]
     config = {"restore": True, "restoring_beam": below, "image_params": image_params}
     before = deepcopy(config)
@@ -145,6 +145,16 @@ def test_the_major_axis_must_be_smaller_than_the_image(mode):
                 },
                 mode=mode,
             )
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_restored_image_needs_square_pixels(mode):
+    """The clean beam has one size of a pixel."""
+    config = {"image_params": {"cell_size": [-15 * ARCSEC, 7.5 * ARCSEC]}}
+    check_driver_workflow({**config, "restore": False}, mode=mode)
+    for option in ({"restore": True}, {"restore": False, "auto_mask_params": {}}):
+        with pytest.raises(ValueError, match="square pixels.* 15.0 x 7.5 arcsec"):
+            check_driver_workflow({**config, **option}, mode=mode)
 
 
 def _restore_cutoff(mode, limit):

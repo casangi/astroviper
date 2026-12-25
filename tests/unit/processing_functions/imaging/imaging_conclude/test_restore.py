@@ -1323,6 +1323,21 @@ def test_restoring_beam_in_arcseconds_is_refused_on_a_direct_call():
         restore_image(_target_inputs(np.float32), restoring_beam=[1.2, 1.0, 0.5])
 
 
+def test_the_integrated_flux_is_that_of_the_model():
+    """With pixels that are not square the beam would have another area."""
+    pixel, major, minor = 1.0e-3, 9.0, 6.0
+    xds = _make_restore_xds(
+        beams={(0, 0): (major * pixel, minor * pixel, 0.6)}, dtype=np.float64
+    )
+    narrow = xds.assign_coords(m=xds.m / 2)
+    restore_image(xds)
+    beam_area = np.pi * major * minor / (4 * np.log(2))
+    flux = xds["SKY_RESTORED"].sum(["l", "m"]) / beam_area
+    np.testing.assert_allclose(flux, 1.0, rtol=1e-7)
+    with pytest.raises(ValueError, match="square pixels, not pixels of 206.2"):
+        restore_image(narrow)
+
+
 @pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
 def test_a_corrected_restore_to_a_target_refuses_a_cutoff_below_1e_3(output):
     """Accepted: the cutoff 1e-3, the apparent image alone and no target."""

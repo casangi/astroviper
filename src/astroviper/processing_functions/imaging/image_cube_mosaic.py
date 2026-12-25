@@ -103,7 +103,8 @@ def image_cube_mosaic(
         phase centres of the data by default, its node task needs it, and the processing
         functions take ``"fk5"`` without it. The image has one time plane. ``fft_padding``,
         at least 1.05, is required. It pads the grid of the point spread function; the
-        gridder chooses the size of its own grid from the beams.
+        gridder chooses the size of its own grid from the beams. ``cell_size`` is in radians.
+        A restored image and an automatic mask need square pixels.
     imaging_weights_params : dict
         ``weighting`` must be ``"natural"``. The other weightings are not
         implemented for a mosaic.
