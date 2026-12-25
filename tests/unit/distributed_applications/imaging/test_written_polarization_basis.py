@@ -138,8 +138,11 @@ def _stokes_normalization(values, correlations):
 
 
 @pytest.mark.parametrize("basis, correlations, stokes", CASES)
+@pytest.mark.parametrize(
+    "single_precision_image", [False, True], ids=["double", "single"]
+)
 def test_cube_writes_kept_normalizations_in_the_stokes_basis(
-    tmp_path, processing_sets, made, basis, correlations, stokes
+    tmp_path, processing_sets, made, basis, correlations, stokes, single_precision_image
 ):
     """Every channel's kept normalizations are written as the Stokes
     transform (its real part) of the sums of each correlation."""
@@ -159,12 +162,16 @@ def test_cube_writes_kept_normalizations_in_the_stokes_basis(
                 "uv_sampling_normalization",
             ],
             processing_set_data_group_name="base",
-            single_precision_image=False,
+            single_precision_image=single_precision_image,
             n_mapping_parallelism={"frequency": 2},
         )
-    written = xr.open_zarr(image_store)
+    written = load_image(image_store)
+    issues = check_image(written)
+    assert not issues, str(issues)
     assert list(written.polarization.values) == stokes
     for name in ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION"):
+        assert written[name].dtype == np.float64
+        assert written[name].dims == ("time", "frequency", "polarization")
         for frequency in written.frequency.values:
             np.testing.assert_allclose(
                 written[name].sel(frequency=[frequency]).values,

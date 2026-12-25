@@ -42,7 +42,7 @@ imaging_data_variables_and_dims_double_precision = {
     "uv_sampling": {"dims": full_dims_uv, "dtype": "<c16", "name": "UV_SAMPLING"},
     "uv_sampling_normalization": {
         "dims": norm_dims,
-        "dtype": "<c16",
+        "dtype": "<f8",
         "name": "UV_SAMPLING_NORMALIZATION",
     },
     "point_spread_function": {
@@ -53,7 +53,7 @@ imaging_data_variables_and_dims_double_precision = {
     "visibility": {"dims": full_dims_uv, "dtype": "<c16", "name": "VISIBILITY"},
     "visibility_normalization": {
         "dims": norm_dims,
-        "dtype": "<c16",
+        "dtype": "<f8",
         "name": "VISIBILITY_NORMALIZATION",
     },
     "sky_deconvolved": {
