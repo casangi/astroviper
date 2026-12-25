@@ -982,6 +982,35 @@ def test_what_a_report_tells_of_the_input(processing_set, monkeypatch, most_read
     assert input_report._cell_text((3.0, ["a", "b"])) == "3, a, b"
 
 
+def test_centre_of_the_image_against_the_field(processing_set):
+    """The section on the input takes the centre in the frame of the image: the same two
+    numbers in FK5 are another direction than those of the field in ICRS."""
+    import types
+
+    from astroviper.distributed_applications.imaging.reports_generation import (
+        input_report,
+    )
+
+    run_input = input_report.read_input(
+        {"ps_store": processing_set, "processing_set_data_group_name": "base"}
+    )
+    in_icrs, in_fk5 = (
+        SkyCoord(*PC, unit="rad", frame=name) for name in ("icrs", "fk5")
+    )
+    distance = in_icrs.separation(in_fk5).arcsec
+    assert 0.01 < distance < 0.1
+    for centre, ending in (
+        ((PC, "icrs"), '(icrs), 0" from it.'),
+        ((PC, "fk5"), f'(fk5), {distance:.4g}" from it.'),
+        (None, "(icrs)."),
+    ):
+        document = RecordedReport()
+        input_report.add_input(
+            document, run_input, types.SimpleNamespace(centre=centre)
+        )
+        assert document.arguments("text")[-1][0].endswith(ending)
+
+
 def test_report_without_the_input(processing_set, tmp_path):
     """The input is not there any more, or cannot be read: this is told, and what needs it
     is left out, here the mark of the shortest baseline and the coverage of the uv

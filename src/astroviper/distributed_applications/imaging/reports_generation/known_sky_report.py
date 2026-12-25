@@ -161,7 +161,7 @@ class KnownSkyComparison(RunImages):
         try:
             frames = check_known_sky_grid(known_sky_xds, img_xds)
         except ValueError as error:
-            self.notes.append(self._other_grid(img_xds, error))
+            self.notes.append(self._other_grid(error))
             return False
         if frames:
             self.notes.append(
@@ -181,25 +181,22 @@ class KnownSkyComparison(RunImages):
                 )
         return True
 
-    def _other_grid(self, img_xds, error):
+    def _other_grid(self, error):
         """The note on a known sky whose pixels are not those of the image."""
         from astroviper.distributed_applications.reports.figure_style import (
             angle_unit,
             number_text,
         )
-        from astroviper.processing_functions.visibility_prediction.image_point_sources import (
-            image_reference_direction,
-        )
 
         cells = [float(axis[1] - axis[0]) for axis in (self.l, self.m)]
         size = [len(self.l), len(self.m)]
         unit, factor = angle_unit(self.cell_size, beam=True)
-        direction = image_reference_direction(img_xds)
         params = {"image_store": "sky.img.zarr", "image_size": size, "cell_size": cells}
         frame = ""
-        if direction is not None:
-            params["phase_direction"] = direction[0].tolist()
-            frame = f" (a direction in {direction[1]})"
+        if self.centre is not None:
+            direction, frame = self.centre
+            params["phase_direction"] = direction.tolist()
+            frame = f" (a direction in {frame})"
         return (
             f"No comparison with the true sky: {self.known_sky_image} has other pixels "
             f"than the image: {error}. The image has {size[0]} \N{MULTIPLICATION SIGN} "

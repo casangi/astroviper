@@ -530,17 +530,10 @@ def _direction_text(images, places):
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         inverse_sin_project,
     )
-    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
-        image_reference_direction,
-    )
 
-    try:
-        reference = image_reference_direction(images.images)
-    except ValueError:  # another projection
-        reference = None
-    if reference is None:
+    if images.centre is None:
         return [""] * len(places)
-    centre, frame = reference
+    centre, frame = images.centre
     right_ascension, declination = inverse_sin_project(centre, np.asarray(places)).T
     return [
         f"{text} ({frame})"
