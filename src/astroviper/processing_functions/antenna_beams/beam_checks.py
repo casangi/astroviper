@@ -214,6 +214,7 @@ def check_elevations(
         :func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.azimuth_axis_positions`
         without ``mount``: the axis of an equatorial mount is not its vertical.
     pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], rad
+        An antenna without a direction (NaN) does not count.
     direction_frame : {"icrs", "fk5"}
         Frame of ``pointing_ra_dec``.
     packed_beam_models : list of dict
@@ -238,23 +239,24 @@ def check_elevations(
         ]
     )
     elevation = np.degrees(elevation)
-    if elevation.min() < 0:
+    if np.any(elevation < 0):
         logger.warning(
             f"{np.mean(elevation < 0):.1%} of the pointings (each antenna at each time) "
-            f"are below the horizon, the lowest at the elevation {elevation.min():.1f} deg."
+            "are below the horizon, the lowest at the elevation "
+            f"{np.nanmin(elevation):.1f} deg."
             + (
                 " The times, the positions of the antennas and the directions do not fit "
                 "each other."
-                if elevation.max() < 0
+                if np.nanmax(elevation) < 0
                 else ""
             )
         )
     for i_model in np.unique(beam_model_map):
         grid = np.degrees(packed_beam_models[i_model].get("elevation", [0.0]))
         of_model = elevation[:, beam_model_map == i_model]
-        if grid.size > 1 and (of_model.min() < grid[0] or of_model.max() > grid[-1]):
+        if grid.size > 1 and np.any((of_model < grid[0]) | (of_model > grid[-1])):
             logger.warning(
                 f"Beam model {i_model} is for elevations of {grid[0]:.1f} to "
-                f"{grid[-1]:.1f} deg and its antennas have {of_model.min():.1f} to "
-                f"{of_model.max():.1f} deg: outside it is taken at the nearest end."
+                f"{grid[-1]:.1f} deg and its antennas have {np.nanmin(of_model):.1f} to "
+                f"{np.nanmax(of_model):.1f} deg: outside it is taken at the nearest end."
             )

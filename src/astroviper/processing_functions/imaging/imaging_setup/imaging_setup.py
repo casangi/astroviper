@@ -1039,6 +1039,9 @@ def imaging_setup_single_field(
     import toolviper.utils.logger as logger
     import xarray as xr
 
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        baselines_with_direction,
+    )
     from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
         point_spread_function_gaussian_fit,
     )
@@ -1091,7 +1094,7 @@ def imaging_setup_single_field(
         # flagged, in all correlations: the gridders look at the visibility, at uvw and at
         # the imaging weight, which comes from the parallel hands alone, and the weight
         # matrix looks at the weights. So does a sample beyond the uv grid: the PSF does
-        # not have it.
+        # not have it. And one of an antenna without a direction: its beam is not known.
         uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
         for ms_xdt in ps_xdt.values():
             data_group = ms_xdt.attrs["data_groups"][ps_data_group_name]
@@ -1099,14 +1102,15 @@ def imaging_setup_single_field(
                 ms_xdt[data_group[role]]
                 for role in ("correlated_data", "weight", "uvw")
             )
+            sample = ("time", "baseline_id")
             is_used = (
                 (weight > 0)
                 & np.isfinite(weight)
                 & np.isfinite(visibility)
                 & np.isfinite(uvw).all("uvw_label")
+                & xr.DataArray(baselines_with_direction(ms_xdt), dims=sample)
             )
             if uv_grid is not None:
-                sample = ("time", "baseline_id")
                 on_grid = samples_on_uv_grid(
                     uvw.transpose(*sample, "uvw_label").values,
                     ms_xdt.frequency.values,

@@ -161,13 +161,27 @@ def mean_round_beam(
         From
         :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`.
         A channel without data has the mean of the other channels.
+
+    Raises
+    ------
+    ValueError
+        If a beam model depends on the elevation, and no antenna with data has a direction.
     """
     frequency = np.atleast_1d(frequency)
     antennas = _antennas_of_the_beam(
         ps_xdt, frequency.size, ms_data_group_name, image_channel
     )
+    models = _pack(beam_models, frequency, beam_params)
+    if antennas["elevation"] is None and any(
+        np.size(model.get("elevation", 0.0)) > 1 for model in models
+    ):
+        raise ValueError(
+            "The beams depend on the elevation, and no antenna with data has a direction in "
+            f"the pointing tables of the Measurement Sets {list(ps_xdt)}. "
+            "pointing='phase_center' lets every antenna point at the phase centre."
+        )
     return make_round_beam(
-        _pack(beam_models, frequency, beam_params),
+        models,
         antennas["beam_model_map"],
         frequency,
         antennas["elevation"],

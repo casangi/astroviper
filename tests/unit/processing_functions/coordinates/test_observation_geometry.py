@@ -175,8 +175,9 @@ def test_every_antenna_points_at_the_phase_center_without_a_table():
 
 def test_the_pointing_is_interpolated_between_the_samples_of_an_antenna():
     """Each antenna turns about an axis of its own with 1e-3 rad/s and passes the right
-    ascension 0 at 2 s. Along the chord between two samples 3 s apart the direction is
-    up to 4e-10 rad from that of the steady turn."""
+    ascension 0 at 2 s. The table has a sample every 0.3 s, a third of an integration.
+    Along the chord between two samples that are an integration apart the direction is less
+    than 1e-10 rad from that of the steady turn."""
     start = unit_vector(np.stack([np.zeros(4), [0.4, -0.9, 0.0, 1.2]], axis=-1))
     ahead = np.cross([0.0, 0.0, 1.0], start) + [[0, 0, 0.5]]
     ahead -= np.sum(ahead * start, axis=-1, keepdims=True) * start
@@ -186,11 +187,13 @@ def test_the_pointing_is_interpolated_between_the_samples_of_an_antenna():
         angle = 1e-3 * (np.asarray(time)[:, None, None] - 2.0)
         return np.cos(angle) * start + np.sin(angle) * ahead
 
-    table_time = np.array([3.0, 0.0, 2.7, 1.0, -1.0, 2.0, 4.0])  # in any order
+    # -0.2 to 4 s, and two times of the data, in any order
+    table_time = np.append(np.arange(-2, 41, 3) / 10, [0.0, 2.7])[::-1]
     x, y, z = np.moveaxis(direction(table_time), -1, 0)
     table = np.stack([np.arctan2(y, x), np.arcsin(z)], axis=-1)  # -pi to pi
-    table[[2, 3, 5], 1] = np.nan  # the antenna 1 has no sample from 0 to 3 s
-    table[2, 3, 1] = np.nan
+    # The samples of antenna 1 at 0.4 and 1.3 s are an integration apart.
+    table[np.isin(table_time, [0.7, 1.0]), 1] = np.nan
+    table[table_time == 2.7, 3, 1] = np.nan
     ms_xdt = measurement_set()
     names = ms_xdt["antenna_xds"].antenna_name.values
     set_pointing_table(ms_xdt, table_time, table[:, ::-1], names[::-1])
@@ -201,7 +204,7 @@ def test_the_pointing_is_interpolated_between_the_samples_of_an_antenna():
     np.testing.assert_allclose(unit_vector(ra_dec), expected, rtol=0, atol=1e-9)
     # equal times: the values of the table
     np.testing.assert_array_equal(ra_dec[0], table[1])
-    np.testing.assert_array_equal(ra_dec[3, [0, 2]], table[2, [0, 2]])
+    np.testing.assert_array_equal(ra_dec[3, [0, 2]], table[0, [0, 2]])
 
 
 @pytest.mark.parametrize("layout", ["vla.d", "alma.cycle8.3"])
@@ -235,29 +238,56 @@ def test_a_pointing_table_in_azimuth_and_elevation(layout):
     )
 
 
-def test_a_sample_holds_for_two_steps_of_its_antenna():
-    """The data are at 0 to 3.6 s, the first of them two steps before the table, with
-    other rounding errors."""
+@pytest.mark.parametrize("frame", ["icrs", "fk5"])
+def test_an_antenna_without_samples_has_no_direction(frame):
+    """The data are at 0, 0.9, 1.8, 2.7 and 3.6 s. An antenna can be anywhere where its
+    table has a gap longer than an integration."""
     ms_xdt = measurement_set()
     names = ms_xdt["antenna_xds"].antenna_name.values
-    table = np.random.default_rng(5).uniform(0.1, 0.2, (4, N_ANTENNA, 2))
-    set_pointing_table(ms_xdt, [1.4, 2.1, 2.8, 3.5], table)
-    ra_dec = calculate_observation_geometry(ms_xdt, "base", "icrs")["pointing_ra_dec"]
-    np.testing.assert_array_equal(ra_dec[:2], table[[0, 0]])
-    np.testing.assert_array_equal(ra_dec[4], table[3])
 
-    # The table has a step of 0.5 s. The data at 0.9 s are near enough to the last sample
-    # of antenna 0 before its gap, those at 1.8 s are not for antenna 1. Antenna 2 ends at
-    # 2.5 s: a sample without a time or a declination is none. 3 is not in the table.
+    def directions(table_time, table, names=names):
+        set_pointing_table(ms_xdt, table_time, table, names)
+        return calculate_observation_geometry(ms_xdt, "base", frame)["pointing_ra_dec"]
+
+    # One sample for each integration: none can be filled, also not at the ends.
+    table = np.random.default_rng(5).uniform(0.1, 0.2, (N_TIME, N_ANTENNA, 2))
+    has_sample = np.ones((N_TIME, N_ANTENNA), dtype=bool)
+    has_sample[2, 0] = has_sample[0, 1] = has_sample[3:, 2] = False
+    ra_dec = directions(
+        STEP * np.arange(N_TIME), np.where(has_sample[..., None], table, np.nan)
+    )
+    expected = np.where(has_sample[..., None], table, np.nan)
+    if frame == "icrs":
+        np.testing.assert_array_equal(ra_dec, expected)
+    else:
+        np.testing.assert_array_equal(np.isnan(ra_dec), np.isnan(expected))
+
+    # The table has a step of 0.5 s, and a sample holds for 0.3 s. From 0 to 2 s antenna 0
+    # has none. A sample without a time or a declination is none: antenna 2 ends at 2.5 s.
+    # Antenna 3 is not in the table.
     table_time = np.append(np.arange(-2, 9) / 2, np.nan)  # -1 to 4 s
-    table = np.full((12, 3, 2), 0.3)
+    table = np.random.default_rng(6).uniform(0.1, 0.2, (12, 3, 2))
     table[3:6, 0] = np.nan
-    table[3:8, 1] = np.nan
     table[8:, 2, 1] = np.nan
-    set_pointing_table(ms_xdt, table_time, table, names[:3])
-    with pytest.raises(ValueError, match="pointing='phase_center'") as error:
-        calculate_observation_geometry(ms_xdt, "base", "icrs")
-    assert str(names[1:].tolist()) in str(error.value)
+    ra_dec = directions(table_time, table, names[:3])
+    has_direction = np.isfinite(ra_dec).all(axis=-1)
+    assert np.isnan(ra_dec[~has_direction]).all()
+    assert has_direction.T.tolist() == [
+        [True, False, True, True, True],
+        [True] * 5,
+        [True, True, True, True, False],
+        [False] * 5,
+    ]
+    if frame == "icrs":
+        np.testing.assert_array_equal(ra_dec[2, 0], table[6, 0])  # that at 2 s
+        np.testing.assert_array_equal(ra_dec[3, 2], table[7, 2])  # that at 2.5 s
+        between = 0.8 * unit_vector(table[4, 1]) + 0.2 * unit_vector(table[3, 1])
+        np.testing.assert_allclose(  # at 0.9 s, of the samples at 0.5 and 1 s
+            unit_vector(ra_dec[1, 1]),
+            between / np.linalg.norm(between),
+            rtol=0,
+            atol=1e-7,  # the times have a rounding of 2e-7 s
+        )
 
 
 def test_an_antenna_without_a_baseline_needs_no_pointing():

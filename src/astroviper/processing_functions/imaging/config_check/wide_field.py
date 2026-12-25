@@ -84,6 +84,9 @@ _VISIBILITY_PREDICTION_DEFAULTS = {
 # the limit MAX_TABLE_SIZE. Above the second a table with a few samples has no use.
 _TOLERANCE_RANGE = (3e-5, 1e-2)
 
+# Values of the weights that check_directions reads at once, about 14 B each.
+_WEIGHTS_PER_BLOCK = 2**23
+
 
 def resolve_imaging_beam_params(beam_params):
     """The beam parameters of the imager, with its defaults filled in.
@@ -455,6 +458,105 @@ def observation_geometries(ps_xdt, img_xds, one_phase_center=True):
     if one_phase_center:
         _check_phase_center(geometry.values(), img_xds, reference)
     return geometry
+
+
+def check_directions(ps_xdt, ms_data_group_in_name, reaches_image=None):
+    """Tell of the data of antennas without a direction, to which the imager gives no weight.
+
+    Where nothing is known of the direction of an antenna
+    (:func:`~astroviper.processing_functions.coordinates.observation_geometry.calculate_observation_geometry`),
+    its beam is not known either. One warning names the antennas, the times and the part
+    of the weight. Flagged data do not count. The weights and the flags are read only if a
+    direction is missing, in blocks of times.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}``, which can be lazy, with the channels that the
+        image uses, and with ``antenna_xds`` and ``observation_geometry_xds``.
+    ms_data_group_in_name : str
+    reaches_image : dict of xarray.DataArray, optional
+        For a mosaic, from
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`:
+        the integrations whose beams do not reach the image do not count.
+
+    Raises
+    ------
+    ValueError
+        If more than half of the weight belongs to antennas without a direction.
+    """
+    used_times, is_complete = {}, True
+    for ms_name, ms_xdt in ps_xdt.items():
+        antennas = np.unique(baseline_antennas(ms_xdt))
+        pointing = ms_xdt["observation_geometry_xds"].POINTING_RA_DEC.values
+        has_direction = np.isfinite(pointing[:, antennas]).all(axis=-1)
+        used = np.ones(len(pointing), dtype=bool)
+        if reaches_image is not None:
+            # If no antenna has a direction, it is not known what the beams reach.
+            used = reaches_image[ms_name].values.any(axis=1) | ~has_direction.any(
+                axis=1
+            )
+        used_times[ms_name] = np.flatnonzero(used)
+        is_complete &= bool(has_direction[used].all())
+    if is_complete:
+        return
+
+    total, lost, times, names = 0.0, 0.0, [], set()
+    for ms_name, ms_xdt in ps_xdt.items():
+        pointing = ms_xdt["observation_geometry_xds"].POINTING_RA_DEC
+        without_direction = ~np.isfinite(pointing.values).all(axis=-1)
+        antennas = np.stack(baseline_antennas(ms_xdt))
+        data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        for block, weight in _weight_of_baselines(
+            ms_xdt, data_group, used_times[ms_name]
+        ):
+            total += float(weight.sum())
+            # Of the first and of the second antenna, [n_time, 2, n_baseline]
+            lacks = without_direction[block][:, antennas]
+            weight *= lacks.any(axis=1)
+            lost += float(weight.sum())
+            times.append(ms_xdt.time.values[block[weight.any(axis=1)]])
+            is_named = (lacks & (weight > 0)[:, None]).any(axis=0)
+            names.update(pointing.antenna_name.values[antennas[is_named]].tolist())
+    if lost == 0.0:
+        return
+    times = np.unique(np.concatenate(times))
+    first, last = (
+        np.datetime_as_string(np.datetime64(int(1e3 * time), "ms"), unit="s")
+        for time in (times[0], times[-1])
+    )
+    message = (
+        f"The pointing table has no direction for the antennas {sorted(names)} in "
+        f"{times.size} integrations from {first} to {last}. This is "
+        f"{lost / total:.2%} of the weight of the data"
+    )
+    way_out = "pointing='phase_center' lets every antenna point at the phase centre."
+    if lost > 0.5 * total:
+        raise ValueError(f"{message}. {way_out}")
+
+    import toolviper.utils.logger as logger
+
+    logger.warning(f"{message}, which is left out. {way_out}")
+
+
+def _weight_of_baselines(ms_xdt, data_group, times):
+    """Yield blocks of ``times``, the numbers of integrations of a Measurement Set that can
+    be lazy, with ``[n_time, n_baseline]`` the weight of their valid samples. It is 0 for
+    autocorrelations."""
+    weight, flag = (
+        ms_xdt[data_group[role]].transpose("time", "baseline_id", ...)
+        for role in ("weight", "flag")
+    )
+    antenna1, antenna2 = baseline_antennas(ms_xdt)
+    n_time = max(1, _WEIGHTS_PER_BLOCK // int(np.prod(weight.shape[1:])))
+    for start in range(0, times.size, n_time):
+        block = times[start : start + n_time]
+        values = weight.isel(time=block).values.astype(np.float64)
+        is_valid = (values > 0) & (flag.isel(time=block).values == 0)
+        # As in the imager, a sample counts with all of its correlations.
+        is_valid = is_valid.all(axis=-1, keepdims=True)
+        values = np.sum(values, axis=(2, 3), where=is_valid)
+        yield block, np.where(antenna1 != antenna2, values, 0.0)
 
 
 def check_wide_field_data(

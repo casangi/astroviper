@@ -439,6 +439,55 @@ def test_a_sample_beyond_the_uv_grid_counts_nowhere(imager, gridder):
         np.testing.assert_array_equal(of_all, found[1][name], err_msg=name)
 
 
+@pytest.mark.parametrize(
+    "image_function, gridder",
+    [(image_cube_single_field, "w_projection"), (image_cube_mosaic, "aw_projection")],
+)
+def test_an_antenna_without_a_direction_counts_as_flagged(image_function, gridder):
+    """Two antennas have none in some integrations, and wrong visibilities. The beams do not
+    depend on the elevation: the mean of the round beam is over the known directions."""
+    models = field.FIXED_BEAM_MODELS
+    observed = field.observe(n_time=6, models=models)
+    is_unknown = np.zeros((6, 9), dtype=bool)
+    is_unknown[1:3, 4] = is_unknown[5, 0] = True
+    antenna1, antenna2 = baseline_antennas(observed)
+    is_lost = is_unknown[:, antenna1] | is_unknown[:, antenna2]
+    observed.VISIBILITY.values[is_lost] = 1e3
+    found = []
+    for of_data in ("direction", "flag"):
+        ms_xdt = observed.copy(deep=True)
+        if of_data == "direction":
+            pointing = ms_xdt["observation_geometry_xds"].POINTING_RA_DEC
+            pointing.values[is_unknown] = np.nan
+        else:
+            ms_xdt.FLAG.values[is_lost] = True
+        arguments, options = field.image_arguments(
+            [ms_xdt],
+            cycle_controls={"max_cycles": 3},
+            beam_models=[field.beam_dataset(model, "circular") for model in models],
+            gridder=gridder,
+        )
+        _, record = image_function(*arguments, **options)
+        fields = [
+            {name: values for name, values in plane.items() if name[:2] != "t_"}
+            for plane in record.values()
+        ]
+        found.append((arguments[1], repr(fields)))
+    (image, fields), (of_flags, fields_of_flags) = found
+    assert field.errors(image)["residual"].max() < 0.1
+    for name, values in of_flags.data_vars.items():
+        np.testing.assert_array_equal(image[name], values, err_msg=name)
+    assert fields == fields_of_flags
+
+
+def test_the_round_beam_needs_a_direction():
+    ms_xdt = field.observe(n_time=2)
+    ms_xdt["observation_geometry_xds"].POINTING_RA_DEC.values[:] = np.nan
+    arguments, options = field.image_arguments([ms_xdt], gridder="aw_projection")
+    with pytest.raises(ValueError, match=r"no antenna.*\['ms_0'\].*'phase_center'"):
+        image_cube_single_field(*arguments, **options)
+
+
 def test_the_noise_is_flat_and_has_the_sensitivity_of_the_setup():
     """Ten images of noise alone: in Stokes I at all places, in Q, U and V where the
     primary beam is nearly 1. The means have a scatter of 1 to 2 %."""

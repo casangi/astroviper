@@ -162,7 +162,8 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
 def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     """Check what imaging with beam models needs of the stored data, before a run writes.
 
-    Of the variables of the Measurement Sets only ``uvw`` is read, in blocks of times.
+    Of the variables of the Measurement Sets only ``uvw`` is read, and where the direction
+    of an antenna is not known the weights and flags, in blocks of times.
 
     Parameters
     ----------
@@ -196,6 +197,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     ------
     KeyError, ValueError
         As for that function, for
+        :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_directions`,
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`
         and for the checks of
         :mod:`~astroviper.processing_functions.antenna_beams.beam_checks`.
@@ -229,6 +231,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         check_selected_samples,
     )
     from astroviper.processing_functions.imaging.config_check.wide_field import (
+        check_directions,
         check_wide_field_data,
         resolve_imaging_beam_params,
     )
@@ -298,6 +301,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
             config.get("processing_function_threads", 1),
         )
         phase_centers = describe_phase_centers(ps_xdt, reaches_image)
+    check_directions(ps_xdt, group_name, reaches_image)
 
     uv_grid = uv_grid_of_image(
         config["image_params"], config["gridder"], config.get("gridding_kernel_params")

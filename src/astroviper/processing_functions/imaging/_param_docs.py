@@ -307,8 +307,10 @@ _IMAGER_POINTING_DOC = (
     'Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):\n'
     "each antenna points where the pointing table of the data (``pointing_xds``)\n"
     "tells, interpolated to the times of the visibilities; data without a pointing\n"
-    'table are refused. ``"phase_center"``: every antenna points at the phase\n'
-    "centre."
+    "table are refused. Where the samples of an antenna are missing for more than an\n"
+    "integration, its direction is not known, and its data get no weight: a warning\n"
+    "names the antennas and the part of the weight, and more than half of it is an\n"
+    'error. ``"phase_center"``: every antenna points at the phase centre.'
 )
 _IMAGER_SKY_COMPONENTS_DOC = (
     "Known sources that are subtracted from the data once, before the imaging; the\n"

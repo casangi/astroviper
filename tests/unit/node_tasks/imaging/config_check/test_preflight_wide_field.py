@@ -11,6 +11,7 @@ from astroviper.node_tasks.imaging import config_check
 from astroviper.processing_functions.imaging.config_check import (
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
+    wide_field,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     complete_cycle_control_params,
@@ -180,6 +181,86 @@ def test_a_field_below_the_horizon(warnings):
     center = [CENTER[0] + np.pi, -CENTER[1]]
     preflight({"ms_0": measurement_set(center=center)}, center=center)
     assert "100.0% of the pointings" in warnings[0] and "do not fit" in warnings[0]
+
+
+def set_with_weights(antennas=(5, 0, 9, 3)):
+    """A Measurement Set whose weights and flags can be read, its pointing table, its flags,
+    and the weights of its samples ``[time, baseline]``."""
+    ms_xdt = measurement_set(antennas)
+    shape = tuple(ms_xdt.sizes[name] for name in field.DIMS)
+    weight = np.random.default_rng(2).uniform(0.5, 2.0, shape).astype("f4")
+    ms_xdt["WEIGHT"] = xr.DataArray(weight, dims=field.DIMS)
+    ms_xdt["FLAG"] = xr.DataArray(np.zeros(shape, dtype=bool), dims=field.DIMS)
+    pointing_xdt = ms_xdt["pointing_xds"]
+    pointing_xdt["POINTING_BEAM"] = pointing_xdt.POINTING_BEAM.copy(deep=True)
+    pointing = pointing_xdt.POINTING_BEAM.values
+    return ms_xdt, pointing, ms_xdt.FLAG.values, weight.sum(axis=(2, 3))
+
+
+def of_directions(warnings):
+    return [message for message in warnings if "no direction" in message]
+
+
+def test_the_data_of_antennas_without_a_direction_are_named(monkeypatch, warnings):
+    """Of four antennas the second has no direction at the times 1 and 2, and the fourth
+    none at the last time, where all of its data are flagged."""
+    monkeypatch.setattr(wide_field, "_WEIGHTS_PER_BLOCK", 100)  # two times
+    ms_xdt, pointing, flag, weight = set_with_weights()
+    other, _, _, weight_of_other = set_with_weights(antennas=(2, 7, 20))
+    ps_xdt = {"ms_0": ms_xdt, "ms_1": other}
+    pointing[1:3, 1] = pointing[-1, 3] = np.nan
+    antenna1, antenna2 = (ms_xdt[f"baseline_antenna{i}_name"].values for i in (1, 2))
+    second, fourth = ms_xdt["antenna_xds"].antenna_name.values[[1, 3]]
+    of_second = (antenna1 == second) | (antenna2 == second)
+    of_fourth = (antenna1 == fourth) | (antenna2 == fourth)
+    flag[-1, of_fourth, :, 2] = True  # one correlation is enough
+    weight[-1, of_fourth] = 0.0
+    part = weight[1:3, of_second].sum() / (weight.sum() + weight_of_other.sum())
+
+    preflight(ps_xdt)
+    (message,) = of_directions(warnings)
+    assert f"antennas ['{second}'] in 2 integrations" in message
+    assert "from 2026-03-01T14:00:15 to 2026-03-01T14:00:25" in message
+    assert f"This is {part:.2%} of the weight" in message
+    assert "pointing='phase_center'" in message
+
+    # With flags nothing is lost, and no weight is read if every direction is known.
+    warnings.clear()
+    flag[1:3, of_second] = True
+    preflight(ps_xdt)
+    preflight({"ms_0": measurement_set()})
+    assert not of_directions(warnings)
+
+
+def test_half_of_the_data_need_a_direction(warnings):
+    """Without two of four antennas five of six baselines are lost, at 2 or 4 of 5 times."""
+    ms_xdt, pointing, _, _ = set_with_weights()
+    pointing[:2, [0, 2]] = np.nan
+    preflight({"ms_0": ms_xdt})
+    (message,) = of_directions(warnings)
+    assert "in 2 integrations" in message
+    pointing[:4, [0, 2]] = np.nan
+    with pytest.raises(ValueError, match="no direction.*4 integr.*'phase_center'"):
+        preflight({"ms_0": ms_xdt})
+
+
+def test_a_mosaic_needs_the_directions_of_the_integrations_that_reach_it(warnings):
+    """At the first time one antenna has no direction and the others point elsewhere. At the
+    last time no antenna has one."""
+    ms_xdt, pointing, _, weight = set_with_weights()
+    pointing[0] = CENTER + [0.0, 0.3]
+    pointing[0, 1] = pointing[-1] = np.nan
+    _, phase_centers = preflight(
+        {"ms_0": ms_xdt}, mode=CUBE_MOSAIC, gridder="aw_projection"
+    )
+    assert phase_centers.N_TIME_USED.values.tolist() == [[N_TIME - 2] * 2]
+    (message,) = of_directions(warnings)
+    assert "in 1 integrations from 2026-03-01T14:00:45" in message
+    assert f"This is {weight[-1].sum() / weight[1:].sum():.2%} of" in message
+
+    pointing[:] = np.nan
+    with pytest.raises(ValueError, match="no antenna has a direction.*'phase_center'"):
+        preflight({"ms_0": ms_xdt}, mode=CUBE_MOSAIC, gridder="aw_projection")
 
 
 def test_only_the_integrations_that_reach_a_mosaic_count(monkeypatch):

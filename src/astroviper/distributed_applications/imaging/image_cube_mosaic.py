@@ -990,8 +990,10 @@ def image_cube_mosaic(
         Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
         each antenna points where the pointing table of the data (``pointing_xds``)
         tells, interpolated to the times of the visibilities; data without a pointing
-        table are refused. ``"phase_center"``: every antenna points at the phase
-        centre.
+        table are refused. Where the samples of an antenna are missing for more than an
+        integration, its direction is not known, and its data get no weight: a warning
+        names the antennas and the part of the weight, and more than half of it is an
+        error. ``"phase_center"``: every antenna points at the phase centre.
     parallactic_angle_site : {"antenna", "array"} or None, optional
         Place whose vertical is the azimuth axis of the antennas, for their
         parallactic angles and elevations: ``"antenna"``, each antenna stands on

@@ -38,6 +38,10 @@ _DIRECTION_LABELS = (["ra", "dec"], ["az", "alt"])
 
 # Larger than the rounding of a time in seconds since 1858 or 1970 (s).
 _TIME_ROUNDING = 1e-6
+# No sample is missing between two that are not more than this number of steps of the table
+# apart. A sample is the middle of its step, and holds a little longer than this step.
+_LARGEST_STEP = 1.5
+_SAMPLE_HOLDS_FOR = 0.6
 
 
 @shares_param_docs
@@ -88,7 +92,7 @@ def calculate_observation_geometry(
         - ``phase_center_ra_dec``, [n_time, 2], rad: right ascension and
           declination of the phase centre of the field that is observed.
         - ``pointing_ra_dec``, [n_time, n_antenna, 2], rad: direction in which
-          each antenna points.
+          each antenna points, NaN where the pointing table does not tell it.
         - ``zenith_direction``, [n_time, n_antenna, 3]: unit vector along the
           azimuth axis of each antenna
           (:func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.calculate_zenith_directions`).
@@ -110,9 +114,8 @@ def calculate_observation_geometry(
         If ``direction_frame``, ``pointing`` or ``parallactic_angle_site`` is not
         one of the choices.
 
-        For the pointing table: if there is none, if it has no
-        ``POINTING_BEAM``, or if it has no sample of an antenna near the time of
-        some data.
+        For the pointing table: if there is none, or if it has no
+        ``POINTING_BEAM``.
 
         For the times and directions: if a phase centre depends on time inside
         a field (an ephemeris), if a time is not in unix seconds, UTC, or if a
@@ -134,9 +137,18 @@ def calculate_observation_geometry(
     -----
     The pointing table has its own times. A sample at the time of the data is
     taken as it is. Between two samples of an antenna the unit vectors are
-    interpolated linearly. Before its first and after its last sample an antenna
-    points in the direction of this sample. The nearest sample may be at most two
-    typical (median) steps of this antenna away. A sample with a NaN is missing.
+    interpolated linearly, if no sample is missing between them: they are at most
+    1.5 steps of the table apart. The step of the table is the lower quartile of the
+    steps of an antenna, the smallest one of all antennas. A sample with a NaN is
+    missing.
+
+    An antenna of a mosaic moves between two integrations: between the neighbours of
+    a missing sample there can be directions in which it never pointed. So missing
+    samples are interpolated only between two samples that are at most one integration
+    (the attribute ``integration_time`` of ``time``) apart. Beside longer gaps, before
+    the first sample and after the last one, the nearest sample is taken if it is at
+    most 0.6 steps away. At all other times the antenna has no direction (NaN), and an
+    imager gives its data no weight.
 
     The table may be in azimuth and elevation (frame ``altaz``): the azimuth from
     north through east, without refraction, over the horizons that
@@ -180,6 +192,7 @@ def calculate_observation_geometry(
         observing = np.unique([antenna1, antenna2])
         pointing_ra_dec[:, observing] = _antenna_pointings(
             time,
+            _integration_time(ms_xds.time),
             antenna_name.values[observing],
             ms_xdt["pointing_xds"].dataset,
             horizon_position[observing],
@@ -228,6 +241,35 @@ def baseline_antennas(ms_xdt: xr.DataTree) -> tuple[np.ndarray, np.ndarray]:
         for name in ("baseline_antenna1_name", "baseline_antenna2_name")
     )
     return antenna1, antenna2
+
+
+def baselines_with_direction(ms_xdt: xr.DataTree) -> np.ndarray:
+    """Whether the direction of both antennas of a baseline is known.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        One Measurement Set v4 with ``antenna_xds`` and the ``observation_geometry_xds`` of
+        :func:`add_observation_geometry`.
+
+    Returns
+    -------
+    np.ndarray, [n_time, n_baseline] bool
+
+    Raises
+    ------
+    KeyError
+        If the Measurement Set has no ``observation_geometry_xds``.
+    """
+    if "observation_geometry_xds" not in ms_xdt.children:
+        raise KeyError(
+            "The Measurement Set has no observation_geometry_xds: call "
+            "add_observation_geometry first."
+        )
+    pointing = ms_xdt["observation_geometry_xds"].POINTING_RA_DEC.values
+    has_direction = np.isfinite(pointing).all(axis=-1)
+    antenna1, antenna2 = baseline_antennas(ms_xdt)
+    return has_direction[:, antenna1] & has_direction[:, antenna2]
 
 
 def phase_center_frame(ms_xdt: xr.DataTree, ms_data_group_in_name: str) -> str:
@@ -334,7 +376,8 @@ def add_observation_geometry(
     :func:`calculate_observation_geometry` as the variables
 
     - ``PHASE_CENTER_RA_DEC[time, sky_dir_label]``, rad,
-    - ``POINTING_RA_DEC[time, antenna_name, sky_dir_label]``, rad,
+    - ``POINTING_RA_DEC[time, antenna_name, sky_dir_label]``, rad; NaN where the direction
+      of an antenna is not known (:func:`baselines_with_direction`),
     - ``ZENITH_DIRECTION[time, antenna_name, cartesian_pos_label]``,
     - ``ANTENNA_RECEPTOR_ANGLE[antenna_name]``, rad,
 
@@ -540,6 +583,13 @@ def _check_time(time, name):
         raise ValueError(f"The attributes of {name} must be {needed}, got {found}.")
 
 
+def _integration_time(time):
+    """Length of an integration (s) from the attributes of ``time`` (xr.DataArray), 0 if
+    they do not tell it."""
+    quantity = time.attrs.get("integration_time") or {"data": 0.0}
+    return float(np.nan_to_num(np.max(quantity["data"])))
+
+
 def _positions_of_names(wanted, names, where):
     """``[n_wanted]`` int64 positions of the names ``wanted`` in ``names``, the
     coordinate ``where`` (both xr.DataArray)."""
@@ -660,11 +710,17 @@ def _positions_of_verticals(antenna_xds, parallactic_angle_site):
 
 
 def _antenna_pointings(
-    time, antenna_name, pointing_xds, horizon_position, direction_frame
+    time,
+    integration_time,
+    antenna_name,
+    pointing_xds,
+    horizon_position,
+    direction_frame,
 ):
     """``[n_time, n_antenna, 2]`` directions (rad) of the antennas ``antenna_name`` at
-    ``time`` ([n_time], unix seconds), from the pointing table. Azimuth and elevation
-    are over the horizons at ``horizon_position`` ([n_antenna, 3], ITRF, m)."""
+    ``time`` ([n_time], unix seconds), from the pointing table; NaN where it does not tell
+    them. Azimuth and elevation are over the horizons at ``horizon_position`` ([n_antenna,
+    3], ITRF, m)."""
     if "POINTING_BEAM" not in pointing_xds:
         raise ValueError(
             "The pointing table (pointing_xds) has no POINTING_BEAM. "
@@ -685,28 +741,29 @@ def _antenna_pointings(
     samples, frame = _read_angles(
         beam, "local_sky_dir_label", "pointing_xds.POINTING_BEAM", _POINTING_FRAMES
     )
-    angles = _interpolate_directions(time, beam[time_dimension].values, samples)
-    without_direction = ~np.isfinite(angles).all(axis=(0, 2))
-    if without_direction.any():
-        raise ValueError(
-            "The pointing table (pointing_xds) has no sample within two of its steps "
-            "of some times of the data for the antennas "
-            f"{antenna_name[without_direction].tolist()}. "
-            "pointing='phase_center' lets every antenna point at the phase centre."
-        )
+    angles = _interpolate_directions(
+        time, integration_time, beam[time_dimension].values, samples
+    )
+    is_known = np.isfinite(angles).all(axis=-1)
+    # The conversions are for finite angles.
+    angles[~is_known] = 0.0
     if frame == "altaz":
-        return _convert_azimuth_elevation(
+        ra_dec = _convert_azimuth_elevation(
             angles, time, horizon_position, direction_frame
         )
-    return _convert_ra_dec(angles, frame, direction_frame)
+    else:
+        ra_dec = _convert_ra_dec(angles, frame, direction_frame)
+    ra_dec[~is_known] = np.nan
+    return ra_dec
 
 
-def _interpolate_directions(time, sample_time, sample_angles):
+def _interpolate_directions(time, integration_time, sample_time, sample_angles):
     """Directions of the antennas at ``time`` from samples at other times.
 
     Parameters
     ----------
     time : np.ndarray, [n_time], s
+    integration_time : float, s
     sample_time : np.ndarray, [n_sample], s
     sample_angles : np.ndarray, [n_sample, n_antenna, 2], rad
         Longitude and latitude in any frame. A sample with a NaN, also in its
@@ -715,27 +772,41 @@ def _interpolate_directions(time, sample_time, sample_angles):
     Returns
     -------
     np.ndarray, [n_time, n_antenna, 2], rad
-        NaN where an antenna has no sample within two of its typical steps.
+        NaN where samples of an antenna are missing for more than an integration
+        (:func:`calculate_observation_geometry`, Notes).
     """
-    angles = np.full((time.size, sample_angles.shape[1], 2), np.nan)
-    for antenna, samples in enumerate(np.moveaxis(sample_angles, 1, 0)):
-        has_sample = np.isfinite(samples).all(axis=-1) & np.isfinite(sample_time)
-        if not has_sample.any():
-            continue
-        times, directions = sample_time[has_sample], samples[has_sample]
-        order = np.argsort(times, kind="stable")
-        times, directions = times[order], directions[order]
+    in_order = np.argsort(sample_time, kind="stable")
+    has_sample = np.isfinite(sample_angles).all(axis=-1)
+    has_sample &= np.isfinite(sample_time)[:, None]
+    samples = [in_order[of_antenna[in_order]] for of_antenna in has_sample.T]
+    steps = [np.diff(sample_time[own]) for own in samples]
+    # Neither the gaps of the table nor two samples at one time change the quartile.
+    table_step = min(
+        (np.quantile(d[d > 0], 0.25, method="lower") for d in steps if d.any()),
+        default=0.0,
+    )
+    largest_gap = max(_LARGEST_STEP * table_step, integration_time) + _TIME_ROUNDING
+    holds = _SAMPLE_HOLDS_FOR * table_step + _TIME_ROUNDING
 
+    angles = np.full((time.size, len(samples), 2), np.nan)
+    for antenna, own in enumerate(samples):
+        if not own.size:
+            continue
+        times, directions = sample_time[own], sample_angles[own, antenna]
         # The samples before and after each time. They are the same one at an
         # equal time and outside the samples.
         after = np.searchsorted(times, time)
         before = np.clip(after - 1, 0, times.size - 1)
         after = np.clip(after, 0, times.size - 1)
         before = np.where(times[after] == time, after, before)
-        angles[:, antenna] = directions[before]
-        distance = np.minimum(np.abs(time - times[before]), np.abs(times[after] - time))
 
-        between = before != after
+        nearest = np.where(
+            np.abs(times[after] - time) < np.abs(time - times[before]), after, before
+        )
+        is_near = np.abs(times[nearest] - time) <= holds
+        angles[is_near, antenna] = directions[nearest[is_near]]
+
+        between = (before != after) & (times[after] - times[before] <= largest_gap)
         before, after = before[between], after[between]
         weight = (time[between] - times[before]) / (times[after] - times[before])
         weight = weight[:, None]
@@ -745,10 +816,4 @@ def _interpolate_directions(time, sample_time, sample_angles):
         ).T
         angles[between, antenna, 0] = np.mod(np.arctan2(x, -y), 2.0 * np.pi)
         angles[between, antenna, 1] = np.arctan2(z, np.hypot(x, y))
-
-        # The median does not see the gaps of the table.
-        steps = np.diff(times)
-        steps = steps[steps > 0]
-        typical_step = np.median(steps) if steps.size else 0.0
-        angles[distance > 2 * typical_step + _TIME_ROUNDING, antenna] = np.nan
     return angles

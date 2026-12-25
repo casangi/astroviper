@@ -208,6 +208,7 @@ def _make_geometry_xds(response, reference_direction, antenna_name, ms_name, has
         ("phase centre", phase_center, phase_center_ra_dec),
         ("pointing", pointing, pointing_ra_dec),
     ):
+        # An antenna without a direction has NaN.
         too_far = np.argwhere(offset[..., 2] <= -1.0)
         if len(too_far):
             time, *antenna = too_far[0]

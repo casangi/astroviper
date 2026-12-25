@@ -244,6 +244,9 @@ def find_times_that_reach_image(
         numbers = np.flatnonzero(has_data_of_channel)
         if numbers.size:
             channels = (has_data.T == has_data_of_channel).all(axis=1)
+            nearest[channels] = min(distance[i].min() for i in numbers)
+            if np.isinf(nearest[channels]).all():
+                continue
             radius[channels] = round_beam_radius(
                 {names[i]: ps_xdt[names[i]] for i in numbers},
                 beam_models,
@@ -251,10 +254,16 @@ def find_times_that_reach_image(
                 frequency[channels],
                 processing_function_threads,
             )
-            nearest[channels] = min(distance[i].min() for i in numbers)
-    outside = np.flatnonzero((nearest >= radius) & (radius > 0.0))
+    outside = np.flatnonzero((nearest >= radius) & has_data.any(axis=0))
     if outside.size:
         channel = outside[np.argmax(frequency[outside])]
+        if np.isinf(nearest[channel]):
+            raise ValueError(
+                f"No beam reaches the image at {frequency[channel] / 1e9:.4g} GHz: no "
+                "antenna has a direction in the pointing table, or all point more than 90 "
+                "degrees away. pointing='phase_center' lets every antenna point at the "
+                "phase centre."
+            )
         to_arcmin = np.degrees(60.0)
         raise ValueError(
             f"No beam reaches the image at {frequency[channel] / 1e9:.4g} GHz: it ends "
@@ -323,7 +332,7 @@ def describe_phase_centers(ps_xdt, reaches_image):
         - ``POINTING_RA_DEC[phase_center, sky_dir_label]``, rad: where the antennas point,
           their median in each integration, and the mean over the integrations that a
           channel uses (over all, if none is used). The pointings of an observation that
-          scans change with each integration.
+          scans change with each integration. NaN if no direction is known.
         - ``FIRST_TIME[phase_center]`` and ``LAST_TIME[phase_center]``, as the ``time`` of
           the data,
         - ``N_TIME_USED[phase_center, frequency]``, the number of the integrations whose
@@ -343,11 +352,15 @@ def describe_phase_centers(ps_xdt, reaches_image):
         for center in np.unique(phase_center, axis=0):
             of_center = (phase_center == center).all(axis=1)
             used = of_center & reaches.any(axis=1)
-            offset = direction_offset(
-                center, pointing[used if used.any() else of_center]
-            )
+            of_pointings = pointing[used if used.any() else of_center]
+            has_direction = np.isfinite(of_pointings).all(axis=-1).any(axis=1)
+            offset = direction_offset(center, of_pointings[has_direction])[..., :2]
             # One antenna that looks elsewhere does not move the median.
-            offset = np.nanmedian(offset[..., :2], axis=1).mean(axis=0)
+            offset = (
+                np.nanmedian(offset, axis=1).mean(axis=0)
+                if offset.size
+                else np.full(2, np.nan)
+            )
             rows.append(
                 (
                     ms_name,
