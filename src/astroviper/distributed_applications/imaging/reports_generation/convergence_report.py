@@ -919,7 +919,10 @@ def _add_regions_of_mask(document, images, channel, shown, mask, regions):
     from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
         image_panel,
     )
-    from astroviper.distributed_applications.reports.figure_style import place_text
+    from astroviper.distributed_applications.reports.figure_style import (
+        place_text,
+        sky_frame,
+    )
     from astroviper.distributed_applications.reports.report_plots import plot_sources
 
     stokes = images.stokes[images.first_plane]
@@ -932,6 +935,7 @@ def _add_regions_of_mask(document, images, channel, shown, mask, regions):
         if sizes[index] < 0.25 * mask.size
     ]
     margin = 8
+    frame = sky_frame(images.l, images.m)
     cut_outs = []
     for number, box in enumerate(largest, start=1):
         l_pixels, m_pixels = (
@@ -941,7 +945,7 @@ def _add_regions_of_mask(document, images, channel, shown, mask, regions):
         centre = (float(l.mean()), float(m.mean()))
         cut_outs.append(
             {
-                "title": f"Region {number}, {place_text(*centre)}",
+                "title": f"Region {number}, {place_text(*centre, frame)}",
                 "l": l,
                 "m": m,
                 "centre": centre,

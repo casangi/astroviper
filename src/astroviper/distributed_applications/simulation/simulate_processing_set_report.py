@@ -1243,6 +1243,7 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     from astroviper.distributed_applications.reports.figure_style import (
         count_text,
         place_text,
+        sky_frame,
     )
     from astroviper.distributed_applications.reports.report_plots import (
         plot_sources,
@@ -1313,6 +1314,7 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     l_axis, m_axis = (
         np.asarray(plane[axis].values, dtype=np.float64) for axis in ("l", "m")
     )
+    frame = sky_frame(l_axis, m_axis)
     sources = []
     for number, index in enumerate(order, start=1):
         box_l, box_m = slices[index - 1]
@@ -1322,7 +1324,7 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
         total = f"{total} {flux_unit}" if flux_unit else f"sum of the pixels {total}"
         sources.append(
             {
-                "title": f"Region {number}, {total}, {place_text(*centre)}",
+                "title": f"Region {number}, {total}, {place_text(*centre, frame)}",
                 "l": l_axis[box_l],
                 "m": m_axis[box_m],
                 "centre": centre,

@@ -42,10 +42,10 @@ def image_cube_single_field_report(
     2. with ``known_sky_image``, the comparison of the restored image with this sky
        (:func:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.add_known_sky_comparison`);
     3. the images: restored image, residual and model of each Stokes plane, in each channel
-       of a cube with at most 4 channels, else in the channel with the most flux with the
-       value of each pixel that is farthest from 0 over the channels; the primary beam; and
-       the brightest sources with their places, brightness, polarization, cut-outs and,
-       for more than 3 channels, spectra;
+       with data of a cube with at most 4 channels, else in the channel with the most flux
+       with the value of each pixel that is farthest from 0 over the channels; the primary
+       beam; and the brightest sources with their places, brightness, polarization,
+       cut-outs and, for more than 3 channels, spectra;
     4. their quality: the pixels of the residual against the noise, the point spread
        function, the beams, the coverage of the uv plane, the samples beyond the uv grid,
        which the gridders leave out, and the statistics of the images;
