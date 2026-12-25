@@ -38,8 +38,9 @@ package too, so that you can test it alone.
 - **Gridder:** derive from `Gridder` and add it to `gridder_registry.py`. It
   gives the layout of its grid, its kernel table and its roles in the data
   group. `grid`, `grid_uv_sampling` and `degrid` get a map for time, frequency
-  and polarization that gives the image plane of each sample. A gridder does
-  not know the imaging mode.
+  and polarization that gives the image plane of each sample, and the FFT
+  library (`fft_backend`) for a gridder that makes its FFTs there. A gridder
+  does not know the imaging mode.
 - **Deconvolver:** see
   [`deconvolvers/AGENTS.md`](model_update/deconvolvers/AGENTS.md).
 

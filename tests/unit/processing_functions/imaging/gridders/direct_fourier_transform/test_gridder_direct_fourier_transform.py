@@ -54,6 +54,7 @@ CONSTANTS = (
     "name",
     "normalization",
     "gcf_terms",
+    "applies_w_term",
     "grid_roles",
     "grid_uv_sampling_roles",
     "degrid_role",
@@ -261,6 +262,7 @@ def test_direct_fourier_transform_constants():
     assert GridderDirectFourierTransform.name == "direct_fourier_transform"
     assert GridderDirectFourierTransform.normalization == "sum_of_weights"
     assert GridderDirectFourierTransform.gcf_terms == ()
+    assert GridderDirectFourierTransform.applies_w_term is True
     assert list(GridderDirectFourierTransform.grid_roles.items()) == [
         ("sky", "SKY_RESIDUAL"),
         ("visibility_normalization", "VISIBILITY_NORMALIZATION"),
@@ -543,13 +545,13 @@ def test_image_to_uv_leaves_the_model_images_as_they_are():
 @pytest.mark.parametrize("plane_dim", ["frequency", "taylor_term"])
 def test_image_to_uv_registers_another_output_group(plane_dim):
     """The group that prepare_model_uv_continuum_single_field registers for
-    the direct Fourier transform: the input group's sky image, nothing else."""
+    a gridder that predicts from images: the input group's sky image, nothing else."""
     image = _model_image()
     model = image["SKY_MODEL"].values
     assert _image_to_uv(image, "model_out", plane_dim) is None
     assert image["SKY_MODEL"].values is model
     group = dict(image.attrs["data_groups"]["model_out"])
-    assert group.pop("description") == "Model images for the direct Fourier transform."
+    assert group.pop("description") == "Model images that a gridder predicts from."
     group.pop("date")
     assert group == {"sky": "SKY_MODEL"}
     assert image.attrs["data_groups"]["model_in"] == {"sky": "SKY_MODEL"}

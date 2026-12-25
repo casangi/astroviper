@@ -1,5 +1,6 @@
 """Residual-update configuration, geometry, and weighting contracts."""
 
+import re
 from copy import deepcopy
 
 import numpy as np
@@ -30,7 +31,7 @@ def test_shared_residual_options_fail_before_gridding(mode, options, message):
 
 
 @pytest.mark.parametrize("mode", [CONTINUUM_SINGLE_FIELD, CUBE_SINGLE_FIELD])
-@pytest.mark.parametrize("gridder", ["anti_alias", "direct_fourier_transform"])
+@pytest.mark.parametrize("gridder", list(GRIDDERS))
 def test_every_registry_name_is_a_gridder(mode, gridder):
     check_residual_update({"gridder": gridder}, mode=mode)
 
@@ -44,8 +45,7 @@ def test_every_registry_name_is_a_gridder(mode, gridder):
 def test_a_gridder_that_is_not_a_registry_name_is_refused(mode, gridder):
     """The registry's names select a gridder; its classes do not."""
     with pytest.raises(
-        ValueError,
-        match=r"gridder must be one of \('anti_alias', 'direct_fourier_transform'\)",
+        ValueError, match=re.escape(f"gridder must be one of {tuple(GRIDDERS)}")
     ):
         check_residual_update({"gridder": gridder}, mode=mode)
 

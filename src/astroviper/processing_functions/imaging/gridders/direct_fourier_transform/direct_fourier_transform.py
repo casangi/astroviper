@@ -85,6 +85,32 @@ def image_direction_cosines(img_xds):
     )
 
 
+def image_layout(img_xds, leading_shape, uv_sampling, complex_dtype):
+    """The layout of the images that a gridder accumulates into.
+
+    The body of :meth:`~astroviper.processing_functions.imaging.gridders.gridder_base.Gridder.grid_layout`
+    of the gridders without a uv grid, whose parameters and return values it has.
+    """
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        is_four_correlation_basis,
+    )
+
+    # The sky in a four-correlation basis is complex (a cross hand is not
+    # conjugate symmetric on its own), as the anti-alias gridder makes it.
+    float_dtype = np.float32 if np.dtype(complex_dtype) == np.complex64 else np.float64
+    image_dtype = (
+        np.dtype(complex_dtype)
+        if not uv_sampling and is_four_correlation_basis(img_xds.polarization.values)
+        else float_dtype
+    )
+    return (
+        (*leading_shape, img_xds.sizes["l"], img_xds.sizes["m"]),
+        np.dtype(image_dtype),
+        ("l", "m"),
+        "point_spread_function" if uv_sampling else "sky",
+    )
+
+
 def model_visibilities(
     ms_xds, ms_data_group_in, ms_data_group_out, ms_data_group_out_name, description
 ):
@@ -183,3 +209,51 @@ def normalize_dft_image(
     for index in np.ndindex(normalization.shape):
         plane = image[index]
         np.divide(plane, normalization[index], out=plane)
+
+
+def register_model_images(
+    img_xds,
+    plane_dim,
+    image_data_group_in_name,
+    image_data_group_out_name,
+    data_variables_to_process,
+    new_polarization_basis,
+):
+    """Name the model images that a gridder predicts from, without a transform.
+
+    The body of :meth:`~astroviper.processing_functions.imaging.gridders.gridder_base.Gridder.image_to_uv`
+    of the gridders without a uv grid, whose parameters it takes. With a
+    ``new_polarization_basis`` the images of the roles of
+    ``data_variables_to_process`` are replaced in ``img_xds`` by new images in
+    that basis. An output data group of another name than the input group is
+    registered with these images.
+
+    Raises
+    ------
+    ValueError
+        If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``.
+    """
+    if plane_dim not in ("frequency", "taylor_term"):
+        raise ValueError(
+            f"plane_dim must be 'frequency' or 'taylor_term'; received {plane_dim!r}."
+        )
+    data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
+    roles = data_variables_to_process or ["sky"]
+    if new_polarization_basis is not None:
+        from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+            transform_polarization_basis,
+        )
+
+        for role in roles:
+            name = data_group_in[role]
+            converted = transform_polarization_basis(
+                img_xds[[name]], new_polarization_basis, overwrite=False
+            )[name]
+            img_xds[name] = (converted.dims, converted.values, converted.attrs)
+    if image_data_group_out_name != image_data_group_in_name:
+        modify_data_groups_xds(
+            img_xds,
+            image_data_group_out_name,
+            {role: data_group_in[role] for role in roles},
+            description="Model images that a gridder predicts from.",
+        )

@@ -50,6 +50,8 @@ for 1.2 its solved table ships with the package. A bare kernel table
 kernel: it is given the kernel the visibilities are gridded or degridded
 with.
 
+The gridder ``"w_projection"`` convolves with the kernel along w as well
+(:mod:`~astroviper.processing_functions.imaging.gridders.w_projection.gridder_w_projection`).
 The gridder ``"direct_fourier_transform"`` uses no kernel: it replaces
 gridding and FFT by the exact direct Fourier transform with the w term
 (:mod:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`).

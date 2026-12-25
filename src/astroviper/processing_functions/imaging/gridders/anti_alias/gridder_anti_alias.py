@@ -90,11 +90,13 @@ class GridderAntiAlias(Gridder):
         fft_padding,
         processing_function_threads,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid` with the C++ ``anti_alias_grid``.
 
         It refuses a grid whose polarization axis does not fit the measurement set.
+        It makes no FFT and does not use ``fft_backend``.
         """
         from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
             anti_alias_grid,
@@ -137,11 +139,13 @@ class GridderAntiAlias(Gridder):
         fft_padding,
         processing_function_threads,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid_uv_sampling` with the C++ ``anti_alias_grid_uv_sampling``.
 
         It refuses a grid whose polarization axis does not fit the measurement set.
+        It makes no FFT and does not use ``fft_backend``.
         """
         from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
             anti_alias_grid_uv_sampling,
@@ -256,12 +260,14 @@ class GridderAntiAlias(Gridder):
         processing_function_threads,
         description,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.degrid` by :func:`~astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid.degrid_visibility_grid_single_field`.
 
         It allocates a missing output variable as complex128 zeros and refuses
-        a frequency map or a grid that does not fit the measurement set.
+        a frequency map or a grid that does not fit the measurement set. It makes
+        no FFT and does not use ``fft_backend``.
         """
         from astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid import (
             degrid_visibility_grid_single_field,

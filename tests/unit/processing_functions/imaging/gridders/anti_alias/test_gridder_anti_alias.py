@@ -58,6 +58,7 @@ CONSTANTS = (
     "name",
     "normalization",
     "gcf_terms",
+    "applies_w_term",
     "grid_roles",
     "grid_uv_sampling_roles",
     "degrid_role",
@@ -263,6 +264,7 @@ def test_anti_alias_gridder_constants():
     assert GridderAntiAlias.name == "anti_alias"
     assert GridderAntiAlias.normalization == "sum_of_weights"
     assert GridderAntiAlias.gcf_terms == ("anti_alias",)
+    assert GridderAntiAlias.applies_w_term is False
     assert list(GridderAntiAlias.grid_roles.items()) == [
         ("visibility", "VISIBILITY"),
         ("visibility_normalization", "VISIBILITY_NORMALIZATION"),

@@ -99,6 +99,33 @@ def stencil_values(table, support, oversampling, interpolation, offsets):
     return np.sum(table[indices] * weights, axis=-2)
 
 
+def kernel_values(table, oversampling, interpolation, distances):
+    """The kernel the gridders apply, at given distances from a visibility.
+
+    The values of :func:`stencil_values` to rounding, for a caller that takes the
+    grid points one at a time: it needs no array over the whole stencil.
+
+    Parameters
+    ----------
+    table, oversampling, interpolation
+        See :func:`stencil_values`.
+    distances : array_like
+        Grid point minus the visibility position, cells, any shape.
+
+    Returns
+    -------
+    numpy.ndarray
+        The shape of ``distances`` (float64).
+    """
+    table = np.asarray(table, dtype=np.float64)
+    positions = np.asarray(distances, dtype=np.float64) * int(oversampling)
+    if interpolation == "linear":
+        return np.interp(np.abs(positions), np.arange(table.size), table)
+    if interpolation == "nearest":
+        return table[np.abs(np.floor(positions + 0.5)).astype(np.int64)]
+    raise ValueError(f"unknown kernel interpolation {interpolation!r}")
+
+
 def table_transform(table, oversampling, interpolation, x):
     """Fourier transform of the kernel the gridders apply.
 

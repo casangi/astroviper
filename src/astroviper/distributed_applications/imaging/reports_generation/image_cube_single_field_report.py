@@ -15,9 +15,18 @@ _MOMENT_MAXIMUM_VARIABLES = (
     ("sky_restored_primary_beam_corrected", "primary beam corrected restored image"),
 )
 
-# The step labels of the node task timing that the direct Fourier transform
-# (gridder="direct_fourier_transform") times under the gridder's keys:
-# {timing key: label}.
+# The step labels of the node task timing for a gridder that makes the images
+# itself, its FFTs included: {timing key: label}.
+_IMAGE_STEP_LABELS = {
+    "T_prep_uv_sampling_grid": "image of the uv sampling (PSF)",
+    "T_prep_fft_norm": "normalize (PSF)",
+    "T_degrid": "predict (model->vis)",
+    "T_fft_degrid": "fft (degrid; part of predict)",
+    "T_uv_sampling_grid": "uv-sampling grid (not used)",
+    "T_vis_grid": "image (vis->image)",
+    "T_fft_grid": "normalize (image)",
+}
+# The same for the direct Fourier transform, which has no kernel and no FFT.
 _DFT_STEP_LABELS = {
     "T_prep_gcf": "gcf kernel (not used by the DFT)",
     "T_prep_uv_sampling_grid": "DFT of the uv sampling (PSF)",
@@ -85,8 +94,8 @@ def image_cube_single_field_report(
     section is the one of every distributed application
     (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`), its node task
     timing and phase times grouped by the phases of the imaging node task
-    (``IMAGING_TIMING_PHASES``, its gridding steps named as the direct
-    Fourier transform's for ``gridder="direct_fourier_transform"``). The
+    (``IMAGING_TIMING_PHASES``, its gridding steps named after the transforms
+    of a gridder that makes the images itself). The
     results section holds the cross sections of the point spread function
     (Stokes I, centre channel) along the major axis, the minor axis and the
     diagonal between them with the fitted Gaussian, the pixels across its
@@ -553,8 +562,9 @@ def _guarded(document, title, function, *args):
 
 def _grid(parameters):
     """What the report needs of the run's imaging transform, from its
-    parameters: ``{"dft": bool, "cell_size", "n_uv", "support"}`` (the last
-    three for a gridded run with an image grid), or None without them."""
+    parameters: ``{"gridder", "kernel", "dft": bool, "cell_size", "n_uv",
+    "support"}`` (the gridder's class; the last three for a gridded run with an
+    image grid), or None without them."""
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
@@ -568,7 +578,7 @@ def _grid(parameters):
     kernel = gridder.resolve_gridding_kernel_params(
         parameters.get("gridding_kernel_params")
     )
-    grid = {"dft": kernel is None, "kernel": kernel}
+    grid = {"gridder": gridder, "dft": kernel is None, "kernel": kernel}
     image_params = parameters.get("image_params") or {}
     if not grid["dft"] and {"image_size", "cell_size"} <= set(image_params):
         grid["cell_size"] = tuple(
@@ -612,10 +622,14 @@ def _derived_parameters(parameters, grid):
         derived["w term"] = "applied (the exact transform)"
     else:
         derived["imaging transform"] = (
-            f"the {parameters.get('gridder')} gridder with the gridding kernel "
+            f"the {grid['gridder'].name} gridder with the gridding kernel "
             + ", ".join(f"{key} {value}" for key, value in grid["kernel"].items())
         )
-        derived["w term"] = "not corrected (the gridder takes no w term)"
+        derived["w term"] = (
+            "applied, to the error of the gridding kernel"
+            if grid["gridder"].applies_w_term
+            else "not corrected (the gridder takes no w term)"
+        )
         if "n_uv" in grid:
             u_limit, v_limit = uv_grid_limit(
                 grid["cell_size"], grid["n_uv"], grid["support"]
@@ -631,16 +645,17 @@ def _derived_parameters(parameters, grid):
 
 def _node_task_timing_phases(grid):
     """The phase layout of the node task timing: the imaging node task's,
-    with the steps of the direct Fourier transform named as such."""
+    with the steps of a gridder that makes the images itself named as such."""
     from astroviper.processing_functions.imaging.utils import IMAGING_TIMING_PHASES
 
-    if grid is None or not grid["dft"]:
+    if grid is None or "sky" not in grid["gridder"].grid_roles:
         return IMAGING_TIMING_PHASES
+    labels = _DFT_STEP_LABELS if grid["dft"] else _IMAGE_STEP_LABELS
     return [
         (
             title,
             total_key,
-            [(_DFT_STEP_LABELS.get(key, label), key) for label, key in steps],
+            [(labels.get(key, label), key) for label, key in steps],
         )
         for title, total_key, steps in IMAGING_TIMING_PHASES
     ]

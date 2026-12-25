@@ -314,7 +314,8 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
     (`make_undeconvolved_image_single_field`).
 - **Used by the setup and the residual update**:
   - Gridders: `gridders/gridder_registry.py` (`GRIDDERS`: `"anti_alias"`,
-    `"direct_fourier_transform"`). `make_point_spread_function_single_field`,
+    `"w_projection"`, `"direct_fourier_transform"`).
+    `make_point_spread_function_single_field`,
     `make_undeconvolved_image_single_field` and
     `make_visibility_model_single_field` pass the image plane of each time,
     channel and correlation of a measurement set (`utils/plane_mapping.py`,
@@ -334,6 +335,8 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
     reference copies used as test oracles live in
     `tests/unit/processing_functions/imaging/gridders/reference_gridders.py`.
     **Keep the references in sync** if you change the gridding math.
+    The w-projection gridder calls the same C++ gridder and degridder for each of
+    its layers in w (`gridders/w_projection/gridder_w_projection.py`).
 - **Model update**:
   - Masks: `image_analysis/make_mask.py` (`make_mask`),
     `image_analysis/make_auto_mask.py` (`make_auto_mask`).
@@ -375,8 +378,9 @@ precision only:
 
 Casting happens **after gridding, before the FFT**: the C++ gridder accumulates
 directly into a `complex64` grid (no extra full-resolution copy), the iFFT/FFT
-run at the grid precision, and the resulting images are `float32`. The
-degridder widens each (possibly `complex64`) model-grid cell to `complex128` and
+run at the grid precision, and the resulting images are `float32`. (The
+w-projection gridder keeps the padded plane of a layer in `complex128` in both
+cases.) The degridder widens each (possibly `complex64`) model-grid cell to `complex128` and
 writes `complex128` model visibilities, so `residual = observed − model` is
 formed in double precision. Threading the precision: the distributed application sets
 `input_params["single_precision_image"]`. The setup (`imaging_setup_single_field`)

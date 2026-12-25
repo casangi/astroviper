@@ -734,6 +734,25 @@ def test_report_of_a_dft_run_names_the_dft(processing_set, tmp_path):
     assert "uv_grid_samples" not in result["timing_node_tasks"]
 
 
+def test_report_of_a_w_projection_run(processing_set, tmp_path):
+    """The steps of the w-projection gridder are named after the images it makes,
+    the w term is applied, and the samples beyond the uv grid are counted."""
+    import html
+
+    result = _image(
+        processing_set,
+        str(tmp_path / "w_projection.img.zarr"),
+        gridder="w_projection",
+        report="html",
+    )
+    text = html.unescape(_text(result["report"]))
+    assert "image of the uv sampling (PSF)" in text and "predict (model->vis)" in text
+    assert "vis grid (vis->image)" not in text and "DFT image" not in text
+    assert "the w_projection gridder with the gridding kernel" in text
+    assert "applied, to the error of the gridding kernel" in text
+    assert "uv_grid_samples" in result["timing_node_tasks"]
+
+
 def test_html_report_of_fits_output_lists_the_files(processing_set, tmp_path):
     """FITS output: the output section lists the files with their main header
     keys and checks the dataset XRADIO opens from them."""

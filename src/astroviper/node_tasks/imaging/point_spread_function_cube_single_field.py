@@ -163,7 +163,9 @@ def point_spread_function_cube_single_field(
         ``exponential_semicircle`` or ``least_misfit`` kernel whose image
         plane correction falls below 1e-6 of its centre value at the edge of
         the image kept (a support too large for the ``fft_padding``, e.g. 17
-        at 1.05) is refused. The kernel of the
+        at 1.05) is refused. ``"w_projection"`` divides by the corrections of
+        three axes and refuses narrower kernels, e.g. a support of 13 at 1.05.
+        The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
@@ -253,23 +255,36 @@ def point_spread_function_cube_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default), convolutional gridding with the
-        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
-        ``least_misfit`` kernel of support 9, oversampling 300 and linear
-        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
-        and the FFTs by the exact direct Fourier transform over the unpadded
-        image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        so that a source of flux density ``S`` has the value ``n S``. It uses no
-        kernel and no ``fft_padding``. Its cost is proportional to the samples
-        times the image pixels (30 to 40 s per residual update of 451,500
-        samples, four correlations and 160 x 160 pixels on one core), so give
-        it several ``processing_function_threads``; its results do not depend
-        on their number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        anti-alias gridder's that sum times the kernel's stencil sums.
+        ``"anti_alias"`` (the default) only while ``|w| (1 - n)``, the phase
+        error in turns, is small over the image (``w`` in wavelengths,
+        ``n = sqrt(1 - l**2 - m**2)``), ``"w_projection"`` otherwise, and
+        ``"direct_fourier_transform"`` as the exact reference for small images.
+        ``"anti_alias"`` is convolutional gridding with the anti-aliasing kernel
+        of ``gridding_kernel_params`` (by default the ``least_misfit`` kernel of
+        support 9, oversampling 300 and linear lookup), without a w term.
+        ``"w_projection"`` convolves with that kernel along ``w`` too, onto
+        layers of constant ``w``, and agrees with ``"direct_fourier_transform"``
+        to the error of the kernel: about 1e-5 of a source with the default
+        kernel, 5e-7 with an ``exponential_semicircle`` of support 13 and
+        oversampling 10000 (both at ``fft_padding`` 1.2), but 1e-2 with CASA's
+        kernel, also at the phase centre. Every sample is gridded onto as many
+        layers as the support of the kernel. There is one FFT of the padded image
+        for each layer, image plane and measurement set, so a continuum image of
+        16 spectral windows takes 16 times the FFTs of one. The layers are about
+        ``max(fft_padding, 1.2) (w_max - w_min) max(1 - n)`` plus the support of
+        the kernel. ``"direct_fourier_transform"`` replaces the gridding and the FFTs
+        by the exact direct Fourier transform over the unpadded image: with the
+        phase ``2 pi (u l + v m + w (n - 1))``, the model visibilities are
+        ``sum M exp(+i phase) / n`` over the model pixels and the image is
+        ``n sum W V exp(-i phase) / sum W`` over the samples, so that a source of
+        flux density ``S`` has the value ``n S``. It uses no kernel and no
+        ``fft_padding``. Its cost is proportional to the samples times the image
+        pixels (30 to 40 s per residual update of 451,500 samples, four
+        correlations and 160 x 160 pixels on one core), so give it several
+        ``processing_function_threads``; its results do not depend on their
+        number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
+        hold the sum of the imaging weights, those of the other gridders that sum
+        times the kernel's stencil sums.
 
     Returns
     -------

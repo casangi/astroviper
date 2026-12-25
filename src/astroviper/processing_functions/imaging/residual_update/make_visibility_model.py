@@ -10,6 +10,7 @@ def make_visibility_model_single_field(
     fft_padding=1.2,
     gridder="anti_alias",
     *,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Degrid the model image into model visibilities for every measurement set.
@@ -27,7 +28,7 @@ def make_visibility_model_single_field(
     img_xds : xarray.Dataset
         Image dataset holding the model uv-grid to degrid from (the model of
         the ``degrid_role`` of the gridder: the model image for
-        ``"direct_fourier_transform"``).
+        ``"w_projection"`` and ``"direct_fourier_transform"``).
     gcf_xds : xarray.Dataset
         The ``gcf_xds`` of the gridding kernel, from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
@@ -55,8 +56,12 @@ def make_visibility_model_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"`` (the default), ``"w_projection"`` or
+        ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
+        ``fft_padding``.
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`) of a gridder
+        that makes its FFTs in ``degrid``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -86,6 +91,7 @@ def make_visibility_model_single_field(
             processing_function_threads=processing_function_threads,
             gridder=gridder,
             frequency_map=get_frequency_map(img_xds, ms_xdt),
+            fft_backend=fft_backend,
             kernels=kernels,
         )
 
@@ -223,6 +229,7 @@ def predict_model_visibilities_single_field(
         processing_function_threads=processing_function_threads,
         fft_padding=fft_padding,
         gridder=gridder,
+        fft_backend=fft_backend,
         kernels=kernels,
     )
     T_degrid = time.time() - start
@@ -244,6 +251,7 @@ def make_visibility_model_continuum_single_field(
     input_checked=False,
     gridder="anti_alias",
     *,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Predict channel-dependent model visibilities from a Fourier Taylor model.
@@ -280,7 +288,7 @@ def make_visibility_model_continuum_single_field(
         group must register a visibility variable containing the Taylor
         coefficients (the role is the ``degrid_role`` of the gridder:
         ``"sky"``, the Taylor model images in the correlation basis, for
-        ``"direct_fourier_transform"``).
+        ``"w_projection"`` and ``"direct_fourier_transform"``).
     gcf_xds : xarray.Dataset
         The ``gcf_xds`` of the gridding kernel, from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
@@ -315,8 +323,12 @@ def make_visibility_model_continuum_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"`` (the default), ``"w_projection"`` or
+        ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
+        ``fft_padding``.
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`) of a gridder
+        that makes its FFTs in ``degrid``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -416,6 +428,7 @@ def make_visibility_model_continuum_single_field(
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             description="Continuum Taylor model sampled with the standard degridder.",
+            fft_backend=fft_backend,
             kernels=kernels,
         )
 

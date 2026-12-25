@@ -166,7 +166,8 @@ def test_the_direct_fourier_transform_point_spread_function(ps_store):
 def test_the_gridder_reaches_the_node_tasks(ps_store, monkeypatch):
     """The driver hands the gridder to its node tasks, which declare it:
     GraphVIPER gives a node task only the keys of input_params it declares, and
-    one without the gridder would grid with the anti-alias gridder."""
+    one without the gridder would grid with the anti-alias gridder. The mapping
+    parallelism gets it with the padding: a channel needs more memory with it."""
     import inspect
 
     import graphviper.graph_tools
@@ -178,20 +179,35 @@ def test_the_gridder_reaches_the_node_tasks(ps_store, monkeypatch):
     def first_map(**kwargs):
         raise MapReached(kwargs["node_task"], kwargs["input_params"])
 
+    seen = []
+
+    def mapping(*args, **kwargs):
+        seen.append(kwargs)
+        return 1
+
     monkeypatch.setattr(graphviper.graph_tools, "map", first_map)
+    monkeypatch.setattr(
+        importlib.import_module(
+            "astroviper.distributed_applications.imaging.image_cube_single_field"
+        ),
+        "calculate_mapping_parallelism_for_cube_imaging",
+        mapping,
+    )
     frequency_coords = open_processing_set(ps_store).xr_ps.get_freq_axis().values
     with pytest.raises(MapReached) as reached:
         psf_module.point_spread_function_cube_single_field(
             ps_store,
-            _image_params(frequency_coords),
+            {**_image_params(frequency_coords), "fft_padding": 1.3},
             {"weighting": "natural"},
             instrument_polarization_basis="circular",
             processing_set_data_group_name="base",
-            gridder="direct_fourier_transform",
+            gridder="w_projection",
+            gridding_kernel_params={"type": "prolate_spheroidal_casa"},
         )
     node_task, input_params = reached.value.args
-    assert input_params["gridder"] == "direct_fourier_transform"
+    assert input_params["gridder"] == "w_projection"
     assert "gridder" in inspect.signature(node_task).parameters
+    assert seen == [{"fft_padding": 1.3, "gridder": "w_projection"}]
 
 
 def test_psf_driver_checks_nested_configuration_before_io(tmp_path):

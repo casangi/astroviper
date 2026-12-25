@@ -1246,8 +1246,8 @@ def combine_continuum_chunks(input_data, input_params):
     ``UV_SAMPLING_NORMALIZATION``
         ``(time, psf_taylor_order, polarization)``.
 
-    MFS with the direct Fourier transform
-    (``gridder="direct_fourier_transform"``) supplies the unnormalised Taylor
+    MFS with a gridder that makes the images itself (``"w_projection"``,
+    ``"direct_fourier_transform"``) supplies the unnormalised Taylor
     images ``SKY_RESIDUAL`` and ``POINT_SPREAD_FUNCTION`` in place of the two
     grids.
 
@@ -2135,6 +2135,10 @@ def calculate_number_of_chunks_for_continuum_imaging(
         # The residual has n_taylor_terms UV grids and the PSF has 2*n_taylor_terms-1, all in
         # the correlation basis. Taylor residual/model work arrays are in the
         # requested Stokes basis and are constant per task as well.
+        # A gridder that makes images holds Taylor images and one padded plane
+        # instead of the grids. It needs less than this: 100 of 170 bytes per image
+        # pixel (w_projection, one channel of two correlations in single precision,
+        # one Taylor term, measured).
         n_taylor_uv_grids = n_taylor_terms + (2 * n_taylor_terms - 1)
         constant_memory = (
             fudge_factor
@@ -2313,6 +2317,9 @@ def image_continuum_single_field(
     Taylor term with MFS. ``visibility_memory_mode="in_memory"`` or
     ``"in_place"`` and a kept ``visibility`` or ``uv_sampling`` grid are
     refused with it, before anything is written, as they are made of uv grids.
+    All of this holds for ``gridder="w_projection"`` as well, which makes the
+    same products with FFTs, to the error of the gridding kernel: one of its
+    transforms runs an FFT for each of its layers in w.
 
     Continuum imaging has no ``exact_psf_subtraction`` (it makes no PSF of
     twice the image size): ``exact_psf_subtraction=True`` raises
@@ -2805,23 +2812,36 @@ def image_continuum_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default), convolutional gridding with the
-        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
-        ``least_misfit`` kernel of support 9, oversampling 300 and linear
-        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
-        and the FFTs by the exact direct Fourier transform over the unpadded
-        image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        so that a source of flux density ``S`` has the value ``n S``. It uses no
-        kernel and no ``fft_padding``. Its cost is proportional to the samples
-        times the image pixels (30 to 40 s per residual update of 451,500
-        samples, four correlations and 160 x 160 pixels on one core), so give
-        it several ``processing_function_threads``; its results do not depend
-        on their number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        anti-alias gridder's that sum times the kernel's stencil sums.
+        ``"anti_alias"`` (the default) only while ``|w| (1 - n)``, the phase
+        error in turns, is small over the image (``w`` in wavelengths,
+        ``n = sqrt(1 - l**2 - m**2)``), ``"w_projection"`` otherwise, and
+        ``"direct_fourier_transform"`` as the exact reference for small images.
+        ``"anti_alias"`` is convolutional gridding with the anti-aliasing kernel
+        of ``gridding_kernel_params`` (by default the ``least_misfit`` kernel of
+        support 9, oversampling 300 and linear lookup), without a w term.
+        ``"w_projection"`` convolves with that kernel along ``w`` too, onto
+        layers of constant ``w``, and agrees with ``"direct_fourier_transform"``
+        to the error of the kernel: about 1e-5 of a source with the default
+        kernel, 5e-7 with an ``exponential_semicircle`` of support 13 and
+        oversampling 10000 (both at ``fft_padding`` 1.2), but 1e-2 with CASA's
+        kernel, also at the phase centre. Every sample is gridded onto as many
+        layers as the support of the kernel. There is one FFT of the padded image
+        for each layer, image plane and measurement set, so a continuum image of
+        16 spectral windows takes 16 times the FFTs of one. The layers are about
+        ``max(fft_padding, 1.2) (w_max - w_min) max(1 - n)`` plus the support of
+        the kernel. ``"direct_fourier_transform"`` replaces the gridding and the FFTs
+        by the exact direct Fourier transform over the unpadded image: with the
+        phase ``2 pi (u l + v m + w (n - 1))``, the model visibilities are
+        ``sum M exp(+i phase) / n`` over the model pixels and the image is
+        ``n sum W V exp(-i phase) / sum W`` over the samples, so that a source of
+        flux density ``S`` has the value ``n S``. It uses no kernel and no
+        ``fft_padding``. Its cost is proportional to the samples times the image
+        pixels (30 to 40 s per residual update of 451,500 samples, four
+        correlations and 160 x 160 pixels on one core), so give it several
+        ``processing_function_threads``; its results do not depend on their
+        number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
+        hold the sum of the imaging weights, those of the other gridders that sum
+        times the kernel's stencil sums.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "primary_beam_corrected"
         Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
         or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
@@ -2888,7 +2908,9 @@ def image_continuum_single_field(
         ``exponential_semicircle`` or ``least_misfit`` kernel whose image
         plane correction falls below 1e-6 of its centre value at the edge of
         the image kept (a support too large for the ``fft_padding``, e.g. 17
-        at 1.05) is refused. The kernel of the
+        at 1.05) is refused. ``"w_projection"`` divides by the corrections of
+        three axes and refuses narrower kernels, e.g. a support of 13 at 1.05.
+        The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.

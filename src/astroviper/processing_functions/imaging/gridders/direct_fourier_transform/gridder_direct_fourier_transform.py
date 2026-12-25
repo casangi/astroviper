@@ -19,14 +19,15 @@ class GridderDirectFourierTransform(Gridder):
 
     It accumulates into the images themselves, typed ``"sky"`` and
     ``"point_spread_function"``, and its normalization holds the sums of the
-    weights. It applies no term of ``gcf_xds``: its methods accept and ignore
-    ``gcf_xds`` and ``fft_padding``. All times go to time plane 0,
-    polarization ``p`` to plane ``p``.
+    weights. It applies no term of ``gcf_xds`` and makes no FFT: its methods
+    accept and ignore ``gcf_xds``, ``fft_padding`` and ``fft_backend``. All times
+    go to time plane 0, polarization ``p`` to plane ``p``.
     """
 
     name = "direct_fourier_transform"
     normalization = "sum_of_weights"
     gcf_terms = ()
+    applies_w_term = True
     grid_roles = MappingProxyType(
         {
             "sky": "SKY_RESIDUAL",
@@ -65,27 +66,11 @@ class GridderDirectFourierTransform(Gridder):
         The sky is ``complex_dtype`` in a four-correlation basis; otherwise the
         array is float32 for ``complex64`` and float64 for ``complex128``.
         """
-        from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-            is_four_correlation_basis,
+        from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
+            image_layout,
         )
 
-        # The sky in a four-correlation basis is complex (a cross hand is not
-        # conjugate symmetric on its own), as the anti-alias gridder makes it.
-        float_dtype = (
-            np.float32 if np.dtype(complex_dtype) == np.complex64 else np.float64
-        )
-        image_dtype = (
-            np.dtype(complex_dtype)
-            if not uv_sampling
-            and is_four_correlation_basis(img_xds.polarization.values)
-            else float_dtype
-        )
-        return (
-            (*leading_shape, img_xds.sizes["l"], img_xds.sizes["m"]),
-            np.dtype(image_dtype),
-            ("l", "m"),
-            "point_spread_function" if uv_sampling else "sky",
-        )
+        return image_layout(img_xds, leading_shape, uv_sampling, complex_dtype)
 
     @staticmethod
     def grid(
@@ -102,6 +87,7 @@ class GridderDirectFourierTransform(Gridder):
         fft_padding,
         processing_function_threads,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid` with the C++ ``dft_image``."""
@@ -144,6 +130,7 @@ class GridderDirectFourierTransform(Gridder):
         fft_padding,
         processing_function_threads,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid_uv_sampling` with the C++ ``dft_image_uv_sampling``."""
@@ -244,6 +231,7 @@ class GridderDirectFourierTransform(Gridder):
         processing_function_threads,
         description,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.degrid` with the C++ ``dft_predict``.
@@ -368,29 +356,15 @@ class GridderDirectFourierTransform(Gridder):
         group is registered with these images. The settings of the FFT and of
         the uv grids are not used.
         """
-        if plane_dim not in ("frequency", "taylor_term"):
-            raise ValueError(
-                f"plane_dim must be 'frequency' or 'taylor_term'; received {plane_dim!r}."
-            )
-        data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
-        roles = data_variables_to_process or ["sky"]
-        if new_polarization_basis is not None:
-            from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
-                transform_polarization_basis,
-            )
+        from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
+            register_model_images,
+        )
 
-            for role in roles:
-                name = data_group_in[role]
-                converted = transform_polarization_basis(
-                    img_xds[[name]], new_polarization_basis, overwrite=False
-                )[name]
-                img_xds[name] = (converted.dims, converted.values, converted.attrs)
-        if image_data_group_out_name != image_data_group_in_name:
-            from astroviper.utils.data_group_tools import modify_data_groups_xds
-
-            modify_data_groups_xds(
-                img_xds,
-                image_data_group_out_name,
-                {role: data_group_in[role] for role in roles},
-                description="Model images for the direct Fourier transform.",
-            )
+        register_model_images(
+            img_xds,
+            plane_dim,
+            image_data_group_in_name,
+            image_data_group_out_name,
+            data_variables_to_process,
+            new_polarization_basis,
+        )

@@ -229,6 +229,7 @@ class ImagerCubeSingleField(ImagerCube):
             ms_data_group_in_name=ps_data_group_name,
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gridder=gridder,
             kernels=kernels,

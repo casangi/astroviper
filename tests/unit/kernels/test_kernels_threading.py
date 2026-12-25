@@ -294,6 +294,27 @@ CHAIN = {
         "GridderDirectFourierTransform.image_to_uv",
     ): KEYWORD,
     (
+        f"{GR}/w_projection/gridder_w_projection.py",
+        "GridderWProjection.grid",
+    ): KEYWORD,
+    (
+        f"{GR}/w_projection/gridder_w_projection.py",
+        "GridderWProjection.grid_uv_sampling",
+    ): KEYWORD,
+    (
+        f"{GR}/w_projection/gridder_w_projection.py",
+        "GridderWProjection.degrid",
+    ): KEYWORD,
+    (
+        f"{GR}/w_projection/gridder_w_projection.py",
+        "GridderWProjection.uv_to_image",
+    ): KEYWORD,
+    (
+        f"{GR}/w_projection/gridder_w_projection.py",
+        "GridderWProjection.image_to_uv",
+    ): KEYWORD,
+    (f"{GR}/w_projection/gridder_w_projection.py", "_add_image"): KEYWORD,
+    (
         f"{GR}/anti_alias/degrid_visibility_grid.py",
         "degrid_visibility_grid_single_field",
     ): KEYWORD,
@@ -1767,10 +1788,9 @@ MUTANTS = {
     "a registry method read into a name, called without kernels": (
         "forwards",
         f"{IM}/residual_update/make_visibility_grid.py",
-        "        processing_function_threads=processing_function_threads,\n"
+        "        fft_backend=fft_backend,\n"
         "        kernels=kernels,\n    )\n\n\ndef delete_accumulated_grid",
-        "        processing_function_threads=processing_function_threads,\n"
-        "    )\n\n\ndef delete_accumulated_grid",
+        "        fft_backend=fft_backend,\n    )\n\n\ndef delete_accumulated_grid",
         "add_grid_single_field -> GridderAntiAlias.grid: kernels is not passed on",
     ),
     "a registry method read into a name, handed on": (

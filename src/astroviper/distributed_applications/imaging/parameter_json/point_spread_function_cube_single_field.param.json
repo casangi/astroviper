@@ -28,7 +28,7 @@
         "mpi_cluster_setup": { "type": ["dict"], "nullable": true },
         "gridder": {
             "type": ["str"],
-            "allowed": ["anti_alias", "direct_fourier_transform"]
+            "allowed": ["anti_alias", "w_projection", "direct_fourier_transform"]
         }
     }
 }

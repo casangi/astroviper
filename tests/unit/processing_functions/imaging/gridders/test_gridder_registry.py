@@ -12,6 +12,9 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.g
 )
 from astroviper.processing_functions.imaging.gridders.gridder_base import Gridder
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.gridders.w_projection.gridder_w_projection import (
+    GridderWProjection,
+)
 from astroviper.utils.interface import Interface
 
 METHODS = (
@@ -30,6 +33,7 @@ def test_registry_maps_the_names_to_the_gridders():
     assert list(GRIDDERS.items()) == [
         ("anti_alias", GridderAntiAlias),
         ("direct_fourier_transform", GridderDirectFourierTransform),
+        ("w_projection", GridderWProjection),
     ]
 
 
@@ -41,6 +45,7 @@ def test_every_registered_gridder_is_an_interface_class_of_its_name(name):
     assert gridder.name == name
     assert gridder.normalization in ("sum_of_weights", "weight_image")
     assert isinstance(gridder.gcf_terms, tuple)
+    assert isinstance(gridder.applies_w_term, bool)
     for roles, normalization_role in (
         (gridder.grid_roles, "visibility_normalization"),
         (gridder.grid_uv_sampling_roles, "uv_sampling_normalization"),

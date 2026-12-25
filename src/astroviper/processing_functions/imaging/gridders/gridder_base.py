@@ -30,6 +30,9 @@ class Gridder(metaclass=Interface):
         ``"weight_image"`` (a weight image).
     gcf_terms : tuple of str
         The terms of ``gcf_xds`` the gridder applies.
+    applies_w_term : bool
+        Whether the transforms hold the w term of the measurement equation,
+        ``exp(+-2 pi i w (n - 1))``, and its factor ``n``.
     grid_roles : mapping of str to str
         The image data-group roles that :meth:`grid` writes, each with its
         default data-variable name: the accumulated array, then its
@@ -48,8 +51,10 @@ class Gridder(metaclass=Interface):
     return structure given here in every gridder, and the constants declare
     what differs. A gridder whose :attr:`degrid_role` is ``"visibility"``
     (``anti_alias``) accumulates into uv grids and transforms them; one
-    whose :attr:`degrid_role` is ``"sky"`` (``direct_fourier_transform``)
-    accumulates into the images and degrids from them. The gridding kernel
+    whose :attr:`degrid_role` is ``"sky"`` (``w_projection``,
+    ``direct_fourier_transform``) accumulates into the images and degrids
+    from them, with any FFTs it needs inside :meth:`grid`,
+    :meth:`grid_uv_sampling` and :meth:`degrid`. The gridding kernel
     belongs to the gridder: :meth:`resolve_gridding_kernel_params` and
     :meth:`make_gcf_xds` return ``None`` for a gridder without one. The
     methods that change ``img_xds`` or ``ms_xds`` in place return ``None``.
@@ -58,6 +63,7 @@ class Gridder(metaclass=Interface):
     name = None
     normalization = None
     gcf_terms = ()
+    applies_w_term = False
     grid_roles = MappingProxyType({})
     grid_uv_sampling_roles = MappingProxyType({})
     degrid_role = None
@@ -166,6 +172,7 @@ class Gridder(metaclass=Interface):
         fft_padding,
         processing_function_threads,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """Accumulate the weighted visibilities of one measurement set.
@@ -174,7 +181,8 @@ class Gridder(metaclass=Interface):
         sums that normalize the image to ``normalization``, both in place.
         The caller owns the two arrays (see :meth:`grid_layout`; views of larger
         arrays are allowed), and the weights and the plane maps, which are only read.
-        Repeated calls accumulate.
+        Repeated calls accumulate. A gridder that makes FFTs here makes them with
+        ``fft_backend``; the others do not use it.
 
         Parameters
         ----------
@@ -223,6 +231,10 @@ class Gridder(metaclass=Interface):
             ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
             numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
             thread.
+        fft_backend : str, optional
+            FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+            ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+            kernels' FFTs do not use it.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -270,6 +282,7 @@ class Gridder(metaclass=Interface):
         fft_padding,
         processing_function_threads,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """Accumulate the weights of one measurement set: the uv sampling.
@@ -299,6 +312,7 @@ class Gridder(metaclass=Interface):
         processing_function_threads,
         description,
         *,
+        fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
         """Predict the model visibilities of one measurement set.
@@ -307,7 +321,9 @@ class Gridder(metaclass=Interface):
         role of the output data group names. When that variable is not in
         ``ms_xds`` it is allocated and the output data group registered;
         otherwise its samples that are not predicted keep their values. The
-        caller owns ``grid`` and the plane maps, which are only read.
+        caller owns ``grid`` and the plane maps, which are only read. A gridder
+        that makes FFTs here makes them with ``fft_backend``; the others do not
+        use it.
 
         Parameters
         ----------
@@ -359,6 +375,10 @@ class Gridder(metaclass=Interface):
             thread.
         description : str
             Description of a newly registered output data group.
+        fft_backend : str, optional
+            FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+            ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+            kernels' FFTs do not use it.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates

@@ -55,10 +55,13 @@ def ps_store(tmp_path_factory):
     return store
 
 
-@pytest.mark.parametrize("single_precision_image", [True, False])
+@pytest.mark.parametrize(
+    ("gridder", "single_precision_image"),
+    [("anti_alias", True), ("anti_alias", False), ("w_projection", True)],
+)
 @pytest.mark.parametrize("continuum_mode", ["mvc", "mfs"])
 def test_a_map_task_stays_within_its_estimate(
-    tmp_path, monkeypatch, ps_store, continuum_mode, single_precision_image
+    tmp_path, monkeypatch, ps_store, continuum_mode, gridder, single_precision_image
 ):
     estimate = []
     peaks = []
@@ -108,6 +111,7 @@ def test_a_map_task_stays_within_its_estimate(
                     "min_psf_fraction": 0.05,
                     "max_psf_fraction": 0.8,
                 },
+                gridder=gridder,
                 deconvolver="mtmfs",
                 continuum_mode=continuum_mode,
                 single_precision_image=single_precision_image,

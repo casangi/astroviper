@@ -218,6 +218,25 @@ class TestChannelMemoryOfTheMappingParallelism:
             # peak of the build was 0.0317 to 0.0402 GiB (measured)
             assert exact - default > 0.0402 * 1024**3
 
+    @pytest.mark.parametrize("single_precision_image", [True, False])
+    def test_the_padded_plane_of_a_gridder_that_makes_images_is_counted(
+        self, monkeypatch, single_precision_image
+    ):
+        """One plane of 432 x 432 pixels, always double precision, for a gridder
+        with a kernel; the direct Fourier transform has none."""
+        extra = {
+            gridder: self._bytes(
+                monkeypatch, single_precision_image, fft_padding=1.2, gridder=gridder
+            )
+            - self._bytes(monkeypatch, single_precision_image)
+            for gridder in ("anti_alias", "direct_fourier_transform", "w_projection")
+        }
+        assert extra == {
+            "anti_alias": 0,
+            "direct_fourier_transform": 0,
+            "w_projection": pytest.approx(1.2 * 432 * 432 * 16),
+        }
+
 
 @pytest.mark.parametrize(
     "chunks,shards,error",

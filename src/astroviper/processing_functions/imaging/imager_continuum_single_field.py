@@ -252,6 +252,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 },
                 image_data_group_in_name=image_data_group_in_name,
                 processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
                 fft_padding=fft_padding,
                 input_checked=True,
                 gridder=gridder,
@@ -289,6 +290,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 ms_data_group_in_name=ps_data_group_name,
                 image_data_group_out_name=image_data_group_out_name,
                 processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
                 complex_dtype=complex_dtype,
                 input_checked=True,
                 gridder=gridder,
@@ -504,8 +506,8 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
 
         # The map tasks return what the gridder accumulates (the uv
-        # grids, or the sums of the Taylor images and PSFs of the
-        # direct Fourier transform) with its normalizations.
+        # grids, or the sums of the Taylor images and PSFs) with its
+        # normalizations.
         return (
             tuple(GRIDDERS[gridder].grid_roles.values())
             + (

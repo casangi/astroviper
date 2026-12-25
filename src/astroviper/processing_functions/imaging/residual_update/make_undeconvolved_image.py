@@ -15,6 +15,7 @@ def make_undeconvolved_image_single_field(
     complex_dtype=None,
     gridder="anti_alias",
     *,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Grid the (residual) visibilities of every measurement set onto the uv grid.
@@ -24,10 +25,10 @@ def make_undeconvolved_image_single_field(
     already holds.  Together with the inverse FFT
     (:func:`~astroviper.processing_functions.imaging.normalization.normalize_image.ifft_norm_img_xds`)
     this produces the undeconvolved (dirty/residual) image.  A gridder that
-    accumulates into the image itself (``"direct_fourier_transform"``) makes
-    the ``SKY_RESIDUAL`` and its ``VISIBILITY_NORMALIZATION`` instead, after
-    deleting an existing residual image, and its ``uv_to_image`` divides the
-    one by the other.  In the single-field
+    accumulates into the image itself (``"w_projection"``,
+    ``"direct_fourier_transform"``) makes the ``SKY_RESIDUAL`` and its
+    ``VISIBILITY_NORMALIZATION`` instead, after deleting an existing residual
+    image, and its ``uv_to_image`` divides the one by the other.  In the single-field
     imager the UV-sampling grid that becomes the PSF is built once, separately,
     by
     :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.make_point_spread_function_single_field`.
@@ -87,8 +88,13 @@ def make_undeconvolved_image_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``image_params["fft_padding"]``.
+        ``"anti_alias"`` (the default), ``"w_projection"`` or
+        ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
+        ``image_params["fft_padding"]``.
+    fft_backend : str, optional
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -153,6 +159,7 @@ def make_undeconvolved_image_single_field(
             gridder=gridder,
             frequency_map=get_frequency_map(img_xds, ms_xdt),
             n_frequency_planes=img_xds.sizes["frequency"],
+            fft_backend=fft_backend,
             kernels=kernels,
         )
 
@@ -173,6 +180,7 @@ def make_undeconvolved_image_continuum_single_field(
     processing_function_threads=1,
     complex_dtype=None,
     *,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder: str = "anti_alias",
@@ -192,8 +200,8 @@ def make_undeconvolved_image_continuum_single_field(
 
     ``VISIBILITY_NORMALIZATION(time, taylor_term, polarization)``.
 
-    A gridder that accumulates into the image itself
-    (``"direct_fourier_transform"``) makes ``SKY_RESIDUAL(time, taylor_term,
+    A gridder that accumulates into the image itself (``"w_projection"``,
+    ``"direct_fourier_transform"``) makes ``SKY_RESIDUAL(time, taylor_term,
     polarization, l, m)`` in place of ``VISIBILITY``, after deleting an
     existing residual image.
 
@@ -263,6 +271,10 @@ def make_undeconvolved_image_continuum_single_field(
     complex_dtype : numpy.dtype or None, optional
         Complex dtype of the residual UV grids.
 
+    fft_backend : str, optional
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -296,8 +308,9 @@ def make_undeconvolved_image_continuum_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``image_params["fft_padding"]``.
+        ``"anti_alias"`` (the default), ``"w_projection"`` or
+        ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
+        ``image_params["fft_padding"]``.
 
     Returns
     -------
@@ -348,6 +361,7 @@ def make_undeconvolved_image_continuum_single_field(
             complex_dtype=complex_dtype,
             input_checked=True,
             gridder=gridder,
+            fft_backend=fft_backend,
             kernels=kernels,
         )
 

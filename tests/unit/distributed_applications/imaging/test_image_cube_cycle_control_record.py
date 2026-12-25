@@ -3,8 +3,8 @@ processing set: the iteration history (``record_iteration_history``) and
 ``max_cycles="auto"`` reach the merged convergence record of the distributed
 application through the node tasks and the reduce, and the record still
 saves to feather; bad values of the two are refused before the image store
-is created. ``exact_psf_subtraction`` and ``fft_padding`` reach the mapping
-parallelism, whose channel memory depends on them.
+is created. ``exact_psf_subtraction``, ``fft_padding`` and the gridder reach the
+mapping parallelism, whose channel memory depends on them.
 """
 
 import numpy as np
@@ -75,7 +75,13 @@ def point_source_ps(tmp_path_factory):
     )["ps_store"]
 
 
-def _image_cube(ps_store, image_store, cycle_control_params, deconvolver="hogbom"):
+def _image_cube(
+    ps_store,
+    image_store,
+    cycle_control_params,
+    deconvolver="hogbom",
+    gridder="anti_alias",
+):
     """The two channels in two node tasks."""
     frequency_coords = open_processing_set(ps_store).xr_ps.get_freq_axis().values
     return distributed_applications.imaging.image_cube_single_field(
@@ -95,6 +101,7 @@ def _image_cube(ps_store, image_store, cycle_control_params, deconvolver="hogbom
         imaging_weights_params={"weighting": "natural"},
         cycle_control_params=cycle_control_params,
         deconvolver=deconvolver,
+        gridder=gridder,
         image_data_variables_keep=["sky_residual", "sky_model"],
         processing_set_data_group_name="base",
         single_precision_image=False,
@@ -180,7 +187,7 @@ def test_refused_before_the_image_store_is_created(
 
 
 @pytest.mark.parametrize("exact_psf_subtraction", [False, True])
-def test_the_mapping_parallelism_counts_exact_psf_subtraction(
+def test_the_mapping_parallelism_counts_exact_psf_subtraction_and_the_gridder(
     tmp_path, point_source_ps, monkeypatch, exact_psf_subtraction
 ):
     import importlib
@@ -202,7 +209,12 @@ def test_the_mapping_parallelism_counts_exact_psf_subtraction(
             point_source_ps,
             tmp_path / "cube.img.zarr",
             {**CYCLE_CONTROL_PARAMS, "exact_psf_subtraction": exact_psf_subtraction},
+            gridder="w_projection",
         )
     assert seen == [
-        {"exact_psf_subtraction": exact_psf_subtraction, "fft_padding": 1.2}
+        {
+            "exact_psf_subtraction": exact_psf_subtraction,
+            "fft_padding": 1.2,
+            "gridder": "w_projection",
+        }
     ]

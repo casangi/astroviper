@@ -148,11 +148,11 @@ def test_dft_needs_no_kernel_table_or_fft_design_padding():
         ({"image_data_variables_keep": ["uv_sampling"]}, "uv grids"),
     ],
 )
-def test_dft_workflow_rejects_uv_grid_dependencies(options, message):
-    with pytest.raises(ValueError, match=message):
+@pytest.mark.parametrize("gridder", ["direct_fourier_transform", "w_projection"])
+def test_a_gridder_without_uv_grids_supplies_none(gridder, options, message):
+    with pytest.raises(ValueError, match=f"gridder='{gridder}' .*{message}"):
         check_driver_workflow(
-            {"gridder": "direct_fourier_transform", **options},
-            mode=CONTINUUM_SINGLE_FIELD,
+            {"gridder": gridder, **options}, mode=CONTINUUM_SINGLE_FIELD
         )
 
 
@@ -191,13 +191,11 @@ def test_dft_accepts_image_products_as_a_numpy_name_array(mode):
     "kept",
     [["visibility"], ["uv_sampling"], np.asarray(["sky_residual", "visibility"])],
 )
-def test_cube_dft_refuses_uv_outputs_at_the_shared_workflow_boundary(kept):
+@pytest.mark.parametrize("gridder", ["direct_fourier_transform", "w_projection"])
+def test_the_cube_refuses_uv_outputs_of_a_gridder_without_uv_grids(gridder, kept):
     with pytest.raises(ValueError, match="uv grids"):
         check_driver_workflow(
-            {
-                "gridder": "direct_fourier_transform",
-                "image_data_variables_keep": kept,
-            },
+            {"gridder": gridder, "image_data_variables_keep": kept},
             mode=CUBE_SINGLE_FIELD,
         )
 

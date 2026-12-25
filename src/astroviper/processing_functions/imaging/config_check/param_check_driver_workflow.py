@@ -204,9 +204,9 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     if "momentum_coefficient" in config:
         check_momentum_coefficient(config["momentum_coefficient"])
 
-    # --- Direct Fourier-transform workflow ---
-    # DFT makes images directly, so it cannot supply or cache uv-grid products;
-    # the role constants of the gridder say which uv grids it makes.
+    # --- Gridders that make the images themselves ---
+    # They cannot supply or cache uv-grid products; the role constants of the
+    # gridder say which uv grids it makes.
     kernel = config.get("gridding_kernel_params")
     if kernel is not None:
         require_mapping("gridding_kernel_params", kernel)
@@ -236,7 +236,8 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         kept_grids = absent_grids & set(() if kept is None else kept)
         if kept_grids:
             raise ValueError(
-                f"DFT does not produce the requested uv grids: {sorted(kept_grids)}."
+                f"gridder={gridder!r} does not produce the requested uv grids: "
+                f"{sorted(kept_grids)}."
             )
 
     # --- Field-name interface ---

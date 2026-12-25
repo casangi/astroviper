@@ -24,6 +24,7 @@ def add_visibility_grid_single_field(
     *,
     frequency_map: np.ndarray,
     n_frequency_planes: int,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Grid correlated visibilities for a single-field observation into an image dataset.
@@ -74,8 +75,9 @@ def add_visibility_grid_single_field(
         Mapping of role keys to the data-variable names written into
         ``img_xds``.  ``"visibility"`` stores the complex gridded visibilities
         and ``"visibility_normalization"`` stores the per-channel,
-        per-polarization sum of imaging weights (``"direct_fourier_transform"``
-        accumulates into the role ``"sky"`` in place of ``"visibility"``).
+        per-polarization sum of imaging weights (``"w_projection"`` and
+        ``"direct_fourier_transform"`` accumulate into the role ``"sky"`` in
+        place of ``"visibility"``).
     overwrite : bool, default ``True``
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
@@ -93,8 +95,8 @@ def add_visibility_grid_single_field(
     gridder : str, default ``"anti_alias"``
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
-        ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"``, ``"w_projection"`` or ``"direct_fourier_transform"``,
+        which uses neither ``gcf_xds`` nor ``fft_padding``.
     frequency_map : numpy.ndarray
         Integer image channel of every channel of ``ms_xds``: for a cube the
         map of
@@ -103,6 +105,9 @@ def add_visibility_grid_single_field(
         one image channel.
     n_frequency_planes : int
         Number of image channels of the arrays created on the first call.
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`) of a gridder
+        that makes its FFTs in ``grid``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -145,6 +150,7 @@ def add_visibility_grid_single_field(
         gridder=gridder,
         uv_sampling=False,
         description="Added gridded visibilities to img_xds with add_visibility_grid_single_field.",
+        fft_backend=fft_backend,
         kernels=kernels,
     )
 
@@ -168,6 +174,7 @@ def add_grid_single_field(
     gridder,
     uv_sampling,
     description,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Grid the visibilities, or the weights, of one measurement set into ``img_xds``.
@@ -237,6 +244,10 @@ def add_grid_single_field(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
+    fft_backend : str, optional
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     complex_dtype : numpy.dtype or None
         Complex precision handed to the gridder's ``grid_layout`` for the created
         grid; ``None`` for ``numpy.complex128``.
@@ -244,7 +255,8 @@ def add_grid_single_field(
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"``, convolutional gridding with the kernel of ``gcf_xds``,
-        or ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
+        ``"w_projection"``, which includes the w term, or
+        ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
         ``fft_padding``.
     uv_sampling : bool
         ``True`` grids the weights with the gridder's ``grid_uv_sampling``
@@ -337,6 +349,7 @@ def add_grid_single_field(
         ms_data_group_in_name=ms_data_group_in_name,
         fft_padding=fft_padding,
         processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
         kernels=kernels,
     )
 
@@ -549,6 +562,7 @@ def add_taylor_grid_single_field(
     gridder,
     uv_sampling,
     description,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Grid one measurement set with the weights of every Taylor term into ``img_xds``.
@@ -570,7 +584,7 @@ def add_taylor_grid_single_field(
         Number of Taylor planes.
     reference_frequency : float
         Reference frequency of the Taylor terms in Hz.
-    ms_data_group_in_name, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, overwrite, fft_padding, processing_function_threads, complex_dtype, gridder, uv_sampling, description
+    ms_data_group_in_name, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, overwrite, fft_padding, processing_function_threads, fft_backend, complex_dtype, gridder, uv_sampling, description
         As for :func:`add_grid_single_field`.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
@@ -651,6 +665,7 @@ def add_taylor_grid_single_field(
             ms_data_group_in_name=ms_data_group_in_name,
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
             kernels=kernels,
         )
         if taylor_term == 0:
@@ -672,6 +687,7 @@ def add_visibility_grid_continuum_single_field(
     processing_function_threads: int = 1,
     complex_dtype=None,
     *,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder: str = "anti_alias",
@@ -735,6 +751,9 @@ def add_visibility_grid_continuum_single_field(
     complex_dtype : numpy dtype, optional
         Complex precision of the visibility grid.
 
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`) of a gridder
+        that makes its FFTs in ``grid``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -744,9 +763,10 @@ def add_visibility_grid_continuum_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
-        which accumulates into the residual Taylor images themselves and uses
-        neither ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"`` (the default), or ``"w_projection"`` or
+        ``"direct_fourier_transform"``, which accumulate into the residual
+        Taylor images themselves; the last uses neither ``gcf_xds`` nor
+        ``fft_padding``.
 
     Returns
     -------
@@ -790,6 +810,7 @@ def add_visibility_grid_continuum_single_field(
             "Added Taylor-weighted gridded visibilities to img_xds "
             "with add_visibility_grid_continuum_single_field."
         ),
+        fft_backend=fft_backend,
         kernels=kernels,
     )
 
@@ -808,6 +829,7 @@ def get_visibility_grid_single_field(
     gridder: str = "anti_alias",
     *,
     frequency_map: np.ndarray,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Degrid a UV-domain model onto measurement-set visibility coordinates.
@@ -849,7 +871,7 @@ def get_visibility_grid_single_field(
         the same ``(u, v)`` axis order used by the C++
         ``anti_alias_grid`` kernel (the role is the ``degrid_role`` of the
         gridder: ``"sky"``, a model image ``(time, frequency, polarization,
-        l, m)``, for ``"direct_fourier_transform"``).
+        l, m)``, for ``"w_projection"`` and ``"direct_fourier_transform"``).
         Cell size and image dimensions are read directly from ``img_xds`` via
         ``img_xds.xr_img.get_lm_cell_size()`` and ``img_xds.sizes``.
     ms_data_group_in_name : str, default ``"base"``
@@ -878,13 +900,16 @@ def get_visibility_grid_single_field(
     gridder : str, default ``"anti_alias"``
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
-        ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"``, ``"w_projection"`` or ``"direct_fourier_transform"``,
+        which uses neither ``gcf_xds`` nor ``fft_padding``.
     frequency_map : numpy.ndarray
         Integer image channel of the model of every channel of ``ms_xds``:
         for a cube the map of
         :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`;
         all zeros samples image channel 0 for every channel.
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`) of a gridder
+        that makes its FFTs in ``degrid``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -960,5 +985,6 @@ def get_visibility_grid_single_field(
         + " to ms_xds "
         + ms_data_group_out_name
         + " with get_visibility_grid_single_field.",
+        fft_backend=fft_backend,
         kernels=kernels,
     )

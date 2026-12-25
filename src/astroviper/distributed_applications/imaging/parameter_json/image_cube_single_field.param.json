@@ -8,7 +8,7 @@
         "cycle_control_params": { "required": true, "type": ["dict"] },
         "gridder": {
             "type": ["str"],
-            "allowed": ["anti_alias", "direct_fourier_transform"]
+            "allowed": ["anti_alias", "w_projection", "direct_fourier_transform"]
         },
         "deconvolver": {
             "type": ["str"],

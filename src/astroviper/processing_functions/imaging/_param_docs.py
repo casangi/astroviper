@@ -186,8 +186,9 @@ _FIELD_NAME_DOC = (
 _UNDECONVOLVED_IMAGE_GRIDDER_DOC = (
     "Registry name of the gridder (a key of\n"
     ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
-    '``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,\n'
-    'which uses neither ``gcf_xds`` nor ``image_params["fft_padding"]``.'
+    '``"anti_alias"`` (the default), ``"w_projection"`` or\n'
+    '``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
+    '``image_params["fft_padding"]``.'
 )
 
 # The parameters of find_continuum.
@@ -738,23 +739,36 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
-        '``"anti_alias"`` (the default), convolutional gridding with the\n'
-        "anti-aliasing kernel of ``gridding_kernel_params`` (by default the\n"
-        "``least_misfit`` kernel of support 9, oversampling 300 and linear\n"
-        'lookup), or ``"direct_fourier_transform"``, which replaces the gridding\n'
-        "and the FFTs by the exact direct Fourier transform over the unpadded\n"
-        "image, w term included: with the phase\n"
-        "``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the\n"
-        "model visibilities are ``sum M exp(+i phase) / n`` over the model pixels\n"
-        "and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,\n"
-        "so that a source of flux density ``S`` has the value ``n S``. It uses no\n"
-        "kernel and no ``fft_padding``. Its cost is proportional to the samples\n"
-        "times the image pixels (30 to 40 s per residual update of 451,500\n"
-        "samples, four correlations and 160 x 160 pixels on one core), so give\n"
-        "it several ``processing_function_threads``; its results do not depend\n"
-        "on their number. Its ``VISIBILITY_NORMALIZATION`` and\n"
-        "``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the\n"
-        "anti-alias gridder's that sum times the kernel's stencil sums."
+        '``"anti_alias"`` (the default) only while ``|w| (1 - n)``, the phase\n'
+        "error in turns, is small over the image (``w`` in wavelengths,\n"
+        '``n = sqrt(1 - l**2 - m**2)``), ``"w_projection"`` otherwise, and\n'
+        '``"direct_fourier_transform"`` as the exact reference for small images.\n'
+        '``"anti_alias"`` is convolutional gridding with the anti-aliasing kernel\n'
+        "of ``gridding_kernel_params`` (by default the ``least_misfit`` kernel of\n"
+        "support 9, oversampling 300 and linear lookup), without a w term.\n"
+        '``"w_projection"`` convolves with that kernel along ``w`` too, onto\n'
+        'layers of constant ``w``, and agrees with ``"direct_fourier_transform"``\n'
+        "to the error of the kernel: about 1e-5 of a source with the default\n"
+        "kernel, 5e-7 with an ``exponential_semicircle`` of support 13 and\n"
+        "oversampling 10000 (both at ``fft_padding`` 1.2), but 1e-2 with CASA's\n"
+        "kernel, also at the phase centre. Every sample is gridded onto as many\n"
+        "layers as the support of the kernel. There is one FFT of the padded image\n"
+        "for each layer, image plane and measurement set, so a continuum image of\n"
+        "16 spectral windows takes 16 times the FFTs of one. The layers are about\n"
+        "``max(fft_padding, 1.2) (w_max - w_min) max(1 - n)`` plus the support of\n"
+        'the kernel. ``"direct_fourier_transform"`` replaces the gridding and the FFTs\n'
+        "by the exact direct Fourier transform over the unpadded image: with the\n"
+        "phase ``2 pi (u l + v m + w (n - 1))``, the model visibilities are\n"
+        "``sum M exp(+i phase) / n`` over the model pixels and the image is\n"
+        "``n sum W V exp(-i phase) / sum W`` over the samples, so that a source of\n"
+        "flux density ``S`` has the value ``n S``. It uses no kernel and no\n"
+        "``fft_padding``. Its cost is proportional to the samples times the image\n"
+        "pixels (30 to 40 s per residual update of 451,500 samples, four\n"
+        "correlations and 160 x 160 pixels on one core), so give it several\n"
+        "``processing_function_threads``; its results do not depend on their\n"
+        "number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``\n"
+        "hold the sum of the imaging weights, those of the other gridders that sum\n"
+        "times the kernel's stencil sums."
     ),
     "make_undeconvolved_image_single_field.gridder": _UNDECONVOLVED_IMAGE_GRIDDER_DOC,
     "make_undeconvolved_image_continuum_single_field.gridder": (
@@ -764,7 +778,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
         '``"anti_alias"``, convolutional gridding with the kernel of ``gcf_xds``,\n'
-        'or ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
+        '``"w_projection"``, which includes the w term, or\n'
+        '``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
         "``fft_padding``."
     ),
     "gridding_kernel_params": (
@@ -800,7 +815,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``exponential_semicircle`` or ``least_misfit`` kernel whose image\n"
         "plane correction falls below 1e-6 of its centre value at the edge of\n"
         "the image kept (a support too large for the ``fft_padding``, e.g. 17\n"
-        "at 1.05) is refused. The kernel of the\n"
+        'at 1.05) is refused. ``"w_projection"`` divides by the corrections of\n'
+        "three axes and refuses narrower kernels, e.g. a support of 13 at 1.05.\n"
+        "The kernel of the\n"
         'former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,\n'
         'not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``\n'
         "uses no kernel: ``gridding_kernel_params`` must then be ``None``."

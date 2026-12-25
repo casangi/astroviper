@@ -64,19 +64,19 @@ GRIDDER = {
     "grid": (
         "(ms_xds, img_xds, gcf_xds, weights, time_map, frequency_map,"
         " polarization_map, grid, normalization, ms_data_group_in_name, fft_padding,"
-        " processing_function_threads, *, kernels=None)"
+        " processing_function_threads, *, fft_backend='scipy', kernels=None)"
     ),
     "grid_uv_sampling": (
         "(ms_xds, img_xds, gcf_xds, weights, time_map, frequency_map,"
         " polarization_map, grid, normalization, ms_data_group_in_name, fft_padding,"
-        " processing_function_threads, *, kernels=None)"
+        " processing_function_threads, *, fft_backend='scipy', kernels=None)"
     ),
     "degrid": (
         "(ms_xds, img_xds, gcf_xds, grid, time_map, frequency_map,"
         " polarization_map, ms_data_group_in_name,"
         " ms_data_group_out_name, ms_data_group_out_modified, overwrite,"
         " fft_padding, processing_function_threads, description, *,"
-        " kernels=None)"
+        " fft_backend='scipy', kernels=None)"
     ),
     "uv_to_image": (
         "(img_xds, image_params, gcf_xds, image_data_group_in_name,"
@@ -418,7 +418,6 @@ NOT_FORWARDED = {
             "primary_beam_xds": "unused",
             "processing_set_data_group_name": "as ms_data_group_in_name",
             "instrument_polarization_basis": "unused",
-            "fft_backend": "unused",
             "image_data_variables_keep": "unused",
             "observed_visibility_grid_xds": "unused",
         },
@@ -461,7 +460,6 @@ NOT_FORWARDED = {
             "single_precision_image": "read",
             "image_data_variables_keep": "unused",
             "make_primary_beam_taylor": "unused",
-            "fft_backend": "unused",
             "input_checked": "read",
         },
         "residual_update": {

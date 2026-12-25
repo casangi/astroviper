@@ -30,6 +30,7 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_
     prolate_spheroidal_function,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_lookup import (
+    kernel_values,
     stencil_lookup,
     stencil_values,
     table_transform,
@@ -319,6 +320,23 @@ class TestLookup:
                             table, support, oversampling, code, offset
                         ),
                     )
+
+    @pytest.mark.parametrize("interpolation", ["nearest", "linear"])
+    def test_kernel_values_are_the_stencil_values_at_any_distance(self, interpolation):
+        rng = np.random.default_rng(4)
+        support, oversampling = 7, 100
+        table = rng.uniform(0.1, 1.0, oversampling * (support // 2 + 1))
+        offsets = np.append(rng.uniform(-0.5, 0.5, 40), [0.0, 0.5])
+        distances = np.arange(support) - support // 2 + offsets[:, None]
+        np.testing.assert_allclose(
+            kernel_values(table, oversampling, interpolation, distances),
+            stencil_values(table, support, oversampling, interpolation, offsets),
+            rtol=1e-12,
+        )
+
+    def test_kernel_values_refuse_an_unknown_interpolation(self):
+        with pytest.raises(ValueError, match="unknown kernel interpolation 'cubic'"):
+            kernel_values(np.ones(400), 100, "cubic", 0.0)
 
     def test_weights_sum_to_one(self):
         _, weights = stencil_lookup(7, 50, "linear", np.linspace(-0.5, 0.5, 11))

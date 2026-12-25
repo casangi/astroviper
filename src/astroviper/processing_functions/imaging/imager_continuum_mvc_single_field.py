@@ -128,6 +128,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             image_data_group_out_name=image_data_group_out_name,
             gridding_kernel_params=gridding_kernel_params,
             processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gridder=gridder,
             kernels=kernels,
@@ -277,6 +278,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 image_data_group_in_name=(image_data_group_in_name),
                 processing_function_threads=processing_function_threads,
                 fft_padding=image_params.get("fft_padding"),
+                fft_backend=fft_backend,
                 gridder=gridder,
                 kernels=kernels,
             )
@@ -302,6 +304,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             ms_data_group_in_name=ps_data_group_name,
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gridder=gridder,
             kernels=kernels,

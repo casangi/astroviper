@@ -148,6 +148,7 @@ REACHED = {
     "R5": WEIGHTS | {AA_UV_SAMPLING, IMAGE_IFFT2},
     "R6": {VISIBILITY_KERNEL, AA_DEGRID, IMAGE_FFT2, AA_UV_SAMPLING, IMAGE_IFFT2},
     "R7": {"fft.fft2[scipy]", "fft.ifft2[scipy]"},
+    "R8": GRIDDED_IMAGING - {AA_UV_SAMPLING} | {"hogbom.clean_cube"},
     "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "I2": DFT_KERNELS | {"hogbom.clean_cube_many_threads"},
     "I3": DFT_KERNELS | {"aspclean.clean_cube"},
@@ -511,6 +512,7 @@ RUNS = {
     "R5": _delphi,
     "R6": partial(_simulator, report="html", **GRIDDED_PREDICTION),
     "R7": _feather,
+    "R8": partial(_cube, gridder="w_projection"),
     "I1": partial(
         _cube,
         weighting=BRIGGS,
