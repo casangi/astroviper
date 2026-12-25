@@ -31,7 +31,7 @@ def check_gridder(gridder):
     )
 
     if not isinstance(gridder, str) or gridder not in GRIDDERS:
-        raise ValueError(f"gridder must be one of {tuple(GRIDDERS)}.")
+        raise ValueError(f"gridder must be one of {tuple(GRIDDERS)}, got {gridder!r}.")
     return GRIDDERS[gridder]
 
 
@@ -44,15 +44,19 @@ def check_beam_of_gridder(config):
         The parameters of a function with a ``gridder``. A function that makes images
         from the data needs ``beam_models``; so one without this parameter, as for a
         continuum image or for the PSF alone, cannot take such a gridder. A residual
-        update needs ``setup_products`` that were made for the same kind of gridder.
+        update needs ``setup_products`` that were made for the same kind of gridder, and
+        Measurement Sets ``ps_xdt`` with the geometry that was made with them.
 
     Raises
     ------
+    KeyError
+        If a table of the beams or the geometry is missing.
     ValueError
-        If they are missing, or for an unknown gridder.
+        If ``beam_models`` are missing, or for an unknown gridder.
     """
     gridder = config["gridder"]
-    applies_beam = check_gridder(gridder).applies_beam
+    gridder_class = check_gridder(gridder)
+    applies_beam = gridder_class.applies_beam
     has_tables = "gcf_xds" in (config.get("setup_products") or {})
     if applies_beam and not has_tables and config.get("beam_models") is None:
         raise ValueError(
@@ -65,6 +69,23 @@ def check_beam_of_gridder(config):
             f"gridder={gridder!r} applies no beam, but setup_products has the gcf_xds of "
             "a gridder that does: its weight matrix has another beam."
         )
+    if has_tables:
+        gcf_xds = config["setup_products"]["gcf_xds"]
+        needed = ["ROUND_BEAM"] + ["A_TERM"] * ("a_term" in gridder_class.gcf_terms)
+        missing = [
+            f"setup_products['gcf_xds'].{name}"
+            for name in needed
+            if gcf_xds is None or name not in gcf_xds
+        ] + [
+            f"ps_xdt[{name!r}]['tangent_plane_geometry_xds']"
+            for name, ms_xdt in (config.get("ps_xdt") or {}).items()
+            if "tangent_plane_geometry_xds" not in ms_xdt.children
+        ]
+        if missing:
+            raise KeyError(
+                f"gridder={gridder!r} needs {' and '.join(missing)}: imaging_setup with the "
+                "same gridder makes them."
+            )
 
 
 def check_gridding_kernel_parameters(params):

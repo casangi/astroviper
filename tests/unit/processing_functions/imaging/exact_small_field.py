@@ -74,12 +74,12 @@ STORED_FREQUENCY = np.array([3.0e9, 3.1e9])
 SPECTRUM = np.array([1.0, 1.5])
 
 
-def beam_model(seed, end=np.inf):
+def beam_model(seed, end=np.inf, elevation=(0.4, 0.9, 1.5)):
     """Plain form of an aperture model of a 25 m antenna, for the exact interferometer.
 
     An antenna has no beam from ``end`` (rad) on, at :data:`FREQUENCY`.
     """
-    model = aperture_model(seed, elevation=(0.4, 0.9, 1.5))
+    model = aperture_model(seed, elevation)
     return {
         **model,
         "frequency": np.array([2.5e9, 3.1e9, 3.6e9]),
@@ -89,6 +89,9 @@ def beam_model(seed, end=np.inf):
 
 
 BEAM_MODELS = [beam_model(1), beam_model(2)]
+# A gridder with the Jones matrices of the antennas needs beams that do not change with the
+# elevation.
+FIXED_BEAM_MODELS = [beam_model(seed, elevation=(np.pi / 2,)) for seed in (1, 2)]
 
 
 def at_one_frequency_without_leakage(model):
@@ -120,18 +123,21 @@ def beam_dataset(model, basis, valid_radius=5 * ARCMIN):
 
     ``valid_radius`` (rad) is that at :data:`FREQUENCY`.
     """
-    shape = model["coefficients"].shape
+    # An axis with one elevation is left out.
+    has_elevation = model["elevation"].size > 1
+    rows = slice(None) if has_elevation else 0
+    coefficients = model["coefficients"][rows]
     return make_aperture_model_xds(
-        model["coefficients"].reshape(*shape[:2], 4, shape[-1]),
+        coefficients.reshape(*coefficients.shape[:-3], 4, coefficients.shape[-1]),
         model["frequency"],
         CORRELATIONS[basis],
         model["index"],
-        model["radius"],
+        model["radius"][rows],
         dish_diameter=25.0,
         max_radius_1ghz=valid_radius * FREQUENCY / 1e9,
         telescope_name="synthetic",
-        zernike_axis_ratio=model["axis_ratio"],
-        elevation=model["elevation"],
+        zernike_axis_ratio=model["axis_ratio"][rows],
+        elevation=model["elevation"] if has_elevation else None,
     )
 
 

@@ -25,12 +25,11 @@ def make_undeconvolved_image_single_field(
     already holds.  Together with the inverse FFT
     (:func:`~astroviper.processing_functions.imaging.normalization.normalize_image.ifft_norm_img_xds`)
     this produces the undeconvolved (dirty/residual) image.  A gridder that
-    accumulates into the image itself (``"w_projection"``,
-    ``"direct_fourier_transform"``) makes the ``SKY_RESIDUAL`` and its
-    ``VISIBILITY_NORMALIZATION`` instead, after deleting an existing residual
-    image, and its ``uv_to_image`` divides the one by the other.  In the single-field
-    imager the UV-sampling grid that becomes the PSF is built once, separately,
-    by
+    accumulates into the image itself (all but ``"anti_alias"``) makes the
+    ``SKY_RESIDUAL`` and its ``VISIBILITY_NORMALIZATION`` instead, after deleting
+    an existing residual image, and its ``uv_to_image`` divides the one by the
+    other.  In the single-field imager the UV-sampling grid that becomes the PSF
+    is built once, separately, by
     :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.make_point_spread_function_single_field`.
 
     Parameters
@@ -95,7 +94,9 @@ def make_undeconvolved_image_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` (the default), ``"w_projection"`` or
         ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
-        ``image_params["fft_padding"]``.
+        ``image_params["fft_padding"]``. With the products of
+        ``make_wide_field_products`` also ``"aw_projection"`` and
+        ``"a_projection"``.
     fft_backend : str, optional
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++

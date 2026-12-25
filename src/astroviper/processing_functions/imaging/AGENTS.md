@@ -152,15 +152,19 @@ and parallactic angle.
 
 All pointings of a mosaic share the tangent plane of the image, so one uv grid
 is enough. A gridder that applies the beams (`applies_beam`) multiplies the image
-of each visibility by the beam at its pointing.
+of each visibility by the beam at its pointing. These are `aw_projection` and,
+without the w term, `a_projection`. They share the functions of
+`gridders/aw_projection/aw_projection_image.py`: for each w layer the kernel, the
+FFTs and the factor of the layer.
 
 - `make_wide_field_products` makes what `grid` reads beside the data, from
   `beam_models`: `tangent_plane_geometry_xds` in each Measurement Set, and
   `gcf_xds` in the products. That is the dataset of the gridder's own
   `make_gcf_xds` with the round beam at the channels of the image
-  (`ROUND_BEAM`). The weight matrix gets the same beam. Without these products
-  the gridder does not work, so `config_check/gridding.py::check_beam_of_gridder`
-  refuses it in functions that have no `beam_models`.
+  (`ROUND_BEAM`) and the table of `make_aw_term`. The weight matrix gets the same
+  beam. Without these products the gridder does not work, so
+  `config_check/gridding.py::check_beam_of_gridder` refuses it in functions that
+  have no `beam_models`.
 - The gridder must do what the weight matrix assumes. It takes the beam at the
   mean pointing of the two antennas, looks it up for the frequency of the data,
   and gives all correlations of a sample one weight. Its normalization is the sum
@@ -175,14 +179,19 @@ of each visibility by the beam at its pointing.
 - North has another direction at each pointing. So this gridder turns Q and U
   into the axes of the tangent plane before it adds the pointings.
   `apply_flat_noise_matrix` turns them to north at the pixel.
-- `make_weight_sums(..., round_beam=...)` needs the beam that the gridder
-  applies. The beam only sets the weight of each pointing: the normalization
-  takes it out again. So one round beam for all antennas (`make_round_beam`)
-  makes the image less sensitive, but not wrong. The beam must end without a
-  slope: `make_normalization` interpolates its square with splines, which swing
-  below zero behind a kink.
+- `make_weight_sums` needs the beam that the gridder applies: `round_beam`, or
+  `gridding_mueller_selection` for the Jones matrices. The beam only sets the
+  weight of each pointing: the normalization takes it out again. So one round
+  beam for all antennas (`make_round_beam`) makes the image less sensitive, but
+  not wrong. The beam must end without a slope: `make_normalization`
+  interpolates its square with splines, which swing below zero behind a kink.
+- Give the weight matrix exactly the beam of the table (`beam_models_of_table`),
+  not the best beam. The table has one frequency for each channel of the image,
+  and the data beside it get this beam, scaled with the wavelength. With the
+  beams at the frequencies of the data the fluxes were wrong by 5e-3.
 - `beam_grid_size` gives the size of the uv grid. Leave out the times whose
-  beams do not reach the image first.
+  beams do not reach the image first. A beam can reach the image in the lower of
+  two channels only: the higher one does not grid this pointing.
 - `make_aw_term` makes the convolution function: the round beam, or the Jones
   matrices of each pair of beam models, together with the rest of the w term in
   a w layer. One table serves all pointings, parallactic angles and uv grids.

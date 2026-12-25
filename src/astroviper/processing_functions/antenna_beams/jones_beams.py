@@ -259,6 +259,34 @@ def packed_model_at_channel(packed_model: dict, channel: int) -> dict:
     return selected
 
 
+def join_packed_models(packed_models: Sequence[dict], frequency: np.ndarray) -> dict:
+    """One packed beam model for several channels, from its values at one channel each.
+
+    Parameters
+    ----------
+    packed_models : sequence of dict
+        From :func:`packed_model_at_channel`, all of the same beam model.
+    frequency : np.ndarray, [n_frequency], Hz
+        The channels that take these values, in the same order. They can be others than
+        those of ``packed_models``.
+
+    Returns
+    -------
+    dict
+        A packed beam model for the channels ``frequency``.
+    """
+    joined = dict(packed_models[0])
+    if "frequency" in joined:
+        joined["frequency"] = np.asarray(frequency, dtype=np.float64)
+    # In an aperture model the first axis is that of the elevations.
+    channel_axis = 1 if joined["kind"] == "aperture" else 0
+    for name in {"coefficients", "radius", "axis_ratio"} & joined.keys():
+        joined[name] = np.concatenate(
+            [model[name] for model in packed_models], axis=channel_axis
+        )
+    return joined
+
+
 def aperture_diameters(packed_model: dict) -> tuple[float, float]:
     """The smallest and the largest diameter of the aperture of an antenna.
 

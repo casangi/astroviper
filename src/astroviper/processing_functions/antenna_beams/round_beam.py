@@ -35,6 +35,7 @@ def make_round_beam(
     beam_model_map: np.ndarray,
     frequency: np.ndarray,
     elevation: float | None = None,
+    processing_function_threads: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The mean power beam of the antennas, made round and cut at its first minimum.
 
@@ -59,6 +60,8 @@ def make_round_beam(
     elevation : float, rad, optional
         Elevation of the antennas, for example the mean of the data. Needed for an
         aperture model that depends on it.
+    processing_function_threads : int, optional
+        Threads that sample the beam models. The result does not depend on it.
 
     Returns
     -------
@@ -92,7 +95,13 @@ def make_round_beam(
 
     power = np.zeros((frequency.size, n_radius))
     for model, n in zip(models, n_antenna, strict=True):
-        jones = sample_jones_cpp(model, lm.reshape(-1, 2), frequency, elevation)
+        jones = sample_jones_cpp(
+            model,
+            lm.reshape(-1, 2),
+            frequency,
+            elevation,
+            processing_function_threads,
+        )
         of_direction = np.sum(np.abs(jones) ** 2, axis=-1)
         power += n * of_direction.reshape(*lm.shape[:2], -1).mean(axis=1).T
     power /= power[:, :1]
@@ -102,7 +111,8 @@ def make_round_beam(
     if not end.all():
         raise ValueError(
             f"The beam of the models {used.tolist()} does not fall from its centre at "
-            f"{frequency[end == 0]} Hz."
+            f"{frequency[end == 0]} Hz. A gridder without a beam does not need this: "
+            "'w_projection' or 'anti_alias'."
         )
     minimum = np.take_along_axis(power, end[:, None], axis=1)
     power_beam = (power - minimum) / (1.0 - minimum)

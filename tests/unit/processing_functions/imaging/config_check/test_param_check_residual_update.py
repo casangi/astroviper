@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
@@ -79,7 +80,9 @@ def test_a_gridder_with_a_beam_needs_the_beams_of_the_antennas(monkeypatch):
             with pytest.raises(ValueError, match="'with_beam' .* needs beam_models"):
                 check_residual_update({"gridder": "with_beam", **given}, mode=mode)
 
-    products = {"antenna_responses": {}, "normalization_xds": None, "gcf_xds": None}
+    round_beam = xr.Dataset({"ROUND_BEAM": (("frequency", "radius"), np.ones((1, 2)))})
+    products = {"antenna_responses": {}, "normalization_xds": None}
+    products["gcf_xds"] = round_beam
     for given in ({"beam_models": ["a.zarr"]}, {"setup_products": products}):
         check_residual_update({"gridder": "with_beam", **given}, mode=CUBE_SINGLE_FIELD)
     for name in WITHOUT_A_BEAM:
@@ -87,6 +90,33 @@ def test_a_gridder_with_a_beam_needs_the_beams_of_the_antennas(monkeypatch):
             check_residual_update(
                 {"gridder": name, "setup_products": products}, mode=CUBE_SINGLE_FIELD
             )
+
+
+def test_a_gridder_with_a_beam_needs_its_tables():
+    round_beam = xr.Dataset({"ROUND_BEAM": (("frequency", "radius"), np.ones((1, 2)))})
+    ps_xdt = xr.DataTree.from_dict(
+        {"a/tangent_plane_geometry_xds": xr.Dataset(), "b/antenna_xds": xr.Dataset()}
+    )
+    for products, data, missing in (
+        (
+            {"gcf_xds": None},
+            {},
+            "'gcf_xds'].ROUND_BEAM and setup_products['gcf_xds'].A",
+        ),
+        (
+            {"gcf_xds": round_beam},
+            {},
+            "needs setup_products['gcf_xds'].A_TERM: imaging_",
+        ),
+        (
+            {"gcf_xds": round_beam.assign(A_TERM=1)},
+            ps_xdt,
+            "needs ps_xdt['b']['tangent",
+        ),
+    ):
+        given = {"gridder": "aw_projection", "setup_products": products, "ps_xdt": data}
+        with pytest.raises(KeyError, match=re.escape(missing)):
+            check_residual_update(given, mode=CUBE_SINGLE_FIELD)
 
 
 def test_missing_optional_fft_backend_fails_early(monkeypatch):

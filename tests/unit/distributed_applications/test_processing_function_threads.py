@@ -32,8 +32,13 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 import astroviper.distributed_applications as distributed_applications
 import astroviper.processing_functions
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
+)
+from tests.unit.processing_functions.imaging import exact_small_field
+from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projection_test_data import (
+    round_beam_case,
 )
 
 PF = "astroviper.processing_functions"
@@ -154,6 +159,18 @@ REACHED = {
     "R6": {VISIBILITY_KERNEL, AA_DEGRID, IMAGE_FFT2, AA_UV_SAMPLING, IMAGE_IFFT2},
     "R7": {"fft.fft2[scipy]", "fft.ifft2[scipy]"},
     "R8": GRIDDED_IMAGING - {AA_UV_SAMPLING} | {"hogbom.clean_cube"},
+    "R9": {
+        "aw_projection_grid_cpp.aw_projection_grid",
+        "aw_projection_grid_cpp.aw_projection_degrid",
+        "beam_model_cpp.sample_jones",
+        "_psf_gaussian_fit_ext.fit_psf_beam",
+        VISIBILITY_KERNEL,
+        AA_GRID,
+        IMAGE_IFFT2,
+        IMAGE_FFT2,
+        "hogbom.clean_cube",
+    }
+    | RESTORE,
     "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "I2": DFT_KERNELS | {"hogbom.clean_cube_many_threads"},
     "I3": DFT_KERNELS | {"aspclean.clean_cube"},
@@ -258,7 +275,8 @@ class _Recorder:
 @pytest.fixture(scope="module")
 def inputs(tmp_path_factory):
     """A processing set (6 ALMA antennas, 4 times, 2 channels, XX and YY, two
-    point sources), a 2-channel sky model image and two feather images."""
+    point sources), a 2-channel sky model image, two feather images, and the data,
+    image and table of a gridder with a beam."""
     root = tmp_path_factory.mktemp("processing_function_threads")
     ps_store = str(root / "two_hands.ps.zarr")
     _simulate(ps_store, 1)
@@ -308,7 +326,12 @@ def inputs(tmp_path_factory):
         image["BEAM_FIT_PARAMS_SKY"].attrs["units"] = "rad"
         feather_stores[name] = str(root / f"{name}.img.zarr")
         image.to_zarr(feather_stores[name], mode="w")
-    return {"ps": ps_store, "model": model_store, **feather_stores}
+    return {
+        "ps": ps_store,
+        "model": model_store,
+        "round_beam_case": round_beam_case("circular", (0, 1, 2, 3), (1.1e9,)),
+        **feather_stores,
+    }
 
 
 def _sky_components():
@@ -509,6 +532,28 @@ def _feather(inputs, threads, directory):
     return result, store
 
 
+def _antenna_beams(inputs, threads, directory):
+    """No application has beam models. So this is the processing function of the cube, and
+    the degridder of its gridder: an imager with beam models predicts without it."""
+    models = exact_small_field.FIXED_BEAM_MODELS
+    exact_small_field.image(
+        [exact_small_field.observe(n_time=2, models=models)],
+        gridder="aw_projection",
+        gridding_kernel_params={"mueller_selection": list(range(16))},
+        beam_models=[exact_small_field.beam_dataset(m, "circular") for m in models],
+        cycle_controls={"max_cycles": 2},
+        processing_function_threads=threads,
+    )
+    case = inputs["round_beam_case"]
+    ms_xdt, model = case.ps_xdt["a"], np.ones((1, 1, 4, 144, 156), complex)
+    maps = np.zeros(ms_xdt.sizes["time"], int), np.zeros(1, int), np.arange(4)
+    GRIDDERS["aw_projection"].degrid(
+        ms_xdt, case.img_xds, case.aw_term_xds, model, *maps, "tangent_plane", "model",
+        None, True, 1.2, threads, "of a constant sky",
+    )  # fmt: skip
+    return None, None
+
+
 def _components(inputs, threads, directory):
     store = str(directory / "simulated.ps.zarr")
     return _simulate(store, threads), store
@@ -542,6 +587,7 @@ RUNS = {
     "R6": partial(_simulator, report="html", **GRIDDED_PREDICTION),
     "R7": _feather,
     "R8": partial(_cube, gridder="w_projection"),
+    "R9": _antenna_beams,
     "I1": partial(
         _cube,
         weighting=BRIGGS,
@@ -666,8 +712,7 @@ def test_every_entry_point_gets_the_count(run, three_thread_runs):
 
 def test_every_count_consumer_is_reached(three_thread_runs):
     """Every native function with a count is reached by a run, but Asp's plane
-    clean, the Jones matrices of a beam image and the gridder with a beam, which
-    no application calls."""
+    clean, which no application calls."""
     reached = {
         label
         for outcome in three_thread_runs.values()
@@ -678,12 +723,7 @@ def test_every_count_consumer_is_reached(three_thread_runs):
         for module_name, names in NATIVE.items()
         for name in names
     }
-    assert listed - reached <= {
-        "aspclean.clean",
-        "beam_model_cpp.sample_jones",
-        "aw_projection_grid_cpp.aw_projection_grid",
-        "aw_projection_grid_cpp.aw_projection_degrid",
-    }
+    assert listed - reached <= {"aspclean.clean"}
 
 
 def test_the_count_is_recorded(three_thread_runs):

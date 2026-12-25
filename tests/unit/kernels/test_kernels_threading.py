@@ -156,6 +156,11 @@ CHAIN = {
     (f"{IM}/normalization/normalize_image.py", "fft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"): KEYWORD,
     (f"{IM}/normalization/weight_matrix.py", "_add_mueller_matrices"): KEYWORD,
+    (
+        f"{IM}/normalization/weight_matrix.py",
+        "_add_products_of_mueller_matrices",
+    ): KEYWORD,
+    (f"{IM}/normalization/weight_matrix.py", "_mueller_matrices"): KEYWORD,
     (f"{IM}/feather.py", "feather_core"): KEYWORD,
     (
         f"{IM}/model_update/model_update.py",
@@ -332,6 +337,28 @@ CHAIN = {
         "GridderWProjection.image_to_uv",
     ): KEYWORD,
     (f"{GR}/w_projection/gridder_w_projection.py", "_add_image"): KEYWORD,
+    **{
+        (f"{GR}/{path}", f"{name}.{method}"): KEYWORD
+        for path, name in (
+            ("aw_projection/gridder_aw_projection.py", "GridderAWProjection"),
+            ("a_projection/gridder_a_projection.py", "GridderAProjection"),
+        )
+        for method in (
+            "grid",
+            "grid_uv_sampling",
+            "degrid",
+            "uv_to_image",
+            "image_to_uv",
+        )
+    },
+    (
+        f"{GR}/aw_projection/aw_projection_image.py",
+        "add_aw_projection_image",
+    ): KEYWORD,
+    (
+        f"{GR}/aw_projection/aw_projection_image.py",
+        "predict_aw_projection_visibilities",
+    ): KEYWORD,
     (
         f"{GR}/anti_alias/degrid_visibility_grid.py",
         "degrid_visibility_grid_single_field",
@@ -512,6 +539,25 @@ DOCUMENTED_BY = {
     (f"{IM}/normalization/weight_matrix.py", "_add_mueller_matrices"): (
         ":func:`make_weight_sums`",
         (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"),
+    ),
+    (f"{IM}/normalization/weight_matrix.py", "_add_products_of_mueller_matrices"): (
+        ":func:`_add_mueller_matrices`",
+        (f"{IM}/normalization/weight_matrix.py", "_add_mueller_matrices"),
+    ),
+    (f"{IM}/normalization/weight_matrix.py", "_mueller_matrices"): (
+        ":func:`make_weight_sums`",
+        (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"),
+    ),
+    (f"{GR}/aw_projection/aw_projection_image.py", "add_aw_projection_image"): (
+        ":meth:`Gridder.grid`",
+        (f"{GR}/gridder_base.py", "Gridder.grid"),
+    ),
+    (
+        f"{GR}/aw_projection/aw_projection_image.py",
+        "predict_aw_projection_visibilities",
+    ): (
+        ":meth:`Gridder.degrid`",
+        (f"{GR}/gridder_base.py", "Gridder.degrid"),
     ),
 }
 

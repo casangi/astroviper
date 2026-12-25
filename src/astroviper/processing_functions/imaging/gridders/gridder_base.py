@@ -56,22 +56,27 @@ class Gridder(metaclass=Interface):
     return structure given here in every gridder, and the constants declare
     what differs. A gridder whose :attr:`degrid_role` is ``"visibility"``
     (``anti_alias``) accumulates into uv grids and transforms them; one
-    whose :attr:`degrid_role` is ``"sky"`` (``w_projection``,
-    ``direct_fourier_transform``) accumulates into the images and degrids
-    from them, with any FFTs it needs inside :meth:`grid`,
-    :meth:`grid_uv_sampling` and :meth:`degrid`. The gridding kernel
+    whose :attr:`degrid_role` is ``"sky"`` (all others) accumulates into
+    the images and degrids from them, with any FFTs it needs inside
+    :meth:`grid`, :meth:`grid_uv_sampling` and :meth:`degrid`. The gridding kernel
     belongs to the gridder: :meth:`resolve_gridding_kernel_params` and
     :meth:`make_gcf_xds` return ``None`` for a gridder without one. The
     methods that change ``img_xds`` or ``ms_xds`` in place return ``None``.
 
-    A gridder with :attr:`applies_beam` needs ``beam_models``. The setup
+    A gridder with :attr:`applies_beam` (``aw_projection``, ``a_projection``)
+    needs ``beam_models``. The setup
     (:func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`)
-    makes what :meth:`grid` reads beside the data: ``gcf_xds`` with
-    ``ROUND_BEAM``, and the sub-dataset ``tangent_plane_geometry_xds`` of each
-    Measurement Set. The gridder turns the data into the axes of the tangent
-    plane, so all correlations of a sample have one weight, and a sample without
-    a weight in one of them is left out. Its normalization is the sum of the
-    weights without the beam: the weight matrix of the image holds the beam.
+    makes what :meth:`grid` and :meth:`degrid` read beside the data: ``gcf_xds``
+    with ``ROUND_BEAM``, and the sub-dataset ``tangent_plane_geometry_xds`` of
+    each Measurement Set. If ``"a_term"`` is one of its :attr:`gcf_terms`, then
+    ``gcf_xds`` also has the table of
+    :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`,
+    and the key ``mueller_selection`` of its recipe, if it is not ``None``, puts the
+    Jones matrices of the beam models into the table and into the weight matrix.
+    The gridder turns the data into the axes of the tangent plane, so all
+    correlations of a sample have one weight, and a sample without a weight in one
+    of them is left out. Its normalization is the sum of the weights without the
+    beam: the weight matrix of the image holds the beam.
     """
 
     name = None

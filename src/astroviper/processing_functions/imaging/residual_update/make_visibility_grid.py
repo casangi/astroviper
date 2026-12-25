@@ -75,9 +75,9 @@ def add_visibility_grid_single_field(
         Mapping of role keys to the data-variable names written into
         ``img_xds``.  ``"visibility"`` stores the complex gridded visibilities
         and ``"visibility_normalization"`` stores the per-channel,
-        per-polarization sum of imaging weights (``"w_projection"`` and
-        ``"direct_fourier_transform"`` accumulate into the role ``"sky"`` in
-        place of ``"visibility"``).
+        per-polarization sum of imaging weights (all gridders but
+        ``"anti_alias"`` accumulate into the role ``"sky"`` in place of
+        ``"visibility"``).
     overwrite : bool, default ``True``
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
@@ -95,8 +95,9 @@ def add_visibility_grid_single_field(
     gridder : str, default ``"anti_alias"``
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"``, ``"w_projection"`` or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"``, ``"w_projection"``, ``"direct_fourier_transform"``,
+        which uses neither ``gcf_xds`` nor ``fft_padding``, or, with the products
+        of ``make_wide_field_products``, ``"aw_projection"`` or ``"a_projection"``.
     frequency_map : numpy.ndarray
         Integer image channel of every channel of ``ms_xds``: for a cube the
         map of
@@ -255,9 +256,11 @@ def add_grid_single_field(
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"``, convolutional gridding with the kernel of ``gcf_xds``,
-        ``"w_projection"``, which includes the w term, or
+        ``"w_projection"``, which includes the w term,
         ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
-        ``fft_padding``.
+        ``fft_padding``, or ``"aw_projection"`` or ``"a_projection"``, which give
+        each visibility the beams of its antennas and need the products of
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
     uv_sampling : bool
         ``True`` grids the weights with the gridder's ``grid_uv_sampling``
         into the roles of its ``grid_uv_sampling_roles``, ``False`` the
@@ -875,7 +878,7 @@ def get_visibility_grid_single_field(
         the same ``(u, v)`` axis order used by the C++
         ``anti_alias_grid`` kernel (the role is the ``degrid_role`` of the
         gridder: ``"sky"``, a model image ``(time, frequency, polarization,
-        l, m)``, for ``"w_projection"`` and ``"direct_fourier_transform"``).
+        l, m)``, for all but ``"anti_alias"``).
         Cell size and image dimensions are read directly from ``img_xds`` via
         ``img_xds.xr_img.get_lm_cell_size()`` and ``img_xds.sizes``.
     ms_data_group_in_name : str, default ``"base"``
@@ -904,8 +907,9 @@ def get_visibility_grid_single_field(
     gridder : str, default ``"anti_alias"``
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"``, ``"w_projection"`` or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``fft_padding``.
+        ``"anti_alias"``, ``"w_projection"``, ``"direct_fourier_transform"``,
+        which uses neither ``gcf_xds`` nor ``fft_padding``, or, with the products
+        of ``make_wide_field_products``, ``"aw_projection"`` or ``"a_projection"``.
     frequency_map : numpy.ndarray
         Integer image channel of the model of every channel of ``ms_xds``:
         for a cube the map of

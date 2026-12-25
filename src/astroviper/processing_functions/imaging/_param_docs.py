@@ -249,7 +249,9 @@ _IMAGER_BEAM_MODELS_DOC = (
     "and the sky model can keep false components. The attribute\n"
     "``measurement_equation`` of the image tells this phase, the radius up to which\n"
     "the beams were used, and what was assumed\n"
-    "(:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`)."
+    "(:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).\n"
+    'The gridders ``"aw_projection"`` and ``"a_projection"`` (``gridder``) give the\n'
+    "data the beams, too, to image many pointings together."
 )
 _IMAGER_BEAM_PARAMS_DOC = (
     "Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices\n"
@@ -888,9 +890,19 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``processing_function_threads``; its results do not depend on their\n"
         "number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``\n"
         "hold the sum of the imaging weights, those of the other gridders that sum\n"
-        "times the kernel's stencil sums."
+        "times the kernel's stencil sums.\n"
+        'Two more gridders need ``beam_models``. ``"aw_projection"`` gives each\n'
+        "visibility the beam of its two antennas while it grids it, with the ``w``\n"
+        'term, and ``"a_projection"`` does it without the ``w`` term, for short\n'
+        "baselines. They image the data of many pointings together: the beam is the\n"
+        "weight of a pointing in the image, and the weight matrix takes it out again.\n"
+        "Their normalization is the sum of the imaging weights."
     ),
-    "make_undeconvolved_image_single_field.gridder": _UNDECONVOLVED_IMAGE_GRIDDER_DOC,
+    "make_undeconvolved_image_single_field.gridder": (
+        f"{_UNDECONVOLVED_IMAGE_GRIDDER_DOC} With the products of\n"
+        '``make_wide_field_products`` also ``"aw_projection"`` and\n'
+        '``"a_projection"``.'
+    ),
     "make_undeconvolved_image_continuum_single_field.gridder": (
         _UNDECONVOLVED_IMAGE_GRIDDER_DOC
     ),
@@ -898,9 +910,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
         '``"anti_alias"``, convolutional gridding with the kernel of ``gcf_xds``,\n'
-        '``"w_projection"``, which includes the w term, or\n'
+        '``"w_projection"``, which includes the w term,\n'
         '``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
-        "``fft_padding``."
+        '``fft_padding``, or ``"aw_projection"`` or ``"a_projection"``, which give\n'
+        "each visibility the beams of its antennas and need the products of\n"
+        ":func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`."
     ),
     "gridding_kernel_params": (
         "The gridding convolution kernel the gridder and degridder use:\n"
@@ -940,7 +954,24 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "The kernel of the\n"
         'former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,\n'
         'not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``\n'
-        "uses no kernel: ``gridding_kernel_params`` must then be ``None``."
+        "uses no kernel: ``gridding_kernel_params`` must then be ``None``.\n"
+        'For ``"aw_projection"`` and ``"a_projection"`` this is the kernel of the point\n'
+        "spread function only. They have other keys for the images of the sky.\n"
+        "``mueller_selection`` is the beam that they give to the data: ``None``\n"
+        "(default) for one round beam for all antennas and correlations, or a list of\n"
+        "elements of the Mueller matrix, 0 to 15, for the Jones matrices of the beam\n"
+        "models. The round beam is the right choice for most images: the weight matrix\n"
+        "and the prediction of the sky model have the Jones matrices in any case, so\n"
+        "the sky is the same. With Jones matrices in the gridder an image of the VLASS\n"
+        "takes 5 to 7 times as long, and their table needs up to 0.07 GB for each\n"
+        "channel and pair of beam models. Where the image reaches the end of beams that\n"
+        "turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default\n"
+        "with beam models is 0.5). All 16 elements always work. A part of them needs\n"
+        "circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two\n"
+        "correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.\n"
+        '``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It\n'
+        "changes the time and the memory, not the result, and ``None`` (default)\n"
+        "chooses it from the data."
     ),
     "gcf_xds": (
         "The ``gcf_xds`` of the gridding kernel, from\n"

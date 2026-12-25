@@ -73,8 +73,12 @@ reserve it for future field selection. Input must already be single-field.
 `mpi_cluster_setup` is retained on all drivers and ignored outside the cube MPI
 backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
 
-A gridder that applies a beam to the data (`applies_beam`) needs `beam_models`.
-Functions without this parameter (the continuum, the PSF alone) refuse it.
+A gridder that applies a beam to the data (`applies_beam`: `aw_projection`,
+`a_projection`) needs `beam_models`. Functions without this parameter (the
+continuum, the PSF alone) refuse it. `check_wide_field_params` compares the
+`mueller_selection` of its `gridding_kernel_params` with the receptors: linear
+ones need all 16 elements. `check_wide_field_data` refuses Jones matrices that
+depend on the elevation: such beam models work with the round beam (`None`) only.
 `residual_update` takes the products of the setup in their place, and only those
 that were made for such a gridder; the other gridders refuse them.
 

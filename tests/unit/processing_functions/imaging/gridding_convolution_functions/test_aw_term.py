@@ -17,6 +17,7 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions impo
     aw_term,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+    beam_models_of_table,
     make_aw_term,
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
@@ -156,24 +157,27 @@ def test_the_products_of_the_beams(beam_models, options):
     assert error < 0.6 * tolerance * rms
 
 
-@pytest.mark.parametrize("round_beam", [True, False])
-def test_the_number_of_w_layers(round_beam):
+@pytest.mark.parametrize("power_of_cosine", [None, 2])
+def test_the_number_of_w_layers(power_of_cosine):
     """The smallest for which the table has 17 values of ``w'`` or fewer, and a support that
-    grows by 4 cells of the uv grid or fewer. The second Measurement Set has a smaller
-    ``w``."""
-    ps_xdt, img_xds, responses, group = _observation(baseline_length=6000.0)
+    grows by 4 cells of the uv grid or fewer. For the round beam these are 257 values and 16
+    cells. The second Measurement Set has a smaller ``w``."""
+    ps_xdt, img_xds, responses, group = _observation(baseline_length=48000.0)
     ps_xdt["b"], responses["b"] = ps_xdt["a"].copy(deep=True), responses["a"]
     ps_xdt["b"].UVW_TANGENT_PLANE[:] = 0.5 * ps_xdt["a"].UVW_TANGENT_PLANE
-    options = ALL_ELEMENTS
-    if round_beam:
+    options, most_cells, most_values = ALL_ELEMENTS, 4.0, 17
+    if power_of_cosine:
         radius = np.linspace(0.0, 0.03, 301)
-        options = {"round_beam": (radius, (1.0 - (radius[None] / 0.03) ** 2) ** 2)}
+        power_beam = np.cos(0.5 * np.pi * radius / 0.03) ** power_of_cosine
+        options = {"round_beam": (radius, power_beam[None])}
+        most_cells, most_values = 16.0, 257
 
     def follows_the_rule(xds):
         pointing_lm = ps_xdt["a"]["tangent_plane_geometry_xds"].POINTING_LM.values
         n_u, n_v = beam_grid_size(img_xds, pointing_lm, xds.attrs["beam_radius"])
         wider = xds.SUPPORT - xds.SUPPORT.isel(w=0)
-        return wider.max() * max(n_u, n_v) * 1e-3 <= 4.0 and xds.sizes["w"] <= 17
+        n_cells = wider.max() * max(n_u, n_v) * 1e-3
+        return n_cells <= most_cells and xds.sizes["w"] <= most_values
 
     xds = make_aw_term(ps_xdt, img_xds, responses, group, **options)
     largest_w = np.abs(ps_xdt["a"].UVW_TANGENT_PLANE.values[..., 2]).max()
@@ -258,6 +262,42 @@ def test_an_antenna_without_a_direction_changes_nothing():
     geometry = observation[0]["a"]["tangent_plane_geometry_xds"]
     geometry.POINTING_LM[:, 3] = np.nan
     xr.testing.assert_identical(make_aw_term(*observation, **ALL_ELEMENTS), expected)
+
+
+def test_the_beams_that_the_data_get_from_the_table():
+    """Those of the channel next to that of the image, which can be in another Measurement
+    Set. From there to the frequency of the data they only get wider or narrower."""
+    img_xds = xr.Dataset(coords={"frequency": [1.1e9, 1.4e9]})
+    frequency = {"a": [1.0e9, 1.08e9, 1.3e9], "b": [1.15e9, 1.37e9, 1.5e9]}
+    of_table = {"a": [1.08e9, 1.08e9, 1.37e9], "b": [1.08e9, 1.37e9, 1.37e9]}
+    beam_models = [
+        as_dataset(aperture_model(1), CORRELATIONS["circular"]),
+        read_beam_polynomial_coefficients("EVLA_"),
+        airy_disk_model("aca"),
+    ]
+    ps_xdt = {
+        name: xr.Dataset(coords={"frequency": channels})
+        for name, channels in frequency.items()
+    }
+    responses = {
+        name: {"beam_models": pack_beam_models(beam_models, np.array(channels))}
+        for name, channels in frequency.items()
+    }
+    lm = 0.004 * np.array([[0.0, 0.0], [1.0, -2.0], [-0.5, 1.0]])
+    for name, models in beam_models_of_table(ps_xdt, img_xds, responses).items():
+        for i_model, model in enumerate(models):
+            found = sample_jones(model, lm, frequency[name], 0.0)
+            for channel, f in enumerate(frequency[name]):
+                f_table = of_table[name][channel]
+                packed = pack_beam_models([beam_models[i_model]], np.array([f_table]))
+                expected = sample_jones(packed[0], lm * f / f_table, f_table, 0.0)
+                np.testing.assert_allclose(
+                    found[:, channel], expected[:, 0], rtol=0, atol=1e-13
+                )
+            # Only the shape of an analytic model is the same in all channels.
+            own = responses[name]["beam_models"][i_model]
+            change = np.abs(found - sample_jones(own, lm, frequency[name], 0.0)).max()
+            assert change < 1e-13 if i_model == 2 else change > 1e-3
 
 
 def test_without_the_w_term():

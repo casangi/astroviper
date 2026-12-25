@@ -1,6 +1,7 @@
 """Checks of imaging with the beam models of the antennas, and the record of what was assumed."""
 
 import os
+from collections.abc import Mapping
 from functools import cache
 
 import numpy as np
@@ -205,6 +206,36 @@ def check_wide_field_params(config):
                 f"response of {', '.join(correlations)} to themselves, got "
                 f"{selection.tolist()}."
             )
+    if "instrument_polarization_basis" in config:
+        circular = config["instrument_polarization_basis"] == "circular"
+        _check_table_of_gridder(config, circular)
+
+
+def _check_table_of_gridder(
+    config, circular_receptors, beam_model_map=(), beam_models=()
+):
+    """Refuse a gridder with Jones matrices for which there can be no table.
+
+    ``beam_models`` are packed, and ``beam_model_map`` has the numbers of those that an
+    antenna has.
+    """
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+        elements_of_table,
+    )
+
+    recipe = config.get("gridding_kernel_params")
+    if (
+        "a_term" not in check_gridder(config.get("gridder", "anti_alias")).gcf_terms
+        or not isinstance(recipe, Mapping)
+        or recipe.get("mueller_selection") is None
+    ):
+        return
+    antenna_response = {
+        "circular_receptors": circular_receptors,
+        "beam_model_map": beam_model_map,
+        "beam_models": beam_models,
+    }
+    elements_of_table(recipe["mueller_selection"], {"": antenna_response})
 
 
 def observation_geometry(ms_name, ms_xdt, image_frame):
@@ -389,6 +420,11 @@ def check_wide_field_data(
             check_receptors(
                 packed_models[i_model], polarization_basis(ms_xdt.polarization.values)
             )
+    circular = all(
+        polarization_basis(ms_xdt.polarization.values) == ("R", "L")
+        for ms_xdt in ps_xdt.values()
+    )
+    _check_table_of_gridder(config, circular, list(used_radius), packed_models)
     sky_components, distance = _known_sources(config.get("sky_components"), img_xds)
     distance_1ghz = (distance + pointing_offset) * frequency / 1e9
     of_beam_models = []
@@ -693,8 +729,10 @@ def _power_beam(packed_model, radius, frequency):
 def _check_w_phase(w_phase, gridder, where):
     """Refuse a gridder that leaves out a large w term, of ``w_phase`` turns. The list has
     the warning of a smaller one."""
-    if check_gridder(gridder).applies_w_term or w_phase <= W_PHASE_WARNING:
+    gridder_class = check_gridder(gridder)
+    if gridder_class.applies_w_term or w_phase <= W_PHASE_WARNING:
         return []
+    with_w_term = "aw_projection" if gridder_class.applies_beam else "w_projection"
     found = (
         f"gridder={gridder!r} leaves out the w term, whose phase reaches {w_phase:.2g} "
         f"turns {where}"
@@ -702,11 +740,11 @@ def _check_w_phase(w_phase, gridder, where):
     if w_phase > W_PHASE_LIMIT:
         raise ValueError(
             f"{found}. It must be at most {W_PHASE_LIMIT}, or the cycles do not "
-            "converge. Use gridder='w_projection'."
+            f"converge. Use gridder={with_w_term!r}."
         )
     return [
         f"{found}. Above {W_PHASE_WARNING} the cycles are slow and the sky model can keep "
-        "false components. gridder='w_projection' has the w term."
+        f"false components. gridder={with_w_term!r} has the w term."
     ]
 
 

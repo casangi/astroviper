@@ -93,9 +93,9 @@ def add_uv_sampling_grid_single_field(
         Mapping of role keys to the data-variable names written into
         ``img_xds``.  ``"uv_sampling"`` stores the complex UV grid and
         ``"uv_sampling_normalization"`` stores the per-channel,
-        per-polarization sum of imaging weights (``"w_projection"`` and
-        ``"direct_fourier_transform"`` accumulate into the role
-        ``"point_spread_function"`` in place of ``"uv_sampling"``).
+        per-polarization sum of imaging weights (all gridders but
+        ``"anti_alias"`` accumulate into the role ``"point_spread_function"`` in
+        place of ``"uv_sampling"``).
     overwrite : bool, default ``True``
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
@@ -299,6 +299,23 @@ def make_point_spread_function_single_field(
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+        For ``"aw_projection"`` and ``"a_projection"`` this is the kernel of the point
+        spread function only. They have other keys for the images of the sky.
+        ``mueller_selection`` is the beam that they give to the data: ``None``
+        (default) for one round beam for all antennas and correlations, or a list of
+        elements of the Mueller matrix, 0 to 15, for the Jones matrices of the beam
+        models. The round beam is the right choice for most images: the weight matrix
+        and the prediction of the sky model have the Jones matrices in any case, so
+        the sky is the same. With Jones matrices in the gridder an image of the VLASS
+        takes 5 to 7 times as long, and their table needs up to 0.07 GB for each
+        channel and pair of beam models. Where the image reaches the end of beams that
+        turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default
+        with beam models is 0.5). All 16 elements always work. A part of them needs
+        circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two
+        correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.
+        ``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It
+        changes the time and the memory, not the result, and ``None`` (default)
+        chooses it from the data.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -354,6 +371,12 @@ def make_point_spread_function_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
         hold the sum of the imaging weights, those of the other gridders that sum
         times the kernel's stencil sums.
+        Two more gridders need ``beam_models``. ``"aw_projection"`` gives each
+        visibility the beam of its two antennas while it grids it, with the ``w``
+        term, and ``"a_projection"`` does it without the ``w`` term, for short
+        baselines. They image the data of many pointings together: the beam is the
+        weight of a pointing in the image, and the weight matrix takes it out again.
+        Their normalization is the sum of the imaging weights.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -669,6 +692,23 @@ def make_subtraction_point_spread_function_single_field(
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+        For ``"aw_projection"`` and ``"a_projection"`` this is the kernel of the point
+        spread function only. They have other keys for the images of the sky.
+        ``mueller_selection`` is the beam that they give to the data: ``None``
+        (default) for one round beam for all antennas and correlations, or a list of
+        elements of the Mueller matrix, 0 to 15, for the Jones matrices of the beam
+        models. The round beam is the right choice for most images: the weight matrix
+        and the prediction of the sky model have the Jones matrices in any case, so
+        the sky is the same. With Jones matrices in the gridder an image of the VLASS
+        takes 5 to 7 times as long, and their table needs up to 0.07 GB for each
+        channel and pair of beam models. Where the image reaches the end of beams that
+        turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default
+        with beam models is 0.5). All 16 elements always work. A part of them needs
+        circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two
+        correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.
+        ``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It
+        changes the time and the memory, not the result, and ``None`` (default)
+        chooses it from the data.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -724,6 +764,12 @@ def make_subtraction_point_spread_function_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
         hold the sum of the imaging weights, those of the other gridders that sum
         times the kernel's stencil sums.
+        Two more gridders need ``beam_models``. ``"aw_projection"`` gives each
+        visibility the beam of its two antennas while it grids it, with the ``w``
+        term, and ``"a_projection"`` does it without the ``w`` term, for short
+        baselines. They image the data of many pointings together: the beam is the
+        weight of a pointing in the image, and the weight matrix takes it out again.
+        Their normalization is the sum of the imaging weights.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -1134,6 +1180,23 @@ def make_point_spread_function_continuum_single_field(
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+        For ``"aw_projection"`` and ``"a_projection"`` this is the kernel of the point
+        spread function only. They have other keys for the images of the sky.
+        ``mueller_selection`` is the beam that they give to the data: ``None``
+        (default) for one round beam for all antennas and correlations, or a list of
+        elements of the Mueller matrix, 0 to 15, for the Jones matrices of the beam
+        models. The round beam is the right choice for most images: the weight matrix
+        and the prediction of the sky model have the Jones matrices in any case, so
+        the sky is the same. With Jones matrices in the gridder an image of the VLASS
+        takes 5 to 7 times as long, and their table needs up to 0.07 GB for each
+        channel and pair of beam models. Where the image reaches the end of beams that
+        turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default
+        with beam models is 0.5). All 16 elements always work. A part of them needs
+        circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two
+        correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.
+        ``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It
+        changes the time and the memory, not the result, and ``None`` (default)
+        chooses it from the data.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -1194,6 +1257,12 @@ def make_point_spread_function_continuum_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
         hold the sum of the imaging weights, those of the other gridders that sum
         times the kernel's stencil sums.
+        Two more gridders need ``beam_models``. ``"aw_projection"`` gives each
+        visibility the beam of its two antennas while it grids it, with the ``w``
+        term, and ``"a_projection"`` does it without the ``w`` term, for short
+        baselines. They image the data of many pointings together: the beam is the
+        weight of a pointing in the image, and the weight matrix takes it out again.
+        Their normalization is the sum of the imaging weights.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates

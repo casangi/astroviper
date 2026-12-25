@@ -9,11 +9,19 @@ and a gridder with a beam with the direct sum over the data.
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.special import j1
 from xradio.image import make_empty_sky_image
 
-from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    pack_beam_models,
+    sample_jones,
+)
 from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    baseline_antennas,
+)
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
@@ -35,7 +43,10 @@ from tests.unit.processing_functions.imaging.mosaic_test_data import (
     make_mosaic,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
-from tests.unit.processing_functions.simulation.synthetic_beam_models import as_dataset
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
 
 
 def _empty_image(ms_xdt, cell):
@@ -94,17 +105,30 @@ def test_the_products_of_one_round_beam(gridder, n_power):
     )
 
 
-@pytest.mark.parametrize("basis", ["circular", "linear"])
+@pytest.mark.parametrize(
+    "gridder, selection, basis",
+    [
+        ("pointing_images", None, "circular"),
+        ("pointing_images", None, "linear"),
+        ("aw_projection", None, "linear"),
+        ("aw_projection", list(range(16)), "circular"),
+        ("aw_projection", list(range(16)), "linear"),
+    ],
+)
 def test_a_source_gets_its_flux_times_the_primary_beam_of_the_products(
-    basis, monkeypatch
+    gridder, selection, basis, monkeypatch
 ):
     """With a gridder that applies a beam. Two Measurement Sets with other antennas and
     channels see different fields of a mosaic. The two channels of the image are so far
     apart that the source has another primary beam in each."""
     monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
-    tangent_point, frequency = np.array([1.0, -0.4]), (1.05e9, 1.4e9)
+    tangent_point, frequency = np.array([1.0, -0.4]), (0.97e9, 1.36e9)
     centers = 0.012 * np.array([[1, 0], [-1, 0], [0, 1]])
-    options = {"n_time": 2, "pointing_error": 1e-4}
+    models = [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
+    if selection is not None:
+        # The Jones matrices of a gridder have no elevation.
+        models[1] = aperture_model(2)
+    options = {"n_time": 2, "pointing_error": 1e-4, "models": models}
     mosaics = {
         "a": make_mosaic(
             basis, tangent_point, centers[:2], (0, 1, 1), frequency=frequency, **options
@@ -113,14 +137,16 @@ def test_a_source_gets_its_flux_times_the_primary_beam_of_the_products(
             basis,
             tangent_point,
             centers[2:],
-            (1, 0, 1, 0),
-            frequency=(1.03e9, 1.07e9, 1.39e9),
+            (0, 0, 1, 1),
+            frequency=(0.97e9, 1.13e9, 1.36e9),
             seed=2,
             **options,
         ),
     }
     ps_xdt = {name: mosaic.ms_xdt for name, mosaic in mosaics.items()}
-    img_xds = make_image(tangent_point, 11, 9, 4e-3, frequency)
+    img_xds = make_image(
+        tangent_point, 11, 9, 8e-4, frequency, center=(-0.0128, 0.0096)
+    )
     pixel, stokes = (9, 7), np.array([1.0, 0.3, -0.5, 0.2])
     place = img_xds.l.values[pixel[0]], img_xds.m.values[pixel[1]]
     for mosaic in mosaics.values():
@@ -132,11 +158,19 @@ def test_a_source_gets_its_flux_times_the_primary_beam_of_the_products(
     ms_xdt["observation_geometry_xds"].POINTING_RA_DEC[:, 3] = np.nan
 
     add_tangent_plane_data_group(ps_xdt, img_xds)
-    beam_models = [
-        as_dataset(model, CORRELATIONS[basis]) for model in mosaics["a"].truth["models"]
-    ]
+    beam_models = [as_dataset(model, CORRELATIONS[basis]) for model in models]
+    has_table = gridder == "aw_projection"
+    recipe = {"mueller_selection": selection, "n_w_layers": 2} if has_table else None
+    other_image = img_xds.copy(deep=True)
     products = make_wide_field_products(
-        ps_xdt, img_xds, beam_models, None, "tangent_plane", gridder="pointing_images"
+        ps_xdt,
+        img_xds,
+        beam_models,
+        None,
+        "tangent_plane",
+        gridder=gridder,
+        gridding_kernel_params=recipe,
+        fft_padding=1.2,
     )
     assert all("tangent_plane_geometry_xds" in ms.children for ms in ps_xdt.values())
     # The antennas with data are the first three of each set.
@@ -146,7 +180,7 @@ def test_a_source_gets_its_flux_times_the_primary_beam_of_the_products(
     ]
     radius, power_beam = make_round_beam(
         pack_beam_models(beam_models, frequency),
-        [0, 1, 1, 1, 0, 1],
+        [0, 1, 1, 0, 0, 1],
         frequency,
         np.arcsin(np.concatenate([s[:, :3] for s in sin_elevation])).mean(),
     )
@@ -154,22 +188,185 @@ def test_a_source_gets_its_flux_times_the_primary_beam_of_the_products(
     np.testing.assert_allclose(round_beam.radius, radius, rtol=1e-12)
     np.testing.assert_allclose(round_beam, power_beam, rtol=0, atol=1e-12)
     np.testing.assert_array_equal(round_beam.frequency, frequency)
+    assert ("A_TERM" in products["gcf_xds"]) == has_table
+    if has_table:
+        attributes = products["gcf_xds"].attrs
+        assert attributes["mueller_selection"] == (selection or [])
+        largest_w = [
+            np.abs(ms.UVW_TANGENT_PLANE[..., 2]).max() * ms.frequency.max()
+            for ms in ps_xdt.values()
+        ]
+        width = max(largest_w) / SPEED_OF_LIGHT / 2
+        np.testing.assert_allclose(attributes["w_layer_width"], width, rtol=1e-3)
+        # Only this gridder leaves the w term out.
+        flat = make_wide_field_products(
+            ps_xdt,
+            other_image,
+            beam_models,
+            None,
+            "tangent_plane",
+            gridder="a_projection",
+            gridding_kernel_params={"mueller_selection": selection},
+            fft_padding=1.2,
+        )["gcf_xds"]
+        assert flat.attrs["w_layer_width"] == np.inf and flat.sizes["w"] == 1
 
     ImagerCubeSingleField.residual_update(
         ps_xdt,
         img_xds,
-        {},
+        {"fft_padding": 1.2},
         model_exists=False,
         processing_set_data_group_name="tangent_plane",
         instrument_polarization_basis=basis,
         single_precision_image=False,
-        gridder="pointing_images",
+        gridder=gridder,
         setup_products={"deconvolve_params": {}, **products},
     )
     primary_beam = img_xds.PRIMARY_BEAM.values[0, :, 0, *pixel]
     assert primary_beam[0] > 1.5 * primary_beam[1] > 0.2
     found = img_xds.SKY_RESIDUAL.values[0, :, :, *pixel]
     np.testing.assert_allclose(found, primary_beam[:, None] * stokes, atol=1e-3)
+
+
+def test_a_beam_that_cannot_be_a_weight_is_refused():
+    """Its power is the same everywhere up to its end."""
+    tangent_point = np.array([1.0, -0.4])
+    mosaic = make_mosaic("circular", tangent_point, np.zeros((1, 2)), (0, 0), n_time=1)
+    img_xds = make_image(tangent_point, 44, 36, 2.5e-4)
+    ps_xdt = {"a": mosaic.ms_xdt}
+    add_tangent_plane_data_group(ps_xdt, img_xds)
+    beam_models = [{"func": "none", "dish_diameter": 25.0, "max_rad_1GHz": 0.05}]
+    with pytest.raises(ValueError, match="'w_projection' or 'anti_alias'"):
+        make_wide_field_products(
+            ps_xdt,
+            img_xds,
+            beam_models,
+            None,
+            "tangent_plane",
+            gridder="aw_projection",
+            fft_padding=1.2,
+        )
+    assert "tangent_plane_geometry_xds" not in mosaic.ms_xdt.children
+
+
+def test_the_primary_beam_of_antennas_with_other_diameters():
+    """CASA's beam of a 12 m antenna ends where 7 m antennas still see a third. The round beam
+    ends there, too, and beside its end the splines of the noise swing below 0. For one
+    pointing the round beam cancels in the primary beam, up to its end."""
+    tangent_point, frequency = np.array([1.0, -0.4]), np.array([1.0e11])
+    resolution = SPEED_OF_LIGHT / frequency[0] / 7.0
+    offset = resolution * np.array([0.006, -0.057])
+    mosaic = make_mosaic(
+        "linear",
+        tangent_point,
+        offset[None],
+        (0, 1, 1, 1),
+        n_time=1,
+        frequency=frequency,
+        pointing_error=0.0,
+    )
+    ms_xdt = mosaic.ms_xdt
+    img_xds = make_image(tangent_point, 46, 38, resolution / 24, frequency)
+    add_tangent_plane_data_group({"a": ms_xdt}, img_xds)
+    models = [airy_disk_model(name, func="casa_airy") for name in ("alma", "aca")]
+    products = make_wide_field_products(
+        {"a": ms_xdt},
+        img_xds,
+        models,
+        None,
+        "tangent_plane",
+        gridder="aw_projection",
+        fft_padding=1.2,
+    )
+    l, m = np.meshgrid(img_xds.l - offset[0], img_xds.m - offset[1], indexing="ij")
+    lm = np.stack([l.ravel(), m.ravel()], axis=-1)
+    small, large = (
+        sample_jones(model, lm, frequency, 0.0)[:, 0, 0].real
+        for model in pack_beam_models(models, frequency)[::-1]
+    )
+    has_large = baseline_antennas(ms_xdt)[0] == 0
+    weight = ms_xdt.WEIGHT_IMAGING.values[0, :, 0, 0]
+    expected = np.where(has_large, large[:, None], small[:, None]) * small[:, None]
+    expected = (expected @ weight).reshape(l.shape) / weight.sum()
+    gcf_xds = products["gcf_xds"]
+    round_beam = np.interp(np.hypot(l, m), gcf_xds.radius, gcf_xds.ROUND_BEAM[0])
+    inside = round_beam > 0.05
+    found = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    np.testing.assert_allclose(found[inside], expected[inside], atol=1e-3)
+    assert expected[inside].min() < 0.3 and np.isfinite(found).all()
+
+
+def test_the_setup_gives_the_gridder_its_parameters(monkeypatch):
+    """The recipe of its kernel and the padding of the uv grid."""
+    recipe, calls = {"a_key": 1}, []
+
+    class Gridder(GridderPointingImages):
+        resolve_gridding_kernel_params = staticmethod(dict)
+
+        @staticmethod
+        def make_gcf_xds(gridding_kernel_params, fft_padding):
+            calls.append((gridding_kernel_params, fft_padding))
+
+    monkeypatch.setitem(GRIDDERS, "pointing_images", Gridder)
+    ms_xdt = field.observe(n_time=1, sources=field.SOURCES[:1])
+    ps_xdt, img_xds, *_ = field.image_arguments([ms_xdt])[0]
+    ImagerCubeSingleField.imaging_setup(
+        ps_xdt,
+        img_xds,
+        {"fft_padding": 1.35},
+        {"weighting": "natural"},
+        None,
+        "base",
+        psf_fitting_method="casa",
+        gridding_kernel_params=recipe,
+        gridder="pointing_images",
+        beam_models=[
+            field.beam_dataset(model, "circular") for model in field.BEAM_MODELS
+        ],
+        input_checked=True,
+    )
+    assert calls == [(recipe, 1.35)] * len(calls) and calls
+
+
+def test_the_weights_of_an_autocorrelation_can_differ():
+    """It has no part in the image, so its weights change nothing."""
+    tangent_point = np.array([1.0, -0.4])
+    img_xds = make_image(tangent_point, 11, 9, 2.5e-4)
+    models = [aperture_model(1), aperture_model(2)]
+    products = []
+    for weight in (1.0, 5.0):
+        mosaic = make_mosaic(
+            "circular", tangent_point, np.zeros((1, 2)), models=models, n_time=1
+        )
+        ms_xdt = mosaic.ms_xdt
+        ms_xdt.baseline_antenna2_name[2] = ms_xdt.baseline_antenna1_name[2]
+        ms_xdt.WEIGHT_IMAGING[:, 2] = 1.0
+        ms_xdt.WEIGHT_IMAGING[:, 2, :, 1] = weight
+        add_tangent_plane_data_group({"a": ms_xdt}, img_xds)
+        products.append(
+            make_wide_field_products(
+                {"a": ms_xdt},
+                img_xds.copy(),
+                [as_dataset(model, CORRELATIONS["circular"]) for model in models],
+                None,
+                "tangent_plane",
+                gridder="aw_projection",
+                fft_padding=1.2,
+            )["normalization_xds"]
+        )
+    assert products[0].identical(products[1])
+
+
+def _as_it_is(ms_xdt, img_xds):
+    pass
+
+
+def _without_group(ms_xdt, img_xds):
+    ms_xdt.attrs["data_groups"]["other"] = ms_xdt.attrs["data_groups"].pop("base")
+
+
+def _without_imaging_weights(ms_xdt, img_xds):
+    del ms_xdt.attrs["data_groups"]["base"]["weight_imaging"]
 
 
 def _without_geometry(ms_xdt, img_xds):
@@ -207,6 +404,9 @@ def _with_a_pointing_behind_the_image(ms_xdt, img_xds):
 @pytest.mark.parametrize(
     "gridder, change, error, message",
     [
+        ("projection", _as_it_is, ValueError, "gridder must be one of .*'aw_projection'.*, got 'projection'"),
+        ("anti_alias", _without_group, KeyError, "'ms_0' has no data group 'base'; it has .*'other'"),
+        ("anti_alias", _without_imaging_weights, KeyError, "'base' .* 'ms_0' has no role .'weight_imaging'.; it has .'correlated_data'"),
         ("anti_alias", _without_geometry, KeyError, "'ms_0'.*add_observation_geometry"),
         ("anti_alias", _in_another_frame, ValueError, "'ms_0' must be in the frame.*'icrs', got 'fk5'"),
         ("anti_alias", _without_reference_direction, ValueError, "image with a reference direction"),
@@ -214,7 +414,7 @@ def _with_a_pointing_behind_the_image(ms_xdt, img_xds):
         ("pointing_images", _without_data_group, ValueError, "residual not found"),
         ("pointing_images", _with_a_weight_for_each_correlation, ValueError, r"\[1. 5. 1. 1.\].*'ms_0' at time 0, baseline 2, channel 0"),
         ("pointing_images", _with_a_flag_for_one_correlation, ValueError, r"one imaging weight.*\[1. 0. 1. 1.\]"),
-        ("pointing_images", _with_a_pointing_behind_the_image, ValueError, "pointing of the Measurement Set 'ms_0' is 90 degrees"),
+        ("pointing_images", _with_a_pointing_behind_the_image, ValueError, "antenna ea01 in the Measurement Set 'ms_0' at time 0, .* is 90 degrees"),
     ],
 )  # fmt: skip
 def test_unusable_inputs_are_refused_before_anything_changes(

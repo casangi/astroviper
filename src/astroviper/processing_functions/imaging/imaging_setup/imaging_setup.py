@@ -790,6 +790,23 @@ def imaging_setup_single_field(
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+        For ``"aw_projection"`` and ``"a_projection"`` this is the kernel of the point
+        spread function only. They have other keys for the images of the sky.
+        ``mueller_selection`` is the beam that they give to the data: ``None``
+        (default) for one round beam for all antennas and correlations, or a list of
+        elements of the Mueller matrix, 0 to 15, for the Jones matrices of the beam
+        models. The round beam is the right choice for most images: the weight matrix
+        and the prediction of the sky model have the Jones matrices in any case, so
+        the sky is the same. With Jones matrices in the gridder an image of the VLASS
+        takes 5 to 7 times as long, and their table needs up to 0.07 GB for each
+        channel and pair of beam models. Where the image reaches the end of beams that
+        turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default
+        with beam models is 0.5). All 16 elements always work. A part of them needs
+        circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two
+        correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.
+        ``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It
+        changes the time and the memory, not the result, and ``None`` (default)
+        chooses it from the data.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction. ``None`` is the textbook obscured
@@ -891,6 +908,12 @@ def imaging_setup_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and ``UV_SAMPLING_NORMALIZATION``
         hold the sum of the imaging weights, those of the other gridders that sum
         times the kernel's stencil sums.
+        Two more gridders need ``beam_models``. ``"aw_projection"`` gives each
+        visibility the beam of its two antennas while it grids it, with the ``w``
+        term, and ``"a_projection"`` does it without the ``w`` term, for short
+        baselines. They image the data of many pointings together: the beam is the
+        weight of a pointing in the image, and the weight matrix takes it out again.
+        Their normalization is the sum of the imaging weights.
     beam_models : list of dict or xarray.Dataset, or None, optional
         Beams of the antennas, as ``simulate_processing_set`` takes them
         (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
@@ -944,6 +967,8 @@ def imaging_setup_single_field(
         ``measurement_equation`` of the image tells this phase, the radius up to which
         the beams were used, and what was assumed
         (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
+        The gridders ``"aw_projection"`` and ``"a_projection"`` (``gridder``) give the
+        data the beams, too, to image many pointings together.
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others

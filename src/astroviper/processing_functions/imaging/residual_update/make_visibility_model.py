@@ -27,8 +27,8 @@ def make_visibility_model_single_field(
         in place.
     img_xds : xarray.Dataset
         Image dataset holding the model uv-grid to degrid from (the model of
-        the ``degrid_role`` of the gridder: the model image for
-        ``"w_projection"`` and ``"direct_fourier_transform"``).
+        the ``degrid_role`` of the gridder: the model image for all but
+        ``"anti_alias"``).
     gcf_xds : xarray.Dataset
         The ``gcf_xds`` of the gridding kernel, from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
@@ -56,9 +56,10 @@ def make_visibility_model_single_field(
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default), ``"w_projection"`` or
+        ``"anti_alias"`` (the default), ``"w_projection"``,
         ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor
-        ``fft_padding``.
+        ``fft_padding``, or, with the products of ``make_wide_field_products``,
+        ``"aw_projection"`` or ``"a_projection"``.
     fft_backend : str, optional
         FFT library (see :mod:`astroviper.processing_functions.fft`) of a gridder
         that makes its FFTs in ``degrid``.

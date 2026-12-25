@@ -341,7 +341,8 @@ The layers, the stages and the cycles are the same. What is different:
     (`make_undeconvolved_image_single_field`).
 - **Used by the setup and the residual update**:
   - Gridders: `gridders/gridder_registry.py` (`GRIDDERS`: `"anti_alias"`,
-    `"w_projection"`, `"direct_fourier_transform"`).
+    `"w_projection"`, `"direct_fourier_transform"`, and, for data with
+    `beam_models`, `"aw_projection"` and `"a_projection"`).
     `make_point_spread_function_single_field`,
     `make_undeconvolved_image_single_field` and
     `make_visibility_model_single_field` pass the image plane of each time,
@@ -363,7 +364,9 @@ The layers, the stages and the cycles are the same. What is different:
     `tests/unit/processing_functions/imaging/gridders/reference_gridders.py`.
     **Keep the references in sync** if you change the gridding math.
     The w-projection gridder calls the same C++ gridder and degridder for each of
-    its layers in w (`gridders/w_projection/gridder_w_projection.py`).
+    its layers in w (`gridders/w_projection/gridder_w_projection.py`). The
+    gridders with the beams of the antennas have their own C++ kernel
+    (`gridders/aw_projection/aw_projection_grid_cpp`).
 - **Model update**:
   - Masks: `image_analysis/make_mask.py` (`make_mask`),
     `image_analysis/make_auto_mask.py` (`make_auto_mask`).

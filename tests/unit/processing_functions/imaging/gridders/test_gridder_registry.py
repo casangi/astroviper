@@ -4,8 +4,14 @@ from types import MappingProxyType
 
 import pytest
 
+from astroviper.processing_functions.imaging.gridders.a_projection.gridder_a_projection import (
+    GridderAProjection,
+)
 from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
     GridderAntiAlias,
+)
+from astroviper.processing_functions.imaging.gridders.aw_projection.gridder_aw_projection import (
+    GridderAWProjection,
 )
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.gridder_direct_fourier_transform import (
     GridderDirectFourierTransform,
@@ -34,6 +40,8 @@ def test_registry_maps_the_names_to_the_gridders():
         ("anti_alias", GridderAntiAlias),
         ("direct_fourier_transform", GridderDirectFourierTransform),
         ("w_projection", GridderWProjection),
+        ("a_projection", GridderAProjection),
+        ("aw_projection", GridderAWProjection),
     ]
 
 

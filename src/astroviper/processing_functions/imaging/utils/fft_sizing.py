@@ -91,6 +91,30 @@ def padded_grid_size(image_lm, fft_padding):
     return np.array([n_u, n_v], dtype=int)
 
 
+def beam_reaches_image(img_xds, pointing_lm, beam_radius):
+    """Which pointings have a beam that reaches an image.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image, or a window of it, as for :func:`beam_grid_size`.
+    pointing_lm : numpy.ndarray, [..., 2]
+        Direction cosines ``(l, m)`` in which the antennas point.
+    beam_radius : float, rad
+        Radius beyond which the beam is zero.
+
+    Returns
+    -------
+    numpy.ndarray, [...] bool
+        ``False`` also for a direction that is not finite.
+    """
+    import numpy as np
+
+    n_pixels, cell, center = _pixels(img_xds)
+    beyond = np.maximum(np.abs(pointing_lm - center) - 0.5 * n_pixels * cell, 0.0)
+    return np.hypot(beyond[..., 0], beyond[..., 1]) < beam_radius
+
+
 def beam_grid_size(img_xds, pointing_lm, beam_radius):
     """Size of the uv grid of a gridder that applies the beams of the antennas.
 
@@ -106,8 +130,8 @@ def beam_grid_size(img_xds, pointing_lm, beam_radius):
         is the pixel ``n // 2`` of each axis.
     pointing_lm : numpy.ndarray, [..., 2]
         Direction cosines ``(l, m)`` in which the antennas point. Those whose beam does not
-        reach the image do not count. Do not grid their visibilities: a copy of the beam
-        could reach the image.
+        reach the image (:func:`beam_reaches_image`) do not count. Do not grid their
+        visibilities: a copy of the beam could reach the image.
     beam_radius : float, rad
         Radius beyond which the beam is zero.
 
@@ -119,16 +143,24 @@ def beam_grid_size(img_xds, pointing_lm, beam_radius):
     """
     import numpy as np
 
-    n_pixels = np.array([img_xds.sizes["l"], img_xds.sizes["m"]])
-    axes = [img_xds.l.values, img_xds.m.values]
-    cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
-    center = np.array([axis[len(axis) // 2] for axis in axes])
-    half_width = 0.5 * n_pixels * cell
-    distance = np.abs(np.reshape(pointing_lm, (-1, 2)) - center)
-    beyond = np.maximum(distance - half_width, 0.0)
-    distance = distance[np.hypot(*beyond.T) < beam_radius]
-    width = half_width + distance.max(axis=0, initial=0.0) + beam_radius
+    n_pixels, cell, center = _pixels(img_xds)
+    reaches_image = beam_reaches_image(img_xds, pointing_lm, beam_radius)
+    distance = np.abs(pointing_lm - center)[reaches_image]
+    width = 0.5 * n_pixels * cell + distance.max(axis=0, initial=0.0) + beam_radius
     return tuple(
         next_fft_friendly_size(max(np.ceil(w / c), n), even=True)
         for w, c, n in zip(width, cell, n_pixels, strict=True)
+    )
+
+
+def _pixels(img_xds):
+    """Number of pixels, their step and the centre of an image along ``l`` and ``m``,
+    ``[2]`` each."""
+    import numpy as np
+
+    axes = [img_xds.l.values, img_xds.m.values]
+    return (
+        np.array([len(axis) for axis in axes]),
+        np.array([abs(axis[1] - axis[0]) for axis in axes]),
+        np.array([axis[len(axis) // 2] for axis in axes]),
     )

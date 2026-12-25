@@ -17,7 +17,9 @@ beam models ``i`` and ``j`` holds::
   are taken out. The table holds ``w' >= 0``. The other half is
   ``T_ij[ab, cd](nu, w') = conj(T_ji[ba, dc](-nu, -w'))``.
 - ``cut`` lets the beam end at ``beam_radius``, because the FFT repeats it with the width
-  of the uv grid as period.
+  of the uv grid as period. For an image this is no error: the weight matrix has the same
+  beam. But predicted visibilities miss what the antennas see beyond it, about 4e-3 of the
+  rms for sources all over a mosaic and a tolerance of 1e-3.
 
 A gridder that needs no more than a weight for each pointing takes the round beam of the
 array (:mod:`~astroviper.processing_functions.antenna_beams.round_beam`) in place of the
@@ -35,6 +37,8 @@ the transform of the beam divided by this factor. What remains is an error with 
 ``1.5 (step * offset)**2``, which sets the steps.
 """
 
+from collections.abc import Mapping
+
 import numpy as np
 import xarray as xr
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
@@ -42,6 +46,7 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     aperture_diameters,
+    join_packed_models,
     mueller_elements,
     packed_model_at_channel,
 )
@@ -58,10 +63,6 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.value_checks import require_shape
 
-# A w layer is not wider than this number of values of w' allows, or this number of cells
-# by which the w term widens the support of the table.
-_MAX_W_VALUES = 17
-_MAX_W_CELLS = 4
 # Radius of the products of two beams for a tolerance of 1e-3, in wavelength / diameter,
 # and its change with the tolerance: 4.4 for 1e-4. A smaller radius makes the support of
 # the table wider, a larger one the grid. In between, the number of cells for each
@@ -81,6 +82,9 @@ _ROUND_MAX_SUPPORT = 18
 # Largest size of the table for a pair of beam models in one channel, in bytes. Beams
 # without an edge need up to 800 MB for a tolerance of 1e-4.
 _MAX_PAIR_SIZE = 1 << 30
+# Tolerance of the table of a gridder. The weight sums need it, too.
+_TOLERANCE = 1e-3
+_WHAT_WORKS = "Take all 16 elements, or None for one round beam."
 
 
 @shares_param_docs
@@ -91,9 +95,10 @@ def make_aw_term(
     ms_data_group_in_name,
     round_beam=None,
     mueller_selection=None,
-    tolerance=1e-3,
+    tolerance=_TOLERANCE,
     n_w_layers=None,
     w_term=True,
+    processing_function_threads=1,
 ):
     """Make the table of the module docstring for the channels of an image.
 
@@ -132,12 +137,27 @@ def make_aw_term(
     n_w_layers : int, optional
         Number of w layers for the data with the largest ``|w|``. It changes the time and
         the memory, not the result. ``None`` (default): the smallest number for which the
-        table needs at most 17 values of ``w'``, a pair of beam models has at most 1 GB
-        in a channel, and the w term makes the support at most 4 cells of the uv grid
-        wider.
+        w term makes ``SUPPORT`` at most 4 cells of the uv grid larger, the table has at
+        most 17 values of ``w'``, and a pair of beam models has at most 1 GB in a channel.
+        For the round beam these are 16 cells and 257 values.
     w_term : bool, optional
         ``False`` leaves the w term out of the table: one value, ``w' = 0``, and one layer
         for all data.
+    processing_function_threads : int, optional
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
 
     Returns
     -------
@@ -156,9 +176,11 @@ def make_aw_term(
           ``y`` and ``w``.
         - ``SUPPORT`` ``(table, w)`` float64, wavelengths: the length of ``nu`` beyond
           which less than a third of ``tolerance`` is lost.
+        - ``BEAM_RADIUS`` ``(frequency)`` float64, rad: the distance from the pointing at
+          which the beam ends in a channel of the image.
 
         The attributes are ``w_layer_width`` (wavelengths; infinite without the w term),
-        ``beam_radius`` (rad; at the lowest frequency), ``tolerance`` and
+        ``beam_radius`` (rad; the largest ``BEAM_RADIUS``), ``tolerance`` and
         ``mueller_selection``.
 
     Raises
@@ -209,15 +231,21 @@ def make_aw_term(
             round_beam, img_xds.sizes["frequency"], n_model, tolerance
         )
     else:
-        elements = _checked_elements(mueller_selection, responses)
+        elements = elements_of_table(mueller_selection, responses)
         beams, pair_table = _beam_products(
-            ps_xdt, img_xds.frequency.values, responses, elements, n_model, tolerance
+            ps_xdt,
+            img_xds.frequency.values,
+            responses,
+            elements,
+            n_model,
+            tolerance,
+            processing_function_threads,
         )
     beam_radius = max(beam.radius for beam in beams)
     w_layer_width, w_values = np.inf, [np.zeros(1) for _ in beams]
     if w_term:
         largest_w, w_rest = _w_range(ps_xdt, img_xds, ms_data_group_in_name)
-        limit = _MAX_W_CELLS * _uv_cell(ps_xdt, img_xds, beam_radius)
+        limit = beams[0].max_w_cells * _uv_cell(ps_xdt, img_xds, beam_radius)
         w_layer_width, w_values = _w_layers(beams, largest_w, w_rest, n_w_layers, limit)
 
     # Tables follow each other: the pairs of the first channel, then those of the second.
@@ -259,6 +287,11 @@ def make_aw_term(
                 support.reshape(-1, n_w),
                 {"units": "wavelength"},
             ),
+            "BEAM_RADIUS": (
+                "frequency",
+                np.array([beam.radius for beam in beams]),
+                {"units": "rad"},
+            ),
         },
         coords={"frequency": img_xds.frequency.values, "table_axis": ["x", "y", "w"]},
         attrs={
@@ -270,6 +303,71 @@ def make_aw_term(
     )
 
 
+def split_aw_term_params(gridding_kernel_params, has_w_term):
+    """Separate the parameters of the table from those of the anti-alias kernel.
+
+    A gridder with the beams of the antennas has both: the anti-alias kernel is that of its
+    point spread function.
+
+    Parameters
+    ----------
+    gridding_kernel_params : dict or None
+        The parameters of the gridder. Not changed.
+    has_w_term : bool
+        Whether the table has the w term. Without it there is no ``n_w_layers``.
+
+    Returns
+    -------
+    aw_term_params : dict
+        ``mueller_selection`` and ``n_w_layers`` as :func:`make_aw_term` takes them:
+        ``None`` or a list of integers in increasing order, and ``None`` or an integer.
+    anti_alias_params : dict or None
+        The other parameters, for
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`.
+
+    Raises
+    ------
+    ValueError
+        For values that :func:`make_aw_term` cannot take.
+    """
+    from astroviper.processing_functions.imaging.config_check.common import (
+        require_integer,
+    )
+
+    names = ["mueller_selection"] + ["n_w_layers"] * has_w_term
+    aw_term_params = dict.fromkeys(names)
+    if not isinstance(gridding_kernel_params, Mapping):
+        return aw_term_params, gridding_kernel_params
+    anti_alias_params = dict(gridding_kernel_params)
+    for name in names:
+        aw_term_params[name] = anti_alias_params.pop(name, None)
+    selection = aw_term_params["mueller_selection"]
+    if selection is not None:
+        aw_term_params["mueller_selection"] = _with_exchanged(selection).tolist()
+    n_w_layers = aw_term_params.get("n_w_layers")
+    if n_w_layers is not None:
+        try:
+            require_integer("n_w_layers", n_w_layers, minimum=1)
+        except TypeError as error:
+            raise ValueError(str(error)) from error
+        aw_term_params["n_w_layers"] = int(n_w_layers)
+    return aw_term_params, anti_alias_params
+
+
+def _with_exchanged(mueller_selection):
+    """The elements in increasing order. With ``(ab, cd)`` there must be ``(ba, dc)``."""
+    elements = np.unique(mueller_elements(mueller_selection))
+    a, b, c, d = np.unravel_index(elements, (2, 2, 2, 2))
+    exchanged = np.ravel_multi_index((b, a, d, c), (2, 2, 2, 2))
+    missing = np.setdiff1d(exchanged, elements)
+    if missing.size:
+        raise ValueError(
+            "mueller_selection must hold for each element (ab, cd) also (ba, dc), got "
+            f"{elements.tolist()}, which has no {missing.tolist()}. {_WHAT_WORKS}"
+        )
+    return elements
+
+
 def _empty_table(shape):
     """A complex64 array that begins at a cache line (64 bytes). The kernels read two
     neighbours of 16 elements at a time. These are then on 4 lines instead of 5."""
@@ -279,23 +377,43 @@ def _empty_table(shape):
     return values[first : first + n_value].reshape(shape)
 
 
-def _checked_elements(mueller_selection, responses):
-    """``mueller_selection`` in increasing order, if a table can have these elements."""
-    elements = np.unique(mueller_elements(mueller_selection))
-    a, b, c, d = np.unravel_index(elements, (2, 2, 2, 2))
-    exchanged = np.ravel_multi_index((b, a, d, c), (2, 2, 2, 2))
-    missing = np.setdiff1d(exchanged, elements)
-    if missing.size:
-        raise ValueError(
-            "mueller_selection must hold for each element (ab, cd) also (ba, dc), got "
-            f"{elements.tolist()}, which has no {missing.tolist()}."
-        )
-    circular = all(response["circular_receptors"] for response in responses.values())
+def elements_of_table(mueller_selection, antenna_responses):
+    """The elements of the Mueller matrix in increasing order, if a table can have them.
+
+    Parameters
+    ----------
+    mueller_selection : sequence of int
+        As for :func:`make_aw_term`.
+    antenna_responses : dict
+        ``{name: antenna response}`` as for :func:`make_aw_term`.
+
+    Returns
+    -------
+    numpy.ndarray, [n_element] int64
+
+    Raises
+    ------
+    ValueError
+        For a selection without the exchanged elements, or not all 16 elements for linear
+        receptors.
+    NotImplementedError
+        If a beam model of an antenna depends on the elevation.
+    """
+    elements = _with_exchanged(mueller_selection)
+    circular = all(r["circular_receptors"] for r in antenna_responses.values())
     if not circular and elements.size != 16:
         raise ValueError(
             "mueller_selection must hold all 16 elements for linear receptors, because "
-            f"they mix when the antennas turn, got {elements.tolist()}."
+            f"they mix when the antennas turn, got {elements.tolist()}. {_WHAT_WORKS}"
         )
+    for response in antenna_responses.values():
+        for i_model in np.unique(response["beam_model_map"]):
+            if np.size(response["beam_models"][i_model].get("elevation", 0.0)) > 1:
+                raise NotImplementedError(
+                    f"The beam model {i_model} depends on the elevation, and the table "
+                    "of its Jones matrices has no elevation. mueller_selection must be "
+                    f"None, which takes a round beam, got {elements.tolist()}."
+                )
     return elements
 
 
@@ -313,18 +431,130 @@ def _round_beams(round_beam, n_frequency, n_model, tolerance):
     return beams, np.zeros((n_model, n_model), dtype=np.int64)
 
 
-def _beam_products(ps_xdt, image_frequency, responses, elements, n_model, tolerance):
+def _beam_products(
+    ps_xdt,
+    image_frequency,
+    responses,
+    elements,
+    n_model,
+    tolerance,
+    processing_function_threads,
+):
     """The products of the beams of each channel, and the table for each pair of models."""
-    used = np.unique(np.concatenate([r["beam_model_map"] for r in responses.values()]))
-    beams = []
-    for frequency in image_frequency:
-        name, channel = _nearest_channel(ps_xdt, frequency)
-        models = responses[name]["beam_models"]
-        models = [packed_model_at_channel(models[i], channel) for i in used]
-        beams.append(_BeamProducts(models, used, frequency, elements, tolerance))
+    used = _used_models(responses)
+    beams = [
+        _BeamProducts(
+            _models_at_frequency(ps_xdt, responses, frequency),
+            used,
+            frequency,
+            elements,
+            tolerance,
+            processing_function_threads,
+        )
+        for frequency in image_frequency
+    ]
     pair_table = np.full((n_model, n_model), -1, dtype=np.int64)
     pair_table[np.ix_(used, used)] = np.arange(used.size**2).reshape(used.size, -1)
     return beams, pair_table
+
+
+def _used_models(responses):
+    """The numbers of the beam models that an antenna has."""
+    return np.unique(np.concatenate([r["beam_model_map"] for r in responses.values()]))
+
+
+def _models_at_frequency(ps_xdt, responses, frequency):
+    """The beam models that an antenna has, at the channel of the data that is nearest."""
+    name, channel = _nearest_channel(ps_xdt, frequency)
+    models = responses[name]["beam_models"]
+    return [
+        packed_model_at_channel(models[i], channel) for i in _used_models(responses)
+    ]
+
+
+def radius_of_beam_products(
+    ps_xdt, image_frequency, antenna_responses, tolerance=_TOLERANCE
+):
+    """Radius at which the products of two beams end in a table of Jones matrices.
+
+    Parameters
+    ----------
+    ps_xdt, antenna_responses, tolerance
+        As for :func:`make_aw_term`.
+    image_frequency : numpy.ndarray, [n_frequency], Hz
+
+    Returns
+    -------
+    numpy.ndarray, [n_frequency], rad
+        ``BEAM_RADIUS`` of :func:`make_aw_term` with ``mueller_selection``.
+    """
+    return np.array(
+        [
+            _product_radius(
+                _models_at_frequency(ps_xdt, antenna_responses, frequency),
+                frequency,
+                tolerance,
+            )
+            for frequency in image_frequency
+        ]
+    )
+
+
+def beam_models_of_table(ps_xdt, img_xds, antenna_responses):
+    """The beams that a gridder with a table of Jones matrices gives to the data.
+
+    The table has the beam models at one frequency for each channel of the image. For data
+    beside this frequency the beams get wider with the wavelength, and do not change in
+    another way.
+
+    Parameters
+    ----------
+    ps_xdt, img_xds, antenna_responses
+        As for :func:`make_aw_term`.
+
+    Returns
+    -------
+    dict
+        ``{name: list of dict}``: the beam models of each antenna response, packed for the
+        channels of its Measurement Set, with the values that the table has.
+    """
+    nearest = [
+        _nearest_channel(ps_xdt, frequency) for frequency in img_xds.frequency.values
+    ]
+    beam_models = {}
+    for name, ms_xdt in ps_xdt.items():
+        channels = [nearest[channel] for channel in get_frequency_map(img_xds, ms_xdt)]
+        beam_models[name] = [
+            join_packed_models(
+                [
+                    packed_model_at_channel(
+                        antenna_responses[of_name]["beam_models"][i_model], channel
+                    )
+                    for of_name, channel in channels
+                ],
+                ms_xdt.frequency.values,
+            )
+            for i_model in range(len(antenna_responses[name]["beam_models"]))
+        ]
+    return beam_models
+
+
+def _product_radius(models, frequency, tolerance):
+    """The radius (rad) of the products of packed beam models at one frequency."""
+    wavelength = SPEED_OF_LIGHT / frequency
+    smallest = min(aperture_diameters(model)[0] for model in models)
+    radius = _PRODUCT_RADIUS * (tolerance / 1e-3) ** _PRODUCT_RADIUS_POWER
+    return min(
+        radius * wavelength / smallest,
+        *(model["max_rad_1GHz"] * 1e9 / frequency for model in models),
+    )
+
+
+def cut_of_beam_products(offset):
+    """The factor that lets the products of two beams end, from 1 to 0, for offsets from the
+    pointing in units of the radius."""
+    fall = (offset - _CUT_START) / (1.0 - _CUT_START)
+    return np.cos(0.5 * np.pi * np.clip(fall, 0.0, 1.0)) ** 2
 
 
 def _nearest_channel(ps_xdt, frequency):
@@ -378,24 +608,33 @@ def _w_layers(beams, largest_w, w_rest, n_w_layers, limit):
 
     ``w_rest`` is the largest ``w'`` of each channel for one layer, and ``limit`` the length
     by which the w term may widen the support. All in wavelengths.
+
+    Fewer layers need fewer FFTs, but a wider support needs more time in the kernel. These
+    are the seconds of both for one channel of the VLASS (303000 visibilities, four images of
+    7200 x 7200 pixels, 4 threads), with a star for the number that the limits give::
+
+        layers                       1    2    3    4    5    6    8    9
+        round beam                  10*  13   16   21        30
+        round beam, 4 times the w   28   22   24*  28        39        54
+        Jones matrices                   68   58   49   46*  49   55
     """
     for beam in beams:
         # Then the second value of w' does not need more than this limit.
         beam.step[2] = min(beam.step[2], limit / beam.radius)
     step = np.array([beam.step[2] for beam in beams])
     n_cell = np.max(w_rest / step)
-    max_w_values = min(beam.max_w_values for beam in beams)
+    w_values_in_memory = min(beam.w_values_in_memory for beam in beams)
     if n_w_layers is None:
-        n_value = min(np.ceil(n_cell) + 1, _MAX_W_VALUES, max_w_values)
+        n_value = min(np.ceil(n_cell) + 1, beams[0].max_w_values, w_values_in_memory)
         allowed = [
             _allowed_w(beam, beam.step[2] * np.arange(n_value), limit) for beam in beams
         ]
         n_w_layers = np.ceil(np.max(w_rest / allowed))
-    elif n_cell / n_w_layers > max_w_values - 1:
+    elif n_cell / n_w_layers > w_values_in_memory - 1:
         raise ValueError(
             f"With n_w_layers={n_w_layers} the table for a pair of beam models would have "
             f"more than {_MAX_PAIR_SIZE >> 20} MB in a channel. Give at least "
-            f"{np.ceil(n_cell / (max_w_values - 1)):.0f}."
+            f"{np.ceil(n_cell / (w_values_in_memory - 1)):.0f}."
         )
     n_value = np.ceil(np.max(w_rest / n_w_layers / step)) + 1
     # A little more than the largest w, so that no other layer begins there.
@@ -427,14 +666,19 @@ def _radius_of_support(radius, power, tolerance):
     return radius[order[np.argmax(lost > (tolerance / 3.0) ** 2 * lost[-1])]]
 
 
-def _transform_power(products, one_minus_cos, w, offset):
+def _transform_power(products, one_minus_cos, w, offset, processing_function_threads):
     """The lengths of ``nu`` on a raster, and the square of the transform of ``products``,
     ``[n_element, n, n]``, with the w term there."""
     # Zeros around the products give two samples in the finest structure.
     shape = (2 * offset.size, 2 * offset.size)
     nu = fft.fftfreq(shape[0], offset[1] - offset[0])
     wave = np.exp(2j * np.pi * w * one_minus_cos)
-    transform = fft.fft2(products * wave, shape, fft_backend="scipy")
+    transform = fft.fft2(
+        products * wave,
+        shape,
+        processing_function_threads=processing_function_threads,
+        fft_backend="scipy",
+    )
     power = np.sum(np.abs(transform) ** 2, axis=0)
     return np.hypot(nu[:, None], nu).ravel(), power.ravel()
 
@@ -442,7 +686,8 @@ def _transform_power(products, one_minus_cos, w, offset):
 class _RoundBeam:
     """The transform of the round beam of a channel, a function of the length of ``nu``."""
 
-    max_w_values = np.inf
+    # The limits of _w_layers. The table is small, also with many values of w'.
+    max_w_cells, max_w_values, w_values_in_memory = 16, 257, np.inf
 
     def __init__(self, radius, power_beam, tolerance):
         self.radius = radius[min(np.flatnonzero(power_beam)[-1] + 1, len(radius) - 1)]
@@ -508,26 +753,28 @@ class _BeamProducts:
     """The transforms of the products of two Jones matrices at one frequency, for all
     ordered pairs of the beam models."""
 
-    def __init__(self, models, model_numbers, frequency, elements, tolerance):
-        if any(np.size(model.get("elevation", 0.0)) > 1 for model in models):
-            raise NotImplementedError(
-                "A beam model that depends on the elevation has no table of Jones "
-                "matrices. Take the round beam."
-            )
+    # The limits of _w_layers. A larger table does not fit into the cache.
+    max_w_cells, max_w_values = 4, 17
+
+    def __init__(
+        self,
+        models,
+        model_numbers,
+        frequency,
+        elements,
+        tolerance,
+        processing_function_threads,
+    ):
         self._models, self._frequency = models, frequency
         self._elements, self._tolerance = elements, tolerance
+        self._threads = processing_function_threads
         self._names = [
             f"{i} ({model.get('func', model['kind'])})"
             for i, model in zip(model_numbers, models, strict=True)
         ]
-        wavelength = SPEED_OF_LIGHT / frequency
-        smallest, largest = zip(*map(aperture_diameters, models), strict=True)
-        radius = _PRODUCT_RADIUS * (tolerance / 1e-3) ** _PRODUCT_RADIUS_POWER
-        self.radius = min(
-            radius * wavelength / min(smallest),
-            *(model["max_rad_1GHz"] * 1e9 / frequency for model in models),
-        )
-        self._aperture = max(largest) / wavelength
+        self.radius = _product_radius(models, frequency, tolerance)
+        largest = max(aperture_diameters(model)[1] for model in models)
+        self._aperture = largest / (SPEED_OF_LIGHT / frequency)
         self._raster_steps = _RASTER_STEPS
         offset, one_minus_cos, product = self._products(0.0)
         power = np.sum(np.abs(product) ** 2, axis=(0, 1))
@@ -546,9 +793,9 @@ class _BeamProducts:
         if their table would be too large."""
         support = self.support(np.zeros(1))[:, 0]
         size_of_one_w = 8 * self._elements.size * np.prod(self.size(support.max()))
-        self.max_w_values = _MAX_PAIR_SIZE // size_of_one_w
+        self.w_values_in_memory = _MAX_PAIR_SIZE // size_of_one_w
         # The w term needs two values.
-        if self.max_w_values < 2:
+        if self.w_values_in_memory < 2:
             self._refuse(np.argmax(support))
         return support.max() <= 0.5 * self._raster_steps * self._aperture
 
@@ -559,7 +806,9 @@ class _BeamProducts:
         # A raster with twice the range shows how much is lost.
         self._raster_steps *= 2
         offset, one_minus_cos, products = self._products(0.0)
-        length, power = _transform_power(products[i_pair], one_minus_cos, 0.0, offset)
+        length, power = _transform_power(
+            products[i_pair], one_minus_cos, 0.0, offset, self._threads
+        )
         reached = 3.0 * np.sqrt(np.sum(power[length > largest]) / np.sum(power))
         one, two = divmod(i_pair, len(self._models))
         raise ValueError(
@@ -585,12 +834,13 @@ class _BeamProducts:
         offset = (np.arange(n) + 0.5 - n / 2) * width
         square = offset[:, None] ** 2 + offset**2
         cosine = np.sqrt(1.0 - np.minimum(square, self.radius**2))
-        fall = (np.sqrt(square) / self.radius - _CUT_START) / (1.0 - _CUT_START)
-        cut = np.cos(0.5 * np.pi * np.clip(fall, 0.0, 1.0)) ** 2
+        cut = cut_of_beam_products(np.sqrt(square) / self.radius)
         lm = np.stack(np.meshgrid(offset, offset, indexing="ij"), axis=-1)
         jones = np.stack(
             [
-                sample_jones_cpp(model, lm.reshape(-1, 2), self._frequency, 0.0)[:, 0].T
+                sample_jones_cpp(
+                    model, lm.reshape(-1, 2), self._frequency, 0.0, self._threads
+                )[:, 0].T
                 for model in self._models
             ]
         ).reshape(-1, 2, 2, n, n)
@@ -605,7 +855,7 @@ class _BeamProducts:
         support = np.empty((len(products), len(w)))
         for i_pair, i_w in np.ndindex(support.shape):
             transform = _transform_power(
-                products[i_pair], one_minus_cos, w[i_w], offset
+                products[i_pair], one_minus_cos, w[i_w], offset, self._threads
             )
             support[i_pair, i_w] = _radius_of_support(*transform, self._tolerance)
         return support

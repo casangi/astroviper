@@ -33,6 +33,10 @@ CONFIG = {
     "instrument_polarization_basis": "circular",
 }
 WAVELENGTH = speed_of_light / field.FREQUENCY
+JONES_MATRICES = {
+    "gridder": "aw_projection",
+    "gridding_kernel_params": {"mueller_selection": [0, 5, 10, 15]},
+}
 
 
 # ----------------------------------------------------------------------------
@@ -67,6 +71,7 @@ WAVELENGTH = speed_of_light / field.FREQUENCY
         ({"beam_params": {"mueller_selection": [0, 3, 12, 15]}}, ValueError, r"\[0, 5, 10, 15\]"),
         ({"beam_params": {"mueller_selection": [0, 3]}, "image_params": IV}, ValueError, r"\[0, 15\]"),
         ({"image_params": {"polarization_coords": ["I"]}}, ValueError, "polarization_coords"),
+        ({**JONES_MATRICES, "instrument_polarization_basis": "linear"}, ValueError, "all 16 elements for linear"),
     ],
 )  # fmt: skip
 def test_parameters_that_are_refused(changed, error, message):
@@ -84,6 +89,10 @@ def test_parameters_that_are_refused(changed, error, message):
         # A little more than the whole sky.
         {"image_params": {"image_size": [100, 100], "cell_size": [-0.025, 0.025]}},
         {"beam_models": None, "beam_params": None, "pointing": "pointing_table"},
+        {
+            **JONES_MATRICES,
+            "image_params": {**CONFIG["image_params"], "fft_padding": 1.2},
+        },
     ],
 )
 def test_parameters_that_are_accepted(changed):
@@ -178,6 +187,20 @@ def test_data_that_do_not_fit_the_image_are_refused(check, options, error, messa
         check(**options)
 
 
+def test_the_jones_matrices_in_a_gridder_have_no_elevation(check):
+    """The round beam in the gridder does without this."""
+    models, fixed = (
+        [field.beam_dataset(model, "circular") for model in models]
+        for models in (field.BEAM_MODELS, field.FIXED_BEAM_MODELS)
+    )
+    with pytest.raises(NotImplementedError, match="model 0 .*elevation.* must be None"):
+        check(beam_models=models, **JONES_MATRICES)
+    check(beam_models=models, gridder="aw_projection", gridding_kernel_params=None)
+    check(beam_models=fixed, **JONES_MATRICES)
+    # The models of the antennas count, not all of the list.
+    check(beam_models=[*fixed, models[0]], **JONES_MATRICES)
+
+
 def test_a_phase_center_close_to_the_centre_of_the_image_is_accepted(check):
     check(lambda ms_xdt: move_phase_center(ms_xdt, 0.009))
 
@@ -205,6 +228,8 @@ def test_a_gridder_without_the_w_term_needs_a_small_w(check, diagnostic_warnings
         largest_w_phase(0.12, "anti_alias")
     with pytest.raises(ValueError, match="0.17 turns .*gridder='w_projection'"):
         largest_w_phase(0.17, "anti_alias")
+    with pytest.raises(ValueError, match="0.17 turns .*gridder='aw_projection'"):
+        largest_w_phase(0.17, "a_projection")
 
 
 def test_w_comes_from_the_data(check, observed):

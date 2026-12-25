@@ -34,6 +34,9 @@ from astroviper.processing_functions.imaging.config_check.param_check_model_upda
 )
 from astroviper.processing_functions.imaging.gridders.gridder_base import Gridder
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+    make_aw_term,
+)
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
@@ -199,6 +202,48 @@ def _tiny_measurement_set():
     return ms_xds
 
 
+def _with_beam(gridder, ms_xds, img_xds, gcf_xds):
+    """The data and the kernels as the setup makes them for a gridder with a beam: three
+    antennas that point at the middle of the image, with a round beam of 1e-3 rad."""
+    axes = ("time", "antenna_name")
+    ms_xdt = xr.DataTree(
+        ms_xds.assign_coords(
+            baseline_antenna1_name=("baseline_id", ["a", "a", "b"]),
+            baseline_antenna2_name=("baseline_id", ["b", "c", "c"]),
+        )
+    )
+    ms_xdt["antenna_xds"] = xr.DataTree(
+        xr.Dataset(coords={"antenna_name": ["a", "b", "c"]})
+    )
+    ms_xdt["tangent_plane_geometry_xds"] = xr.DataTree(
+        xr.Dataset(
+            {
+                "PHASE_CENTER_LM": (("time", "lm"), np.zeros((2, 2))),
+                "POINTING_LM": ((*axes, "lm"), np.zeros((2, 3, 2))),
+                "ANTENNA_AXES": (
+                    (*axes, "antenna_axis", "lm"),
+                    np.tile(np.eye(2), (2, 3, 1, 1)),
+                ),
+                "RECEPTOR_ANGLE": (axes, np.zeros((2, 3))),
+                "CORRECTED_ANGLE": (axes, np.zeros((2, 3))),
+                "BEAM_MODEL_MAP": ("antenna_name", [0, 0, 0]),
+            },
+            attrs={"circular_receptors": False},
+        )
+    )
+    radius = np.linspace(0.0, 1e-3, 100)
+    power_beam = (1.0 - (radius / radius[-1]) ** 2) ** 2
+    aw_term_xds = make_aw_term(
+        {"ms": ms_xdt},
+        img_xds,
+        {"ms": {"beam_models": [{}]}},
+        "corrected",
+        round_beam=(radius, np.tile(power_beam, (FREQUENCIES.size, 1))),
+        w_term="w_term" in gridder.gcf_terms,
+    )
+    return ms_xdt, gcf_xds.assign(aw_term_xds.data_vars).assign_attrs(aw_term_xds.attrs)
+
+
 def _tiny_image():
     image = xr.Dataset(
         coords={
@@ -222,6 +267,8 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
     gcf_xds = gridder.make_gcf_xds(None, FFT_PADDING)
     assert (gcf_xds is None) == (not gridder.gcf_terms)
     assert (gridder.resolve_gridding_kernel_params(None) is None) == (gcf_xds is None)
+    if gridder.applies_beam:
+        ms_xds, gcf_xds = _with_beam(gridder, ms_xds, img_xds, gcf_xds)
     time_map = get_time_map(img_xds, ms_xds)
     frequency_map = np.arange(FREQUENCIES.size)
     polarization_map = get_polarization_map(img_xds, ms_xds)

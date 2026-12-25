@@ -35,8 +35,19 @@ def _below_the_pole(arcmin):
 
 
 @cache
-def _observation(basis):
-    return field.observe(basis, center=CENTERS[basis])
+def _observation(basis, jones_matrices=False):
+    models = field.FIXED_BEAM_MODELS if jones_matrices else field.BEAM_MODELS
+    return field.observe(basis, center=CENTERS[basis], models=models)
+
+
+def _with_jones_matrices(basis, mueller_selection=range(16)):
+    """The options of a gridder with the beams of the antennas in place of a round one."""
+    return {
+        "beam_models": [
+            field.beam_dataset(model, basis) for model in field.FIXED_BEAM_MODELS
+        ],
+        "gridding_kernel_params": {"mueller_selection": mueller_selection},
+    }
 
 
 def _largest(errors):
@@ -45,23 +56,30 @@ def _largest(errors):
 
 @pytest.mark.parametrize("basis", CENTERS)
 @pytest.mark.parametrize(
-    "gridder, single_precision_image",
+    "gridder, jones_matrices, single_precision_image",
     [
-        ("direct_fourier_transform", False),
-        ("w_projection", True),
-        ("anti_alias", True),
-        ("pointing_images", False),
+        ("direct_fourier_transform", False, False),
+        ("w_projection", False, True),
+        ("anti_alias", False, True),
+        ("pointing_images", False, False),
+        ("a_projection", False, True),
+        ("a_projection", True, False),
+        ("aw_projection", False, False),
+        ("aw_projection", True, True),
     ],
 )
 def test_the_model_and_the_images_are_the_true_sky(
-    basis, gridder, single_precision_image
+    basis, gridder, jones_matrices, single_precision_image
 ):
+    """A gridder that applies a beam takes the round beam of the array, or the Jones
+    matrices of the antennas."""
     img_xds, timing_df, _ = field.image(
-        [_observation(basis)],
+        [_observation(basis, jones_matrices)],
         basis,
         CENTERS[basis],
         gridder=gridder,
         single_precision_image=single_precision_image,
+        **(_with_jones_matrices(basis) if jones_matrices else {}),
     )
     error = _largest(field.errors(img_xds))
     assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
@@ -207,18 +225,30 @@ def test_without_the_beams_of_the_antennas_there_are_false_sources():
     assert "measurement_equation" not in img_xds.attrs
 
 
-@pytest.mark.parametrize("gridder", ["w_projection", "pointing_images"])
-def test_measurement_sets_that_differ(gridder):
+@pytest.mark.parametrize(
+    "gridder, options",
+    [
+        ("w_projection", {}),
+        ("aw_projection", {}),
+        ("aw_projection", _with_jones_matrices("circular", [0, 5, 10, 15])),
+    ],
+    ids=["w_projection", "round beam", "Jones matrices"],
+)
+def test_measurement_sets_that_differ(gridder, options):
     """The first set has two channels in each channel of the image. The second one has one,
     fewer antennas, most of them of the other type, and another order of the correlations."""
+    both = {
+        "n_time": 8,
+        "models": field.FIXED_BEAM_MODELS if options else field.BEAM_MODELS,
+    }
     measurement_sets = [
-        field.observe(frequency=(2.92e9, 2.94e9, 3.06e9, 3.08e9), n_time=6),
+        field.observe(frequency=(2.92e9, 2.94e9, 3.06e9, 3.08e9), **both),
         field.observe(
             frequency=(2.95e9, 3.05e9),
-            n_time=6,
             order=(0, 3, 1, 2),
             beam_model_map=(1, 1, 0, 1, 1, 1, 1),
             seed=2,
+            **both,
         ),
     ]
     img_xds, _, _ = field.image(
@@ -226,6 +256,7 @@ def test_measurement_sets_that_differ(gridder):
         frequency=(2.93e9, 3.07e9),
         gridder=gridder,
         single_precision_image=True,
+        **options,
     )
     errors = field.errors(img_xds)
     assert errors["model"].shape == (2, 4)

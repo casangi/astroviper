@@ -41,6 +41,8 @@ def make_case(
     center_lm=(0.12, -0.09),
     frequency=(IMAGE_FREQUENCY + 5e6,),
     order=(0, 1, 2, 3),
+    image_frequency=(IMAGE_FREQUENCY,),
+    offsets=((0.012, 0.004), (-0.011, 0.013), (0.0, -0.012)),
     **options,
 ):
     """Three phase centres half a beam apart, at two hour angles each, and an image around
@@ -58,14 +60,14 @@ def make_case(
     mosaic = make_mosaic(
         basis,
         tangent_point,
-        center_lm + [(0.012, 0.004), (-0.011, 0.013), (0.0, -0.012)],
+        center_lm + np.array(offsets),
         n_time=2,
         frequency=frequency,
         order=order,
         **options,
     )
     img_xds = make_image(
-        tangent_point, 144, 156, 5e-4, (IMAGE_FREQUENCY,),
+        tangent_point, 144, 156, 5e-4, image_frequency,
         [CORRELATIONS[basis][i] for i in order], center_lm + [0.004, -0.007],
     )  # fmt: skip
     ps_xdt = {"a": mosaic.ms_xdt}
@@ -112,20 +114,27 @@ def lose_directions(arguments):
     return has_direction
 
 
-def round_beam_case(basis, order, frequency):
+def round_beam_case(
+    basis, order, frequency, center_lm=(0.2, -0.15), w_term=True, **options
+):
     """A case with the table and the ``round_beam`` of two antenna types, of which one needs
     its elevation. All antennas have own pointings and zeniths."""
     models = [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
     case = make_case(
-        basis, (0.2, -0.15), frequency, order,
-        models=models, pointing_error=3e-4, zenith_step=0.02,
+        basis, center_lm, frequency, order,
+        models=models, pointing_error=3e-4, zenith_step=0.02, **options,
     )  # fmt: skip
     image_frequency = case.img_xds.frequency.values
     packed = pack_beam_models(
         [as_dataset(model, CORRELATIONS[basis]) for model in models], image_frequency
     )
     case.round_beam = make_round_beam(packed, [0, 1, 1, 0], image_frequency, 0.9)
-    case.aw_term_xds = make_table(case, round_beam=case.round_beam, n_w_layers=3)
+    case.aw_term_xds = make_table(
+        case,
+        round_beam=case.round_beam,
+        n_w_layers=3 if w_term else None,
+        w_term=w_term,
+    )
     return case
 
 

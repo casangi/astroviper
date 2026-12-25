@@ -8,11 +8,14 @@ from astroviper.processing_functions.antenna_beams.round_beam import make_round_
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
+from astroviper.processing_functions.imaging.config_check.gridding import check_gridder
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     observation_geometries,
     resolve_imaging_beam_params,
 )
-from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+    make_aw_term,
+)
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_geometry,
 )
@@ -79,9 +82,11 @@ def make_wide_field_products(
         it applies (``applies_beam`` of the
         :class:`~astroviper.processing_functions.imaging.gridders.gridder_base.Gridder`).
     gridding_kernel_params : dict, optional
+        The recipe of a gridder with a beam: its own keys, ``mueller_selection`` and
+        ``n_w_layers``, are for its table, and the others for its ``make_gcf_xds``. Not
+        used for another gridder.
     fft_padding : float, optional
-        These two are for ``make_gcf_xds`` of a gridder with a beam. The others do not
-        need them here.
+        For ``make_gcf_xds`` of a gridder with a beam.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -98,23 +103,32 @@ def make_wide_field_products(
         from
         :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
         for the channels of the image and the coordinate ``radius`` in rad. It is the
-        mean over the antennas with a baseline, at their mean elevation, and ends where
-        the first of their beams ends, or earlier: the weight matrix has these beams
-        without their ends.
+        mean over the antennas with a baseline, at their mean elevation in the data of this
+        call: tasks that share the times of an image do not have the same beam. It ends
+        where the first of their beams ends, or earlier: the weight matrix has these beams
+        without their ends. If the gridder has ``"a_term"`` in its ``gcf_terms``,
+        ``gcf_xds`` has the variables and attributes of
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`,
+        too: the table of this round beam, or of the Jones matrices that
+        ``mueller_selection`` selects.
 
     Raises
     ------
     KeyError
-        If a Measurement Set has no ``observation_geometry_xds``.
+        If a Measurement Set has no ``observation_geometry_xds``, or not the data group with
+        its imaging weights.
     ValueError
         If the data have more than one phase centre, or one that is not the centre of the
         image, without a data group for this, and in the other cases of
         :func:`~astroviper.processing_functions.imaging.config_check.wide_field.observation_geometries`;
-        for an unknown key or value of ``beam_params``; for a gridder with a beam, if the
-        correlations of a sample have different imaging weights; and as for the functions
-        named above. Then nothing is changed.
+        for an unknown ``gridder``, or an unknown key or value of ``beam_params``; for a
+        gridder with a beam, if the correlations of a sample have different imaging
+        weights; and as for the functions named above. Then nothing is changed.
     """
     params = resolve_imaging_beam_params(beam_params)
+    gridder_class = check_gridder(gridder)
+    for ms_name, ms_xdt in ps_xdt.items():
+        _check_data_group(ms_name, ms_xdt, ms_data_group_in_name)
     # Only add_tangent_plane_data_group makes this role.
     on_tangent_plane = all(
         "uvw_phase_center" in ms_xdt.attrs["data_groups"][ms_data_group_in_name]
@@ -135,9 +149,12 @@ def make_wide_field_products(
         data_group_out_modified={"primary_beam": "PRIMARY_BEAM"},
         overwrite=False,
     )
-    gridder_class, round_beam = GRIDDERS[gridder], None
+    beam_of_gridder, tangent_plane, products = {}, {}, {}
     if gridder_class.applies_beam:
         _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder)
+        kernel_params = (
+            gridder_class.resolve_gridding_kernel_params(gridding_kernel_params) or {}
+        )
         gcf_xds = _add_round_beam(
             gridder_class.make_gcf_xds(gridding_kernel_params, fft_padding),
             ps_xdt,
@@ -145,8 +162,38 @@ def make_wide_field_products(
             beam_models,
             params,
             img_xds.frequency.values,
+            processing_function_threads,
         )
-        round_beam = (gcf_xds.radius.values, gcf_xds.ROUND_BEAM.values)
+        mueller_selection = kernel_params.get("mueller_selection")
+        if mueller_selection is None:
+            round_beam = (gcf_xds.radius.values, gcf_xds.ROUND_BEAM.values)
+            beam_of_gridder = {"round_beam": round_beam}
+        else:
+            beam_of_gridder = {"gridding_mueller_selection": mueller_selection}
+        # The data get their geometry when nothing can go wrong any more.
+        copies = {ms_name: ms_xdt.copy() for ms_name, ms_xdt in ps_xdt.items()}
+        add_tangent_plane_geometry(
+            copies, img_xds, antenna_responses, ms_data_group_in_name
+        )
+        if "a_term" in gridder_class.gcf_terms:
+            aw_term_xds = make_aw_term(
+                copies,
+                img_xds,
+                antenna_responses,
+                ms_data_group_in_name,
+                round_beam=beam_of_gridder.get("round_beam"),
+                mueller_selection=mueller_selection,
+                n_w_layers=kernel_params.get("n_w_layers"),
+                w_term="w_term" in gridder_class.gcf_terms,
+                processing_function_threads=processing_function_threads,
+            )
+            gcf_xds = gcf_xds.assign(aw_term_xds.data_vars)
+            gcf_xds.attrs.update(aw_term_xds.attrs)
+        products["gcf_xds"] = gcf_xds
+        tangent_plane = {
+            ms_name: ms_xdt["tangent_plane_geometry_xds"]
+            for ms_name, ms_xdt in copies.items()
+        }
     normalization_xds = make_normalization(
         make_weight_sums(
             ps_xdt,
@@ -154,21 +201,14 @@ def make_wide_field_products(
             antenna_responses,
             ms_data_group_in_name,
             processing_function_threads,
-            round_beam=round_beam,
+            **beam_of_gridder,
             kernels=kernels,
         ),
         gridder_class.n_power,
     )
     primary_beam = effective_primary_beam(normalization_xds, img_xds)
-    products = {
-        "antenna_responses": antenna_responses,
-        "normalization_xds": normalization_xds,
-    }
-    if gridder_class.applies_beam:
-        # The beam of the gridder is 0 where a beam of the antennas has ended.
-        add_tangent_plane_geometry(ps_xdt, img_xds, antenna_responses)
-        products["gcf_xds"] = gcf_xds
-    else:
+    if not gridder_class.applies_beam:
+        # The beam of a gridder is 0 where a beam of the antennas has ended.
         cut_primary_beam(
             primary_beam,
             ps_xdt,
@@ -177,6 +217,8 @@ def make_wide_field_products(
             ms_data_group_in_name,
             processing_function_threads,
         )
+    for ms_name, geometry_xds in tangent_plane.items():
+        ps_xdt[ms_name]["tangent_plane_geometry_xds"] = geometry_xds
     add_primary_beam(
         img_xds,
         primary_beam,
@@ -184,17 +226,42 @@ def make_wide_field_products(
         image_data_group_name,
         image_data_group_name,
     )
-    return products
+    return {
+        "antenna_responses": antenna_responses,
+        "normalization_xds": normalization_xds,
+        **products,
+    }
+
+
+def _check_data_group(ms_name, ms_xdt, ms_data_group_in_name):
+    """Refuse a Measurement Set without the imaging weights of the data group."""
+    data_groups = ms_xdt.attrs["data_groups"]
+    if ms_data_group_in_name not in data_groups:
+        raise KeyError(
+            f"The Measurement Set {ms_name!r} has no data group {ms_data_group_in_name!r}; "
+            f"it has {list(data_groups)}."
+        )
+    data_group = data_groups[ms_data_group_in_name]
+    roles = ("correlated_data", "uvw", "flag", "weight", "weight_imaging")
+    missing = [role for role in roles if role not in data_group]
+    if missing:
+        raise KeyError(
+            f"The data group {ms_data_group_in_name!r} of the Measurement Set {ms_name!r} "
+            f"has no role {missing}; it has {list(data_group)}. calculate_imaging_weights "
+            "makes weight_imaging."
+        )
 
 
 def _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder):
     """Refuse correlations of a sample with different imaging weights.
 
     A gridder with a beam turns the data into other axes, where each correlation is a sum
-    of all of them. So it needs one weight, and all of them or none.
+    of all of them. So it needs one weight, and all of them or none. An autocorrelation is
+    not imaged.
     """
     for ms_name, ms_xdt in ps_xdt.items():
         data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        is_imaged = np.not_equal(*baseline_antennas(ms_xdt))[:, None]
         weight, weight_imaging, flag = (
             ms_xdt[data_group[role]]
             .transpose("time", "baseline_id", "frequency", "polarization")
@@ -203,7 +270,7 @@ def _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder):
         )
         for time, of_time in enumerate(zip(weight, weight_imaging, flag, strict=True)):
             used = np.where(valid_sample_mask(*of_time), of_time[1], 0.0)
-            different = np.any(used != used[..., :1], axis=-1)
+            different = np.any(used != used[..., :1], axis=-1) & is_imaged
             if different.any():
                 baseline, channel = np.argwhere(different)[0]
                 raise ValueError(
@@ -216,7 +283,13 @@ def _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder):
 
 
 def _add_round_beam(
-    gcf_xds, ps_xdt, antenna_responses, beam_models, beam_params, frequency
+    gcf_xds,
+    ps_xdt,
+    antenna_responses,
+    beam_models,
+    beam_params,
+    frequency,
+    processing_function_threads,
 ):
     """A new dataset with the tables of ``gcf_xds``, if it is not None, and ``ROUND_BEAM``
     at ``frequency``: one beam for the antennas of all Measurement Sets."""
@@ -239,6 +312,7 @@ def _add_round_beam(
         np.concatenate(beam_model_map),
         frequency,
         elevation.mean() if elevation.size else None,
+        processing_function_threads,
     )
     gcf_xds = xr.Dataset() if gcf_xds is None else gcf_xds
     return gcf_xds.assign_coords(
