@@ -9,6 +9,7 @@ import dask
 import numpy as np
 import pytest
 import xarray as xr
+from xradio.image import check_image, load_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
@@ -218,3 +219,49 @@ def test_mfs_publishes_stokes_normalizations_and_keeps_working_grids_internal(
         )
         np.testing.assert_array_equal(returned[name].values, written[name].values)
     assert list(result["static_xds"].polarization.values) == correlations
+
+
+def test_multicycle_mfs_writes_requested_uv_sampling_normalization(
+    tmp_path, processing_sets, made
+):
+    ps_store = processing_sets["linear"]
+    image_store = str(tmp_path / "multicycle.img.zarr")
+    reference = 3.2e9
+    stokes = ["I", "Q"]
+    with dask.config.set(scheduler="synchronous"):
+        result = distributed_applications.imaging.image_continuum_single_field(
+            ps_store=ps_store,
+            image_store=image_store,
+            image_params=_image_params(
+                ps_store, stokes, n_taylor_terms=2, reference_frequency=reference
+            ),
+            instrument_polarization_basis="linear",
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params={
+                **NOT_DECONVOLVED,
+                "max_cycles": 2,
+                "max_iter": 8,
+                "max_iter_per_cycle": 2,
+            },
+            continuum_mode="mfs",
+            deconvolver="mtmfs",
+            image_data_variables_keep=["uv_sampling_normalization"],
+            processing_set_data_group_name="base",
+            single_precision_image=False,
+            n_mapping_parallelism={"frequency": 2},
+        )
+
+    assert result["n_cycles"] == 2
+    written = load_image(image_store)
+    name = "UV_SAMPLING_NORMALIZATION"
+    assert name in written
+    assert "UV_SAMPLING" not in written and "UV_SAMPLING" not in result["static_xds"]
+    assert written.attrs["data_groups"]["residual"]["uv_sampling_normalization"] == name
+    assert written[name].dims == ("time", "frequency", "polarization")
+    np.testing.assert_array_equal(written.frequency, [reference])
+    np.testing.assert_array_equal(written.polarization, stokes)
+    # Every Taylor PSF is divided by the same zeroth-order weight sum.
+    expected = _stokes_normalization(made[name, None][:, :1], ["XX", "YY"])
+    np.testing.assert_allclose(written[name], expected, rtol=1e-13, atol=1e-13)
+    issues = check_image(written)
+    assert not issues, str(issues)

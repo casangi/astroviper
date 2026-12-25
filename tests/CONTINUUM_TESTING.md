@@ -71,6 +71,7 @@ The registry selects `ImagerContinuumSingleField` for MFS and `ImagerContinuumMv
 | `PRIMARY_BEAM` | `frequency_polynomial` | Physical beam coefficients. The internal `PRIMARY_BEAM_TAYLOR` name stays out of the saved image. |
 | `POINT_SPREAD_FUNCTION` | `frequency_polynomial_moment` | A two-term model has three PSF moments. |
 | `VISIBILITY_NORMALIZATION` (MFS) | `frequency_polynomial_moment` | For `n` Taylor terms, the saved image contains the `2n-1` signed moments of the gridded imaging weights in the output Stokes basis. |
+| `UV_SAMPLING_NORMALIZATION` (MFS) | `frequency` | All Taylor PSFs use the same zeroth-order weight sum. Requesting this product saves one plane at the reference frequency across imaging cycles. |
 | `SKY_PRIMARY_BEAM_CORRECTED_RESTORED` | `frequency_polynomial` | Default restored product. Each term equals the reported model convolved with the clean beam plus the reported residual. Term zero is the reference-frequency image. |
 | `SKY_RESTORED` | `frequency_polynomial` | Flat-noise apparent restoration requested by `restoration_output="apparent"` or `"both"`. |
 

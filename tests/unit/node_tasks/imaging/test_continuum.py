@@ -532,15 +532,21 @@ def test_requested_static_sampling_grid_is_complete_and_shared(missing):
     )
     if missing:
         static = static.drop_vars(missing)
-        image = xr.Dataset()
-        with pytest.raises(KeyError, match="supplied together"):
-            continuum_node._install_static_continuum_products(image, static)
-        assert not image.data_vars
-    else:
-        result = xr.Dataset()
-        continuum_node._install_static_continuum_products(result, static)
-        assert result.attrs["data_groups"]["residual"]["uv_sampling"] == "UV_SAMPLING"
-        assert np.shares_memory(result.UV_SAMPLING.values, static.UV_SAMPLING.values)
+    result = xr.Dataset()
+    if missing == "UV_SAMPLING_NORMALIZATION":
+        with pytest.raises(KeyError, match="requires UV_SAMPLING_NORMALIZATION"):
+            continuum_node._install_static_continuum_products(result, static)
+        assert not result.data_vars
+        return
+    continuum_node._install_static_continuum_products(result, static)
+    roles = result.attrs["data_groups"]["residual"]
+    for name in ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"):
+        if name == missing:
+            assert name.lower() not in roles and name not in result
+        else:
+            assert roles[name.lower()] == name
+            assert np.shares_memory(result[name].values, static[name].values)
+            assert not result[name].values.flags.writeable
 
 
 def test_install_static_products_rejects_frequency_still_in_use():

@@ -613,6 +613,15 @@ def public_continuum_layout(img_xds):
         )
     reference = float(out.attrs.get("reference_frequency", out.frequency.values[0]))
     spectral = dict(out.frequency.attrs)
+    if (
+        "UV_SAMPLING_NORMALIZATION" in out
+        and MOMENT in out.UV_SAMPLING_NORMALIZATION.dims
+    ):
+        # All MFS PSF orders share one normalization at the reference frequency.
+        normalization = out.UV_SAMPLING_NORMALIZATION.isel({MOMENT: 0}, drop=True)
+        out["UV_SAMPLING_NORMALIZATION"] = normalization.expand_dims(
+            frequency=out.frequency, axis=1
+        ).assign_attrs(type="uv_sampling_normalization")
     for name in list(out.data_vars):
         if name.startswith("BEAM_FIT_PARAMS_"):
             value = out[name]

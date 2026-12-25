@@ -778,13 +778,12 @@ def _install_static_continuum_products(
         "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
     ]
 
-    # Requested MFS sampling grids are static PSF products too. Ordinary
-    # runs omit them, avoiding additional persistent grid-sized buffers.
+    # A requested normalization can be cached without the full MFS sampling grid.
     sampling_products = ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
     present_sampling = [name for name in sampling_products if name in static_xds]
-    if present_sampling and len(present_sampling) != len(sampling_products):
+    if "UV_SAMPLING" in static_xds and "UV_SAMPLING_NORMALIZATION" not in static_xds:
         raise KeyError(
-            "Static MFS sampling grid and normalization must be supplied together."
+            "The static MFS sampling grid requires UV_SAMPLING_NORMALIZATION."
         )
     static_variable_names.extend(present_sampling)
 
@@ -829,31 +828,8 @@ def _install_static_continuum_products(
     set_data_group_roles_xds(
         img_xds,
         image_data_group_name,
-        {
-            "point_spread_function": "POINT_SPREAD_FUNCTION",
-            "primary_beam": "PRIMARY_BEAM",
-            "beam_fit_params_point_spread_function": (
-                "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
-            ),
-            "max_sidelobe_point_spread_function": (
-                "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
-            ),
-        },
+        {name.lower(): name for name in static_variable_names},
     )
-
-    if "UV_SAMPLING" in static_xds:
-        from astroviper.utils.data_group_tools import modify_data_groups_xds
-
-        modify_data_groups_xds(
-            img_xds,
-            data_group_out_name=image_data_group_name,
-            data_group_out={
-                **img_xds.attrs["data_groups"][image_data_group_name],
-                "uv_sampling": "UV_SAMPLING",
-                "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
-            },
-            description="Reinstalled requested static MFS sampling grid.",
-        )
 
 
 def _attach_imaging_weights_continuum(

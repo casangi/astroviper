@@ -468,6 +468,8 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
         if "uv_sampling" in config["image_data_variables_keep"]:
             static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
+        elif "uv_sampling_normalization" in config["image_data_variables_keep"]:
+            static_image_variable_names += ("UV_SAMPLING_NORMALIZATION",)
         if "MFS_WEIGHT_MOMENTS" in img_xds:
             # Both grid normalizations have now been applied. Keep the signed
             # PSF weight moments for publication and reuse on subsequent cycles.
