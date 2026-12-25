@@ -1,4 +1,8 @@
-"""Inspect selected imaging coordinates and structure without reading sample arrays."""
+"""Checks of the stored input before a run writes: its coordinates and structure and, with
+beam models, its ``uvw``."""
+
+# Rows of uvw that are read at once, 24 B each.
+UVW_ROWS_PER_BLOCK = 2**21
 
 
 def preflight_imaging_inputs(processing_set, config, *, mode):
@@ -153,3 +157,162 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
             )
         )
     return {"cube_channel_sampling": diagnostics}
+
+
+def preflight_wide_field_inputs(processing_set, img_xds, config):
+    """Check what imaging with beam models needs of the stored data, before a run writes.
+
+    Of the variables of the Measurement Sets only ``uvw`` is read, in blocks of times.
+
+    Parameters
+    ----------
+    processing_set : xarray.DataTree or mapping
+        Lazy input Measurement Sets with their sub-datasets. It is not changed.
+    img_xds : xarray.Dataset
+        The image of the whole run. Its coordinates and its reference direction are read.
+    config : mapping
+        The parameters of the run: ``beam_models`` (also paths), ``beam_model_map``,
+        ``beam_params``, ``pointing``, ``parallactic_angle_site``, ``gridder``,
+        ``processing_set_data_group_name``, ``clean_mask`` as an array, and
+        ``cycle_control_params`` with the defaults of
+        :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
+
+    Returns
+    -------
+    dict
+        The attribute ``measurement_equation`` of the image, from
+        :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`.
+
+    Raises
+    ------
+    KeyError, ValueError
+        As for that function, for
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`
+        and for the checks of
+        :mod:`~astroviper.processing_functions.antenna_beams.beam_checks`.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.antenna_beams.beam_checks import (
+        check_beam_models,
+        check_elevations,
+        check_mounts,
+    )
+    from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+        azimuth_axis_positions,
+    )
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        add_observation_geometry,
+        baseline_antennas,
+    )
+    from astroviper.processing_functions.coordinates.observatories import (
+        observatory_position,
+    )
+    from astroviper.processing_functions.imaging.config_check.common import (
+        selected_frequency_mask,
+    )
+    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+        check_selected_samples,
+    )
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        check_wide_field_data,
+        resolve_imaging_beam_params,
+    )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
+
+    beam_models = load_beam_models(config["beam_models"])
+    group_name = config.get("processing_set_data_group_name", "corrected")
+    _, frame = image_reference_direction(img_xds)
+
+    # --- Geometry of the observation ---
+    # The selection makes new trees, which take the geometry in place of the pointing
+    # table. One call for all Measurement Sets: a list of beam models must fit them all.
+    ps_xdt = {}
+    for ms_name, ms_xdt in processing_set.items():
+        selected = selected_frequency_mask(
+            ms_xdt.frequency.values, img_xds.frequency.values
+        )
+        if selected.any():
+            ps_xdt[ms_name] = ms_xdt.isel(frequency=np.flatnonzero(selected))
+    check_selected_samples(ps_xdt)
+    add_observation_geometry(
+        ps_xdt,
+        group_name,
+        frame,
+        len(beam_models),
+        config.get("beam_model_map"),
+        config.get("pointing", "pointing_table"),
+        config.get("parallactic_angle_site"),
+    )
+
+    # --- Beam models ---
+    # One line in the log for each model, not for each Measurement Set.
+    beam_model_of = {}
+    for ms_xdt in ps_xdt.values():
+        geometry_xds = ms_xdt["observation_geometry_xds"].dataset
+        antennas = np.unique(np.concatenate(baseline_antennas(ms_xdt)))
+        beam_model_of.update(
+            zip(
+                geometry_xds.antenna_name.values[antennas].tolist(),
+                geometry_xds.BEAM_MODEL_MAP.values[antennas].tolist(),
+                strict=True,
+            )
+        )
+    packed_models = check_beam_models(
+        beam_models,
+        np.array(list(beam_model_of.values())),
+        resolve_imaging_beam_params(config.get("beam_params")),
+        np.sort(np.concatenate([xdt.frequency.values for xdt in ps_xdt.values()])),
+        next(iter(ps_xdt.values())).polarization.values,
+        np.array(list(beam_model_of)),
+    )
+
+    largest_w = {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        geometry_xds = ms_xdt["observation_geometry_xds"].dataset
+        antenna_xds = ms_xdt["antenna_xds"].dataset
+        pointing = geometry_xds.POINTING_RA_DEC.values
+        beam_model_map = geometry_xds.BEAM_MODEL_MAP.values
+        check_mounts(
+            antenna_xds.mount.values.astype(str),
+            pointing,
+            packed_models,
+            beam_model_map,
+        )
+        position = antenna_xds.ANTENNA_POSITION.transpose("antenna_name", ...).values
+        telescope_name = str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
+        check_elevations(
+            ms_xdt.time.values,
+            azimuth_axis_positions(
+                position,
+                observatory_position(telescope_name, position),
+                geometry_xds.attrs["parallactic_angle_site"],
+            ),
+            pointing,
+            frame,
+            packed_models,
+            beam_model_map,
+        )
+        largest_w[ms_name] = _read_largest_w(
+            ms_xdt[ms_xdt.attrs["data_groups"][group_name]["uvw"]]
+        )
+    return check_wide_field_data(
+        ps_xdt, img_xds, {**config, "beam_models": beam_models}, largest_w=largest_w
+    )
+
+
+def _read_largest_w(uvw):
+    """Largest ``|w|`` (m) of a lazy ``uvw`` ([time, baseline_id, uvw_label]), read in
+    blocks of times."""
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        largest_abs_w,
+    )
+
+    n_time = max(1, UVW_ROWS_PER_BLOCK // uvw.sizes["baseline_id"])
+    return max(
+        largest_abs_w(uvw.isel(time=slice(start, start + n_time)).values)
+        for start in range(0, uvw.sizes["time"], n_time)
+    )

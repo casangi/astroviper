@@ -911,16 +911,25 @@ def imaging_setup_single_field(
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
         A sample with a weight that is not positive in one correlation counts as
         flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings
-        and deconvolvers and the other options work as without beam models.
+        and deconvolvers and the other options work as without beam models. But the
+        imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above
+        0.16 turns at the farthest pixel that the sky model can use, given by
+        ``primary_beam_limit`` or ``clean_mask``; above 0.07 turns the cycles are slow
+        and the sky model can keep false components. The attribute
+        ``measurement_equation`` of the image tells this phase, the radius up to which
+        the beams were used, and what was assumed
+        (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
-        being zero (default all 16); ``frequency_interpolation``, how an aperture
+        being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an
+        image from two correlations); ``frequency_interpolation``, how an aperture
         model is taken between its frequencies: ``"linear"`` (default) or
         ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
         beyond its valid radius: ``"extrapolate"`` (default), the far field of the
         fitted aperture field, with sidelobes at the right places, but not measured
-        there, or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        there (the attribute ``measurement_equation`` of the image tells how far it
+        was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
         models and beam polynomials always end at their own radius.
 
     Returns

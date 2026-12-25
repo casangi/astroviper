@@ -1,0 +1,170 @@
+"""What imaging with beam models checks in the stored data before a run writes anything."""
+
+import dask.array as da
+import numpy as np
+import pytest
+import toolviper.utils.logger as logger
+import xarray as xr
+from dask import delayed
+
+from astroviper.node_tasks.imaging import config_check
+from astroviper.processing_functions.simulation.measurement_set_layout import (
+    make_empty_visibility_xds,
+    make_field_and_source_xds,
+    make_frequency_coordinate,
+    make_pointing_xds,
+    make_time_coordinate,
+)
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from tests.unit.processing_functions.imaging import exact_small_field as field
+
+N_TIME = 5
+TIME = make_time_coordinate(
+    {"time_start": "2026-03-01T14:00:00", "time_delta": 10.0, "n_samples": N_TIME}
+)
+CENTER = np.array([4.9, 0.3])  # high above the VLA at this time
+AIRY = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": None}
+
+
+def forbidden_read():
+    raise AssertionError("The checks read samples of the visibilities.")
+
+
+def measurement_set(antennas=(5, 0, 9, 3), frequency=3.0e9, center=CENTER, w=0.0):
+    """A Measurement Set as on disk, with two channels. ``w`` (m) is that of one row of the
+    last time."""
+    antenna_xds = read_telescope_layout(
+        "vla.d", antenna_selection=list(antennas), polarization_type=["R", "L"]
+    )
+    names = antenna_xds.antenna_name.values
+    channels = {"freq_start": frequency, "freq_delta": 1e8, "n_channels": 2}
+    ms_xds = make_empty_visibility_xds(
+        TIME,
+        make_frequency_coordinate(channels),
+        field.CORRELATIONS["circular"],
+        antenna_xds,
+        np.full(N_TIME, "field"),
+    )
+    shape = tuple(ms_xds.sizes[name] for name in field.DIMS)
+    for name, dtype in {"VISIBILITY": "c8", "WEIGHT": "f4", "FLAG": bool}.items():
+        samples = da.from_delayed(delayed(forbidden_read)(), shape, dtype)
+        ms_xds[name] = (field.DIMS, samples)
+    uvw = np.zeros((N_TIME, ms_xds.sizes["baseline_id"], 3))
+    uvw[-1, 2, 2] = -w
+    uvw[0, 1] = np.nan
+    ms_xds["UVW"] = (("time", "baseline_id", "uvw_label"), da.from_array(uvw, 2))
+    pointing = np.broadcast_to(center, (N_TIME, len(names), 2))
+    return xr.DataTree.from_dict(
+        {
+            "/": ms_xds,
+            "antenna_xds": antenna_xds,
+            "field_and_source_base_xds": make_field_and_source_xds(
+                np.array(["field"]), np.array([center]), "icrs"
+            ),
+            "pointing_xds": make_pointing_xds(pointing, TIME, names, "icrs"),
+        }
+    ).copy(deep=False)
+
+
+def preflight(ps_xdt, frequency=(3.0e9, 3.1e9), center=CENTER, **config):
+    """The record for the image of the small field, with an aperture model for the
+    antennas that are not on the north arm."""
+    img_xds = field.empty_image(field.CORRELATIONS["circular"], center, frequency)
+    names = {
+        name
+        for ms_xdt in ps_xdt.values()
+        for name in ms_xdt["antenna_xds"].antenna_name.values
+    }
+    return config_check.preflight_wide_field_inputs(
+        ps_xdt,
+        img_xds,
+        {
+            "beam_models": [field.beam_dataset(field.BEAM_MODELS[0], "circular"), AIRY],
+            "beam_model_map": {name: int(name.startswith("N")) for name in names},
+            "gridder": "w_projection",
+            "processing_set_data_group_name": "base",
+            "cycle_control_params": {"primary_beam_limit": 0.05},
+            **config,
+        },
+    )
+
+
+def test_the_record_comes_from_the_metadata_and_uvw(monkeypatch, tmp_path):
+    """The set with other channels has another phase centre, and nobody looks at it."""
+    monkeypatch.setattr(config_check, "UVW_ROWS_PER_BLOCK", 7)  # one or two times
+    ps_xdt = {
+        "ms_0": measurement_set(w=100.0),
+        "ms_1": measurement_set(antennas=(2, 7, 20), w=400.0),
+        "other": measurement_set(frequency=5e9, center=[4.8, 0.1], w=1e5),
+    }
+    path = tmp_path / "synthetic.arm.zarr"
+    model = field.beam_dataset(field.BEAM_MODELS[0], "circular")
+    model.to_zarr(path, group="a_dish", consolidated=False)
+    record = preflight(ps_xdt, beam_models=[f"{path}/a_dish", AIRY])
+    one_minus_n = 1.0 - np.sqrt(1.0 - (40 * field.CELL) ** 2)
+    assert record["largest_w_phase"] == pytest.approx(
+        400.0 * 3.1e9 / 299792458.0 * one_minus_n, rel=5e-3
+    )
+    assert [model["name"] for model in record["beam_models"]] == [
+        "a_dish",
+        "airy, 25 m",
+    ]
+    assert record["parallactic_angle_site"] == "array"
+    for ms_xdt in ps_xdt.values():
+        assert "pointing_xds" in ms_xdt.children
+        assert "observation_geometry_xds" not in ms_xdt.children
+        assert ms_xdt.sizes["frequency"] == 2
+
+
+def without_pointing_table(ms_xdt):
+    del ms_xdt["pointing_xds"]
+
+
+def on_an_equatorial_mount(ms_xdt):
+    antenna_xds = ms_xdt["antenna_xds"].dataset
+    mount = ("antenna_name", np.full(antenna_xds.sizes["antenna_name"], "EQUATORIAL"))
+    ms_xdt["antenna_xds"].dataset = antenna_xds.assign_coords(mount=mount)
+
+
+@pytest.mark.parametrize(
+    "change, options, message",
+    [
+        (without_pointing_table, {}, "pointing='phase_center'"),
+        (on_an_equatorial_mount, {}, "aperture model needs antennas with the mount ALT-AZ"),
+        (None, {"beam_model_map": {"W06": 0}}, "beam_model_map has no beam model for"),
+        (None, {"beam_models": [field.beam_dataset(field.BEAM_MODELS[0], "linear"), AIRY]}, "receptors"),
+        (None, {"frequency": (1e9,)}, "no source channels match"),
+        (None, {"gridder": "anti_alias"}, "gridder='w_projection'"),
+    ],
+)  # fmt: skip
+def test_data_that_cannot_be_imaged_are_refused(change, options, message):
+    ms_xdt = measurement_set(w=5e3)
+    if change is not None:
+        change(ms_xdt)
+    with pytest.raises(ValueError, match=message):
+        preflight({"ms_0": ms_xdt}, **options)
+
+
+@pytest.fixture
+def warnings(monkeypatch):
+    messages = []
+    monkeypatch.setattr(logger, "warning", messages.append)
+    return messages
+
+
+def test_warnings_come_once_for_all_measurement_sets(warnings):
+    ps_xdt = {f"ms_{i}": measurement_set(frequency=5e9) for i in range(3)}
+    for ms_xdt in ps_xdt.values():
+        without_pointing_table(ms_xdt)
+    preflight(ps_xdt, frequency=(5.0e9, 5.1e9), pointing="phase_center")
+    of_the_channels, of_the_radius = warnings
+    assert "is for 2.5 to 3.6 GHz and the channels span 5 to 5.1 GHz" in of_the_channels
+    assert "is for a radius of 3 arcmin at 5 GHz" in of_the_radius
+
+
+def test_a_field_below_the_horizon(warnings):
+    center = [CENTER[0] + np.pi, -CENTER[1]]
+    preflight({"ms_0": measurement_set(center=center)}, center=center)
+    assert "100.0% of the pointings" in warnings[0] and "horizon" in warnings[0]

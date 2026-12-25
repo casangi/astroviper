@@ -10,17 +10,8 @@ from xradio.image import make_empty_sky_image
 
 from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
     make_wide_field_products,
-    resolve_imaging_beam_params,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
-
-
-def test_the_beam_goes_on_beyond_its_valid_radius_by_default():
-    assert resolve_imaging_beam_params(None)["beyond_valid_radius"] == "extrapolate"
-    given = {"beyond_valid_radius": "zero"}
-    assert resolve_imaging_beam_params(given)["beyond_valid_radius"] == "zero"
-    with pytest.raises(ValueError, match="beyond_the_valid_radius"):
-        resolve_imaging_beam_params({"beyond_the_valid_radius": "zero"})
 
 
 def _without_geometry(ms_xdt, img_xds):

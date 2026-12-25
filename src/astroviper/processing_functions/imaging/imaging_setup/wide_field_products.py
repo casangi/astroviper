@@ -1,8 +1,9 @@
 """What the setup makes once from the beams, the pointings and the parallactic angles of the antennas."""
 
-from astroviper.processing_functions.antenna_beams.jones_beams import (
-    pack_beam_models,
-    resolve_beam_params,
+from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.imaging.config_check.wide_field import (
+    observation_geometry,
+    resolve_imaging_beam_params,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
@@ -19,29 +20,6 @@ from astroviper.processing_functions.visibility_prediction.antenna_response impo
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
 )
-
-
-def resolve_imaging_beam_params(beam_params):
-    """The beam parameters of the imager, with its defaults filled in.
-
-    Parameters
-    ----------
-    beam_params : dict or None
-
-    Returns
-    -------
-    dict
-        A new dict, from
-        :func:`~astroviper.processing_functions.antenna_beams.jones_beams.resolve_beam_params`.
-
-    Raises
-    ------
-    ValueError
-        For an unknown key or value.
-    """
-    return resolve_beam_params(
-        {"beyond_valid_radius": "extrapolate", **(beam_params or {})}
-    )
 
 
 def make_wide_field_products(
@@ -136,18 +114,7 @@ def make_wide_field_products(
 
 def _antenna_response(ms_name, ms_xdt, image_frame, beam_models, beam_params):
     """The antenna response of a Measurement Set, from its ``observation_geometry_xds``."""
-    if "observation_geometry_xds" not in ms_xdt.children:
-        raise KeyError(
-            f"The Measurement Set {ms_name!r} has no observation_geometry_xds, which "
-            "beam_models need: call add_observation_geometry "
-            "(astroviper.processing_functions.coordinates.observation_geometry) first."
-        )
-    geometry = ms_xdt["observation_geometry_xds"].dataset
-    if geometry.attrs["frame"] != image_frame:
-        raise ValueError(
-            f"The directions of the Measurement Set {ms_name!r} must be in the frame of "
-            f"the image, {image_frame!r}, got {geometry.attrs['frame']!r}."
-        )
+    geometry = observation_geometry(ms_name, ms_xdt, image_frame)
     return make_antenna_response(
         ms_xdt.polarization.values,
         geometry.PHASE_CENTER_RA_DEC.values,

@@ -125,6 +125,9 @@ and parallactic angle.
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
   (`WIDE_FIELD_CYCLE_CONTROL`).
+- `config_check/wide_field.py` compares the data with the image, the beam models
+  and the gridder before anything changes. The attribute `measurement_equation`
+  of the image has its result: what was assumed and how far the beams were used.
 - A small residual does not prove that the model is right. Tests compare the
   model and the restored image with the true sky (`exact_small_field.py`).
 

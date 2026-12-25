@@ -96,6 +96,7 @@ def test_without_the_beams_of_the_antennas_there_are_false_sources():
     error = _largest(field.errors(img_xds))
     assert error["residual"] > 1e-4 and error["model"] > 1e-2, error
     assert "sky_convention" not in img_xds.SKY_RESIDUAL.attrs
+    assert "measurement_equation" not in img_xds.attrs
 
 
 def test_measurement_sets_that_differ():

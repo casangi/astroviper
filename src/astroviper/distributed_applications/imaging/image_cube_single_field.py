@@ -369,10 +369,10 @@ def image_cube_single_field(
           Pixels where the primary beam is below this fraction are excluded
           from cleaning. A masking cutoff, distinct from ``threshold``. Cube
           imaging reads this key (default 0). With ``beam_models`` the default is
-          0.05 and 0 is refused, because the sky is not known where no beam
-          reaches. Strong sources in the sidelobes of the beam need a lower limit,
-          such as 0.005: a source that is not cleaned leaves its sidelobes in the
-          whole image. Continuum imaging instead takes
+          0.05 and less than 1e-4 is refused, because the sky is not known where
+          no beam reaches. Strong sources in the sidelobes of the beam need a
+          lower limit, such as 0.005: a source that is not cleaned leaves its
+          sidelobes in the whole image. Continuum imaging instead takes
           the top-level ``primary_beam_limit`` (default 0.2) and injects it into
           cycle control so cleaning and PB correction use one cutoff.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the

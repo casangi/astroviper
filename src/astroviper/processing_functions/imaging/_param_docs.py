@@ -217,17 +217,26 @@ _IMAGER_BEAM_MODELS_DOC = (
     ":func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.\n"
     "A sample with a weight that is not positive in one correlation counts as\n"
     "flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings\n"
-    "and deconvolvers and the other options work as without beam models."
+    "and deconvolvers and the other options work as without beam models. But the\n"
+    "imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above\n"
+    "0.16 turns at the farthest pixel that the sky model can use, given by\n"
+    "``primary_beam_limit`` or ``clean_mask``; above 0.07 turns the cycles are slow\n"
+    "and the sky model can keep false components. The attribute\n"
+    "``measurement_equation`` of the image tells this phase, the radius up to which\n"
+    "the beams were used, and what was assumed\n"
+    "(:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`)."
 )
 _IMAGER_BEAM_PARAMS_DOC = (
     "Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices\n"
     "of the elements of the 4x4 Mueller matrix of a baseline to apply, the others\n"
-    "being zero (default all 16); ``frequency_interpolation``, how an aperture\n"
+    "being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an\n"
+    "image from two correlations); ``frequency_interpolation``, how an aperture\n"
     'model is taken between its frequencies: ``"linear"`` (default) or\n'
     '``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model\n'
     'beyond its valid radius: ``"extrapolate"`` (default), the far field of the\n'
     "fitted aperture field, with sidelobes at the right places, but not measured\n"
-    'there, or ``"zero"``, the default of ``simulate_processing_set``. Analytic\n'
+    "there (the attribute ``measurement_equation`` of the image tells how far it\n"
+    'was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic\n'
     "models and beam polynomials always end at their own radius."
 )
 _IMAGERS_WITH_BEAM_MODELS = (
@@ -1004,10 +1013,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  Pixels where the primary beam is below this fraction are excluded\n"
         "  from cleaning. A masking cutoff, distinct from ``threshold``. Cube\n"
         "  imaging reads this key (default 0). With ``beam_models`` the default is\n"
-        "  0.05 and 0 is refused, because the sky is not known where no beam\n"
-        "  reaches. Strong sources in the sidelobes of the beam need a lower limit,\n"
-        "  such as 0.005: a source that is not cleaned leaves its sidelobes in the\n"
-        "  whole image. Continuum imaging instead takes\n"
+        "  0.05 and less than 1e-4 is refused, because the sky is not known where\n"
+        "  no beam reaches. Strong sources in the sidelobes of the beam need a\n"
+        "  lower limit, such as 0.005: a source that is not cleaned leaves its\n"
+        "  sidelobes in the whole image. Continuum imaging instead takes\n"
         "  the top-level ``primary_beam_limit`` (default 0.2) and injects it into\n"
         "  cycle control so cleaning and PB correction use one cutoff.\n"
         "- ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the\n"

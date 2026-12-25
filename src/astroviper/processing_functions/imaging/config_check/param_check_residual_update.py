@@ -371,6 +371,15 @@ def check_residual_update(config, *, mode, require_complete=False):
     elif "primary_beam_params" in config:
         check_cube_primary_beam(config["primary_beam_params"])
 
+    # --- Beam models of the antennas ---
+    # Only cube imaging has them.
+    if mode.imaging_kind == "cube":
+        from astroviper.processing_functions.imaging.config_check.wide_field import (
+            check_wide_field_params,
+        )
+
+        check_wide_field_params(config)
+
     # ========================================================================
     # 5. Gridding kernels and imaging weights
     # ========================================================================

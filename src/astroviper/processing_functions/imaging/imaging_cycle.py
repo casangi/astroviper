@@ -195,10 +195,10 @@ def imaging_cycle(
           Pixels where the primary beam is below this fraction are excluded
           from cleaning. A masking cutoff, distinct from ``threshold``. Cube
           imaging reads this key (default 0). With ``beam_models`` the default is
-          0.05 and 0 is refused, because the sky is not known where no beam
-          reaches. Strong sources in the sidelobes of the beam need a lower limit,
-          such as 0.005: a source that is not cleaned leaves its sidelobes in the
-          whole image. Continuum imaging instead takes
+          0.05 and less than 1e-4 is refused, because the sky is not known where
+          no beam reaches. Strong sources in the sidelobes of the beam need a
+          lower limit, such as 0.005: a source that is not cleaned leaves its
+          sidelobes in the whole image. Continuum imaging instead takes
           the top-level ``primary_beam_limit`` (default 0.2) and injects it into
           cycle control so cleaning and PB correction use one cutoff.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
@@ -675,16 +675,25 @@ def imaging_cycle(
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
         A sample with a weight that is not positive in one correlation counts as
         flagged. ``primary_beam_params`` must be ``None``. All gridders, weightings
-        and deconvolvers and the other options work as without beam models.
+        and deconvolvers and the other options work as without beam models. But the
+        imager refuses a gridder without the ``w`` term if ``|w| (1 - n)`` is above
+        0.16 turns at the farthest pixel that the sky model can use, given by
+        ``primary_beam_limit`` or ``clean_mask``; above 0.07 turns the cycles are slow
+        and the sky model can keep false components. The attribute
+        ``measurement_equation`` of the image tells this phase, the radius up to which
+        the beams were used, and what was assumed
+        (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
-        being zero (default all 16); ``frequency_interpolation``, how an aperture
+        being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an
+        image from two correlations); ``frequency_interpolation``, how an aperture
         model is taken between its frequencies: ``"linear"`` (default) or
         ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
         beyond its valid radius: ``"extrapolate"`` (default), the far field of the
         fitted aperture field, with sidelobes at the right places, but not measured
-        there, or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        there (the attribute ``measurement_equation`` of the image tells how far it
+        was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
         models and beam polynomials always end at their own radius.
 
     Returns
@@ -770,6 +779,16 @@ def imaging_cycle(
         cycle_control_params, wide_field=beam_models is not None
     )
     cycle_control_state = make_cycle_control_state_from_params(cycle_control_params)
+    if beam_models is not None:
+        from astroviper.processing_functions.imaging.config_check.wide_field import (
+            check_wide_field_data,
+        )
+
+        # A node task comes here for each channel: the reader of the stored data has
+        # logged the warnings, once for the run.
+        img_xds.attrs["measurement_equation"] = check_wide_field_data(
+            ps_xdt, img_xds, locals(), log_warnings=False
+        )
     combined_imaging_dict = {}
 
     start = time.time()

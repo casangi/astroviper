@@ -242,7 +242,22 @@ CYCLE_CONTROLS = {
 }
 
 
-def image(
+def empty_image(
+    polarization, center=CENTER, frequency=(FREQUENCY,), direction_reference="icrs"
+):
+    """The image of the small field before the imaging, in correlations."""
+    return make_empty_sky_image(
+        phase_center=np.array(center),
+        image_size=IMAGE_SIZE,
+        cell_size=np.array([-CELL, CELL]),
+        frequency_coords=np.array(frequency),
+        pol_coords=polarization,
+        time_coords=[0],
+        direction_reference=direction_reference,
+    )
+
+
+def image_arguments(
     measurement_sets,
     basis="circular",
     center=CENTER,
@@ -252,20 +267,8 @@ def image(
     weighting=None,
     **options,
 ):
-    """Image Measurement Sets with ``image_cube_single_field`` and the beam models.
-
-    Returns the image, the timing frame and the convergence record. The data stay as they
-    are.
-    """
-    grid = {"image_size": IMAGE_SIZE, "cell_size": np.array([-CELL, CELL])}
-    img_xds = make_empty_sky_image(
-        phase_center=np.array(center),
-        frequency_coords=np.array(frequency),
-        pol_coords=measurement_sets[0].polarization.values,
-        time_coords=[0],
-        direction_reference="icrs",
-        **grid,
-    )
+    """The arguments of ``image_cube_single_field`` for copies of Measurement Sets, with the
+    beam models: those with a place and those with a name."""
     options = {
         "beam_models": [beam_dataset(model, basis) for model in BEAM_MODELS],
         "single_precision_image": False,
@@ -275,16 +278,17 @@ def image(
         "psf_fitting_method": "casa",
         **options,
     }
-    timing_df, record = image_cube_single_field(
+    arguments = (
         xr.DataTree.from_dict(
             {
                 f"ms_{i}": ms_xdt.copy(deep=True)
                 for i, ms_xdt in enumerate(measurement_sets)
             }
         ),
-        img_xds,
+        empty_image(measurement_sets[0].polarization.values, center, frequency),
         {
-            **grid,
+            "image_size": IMAGE_SIZE,
+            "cell_size": np.array([-CELL, CELL]),
             "phase_direction": np.array(center),
             "polarization_coords": list(stokes),
             "frequency_coords": np.array(frequency),
@@ -293,12 +297,25 @@ def image(
         },
         weighting or {"weighting": "natural"},
         {**CYCLE_CONTROLS, **(cycle_controls or {})},
-        processing_set_data_group_name="base",
-        instrument_polarization_basis=basis,
-        restore=True,
-        **options,
     )
-    return img_xds, timing_df, record
+    return arguments, {
+        "processing_set_data_group_name": "base",
+        "instrument_polarization_basis": basis,
+        "restore": True,
+        **options,
+    }
+
+
+def image(measurement_sets, *args, **kwargs):
+    """Image Measurement Sets with ``image_cube_single_field``, with the arguments from
+    :func:`image_arguments`.
+
+    Returns the image, the timing frame and the convergence record. The data stay as they
+    are.
+    """
+    arguments, options = image_arguments(measurement_sets, *args, **kwargs)
+    timing_df, record = image_cube_single_field(*arguments, **options)
+    return arguments[1], timing_df, record
 
 
 def errors(img_xds, sources=SOURCES):

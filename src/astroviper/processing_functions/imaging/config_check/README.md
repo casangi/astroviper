@@ -134,6 +134,29 @@ The model-update checker owns `auto_mask_params`: known keys, values in range, a
 no `clean_mask` beside it. Keys left out take the defaults of `make_auto_mask`, which
 merges them without changing the caller's dictionary.
 
+## Beam models of the antennas
+
+`wide_field.py` has the checks for `beam_models`, in two parts:
+
+- `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
+  only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site` and
+  `sky_components` need `beam_models`. `primary_beam_params` cannot stand beside
+  them, `primary_beam_limit` must be at least 1e-4, and `mueller_selection` must
+  have the elements that take each correlation of the image to itself.
+- `check_wide_field_data` compares the data with the image, before anything
+  changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
+  gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
+  turns, with a warning above 0.07. Other warnings: a beam model that is used beyond
+  its valid radius, and leakage from Stokes parameters that the image does not have.
+  It returns the attribute `measurement_equation` of the image.
+
+`imaging_cycle` calls the second one for its data. For the stored data of a run,
+`preflight_wide_field_inputs` of the node tasks makes the geometry of the
+observation, runs the checks of the beam models that the simulator has, and reads
+`uvw` for it. It also logs the warnings, once for the run. The processing function
+runs for each channel, so it does not log them: its image has the record. The errors
+always come.
+
 ## Units and numerical policies
 
 Pass plain numerical values in the API's units: frequencies in Hz; cell sizes
