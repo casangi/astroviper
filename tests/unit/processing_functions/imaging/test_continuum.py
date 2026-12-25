@@ -668,8 +668,9 @@ TARGET_BEAM = [5.0e-5, 3.5e-5, 0.6]
 
 def _continuum_target_image(dtype, continuum_mode="mfs"):
     """Two Taylor terms on 32 x 32 pixels: noise residuals, two model point
-    sources and primary-beam Taylor terms that cross the 0.2 cutoff. The PSF
-    beam stays float64, as the PSF fit gives it."""
+    sources, whose target beam does not reach the edges, and primary-beam Taylor
+    terms that cross the 0.2 cutoff. The PSF beam stays float64, as the PSF fit
+    gives it."""
     image = make_continuum_image(image_shape=(32, 32), continuum_mode=continuum_mode)
     radius = np.hypot(
         *np.meshgrid(np.arange(32) - 16.0, np.arange(32) - 16.0, indexing="ij")
@@ -677,7 +678,7 @@ def _continuum_target_image(dtype, continuum_mode="mfs"):
     power = np.clip(1.0 - radius / 20.0, 0.0, None)
     model = np.zeros((1, 2, 1, 32, 32))
     model[0, :, 0, 12, 19] = (2.0, -0.6)
-    model[0, :, 0, 18, 10] = (1.0, 0.3)
+    model[0, :, 0, 18, 12] = (1.0, 0.3)
     planes = {
         "SKY_MODEL": model,
         "SKY_RESIDUAL": 0.01 * np.random.default_rng(7).standard_normal(model.shape),

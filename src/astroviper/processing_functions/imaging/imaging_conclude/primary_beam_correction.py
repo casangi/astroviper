@@ -92,6 +92,7 @@ def correct_sky_by_primary_beam(
     import xarray as xr
 
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_grid,
         clean_beam_kernel_ft,
         primary_beam_corrected_plane,
     )
@@ -145,10 +146,10 @@ def correct_sky_by_primary_beam(
     corrected = np.empty_like(residual)
     for tt in range(nt):
         for ff in range(nf):
+            plane_beam = beam[tt, ff, beam_polarization_index]
             kernel_ft = clean_beam_kernel_ft(
-                beam[tt, ff, beam_polarization_index],
-                ny,
-                nx,
+                plane_beam,
+                *clean_beam_grid(plane_beam, (ny, nx), delta, model[tt, ff]),
                 delta,
                 residual.dtype,
                 workers,

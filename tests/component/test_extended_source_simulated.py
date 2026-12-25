@@ -631,13 +631,22 @@ def deconvolution(simulated, clean_mask, tmp_path_factory):
     return run
 
 
+def at_the_clean_beam(plane, beam):
+    """``plane`` (Jy/pixel) at the clean beam (Jy/beam). On a grid of twice the image the
+    beam of a source near an edge does not come back at the opposite edge."""
+    n_l, n_m = IMAGE_SIZE
+    padded = np.zeros((2 * n_l, 2 * n_m))
+    padded[:n_l, :n_m] = plane
+    kernel_ft = clean_beam_kernel_ft(beam, *padded.shape, CELL_SIZE[1], float, 1)
+    return convolve_with_clean_beam(padded, kernel_ft, 1)[:n_l, :n_m]
+
+
 def truth_at_the_clean_beam(run, apparent):
     """The truth at the clean beam (Jy/beam), the model error there over its
     peak, and where that truth is above 1e-3 of its peak."""
-    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    smoothed = convolve_with_clean_beam(apparent, kernel_ft, 1)
+    smoothed = at_the_clean_beam(apparent, run["beam"])
     peak = smoothed.max()
-    error = convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
+    error = at_the_clean_beam(run["model"] - apparent, run["beam"]) / peak
     return smoothed, error, smoothed > 1e-3 * peak
 
 
@@ -702,10 +711,10 @@ def check_stops(run):
 
 
 def check_restored(run):
-    """The restored image is the model at the clean beam plus the residual."""
-    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    restored = convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
-    assert np.abs(run["restored"] - restored).max() <= 1e-12 * run["restored"].max()
+    """The restored image is the model at the clean beam plus the residual. The code leaves
+    out the beam of a source near an edge where it has fallen below 1e-7 of its peak."""
+    restored = at_the_clean_beam(run["model"], run["beam"]) + run["residual"]
+    assert np.abs(run["restored"] - restored).max() <= 1e-9 * run["restored"].max()
 
 
 def check_component_flux(run):

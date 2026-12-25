@@ -839,8 +839,9 @@ def test_report_of_an_asp_run_with_a_clean_mask(processing_set, tmp_path):
         assert f"The {title} section could not be made" not in text, title
 
 
-def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
-    """A known sky store: ``flux`` Jy in the centre pixel of an ``n x n`` grid."""
+def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0, pixel=None):
+    """A known sky store: ``flux`` Jy in the pixel ``pixel`` (``None``: the centre) of an
+    ``n x n`` grid."""
     from xradio.image import make_empty_sky_image
 
     from astroviper.utils.io.image_store import write_zarr_image_store
@@ -855,7 +856,7 @@ def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
         do_sky_coords=False,
     )
     sky = np.zeros((1, len(frequencies), len(labels), n, n))
-    sky[:, :, 0, n // 2, n // 2] = flux
+    sky[:, :, 0, *(pixel or (n // 2, n // 2))] = flux
     known["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
     return write_zarr_image_store(known, str(path), overwrite=True)
 
@@ -867,14 +868,19 @@ def _known_sky_section(
     n=16,
     fft_backend="scipy",
     processing_function_threads=1,
+    corner=None,
 ):
     """The known sky section of a 2-channel I, Q cube whose model is
     ``model_scale`` times the known sky (2 Jy in the centre pixel) through a
-    primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere."""
+    primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere. With
+    ``corner`` the source is in this pixel and the cube has a restored image."""
     from xradio.image import make_empty_sky_image
 
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_known_sky,
+    )
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_image_arrays,
     )
     from astroviper.utils.io.image_store import write_zarr_image_store
 
@@ -889,7 +895,7 @@ def _known_sky_section(
     )
     dims = ("time", "frequency", "polarization", "l", "m")
     model = np.zeros((1, 2, 2, 16, 16))
-    model[:, :, 0, 8, 8] = model_scale * 2.0 * 0.5
+    model[:, :, 0, *(corner or (8, 8))] = model_scale * 2.0 * 0.5
     beam = np.array([3.0 * ARCSEC, 2.0 * ARCSEC, 0.3])
     img_xds = img_xds.assign(
         SKY_MODEL=(dims, model),
@@ -900,8 +906,17 @@ def _known_sky_section(
             np.broadcast_to(beam, (1, 2, 2, 3)).copy(),
         ),
     )
-    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
     available = {"sky_model", "sky_residual", "beam_fit_params_point_spread_function"}
+    if corner:
+        images, *_ = restore_image_arrays(
+            img_xds.SKY_RESIDUAL.values,
+            model,
+            img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values,
+            ARCSEC,
+        )
+        img_xds["SKY_RESTORED"] = (dims, images["apparent"])
+        available.add("sky_restored")
+    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
     if primary_beam:
         available.add("primary_beam")
     document = _Document()
@@ -910,17 +925,19 @@ def _known_sky_section(
         store,
         "zarr",
         available,
-        _known_sky(tmp_path / "known.img.zarr", n, 1.0),
+        _known_sky(tmp_path / "known.img.zarr", n, 1.0, pixel=corner),
         fft_backend,
         processing_function_threads,
     )
     return document.calls
 
 
-def test_known_sky_of_a_perfect_model(tmp_path):
+@pytest.mark.parametrize("corner", [None, (1, 14)])
+def test_known_sky_of_a_perfect_model(tmp_path, corner):
     """The model is the known sky through the primary beam: F is 0, the restored
-    error is the residual, and only Stokes I (the known sky's) is compared."""
-    calls = _known_sky_section(tmp_path, 1.0)
+    error is the residual, also at the edge opposite to a source in a corner, and
+    only Stokes I (the known sky's) is compared."""
+    calls = _known_sky_section(tmp_path, 1.0, corner=corner)
     assert [call[0] for call in calls] == ["figure", "figure", "figure", "table"]
     assert "through the primary beam" in calls[0][1]
     frame = calls[3][2]

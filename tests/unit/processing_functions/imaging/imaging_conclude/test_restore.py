@@ -21,6 +21,7 @@ import xarray as xr
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     _inverse_rfft2,
     _multiply_by_correcting_transform,
+    clean_beam_grid,
     clean_beam_kernel_ft,
     convolve_with_clean_beam,
     elliptical_gaussian_kernel,
@@ -673,7 +674,7 @@ def _target_inputs(dtype, nf=1, beams=None, seed=11, shape=(64, 64)):
     rng = np.random.default_rng(seed)
     residual = (0.01 * rng.standard_normal((1, nf, 2, *shape))).astype(dtype)
     model = np.zeros((1, nf, 2, *shape), dtype=dtype)
-    model[0, :, :, 20, 44] = 3.0
+    model[0, :, :, 20, 43] = 3.0
     model[0, :, 1, 40, 25] = -1.5
     if beams is None:
         beams = {(0, f): _radians(PSF_PIXELS) for f in range(nf)}
@@ -790,7 +791,7 @@ def test_target_equal_to_the_psf_beam_gives_the_none_result(
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("consume_model", [False, True])
 @pytest.mark.parametrize("nan_pixel", [False, True])
-@pytest.mark.parametrize("shape", [(64, 64), (64, 51)])
+@pytest.mark.parametrize("shape", [(64, 64), (64, 75)])
 def test_target_restore_matches_the_float64_construction(
     output, dtype, consume_model, nan_pixel, shape
 ):
@@ -851,6 +852,59 @@ def test_target_restore_matches_the_float64_construction(
         assert np.nanmax(np.abs(casa_order - corrected)) > 100 * tolerance * np.nanmax(
             np.abs(corrected)
         )
+
+
+@pytest.mark.parametrize("output", OUTPUTS)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("restoring_beam", [None, TARGET])
+def test_the_beam_of_a_source_at_an_edge_stays_there(output, dtype, restoring_beam):
+    """A source in the middle of the first channel, and in the second one sources in a
+    corner and beside an edge: each image is the sum of their Gaussians, and nothing comes
+    back at the opposite edges."""
+    beam = PSF_PIXELS if restoring_beam is None else TARGET_PIXELS
+    xds = _target_inputs(dtype, nf=2, shape=(48, 63))
+    xds.SKY_RESIDUAL.values[...] = 0
+    xds.SKY_MODEL.values[...] = 0
+    xds.PRIMARY_BEAM.values[...] = 0.5
+    gaussian = elliptical_gaussian_kernel(96, 126, *beam, np.float64)
+    expected = np.zeros((2, 48, 63))
+    for channel, i_l, i_m, flux in (
+        (0, 24, 31, 2.0),
+        (1, 1, 62, 3.0),
+        (1, 30, 0, -1.5),
+    ):
+        xds.SKY_MODEL.values[:, channel, :, i_l, i_m] = flux
+        expected[channel] += flux * gaussian[48 - i_l : 96 - i_l, 63 - i_m : 126 - i_m]
+    restored = _restored(xds, output, False, restoring_beam)
+    for name, image in restored.items():
+        truth = expected if name == "SKY_RESTORED" else expected / 0.5
+        error = np.abs(image[0, :, 1] - truth).max()
+        assert error < 5e-7 * np.abs(truth).max()
+
+
+@pytest.mark.parametrize(
+    ("beam", "inner"),
+    [((10.0, 10.0, 0.0), (24, 24)), ((10.0, 3.0, 0.0), (7, 24))],
+    ids=["round", "along m"],
+)
+def test_the_grid_is_larger_only_for_a_source_near_an_edge(beam, inner):
+    """A beam has 1e-7 of its peak 2.4 FWHM from its centre. A source with so many pixels
+    between it and the edges leaves the image on its own grid."""
+    shape = np.array([64, 70])
+    first, last = np.array(inner), shape - 1 - inner
+    for pixel in (first, last):
+        model = np.zeros((2, *shape))
+        model[1, *pixel] = 1.0
+        assert clean_beam_grid(beam, shape, 1.0, model) == (64, 70)
+    room = clean_beam_grid(beam, shape, 1.0)
+    assert (np.array(room) >= shape + inner).all()
+    for pixel, step in ((first, -1), (last, 1)):
+        for axis in (0, 1):
+            nearer = pixel.copy()
+            nearer[axis] += step
+            model = np.zeros((2, *shape))
+            model[1, *nearer] = 1.0
+            assert clean_beam_grid(beam, shape, 1.0, model) == room
 
 
 def test_correcting_transform_takes_the_psf_beam_to_the_target():

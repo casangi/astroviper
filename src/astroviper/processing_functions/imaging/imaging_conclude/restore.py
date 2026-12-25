@@ -3,6 +3,9 @@ import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.utils.fft_sizing import (
+    next_fft_friendly_size,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -15,6 +18,10 @@ from astroviper.utils.param_docs import shares_param_docs
 # fit (astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit)
 # so a beam built here round-trips back to the same [major, minor, pa].
 FWHM_factor = 2.0 * np.sqrt(2.0 * np.log(2.0))
+
+# So many FWHM from its centre a beam has 1e-7 of its peak, less than a sum with the peak
+# keeps in single precision.
+_BEAM_REACH = 2.42
 
 
 # -----------------------------------------------------------------------------
@@ -140,11 +147,83 @@ def elliptical_gaussian_kernel(ny, nx, major_fwhm_pix, minor_fwhm_pix, pa, dtype
     return u.astype(dtype, copy=False)
 
 
+def clean_beam_grid(beam_params, shape, pixel_size, model=None):
+    """The grid on which an image is convolved with a clean beam.
+
+    An FFT takes the image as periodic: the beam of a source near an edge comes back at the
+    opposite edge. The grid therefore has room for the beam beyond the image.
+
+    Parameters
+    ----------
+    beam_params : array_like
+        ``[major, minor, pa]`` of the clean beam in radians, FWHM and position angle.
+    shape : tuple of int
+        ``(n_l, n_m)`` of the image.
+    pixel_size : float
+        Radians.
+    model : numpy.ndarray, optional
+        Planes ``(..., n_l, n_m)``. When all components are farther from the edges than the
+        beam reaches, the grid is that of the image.
+
+    Returns
+    -------
+    tuple of int
+        ``(n_l, n_m)``. A grid with more pixels than the image has an even ``n_m``.
+    """
+    major, minor, pa = (float(x) for x in beam_params)
+    if not np.isfinite([major, minor, pa]).all():
+        return tuple(shape)
+    # The FWHM of the beam projected onto l and onto m: pa goes from m towards l.
+    projected = np.hypot(
+        [major * np.sin(pa), major * np.cos(pa)],
+        [minor * np.cos(pa), minor * np.sin(pa)],
+    )
+    # No two pixels of an image are farther apart than its size.
+    reach = np.minimum(_BEAM_REACH * projected / pixel_size, shape).astype(int)
+    if model is not None:
+        (n_l, n_m), (reach_l, reach_m) = shape, reach
+        edges = (
+            model[..., :reach_l, :],
+            model[..., n_l - reach_l :, :],
+            model[..., :reach_m],
+            model[..., n_m - reach_m :],
+        )
+        if not any(edge.any() for edge in edges):
+            return tuple(shape)
+    return tuple(
+        next_fft_friendly_size(int(n), even=True) for n in np.add(shape, reach)
+    )
+
+
+def _grid_of_spectrum(spectrum, shape):
+    """``(n_l, n_m)`` of the grid of a half spectrum: ``shape``, or that of
+    :func:`clean_beam_grid` for an image of ``shape``."""
+    n_l, n_half = spectrum.shape
+    if (n_l, n_half) == (shape[0], shape[1] // 2 + 1):
+        return tuple(shape)
+    return n_l, 2 * (n_half - 1)
+
+
+def _clean_beam_spectrum(plane, kernel_ft, workers, fft_backend):
+    """``rfft2`` of a plane on the grid of ``kernel_ft``, with zeros beyond the plane,
+    times ``kernel_ft``."""
+    grid = _grid_of_spectrum(kernel_ft, plane.shape)
+    spectrum = fft.rfft2(
+        plane,
+        s=None if grid == plane.shape else grid,
+        processing_function_threads=workers,
+        fft_backend=fft_backend,
+    )
+    np.multiply(spectrum, kernel_ft, out=spectrum)
+    return spectrum
+
+
 def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
     """The inverse real transform of ``spectrum`` to ``shape`` in the library
     ``fft_backend`` names; under ``"scipy"``
     ``scipy.fft.irfft2(spectrum, s=shape, workers=workers)``, element for
-    element, without its hidden temporary. ``spectrum`` is overwritten.
+    element, without its hidden temporary. ``spectrum`` is overwritten. Of a
+    larger grid (:func:`clean_beam_grid`) the first ``shape`` pixels are kept.
 
     scipy's two-axis inverse real FFT (pocketfft in scipy 1.17, ducc0 in
     1.18) runs the complex inverse transform along the first axis into a
@@ -157,7 +236,7 @@ def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
     rounded to the image dtype: the same operations on the same values, so
     the same result, without the temporary.
     """
-    ny, nx = shape
+    ny, nx = _grid_of_spectrum(spectrum, shape)
     spectrum = fft.ifft(
         spectrum,
         axis=-2,
@@ -175,7 +254,7 @@ def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
         fft_backend=fft_backend,
     )
     image *= image.dtype.type(np.longdouble(1) / np.longdouble(ny * nx))
-    return image
+    return image[: shape[0], : shape[1]]
 
 
 @shares_param_docs
@@ -194,7 +273,8 @@ def clean_beam_kernel_ft(
         ``[major, minor, pa]`` of the clean beam: FWHM of the major and minor
         axes and position angle, in radians.
     ny : int
-        Number of pixels along ``l`` (axis 0).
+        Number of pixels along ``l`` (axis 0), of the image or of
+        :func:`clean_beam_grid`.
     nx : int
         Number of pixels along ``m`` (axis 1).
     delta : float
@@ -242,8 +322,8 @@ def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
     plane : numpy.ndarray
         Real ``(ny, nx)`` plane; not modified.
     kernel_ft : numpy.ndarray
-        ``(ny, nx // 2 + 1)`` half spectrum of the clean beam on the grid of
-        ``plane``, from :func:`clean_beam_kernel_ft`.
+        Half spectrum of the clean beam from :func:`clean_beam_kernel_ft`, on the
+        grid of ``plane`` or on that of :func:`clean_beam_grid`.
     workers : int
         Threads handed to the library of ``fft_backend``; ``"numpy"`` runs one.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
@@ -254,14 +334,11 @@ def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
     Returns
     -------
     numpy.ndarray
-        The circular convolution, ``(ny, nx)``, in the precision of ``plane``.
+        The convolution, ``(ny, nx)``, in the precision of ``plane``. On the grid of
+        ``plane`` it is circular.
     """
-    ny, nx = plane.shape
-    plane_ft = fft.rfft2(
-        plane, processing_function_threads=workers, fft_backend=fft_backend
-    )
-    np.multiply(plane_ft, kernel_ft, out=plane_ft)
-    return _inverse_rfft2(plane_ft, (ny, nx), workers, fft_backend)
+    plane_ft = _clean_beam_spectrum(plane, kernel_ft, workers, fft_backend)
+    return _inverse_rfft2(plane_ft, plane.shape, workers, fft_backend)
 
 
 def _multiply_by_correcting_transform(spectrum, covariance_pixels, area_ratio, nx):
@@ -407,10 +484,7 @@ def primary_beam_corrected_plane(
     convolve = kernel_ft is not None and out.any()
     if convolve:
         # only the spectrum of the divided model is kept; ``out`` is reused
-        scaled = fft.rfft2(
-            out, processing_function_threads=workers, fft_backend=fft_backend
-        )
-        np.multiply(scaled, kernel_ft, out=scaled)
+        scaled = _clean_beam_spectrum(out, kernel_ft, workers, fft_backend)
     else:
         scaled = out.copy()
     out.fill(np.nan)
@@ -704,9 +778,11 @@ def _restore_plane_to_beam(
     transform and NaN in the outputs; ``D = 0`` keeps them, as
     ``restoring_beam=None`` does. The corrected plane is made first, so the
     model plane may be the apparent output plane. An apparent plane alone is
-    one inverse transform of its model and residual spectra; otherwise each
-    term has its own inverse transform, so that, as without a target, at most
-    one spectrum and one plane are live besides ``kernel_ft`` and the outputs.
+    one inverse transform of its model and residual spectra when both have the
+    grid of the image; otherwise each term has its own inverse transform, so
+    that, as without a target, at most one spectrum and one plane are live
+    besides ``kernel_ft`` and the outputs. The residual is always convolved on
+    the grid of the image.
 
     Returns
     -------
@@ -716,20 +792,18 @@ def _restore_plane_to_beam(
     import time
 
     convolve_model = kernel_ft is not None and model_plane.any()
-    if corrected_plane is None and covariance_pixels.any():
+    one_grid = not convolve_model or (
+        _grid_of_spectrum(kernel_ft, model_plane.shape) == model_plane.shape
+    )
+    if corrected_plane is None and covariance_pixels.any() and one_grid:
         # One inverse transform of rfft2(R) H + rfft2(M) B_T.
         spectrum, finite = _correcting_spectrum(
             residual_plane, covariance_pixels, area_ratio, workers, fft_backend
         )
         if convolve_model:
-            model_spectrum = fft.rfft2(
-                model_plane,
-                processing_function_threads=workers,
-                fft_backend=fft_backend,
+            spectrum += _clean_beam_spectrum(
+                model_plane, kernel_ft, workers, fft_backend
             )
-            model_spectrum *= kernel_ft
-            spectrum += model_spectrum
-            del model_spectrum
         apparent_plane[...] = _inverse_rfft2(
             spectrum, apparent_plane.shape, workers, fft_backend
         )
@@ -818,7 +892,7 @@ def restore_image_arrays(
     primary-beam division, cutoff masking, and output allocation.
 
     With ``restoring_beam`` every plane is restored to that beam: the model is
-    convolved with its clean beam, built once per call, and the residual is
+    convolved with its clean beam, built once per grid, and the residual is
     taken from the plane's beam to it (:func:`_restore_plane_to_beam`), except
     where :func:`_correcting_transforms` keeps the residual.
 
@@ -938,39 +1012,35 @@ def restore_image_arrays(
     apparent_seconds = 0.0
     corrected_seconds = 0.0
     total_start = time.time()
-    if restoring_beam is not None:
-        target_kernel_ft = (
-            clean_beam_kernel_ft(
-                restoring_beam,
-                ny,
-                nx,
-                pixel_size,
-                residual.dtype,
-                workers,
-                fft_backend,
-            )
-            if model.any()
-            else None
+
+    def beam_transform(beam_params, grid):
+        return clean_beam_kernel_ft(
+            beam_params, *grid, pixel_size, residual.dtype, workers, fft_backend
         )
+
+    target_kernels = {}
+    if restoring_beam is not None:
         transforms = _correcting_transforms(
             beam[:, :, 0], restoring_beam, pixel_size, plane_coordinate
         )
 
     for time_index in range(nt):
         for plane_index in range(nplane):
+            model_planes = model[time_index, plane_index]
             if restoring_beam is None:
-                kernel_ft = clean_beam_kernel_ft(
-                    beam[time_index, plane_index, 0],
-                    ny,
-                    nx,
-                    pixel_size,
-                    residual.dtype,
-                    workers,
-                    fft_backend,
+                plane_beam = beam[time_index, plane_index, 0]
+                kernel_ft = beam_transform(
+                    plane_beam,
+                    clean_beam_grid(plane_beam, (ny, nx), pixel_size, model_planes),
                 )
                 transform = None
             else:
-                kernel_ft = target_kernel_ft
+                grid = clean_beam_grid(
+                    restoring_beam, (ny, nx), pixel_size, model_planes
+                )
+                if grid not in target_kernels and model_planes.any():
+                    target_kernels[grid] = beam_transform(restoring_beam, grid)
+                kernel_ft = target_kernels.get(grid)
                 transform = transforms.get((time_index, plane_index))
             for polarization_index in range(npol):
                 model_plane = model[time_index, plane_index, polarization_index]
@@ -1117,7 +1187,10 @@ def restore_image(
         SKY_RESTORED = (clean_beam * SKY_MODEL) + SKY_RESIDUAL
 
     The clean beam is normalised to unit peak, so a model point source of flux
-    ``F`` (Jy) becomes a Gaussian of peak ``F`` Jy/beam.
+    ``F`` (Jy) becomes a Gaussian of peak ``F`` Jy/beam. When a component of the
+    model is closer to an edge of the image than the beam reaches, the model is
+    convolved on a larger grid (:func:`clean_beam_grid`), so that its beam does
+    not come back at the opposite edge.
 
     With ``restoration_output="primary_beam_corrected"`` only the corrected
     image is made; ``"both"`` also retains the apparent image. The corrected
@@ -1148,7 +1221,7 @@ def restore_image(
     cube without a further temporary.  Without ``restoring_beam``, planes whose
     model is entirely zero skip the convolution (the restored plane is just the
     residual).  With ``restoring_beam`` the target's clean beam is transformed
-    once per call, and every plane whose residual goes to the target costs one
+    once per grid, and every plane whose residual goes to the target costs one
     more transform pair per output (one more forward transform for the
     apparent output alone), its residual spectrum multiplied by the correcting
     transform in blocks of rows, with at most three planes besides the outputs

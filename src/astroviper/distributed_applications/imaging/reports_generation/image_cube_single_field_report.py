@@ -1107,6 +1107,7 @@ def _add_known_sky(
         plot_stokes_images,
     )
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_grid,
         clean_beam_kernel_ft,
         convolve_with_clean_beam,
     )
@@ -1167,7 +1168,12 @@ def _add_known_sky(
             without_beam.append(channel)
             continue
         kernel_ft = clean_beam_kernel_ft(
-            beam, n_l, n_m, delta, dtype, processing_function_threads, fft_backend
+            beam,
+            *clean_beam_grid(beam, (n_l, n_m), delta),
+            delta,
+            dtype,
+            processing_function_threads,
+            fft_backend,
         )
         if known.sizes["frequency"] == len(frequencies):
             known_channel = channel
