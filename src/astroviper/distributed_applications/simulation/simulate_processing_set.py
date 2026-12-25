@@ -150,7 +150,7 @@ def simulate_processing_set(
         :func:`astroviper.processing_functions.simulation.telescope_layout.read_telescope_layout`.  Its
         ``overall_telescope_name`` selects the array reference position of the
         uvw via
-        :func:`astroviper.processing_functions.simulation.telescope_layout.observatory_position`.  Its
+        :func:`astroviper.processing_functions.coordinates.observatories.observatory_position`.  Its
         ``polarization_type`` must hold the receptors of ``polarization``, and
         ``ANTENNA_RECEPTOR_ANGLE`` sets their angle on the antennas.  With
         ``noise_params`` its ``ANTENNA_DISH_DIAMETER`` is required and sets the
@@ -499,7 +499,12 @@ def simulate_processing_set(
         resolve_beam_params,
     )
     from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+        antenna_receptor_angles,
         azimuth_axis_positions,
+    )
+    from astroviper.processing_functions.coordinates.observatories import (
+        default_parallactic_angle_site,
+        observatory_position,
     )
     from astroviper.processing_functions.imaging.config_check.common import (
         check_kernels,
@@ -523,11 +528,6 @@ def simulate_processing_set(
         sky_components_from_arrays,
         slice_axis,
         slice_sky_components,
-    )
-    from astroviper.processing_functions.simulation.telescope_layout import (
-        antenna_receptor_angles,
-        default_parallactic_angle_site,
-        observatory_position,
     )
     from astroviper.utils.data_partitioning import (
         calculate_data_chunking,

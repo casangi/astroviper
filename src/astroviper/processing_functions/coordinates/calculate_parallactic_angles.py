@@ -1,9 +1,14 @@
-"""Orientation of the antennas: direction to the zenith, parallactic angle and elevation."""
+"""Orientation of the antennas: zenith, parallactic angle, elevation and receptors."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
+import xarray as xr
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
+
+from astroviper.utils.polarization_labels import polarization_basis
 
 EARTH_ROTATION_RATE = 7.292115e-5  # rad/s
 NORTH_POLE = (0.0, 0.0, 6356752.3142)  # ITRF, on the WGS84 ellipsoid (m)
@@ -220,3 +225,55 @@ def calculate_elevations(
     ra, dec = np.moveaxis(np.asarray(direction_ra_dec, dtype=np.float64), -1, 0)
     cosine = np.sum(np.asarray(zenith_direction) * _unit_vector(ra, dec), axis=-1)
     return np.arcsin(np.clip(cosine, -1.0, 1.0))
+
+
+def antenna_receptor_angles(
+    antenna_xds: xr.Dataset, polarization: Sequence[str]
+) -> np.ndarray:
+    """Angle of the receptors on each antenna for the correlations of the data.
+
+    Parameters
+    ----------
+    antenna_xds : xr.Dataset
+        MSv4 antenna dataset; without ``ANTENNA_RECEPTOR_ANGLE`` the angles are 0.
+    polarization : sequence of str
+        Correlations of the data, from ``RR, RL, LR, LL`` or ``XX, XY, YX, YY``.
+
+    Returns
+    -------
+    np.ndarray, [n_antenna], radians
+        Angle of receptor X, or of the reference direction of the receptors R
+        and L: from the direction of increasing elevation towards decreasing
+        azimuth, the sense of the position angle on the sky.
+
+    Raises
+    ------
+    ValueError
+        If an antenna does not have the receptors of the correlations, if its
+        receptor Y is not a right angle further than X, or if R and L do not
+        have the same angle.
+    """
+    basis = polarization_basis(polarization)
+    receptors = antenna_xds["polarization_type"].transpose("antenna_name", ...).values
+    first, second = (receptors == receptor for receptor in basis)
+    if not np.all((first.sum(axis=1) == 1) & (second.sum(axis=1) == 1)):
+        raise ValueError(
+            f"The correlations {list(polarization)} need antennas with the receptors "
+            f"{basis}; antenna_xds.polarization_type has "
+            f"{np.unique(receptors, axis=0).tolist()}."
+        )
+    if "ANTENNA_RECEPTOR_ANGLE" not in antenna_xds:
+        return np.zeros(receptors.shape[0])
+    angle = np.asarray(
+        antenna_xds.ANTENNA_RECEPTOR_ANGLE.transpose("antenna_name", ...).values,
+        dtype=np.float64,
+    )
+    expected = np.pi / 2 if basis == ("X", "Y") else 0.0
+    error = np.exp(1j * (angle[second] - angle[first] - expected)) - 1.0
+    if not np.all(np.abs(error) <= 1e-6):
+        raise ValueError(
+            f"antenna_xds.ANTENNA_RECEPTOR_ANGLE: receptor {basis[1]} must be "
+            f"{expected:.6g} rad further than receptor {basis[0]}, got the angles "
+            f"{np.unique(angle, axis=0).tolist()}."
+        )
+    return angle[first]

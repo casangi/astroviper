@@ -26,6 +26,9 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     inverse_sin_project,
 )
+from astroviper.processing_functions.coordinates.observatories import (
+    observatory_position,
+)
 from astroviper.processing_functions.simulation import (
     simulate_processing_set as simulate_processing_set_pf,
 )
@@ -35,7 +38,6 @@ from astroviper.processing_functions.simulation.calculate_noise import (
 )
 from astroviper.processing_functions.simulation.telescope_layout import (
     make_antenna_xds,
-    observatory_position,
     read_telescope_layout,
 )
 from astroviper.utils.data_partitioning import check_compute_resources

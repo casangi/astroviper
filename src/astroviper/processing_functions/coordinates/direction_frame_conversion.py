@@ -119,6 +119,12 @@ def interpolate_pointing_to_spectral_times(
     -------
     ra_interp, dec_interp : np.ndarray interpolated at spectral times [rad]
     spectral_times        : astropy Time the spectral timestamps used
+
+    See Also
+    --------
+    astroviper.processing_functions.coordinates.observation_geometry.calculate_observation_geometry :
+        The pointing of all antennas of an MSv4, also with missing samples,
+        interpolated linearly.
     """
 
     # -- extract spectral timestamps from main.xds ----------------------------

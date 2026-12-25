@@ -74,6 +74,7 @@ def load_processing_set(
     load_correlated_data=True,
     processing_function_threads=1,
     lazy_input_data=None,
+    load_sub_datasets=False,
 ):
     """Load a node task's selection of a processing set.
 
@@ -137,6 +138,14 @@ def load_processing_set(
         when given it is read with
         :func:`~astroviper.utils.io.measurement_set_v2_input.load_processing_set_msv2`
         by both engines.
+    load_sub_datasets : bool, optional
+        If true, each MSv4 also gets the sub-datasets that describe its
+        observation: ``antenna_xds``, the field and source dataset of the data
+        group and, if the data have one, ``pointing_xds``; and the coordinate
+        ``field_name`` on ``time``. The task's selection does not cut the
+        sub-datasets: one on the axis ``time`` gets an axis of its own
+        (``time_pointing``, ``time_field_and_source``) if the task selects
+        times. Default ``False``.
 
     Returns
     -------
@@ -152,7 +161,7 @@ def load_processing_set(
             load_processing_set_msv2,
         )
 
-        ps_xdt = load_processing_set_msv2(lazy_input_data)
+        ps_xdt = load_processing_set_msv2(lazy_input_data, load_sub_datasets)
         attach_observation_frequency_boundaries(
             ps_xdt, observation_frequency_boundaries
         )
@@ -184,24 +193,30 @@ def load_processing_set(
             load_correlated_data=load_correlated_data,
             map_frequencies=map_visibility_frequencies_to_image,
         )
-        attach_observation_frequency_boundaries(
-            ps_xdt, observation_frequency_boundaries
+    else:
+        from xradio.measurement_set.load_processing_set import (
+            load_processing_set as xradio_load_processing_set,
         )
-        return ps_xdt
 
-    from xradio.measurement_set.load_processing_set import (
-        load_processing_set as xradio_load_processing_set,
-    )
+        ps_xdt = xradio_load_processing_set(
+            input_data_store,
+            sel_parms=data_selection,
+            data_group_name=processing_set_data_group_name,
+            drop_variables=(
+                None if load_correlated_data else [data_group["correlated_data"]]
+            ),
+            load_sub_datasets=False,
+        )
+    if load_sub_datasets:
+        from astroviper.utils.io.measurement_set_v4 import attach_sub_datasets
 
-    ps_xdt = xradio_load_processing_set(
-        input_data_store,
-        sel_parms=data_selection,
-        data_group_name=processing_set_data_group_name,
-        drop_variables=(
-            None if load_correlated_data else [data_group["correlated_data"]]
-        ),
-        load_sub_datasets=False,
-    )
+        for ms_name, selection in data_selection.items():
+            attach_sub_datasets(
+                ps_xdt[ms_name],
+                os.path.join(input_data_store, ms_name),
+                processing_set_data_group_name,
+                selection,
+            )
     attach_observation_frequency_boundaries(ps_xdt, observation_frequency_boundaries)
     return ps_xdt
 

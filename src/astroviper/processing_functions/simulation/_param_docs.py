@@ -179,8 +179,21 @@ SIMULATION_PARAM_DOCS = {
         "``noise_params`` is given; the beam models keep their own (effective)\n"
         "``dish_diameter``."
     ),
+    "parallactic_angle_site": (
+        "Place whose vertical is the azimuth axis of the antennas, for their\n"
+        'parallactic angles and elevations: ``"antenna"``, each antenna stands on\n'
+        'its own horizon, or ``"array"``, all mounts are parallel to the vertical at\n'
+        "the reference position of the array, so that all antennas have one\n"
+        'parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the\n'
+        'ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The\n'
+        "axis of an equatorial mount is that of the Earth."
+    ),
     "direction_frame": (
         'Astropy frame of all right ascension / declination inputs (``"icrs"`` or ``"fk5"``).'
+    ),
+    "calculate_observation_geometry.direction_frame": (
+        "Frame of the directions that are returned, that of the image. Directions\n"
+        "in the other frame are converted."
     ),
     "implementation": (
         'Visibility kernel implementation: ``"cpp"`` (multithreaded C++, default) or\n'

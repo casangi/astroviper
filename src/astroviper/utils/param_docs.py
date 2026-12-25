@@ -170,6 +170,7 @@ def _target_files():
         "distributed_applications/simulation/simulate_processing_set.py",
         "node_tasks/simulation/simulate_processing_set.py",
         "processing_functions/simulation/simulate_processing_set.py",
+        "processing_functions/coordinates/observation_geometry.py",
         "distributed_applications/visibility_manipulation/uv_continuum_subtraction.py",
         "node_tasks/visibility_manipulation/uv_continuum_subtraction.py",
         "processing_functions/visibility_manipulation/uv_continuum_subtraction.py",

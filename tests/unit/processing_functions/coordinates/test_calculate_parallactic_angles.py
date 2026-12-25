@@ -1,4 +1,5 @@
-"""Zenith, parallactic angle and elevation of the antennas, against astropy."""
+"""Zenith, parallactic angle and elevation of the antennas, against astropy, and
+the angles of their receptors."""
 
 import astropy.units as u
 import erfa
@@ -8,10 +9,14 @@ from astropy.coordinates import AltAz, EarthLocation, SkyCoord
 from astropy.time import Time
 
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    antenna_receptor_angles,
     azimuth_axis_positions,
     calculate_elevations,
     calculate_parallactic_angles,
     calculate_zenith_directions,
+)
+from astroviper.processing_functions.simulation.telescope_layout import (
+    make_antenna_xds,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 
@@ -120,3 +125,41 @@ def test_an_equatorial_mount_turns_about_the_axis_of_the_earth(parallactic_angle
     axis = calculate_zenith_directions(TIME.unix, position)[:, 1]
     pole_of_date = erfa.pnm06a(TIME.tt.jd1, TIME.tt.jd2)[:, 2]
     np.testing.assert_allclose(axis, pole_of_date, rtol=0, atol=1.1e-4)
+
+
+@pytest.mark.parametrize(
+    "receptors, polarization, other",
+    [
+        (("X", "Y"), ["XX", "YY"], ["LL"]),
+        (("Y", "X"), ["XY"], ["LL"]),
+        (("R", "L"), ["RL"], ["XX"]),
+    ],
+)
+def test_receptor_angles(receptors, polarization, other):
+    """Y is 90 degrees further than X, R and L have one reference direction."""
+    angle = np.array([0.3, -1.2])
+    antenna_xds = make_antenna_xds(
+        ["a", "b"], np.eye(2, 3), 12.0, "ALMA",
+        polarization_type=receptors, antenna_receptor_angle=angle,
+    )  # fmt: skip
+    np.testing.assert_array_equal(
+        antenna_receptor_angles(antenna_xds, polarization), angle
+    )
+    without = antenna_xds.drop_vars("ANTENNA_RECEPTOR_ANGLE")
+    np.testing.assert_array_equal(
+        antenna_receptor_angles(without, polarization), [0.0, 0.0]
+    )
+    # The difference of the two receptors counts up to whole turns.
+    antenna_xds.ANTENNA_RECEPTOR_ANGLE[1] += [0.0, 2.0 * np.pi]
+    antenna_receptor_angles(antenna_xds, polarization)
+    # receptors that are not at right angles, a mirrored antenna, no value
+    for change in (0.01, np.pi, np.nan):
+        antenna_xds.ANTENNA_RECEPTOR_ANGLE[1, 1] += change
+        with pytest.raises(ValueError, match="ANTENNA_RECEPTOR_ANGLE"):
+            antenna_receptor_angles(antenna_xds, polarization)
+    for antennas, labels in [
+        (antenna_xds, other),
+        (antenna_xds.isel(receptor_label=[0]), polarization),
+    ]:
+        with pytest.raises(ValueError, match="need antennas with the receptors"):
+            antenna_receptor_angles(antennas, labels)

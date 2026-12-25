@@ -1,10 +1,27 @@
 """Unit tests for :mod:`astroviper.node_tasks.load_data`."""
 
+import os
+import pickle
+import shutil
+
 import numpy as np
 import pytest
 import xarray as xr
 
 from astroviper.node_tasks import load_data
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    calculate_observation_geometry,
+)
+from astroviper.utils.io.measurement_set_v2_input import (
+    add_lazy_input_data,
+    msv2_engine_available,
+    open_processing_set_msv2,
+)
+
+_ENGINE_AVAILABLE, _ENGINE_REASON = msv2_engine_available()
+requires_msv2_engine = pytest.mark.skipif(
+    not _ENGINE_AVAILABLE, reason=_ENGINE_REASON or "needs XRADIO with open_msv2"
+)
 
 
 @pytest.fixture
@@ -94,3 +111,215 @@ def test_load_processing_set_engines_agree(tmp_path):
         "xradio", store, selection, "base", load_correlated_data=False, **common
     )
     assert group["correlated_data"] not in without[ms_name]
+
+
+# --------------------------------------------------------------------------- #
+# The sub-datasets that describe the observation
+# --------------------------------------------------------------------------- #
+PHASE_CENTER = np.repeat([[4.97, 0.3], [4.975, 0.304]], 3, axis=0)  # of 6 times
+POINTING = PHASE_CENTER[:, None] + np.random.default_rng(1).uniform(
+    -3e-3, 3e-3, (6, 4, 2)
+)
+FREQUENCY = 1.05e9 + 0.1e9 * np.arange(3)
+SKY = {  # two sources with I, Q, U and V, as XX, XY, YX, YY
+    "point_source_flux": np.array(
+        [[1.2, 0.1 + 0.2j, 0.1 - 0.2j, 0.8], [1.9, -0.3j, 0.3j, 2.1]]
+    )[:, None, None],
+    "point_source_ra_dec": np.array([[[4.972, 0.301], [4.974, 0.303]]]),
+}
+
+
+def _aperture_beams():
+    """Two aperture models without symmetry, and the model of each of the 4 antennas.
+    The second one changes with the elevation."""
+    from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+        aperture_model,
+        as_dataset,
+    )
+
+    return [
+        as_dataset(model, ["XX", "XY", "YX", "YY"])
+        for model in (aperture_model(1), aperture_model(2, (0.3, 0.9, 1.5)))
+    ], np.array([0, 1, 1, 0])
+
+
+@pytest.fixture(scope="module")
+def mosaic_store(tmp_path_factory):
+    """A simulated observation of 2 fields; each of the 4 antennas has its own pointing."""
+    from astroviper.distributed_applications.simulation import simulate_processing_set
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        read_telescope_layout,
+    )
+
+    beam_models, beam_model_map = _aperture_beams()
+
+    return simulate_processing_set(
+        ps_store=str(tmp_path_factory.mktemp("mosaic") / "mosaic.ps.zarr"),
+        antenna_xds=read_telescope_layout(
+            "vla.d",
+            antenna_selection=[0, 3, 7, 12],
+            polarization_type=["X", "Y"],
+            antenna_receptor_angle=0.7,
+        ),
+        direction_frame="fk5",  # that of the Measurement Set v2, too
+        time_params={
+            "time_start": "2026-03-01T14:00:00",
+            "time_delta": 600.0,
+            "n_samples": 6,
+        },
+        frequency_params={
+            "freq_start": FREQUENCY[0],
+            "freq_delta": 0.1e9,
+            "n_channels": 3,
+            "channel_width": 1e6,
+        },
+        polarization=["XX", "XY", "YX", "YY"],
+        phase_center_ra_dec=PHASE_CENTER,
+        pointing_ra_dec=POINTING,
+        beam_models=beam_models,
+        beam_model_map=beam_model_map,
+        n_time_chunks=2,
+        n_frequency_chunks=1,
+        **SKY,
+    )["ps_store"]
+
+
+@pytest.fixture(scope="module")
+def mosaic_msv2(mosaic_store, tmp_path_factory):
+    """The Measurement Set v2 of the same observation, opened with its pointings."""
+    pytest.importorskip("arcae", reason="arcae not installed")
+    from astroviper.utils.io.measurement_set_v2 import write_measurement_set_v2
+
+    path = str(tmp_path_factory.mktemp("mosaic_msv2") / "mosaic.ms")
+    write_measurement_set_v2(mosaic_store, path)
+    return open_processing_set_msv2(path, msv2_open_options={"with_pointing": True})
+
+
+def _load_ms(io_engine, store, selection, **options):
+    """The only MSv4 of a processing set, or of a lazily opened Measurement Set v2."""
+    lazy_input_data = None
+    if isinstance(store, xr.DataTree):
+        (ms_name,) = store.children
+        task = {"data_selection": {ms_name: selection}}
+        add_lazy_input_data(store, {0: task}, "base", **options)
+        lazy_input_data = pickle.loads(pickle.dumps(task["lazy_input_data"]))
+    else:
+        (ms_name,) = (entry.name for entry in os.scandir(store) if entry.is_dir())
+    ps_xdt = load_data.load_processing_set(
+        io_engine,
+        store,
+        {ms_name: selection},
+        "base",
+        frequency_coords=FREQUENCY[selection.get("frequency", slice(None))],
+        lazy_input_data=lazy_input_data,
+        **options,
+    )
+    return ps_xdt[ms_name]
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"frequency": slice(1, 3), "polarization": [0, 3]},
+        {"time": slice(2, 5), "baseline_id": [4, 1]},
+    ],
+    ids=["channels", "times_and_baselines"],
+)
+@pytest.mark.parametrize(
+    "io_engine, store",
+    [
+        ("chunk", "mosaic_store"),
+        ("xradio", "mosaic_store"),
+        pytest.param("chunk", "mosaic_msv2", marks=requires_msv2_engine),
+    ],
+    ids=["chunk", "xradio", "msv2"],
+)
+def test_sub_datasets_give_the_geometry_of_the_observation(
+    io_engine, store, selection, request
+):
+    """The sub-datasets are whole; the geometry is that of the task's times and
+    baselines, as it was given to the simulator. The visibilities follow from it."""
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        pack_beam_models,
+    )
+    from astroviper.processing_functions.simulation.calculate_visibilities import (
+        calculate_visibilities,
+    )
+
+    store = request.getfixturevalue(store)
+    ms_xdt = _load_ms(io_engine, store, selection, load_sub_datasets=True)
+    assert set(ms_xdt.children) == {
+        "antenna_xds",
+        "field_and_source_base_xds",
+        "pointing_xds",
+    }
+    assert ms_xdt["field_and_source_base_xds"].sizes["field_name"] == 2
+    assert ms_xdt["pointing_xds"].POINTING_BEAM.shape == POINTING.shape
+
+    times = selection.get("time", slice(None))
+    baselines = selection.get("baseline_id", slice(None))
+    geometry = calculate_observation_geometry(ms_xdt, "base", "fk5")
+    antenna1, antenna2 = np.triu_indices(4, 1)
+    for name, expected in [
+        ("phase_center_ra_dec", PHASE_CENTER[times]),
+        ("pointing_ra_dec", POINTING[times]),
+        ("antenna_receptor_angle", np.full(4, 0.7)),
+        ("antenna1", antenna1[baselines]),
+        ("antenna2", antenna2[baselines]),
+    ]:
+        np.testing.assert_array_equal(geometry[name], expected, err_msg=name)
+
+    beam_models, beam_model_map = _aperture_beams()
+    frequency = ms_xdt.frequency.values
+    visibility = calculate_visibilities(
+        uvw=ms_xdt.UVW.values,
+        frequency=frequency,
+        polarization=ms_xdt.polarization.values.tolist(),
+        beam_model_map=beam_model_map,
+        packed_beam_models=pack_beam_models(beam_models, frequency),
+        mueller_selection=np.arange(16),
+        **SKY,
+        **geometry,
+    )
+    # The Measurement Set v2 stores complex64.
+    tolerance = 5e-7 if isinstance(store, xr.DataTree) else 1e-12
+    np.testing.assert_allclose(ms_xdt.VISIBILITY, visibility, rtol=0, atol=tolerance)
+
+
+def test_selected_times_and_baselines_of_the_main_dataset(mosaic_store):
+    """Every array is cut on its own axes. No sub-dataset comes without a request."""
+    from xradio.measurement_set import open_processing_set
+
+    selection = {
+        "time": slice(2, 5),
+        "baseline_id": [4, 1],
+        "frequency": slice(0, 2),
+    }
+    (whole,) = open_processing_set(mosaic_store).children.values()
+    expected = whole.to_dataset(inherit=False).isel(selection)
+    for io_engine in ("chunk", "xradio"):
+        ms_xdt = _load_ms(io_engine, mosaic_store, selection)
+        assert not ms_xdt.children
+        for name in (
+            *("VISIBILITY", "WEIGHT", "FLAG", "UVW", "time", "frequency"),
+            *("baseline_antenna1_name", "baseline_antenna2_name"),
+        ):
+            assert ms_xdt[name].dims == expected[name].dims
+            np.testing.assert_array_equal(ms_xdt[name], expected[name], err_msg=name)
+
+
+@pytest.mark.parametrize("io_engine", ["chunk", "xradio"])
+def test_an_observation_without_a_pointing_table_loads(
+    io_engine, mosaic_store, tmp_path
+):
+    store = str(tmp_path / "without.ps.zarr")
+    shutil.copytree(mosaic_store, store, ignore=shutil.ignore_patterns("pointing_xds"))
+    ms_xdt = _load_ms(io_engine, store, {}, load_sub_datasets=True)
+    shutil.rmtree(store)  # all is in memory
+    assert set(ms_xdt.children) == {"antenna_xds", "field_and_source_base_xds"}
+    geometry = calculate_observation_geometry(
+        ms_xdt, "base", "fk5", pointing="phase_center"
+    )
+    np.testing.assert_array_equal(
+        geometry["pointing_ra_dec"], np.repeat(PHASE_CENTER[:, None], 4, axis=1)
+    )

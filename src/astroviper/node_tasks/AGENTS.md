@@ -8,7 +8,8 @@ The distributed application creates the stores.
 
 - `load_data.py` reads processing sets and images. `imaging/task_input.py` makes
   the empty image of an imaging task and loads its visibilities. Use them in a
-  new imaging task.
+  new imaging task. A task that needs the antennas, phase centres and pointings
+  loads the processing set with `load_sub_datasets=True`.
 - `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
   (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
   the same output.

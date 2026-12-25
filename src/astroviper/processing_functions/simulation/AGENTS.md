@@ -36,5 +36,5 @@ fills its part of `time` and `frequency`.
   Set v4.
 - **Noise** depends on the absolute time and channel, not on the task, so the
   division into tasks does not change the output.
-- **Telescopes** are in `telescope_layout.py`: antenna positions, dish
-  diameters and the position of the array.
+- **Telescopes** are in `telescope_layout.py`: antenna positions and dish
+  diameters. The position of the array is in `coordinates/observatories.py`.

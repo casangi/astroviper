@@ -1,6 +1,7 @@
-"""Write Measurement Set v4 stores that node tasks fill chunk by chunk."""
+"""Measurement Set v4 stores: written chunk by chunk, and their sub-datasets read."""
 
 import os
+from collections.abc import Container
 
 import numpy as np
 import xarray as xr
@@ -141,3 +142,130 @@ def write_visibility_chunk_to_disk(
         )
         array = group[name]
         array[index] = np.asarray(da.values, dtype=array.dtype)
+
+
+def observation_sub_dataset_names(
+    ms_name: str, data_group: dict, sub_datasets: Container[str]
+) -> list[str]:
+    """Names of the sub-datasets that describe the observation of an MSv4.
+
+    Parameters
+    ----------
+    ms_name : str
+        Name or path of the MSv4, for the errors.
+    data_group : dict
+        Data group that names the field and source dataset.
+    sub_datasets : container of str
+        What the MSv4 has: the children of its ``DataTree`` or its Zarr group.
+
+    Returns
+    -------
+    list of str
+        ``antenna_xds``, the field and source dataset of the data group and, if
+        the MSv4 has one, ``pointing_xds``.
+
+    Raises
+    ------
+    KeyError
+        If the data group does not name a field and source dataset, or if the
+        MSv4 does not have this dataset or ``antenna_xds``.
+    """
+    if "field_and_source" not in data_group:
+        raise KeyError(
+            f"The data group of {ms_name} names no field_and_source dataset: "
+            f"{data_group}."
+        )
+    names = ["antenna_xds", data_group["field_and_source"]]
+    missing = [name for name in names if name not in sub_datasets]
+    if missing:
+        raise KeyError(f"{ms_name} does not have the sub-datasets {missing}.")
+    if "pointing_xds" in sub_datasets:
+        names.append("pointing_xds")
+    return names
+
+
+def attach_sub_datasets(
+    ms_xdt: xr.DataTree, ms_path: str, data_group_name: str, selection: dict | None
+) -> None:
+    """Load the sub-datasets that describe the observation of an MSv4 into memory.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        The main dataset, as a node task loaded it. Changed in place: the
+        datasets of :func:`observation_sub_dataset_names` become its children
+        (:func:`add_sub_dataset`), and it gets the coordinate ``field_name`` and
+        the attributes of ``time``.
+    ms_path : str
+        Path of the stored MSv4.
+    data_group_name : str
+        Data group of ``ms_xdt`` that names the field and source dataset.
+    selection : dict or None
+        ``{dimension: selector}`` with which ``ms_xdt`` was read. The
+        sub-datasets are read whole.
+
+    Raises
+    ------
+    KeyError
+        As :func:`observation_sub_dataset_names`.
+    """
+    import zarr
+
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
+
+    def sub_dataset_names():
+        return observation_sub_dataset_names(
+            ms_path,
+            ms_xdt.attrs["data_groups"][data_group_name],
+            zarr.open_group(ms_path, mode="r", use_consolidated=False),
+        )
+
+    def load(group=None, variables=None):
+        xds = xr.open_zarr(ms_path, group=group, chunks=None, consolidated=False)
+        return (xds if variables is None else xds[variables]).load()
+
+    names = retry_transient_io(f"groups of {ms_path}", sub_dataset_names)
+    main_xds = retry_transient_io(
+        f"times of {ms_path}", lambda: load(variables=["time", "field_name"])
+    )
+    of_times = {"time": selection["time"]} if "time" in (selection or {}) else {}
+    ms_xdt.coords["field_name"] = main_xds["field_name"].variable.isel(of_times)
+    ms_xdt["time"].attrs = dict(main_xds["time"].attrs)
+    for name in names:
+        sub_xds = retry_transient_io(
+            f"{name} of {ms_path}", lambda name=name: load(group=name)
+        )
+        if "time" in sub_xds.dims and "time" not in sub_xds.coords:
+            # A store has the axis that a group shares with the main dataset once.
+            sub_xds = sub_xds.assign_coords(time=main_xds["time"].variable)
+        add_sub_dataset(ms_xdt, name, sub_xds)
+
+
+def add_sub_dataset(ms_xdt: xr.DataTree, name: str, sub_xds: xr.Dataset) -> None:
+    """Put a sub-dataset, whole, under an MSv4 in memory.
+
+    A group of a ``DataTree`` must have the same axis ``time`` as the group above
+    it. A sub-dataset on the times of the whole MSv4 therefore gets an axis of its
+    own if ``ms_xdt`` has a selection of these times: ``pointing_xds`` gets
+    ``time_pointing``, the name of MSv4 for pointings at other times than the data,
+    and the field and source dataset of an ephemeris ``time_field_and_source``. Its
+    ``time_ephemeris`` is another axis: the times of the ephemeris.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        The MSv4. Changed in place: it gets the child ``name``.
+    name : str
+        Name of the sub-dataset.
+    sub_xds : xr.Dataset
+        The sub-dataset with the coordinates of all its axes.
+    """
+    if "time" in sub_xds.dims and not sub_xds.indexes["time"].equals(
+        ms_xdt.dataset.indexes["time"]
+    ):
+        own_time = (
+            "time_pointing" if name == "pointing_xds" else "time_field_and_source"
+        )
+        sub_xds = sub_xds.rename(time=own_time)
+        sub_xds[own_time].attrs["type"] = own_time
+    ms_xdt[name] = xr.DataTree(sub_xds)

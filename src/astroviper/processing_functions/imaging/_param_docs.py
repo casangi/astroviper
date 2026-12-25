@@ -592,6 +592,21 @@ IMAGING_PARAM_DOCS = {
         "frequency, both inclusive. Only task-local channel records are needed.\n"
         "When omitted, use the supplied image axis to infer channel widths."
     ),
+    "load_sub_datasets": (
+        "If true, each MSv4 also gets the sub-datasets that describe its\n"
+        "observation: ``antenna_xds``, the field and source dataset of the data\n"
+        "group and, if the data have one, ``pointing_xds``; and the coordinate\n"
+        "``field_name`` on ``time``. The task's selection does not cut the\n"
+        "sub-datasets: one on the axis ``time`` gets an axis of its own\n"
+        "(``time_pointing``, ``time_field_and_source``) if the task selects\n"
+        "times. Default ``False``."
+    ),
+    "add_lazy_input_data.load_sub_datasets": (
+        "If true, a task can load the sub-datasets\n"
+        "(:func:`load_processing_set_msv2`): ``antenna_xds``, the field and source\n"
+        "dataset of the data group and, if the processing set was opened with\n"
+        "``with_pointing=True`` and has one, ``pointing_xds``. Default ``False``."
+    ),
     "make_primary_beam_taylor": (
         "Collect the first-cycle inputs needed for primary-beam Taylor products.\n"
         "Distributed MFS and MVC form additive Taylor-fit inputs in map tasks,\n"

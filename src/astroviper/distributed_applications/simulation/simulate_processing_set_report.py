@@ -294,7 +294,7 @@ def _derived_parameters(parameters, observation, uvw_params):
 
 def _parallactic_angle_text(parallactic_angle_site, observation):
     """The direction from which the parallactic angles of the antennas are counted."""
-    from astroviper.processing_functions.simulation.telescope_layout import (
+    from astroviper.processing_functions.coordinates.observatories import (
         default_parallactic_angle_site,
     )
 
@@ -333,7 +333,7 @@ def _channels_text(frequency, channel_width):
 
 def _observation(ps_xdt, ms_name):
     """What the report needs of the measurement set ``ms_name`` of ``ps_xdt``."""
-    from astroviper.processing_functions.simulation.telescope_layout import (
+    from astroviper.processing_functions.coordinates.observatories import (
         observatory_position,
     )
 

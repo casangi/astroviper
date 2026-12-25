@@ -765,8 +765,9 @@ def load_processing_set(
     """Reconstruct a minimal processing set for cube imaging from chunk blobs.
 
     Only the data variables of ``data_group`` (correlated data, uvw, weight,
-    flag) are read, straight from the Zarr chunk files for this task's frequency
-    selection. Coordinates are reconstructed from the node-task inputs:
+    flag) are read, straight from the Zarr chunk files for this task's selection
+    of times, baselines and channels. Coordinates are reconstructed from the
+    node-task inputs:
 
     * ``frequency`` from each measurement set's own on-disk ``frequency``
       coordinate (from ``frequency_coords`` for a single measurement set
@@ -788,9 +789,9 @@ def load_processing_set(
         Path to the processing-set Zarr store.
     sel_parms : dict
         ``{ms_name: {dim: selector}}`` selection for this task (from the graph).
-        The ``frequency`` selector is a slice or one-dimensional integer array,
-        and an optional ``polarization`` list gives the index positions of the
-        correlations to keep.
+        The selectors of ``time``, ``baseline_id`` and ``frequency`` are slices or
+        one-dimensional integer arrays, and an optional ``polarization`` list
+        gives the index positions of the correlations to keep.
     data_group : dict
         Resolved role->variable mapping for ``processing_set_data_group_name``
         (e.g. ``{"correlated_data": "VISIBILITY", "uvw": "UVW", ...}``), passed
@@ -848,11 +849,13 @@ def load_processing_set(
     nodes = {}
     for ms_name, ms_sel in sel_parms.items():
         ms_path = os.path.join(input_data_store, ms_name)
-        freq_sel = (
-            ms_sel.get("frequency", slice(None))
-            if isinstance(ms_sel, dict)
-            else slice(None)
-        )
+        # Each array takes the selectors of its own dimensions. The correlations
+        # are selected after the reads.
+        selection = {
+            dimension: selector
+            for dimension, selector in (ms_sel or {}).items()
+            if dimension != "polarization"
+        }
 
         # Collect every array this MS needs -- the four data-group variables and
         # the two tiny antenna-name coordinates (needed to drop auto-correlations
@@ -861,26 +864,17 @@ def load_processing_set(
         # GIL, so threads overlap the per-array read latency instead of paying
         # it one array at a time.
         reads = {
-            "uvw": (os.path.join(ms_path, data_group["uvw"]), {}),
-            "weight": (
-                os.path.join(ms_path, data_group["weight"]),
-                {"frequency": freq_sel},
-            ),
-            "flag": (
-                os.path.join(ms_path, data_group["flag"]),
-                {"frequency": freq_sel},
-            ),
+            "uvw": (os.path.join(ms_path, data_group["uvw"]), selection),
+            "weight": (os.path.join(ms_path, data_group["weight"]), selection),
+            "flag": (os.path.join(ms_path, data_group["flag"]), selection),
         }
         frequency_path = os.path.join(ms_path, "frequency")
         if os.path.isdir(frequency_path):
-            reads["frequency_coordinate"] = (
-                frequency_path,
-                {"frequency": freq_sel},
-            )
+            reads["frequency_coordinate"] = (frequency_path, selection)
         if load_correlated_data:
             reads["correlated_data"] = (
                 os.path.join(ms_path, data_group["correlated_data"]),
-                {"frequency": freq_sel},
+                selection,
             )
         for coord_name in (
             "baseline_antenna1_name",
@@ -889,7 +883,7 @@ def load_processing_set(
             "baseline_id",
         ):
             if os.path.isdir(os.path.join(ms_path, coord_name)):
-                reads[coord_name] = (os.path.join(ms_path, coord_name), {})
+                reads[coord_name] = (os.path.join(ms_path, coord_name), selection)
 
         results = _read_arrays_concurrently(reads, processing_function_threads)
 
@@ -946,7 +940,7 @@ def load_processing_set(
 
         # Select the requested correlations even when cached-grid cycles omit
         # observed visibilities. Weights and flags are always loaded.
-        pol_sel = ms_sel.get("polarization") if isinstance(ms_sel, dict) else None
+        pol_sel = (ms_sel or {}).get("polarization")
         if pol_sel is not None:
             weight = np.take(weight, pol_sel, axis=w_dims.index("polarization"))
             flag = np.take(flag, pol_sel, axis=f_dims.index("polarization"))

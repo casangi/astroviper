@@ -1,0 +1,328 @@
+"""Phase centre, pointing, zenith and receptors of an MSv4, from the inputs of the
+simulator, from vectors and from astropy's horizontal frame."""
+
+import astropy.units as u
+import numpy as np
+import pytest
+import xarray as xr
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.time import Time
+
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    calculate_observation_geometry,
+)
+from astroviper.processing_functions.simulation.measurement_set_layout import (
+    make_empty_visibility_xds,
+    make_field_and_source_xds,
+    make_frequency_coordinate,
+    make_pointing_xds,
+    make_time_coordinate,
+)
+from astroviper.processing_functions.simulation.telescope_layout import (
+    read_telescope_layout,
+)
+from tests.unit.processing_functions.simulation.exact_interferometer import unit_vector
+
+N_TIME, N_ANTENNA, STEP = 5, 4, 0.9  # STEP in s
+TIME = make_time_coordinate(
+    {"time_start": "2026-03-01T14:00:00", "time_delta": STEP, "n_samples": N_TIME}
+)
+FIELD_NAME = np.array(["north", "east", "centre"])
+FIELD_RA_DEC = np.array([[6.283, -0.31], [0.0007, -0.32], [6.2825, -0.33]])
+FIELD_OF_TIME = np.array([1, 1, 2, 0, 1])
+RECEPTOR_ANGLE = np.array([0.3, -1.2, 0.0, 2.0])  # of X; Y is 90 degrees further
+POINTING = FIELD_RA_DEC[FIELD_OF_TIME][:, None] + np.random.default_rng(4).uniform(
+    -2e-4, 2e-4, (N_TIME, N_ANTENNA, 2)
+)
+
+# The small rotation from ICRS to FK5, from the angles of the USNO Circular 179
+XI, ETA, D_ALPHA = np.radians(np.array([9.1, -19.9, -22.9]) / 3600e3)
+ICRS_TO_FK5 = np.array([[1, D_ALPHA, -XI], [-D_ALPHA, 1, -ETA], [XI, ETA, 1]])
+
+
+def measurement_set(layout="vla.d", frame="fk5"):
+    """The datasets of the simulator for 3 fields, 4 antennas and 2 baselines."""
+    antenna_xds = read_telescope_layout(
+        layout, antenna_selection=[5, 0, 9, 3], polarization_type=["X", "Y"]
+    )
+    antenna_xds["ANTENNA_RECEPTOR_ANGLE"][:] = RECEPTOR_ANGLE[:, None] + [0, np.pi / 2]
+    frequency = {"freq_start": 3e9, "freq_delta": 1e6, "n_channels": 1}
+    ms_xds = make_empty_visibility_xds(
+        TIME,
+        make_frequency_coordinate(frequency),
+        ["XX", "YY"],
+        antenna_xds,
+        FIELD_NAME[FIELD_OF_TIME],
+    )
+    ms_xdt = xr.DataTree.from_dict(
+        {
+            "/": ms_xds.isel(baseline_id=[4, 1]),  # antennas 1 and 3, 0 and 2
+            "antenna_xds": antenna_xds,
+            "field_and_source_base_xds": make_field_and_source_xds(
+                FIELD_NAME, FIELD_RA_DEC, frame
+            ),
+            "pointing_xds": make_pointing_xds(
+                POINTING, TIME, antenna_xds.antenna_name.values, frame
+            ),
+        }
+    )
+    return ms_xdt.copy(deep=True)  # the tests change it
+
+
+def set_pointing_table(ms_xdt, time, ra_dec, antenna_name=None):
+    """Give the MSv4 a pointing table with times of its own (s after the data start), as
+    XRADIO's converter makes it: with the labels of azimuth and altitude in every frame."""
+    if antenna_name is None:
+        antenna_name = ms_xdt["antenna_xds"].antenna_name.values
+    time_pointing = {**TIME, "data": TIME["data"][0] + np.asarray(time)}
+    pointing_xds = make_pointing_xds(ra_dec, time_pointing, antenna_name, "icrs")
+    pointing_xds = pointing_xds.rename(time="time_pointing")
+    ms_xdt["pointing_xds"] = xr.DataTree(
+        pointing_xds.assign_coords(local_sky_dir_label=["az", "alt"])
+    )
+
+
+def test_the_inputs_of_the_simulator_come_back():
+    ms_xdt = measurement_set(frame="icrs")
+    geometry = calculate_observation_geometry(ms_xdt, "base", "icrs")
+    in_fk5 = calculate_observation_geometry(ms_xdt, "base", "fk5")
+    given = {
+        "phase_center_ra_dec": FIELD_RA_DEC[FIELD_OF_TIME],
+        "pointing_ra_dec": POINTING,
+    }
+    for name, ra_dec in given.items():
+        np.testing.assert_array_equal(geometry[name], ra_dec)
+        expected = unit_vector(ra_dec) @ ICRS_TO_FK5.T
+        np.testing.assert_allclose(
+            unit_vector(in_fk5[name]), expected, rtol=0, atol=1e-13
+        )
+    expected = geometry["zenith_direction"] @ ICRS_TO_FK5.T
+    np.testing.assert_allclose(in_fk5["zenith_direction"], expected, rtol=0, atol=1e-13)
+    np.testing.assert_array_equal(geometry["antenna_receptor_angle"], RECEPTOR_ANGLE)
+    np.testing.assert_array_equal(geometry["antenna1"], [1, 0])
+    np.testing.assert_array_equal(geometry["antenna2"], [3, 2])
+    dtypes = {name: array.dtype for name, array in geometry.items()}
+    assert dtypes.pop("antenna1") == dtypes.pop("antenna2") == np.int64
+    assert set(dtypes.values()) == {np.dtype(np.float64)}
+
+
+@pytest.mark.parametrize(
+    "layout, site", [("vla.d", None), ("vla.d", "antenna"), ("alma.cycle8.3", None)]
+)
+def test_the_zenith_is_that_of_astropy(layout, site):
+    """The mounts of the VLA are parallel to the vertical at its centre. This is up to
+    300 m, 5e-5 rad, from the antennas. An equatorial mount has the vertical at the
+    pole."""
+    ms_xdt = measurement_set(layout)
+    ms_xdt["antenna_xds"].coords["mount"] = (
+        "antenna_name",
+        ["ALT-AZ", "ALT-AZ", "EQUATORIAL", "ALT-AZ"],
+    )
+    zenith = calculate_observation_geometry(
+        ms_xdt, "base", "fk5", parallactic_angle_site=site
+    )["zenith_direction"]
+
+    position = ms_xdt["antenna_xds"].ANTENNA_POSITION.values.copy()
+    if (layout, site) == ("vla.d", None):
+        position[:] = [-1601185.4, -5041977.5, 3554875.9]
+    position[2] = [0.0, 0.0, 6356752.3]
+    location = EarthLocation.from_geocentric(*(position.T * u.m))
+    horizontal = AltAz(
+        location=location[None],
+        obstime=Time(TIME["data"], format="unix", scale="utc")[:, None],
+    )
+    altitude = np.full((N_TIME, N_ANTENNA), 90.0) * u.deg
+    expected = SkyCoord(alt=altitude, az=0 * altitude, frame=horizontal)
+    expected = expected.transform_to("fk5").cartesian.xyz.value
+    np.testing.assert_allclose(zenith, np.moveaxis(expected, 0, -1), rtol=0, atol=1e-7)
+
+
+def test_every_antenna_points_at_the_phase_center_without_a_table():
+    ms_xdt = measurement_set()
+    del ms_xdt["pointing_xds"]
+    message = "without a pointing table.*'with_pointing': True.*pointing='phase_center'"
+    with pytest.raises(ValueError, match=message):
+        calculate_observation_geometry(ms_xdt, "base", "fk5")
+    geometry = calculate_observation_geometry(
+        ms_xdt, "base", "icrs", pointing="phase_center"
+    )
+    np.testing.assert_array_equal(
+        geometry["pointing_ra_dec"],
+        np.repeat(geometry["phase_center_ra_dec"][:, None], N_ANTENNA, axis=1),
+    )
+
+
+def test_the_pointing_is_interpolated_between_the_samples_of_an_antenna():
+    """Each antenna turns about an axis of its own with 1e-3 rad/s and passes the right
+    ascension 0 at 2 s. Along the chord between two samples 3 s apart the direction is
+    up to 4e-10 rad from that of the steady turn."""
+    start = unit_vector(np.stack([np.zeros(4), [0.4, -0.9, 0.0, 1.2]], axis=-1))
+    ahead = np.cross([0.0, 0.0, 1.0], start) + [[0, 0, 0.5]]
+    ahead -= np.sum(ahead * start, axis=-1, keepdims=True) * start
+    ahead /= np.linalg.norm(ahead, axis=-1, keepdims=True)
+
+    def direction(time):
+        angle = 1e-3 * (np.asarray(time)[:, None, None] - 2.0)
+        return np.cos(angle) * start + np.sin(angle) * ahead
+
+    table_time = np.array([3.0, 0.0, 2.7, 1.0, -1.0, 2.0, 4.0])  # in any order
+    x, y, z = np.moveaxis(direction(table_time), -1, 0)
+    table = np.stack([np.arctan2(y, x), np.arcsin(z)], axis=-1)  # -pi to pi
+    table[[2, 3, 5], 1] = np.nan  # the antenna 1 has no sample from 0 to 3 s
+    table[2, 3, 1] = np.nan
+    ms_xdt = measurement_set()
+    names = ms_xdt["antenna_xds"].antenna_name.values
+    set_pointing_table(ms_xdt, table_time, table[:, ::-1], names[::-1])
+
+    # the times of the data are 0, 0.9, 1.8, 2.7 and 3.6 s
+    ra_dec = calculate_observation_geometry(ms_xdt, "base", "icrs")["pointing_ra_dec"]
+    expected = direction(STEP * np.arange(N_TIME))
+    np.testing.assert_allclose(unit_vector(ra_dec), expected, rtol=0, atol=1e-9)
+    # equal times: the values of the table
+    np.testing.assert_array_equal(ra_dec[0], table[1])
+    np.testing.assert_array_equal(ra_dec[3, [0, 2]], table[2, [0, 2]])
+
+
+def test_a_sample_holds_for_two_steps_of_its_antenna():
+    """The data are at 0 to 3.6 s, the first of them two steps before the table, with
+    other rounding errors."""
+    ms_xdt = measurement_set()
+    names = ms_xdt["antenna_xds"].antenna_name.values
+    table = np.random.default_rng(5).uniform(0.1, 0.2, (4, N_ANTENNA, 2))
+    set_pointing_table(ms_xdt, [1.4, 2.1, 2.8, 3.5], table)
+    ra_dec = calculate_observation_geometry(ms_xdt, "base", "icrs")["pointing_ra_dec"]
+    np.testing.assert_array_equal(ra_dec[:2], table[[0, 0]])
+    np.testing.assert_array_equal(ra_dec[4], table[3])
+
+    # The table has a step of 0.5 s. The data at 0.9 s are near enough to the last sample
+    # of antenna 0 before its gap, those at 1.8 s are not for antenna 1. Antenna 2 ends at
+    # 2.5 s: a sample without a time or a declination is none. 3 is not in the table.
+    table_time = np.append(np.arange(-2, 9) / 2, np.nan)  # -1 to 4 s
+    table = np.full((12, 3, 2), 0.3)
+    table[3:6, 0] = np.nan
+    table[3:8, 1] = np.nan
+    table[8:, 2, 1] = np.nan
+    set_pointing_table(ms_xdt, table_time, table, names[:3])
+    with pytest.raises(ValueError, match="pointing='phase_center'") as error:
+        calculate_observation_geometry(ms_xdt, "base", "icrs")
+    assert str(names[1:].tolist()) in str(error.value)
+
+
+def test_an_antenna_without_a_baseline_needs_no_pointing():
+    ms_xdt = measurement_set(frame="icrs")
+    ms_xdt["pointing_xds/POINTING_BEAM"][:, [1, 3]] = np.nan
+    ms_xdt.dataset = ms_xdt.dataset.isel(baseline_id=[1])  # antennas 0 and 2
+    geometry = calculate_observation_geometry(ms_xdt, "base", "icrs")
+    expected = POINTING.copy()
+    expected[:, [1, 3]] = FIELD_RA_DEC[FIELD_OF_TIME][:, None]
+    np.testing.assert_array_equal(geometry["pointing_ra_dec"], expected)
+
+
+# Changes of the MSv4 after which its geometry is not known
+def remove(path):
+    dataset, _, name = path.rpartition("/")
+    return lambda ms_xdt: ms_xdt[dataset or "/"].__delitem__(name)
+
+
+def set_attribute(path, **attribute):
+    return lambda ms_xdt: ms_xdt[path].attrs.update(attribute)
+
+
+def set_second_element(path, value):
+    return lambda ms_xdt: ms_xdt[path].__setitem__(1, value)
+
+
+def one_antenna_twice(ms_xdt):
+    ms_xdt["antenna_xds"].coords["antenna_name"] = ["W06", "W01", "W06", "W04"]
+
+
+def ephemeris(ms_xdt):  # XRADIO: the phase centre at each time of the data
+    field_xds = ms_xdt["field_and_source_base_xds"].to_dataset(inherit=False)
+    field_xds = field_xds.isel(field_name=0, drop=True).expand_dims(time=ms_xdt.time)
+    ms_xdt["field_and_source_base_xds"] = xr.DataTree(field_xds)
+
+
+def polynomial(ms_xdt):
+    pointing_xds = ms_xdt["pointing_xds"].to_dataset(inherit=False)
+    ms_xdt["pointing_xds"] = xr.DataTree(pointing_xds.expand_dims(n_polynomial=2))
+
+
+def other_labels(ms_xdt):
+    ms_xdt["pointing_xds"].coords["local_sky_dir_label"] = ["l", "m"]
+
+
+def pointing_times_in_tai(ms_xdt):
+    set_pointing_table(ms_xdt, [-9.0, 9.0], np.full((2, N_ANTENNA, 2), 0.3))
+    ms_xdt["pointing_xds/time_pointing"].attrs["scale"] = "tai"
+
+
+PHASE_CENTER = "field_and_source_base_xds/FIELD_PHASE_CENTER_DIRECTION"
+BEAM = "pointing_xds/POINTING_BEAM"
+
+
+@pytest.mark.parametrize(
+    "change, error, message",
+    [
+        (remove("antenna_xds"), KeyError, "antenna_xds.*load_sub_datasets=True"),
+        (
+            remove("field_and_source_base_xds"),
+            KeyError,
+            "field_and_source_base_xds.*load_sub_datasets=True",
+        ),
+        (remove("field_name"), KeyError, "field_name.*load_sub_datasets=True"),
+        (remove(PHASE_CENTER), KeyError, "has no FIELD_PHASE_CENTER_DIRECTION"),
+        (remove(BEAM), ValueError, "no POINTING_BEAM.*pointing='phase_center'"),
+        (set_attribute("time", units="min"), ValueError, "time must be.*got.*'min'"),
+        (set_attribute("time", scale="tai"), ValueError, "time must be.*got.*'tai'"),
+        (set_attribute("time", format="mjd"), ValueError, "time must be.*got.*'mjd'"),
+        (pointing_times_in_tai, ValueError, "time_pointing must be.*got.*'tai'"),
+        (set_attribute(BEAM, frame="altaz"), ValueError, "POINTING_BEAM.*'altaz'"),
+        (set_attribute(BEAM, units="deg"), ValueError, "POINTING_BEAM.*'deg'"),
+        (other_labels, ValueError, r"POINTING_BEAM.*\['l', 'm'\]"),
+        (set_attribute(PHASE_CENTER, frame="fk4"), ValueError, "PHASE_CENTER.*'fk4'"),
+        (set_second_element(PHASE_CENTER, np.nan), ValueError, r"finite.*\['east'\]"),
+        (ephemeris, ValueError, "ephemeris.*'time', 'sky_dir_label'"),
+        (polynomial, ValueError, "POINTING_BEAM.*n_polynomial"),
+        (
+            set_second_element("field_name", "south"),
+            ValueError,
+            r"field_name has \['south'\]",
+        ),
+        (
+            set_second_element("baseline_antenna2_name", "X01"),
+            ValueError,
+            r"baseline_antenna2_name has \['X01'\]",
+        ),
+        (one_antenna_twice, ValueError, "antenna_name has a name more than once"),
+        (
+            set_second_element("antenna_xds/mount", "X-Y"),
+            ValueError,
+            r"ALT-AZ and EQUATORIAL only.*\['X-Y'\]",
+        ),
+        (
+            set_second_element("antenna_xds/ANTENNA_POSITION", np.nan),
+            ValueError,
+            r"ANTENNA_POSITION is not finite.*\['W01'\]",
+        ),
+    ],
+)
+def test_data_without_a_known_geometry_are_refused(change, error, message):
+    ms_xdt = measurement_set()
+    change(ms_xdt)
+    with pytest.raises(error, match=message):
+        calculate_observation_geometry(ms_xdt, "base", "fk5")
+
+
+@pytest.mark.parametrize(
+    "choice, error, message",
+    [
+        ({"ms_data_group_in_name": "corrected"}, KeyError, "'corrected' does not name"),
+        ({"direction_frame": "galactic"}, ValueError, "direction_frame.*'galactic'"),
+        ({"pointing": "field"}, ValueError, "pointing must be.*'field'"),
+        ({"parallactic_angle_site": "pad"}, ValueError, "parallactic_angle_site.*pad"),
+    ],
+)
+def test_unknown_choices_are_refused(choice, error, message):
+    arguments = {"ms_data_group_in_name": "base", "direction_frame": "fk5", **choice}
+    with pytest.raises(error, match=message):
+        calculate_observation_geometry(measurement_set(), **arguments)

@@ -499,11 +499,11 @@ def test_baseline_codes_use_the_smallest_unsigned_type(n_names, dtype):
             "baseline_antenna2_name": ("baseline_id", names[::-1]),
         }
     )
-    encoded = measurement_set_v2_input._encode_baseline_antenna_names(dataset)
+    encoded = measurement_set_v2_input._encode_names(dataset, NAME_TABLE)
     assert encoded["baseline_antenna1_code"].dtype == dtype
     assert encoded.attrs[NAME_TABLE].size == n_names
     xr.testing.assert_identical(
-        measurement_set_v2_input._decode_baseline_antenna_names(encoded), dataset
+        measurement_set_v2_input._decode_names(encoded, NAME_TABLE), dataset
     )
 
 
@@ -511,18 +511,18 @@ def test_baseline_codes_without_names():
     """A dataset without name coordinates, or without a name table, passes
     through unchanged."""
     dataset = xr.Dataset(coords={"frequency": [1.0, 2.0]})
-    assert measurement_set_v2_input._encode_baseline_antenna_names(dataset) is dataset
+    assert measurement_set_v2_input._encode_names(dataset, NAME_TABLE) is dataset
     named = dataset.assign_coords(baseline_antenna1_name=("baseline_id", ["A", "B"]))
-    assert measurement_set_v2_input._decode_baseline_antenna_names(named) is named
+    assert measurement_set_v2_input._decode_names(named, NAME_TABLE) is named
 
 
 def test_baseline_codes_with_one_name_coordinate():
     """A dataset with only one of the two name coordinates round-trips."""
     named = xr.Dataset(coords={"baseline_antenna1_name": ("baseline_id", ["B", "A"])})
-    encoded = measurement_set_v2_input._encode_baseline_antenna_names(named)
+    encoded = measurement_set_v2_input._encode_names(named, NAME_TABLE)
     assert set(encoded.coords) == {"baseline_antenna1_code"}
     xr.testing.assert_identical(
-        measurement_set_v2_input._decode_baseline_antenna_names(encoded), named
+        measurement_set_v2_input._decode_names(encoded, NAME_TABLE), named
     )
 
 
@@ -541,6 +541,83 @@ def test_baseline_codes_shrink_the_payload():
     )
     assert shipped.sizes["baseline_id"] == 780
     assert len(codes) < len(names) / 4
+
+
+# --------------------------------------------------------------------------- #
+# The sub-datasets that describe the observation (not gated)
+# --------------------------------------------------------------------------- #
+def make_lazy_observation(reads):
+    """The MSv4 ``ms_0`` with antennas, 2 fields and pointings at the 3 times of the
+    visibilities, which are recording arrays."""
+    ps_xdt = make_lazy_ps(reads, ms_names=("ms_0",))
+    dataset = ps_xdt["ms_0"].to_dataset()
+    dataset = dataset.assign_coords(field_name=("time", ["north", "south", "north"]))
+    dataset.attrs["data_groups"]["base"]["field_and_source"] = "field_xds"
+    beam = RecordingArray(np.arange(24.0).reshape(3, 4, 2), reads)
+    pointing_xds = xr.Dataset(
+        {
+            "POINTING_BEAM": (
+                ("time", "antenna_name", "local_sky_dir_label"),
+                indexing.LazilyIndexedArray(beam),
+            )
+        }
+    )
+    return xr.DataTree.from_dict(
+        {
+            "ms_0": dataset,
+            "ms_0/antenna_xds": xr.Dataset(coords={"antenna_name": list("ABCD")}),
+            "ms_0/field_xds": xr.Dataset(coords={"field_name": ["south", "north"]}),
+            "ms_0/pointing_xds": pointing_xds,
+        }
+    )
+
+
+def test_sub_datasets_are_read_in_the_task_and_whole():
+    reads = []
+    ps_xdt = make_lazy_observation(reads)
+    mapping = {
+        0: {"data_selection": {"ms_0": {"time": slice(1, 3)}}},
+        1: {"data_selection": {"ms_0": {"frequency": slice(0, 1)}}},
+    }
+    add_lazy_input_data(ps_xdt, mapping, "base", load_sub_datasets=True)
+    assert reads == []
+    in_the_graph = mapping[0]["lazy_input_data"]["ms_0"]
+    assert "field_name" not in in_the_graph.coords
+    assert in_the_graph.field_code.dtype == np.uint8
+
+    some_times, all_times = (
+        load_processing_set_msv2(task["lazy_input_data"], load_sub_datasets=True)[
+            "ms_0"
+        ]
+        for task in mapping.values()
+    )
+    n_reads = len(reads)
+    whole = ps_xdt["ms_0"]
+    for ms_xdt, times, time_of_pointing in (
+        (some_times, slice(1, 3), "time_pointing"),
+        (all_times, slice(None), "time"),
+    ):
+        assert set(ms_xdt.children) == {"antenna_xds", "field_xds", "pointing_xds"}
+        assert set(ms_xdt.dataset.coords) == {*KEPT_COORDINATES, "time", "field_name"}
+        for name in ("time", "field_name"):
+            np.testing.assert_array_equal(ms_xdt[name], whole[name][times])
+        beam = ms_xdt["pointing_xds"].POINTING_BEAM
+        assert beam.dims[0] == time_of_pointing
+        np.testing.assert_array_equal(beam[time_of_pointing], whole.time)
+        np.testing.assert_array_equal(beam, np.arange(24.0).reshape(3, 4, 2))
+    assert len(reads) == n_reads  # all was in memory
+
+
+def test_sub_datasets_that_are_not_there():
+    """The driver refuses an MSv4 without them, the task a mapping without them."""
+    mapping = {0: {"data_selection": {"ms_0": None}}}
+    ps_xdt = make_lazy_observation([])
+    add_lazy_input_data(ps_xdt, mapping, "base")
+    with pytest.raises(ValueError, match="lazy_input_data has no sub-datasets"):
+        load_processing_set_msv2(mapping[0]["lazy_input_data"], load_sub_datasets=True)
+    del ps_xdt["ms_0"]["antenna_xds"]
+    with pytest.raises(KeyError, match=r"ms_0 does not have.*\['antenna_xds'\]"):
+        add_lazy_input_data(ps_xdt, mapping, "base", load_sub_datasets=True)
 
 
 # --------------------------------------------------------------------------- #

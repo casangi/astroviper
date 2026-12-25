@@ -14,10 +14,11 @@ A Measurement Set v2 is imaged without converting it, through XRADIO's
   ``uvw``) restricted to the task's ``data_selection``, with the coordinates
   the imaging reads (``frequency``, ``polarization`` and the baseline antenna
   names, shipped as small integer codes into a per-MSv4 name table, which
-  keeps the graph payload small for arrays with many baselines);
+  keeps the graph payload small for arrays with many baselines) and, on
+  request, the sub-datasets that describe the observation;
 * the node task reads it with :func:`load_processing_set_msv2`,
-  which rebuilds ``baseline_antenna1_name`` and ``baseline_antenna2_name``
-  exactly.
+  which rebuilds ``baseline_antenna1_name``, ``baseline_antenna2_name`` and
+  ``field_name`` exactly.
 
 Every value is read by the engine, so a Measurement Set v2 is imaged as the
 processing set that :func:`xradio.measurement_set.convert_msv2_to_processing_set`
@@ -60,16 +61,19 @@ _KEPT_COORDINATES = (
     "baseline_antenna2_name",
 )
 
-#: Baseline antenna-name coordinates -> the integer-code coordinates that
-#: replace them in the per-task selections.
-_BASELINE_NAME_CODES = {
-    "baseline_antenna1_name": "baseline_antenna1_code",
-    "baseline_antenna2_name": "baseline_antenna2_code",
-}
+#: Coordinates that are kept too for a task that loads the sub-datasets.
+_OBSERVATION_COORDINATES = ("time", "field_name")
 
-#: ``attrs`` key of a per-task selection: the antenna names its baseline codes
-#: index (the sorted unique names of both coordinates).
-_ANTENNA_NAME_TABLE = "baseline_antenna_name_table"
+#: The coordinates of names that the per-task selections carry as integer codes:
+#: ``attrs`` key of the table of the names (sorted, each once) -> {name
+#: coordinate: code coordinate}.
+_NAME_CODES = {
+    "baseline_antenna_name_table": {
+        "baseline_antenna1_name": "baseline_antenna1_code",
+        "baseline_antenna2_name": "baseline_antenna2_code",
+    },
+    "field_name_table": {"field_name": "field_code"},
+}
 
 #: XRADIO's environment variable for the default partition-cache mode.
 _PARTITION_CACHE_ENV = "XRADIO_MSV2_PARTITION_CACHE"
@@ -153,7 +157,9 @@ def open_processing_set_msv2(ms_path, scan_intents=None, msv2_open_options=None)
     The defaults suit an imaging run, and ``msv2_open_options`` overrides
     them:
 
-    * ``with_pointing=False``: the imaging does not read the ``pointing_xds``.
+    * ``with_pointing=False``: the ``pointing_xds`` is left out. A task that
+      needs it (``load_sub_datasets`` of :func:`add_lazy_input_data`) needs
+      ``with_pointing=True``.
     * ``partition_cache="read"``, unless the environment variable
       ``XRADIO_MSV2_PARTITION_CACHE`` is set: the partitions stored in the MS
       by an earlier open are used, but the run never writes into its input
@@ -259,7 +265,12 @@ def check_data_group_msv2(ps_xdt, processing_set_data_group_name):
 
 
 @shares_param_docs
-def add_lazy_input_data(ps_xdt, node_task_data_mapping, processing_set_data_group_name):
+def add_lazy_input_data(
+    ps_xdt,
+    node_task_data_mapping,
+    processing_set_data_group_name,
+    load_sub_datasets=False,
+):
     """Add every node task's lazily indexed data to the graph mapping, in place.
 
     Each task of ``node_task_data_mapping`` gets the key ``"lazy_input_data"``:
@@ -276,6 +287,15 @@ def add_lazy_input_data(ps_xdt, node_task_data_mapping, processing_set_data_grou
       smallest unsigned integer type) into the MSv4's antenna-name table;
     * ``attrs``: ``{"data_groups": {processing_set_data_group_name: group},
       "baseline_antenna_name_table": names}``.
+
+    With ``load_sub_datasets`` it also has the coordinates ``time`` and
+    ``field_name`` (as ``field_code`` into ``attrs["field_name_table"]``), and
+    the key gets one more entry ``"<ms_name>/<name>": xarray.Dataset`` for each
+    sub-dataset, which no selection of the task cuts. The task reads the
+    directions of the pointing table. The rest of the sub-datasets is in memory
+    and goes through the graph with every task, above all the times of the
+    pointing table, 8 bytes each: 19 MB for an MSv4 of VLASS with 1.8 million of
+    these times and 12 000 fields.
 
     The codes keep the graph payload small: GraphVIPER copies and pickles
     every task's parameters, and the names, repeated per baseline, would
@@ -297,6 +317,11 @@ def add_lazy_input_data(ps_xdt, node_task_data_mapping, processing_set_data_grou
         does.
     processing_set_data_group_name : str
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
+    load_sub_datasets : bool, optional
+        If true, a task can load the sub-datasets
+        (:func:`load_processing_set_msv2`): ``antenna_xds``, the field and source
+        dataset of the data group and, if the processing set was opened with
+        ``with_pointing=True`` and has one, ``pointing_xds``. Default ``False``.
 
     Raises
     ------
@@ -304,8 +329,15 @@ def add_lazy_input_data(ps_xdt, node_task_data_mapping, processing_set_data_grou
         If a selected MSv4 has no such data group, or the group lacks a role
         the imaging reads (a single-dish MSv4 has no ``uvw``), or a variable
         of the group is missing from the MSv4.
+    KeyError
+        If ``load_sub_datasets`` is true and a selected MSv4 does not have its
+        antenna or its field and source dataset.
     """
+    kept_coordinates = _KEPT_COORDINATES
+    if load_sub_datasets:
+        kept_coordinates += _OBSERVATION_COORDINATES
     data_group_datasets = {}
+    sub_datasets = {}
     for task in node_task_data_mapping.values():
         # Set on every task, as {} for a task that selects no MSv4: GraphVIPER's
         # map reuses one parameter dict across the tasks (it updates it with
@@ -315,11 +347,22 @@ def add_lazy_input_data(ps_xdt, node_task_data_mapping, processing_set_data_grou
         for ms_name, selection in task["data_selection"].items():
             if ms_name not in data_group_datasets:
                 data_group_datasets[ms_name] = _data_group_dataset(
-                    ps_xdt[ms_name], ms_name, processing_set_data_group_name
+                    ps_xdt[ms_name],
+                    ms_name,
+                    processing_set_data_group_name,
+                    kept_coordinates,
+                )
+                sub_datasets[ms_name] = (
+                    _observation_sub_datasets(
+                        ps_xdt[ms_name], ms_name, processing_set_data_group_name
+                    )
+                    if load_sub_datasets
+                    else {}
                 )
             lazy_input_data[ms_name] = data_group_datasets[ms_name].isel(
                 selection or {}
             )
+            lazy_input_data.update(sub_datasets[ms_name])
         task["lazy_input_data"] = lazy_input_data
 
 
@@ -377,7 +420,7 @@ def _checked_data_group(ms_xdt, ms_name, data_group_name):
     return data_group, names, dataset
 
 
-def _data_group_dataset(ms_xdt, ms_name, data_group_name):
+def _data_group_dataset(ms_xdt, ms_name, data_group_name, kept_coordinates):
     """The data group's variables of one MSv4, with the kept coordinates only.
 
     Parameters
@@ -388,13 +431,14 @@ def _data_group_dataset(ms_xdt, ms_name, data_group_name):
         Its name (for the error messages).
     data_group_name : str
         Data group to image.
+    kept_coordinates : tuple of str
+        Coordinates to keep.
 
     Returns
     -------
     xarray.Dataset
         Lazy dataset: the group's four variables, the kept coordinates (the
-        baseline antenna names as codes, see
-        :func:`_encode_baseline_antenna_names`) and
+        names as codes, see :func:`_encode_names`) and
         ``attrs["data_groups"] = {data_group_name: group}``.
 
     Raises
@@ -406,29 +450,65 @@ def _data_group_dataset(ms_xdt, ms_name, data_group_name):
     data_group, names, dataset = _checked_data_group(ms_xdt, ms_name, data_group_name)
     dataset = dataset[names]
     dataset = dataset.drop_vars(
-        [name for name in dataset.coords if name not in _KEPT_COORDINATES]
+        [name for name in dataset.coords if name not in kept_coordinates]
     )
     # The attrs of this new, minimal per-task dataset are built here, as the
     # Zarr chunk loader builds its datasets' (not with data_group_tools, which
     # resolve and register groups on an existing dataset). The input MSv4's
     # attrs are not touched: data_group is a copy.
     dataset.attrs = {"data_groups": {data_group_name: data_group}}
-    return _encode_baseline_antenna_names(dataset)
+    for table_name in _NAME_CODES:
+        dataset = _encode_names(dataset, table_name)
+    return dataset
 
 
-def _encode_baseline_antenna_names(dataset):
-    """Replace the baseline antenna-name coordinates by integer codes.
+def _observation_sub_datasets(ms_xdt, ms_name, data_group_name):
+    """The sub-datasets that describe the observation of one MSv4, not read.
+
+    Parameters
+    ----------
+    ms_xdt : xarray.DataTree
+        One MSv4 of the lazily opened processing set.
+    ms_name : str
+        Its name.
+    data_group_name : str
+        Data group that names the field and source dataset.
+
+    Returns
+    -------
+    dict
+        ``{"<ms_name>/<name>": xarray.Dataset}`` for the names of
+        :func:`~astroviper.utils.io.measurement_set_v4.observation_sub_dataset_names`,
+        which raises a ``KeyError`` if one is missing.
+    """
+    from astroviper.utils.io.measurement_set_v4 import observation_sub_dataset_names
+
+    sub_datasets = {}
+    for name in observation_sub_dataset_names(
+        ms_name, ms_xdt.attrs["data_groups"][data_group_name], ms_xdt.children
+    ):
+        sub_xds = ms_xdt[name].to_dataset(inherit=False)
+        if "time" in sub_xds.dims:  # the axis of the main dataset
+            sub_xds = sub_xds.assign_coords(time=ms_xdt["time"].variable)
+        sub_datasets[f"{ms_name}/{name}"] = sub_xds
+    return sub_datasets
+
+
+def _encode_names(dataset, table_name):
+    """Replace coordinates of names by integer codes.
 
     Each name coordinate becomes a code coordinate of the smallest unsigned
-    integer type into one table of the sorted unique names of both, stored in
-    ``attrs["baseline_antenna_name_table"]``. A code coordinate keeps the
-    name coordinate's dtype and attributes in its own attributes, so that
-    :func:`_decode_baseline_antenna_names` rebuilds it exactly.
+    integer type into one table of the sorted unique names of all, stored in
+    ``attrs[table_name]``. A code coordinate keeps the name coordinate's dtype
+    and attributes in its own attributes, so that :func:`_decode_names`
+    rebuilds it exactly.
 
     Parameters
     ----------
     dataset : xarray.Dataset
-        A dataset with zero, one or both of the name coordinates.
+        A dataset with zero, one or more of the name coordinates.
+    table_name : str
+        Key of ``_NAME_CODES``, which tells the coordinates.
 
     Returns
     -------
@@ -438,7 +518,8 @@ def _encode_baseline_antenna_names(dataset):
     import numpy as np
     import xarray as xr
 
-    names = [name for name in _BASELINE_NAME_CODES if name in dataset.coords]
+    code_names = _NAME_CODES[table_name]
+    names = [name for name in code_names if name in dataset.coords]
     if not names:
         return dataset
     values = [dataset[name].values for name in names]
@@ -450,7 +531,7 @@ def _encode_baseline_antenna_names(dataset):
     start = 0
     for name, value in zip(names, values, strict=True):
         coordinate = dataset[name]
-        code_coordinates[_BASELINE_NAME_CODES[name]] = xr.Variable(
+        code_coordinates[code_names[name]] = xr.Variable(
             coordinate.dims,
             codes[start : start + value.size].reshape(value.shape),
             attrs={
@@ -460,20 +541,22 @@ def _encode_baseline_antenna_names(dataset):
         )
         start += value.size
     dataset = dataset.drop_vars(names).assign_coords(code_coordinates)
-    dataset.attrs[_ANTENNA_NAME_TABLE] = table
+    dataset.attrs[table_name] = table
     return dataset
 
 
-def _decode_baseline_antenna_names(dataset):
-    """Rebuild the baseline antenna-name coordinates from their codes.
+def _decode_names(dataset, table_name):
+    """Rebuild the coordinates of names from their codes.
 
-    The inverse of :func:`_encode_baseline_antenna_names`: the names, their
-    dtype and attributes are those of the coordinates that were encoded.
+    The inverse of :func:`_encode_names`: the names, their dtype and attributes
+    are those of the coordinates that were encoded.
 
     Parameters
     ----------
     dataset : xarray.Dataset
         A computed per-task dataset.
+    table_name : str
+        As for :func:`_encode_names`.
 
     Returns
     -------
@@ -484,11 +567,11 @@ def _decode_baseline_antenna_names(dataset):
     import numpy as np
     import xarray as xr
 
-    if _ANTENNA_NAME_TABLE not in dataset.attrs:
+    if table_name not in dataset.attrs:
         return dataset
-    table = np.asarray(dataset.attrs[_ANTENNA_NAME_TABLE])
+    table = np.asarray(dataset.attrs[table_name])
     name_coordinates = {}
-    for name, code_name in _BASELINE_NAME_CODES.items():
+    for name, code_name in _NAME_CODES[table_name].items():
         if code_name not in dataset.coords:
             continue
         code = dataset[code_name]
@@ -498,15 +581,16 @@ def _decode_baseline_antenna_names(dataset):
             attrs=dict(code.attrs["name_attrs"]),
         )
     dataset = dataset.drop_vars(
-        list(_BASELINE_NAME_CODES.values()), errors="ignore"
+        list(_NAME_CODES[table_name].values()), errors="ignore"
     ).assign_coords(name_coordinates)
     dataset.attrs = {
-        key: value for key, value in dataset.attrs.items() if key != _ANTENNA_NAME_TABLE
+        key: value for key, value in dataset.attrs.items() if key != table_name
     }
     return dataset
 
 
-def load_processing_set_msv2(lazy_input_data):
+@shares_param_docs
+def load_processing_set_msv2(lazy_input_data, load_sub_datasets=False):
     """Read a node task's lazily indexed data into a processing set.
 
     Each dataset is computed into a new one (the lazy datasets in the task's
@@ -521,6 +605,14 @@ def load_processing_set_msv2(lazy_input_data):
     lazy_input_data : dict
         ``{ms_name: xarray.Dataset}`` of one task, from
         :func:`add_lazy_input_data`.
+    load_sub_datasets : bool, optional
+        If true, each MSv4 also gets the sub-datasets that describe its
+        observation: ``antenna_xds``, the field and source dataset of the data
+        group and, if the data have one, ``pointing_xds``; and the coordinate
+        ``field_name`` on ``time``. The task's selection does not cut the
+        sub-datasets: one on the axis ``time`` gets an axis of its own
+        (``time_pointing``, ``time_field_and_source``) if the task selects
+        times. Default ``False``.
 
     Returns
     -------
@@ -534,6 +626,9 @@ def load_processing_set_msv2(lazy_input_data):
 
     Raises
     ------
+    ValueError
+        If ``load_sub_datasets`` is true and ``lazy_input_data`` was made
+        without the sub-datasets.
     xradio.measurement_set.MSv2ChangedError
         If the Measurement Set changed after it was opened (see
         :func:`is_fatal_load_error`).
@@ -541,15 +636,32 @@ def load_processing_set_msv2(lazy_input_data):
     import numpy as np
     import xarray as xr
 
-    nodes = {}
-    for ms_name, lazy_dataset in lazy_input_data.items():
-        dataset = _decode_baseline_antenna_names(lazy_dataset.compute())
+    from astroviper.utils.io.measurement_set_v4 import add_sub_dataset
+
+    nodes, sub_datasets = {}, {}
+    for path, lazy_dataset in lazy_input_data.items():
+        if "/" in path:  # <ms_name>/<name of the sub-dataset>
+            sub_datasets[path] = lazy_dataset
+            continue
+        dataset = lazy_dataset.compute()
+        for table_name in _NAME_CODES:
+            dataset = _decode_names(dataset, table_name)
         for name, variable in dataset.data_vars.items():
             values = variable.values
             if not (values.flags.c_contiguous and values.flags.writeable):
                 dataset[name] = variable.copy(data=np.array(values, order="C"))
-        nodes[ms_name] = dataset
-    return xr.DataTree.from_dict(nodes)
+        nodes[path] = dataset
+    ps_xdt = xr.DataTree.from_dict(nodes)
+    if load_sub_datasets:
+        if nodes and not sub_datasets:
+            raise ValueError(
+                "lazy_input_data has no sub-datasets: add_lazy_input_data adds them "
+                "with load_sub_datasets=True."
+            )
+        for path, lazy_dataset in sub_datasets.items():
+            ms_name, name = path.split("/")
+            add_sub_dataset(ps_xdt[ms_name], name, lazy_dataset.compute())
+    return ps_xdt
 
 
 def is_fatal_load_error(error):
