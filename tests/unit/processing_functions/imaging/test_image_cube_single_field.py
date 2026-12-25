@@ -383,6 +383,36 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
     assert cycles(not_cleaned, log_warnings=False)[2] == []
 
 
+@pytest.mark.parametrize("noise_threshold", [5.0, 8.0])
+def test_the_automatic_mask_of_a_faint_polarization_plane(noise_threshold):
+    """In the first residual the beams bring five times the flux of the source in Stokes V
+    from I to other places of V. With the lower threshold the first mask of V holds them,
+    with the higher one it is empty. The last mask holds only the source."""
+    pixel = (36, 20)
+    sources = [
+        ((21, 38), (1.0, 0.0, 0.0, 0.0)),
+        ((9, 26), (0.8, 0.0, 0.0, 0.0)),
+        (pixel, (0.05, 0.0, 0.0, 0.004)),
+    ]
+    img_xds, _, record = field.image(
+        [field.observe(sources=sources)],
+        auto_mask_params={
+            "sidelobe_threshold": 0.2,
+            "noise_threshold": noise_threshold,
+            "low_noise_threshold": noise_threshold,
+            "negative_threshold": noise_threshold,
+            "min_beam_fraction": 0.0,
+        },
+    )
+    in_v = record[(0, 3, 0)]
+    assert (in_v["masksum"][0] > 0) == (noise_threshold == 5.0)
+    assert in_v["peakres_nomask"][0] > 5 * 0.004
+    error = _largest(field.errors(img_xds, sources))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+    masked = np.argwhere(img_xds.MASK.values[0, 0, 3])
+    assert len(masked) and np.abs(masked - pixel).max() < 8
+
+
 def _beams_that_end(ends, basis="circular"):
     """The beam models of the two kinds of antenna, which end at two radii (arcmin), and
     what the imager gets for them."""

@@ -395,6 +395,16 @@ class TestUpdates:
         assert previous.any()
         assert mask[previous].all()
 
+    @pytest.mark.parametrize("without_model", [False, True])
+    def test_a_plane_without_a_model_gets_a_new_mask(self, without_model):
+        """The emission of the preceding residual was that of a brighter plane."""
+        previous = gaussian((40, 40), 1.0) > 0.5
+        xds = image(noise_plane() + gaussian((70, 70), 50.0), mask=previous)
+        make_auto_mask(xds, {}, planes_without_model=np.full((1, 1, 1), without_model))
+        mask = plane_mask(xds)
+        assert mask[70, 70]
+        assert (mask[previous] == (not without_model)).all()
+
     def test_grows_through_faint_emission_it_touches(self):
         previous, mask = self.run({})
         assert not previous[57, 40]
@@ -461,6 +471,16 @@ class TestStops:
         xds = image(noise_plane())
         stopped = make_auto_mask(xds, {"noise_threshold": 50.0})
         assert stopped[0, 0, 0]
+
+    def test_an_empty_mask_of_a_plane_without_a_model_goes_on(self):
+        xds = image(noise_plane())
+        stopped = make_auto_mask(
+            xds,
+            {"noise_threshold": 50.0},
+            planes_without_model=np.full((1, 1, 1), True),
+        )
+        assert not plane_mask(xds).any()
+        assert not stopped[0, 0, 0]
 
     def test_an_empty_mask_goes_on_when_the_sidelobes_set_the_threshold(self):
         xds = image(noise_plane(), sidelobe=1.0)

@@ -339,13 +339,14 @@ class ImagerCube(Imager):
         image_data_group_out_modified=None,
         fft_backend="scipy",
         *,
+        planes_without_model=None,
         input_checked: bool = False,
     ):
         """Update the automatic clean mask from the residual.
 
         Parameters
         ----------
-        img_xds, auto_mask_params, primary_beam_limit, planes_stopped, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, fft_backend, input_checked
+        img_xds, auto_mask_params, primary_beam_limit, planes_stopped, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, fft_backend, planes_without_model, input_checked
             As for
             :func:`~astroviper.processing_functions.image_analysis.make_auto_mask.make_auto_mask`.
 

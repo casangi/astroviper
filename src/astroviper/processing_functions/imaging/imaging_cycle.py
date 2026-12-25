@@ -550,7 +550,11 @@ def imaging_cycle(
         residual after every residual update, before the stop test. It is
         refused together with ``clean_mask``. A mask never loses pixels and
         holds none outside ``primary_beam_limit``; a plane with an empty mask
-        stops with stop code 7. A plane whose last two model updates did no
+        stops with stop code 7. With a ``polarization_threshold_fraction`` above
+        0 a polarization plane without a sky model gets a new mask after every
+        residual update, also when it had none: the beams bring emission of the
+        brighter planes into its residual, which goes when they are cleaned.
+        A plane whose last two model updates did no
         iteration gets stop code 4 when its mask grows onto pixels above the
         threshold, and is cleaned again only if another plane keeps the imaging
         cycles going. Continuum imaging makes the mask from Taylor term zero
@@ -916,6 +920,9 @@ def imaging_cycle(
             if threshold_per_cycle is not None:
                 threshold = np.asarray(cycle_control_params["threshold"], dtype=float)
                 threshold_reached = (threshold > 0) & (threshold_per_cycle <= threshold)
+            planes_without_model = None
+            if cycle_control_state["polarization_threshold_fraction"] > 0:
+                planes_without_model = _planes_without_model(img_xds, model_exists)
             auto_mask_planes_stopped = IMAGERS[imager].auto_mask(
                 img_xds,
                 auto_mask_params,
@@ -924,6 +931,7 @@ def imaging_cycle(
                 threshold_reached=threshold_reached,
                 processing_function_threads=processing_function_threads,
                 fft_backend=fft_backend,
+                planes_without_model=planes_without_model,
                 input_checked=True,
             )
             timing["T_auto_mask"] += time.time() - start
@@ -1106,3 +1114,13 @@ def imaging_cycle(
     timing_df = pd.DataFrame({key: [value] for key, value in timing.items()})
 
     return timing_df, combined_imaging_dict
+
+
+def _planes_without_model(img_xds, model_exists):
+    """The planes ``(time, frequency, polarization)`` whose sky model is still zero."""
+    import numpy as np
+
+    data_groups = img_xds.attrs["data_groups"]
+    if not model_exists:
+        return np.ones(img_xds[data_groups["residual"]["sky"]].shape[:3], dtype=bool)
+    return ~img_xds[data_groups["model"]["sky"]].values.any(axis=(-2, -1))

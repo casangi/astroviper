@@ -326,6 +326,7 @@ def make_auto_mask(
     image_data_group_out_modified=None,
     fft_backend="scipy",
     *,
+    planes_without_model=None,
     input_checked: bool = False,
 ):
     """Update the automatic CLEAN mask from the residual of every plane.
@@ -338,7 +339,7 @@ def make_auto_mask(
     of the preceding residual update also grows through the pixels above the
     larger of the sidelobe level and ``low_noise_threshold`` times the noise,
     and with ``negative_threshold`` above 0 the mask takes the negative features
-    too. A mask never loses pixels.
+    too. A mask never loses pixels, except in ``planes_without_model``.
 
     Parameters
     ----------
@@ -387,6 +388,12 @@ def make_auto_mask(
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    planes_without_model : numpy.ndarray, optional
+        ``(time, frequency, polarization)`` bool, planes that wait with an empty model
+        until a brighter polarization plane is cleaned further. The response of the
+        beams to that plane is still in their residual, and the next residual updates
+        take it away. So such a plane gets a new mask each time, without that of the
+        preceding residual update, and goes on when its mask is empty.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -455,6 +462,8 @@ def make_auto_mask(
         planes_stopped = np.array(planes_stopped, dtype=bool)
     if threshold_reached is None:
         threshold_reached = np.zeros(planes_shape, dtype=bool)
+    if planes_without_model is None:
+        planes_without_model = np.zeros(planes_shape, dtype=bool)
 
     with fft.set_workers(processing_function_threads, fft_backend=fft_backend):
         for index in np.ndindex(planes_shape):
@@ -464,7 +473,9 @@ def make_auto_mask(
             if primary_beam is not None:
                 support &= primary_beam[index] >= primary_beam_floor
                 support &= primary_beam[index] != 0
-            mask[index], planes_stopped[index] = _update_plane_mask(
+            if planes_without_model[index]:
+                mask[index] = False
+            mask[index], stop = _update_plane_mask(
                 residual[index],
                 support,
                 mask[index],
@@ -475,6 +486,7 @@ def make_auto_mask(
                 params,
                 fft_backend,
             )
+            planes_stopped[index] = stop and not planes_without_model[index]
 
     img_xds[image_data_group_out["mask"]] = (
         sky.dims,

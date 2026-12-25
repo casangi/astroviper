@@ -3807,9 +3807,10 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
             (0.1, 0, 0.09, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
             # nothing was subtracted from I either
             (0.1, 0, 0.09, 0, [IMAGING_NO_PROGRESS, IMAGING_NO_PROGRESS]),
-            # above threshold_per_cycle, and without emission: Q does not wait
+            # above threshold_per_cycle: Q does not wait
             (0.1, 0, 0.11, 5, [IMAGING_CONTINUE, IMAGING_NO_PROGRESS]),
-            (0.1, 0, 0.0, 5, [IMAGING_CONTINUE, IMAGING_NO_PROGRESS]),
+            # an empty mask: Q waits until I uncovers its emission
+            (0.1, 0, 0.0, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
             # at its threshold of 0.1 Jy, within the tolerance of 0.02 and above it
             (0.1, 0.1, 0.099, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),
             (0.1, 0.1, 0.101, 5, [IMAGING_CONTINUE, IMAGING_CONTINUE]),

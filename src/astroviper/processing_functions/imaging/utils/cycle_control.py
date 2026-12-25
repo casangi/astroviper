@@ -1224,7 +1224,10 @@ def _waiting_planes(cycle_control_state, imaging_dict):
         if (
             (key.time, key.chan) in cleaned_groups
             and key not in cleaned
-            and 0 < abs(_latest(fields, "start_peakres", 0.0)) <= rest_level
+            and (
+                _latest(fields, "masksum", 0) == 0
+                or 0 < abs(_latest(fields, "start_peakres", 0.0)) <= rest_level
+            )
         ):
             waiting.add(key)
     return waiting
@@ -1955,11 +1958,12 @@ def record_model_update(
 
     With a fraction above 0 a plane can also wait for a brighter one. It waits
     when nothing was subtracted from it, a component was subtracted from
-    another polarization plane of its time and channel, and its peak at the
-    start of the model update was above 0 and at most the larger of
-    ``threshold_per_cycle`` and ``threshold * (1 + threshold_tolerance)``.
-    Cleaning the other plane can lower the level they share, or lift the
-    waiting plane above its ``threshold``, so that a later model update cleans
+    another polarization plane of its time and channel, and its clean mask was
+    empty or its peak at the start of the model update was above 0 and at most
+    the larger of ``threshold_per_cycle`` and
+    ``threshold * (1 + threshold_tolerance)``. Cleaning the other plane can lower
+    the level they share, lift the waiting plane above its ``threshold``, or
+    uncover emission for its automatic mask, so that a later model update cleans
     it. Its run of model updates without progress therefore starts again at 0.
     Its own residual changes only by rounding, and a fall of its entropy by
     rounding must not stop it before it is cleaned, so its highest entropy

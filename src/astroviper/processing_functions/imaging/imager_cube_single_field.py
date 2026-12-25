@@ -348,6 +348,7 @@ class ImagerCubeSingleField(ImagerCube):
         image_data_group_out_modified=None,
         fft_backend="scipy",
         *,
+        planes_without_model=None,
         input_checked: bool = False,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.auto_mask` by :func:`~astroviper.processing_functions.image_analysis.make_auto_mask.make_auto_mask`."""
@@ -366,6 +367,7 @@ class ImagerCubeSingleField(ImagerCube):
             image_data_group_out_name=image_data_group_out_name,
             image_data_group_out_modified=image_data_group_out_modified,
             fft_backend=fft_backend,
+            planes_without_model=planes_without_model,
             input_checked=input_checked,
         )
 

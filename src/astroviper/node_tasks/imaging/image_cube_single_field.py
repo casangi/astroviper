@@ -1351,7 +1351,11 @@ def image_cube_single_field(
         residual after every residual update, before the stop test. It is
         refused together with ``clean_mask``. A mask never loses pixels and
         holds none outside ``primary_beam_limit``; a plane with an empty mask
-        stops with stop code 7. A plane whose last two model updates did no
+        stops with stop code 7. With a ``polarization_threshold_fraction`` above
+        0 a polarization plane without a sky model gets a new mask after every
+        residual update, also when it had none: the beams bring emission of the
+        brighter planes into its residual, which goes when they are cleaned.
+        A plane whose last two model updates did no
         iteration gets stop code 4 when its mask grows onto pixels above the
         threshold, and is cleaned again only if another plane keeps the imaging
         cycles going. Continuum imaging makes the mask from Taylor term zero
