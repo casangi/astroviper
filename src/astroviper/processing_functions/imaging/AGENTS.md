@@ -8,9 +8,9 @@ cube image through the code.
 | Place | Contents |
 | --- | --- |
 | `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
-| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry and PSF of a mosaic |
+| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry and PSFs of a mosaic |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
-| `model_update/` | Clean mask, deconvolution, continuum model |
+| `model_update/` | Clean mask, deconvolution, regions of a mosaic, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
 | `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`) |
@@ -186,9 +186,10 @@ FFTs and the factor of the layer.
 - `drop_times_outside_image` knows the beam of the lowest channel only. In a higher
   channel a pointing that is left may not reach the image. The gridder and the weight
   matrix must agree that its data count nothing there (`test_image_cube_mosaic.py`).
-- `ImagerCubeMosaic` runs the stages of one field and has two methods of its own. Its
+- `ImagerCubeMosaic` runs the stages of one field and has three methods of its own. Its
   setup first makes the data group `tangent_plane`, from the group of the user, and its
   residual updates grid this group. So the data group of the user keeps its variables.
+  Its setup also makes the PSFs of the regions, and its model updates clean with them.
 - The prediction needs the baselines about the phase centre of each time. The group
   `tangent_plane` has them under the role `uvw_phase_center`.
 - The prediction holds the direction of each pixel from each phase centre.
@@ -197,11 +198,38 @@ FFTs and the factor of the layer.
 - The PSF of a mosaic is that of the weights times the overlap of two round beams
   (`mosaic_beam.py::apply_beam_overlap`): the side lobes of a source end where no
   pointing sees both places. The setup does this before it fits the restoring beam. It
-  is the PSF of the middle of an even mosaic.
-- Each source of a mosaic has its own PSF. No PSF is exact, and the residual updates
-  must correct the difference. In the small mosaic of the tests it is up to 0.14 of the
-  peak, more than the largest side lobe (0.11): there the cycles diverge if a model
-  update cleans down to the side lobes.
+  is the PSF of the middle of an even mosaic. With one phase centre the PSF is that of
+  the weights, as in the imager of one field.
+- Each source of a mosaic has its own PSF. In the small mosaic of the tests they differ
+  by up to 0.14 of the peak, more than the largest side lobe of the PSF of the image
+  (0.11). With this PSF for all sources the cycles diverge there if a model update cleans
+  down to the side lobes. So the image has regions, squares of half the width of the beam
+  (`psf_region_size`).
+- The PSF of a region is the image of a source in it
+  (`make_region_point_spread_functions.py`): predicted like the sky model, and gridded by
+  `make_residual_image`, as in a residual update. So it has all that the residual image
+  has. The source is at the mean place of the pixels that a beam reaches.
+- `model_update_by_regions.py` cleans the regions one after the other, each in a window
+  that is half a region larger on each side. Three rules keep the errors small, and the
+  tests at the corner of four regions need them. The deconvolver cleans the whole window,
+  but only the components inside the region stay. All regions of a plane have one level,
+  from the largest side lobe of all their PSFs (`MAX_SIDELOBE_ALL_REGIONS`). And the
+  response of what stays is subtracted from the whole image. Only cycle control reads
+  this side lobe: the automatic mask, which takes that of the PSF of the image, would
+  leave out sources.
+- Asp takes a PSF with as many pixels as its image. So its window has a border outside
+  the mask and is twice as long on each axis, 16 regions in all, with about 215 bytes of
+  memory for each pixel. Without the border the side lobes of a component at one end of the
+  window stay at the other end. Asp cleans them as sources, and the model update can
+  diverge.
+- A window that diverges is cleaned again up to its smallest residual. If its components
+  were all dropped, the next model update would do the same. If they were all kept, the
+  whole image could diverge. The record has the number of these windows
+  (`n_diverged_windows`). `max_cycles_divergence` counts such a model update only if the
+  residual of the plane did not get smaller.
+- The PSF of a region is moved to each source of the region, so it is made for places
+  beside the image, too. The weight sums get a `margin` for them. The image itself keeps
+  the normalization without the margin: `PRIMARY_BEAM` does not depend on the regions.
 - `make_wide_field_products` makes what `grid` reads beside the data, from
   `beam_models`: `tangent_plane_geometry_xds` in each Measurement Set, and
   `gcf_xds` in the products. That is the dataset of the gridder's own

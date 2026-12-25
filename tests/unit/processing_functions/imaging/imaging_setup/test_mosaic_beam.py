@@ -1,4 +1,5 @@
-"""The radius of the beam of the gridder, and the PSF of a mosaic that its setup makes."""
+"""The radius and the width of the beam of the gridder, and the PSF of a mosaic that its
+setup makes."""
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from astroviper.processing_functions.imaging.gridders.gridder_registry import GR
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.imaging_setup import wide_field_products
 from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+    default_psf_region_size,
     round_beam_radius,
 )
 from tests.unit.processing_functions.imaging import mosaic_test_data as data
@@ -27,17 +29,21 @@ BEAM_WIDTH = np.array([0.008, 0.005])  # rad, sigma of the power beam at each fr
 AIRY = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": None}
 
 
-def test_the_beam_ends_at_its_first_minimum():
-    """That of an Airy disk is at 1.2197 wavelengths / diameter."""
+def test_the_radius_and_the_width_of_the_beam():
+    """The first minimum of an Airy disk is at r = 1.2197 wavelengths / diameter. Times the
+    factor ``1 - (r / 1.2197)**4`` of the beam it falls to half of its peak at 0.5041."""
     ms_xdt = data.make_mosaic(
         "linear", TANGENT_POINT, PHASE_CENTER_LM, beam_model_map=(0, 0, 0, 1)
     ).ms_xdt
     # Without the baselines of the last antenna, which is a smaller dish.
     ms_xdt.dataset = ms_xdt.dataset.isel(baseline_id=[0, 1, 3])
     beam_models = [AIRY, {**AIRY, "dish_diameter": 12.0}]
-    radius = round_beam_radius({"ms_0": ms_xdt}, beam_models, None, 2e9)
-    expected = 1.21967 * speed_of_light / 2e9 / 25.0
-    assert radius == pytest.approx(expected, rel=5e-3)
+    arguments = {"ms_0": ms_xdt}, beam_models, None, 2e9
+    resolution = speed_of_light / 2e9 / 25.0
+    radius = round_beam_radius(*arguments)
+    assert radius == pytest.approx(1.21967 * resolution, rel=5e-3)
+    half_of_the_width = default_psf_region_size(*arguments)
+    assert half_of_the_width == pytest.approx(0.50406 * resolution, rel=1e-3)
 
 
 def gaussian_beam(packed_beam_models, beam_model_map, frequency, elevation, threads):

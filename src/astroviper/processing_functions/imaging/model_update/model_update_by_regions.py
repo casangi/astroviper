@@ -1,0 +1,352 @@
+"""Clean the planes of a mosaic region by region, each region with its own PSF."""
+
+import numpy as np
+import toolviper.utils.logger as logger
+
+from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.image_statistics import (
+    plane_abs_max,
+)
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
+)
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    MODEL_UPDATE_ALGORITHM,
+    MODEL_UPDATE_CONTINUE,
+    MODEL_UPDATE_DIVERGENCE,
+    MODEL_UPDATE_MAX_ITER_PER_CYCLE,
+)
+from astroviper.processing_functions.imaging.utils.imaging_dict import (
+    COMPONENT_COUNT_FIELDS,
+)
+
+# A square can have this many iterations, however many squares there are.
+_SMALLEST_N_ITER = 100
+# For more components FFTs are faster than to subtract the PSF at each of them.
+_LARGEST_N_DIRECT = 4
+
+
+def model_update_by_regions(
+    deconvolver,
+    region_psf_xds,
+    residual_cube,
+    model_cube,
+    mask_cube,
+    max_iter_per_cycle_updated,
+    threshold_per_cycle,
+    deconvolve_params,
+    processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Run one model update of a mosaic, in place, with the PSFs of its regions.
+
+    The planes follow each other. In a plane the square with the largest residual inside
+    the mask is cleaned first, then the one with the largest residual that is left, until
+    no square that was not cleaned yet has a residual above ``threshold_per_cycle`` or the
+    iterations of the plane are spent.
+
+    The deconvolver works on a window: the square and half of its size on each side. It
+    cleans the whole window, because a source beside the square has side lobes in it. Only
+    the components inside the square are kept. So a source at the border goes into its own
+    pixels, and the model has it once. The response to the components that are kept is
+    subtracted as far as the PSF of the region goes.
+
+    A deconvolver that takes a PSF of the size of its image (``subtracts_double_size_psf``
+    is false) gets a window with a border outside the mask, twice as wide as the window on
+    each axis. Without it, a component away from the centre would keep its side lobes at the
+    far side of the window, where they would be cleaned as sources.
+
+    A window in which the deconvolver diverges is cleaned once more, up to the iteration
+    that left the smallest RMS of the residual inside the mask. Only this second run counts.
+
+    Parameters
+    ----------
+    deconvolver : str
+        Name of a deconvolver of pixels.
+    region_psf_xds : xarray.Dataset
+        From
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_region_point_spread_functions`,
+        for the times and channels of the cube.
+    residual_cube : numpy.ndarray, [time, frequency, polarization, l, m]
+        Changed in place: the response to the components is subtracted.
+    model_cube : numpy.ndarray, with the shape of ``residual_cube``
+        Changed in place: the components are added.
+    mask_cube : numpy.ndarray or None, with the shape of ``residual_cube``
+        Clean mask; ``None`` for none.
+    max_iter_per_cycle_updated : numpy.ndarray, [time, frequency, polarization]
+        Iterations of each plane, for all of its squares together. Those for components that
+        are not kept count, too. A square gets at most an equal part of those that are left
+        for the squares above the threshold, but at least 100.
+    threshold_per_cycle : numpy.ndarray, [time, frequency, polarization]
+        Level down to which all squares of a plane are cleaned. If each had its own, a
+        source in a square with a low level would be cleaned against the side lobes of
+        those that another square leaves.
+    deconvolve_params : dict
+        The other controls of the deconvolver.
+    processing_function_threads : int, optional
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    dict
+        ``iterations_performed``, ``stop_code``, ``diverged``, ``n_diverged_windows`` and
+        the counts of components of the deconvolver, each ``[time, frequency,
+        polarization]``, over all squares of a plane. The stop code is that for divergence
+        if one window diverged; else that for the iterations if they are spent; else that of
+        the squares, if they have the same, or that for a test of the deconvolver itself. It
+        is 0 without iterations, and for a residual that is not a number: this ends the
+        update of the plane.
+
+    Notes
+    -----
+    A mosaic with one square is cleaned in one piece: this gives the same bits as the
+    deconvolver itself with the PSF of the region.
+    """
+
+    has_double_size_psf = DECONVOLVERS[deconvolver].subtracts_double_size_psf
+
+    def clean(residual, psf, model, mask, max_iter, threshold, with_history=False):
+        """The counts and the stop code, and the RMS inside the mask after each iteration."""
+        shape = (2 if has_double_size_psf else 1) * np.array(residual.shape)
+        results = DECONVOLVERS[deconvolver].deconvolve(
+            residual_cube=residual[None, None, None],
+            psf_cube=cut_psf(psf, shape).astype(residual.dtype)[None, None, None],
+            model_cube=model[None, None, None],
+            deconvolve_params={
+                **deconvolve_params,
+                "max_iter_per_cycle_updated": max_iter,
+                "threshold_per_cycle": threshold,
+                "record_iteration_history": with_history,
+            },
+            processing_function_threads=processing_function_threads,
+            mask_cube=None if mask is None else mask[None, None, None],
+            kernels=kernels,
+            input_checked=True,
+        )
+        counts = {
+            name: np.asarray(results[name])[0, 0, 0]
+            for name in ("iterations_performed", "stop_code", *COMPONENT_COUNT_FIELDS)
+            if name in results
+        }
+        rms = results["iteration_residual_rms"][0][0][0] if with_history else ()
+        return counts, rms
+
+    planes = residual_cube.shape[:3]
+    results = {
+        name: np.zeros(planes, np.int64)
+        for name in ("iterations_performed", "stop_code", "n_diverged_windows")
+    }
+    squares = region_psf_xds.SQUARE_PIXELS.values
+    for plane in np.ndindex(planes):
+        time, channel, _ = plane
+        found = _clean_plane(
+            clean,
+            residual_cube[plane],
+            region_psf_xds.POINT_SPREAD_FUNCTION.values[time, channel],
+            model_cube[plane],
+            None if mask_cube is None else mask_cube[plane],
+            squares,
+            region_psf_xds.REGION_OF_SQUARE.values[channel],
+            int(max_iter_per_cycle_updated[plane]),
+            float(threshold_per_cycle[plane]),
+            not has_double_size_psf,
+            processing_function_threads,
+        )
+        for name, value in found.items():
+            results.setdefault(name, np.zeros(planes, np.int64))[plane] = value
+    n_diverged = results["n_diverged_windows"]
+    if n_diverged.any():
+        logger.warning(
+            f"The deconvolver {deconvolver!r} diverged in windows of a mosaic: "
+            + ", ".join(
+                f"{n_diverged[plane]} in the plane {plane}"
+                for plane in map(tuple, np.argwhere(n_diverged).tolist())
+            )
+            + " (time, channel, polarization). Only their components up to the smallest "
+            "residual are in the model. With a larger psf_sidelobe_factor or "
+            "min_psf_fraction a model update ends before that."
+        )
+    results["diverged"] = results["stop_code"] == MODEL_UPDATE_DIVERGENCE
+    return results
+
+
+def _clean_plane(
+    clean,
+    residual,
+    region_psf,
+    model,
+    mask,
+    squares,
+    region_of_square,
+    max_iter,
+    threshold,
+    with_border,
+    processing_function_threads,
+):
+    """Clean the squares of a plane with ``clean``. Returns the sums of what it returns, and
+    ``n_diverged_windows``."""
+    first, last = squares[:, ::2], squares[:, 1::2]
+
+    def largest_residual(square):
+        pixels = _slices(first[square], last[square])
+        return plane_abs_max(residual[pixels], None if mask is None else mask[pixels])
+
+    largest = np.array([largest_residual(square) for square in range(len(squares))])
+    total, codes = {"iterations_performed": 0, "n_diverged_windows": 0}, []
+    while max_iter > total["iterations_performed"]:
+        # One that is not a number is the first. The deconvolver then does nothing.
+        square = np.argmax(largest)
+        # The deconvolver itself decides on the first square, also below the threshold.
+        if codes and not largest[square] > threshold:
+            break
+        n_left = max_iter - total["iterations_performed"]
+        n_to_clean = max(1, np.count_nonzero(largest > threshold))
+        n_iter = min(n_left, max(_SMALLEST_N_ITER, n_left // n_to_clean))
+        psf = region_psf[region_of_square[square]]
+        if len(squares) == 1:
+            found, _ = clean(residual, psf, model, mask, n_iter, threshold)
+        else:
+            beside = (last[square] - first[square] + 1) // 2
+            start = np.maximum(first[square] - beside, 0)
+            stop = np.minimum(last[square] + beside, residual.shape)
+            border = (stop - start) // 2 if with_border else np.zeros(2, int)
+            part, part_mask = _window(residual, mask, start, stop, border)
+            components = np.zeros_like(part)
+            found, rms = clean(
+                part, psf, components, part_mask, n_iter, threshold, True
+            )
+            if found["stop_code"] == MODEL_UPDATE_DIVERGENCE:
+                part, part_mask = _window(residual, mask, start, stop, border)
+                components[:] = 0.0
+                rms_before = np.sqrt(np.mean(part[part_mask > 0.99] ** 2, dtype=float))
+                n_iter = np.nanargmin([rms_before, *rms])
+                kept, _ = clean(part, psf, components, part_mask, n_iter, threshold)
+                found = {**kept, "stop_code": found["stop_code"]}
+                total["n_diverged_windows"] += 1
+            start = start - border
+            components = components[
+                _slices(first[square] - start, last[square] - start)
+            ]
+            model[_slices(first[square], last[square])] += components
+            _subtract_response(
+                residual, components, first[square], psf, processing_function_threads
+            )
+        code = int(found.pop("stop_code"))
+        n_done = int(found["iterations_performed"])
+        # Asp has no code for a limit that its first components spend.
+        codes.append(
+            MODEL_UPDATE_MAX_ITER_PER_CYCLE
+            if code == MODEL_UPDATE_CONTINUE and n_done > 0
+            else code
+        )
+        for name, value in found.items():
+            total[name] = total.get(name, 0) + int(value)
+        largest[square] = -1.0
+        if codes[-1] == MODEL_UPDATE_CONTINUE:
+            break
+        reach = np.array(psf.shape) // 2
+        for other in np.flatnonzero(largest >= 0.0):
+            if np.all(first[other] < last[square] + reach) and np.all(
+                last[other] > first[square] - reach
+            ):
+                largest[other] = largest_residual(other)
+
+    if not codes or MODEL_UPDATE_CONTINUE in codes:
+        total["stop_code"] = MODEL_UPDATE_CONTINUE
+    elif MODEL_UPDATE_DIVERGENCE in codes:
+        total["stop_code"] = MODEL_UPDATE_DIVERGENCE
+    elif MODEL_UPDATE_MAX_ITER_PER_CYCLE in codes or largest.max() > threshold:
+        total["stop_code"] = MODEL_UPDATE_MAX_ITER_PER_CYCLE
+    else:
+        is_same = len(set(codes)) == 1
+        total["stop_code"] = codes[0] if is_same else MODEL_UPDATE_ALGORITHM
+    return total
+
+
+def _window(residual, mask, start, stop, border):
+    """The residual and the mask of the pixels from ``start`` up to ``stop``, with
+    ``border`` more pixels on each side that are outside the mask.
+
+    With a mask the border has the residual outside of it, where a deconvolver measures the
+    noise. The rest of it is 0.
+    """
+    window, inside = _slices(start, stop), _slices(border, border + stop - start)
+    shape = stop - start + 2 * border
+    part = np.zeros(shape, residual.dtype)
+    part_mask = np.zeros(shape, bool if mask is None else mask.dtype)
+    if mask is not None:
+        here = np.maximum(start - border, 0), np.minimum(stop + border, residual.shape)
+        there = _slices(*(place - start + border for place in here))
+        part[there] = np.where(mask[_slices(*here)], 0.0, residual[_slices(*here)])
+    part[inside] = residual[window]
+    part_mask[inside] = True if mask is None else mask[window]
+    return part, part_mask
+
+
+def _slices(first, last):
+    """The pixels from ``first`` up to ``last``, along ``l`` and ``m``."""
+    return tuple(slice(start, stop) for start, stop in zip(first, last, strict=True))
+
+
+def cut_psf(psf, shape):
+    """A PSF with another number of pixels.
+
+    Parameters
+    ----------
+    psf : numpy.ndarray, [l, m]
+        With its peak at the pixel ``n // 2`` of each axis.
+    shape : sequence of int
+
+    Returns
+    -------
+    numpy.ndarray, shape
+        Its peak is at ``n // 2`` again. It is 0 beyond the end of ``psf``.
+    """
+    n_psf, shape = np.array(psf.shape), np.array(shape)
+    before = np.minimum(n_psf // 2, shape // 2)
+    behind = np.minimum(n_psf - n_psf // 2, shape - shape // 2)
+    cut = np.zeros(shape, psf.dtype)
+    cut[_slices(shape // 2 - before, shape // 2 + behind)] = psf[
+        _slices(n_psf // 2 - before, n_psf // 2 + behind)
+    ]
+    return cut
+
+
+def _subtract_response(residual, components, first, psf, processing_function_threads):
+    """Subtract the PSF at each component. ``first`` is the pixel of ``residual`` with
+    ``components[0, 0]``."""
+    first_of_psf = first - np.array(psf.shape) // 2
+    pixels = np.argwhere(components)
+    if len(pixels) <= _LARGEST_N_DIRECT:
+        for pixel in pixels:
+            response = components[tuple(pixel)] * psf
+            _subtract(residual, response, first_of_psf + pixel)
+        return
+    n_response = np.array(components.shape) + psf.shape - 1
+    size = [fft.next_fast_len(int(n)) for n in n_response]
+    threads = max(1, processing_function_threads)
+    # A model update has no parameter for the FFT library.
+    transform = fft.rfft2(
+        components, s=size, processing_function_threads=threads, fft_backend="scipy"
+    )
+    transform *= fft.rfft2(
+        psf.astype(residual.dtype, copy=False),
+        s=size,
+        processing_function_threads=threads,
+        fft_backend="scipy",
+    )
+    response = fft.irfft2(
+        transform, s=size, processing_function_threads=threads, fft_backend="scipy"
+    )
+    _subtract(residual, response[_slices((0, 0), n_response)], first_of_psf)
+
+
+def _subtract(image, part, first):
+    """Subtract ``part`` where it lies in ``image``. ``first`` is the pixel of ``image`` with
+    ``part[0, 0]``."""
+    here = np.maximum(first, 0)
+    stop = np.minimum(first + part.shape, image.shape)
+    image[_slices(here, stop)] -= part[_slices(here - first, stop - first)]

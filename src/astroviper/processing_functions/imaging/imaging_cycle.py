@@ -131,7 +131,9 @@ def imaging_cycle(
           plane stops once it has spent this budget. ``max_iter = 0`` makes
           only the dirty image (no deconvolution). *Differs from CASA*: CASA's
           ``niter`` is one budget for the whole image; here every plane gets
-          the full value, and no budget is shared or split between planes.
+          the full value, and no budget is shared or split between planes. The
+          regions of a mosaic (``psf_region_size``) also spend iterations on
+          sources beside them, which are cleaned again in their own region.
         - ``max_cycles`` [CASA ``nmajor``] : Maximum number of cycles.
           ``max_cycles = N`` performs at most ``N`` model updates and
           ``N + 1`` residual updates: the first makes the dirty image, and
@@ -236,13 +238,18 @@ def imaging_cycle(
           point spread function there, and a model update that cleans below the
           difference adds false components, which can stay in the model although
           the residual becomes small: with 0.5 they had 10 % of the brightest
-          source in a test without noise.
+          source in a test without noise. The regions of a mosaic
+          (``psf_region_size``) leave a smaller difference, but 2 gives a better
+          model there as well, and with 726 instead of 100,000 iterations in a
+          test with point sources.
         - ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of
           deconvolution iterations a plane may run in one cycle's model update
           before the next residual update is triggered. ``max_iter_per_cycle =
           -1`` lets the adaptive ``threshold_per_cycle`` govern the depth
           instead; otherwise the count is clamped to never exceed the plane's
-          remaining ``max_iter``.
+          remaining ``max_iter``. The regions of a mosaic (``psf_region_size``)
+          share it: none gets more than an equal part of what is left for them,
+          but at least 100.
         - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
           fraction defined below. Raising it limits how deep a single model
           update cleans. With ``beam_models`` it can be left out, the default is
@@ -268,7 +275,10 @@ def imaging_cycle(
           allows ``(1 + gain)`` times the lowest RMS instead. An infinite peak
           always stops the model update. The next residual update then
           recomputes the true residual, the stop test is made on it, and the
-          cycles go on (see ``max_cycles_divergence``). Default 1, the first
+          cycles go on (see ``max_cycles_divergence``). In a mosaic with regions
+          (``psf_region_size``) the test is made for each of them, a region that
+          diverges keeps only the components up to its lowest RMS, and the
+          others are cleaned as before. Default 1, the first
           such iteration; ``-1`` disables the two limits.
         - ``max_cycles_divergence`` : Divergence stop of the cycle control. A
           plane whose last ``max_cycles_divergence`` model updates all ended
@@ -277,8 +287,10 @@ def imaging_cycle(
           residual update (unless a stop that takes precedence applies there:
           an empty mask, ``max_iter`` spent, the threshold or the entropy
           stop, codes 7, 1, 2 and 10), while the other planes of its channel
-          carry on.
-          Default ``-1``, off.
+          carry on. In a mosaic with regions (``psf_region_size``) one region can
+          diverge while the others are cleaned: there a model update counts only
+          if the largest residual of the plane, inside its clean mask, did not
+          get smaller. Default ``-1``, off.
         - ``entropy_stop`` : If ``True``, a plane stops once the entropy of
           its residual has passed its maximum. The entropy (Homan, Roth and
           Pushkarev 2024, AJ 167, 11) measures how much the residual looks
@@ -320,6 +332,17 @@ def imaging_cycle(
           same to the bit with and without it, and the RMS comes from the sum
           of squares the peak search makes anyway, so it costs no extra pass
           over the image per component. Default ``False``. No CASA equivalent.
+        - ``psf_region_size`` : Mosaics only, in rad. Other pointings see each
+          source of a mosaic, so each has its own point spread function (PSF).
+          The image is divided into squares with at most this side, rounded to
+          pixels, and the PSF of a square is the image of a point source in
+          it. A model update cleans the squares one after the other, down to one
+          ``threshold_per_cycle`` with the largest sidelobe of all these PSFs.
+          Smaller squares need fewer cycles for extended emission, but more
+          time and memory for the PSFs. Without this key it is half the width
+          (FWHM) of the beam at the highest frequency of the image. ``None``:
+          one PSF for the whole image, which ``clean_box`` and
+          ``record_iteration_history`` need. No CASA equivalent.
         - ``exact_psf_subtraction`` : If ``True``, a Hogbom model update
           subtracts the PSF of every component it finds from the whole residual
           image, with a PSF of twice the image size made once per channel from
@@ -352,6 +375,10 @@ def imaging_cycle(
           residual below ``threshold_per_cycle``. Further keys
           (``asp_residual_component_*``) are described in
           :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.
+          Take ``False`` for point sources in a mask of a few pixels: these
+          components spread a point over the mask, and some of its sidelobes
+          stay. In a test their largest residual was 3e-3 of the brightest
+          source, and 1e-6 with ``False``.
           Asp only. Default ``True``. No CASA equivalent.
         - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
           the residual smoothed with each of its initial scales and, once the
@@ -395,7 +422,9 @@ def imaging_cycle(
     deconvolver : str, optional
         Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
         (C++, threaded across *and* within planes -- faster when there are
-        few planes, e.g. single-channel imaging) or ``"asp"``.
+        few planes, e.g. single-channel imaging) or ``"asp"``. The regions of a
+        mosaic (``psf_region_size``) are cleaned one plane after the other, where
+        ``"hogbom"`` has one thread only.
     instrument_polarization_basis : str, optional
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the
@@ -602,7 +631,8 @@ def imaging_cycle(
         - ``sidelobe_threshold`` (3.0) [``sidelobethreshold``] : The mask starts
           from the pixels above this times the largest PSF sidelobe times the
           peak residual (the sidelobe level) or, when larger,
-          ``noise_threshold`` times the noise.
+          ``noise_threshold`` times the noise. In a mosaic this is the sidelobe of
+          the PSF of the image, also with regions (``psf_region_size``).
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
           relative to the median of the noise sample.

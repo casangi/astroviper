@@ -49,6 +49,7 @@ def make_wide_field_products(
     gridding_kernel_params=None,
     fft_padding=None,
     kernels: str | dict | None = None,
+    margin=0.0,
 ):
     """Make what the residual updates need to know of the antennas and of the weights.
 
@@ -91,6 +92,9 @@ def make_wide_field_products(
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    margin : float, rad, optional
+        The normalization is also made for places up to this far beyond the image. That of
+        the image stays the same.
 
     Returns
     -------
@@ -99,9 +103,10 @@ def make_wide_field_products(
         :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`,
         and ``normalization_xds`` from
         :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`.
-        For a gridder with a beam also ``gcf_xds``: the dataset of its ``make_gcf_xds``,
-        if it makes one, with the beam ``ROUND_BEAM`` ``(frequency, radius)``, float64,
-        from
+        With a ``margin`` also ``normalization_with_margin_xds``, the same for the larger
+        raster. For a gridder with a beam also ``gcf_xds``: the dataset of its
+        ``make_gcf_xds``, if it makes one, with the beam ``ROUND_BEAM``
+        ``(frequency, radius)``, float64, from
         :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
         for the channels of the image and the coordinate ``radius`` in rad. It is the
         mean over the antennas with a baseline, at their mean elevation in the data of this
@@ -198,19 +203,22 @@ def make_wide_field_products(
             ms_name: ms_xdt["tangent_plane_geometry_xds"]
             for ms_name, ms_xdt in copies.items()
         }
-    normalization_xds = make_normalization(
-        make_weight_sums(
-            ps_xdt,
-            img_xds,
-            antenna_responses,
-            ms_data_group_in_name,
-            processing_function_threads,
-            **beam_of_gridder,
-            kernels=kernels,
-        ),
-        gridder_class.n_power,
+    weight_sums_xds = make_weight_sums(
+        ps_xdt,
+        img_xds,
+        antenna_responses,
+        ms_data_group_in_name,
+        processing_function_threads,
+        **beam_of_gridder,
+        kernels=kernels,
+        margin=margin,
     )
+    normalization_xds = make_normalization(weight_sums_xds, gridder_class.n_power)
     primary_beam = effective_primary_beam(normalization_xds, img_xds)
+    if margin > 0:
+        products["normalization_with_margin_xds"] = make_normalization(
+            weight_sums_xds, gridder_class.n_power, with_margin=True
+        )
     cut_primary_beam(
         primary_beam,
         ps_xdt,

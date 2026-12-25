@@ -843,7 +843,8 @@ def make_cycle_control_state(
 
     max_cycles_divergence : int, optional
         Stop a plane once this many of its model updates in a row ended
-        diverged (default: -1, disabled)
+        diverged (default: -1, disabled; which ones count:
+        :func:`record_model_update`)
 
     threshold_tolerance : float, optional
         Relative tolerance of the threshold stop, finite and >= 0: a
@@ -1953,6 +1954,11 @@ def record_model_update(
     ``stopcode`` is left as it is: :func:`check_convergence` decides on
     the residual the next residual update recomputes.
 
+    A plane of a mosaic that is cleaned in windows has the code of divergence if
+    one of them diverged (``n_diverged_windows``). If its peak got smaller all the
+    same, from ``start_peakres`` to ``peakres``, its run of diverged model updates
+    ends.
+
     A model update without an iteration makes no progress in a plane. With a
     ``polarization_threshold_fraction`` above 0 this is a model update that
     subtracted no component from the plane: the one iteration Asp reports for a
@@ -1979,7 +1985,8 @@ def record_model_update(
         Result of the model update: ``iter_done`` and ``stop_code``, and with
         a ``polarization_threshold_fraction`` above 0 also ``start_peakres``,
         ``threshold_per_cycle`` and the component counts
-        (``n_point_components``, ...).
+        (``n_point_components``, ...). For a mosaic that is cleaned in windows
+        also ``n_diverged_windows``, ``start_peakres`` and ``peakres``.
     time, pol, chan : int, optional
         Restrict the booking to a selection (otherwise all planes).
 
@@ -2015,7 +2022,11 @@ def record_model_update(
         if reported == MODEL_UPDATE_CONTINUE:
             continue
         cycle_control_state["stop_code_model_update"][idx] = reported
-        if reported == MODEL_UPDATE_DIVERGENCE:
+        # One window can diverge while the others are cleaned.
+        is_better = _latest(fields, "n_diverged_windows", 0) > 0 and (
+            abs(_latest(fields, "peakres")) < abs(_latest(fields, "start_peakres"))
+        )
+        if reported == MODEL_UPDATE_DIVERGENCE and not is_better:
             cycle_control_state["diverged_model_updates"][idx] += 1
         else:
             cycle_control_state["diverged_model_updates"][idx] = 0
@@ -2786,9 +2797,13 @@ def build_residual_imaging_dict(
         for index in np.ndindex(plane_peak.shape):
             plane_peak[index] = imgstats.plane_abs_max(residual[index], mask[index])
         masksum = mask.sum(axis=(-2, -1))
-    max_psf_sidelobe_arr = img_xds[
-        residual_data_group["max_sidelobe_point_spread_function"]
-    ].values  # (ntime, nfreq, npol)
+    # A model update cleans all regions of a mosaic down to one level, that of the region
+    # with the largest sidelobe.
+    max_sidelobe_name = residual_data_group.get(
+        "max_sidelobe_all_regions",
+        residual_data_group["max_sidelobe_point_spread_function"],
+    )
+    max_psf_sidelobe_arr = img_xds[max_sidelobe_name].values  # (ntime, nfreq, npol)
     if cycle_control_params.get("max_cycles") == 0:
         entropy = np.full(plane_peak_nomask.shape, np.nan)
         residual_snr = np.full(plane_peak_nomask.shape, np.nan)

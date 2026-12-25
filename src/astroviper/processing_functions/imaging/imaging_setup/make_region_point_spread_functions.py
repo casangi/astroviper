@@ -1,0 +1,525 @@
+"""The point spread function of each region of a mosaic."""
+
+from itertools import pairwise
+
+import numpy as np
+import toolviper.utils.logger as logger
+import xarray as xr
+
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    baseline_antennas,
+)
+from astroviper.processing_functions.image_analysis.image_statistics import (
+    plane_abs_max,
+)
+from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
+    point_spread_function_gaussian_fit,
+)
+from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+    check_region_size,
+)
+from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+    round_beam_width,
+)
+from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+    cut_psf,
+)
+from astroviper.processing_functions.imaging.normalization.weight_matrix import (
+    apply_flat_noise_matrix,
+)
+from astroviper.processing_functions.imaging.residual_update.make_residual_image import (
+    make_residual_image,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
+)
+from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+    image_reference_direction,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
+    add_point_source_visibilities,
+)
+
+# The window of a PSF is this many widths (FWHM) of the round beam wide, ...
+_WINDOW_BEAM_WIDTHS = 2.4
+# ... and at least this many regions: what Hogbom subtracts in the window of a region.
+_WINDOW_REGIONS = 4
+# The main lobe is fitted and subtracted in this many pixels.
+_MAIN_LOBE_PIXELS = 256
+
+_VISIBILITY_DIMS = ("time", "baseline_id", "frequency", "polarization")
+
+
+def region_edges(coordinate, psf_region_size):
+    """Pixels at which the squares of a mosaic begin and end along one axis of the image.
+
+    Parameters
+    ----------
+    coordinate : numpy.ndarray, [n], rad
+        The coordinate ``l`` or ``m`` of the image.
+    psf_region_size : float, rad
+
+    Returns
+    -------
+    numpy.ndarray, [n_square + 1] int
+        The sides of the squares are equal to one pixel, and at most ``psf_region_size``
+        before they are rounded to pixels.
+
+    Raises
+    ------
+    ValueError
+        If ``psf_region_size`` is smaller than a pixel.
+    """
+    cell = abs(coordinate[1] - coordinate[0])
+    check_region_size(psf_region_size, cell)
+    n_square = int(np.ceil(coordinate.size * cell / psf_region_size - 1e-6))
+    return np.round(np.linspace(0, coordinate.size, n_square + 1)).astype(int)
+
+
+def region_margin(img_xds, psf_region_size):
+    """How far beyond the image its regions need a normalization: the side of a square, in
+    rad.
+
+    The PSF of a region is made at one place and moved to each source in the square. So it
+    is made as far beyond the image as a source can be from this place.
+    """
+    return max(
+        np.diff(region_edges(axis, psf_region_size)).max() * abs(axis[1] - axis[0])
+        for axis in (img_xds.l.values, img_xds.m.values)
+    )
+
+
+def make_region_point_spread_functions(
+    ps_xdt,
+    img_xds,
+    image_params,
+    setup_products,
+    psf_region_size,
+    primary_beam_limit,
+    ms_data_group_in_name,
+    processing_function_threads=1,
+    fft_backend="scipy",
+    complex_dtype=np.complex64,
+    gridder="aw_projection",
+    *,
+    image_data_group_name="residual",
+    psf_fitting_method="astroviper",
+    kernels: str | dict | None = None,
+):
+    """Image a source of 1 Jy in each region of a mosaic.
+
+    Each source of a mosaic has its own PSF: other pointings see it, each through another
+    part of its beam. The PSF of a region is the image of a source in Stokes I at one place
+    in it. The source is seen through the beams of the antennas like the sky, and imaged
+    like the data, so this PSF has all that the residual image has.
+
+    The image is divided into squares. A square in which ``PRIMARY_BEAM`` reaches
+    ``primary_beam_limit`` is a region with its own PSF, and its source is at the pixel
+    nearest to the mean place of these pixels, weighted with ``PRIMARY_BEAM``: at the edge
+    of a mosaic the middle of a square may see nothing. Another square takes the PSF of the
+    nearest region.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}`` as they are imaged, with the imaging weights and
+        ``tangent_plane_geometry_xds``. They stay as they are.
+    img_xds : xarray.Dataset
+        Image with one time and ``PRIMARY_BEAM``. It stays as it is.
+    image_params : dict
+        ``fft_padding`` for the gridder.
+    setup_products : dict
+        From
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`
+        with the ``margin`` from :func:`region_margin`.
+    psf_region_size : float, rad
+        Largest side of a square, before it is rounded to pixels.
+    primary_beam_limit : float
+        Part of the largest ``PRIMARY_BEAM`` of the image, as for the clean mask.
+    ms_data_group_in_name : str
+        Data group of the Measurement Sets that is imaged.
+    processing_function_threads : int, optional
+    fft_backend : str, optional
+    complex_dtype : numpy.dtype, optional
+        Precision of the images of the gridder.
+    gridder : str, optional
+        One that applies a beam: only these make images that do not have ``l = m = 0`` in
+        their middle.
+    image_data_group_name : str, optional
+        Data group of the image with the primary beam.
+    psf_fitting_method : str, optional
+        How the main lobes are fitted, before the largest side lobe is searched:
+        ``fitting_method`` of
+        :func:`~astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit.point_spread_function_gaussian_fit`.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    xarray.Dataset
+        - ``POINT_SPREAD_FUNCTION`` ``(time, frequency, region, l_window, m_window)``,
+          float32: 1 at its peak, the pixel ``n // 2`` of both axes. The coordinates
+          ``l_window`` and ``m_window`` are the offsets from it in rad. It is 0 beyond 2.4
+          widths of the round beam or 4 regions, and where no source in the region needs it
+          for a pixel of the image.
+        - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` ``(time, frequency, region)``, a part of
+          the peak.
+        - ``REGION_CENTER_PIXEL`` ``(frequency, region, 2)``: the pixel of the source along
+          ``l`` and ``m``, -1 in a channel in which the region has no PSF (it is 0 then).
+        - ``SQUARE_PIXELS`` ``(square, 4)``: the squares that cover the image, each with its
+          first pixel and the one after its last along ``l``, and the same along ``m``.
+        - ``REGION_OF_SQUARE`` ``(frequency, square)``: the region whose PSF a square takes.
+
+    Raises
+    ------
+    ValueError
+        If ``psf_region_size`` is smaller than a pixel.
+    """
+    axes = [img_xds[axis].values for axis in ("l", "m")]
+    edges = [region_edges(axis, psf_region_size) for axis in axes]
+    squares = np.array(
+        [
+            (*rows, *columns)
+            for rows in pairwise(edges[0])
+            for columns in pairwise(edges[1])
+        ]
+    )
+    data_group = img_xds.attrs["data_groups"][image_data_group_name]
+    # The primary beam is the same in all polarization planes.
+    primary_beam = img_xds[data_group["primary_beam"]].isel(time=0, polarization=0)
+    primary_beam = primary_beam.transpose("frequency", "l", "m").values
+    center = _source_pixels(primary_beam, squares, primary_beam_limit)
+    has_source = center[..., 0] >= 0
+    # An image without any data keeps one region, whose PSF is 0.
+    kept = np.flatnonzero(has_source.any(axis=0)) if has_source.any() else [0]
+    center, has_source = center[:, kept], has_source[:, kept]
+    n_channel, n_region = has_source.shape
+    logger.debug(f"PSFs of {n_region} regions in {n_channel} channels of the image")
+
+    # An even number of pixels for each channel; the array has the largest one.
+    n_pixel = np.array([axis.size for axis in axes])
+    n_side = np.max(squares[:, 1::2] - squares[:, ::2], axis=0)
+    n_half = np.empty((n_channel, 2), int)
+    gcf_xds = setup_products["gcf_xds"]
+    for channel, power_beam in enumerate(gcf_xds.ROUND_BEAM.values):
+        width = _WINDOW_BEAM_WIDTHS * round_beam_width(
+            gcf_xds.radius.values, power_beam
+        )
+        for i, axis in enumerate(axes):
+            n_window = max(width / abs(axis[1] - axis[0]), _WINDOW_REGIONS * n_side[i])
+            # No two pixels of the image are farther from each other.
+            n_half[channel, i] = min(np.ceil(n_window / 2), n_pixel[i])
+    n_l, n_m = n_center = n_half.max(axis=0)
+    psf = np.zeros((1, n_channel, n_region, 2 * n_l, 2 * n_m), np.float32)
+    side_lobe = np.zeros((1, n_channel, n_region))
+
+    reference_direction, _ = image_reference_direction(img_xds)
+    frequency_maps = {
+        name: get_frequency_map(img_xds, ms_xdt) for name, ms_xdt in ps_xdt.items()
+    }
+    # The same arrays for all regions: with new ones the memory of a task grows.
+    visibilities = {
+        name: np.empty([ms_xdt.sizes[dim] for dim in _VISIBILITY_DIMS], np.complex128)
+        for name, ms_xdt in ps_xdt.items()
+    }
+    for region in range(n_region):
+        lm = np.stack([axis[center[:, region, i]] for i, axis in enumerate(axes)], -1)
+        _predict_source(
+            visibilities,
+            ps_xdt,
+            frequency_maps,
+            inverse_sin_project(reference_direction, lm),
+            setup_products["antenna_responses"],
+            ms_data_group_in_name,
+            processing_function_threads,
+            kernels=kernels,
+        )
+        for channel in np.flatnonzero(has_source[:, region]):
+            place, half = center[channel, region], n_half[channel]
+            # The first pixel of the window and the one after its last: from the first
+            # pixel of the image, seen from the last one of the region, to the reverse.
+            first_in_region, after_region = squares[kept[region]].reshape(2, 2).T
+            first = place - np.minimum(half, after_region - 1)
+            last = place + np.minimum(half, n_pixel - first_in_region)
+            window = tuple(
+                slice(start, stop)
+                for start, stop in zip(
+                    n_center + first - place, n_center + last - place, strict=True
+                )
+            )
+            psf[(0, channel, region, *window)] = _image_of_source(
+                _one_channel(
+                    ps_xdt, visibilities, frequency_maps, channel, ms_data_group_in_name
+                ),
+                img_xds,
+                channel,
+                place,
+                first,
+                last,
+                image_params,
+                setup_products,
+                ms_data_group_in_name,
+                processing_function_threads,
+                fft_backend,
+                complex_dtype,
+                gridder,
+                kernels=kernels,
+            )
+            side_lobe[0, channel, region] = _largest_side_lobe(
+                psf[0, channel, region],
+                [axis[1] - axis[0] for axis in axes],
+                psf_fitting_method,
+            )
+
+    return xr.Dataset(
+        {
+            "POINT_SPREAD_FUNCTION": (
+                ("time", "frequency", "region", "l_window", "m_window"),
+                psf,
+            ),
+            "MAX_SIDELOBE_POINT_SPREAD_FUNCTION": (
+                ("time", "frequency", "region"),
+                side_lobe,
+            ),
+            "REGION_CENTER_PIXEL": (("frequency", "region", "lm"), center),
+            "SQUARE_PIXELS": (("square", "l_m_limit"), squares),
+            "REGION_OF_SQUARE": (
+                ("frequency", "square"),
+                _nearest_region(squares, center, has_source),
+            ),
+        },
+        coords={
+            "time": img_xds.time.values,
+            "frequency": img_xds.frequency.values,
+            "l_window": (axes[0][1] - axes[0][0]) * np.arange(-n_l, n_l),
+            "m_window": (axes[1][1] - axes[1][0]) * np.arange(-n_m, n_m),
+        },
+    )
+
+
+def _source_pixels(primary_beam, squares, primary_beam_limit):
+    """The pixel of the source of each square in each channel, ``[channel, square, 2]``,
+    -1 where no pixel of the square is above the limit."""
+    limit = primary_beam_limit * np.nanmax(primary_beam)
+    center = np.full((len(primary_beam), len(squares), 2), -1)
+    for channel, square in np.ndindex(center.shape[:2]):
+        first_l, last_l, first_m, last_m = squares[square]
+        part = primary_beam[channel, first_l:last_l, first_m:last_m]
+        pixels = np.argwhere((part >= limit) & (part > 0))
+        if len(pixels):
+            mean = np.average(pixels, axis=0, weights=part[tuple(pixels.T)])
+            nearest = np.argmin(np.sum((pixels - mean) ** 2, axis=1))
+            center[channel, square] = pixels[nearest] + (first_l, first_m)
+    return center
+
+
+def _nearest_region(squares, center, has_source):
+    """The region that serves each square in each channel: the one in the square, else the
+    one whose source is nearest to its middle."""
+    middle = 0.5 * (squares[:, ::2] + squares[:, 1::2] - 1)
+    distance = np.linalg.norm(center[:, :, None] - middle, axis=-1)
+    is_inside = np.all(
+        (center[:, :, None] >= squares[:, ::2])
+        & (center[:, :, None] < squares[:, 1::2]),
+        axis=-1,
+    )
+    distance = np.where(is_inside, -1.0, distance)
+    return np.argmin(np.where(has_source[..., None], distance, np.inf), axis=1)
+
+
+def _predict_source(
+    visibilities,
+    ps_xdt,
+    frequency_maps,
+    ra_dec,
+    antenna_responses,
+    ms_data_group_in_name,
+    processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Write the visibilities of a source of 1 Jy in Stokes I to ``visibilities``, an array
+    ``_VISIBILITY_DIMS`` for each Measurement Set. ``ra_dec`` ``[channel, 2]`` is its place
+    in each channel of the image.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    places, place_of_channel = np.unique(ra_dec, axis=0, return_inverse=True)
+    for name, ms_xdt in ps_xdt.items():
+        data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        uvw_name = data_group.get("uvw_phase_center", data_group["uvw"])
+        # [place, channel of the data]
+        is_here = (
+            place_of_channel[frequency_maps[name]] == np.arange(len(places))[:, None]
+        )
+        visibilities[name][:] = 0.0
+        add_point_source_visibilities(
+            visibilities[name],
+            ms_xdt[uvw_name].transpose("time", "baseline_id", ...).values,
+            *baseline_antennas(ms_xdt),
+            ms_xdt.frequency.values,
+            # RR and LL, or XX and YY.
+            is_here[:, None, :, None] * np.array([1.0, 0.0, 0.0, 1.0]),
+            places[None],
+            antenna_responses[name],
+            processing_function_threads,
+            kernels=kernels,
+        )
+
+
+def _one_channel(ps_xdt, visibilities, frequency_maps, channel, ms_data_group_in_name):
+    """Copies of the Measurement Sets with the data of one channel of the image, in which
+    ``visibilities`` take the place of the observed ones."""
+    selected = {}
+    for name, ms_xdt in ps_xdt.items():
+        channels = np.flatnonzero(frequency_maps[name] == channel)
+        if channels.size == 0:
+            continue
+        if channels[-1] - channels[0] == channels.size - 1:
+            # A view of the weights and flags, not a copy.
+            channels = slice(channels[0], channels[-1] + 1)
+        selected[name] = ms_xdt.isel(frequency=channels)
+        data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        selected[name][data_group["correlated_data"]] = xr.DataArray(
+            visibilities[name][:, :, channels], dims=_VISIBILITY_DIMS
+        )
+    return selected
+
+
+def _image_of_source(
+    ps_xdt,
+    img_xds,
+    channel,
+    place,
+    first,
+    last,
+    image_params,
+    setup_products,
+    ms_data_group_in_name,
+    processing_function_threads,
+    fft_backend,
+    complex_dtype,
+    gridder,
+    *,
+    kernels: str | dict | None = None,
+):
+    """The flat noise image ``[l, m]`` in Stokes I of ``ps_xdt``, over its value at the
+    source in the pixel ``place`` of ``img_xds``, for one channel and the pixels from
+    ``first`` to ``last``.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    data_frequency = np.concatenate([ms.frequency.values for ms in ps_xdt.values()])
+    frequency = img_xds.frequency[[channel]]
+    # All of these data belong to this channel of the image.
+    frequency.attrs["frequency_boundaries"] = {
+        str(float(frequency.values[0])): (data_frequency.min(), data_frequency.max())
+    }
+    axes = {}
+    for i, axis in enumerate(("l", "m")):
+        pixels = img_xds[axis].values
+        offset = (pixels[1] - pixels[0]) * (np.arange(first[i], last[i]) - place[i])
+        axes[axis] = pixels[place[i]] + offset
+    window_xds = xr.Dataset(
+        coords={
+            "time": img_xds.time,
+            "frequency": frequency,
+            "polarization": next(iter(ps_xdt.values())).polarization.values,
+            **axes,
+        },
+        attrs={**img_xds.attrs, "data_groups": {"residual": {}}},
+    )
+    gcf_xds = setup_products["gcf_xds"].isel(frequency=[channel])
+    if "IMAGE_CHANNEL" in gcf_xds:
+        # It is the only channel of the window.
+        gcf_xds = gcf_xds.assign(IMAGE_CHANNEL=0 * gcf_xds.IMAGE_CHANNEL)
+    make_residual_image(
+        ps_xdt,
+        window_xds,
+        {**image_params, "image_size": [axis.size for axis in axes.values()]},
+        gcf_xds,
+        ms_data_group_in_name,
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+        complex_dtype=complex_dtype,
+        gridder=gridder,
+        kernels=kernels,
+    )
+    # The pixels of the image get its own normalization, so that they have the values of
+    # its residual image. That with the margin is for the places beside it.
+    first_inside = np.maximum(first, 0)
+    last_inside = np.minimum(last, [img_xds.sizes["l"], img_xds.sizes["m"]])
+    inside = [
+        slice(start, stop)
+        for start, stop in zip(first_inside - first, last_inside - first, strict=True)
+    ]
+    image_xds = window_xds.isel(l=inside[0], m=inside[1]).copy(deep=True)
+    found = []
+    for xds, name, first_pixel in (
+        (window_xds, "normalization_with_margin_xds", first),
+        (image_xds, "normalization_xds", first_inside),
+    ):
+        apply_flat_noise_matrix(
+            xds,
+            setup_products[name].isel(frequency=[channel]),
+            processing_function_threads=processing_function_threads,
+        )
+        image = xds.SKY_RESIDUAL.isel(time=0, frequency=0).sel(polarization="I")
+        image = image.transpose("l", "m").values
+        found.append(image / image[tuple(place - first_pixel)])
+    found[0][tuple(inside)] = found[1]
+    return found[0]
+
+
+def _largest_side_lobe(psf, cell, psf_fitting_method):
+    """The largest side lobe of a PSF ``[l, m]``: the largest absolute value that is left
+    when the fitted main lobe is subtracted, as for the PSF of the image. ``cell`` are the
+    two steps of the pixels in rad."""
+    n_pixel = np.minimum(_MAIN_LOBE_PIXELS, psf.shape)
+    fit_xds = xr.Dataset(
+        {
+            "POINT_SPREAD_FUNCTION": (
+                ("time", "frequency", "polarization", "l", "m"),
+                cut_psf(psf, n_pixel)[None, None, None],
+            )
+        },
+        coords={
+            axis: step * np.arange(n)
+            for axis, step, n in zip(("l", "m"), cell, n_pixel, strict=True)
+        },
+        attrs={
+            "data_groups": {"psf": {"point_spread_function": "POINT_SPREAD_FUNCTION"}}
+        },
+    )
+    point_spread_function_gaussian_fit(
+        fit_xds,
+        image_data_group_in_name="psf",
+        image_data_group_out_name="psf",
+        fitting_method=psf_fitting_method,
+        input_checked=True,
+    )
+    first_l, first_m = (np.array(psf.shape) - n_pixel) // 2
+    beside = (
+        psf[:first_l],
+        psf[first_l + n_pixel[0] :],
+        psf[:, :first_m],
+        psf[:, first_m + n_pixel[1] :],
+    )
+    return max(
+        [
+            fit_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.item(),
+            *(plane_abs_max(part) for part in beside if part.size),
+        ]
+    )

@@ -161,6 +161,7 @@ def make_weight_sums(
     round_beam=None,
     gridding_mueller_selection=None,
     kernels: str | dict | None = None,
+    margin=0.0,
 ):
     """Sum the weights and the Mueller matrices of the data at the nodes of a raster.
 
@@ -247,6 +248,8 @@ def make_weight_sums(
         ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
         in the free device memory runs on the CPU) and ``"trace"`` (a directory
         for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+    margin : float, rad, optional
+        The raster goes this far beyond the image, for images of places beside it.
 
     Returns
     -------
@@ -256,7 +259,8 @@ def make_weight_sums(
         frequency, correlation, correlation_in, l_raster, m_raster)`` complex128,
         ``sum G^H W^2 / w G``; ``SUM_OF_WEIGHTS`` ``(time, frequency, correlation)``
         float64, ``sum W``. The scalar coordinate ``raster_step`` (rad) is the distance
-        of the nodes.
+        of the nodes, and ``n_margin_nodes`` how many at each end are there for the
+        margin only.
 
     Raises
     ------
@@ -345,8 +349,10 @@ def make_weight_sums(
     )
     resolution = _beam_resolution(img_xds, antenna_responses)
     raster_step = _raster_step(antenna_responses, resolution)
+    n_margin_nodes = int(np.ceil(margin / raster_step))
     l_raster, m_raster = (
-        _raster_nodes(img_xds[axis].values, raster_step) for axis in ("l", "m")
+        _raster_nodes(img_xds[axis].values, raster_step, n_margin_nodes)
+        for axis in ("l", "m")
     )
     sources = _unit_sources(
         l_raster, m_raster, reference_direction, correlations, stokes
@@ -462,11 +468,12 @@ def make_weight_sums(
             "l_raster": l_raster,
             "m_raster": m_raster,
             "raster_step": raster_step,
+            "n_margin_nodes": n_margin_nodes,
         },
     )
 
 
-def make_normalization(weight_sums_xds, n_power=0):
+def make_normalization(weight_sums_xds, n_power=0, with_margin=False):
     """The matrix to flat noise, the effective primary beam and the noise of an image.
 
     Parameters
@@ -478,6 +485,11 @@ def make_normalization(weight_sums_xds, n_power=0):
         source, ``n_power`` of its class: 0 (default) for ``anti_alias``,
         ``aw_projection`` and ``a_projection``, 1 for ``direct_fourier_transform`` and
         ``w_projection``.
+    with_margin : bool, optional
+        ``False`` (default): the raster ends without the margin of the sums, and the
+        result is the same as if they had none. ``True``: it ends with the margin, for
+        images of places beside the image. Then ``P`` is 1 at the best place of the
+        larger raster, and the splines are a little different at the edge of the image.
 
     Returns
     -------
@@ -498,12 +510,21 @@ def make_normalization(weight_sums_xds, n_power=0):
         If nodes of the raster are missing, as in the sum of two datasets with different
         rasters, or if a sum is not finite.
     """
+    n_margin_nodes = int(weight_sums_xds.get("n_margin_nodes", 0))
+    if n_margin_nodes and not with_margin:
+        inside = slice(n_margin_nodes, -n_margin_nodes)
+        weight_sums_xds = weight_sums_xds.isel(l_raster=inside, m_raster=inside)
     raster_step = weight_sums_xds.get("raster_step", np.nan)
     nodes, raster = [], []
     for axis in ("l_raster", "m_raster"):
         values = weight_sums_xds[axis].values
-        # xarray adds datasets with different rasters at the nodes that both have.
-        if len(values) < 2 or not np.allclose(np.diff(values), raster_step, atol=0.0):
+        # xarray adds datasets with different rasters at the nodes that both have, and
+        # leaves out a coordinate that is not the same in both.
+        if (
+            len(values) < 2
+            or not np.allclose(np.diff(values), raster_step, atol=0.0)
+            or "n_margin_nodes" not in weight_sums_xds.coords
+        ):
             raise ValueError(
                 f"weight_sums_xds must have all nodes of one raster along {axis}, got "
                 f"{values} rad: only sums with the same raster can be added."
@@ -835,12 +856,12 @@ def _raster_step(antenna_responses, resolution):
     return _RASTER_STEP * resolution / (2.0 if half else 1.0)
 
 
-def _raster_nodes(pixels, step):
+def _raster_nodes(pixels, step, n_margin_nodes):
     """Five or more multiples of ``step``, with one more than needed at each end: in its
-    last interval a spline is less exact."""
+    last interval a spline is less exact. Those of the margin come on top at both ends."""
     first = np.floor(pixels.min() / step) - 1
     last = max(np.ceil(pixels.max() / step) + 1, first + 4)
-    return step * np.arange(first, last + 1)
+    return step * np.arange(first - n_margin_nodes, last + n_margin_nodes + 1)
 
 
 def _unit_sources(l_raster, m_raster, reference_direction, correlations, stokes):

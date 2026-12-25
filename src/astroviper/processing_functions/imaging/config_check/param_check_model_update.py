@@ -242,6 +242,8 @@ def check_model_update(config, *, mode, require_complete=False):
         "record_iteration_history",
         "exact_psf_subtraction",
         "subtraction_psf_cube",
+        "psf_region_size",
+        "region_psf_xds",
         "entropy_stop",
         "entropy_max_snr",
         "entropy_spatial_bins",
@@ -381,6 +383,45 @@ def check_model_update(config, *, mode, require_complete=False):
     for name in ("record_iteration_history", "exact_psf_subtraction"):
         if name in controls:
             check_deconvolver_capability(deconvolver, name, controls[name], mode=mode)
+
+    # --- Regions of a mosaic ---
+    # The regions follow each other in windows of their own, which have neither the pixels
+    # of the image nor one history.
+    if controls.get("psf_region_size") is not None:
+        size = require_finite_real(
+            "psf_region_size", controls["psf_region_size"], scalar=True
+        )
+        if not 0 < size <= np.pi:
+            raise ValueError(
+                f"psf_region_size must be above 0 and at most pi rad, got {size}."
+            )
+        if "cell_size" in image_params:
+            check_region_size(size, float(np.max(np.abs(image_params["cell_size"]))))
+        if mode.field_layout != "mosaic":
+            raise ValueError(
+                f"psf_region_size = {size} rad is only for a mosaic: all sources of one "
+                "field have the same PSF."
+            )
+    if "cycle_control_params" in config:
+        # They are the default of a mosaic.
+        has_regions = (
+            mode.field_layout == "mosaic"
+            and controls.get("psf_region_size", "default") is not None
+        )
+    else:
+        has_regions = controls.get("region_psf_xds") is not None
+    if has_regions:
+        whole_image = (None, (-1, -1, -1, -1))
+        for name, is_used in (
+            ("clean_box", controls.get("clean_box") not in whole_image),
+            ("record_iteration_history", controls.get("record_iteration_history")),
+            ("exact_psf_subtraction", controls.get("exact_psf_subtraction")),
+        ):
+            if is_used:
+                raise ValueError(
+                    f"{name} = {controls[name]} works with one PSF for the image of a "
+                    "mosaic: set psf_region_size=None."
+                )
 
     # --- Asp scale and normalization controls ---
     # Preserve documented -1 sentinels, but reject unsupported normalization modes.
@@ -524,6 +565,26 @@ def _check_control_shapes(controls, image_params, *, mode):
                 raise ValueError(
                     f"{name} {dim} extent {shape[axis]} does not match {expected}."
                 )
+
+
+def check_region_size(psf_region_size, cell):
+    """Refuse regions of a mosaic that are smaller than a pixel.
+
+    Parameters
+    ----------
+    psf_region_size : float, rad
+    cell : float, rad
+        Size of a pixel.
+
+    Raises
+    ------
+    ValueError
+    """
+    if psf_region_size < cell:
+        raise ValueError(
+            f"psf_region_size must be at least one pixel of the image, {cell} rad, got "
+            f"{psf_region_size}."
+        )
 
 
 def check_scales(scales, *, image_size=None):

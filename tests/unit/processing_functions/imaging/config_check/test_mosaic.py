@@ -13,12 +13,17 @@ from scipy.constants import speed_of_light
 
 from astroviper.processing_functions.imaging.config_check import (
     CUBE_MOSAIC,
+    CUBE_SINGLE_FIELD,
     check_config,
+    check_model_update,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     check_wide_field_data,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    imaging_setup_single_field,
+)
 from tests.unit.processing_functions.imaging import mosaic_test_data as data
 from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
     GridderPointingImages,
@@ -71,12 +76,59 @@ def gridders_with_a_beam(monkeypatch):
         # Without a beam in the gridder 0.005 is enough.
         ({"cycle_control_params": {"primary_beam_limit": 0.005}}, ValueError, "at least 0.006 .*sky_components"),
         ({"find_continuum_first_round": True}, NotImplementedError, "find_continuum_first_round"),
+        *(
+            ({"cycle_control_params": {"psf_region_size": size}}, error, "psf_region_size must")
+            for size, error in ((0.0, ValueError), (3.2, ValueError), (np.nan, ValueError), ("7arcmin", TypeError))
+        ),
+        (
+            {"image_params": {"cell_size": [-1e-4, 2e-4]}, "cycle_control_params": {"psf_region_size": 1.9e-4}},
+            ValueError,
+            "psf_region_size must be at least one pixel",
+        ),
+        # The regions are the default.
+        ({"cycle_control_params": {"clean_box": (1, 5, 2, 9)}}, ValueError, "clean_box.*psf_region_size=None"),
+        ({"cycle_control_params": {"record_iteration_history": True}}, ValueError, "record_iteration_history.*psf_region_size=None"),
     ],
 )  # fmt: skip
 def test_what_a_mosaic_does_not_have_is_refused(changed, error, message):
     check_config(CONFIG, mode=CUBE_MOSAIC)
     with pytest.raises(error, match=message):
         check_config({**CONFIG, **changed}, mode=CUBE_MOSAIC)
+
+
+def test_a_psf_with_the_overlap_of_the_beams_needs_a_gridder_that_applies_them():
+    with pytest.raises(ValueError, match="psf_beam_overlap=True .*got 'w_projection'"):
+        imaging_setup_single_field(
+            {}, None, {}, {}, gridder="w_projection", psf_beam_overlap=True
+        )
+
+
+def test_what_works_with_and_without_the_psfs_of_the_regions():
+    whole_image = {"clean_box": (-1, -1, -1, -1), "record_iteration_history": False}
+    needs_one_psf = {"clean_box": (1, 5, 2, 9), "record_iteration_history": True}
+    for controls in (
+        {"psf_region_size": 1e-3, **whole_image},
+        {"psf_region_size": None, **needs_one_psf},
+    ):
+        check_config({**CONFIG, "cycle_control_params": controls}, mode=CUBE_MOSAIC)
+
+    # A model update alone has the PSFs, not their size, and can have any mode.
+    for mode, more in (
+        (CUBE_MOSAIC, {}),
+        (CUBE_SINGLE_FIELD, {"exact_psf_subtraction": True}),
+    ):
+        controls = needs_one_psf | more
+        check_model_update(
+            {"deconvolver": "hogbom", "deconvolve_params": controls}, mode=mode
+        )
+        for name, value in controls.items():
+            config = {"deconvolve_params": {name: value, "region_psf_xds": object()}}
+            with pytest.raises(ValueError, match=f"{name}.*psf_region_size=None"):
+                check_model_update({"deconvolver": "hogbom", **config}, mode=mode)
+
+    one_field = {"cycle_control_params": {"psf_region_size": 1e-3}}
+    with pytest.raises(ValueError, match="psf_region_size = 0.001 rad is only for a m"):
+        check_config(one_field, mode=CUBE_SINGLE_FIELD)
 
 
 # ----------------------------------------------------------------------------

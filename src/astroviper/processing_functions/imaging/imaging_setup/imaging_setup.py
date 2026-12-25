@@ -656,6 +656,7 @@ def imaging_setup_single_field(
     beam_models=None,
     beam_params=None,
     psf_beam_overlap: bool = False,
+    margin: float = 0.0,
 ):
     """Perform the once-per-chunk imaging setup before the imaging cycle loop.
 
@@ -1001,6 +1002,10 @@ def imaging_setup_single_field(
         (:func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.apply_beam_overlap`).
         Only for a gridder that applies a beam. ``False`` (default): the PSF of the
         weights, for an image of one pointing.
+    margin : float, rad, optional
+        With ``beam_models``: how far beyond the image the products get a normalization,
+        as for
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
 
     Returns
     -------
@@ -1156,6 +1161,7 @@ def imaging_setup_single_field(
             gridding_kernel_params=gridding_kernel_params,
             fft_padding=image_params.get("fft_padding"),
             kernels=kernels,
+            margin=margin,
         )
         T_wide_field_products = time.time() - start
 

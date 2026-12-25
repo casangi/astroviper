@@ -64,12 +64,14 @@ class ImagerCube(Imager):
         -------
         timing_df : pandas.DataFrame
             One-row timing frame of the setup; its last column
-            ``T_subtraction_psf`` when the PSF of twice the image size is made.
+            ``T_subtraction_psf`` when the PSF of twice the image size is made, or
+            ``T_region_psf`` with the PSFs of the regions of a mosaic.
         setup_products : dict
             What the cycles take from the setup beside ``img_xds``.
             ``"deconvolve_params"`` holds entries for the deconvolution parameters
             of every model update: ``{"subtraction_psf_cube": ...}`` when that PSF is
-            made, else it is empty. With ``beam_models`` also the products of
+            made, ``{"region_psf_xds": ...}`` for a mosaic with regions, else it is
+            empty. With ``beam_models`` also the products of
             :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`,
             ``"antenna_responses"``, ``"normalization_xds"`` and, for a gridder with
             ``applies_beam``, ``"gcf_xds"``.

@@ -2712,6 +2712,27 @@ class TestModelUpdateStopCode(unittest.TestCase):
         self.assertEqual(controller["stop_code_imaging"][0, 0, 0], IMAGING_CONTINUE)
         self.assertEqual(controller["diverged_model_updates"][0, 0, 0], 1)
 
+    def test_a_plane_in_windows_counts_as_diverged_without_a_smaller_residual(self):
+        from astroviper.processing_functions.imaging.utils.cycle_control import (
+            MODEL_UPDATE_DIVERGENCE,
+        )
+
+        code = StopCode(IMAGING_CONTINUE, MODEL_UPDATE_DIVERGENCE)
+        controller = self._controller(max_cycles_divergence=2)
+        for peaks, expected in (
+            ((-1.0, 1.2), [1, 1]),
+            ((-0.9, 1.0), [0, 2]),
+            ((1.1, 0.5), [1, 0]),
+        ):
+            rd = self._model_update((10, 10), peaks, (code, code))
+            for fields in rd.values():
+                fields.update(start_peakres=[-1.0], n_diverged_windows=[1])
+            record_model_update(controller, rd)
+            self.assertEqual(
+                controller["diverged_model_updates"][0, 0].tolist(), expected
+            )
+        self.assertEqual(controller["divergence_stopped"][0, 0].tolist(), [False, True])
+
     def test_off_by_default(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             MODEL_UPDATE_DIVERGENCE,

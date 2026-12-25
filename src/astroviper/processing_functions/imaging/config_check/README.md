@@ -182,6 +182,9 @@ A mosaic (`mosaic.py`, called from the two parts) has other rules:
 - `beam_models` must be given, the gridder must apply a beam and the weighting must
   be natural. `exact_psf_subtraction` is refused, because each source has its own PSF,
   and so is `find_continuum_first_round`.
+- Only a mosaic has regions with their own PSFs (`psf_region_size`, at least one pixel and
+  at most pi rad). They are the default. A model update cleans them one after the other, so
+  `clean_box` and `record_iteration_history` need `psf_region_size=None`.
 - The phase centres can be anywhere. But the beam of at least one pointing must reach
   the image at its highest frequency, or `phase_direction` is wrong. Integrations that
   reach it at no frequency are only counted: `drop_times_outside_image` removes them

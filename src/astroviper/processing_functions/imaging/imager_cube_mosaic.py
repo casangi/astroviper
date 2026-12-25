@@ -16,9 +16,11 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
     each antenna or pointing to its data, and the weight matrix puts them together. So the
     stages of one field also work for a mosaic. What differs: the baselines about the
     tangent point
-    (:func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_data_group`),
-    and the PSF, whose side lobes end where no pointing sees both places
-    (:func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.apply_beam_overlap`).
+    (:func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_data_group`);
+    the PSF, whose side lobes end where no pointing sees both places
+    (:func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.apply_beam_overlap`);
+    and the model update, which cleans each region of the image with its own PSF
+    (:func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_region_point_spread_functions`).
     """
 
     name = "cube_mosaic"
@@ -51,9 +53,17 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
 
         First the data group ``tangent_plane``, then
         :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`
-        with it, in which the PSF is multiplied by the overlap of the beams.
+        with it, in which the PSF is multiplied by the overlap of the beams. With one phase
+        centre it is not: then the PSF is that of the imager of one field.
         ``gridder`` must be one that applies a beam, and ``beam_models`` must be given.
-        ``cycle_control_params`` is not used: no PSF is exact for all sources of a mosaic.
+
+        Then, if model updates follow, the PSFs of the regions of ``psf_region_size``
+        (``cycle_control_params``), in the time ``T_region_psf``. They go to the model
+        updates as ``deconvolve_params["region_psf_xds"]``. The largest side lobe of all of
+        them, ``MAX_SIDELOBE_ALL_REGIONS``, is for cycle control: one level for all regions
+        of a plane. The automatic mask takes the side lobe of the PSF of the image. The
+        attribute ``measurement_equation`` of the image gets the ``psf_region_size`` that
+        was used and the number of regions with a PSF, ``n_psf_region``.
         """
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
@@ -71,12 +81,25 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
 
         import time
 
+        import numpy as np
+
         from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
             imaging_setup_single_field,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
+            make_region_point_spread_functions,
+            region_margin,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+            default_psf_region_size,
         )
         from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
             add_tangent_plane_data_group,
         )
+        from astroviper.processing_functions.imaging.utils.cycle_control import (
+            complete_cycle_control_params,
+        )
+        from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
         start = time.time()
         add_tangent_plane_data_group(
@@ -87,6 +110,27 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         )
         T_tangent_plane = time.time() - start
 
+        # The size of the regions; None without them, or if no model update follows.
+        controls = complete_cycle_control_params(
+            cycle_control_params or {}, wide_field=True
+        )
+        psf_region_size, margin = None, 0.0
+        if controls.get("max_iter", 0) > 0 and controls.get("max_cycles") != 0:
+            if "psf_region_size" in controls:
+                psf_region_size = controls["psf_region_size"]
+            else:
+                psf_region_size = default_psf_region_size(
+                    ps_xdt, beam_models, beam_params, img_xds.frequency.values.max()
+                )
+        if psf_region_size is not None:
+            margin = region_margin(img_xds, psf_region_size)
+
+        phase_center = np.concatenate(
+            [
+                ms_xdt["observation_geometry_xds"].PHASE_CENTER_RA_DEC.values
+                for ms_xdt in ps_xdt.values()
+            ]
+        )
         timing_df, wide_field_products = imaging_setup_single_field(
             ps_xdt,
             img_xds,
@@ -106,10 +150,83 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             gridder=gridder,
             beam_models=beam_models,
             beam_params=beam_params,
-            psf_beam_overlap=True,
+            psf_beam_overlap=len(np.unique(phase_center, axis=0)) > 1,
+            margin=margin,
         )
         timing_df["T_wide_field_products"] += T_tangent_plane
-        return timing_df, {"deconvolve_params": {}, **wide_field_products}
+
+        deconvolve_params = {}
+        if psf_region_size is not None:
+            start = time.time()
+            region_psf_xds = make_region_point_spread_functions(
+                ps_xdt,
+                img_xds,
+                image_params,
+                wide_field_products,
+                psf_region_size,
+                controls["primary_beam_limit"],
+                _DATA_GROUP,
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                complex_dtype=np.complex64 if single_precision_image else np.complex128,
+                gridder=gridder,
+                image_data_group_name=image_data_group_out_name,
+                psf_fitting_method=psf_fitting_method,
+                kernels=kernels,
+            )
+            img_xds.attrs.setdefault("measurement_equation", {}).update(
+                psf_region_size=float(psf_region_size),
+                n_psf_region=region_psf_xds.sizes["region"],
+            )
+            largest = region_psf_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.max("region")
+            img_xds["MAX_SIDELOBE_ALL_REGIONS"] = largest.expand_dims(
+                polarization=img_xds.polarization, axis=-1
+            ).copy()
+            set_data_group_roles_xds(
+                img_xds,
+                image_data_group_out_name,
+                {"max_sidelobe_all_regions": "MAX_SIDELOBE_ALL_REGIONS"},
+            )
+            deconvolve_params["region_psf_xds"] = region_psf_xds
+            # Only the PSFs of the regions need it.
+            del wide_field_products["normalization_with_margin_xds"]
+            timing_df["T_region_psf"] = time.time() - start
+        return timing_df, {
+            "deconvolve_params": deconvolve_params,
+            **wide_field_products,
+        }
+
+    @staticmethod
+    def model_update(
+        img_xds,
+        deconvolver,
+        deconvolve_params,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="model",
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+    ):
+        """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.model_update` for a mosaic: with the ``region_psf_xds`` of :meth:`imaging_setup` in ``deconvolve_params`` region by region, by :func:`~astroviper.processing_functions.imaging.model_update.model_update_by_regions.model_update_by_regions`; without it with the PSF of the image."""
+        if not input_checked:
+            from astroviper.processing_functions.imaging.config_check import (
+                CUBE_MOSAIC,
+                check_model_update,
+            )
+
+            check_model_update(locals(), mode=CUBE_MOSAIC)
+
+        return ImagerCubeSingleField.model_update(
+            img_xds,
+            deconvolver,
+            deconvolve_params,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            kernels=kernels,
+            input_checked=True,
+        )
 
     @staticmethod
     def residual_update(

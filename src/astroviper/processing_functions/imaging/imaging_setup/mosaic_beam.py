@@ -48,6 +48,42 @@ def round_beam_radius(ps_xdt, beam_models, beam_params, frequency):
         :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
         the mean over the antennas with a baseline, at their mean elevation.
     """
+    radius, _ = _round_beam(ps_xdt, beam_models, beam_params, frequency)
+    return float(radius[-1])
+
+
+def default_psf_region_size(ps_xdt, beam_models, beam_params, frequency):
+    """Size of the regions of a mosaic that get a PSF of their own, if none is given.
+
+    Half the width (FWHM) of the beam of the gridder. The PSF changes with the place
+    because other pointings see a source there, so its scale is this width.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+    beam_models : list of dict or xarray.Dataset
+    beam_params : dict or None
+        As for :func:`round_beam_radius`.
+    frequency : float, Hz
+        The highest frequency of the image, where the beam is narrow. For a cube that is
+        imaged in parts it is that of the whole cube, so that all parts have the same
+        regions.
+
+    Returns
+    -------
+    float, rad
+    """
+    radius, power_beam = _round_beam(ps_xdt, beam_models, beam_params, frequency)
+    return 0.5 * float(round_beam_width(radius, power_beam[0]))
+
+
+def round_beam_width(radius, power_beam):
+    """Full width at half maximum (rad) of a round beam ``power_beam`` ``[n_radius]``."""
+    return 2.0 * np.interp(-0.5, -power_beam, radius)
+
+
+def _round_beam(ps_xdt, beam_models, beam_params, frequency):
+    """The radius ``[n_radius]`` and the power beam ``[1, n_radius]`` at one frequency."""
     beam_model_map, elevation = [], []
     for ms_xdt in ps_xdt.values():
         geometry_xds = ms_xdt["observation_geometry_xds"].dataset
@@ -63,7 +99,7 @@ def round_beam_radius(ps_xdt, beam_models, beam_params, frequency):
     # An antenna without data can have no direction.
     elevation = elevation[np.isfinite(elevation)]
     frequency = np.array([frequency])
-    radius, _ = make_round_beam(
+    return make_round_beam(
         pack_beam_models(
             beam_models,
             frequency,
@@ -74,7 +110,6 @@ def round_beam_radius(ps_xdt, beam_models, beam_params, frequency):
         frequency,
         elevation.mean() if elevation.size else None,
     )
-    return float(radius[-1])
 
 
 def apply_beam_overlap(img_xds, gcf_xds, image_data_group_name="residual"):

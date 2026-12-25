@@ -179,16 +179,11 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
 
 
 def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
-    """A Gaussian blob of 3 arcmin in a mosaic, cleaned down to the sidelobes. With whole
-    changes the restored image is at its best after two updates. The last change of the run
-    with the rule is too long, too."""
+    """A Gaussian blob of 3 arcmin in a mosaic, cleaned down to the sidelobes with one PSF
+    for the whole image. With whole changes the restored image is at its best after two
+    updates. The last change of the run with the rule is too long, too."""
     monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
-    sources = [
-        ((38 + 3 * i, 37 + 3 * j), 2.0 ** -(4 * (i**2 + j**2) / 9) * stokes)
-        for i in (-1, 0, 1)
-        for j in (-1, 0, 1)
-        for stokes in [np.array([1.0, 0.1, -0.06, 0.01])]
-    ]
+    sources = mosaic.blob((38, 37))
     ms_xdt = mosaic.observe(center=MOSAIC_CENTER, n_time=18, sources=sources)
     calls, residual_update = [], IMAGERS["cube_mosaic"].residual_update
 
@@ -201,11 +196,15 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
 
     def image(max_cycles):
         calls.clear()
-        controls = {"min_psf_fraction": 0.05, "max_psf_fraction": 0.05}
         img_xds, _, record = mosaic.image(
             [ms_xdt],
             center=MOSAIC_CENTER,
-            cycle_controls={**controls, "max_cycles": max_cycles},
+            cycle_controls={
+                "min_psf_fraction": 0.05,
+                "max_psf_fraction": 0.05,
+                "psf_region_size": None,
+                "max_cycles": max_cycles,
+            },
         )
         errors = field.errors(img_xds, sources)
         return errors["restored"].max(), errors["residual"].max(), record

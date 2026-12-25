@@ -152,6 +152,14 @@ CHAIN = {
     (f"{IM}/model_update/deconvolve.py", "hogbom_clean_many_threads"): KEYWORD,
     (f"{IM}/model_update/deconvolve.py", "_hogbom_clean"): KEYWORD,
     (f"{IM}/model_update/deconvolve.py", "asp_clean"): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "model_update_by_regions",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "model_update_by_regions.clean",
+    ): CLOSURE,
     (f"{IM}/normalization/normalize_image.py", "ifft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "fft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"): KEYWORD,
@@ -242,6 +250,7 @@ CHAIN = {
     ): KEYWORD,
     (f"{IM}/imager_cube_mosaic.py", "ImagerCubeMosaic.imaging_setup"): KEYWORD,
     (f"{IM}/imager_cube_mosaic.py", "ImagerCubeMosaic.residual_update"): KEYWORD,
+    (f"{IM}/imager_cube_mosaic.py", "ImagerCubeMosaic.model_update"): KEYWORD,
     (
         f"{IM}/imager_continuum_single_field.py",
         "ImagerContinuumSingleField.imaging_setup",
@@ -406,6 +415,19 @@ CHAIN = {
         f"{IM}/imaging_setup/make_point_spread_function.py",
         "make_point_spread_function_continuum_single_field",
     ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/make_region_point_spread_functions.py",
+        "make_region_point_spread_functions",
+    ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/make_region_point_spread_functions.py",
+        "_predict_source",
+    ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/make_region_point_spread_functions.py",
+        "_image_of_source",
+    ): KEYWORD,
+    (f"{IM}/residual_update/make_residual_image.py", "make_residual_image"): KEYWORD,
     (
         f"{IM}/residual_update/make_undeconvolved_image.py",
         "make_undeconvolved_image_single_field",
@@ -1870,8 +1892,8 @@ MUTANTS = {
     "a registry call without kernels": (
         "forwards",
         f"{IM}/model_update/deconvolve.py",
-        "        mask_cube=mask_arr,\n        kernels=kernels,\n",
-        "        mask_cube=mask_arr,\n",
+        "            mask_cube=mask_arr,\n            kernels=kernels,\n",
+        "            mask_cube=mask_arr,\n",
         "deconvolve -> DeconvolverHogbom.deconvolve: kernels is not passed on",
     ),
     "a registry read into a name, its method called without kernels": (

@@ -186,10 +186,10 @@ several pointings, with the imager `"cube_mosaic"`.
   exists, its visibilities (`predict_model_visibilities_single_field`:
   the gridder's `image_to_uv`, the turn to the correlation basis, then
   `make_visibility_model_single_field`) and the residual visibilities
-  (`calculate_residual_visibilities`); then grid the visibilities
-  (`make_undeconvolved_image_single_field`) and transform the grid to the
-  residual image (the gridder's `uv_to_image`), in the correlation basis,
-  and turn the image back to Stokes (`transform_polarization_basis`).
+  (`calculate_residual_visibilities`); then `make_residual_image` grids the
+  visibilities (`make_undeconvolved_image_single_field`), transforms the grid
+  to the residual image (the gridder's `uv_to_image`), in the correlation
+  basis, and turns the image back to Stokes (`transform_polarization_basis`).
 - **Masks and checks**, in `imaging_cycle`: after the first residual update
   `install_clean_mask` (`astroviper.processing_functions.imaging.utils.clean_mask`) puts `clean_mask` on
   the residual; with `auto_mask_params` the imager's `auto_mask` makes the
@@ -327,6 +327,8 @@ The layers, the stages and the cycles are the same. What is different:
     that build the PSF numerator — gridding the imaging weights *is* the first
     step of forming the PSF; `make_subtraction_point_spread_function_single_field`
     for `exact_psf_subtraction`).
+  - PSFs of the regions of a mosaic:
+    `imaging_setup/make_region_point_spread_functions.py`.
   - Primary beam: `primary_beam/make_primary_beam.py`
     (`make_primary_beam_single_field`, evaluated with
     `antenna_beams/symmetric_beams.py::symmetric_beam_response`).
@@ -344,6 +346,8 @@ The layers, the stages and the cycles are the same. What is different:
     (`calculate_residual_visibilities`).
   - Gridding (vis → uv grid): `residual_update/make_visibility_grid.py`
     (`add_visibility_grid_single_field`).
+  - Residual image (gridding, FFT, Stokes): `residual_update/make_residual_image.py`
+    (`make_residual_image`).
   - Undeconvolved (dirty/residual) image gridding: `residual_update/make_undeconvolved_image.py`
     (`make_undeconvolved_image_single_field`).
 - **Used by the setup and the residual update**:
@@ -382,6 +386,8 @@ The layers, the stages and the cycles are the same. What is different:
     `model_update/deconvolvers/hogbom` (C++),
     `model_update/deconvolvers/aspclean` (C++), and for continuum imaging
     `model_update/deconvolvers/mtmfs` (C++).
+  - Regions of a mosaic, each with its own PSF:
+    `model_update/model_update_by_regions.py`, called by `deconvolve`.
 - **Conclude**:
   - Restore: `imaging_conclude/restore.py` (`restore_image`) — clean-beam-convolved model plus
     residual (FFT convolution, clean beam built from the residual group's
@@ -429,11 +435,11 @@ the PSF builder (`make_point_spread_function_single_field`:
 `add_uv_sampling_grid_single_field` and the gridder's `uv_to_image`) and
 `float_dtype` to the primary beam; every residual update
 (`ImagerCubeSingleField.residual_update`) derives `complex_dtype` and
-forwards it to the gridder's `image_to_uv`, to `make_undeconvolved_image_single_field`
-(`add_visibility_grid_single_field`) and to the gridder's
-`uv_to_image`; for the anti-alias gridder these are `fft_norm_img_xds` and
-`ifft_norm_img_xds`. The cube imager's `imaging_setup` derives it for the
-PSF of twice the image size. On-disk Zarr
+forwards it to the gridder's `image_to_uv` and to `make_residual_image`, for
+`make_undeconvolved_image_single_field` (`add_visibility_grid_single_field`) and the
+gridder's `uv_to_image`; for the anti-alias gridder the two transforms are
+`fft_norm_img_xds` and `ifft_norm_img_xds`. The cube imager's `imaging_setup`
+derives it for the PSF of twice the image size. On-disk Zarr
 dtypes follow via `create_empty_data_variables_on_disk(double_precision=not
 single_precision_image)`.
 

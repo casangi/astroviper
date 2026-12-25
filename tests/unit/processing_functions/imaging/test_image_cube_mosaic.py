@@ -18,6 +18,9 @@ from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
 )
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.processing_functions.imaging.imaging_setup import (
+    make_region_point_spread_functions as region_psfs,
+)
 from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
     round_beam_radius,
 )
@@ -34,6 +37,8 @@ from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images im
 )
 
 CENTERS = {"circular": (1.0, np.radians(-20.0)), "linear": (1.0, np.radians(75.0))}
+# The default is half the width of the beam, 7 arcmin: 4 x 4 regions of 18 x 20 pixels.
+TWO_BY_TWO_REGIONS = {"psf_region_size": 13.5 * field.ARCMIN}
 
 
 @pytest.fixture(autouse=True)
@@ -47,19 +52,74 @@ def _observation(basis):
     return mosaic.observe(basis, center=CENTERS[basis])
 
 
+@pytest.fixture(scope="module")
+def made_region_psfs():
+    return {}
+
+
+@pytest.fixture
+def region_psfs_made_once(made_region_psfs, monkeypatch):
+    """The first test makes the PSFs of the regions for all tests that image
+    ``_observation(basis)``, or other sources with the same baselines and weights."""
+    make = region_psfs.make_region_point_spread_functions
+
+    def make_once(ps_xdt, *args, **kwargs):
+        basis = ps_xdt["ms_0"].polarization.values[0]
+        if basis not in made_region_psfs:
+            made_region_psfs[basis] = make(ps_xdt, *args, **kwargs)
+        return made_region_psfs[basis]
+
+    monkeypatch.setattr(region_psfs, "make_region_point_spread_functions", make_once)
+
+
 def _largest(errors):
     return {name: values.max() for name, values in errors.items()}
 
 
-@pytest.mark.parametrize("basis", CENTERS)
-def test_the_model_and_the_images_are_the_true_sky(basis):
-    img_xds, timing_df, _ = mosaic.image([_observation(basis)], basis, CENTERS[basis])
+@pytest.mark.parametrize(
+    "basis, controls, n_region",
+    [("circular", {}, 16), ("linear", TWO_BY_TWO_REGIONS, 4)],
+)
+def test_the_model_and_the_images_are_the_true_sky(
+    basis, controls, n_region, region_psfs_made_once
+):
+    img_xds, timing_df, _ = mosaic.image(
+        [_observation(basis)], basis, CENTERS[basis], cycle_controls=controls
+    )
     error = _largest(field.errors(img_xds, mosaic.SOURCES))
     assert max(error.values()) < 1e-6, error
     assert timing_df.n_cycles.item() <= 14
     record = img_xds.attrs["measurement_equation"]
     assert record["tangent_point_ra_dec"] == pytest.approx(CENTERS[basis], abs=1e-15)
     assert record["n_phase_center"] == 9 and record["n_time_outside_image"] == 0
+    size = controls.get("psf_region_size", 7.0 * field.ARCMIN)
+    assert record["psf_region_size"] == pytest.approx(size, rel=0.1)
+    assert record["n_psf_region"] == n_region
+
+
+def test_extended_emission_at_the_corner_of_four_regions(region_psfs_made_once):
+    """The errors are parts of the peak of the restored image. The restored image has a
+    larger one than the residual: the 36 baselines hardly see some patterns of the blob."""
+    sources = mosaic.blob((36, 40))
+    ms_xdt = mosaic.observe(center=CENTERS["circular"], sources=sources)
+    img_xds, _, _ = mosaic.image(
+        [ms_xdt],
+        center=CENTERS["circular"],
+        cycle_controls={
+            "max_cycles": 23,
+            "min_psf_fraction": 0.25,
+            "max_psf_fraction": 0.25,
+        },
+    )
+    planes = img_xds.isel(time=0, frequency=0)
+    peak = planes.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.max().item()
+    brightest = max(stokes[0] for _, stokes in sources)
+    error = _largest(field.errors(img_xds, sources))
+    assert error["residual"] * brightest / peak < 2e-5, error
+    assert error["restored"] * brightest / peak < 1e-2, error
+    found = (planes.SKY_MODEL / planes.PRIMARY_BEAM).sum(["l", "m"])
+    flux = np.sum([stokes for _, stokes in sources], axis=0)
+    np.testing.assert_allclose(found, flux, rtol=0, atol=1e-3 * flux[0])
 
 
 def test_the_images_do_not_depend_on_the_division_of_the_data():
@@ -74,7 +134,7 @@ def test_the_images_do_not_depend_on_the_division_of_the_data():
         mosaic.image(
             measurement_sets,
             center=CENTERS["circular"],
-            cycle_controls={"max_cycles": 1},
+            cycle_controls={"max_cycles": 1, "psf_region_size": None},
             clean_mask=mask,
             image_data_variables_keep=[
                 "point_spread_function",
@@ -169,6 +229,7 @@ def test_flags_a_dead_antenna_and_a_channel_without_data():
         [ms_xdt],
         center=CENTERS["circular"],
         frequency=(3.0e9, 3.1e9),
+        cycle_controls=TWO_BY_TWO_REGIONS,
         # The other method raises an error for a channel without data.
         psf_fitting_method="astroviper",
     )
@@ -192,6 +253,8 @@ def test_options_lead_to_the_same_sky():
         cycle_controls={
             "max_cycles": "auto",
             "threshold": 0.0,
+            # These two need one PSF for the whole image.
+            "psf_region_size": None,
             "clean_box": (16, 72, 10, 65),
             "record_iteration_history": True,
         },
@@ -205,6 +268,21 @@ def test_options_lead_to_the_same_sky():
     for fields in record.values():
         history = fields["iteration_peak_residual"]
         assert [len(cycle) for cycle in history] == list(fields["iter_done"])
+
+
+def test_the_automatic_mask_of_an_image_with_regions(region_psfs_made_once):
+    """The mask needs the side lobe of the PSF of the image, 0.11. With that of all regions,
+    0.25, which cycle control has, it would leave out sources."""
+    img_xds, _, record = mosaic.image(
+        [_observation("circular")], center=CENTERS["circular"], auto_mask_params={}
+    )
+    mask = img_xds.MASK.values[0, 0, 0]
+    assert all(mask[pixel] for pixel, _ in mosaic.SOURCES) and mask.mean() < 0.5
+    assert field.errors(img_xds, mosaic.SOURCES)["restored"][0, 0] < 2e-3
+    level = img_xds.MAX_SIDELOBE_ALL_REGIONS.values[0, 0]
+    assert np.all(level > 2 * img_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.values[0, 0])
+    for plane, fields in record.items():
+        assert fields["max_psf_sidelobe"] == level[plane.pol]
 
 
 def _setup(imager, measurement_sets, *args, **kwargs):
@@ -254,8 +332,9 @@ def test_one_pointing_gives_the_images_of_the_imager_of_one_field():
     for imager in ("cube_single_field", "cube_mosaic"):
         ps_xdt, img_xds, normalization_xds, residual_image = _setup(imager, [ms_xdt])
         weights = ps_xdt["ms_0"].WEIGHT_IMAGING.values
-        primary_beam, sensitivity = img_xds.PRIMARY_BEAM, normalization_xds.SENSITIVITY
-        found.append([weights, primary_beam, sensitivity, residual_image()])
+        psf, primary_beam = img_xds.POINT_SPREAD_FUNCTION, img_xds.PRIMARY_BEAM
+        sensitivity = normalization_xds.SENSITIVITY
+        found.append([weights, psf, primary_beam, sensitivity, residual_image()])
     for of_one_field, of_mosaic in zip(*found, strict=True):
         np.testing.assert_allclose(of_mosaic, of_one_field, rtol=0, atol=1e-10)
 

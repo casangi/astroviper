@@ -53,6 +53,7 @@ IMAGING_TIMING_PHASES = [
             ("beams of the antennas", "T_prep_wide_field_products"),
             ("pol transform", "T_prep_transform_pol"),
             ("psf gaussian fit", "T_prep_psf_fit"),
+            ("psfs of the regions", "T_prep_region_psf"),
         ],
     ),
     (

@@ -1,0 +1,374 @@
+"""The model update of a mosaic region by region: against one of the whole image, and on
+planes calculated by hand."""
+
+import re
+
+import numpy as np
+import pytest
+import toolviper.utils.logger as logger
+import xarray as xr
+
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.processing_functions.imaging.model_update import (
+    model_update_by_regions as by_regions,
+)
+from astroviper.processing_functions.imaging.model_update.deconvolve import deconvolve
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
+)
+from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+    model_update_by_regions,
+)
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    MODEL_UPDATE_ALGORITHM,
+    MODEL_UPDATE_CONTINUE,
+    MODEL_UPDATE_DIVERGENCE,
+    MODEL_UPDATE_MAX_ITER_PER_CYCLE,
+    MODEL_UPDATE_THRESHOLD_PER_CYCLE,
+)
+
+DIMS = ("time", "frequency", "polarization", "l", "m")
+
+
+def _region_psfs(psf, squares, region_of_square=None):
+    """The dataset of ``make_region_point_spread_functions`` for one channel, with one PSF
+    ``[region, l_window, m_window]`` for each square."""
+    if region_of_square is None:
+        region_of_square = np.arange(len(squares))
+    dims = ("time", "frequency", "region", "l_window", "m_window")
+    return xr.Dataset(
+        {
+            "POINT_SPREAD_FUNCTION": (dims, np.asarray(psf, np.float32)[None, None]),
+            "SQUARE_PIXELS": (("square", "l_m_limit"), np.array(squares)),
+            "REGION_OF_SQUARE": (("frequency", "square"), [region_of_square]),
+        }
+    )
+
+
+def _image():
+    """Two planes of 24 x 30 pixels with sources and noise, and their PSF with twice as
+    many pixels: a sum of 40 cosines, times a Gaussian."""
+    rng = np.random.default_rng(1)
+    n_l, n_m = 24, 30
+    u, v = rng.normal(0.0, 0.09, (2, 40, 1, 1))
+    l, m = np.arange(-n_l, n_l)[:, None], np.arange(-n_m, n_m)  # noqa: E741
+    psf = np.cos(2 * np.pi * (u * l + v * m)).mean(axis=0)
+    psf = (psf * np.exp(-(l**2 + m**2) / 800)).astype(np.float32)
+    residual = rng.normal(0.0, 0.003, (1, 1, 2, n_l, n_m)).astype(np.float32)
+    sources = [(0, 9, 11, 1.0), (0, 10, 13, 0.5), (0, 20, 4, 0.7), (1, 5, 20, -0.4)]
+    for plane, i, j, flux in sources:
+        residual[0, 0, plane] += flux * psf[n_l - i : -i, n_m - j : -j]
+    psf_of_image = psf[n_l // 2 : -(n_l // 2), n_m // 2 : -(n_m // 2)]
+    mask = np.zeros(residual.shape, bool)
+    mask[..., 2:, 3:28] = True
+    group = {
+        "sky": "SKY_RESIDUAL",
+        "point_spread_function": "PSF",
+        "max_sidelobe_point_spread_function": "SIDE_LOBE",
+        "mask": "MASK",
+        "primary_beam": "PRIMARY_BEAM",
+    }
+    img_xds = xr.Dataset(
+        {
+            "SKY_RESIDUAL": (DIMS, residual),
+            "PSF": (DIMS, np.broadcast_to(psf_of_image, residual.shape).copy()),
+            "SIDE_LOBE": (DIMS[:3], np.full((1, 1, 2), 0.3)),
+            "MASK": (DIMS, mask),
+            "PRIMARY_BEAM": (DIMS, np.ones(residual.shape, np.float32)),
+        },
+        coords={
+            "time": [0.0],
+            "frequency": [3.0e9],
+            "polarization": ["I", "Q"],
+            "l": -1e-4 * np.arange(-n_l // 2, n_l // 2),
+            "m": 1e-4 * np.arange(-n_m // 2, n_m // 2),
+        },
+        attrs={"data_groups": {"residual": group}},
+    )
+    return img_xds, psf
+
+
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+def test_one_region_is_the_model_update_of_the_image(deconvolver):
+    """The same bits and the same record, also when a model exists."""
+    of_image, psf = _image()
+    of_region = of_image.copy(deep=True)
+    n_l, n_m = of_image.sizes["l"], of_image.sizes["m"]
+    with_regions = {"region_psf_xds": _region_psfs([psf], [(0, n_l, 0, n_m)])}
+    without = {}
+    if deconvolver == "hogbom":
+        without["exact_psf_subtraction"] = True
+        shape = (1, 1, 2, *psf.shape)
+        without["subtraction_psf_cube"] = np.broadcast_to(psf, shape).copy()
+    for threshold, max_iter in ((0.2, 1000), (0.02, 1000), (0.001, 30)):
+        params = {
+            "gain": 0.2,
+            "max_iter_per_cycle_updated": max_iter,
+            "threshold_per_cycle": threshold,
+        }
+        expected = deconvolve(of_image, deconvolver, {**params, **without})
+        found, timing_df = IMAGERS["cube_mosaic"].model_update(
+            of_region, deconvolver, {**params, **with_regions}
+        )
+        assert "T_deconvolve" in timing_df
+        for name in ("SKY_MODEL", "SKY_RESIDUAL"):
+            assert np.array_equal(of_region[name], of_image[name]), name
+        assert found.keys() == expected.keys()
+        for plane, fields in expected.items():
+            assert fields["iter_done"][0] > 0
+            assert found[plane] == {**fields, "n_diverged_windows": [0]}
+
+
+@pytest.mark.parametrize(
+    "squares, n_channel, got",
+    [([(0, 24, 0, 28)], 1, (1, 1, 24, 28)), ([(0, 24, 0, 30)], 2, (1, 2, 24, 30))],
+)
+def test_the_psfs_of_another_image_are_refused(squares, n_channel, got):
+    img_xds, psf = _image()
+    region_psf_xds = _region_psfs([psf], squares).isel(frequency=n_channel * [0])
+    before = img_xds.copy(deep=True)
+    message = re.escape(f"pixels of the image, (1, 1, 24, 30), got {got}")
+    with pytest.raises(ValueError, match=message):
+        deconvolve(img_xds, "hogbom", {"region_psf_xds": region_psf_xds})
+    assert img_xds.identical(before)
+
+
+# Four squares of 10 x 12 pixels. A window has 5 rows and 6 columns more on each side.
+SQUARES = [(0, 10, 0, 12), (0, 10, 12, 24), (10, 20, 0, 12), (10, 20, 12, 24)]
+# The second source is in the window of the first one, but not in its square.
+A, B, C, D = (3, 4), (12, 5), (15, 20), (4, 20)
+SKY = {A: 1.0, B: 0.7, C: -0.6, D: 0.3}
+
+
+def _point_psfs():
+    """The PSF 1 at one pixel, for each of the four squares."""
+    psf = np.zeros((4, 40, 48))
+    psf[:, 20, 24] = 1.0
+    return psf
+
+
+def _clean(
+    psf, max_iter, deconvolver="hogbom", outside_mask=(), sky=SKY, **deconvolve_params
+):
+    """Clean the sources down to 0.1 with a gain of one half, each plane with its own
+    ``max_iter``. The mask of the last plane does not have the pixels ``outside_mask``.
+    Returns the residual, the model and the results."""
+    n_plane = len(max_iter)
+    residual = np.zeros((1, 1, n_plane, 20, 24), np.float32)
+    mask = np.ones(residual.shape, bool)
+    for pixel in outside_mask:
+        mask[(0, 0, -1, *pixel)] = False
+    for pixel, flux in sky.items():
+        residual[(..., *pixel)] = flux
+    model = np.zeros_like(residual)
+    results = model_update_by_regions(
+        deconvolver,
+        _region_psfs(psf, SQUARES),
+        residual,
+        model,
+        mask if outside_mask else None,
+        np.reshape(max_iter, (1, 1, n_plane)),
+        np.full((1, 1, n_plane), 0.1),
+        {"gain": 0.5, "max_iter_divergence": 5, **deconvolve_params},
+    )
+    return (
+        residual[0, 0],
+        model[0, 0],
+        {k: v[0, 0].tolist() for k, v in results.items()},
+    )
+
+
+def test_the_iterations_and_stop_codes_of_a_plane():
+    """The number of iterations is that of the halves down to 0.1. In the window of the
+    first source there is the second one, whose three iterations count, too. It is not in
+    the mask of the last plane."""
+    max_iter = [100, 9, 0, 100]
+    residual, model, results = _clean(_point_psfs(), max_iter, outside_mask=(B, D))
+    assert results == {
+        "iterations_performed": [3 + 4 + 3 + 3 + 2, 9, 0, 4 + 3],
+        "stop_code": [
+            MODEL_UPDATE_THRESHOLD_PER_CYCLE,
+            MODEL_UPDATE_MAX_ITER_PER_CYCLE,
+            MODEL_UPDATE_CONTINUE,
+            MODEL_UPDATE_THRESHOLD_PER_CYCLE,
+        ],
+        "diverged": 4 * [False],
+        "n_diverged_windows": 4 * [0],
+    }
+    n_iter = [
+        {A: 4, B: 3, C: 3, D: 2},
+        {A: 4, B: 2, C: 0, D: 0},  # they end in the second region
+        dict.fromkeys(SKY, 0),
+        {A: 4, B: 0, C: 3, D: 0},
+    ]
+    for plane, of_source in enumerate(n_iter):
+        of_model, of_residual = np.zeros((2, 20, 24))
+        for pixel, flux in SKY.items():
+            of_residual[pixel] = flux * 0.5 ** of_source[pixel]
+            of_model[pixel] = flux - of_residual[pixel]
+        np.testing.assert_allclose(model[plane], of_model, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(residual[plane], of_residual, rtol=0, atol=1e-6)
+
+
+def test_a_region_that_diverges_does_not_stop_the_others(monkeypatch):
+    """The PSF of the third square has more than its peak two rows below. The first source
+    is in the last row, where this does no harm, and the second one is not. So the residual
+    of the window is smallest after the first iteration, and only this one counts. In the
+    second plane there is no first source: nothing goes into the model."""
+    messages = []
+    monkeypatch.setattr(
+        logger, "warning", lambda message, **_: messages.append(message)
+    )
+    psf = _point_psfs()
+    psf[2, 20 + 2, 24] = 2.5
+    first = (19, 8)
+    sky = {first: 0.9, B: 0.7, C: -0.6, A: 1.0}
+    _, model, results = _clean(psf, [1000], sky=sky)
+    assert results["stop_code"] == [MODEL_UPDATE_DIVERGENCE] and results["diverged"][0]
+    assert results["n_diverged_windows"] == [1]
+    # A window has a source beside its square, too: A and B, then the kept run, then C and
+    # what is left of the first source.
+    assert results["iterations_performed"] == [(4 + 3) + 1 + (3 + 3)]
+    for pixel in (A, C):
+        assert abs(sky[pixel] - model[(0, *pixel)]) < 0.1
+    assert model[(0, *first)] == pytest.approx(0.45)
+    assert np.count_nonzero(model[0, 10:, :12]) == 1
+    (message,) = messages
+    assert "'hogbom' diverged" in message and "1 in the plane (0, 0, 0)" in message
+
+    _, model, results = _clean(psf, [1000], sky={B: 0.7})
+    assert results["stop_code"] == [MODEL_UPDATE_DIVERGENCE]
+    assert results["iterations_performed"] == [0] and not model.any()
+
+
+@pytest.mark.parametrize(
+    "deconvolver, largest_n_direct", [("hogbom", 4), ("hogbom", 0), ("asp", 4)]
+)
+def test_a_window_has_the_whole_response_to_its_components(
+    deconvolver, largest_n_direct, monkeypatch
+):
+    """The source is at one end of its square, and its side lobe at the other end: farther
+    away than half of the window. With 0 the response comes from FFTs."""
+    monkeypatch.setattr(by_regions, "_LARGEST_N_DIRECT", largest_n_direct)
+    psf = _point_psfs()
+    psf[:, 20, [24 - 10, 24 + 10]] = 0.4
+    sky = {(3, 1): 1.0, (3, 11): 0.4}
+    residual, model, _ = _clean(
+        psf,
+        [1000],
+        deconvolver,
+        sky=sky,
+        # They can put flux on every place that is above the threshold.
+        **({"asp_residual_components": False} if deconvolver == "asp" else {}),
+    )
+    assert np.abs(residual).max() < 0.1
+    assert model[0, 3, 1] == pytest.approx(1.0, abs=0.1)
+    assert np.count_nonzero(model) == 1
+
+
+class OnlyCounts:
+    """A deconvolver that finds nothing. It says that it had as many iterations as
+    ``n_iter`` has for each square, or all that it may have."""
+
+    subtracts_double_size_psf = False
+    n_iter, calls = iter(()), []
+
+    @classmethod
+    def deconvolve(cls, **arguments):
+        cls.calls.append(arguments)
+        limit = arguments["deconvolve_params"]["max_iter_per_cycle_updated"]
+        n_iter = min(limit, next(cls.n_iter))
+        shape = arguments["residual_cube"].shape[:3]
+        return {
+            "iterations_performed": np.full(shape, n_iter),
+            "stop_code": np.full(shape, MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+            "iteration_residual_rms": [[[np.ones(n_iter)]]],
+        }
+
+
+@pytest.fixture
+def only_counts(monkeypatch):
+    def set_iterations(n_iter):
+        monkeypatch.setattr(OnlyCounts, "n_iter", iter(n_iter))
+
+    monkeypatch.setitem(DECONVOLVERS, "only_counts", OnlyCounts)
+    monkeypatch.setattr(OnlyCounts, "calls", [])
+    return set_iterations
+
+
+def test_the_border_of_a_window(only_counts):
+    """It has the residual outside the mask, where Asp measures the noise. The window of the
+    first square has 15 x 18 pixels, and half of them more on each side."""
+    only_counts([1])
+    _clean(_point_psfs(), [1], "only_counts", outside_mask=(B, D))
+    (call,) = OnlyCounts.calls
+    residual, mask = np.zeros((29, 36)), np.zeros((29, 36), bool)
+    mask[7:-7, 9:-9] = True
+    mask[7 + B[0], 9 + B[1]] = False
+    for pixel in (A, B, D):  # C is in the mask
+        residual[7 + pixel[0], 9 + pixel[1]] = SKY[pixel]
+    np.testing.assert_array_equal(call["mask_cube"][0, 0, 0], mask)
+    np.testing.assert_allclose(call["residual_cube"][0, 0, 0], residual)
+    assert call["psf_cube"].shape == (1, 1, 1, 29, 36)
+
+
+@pytest.mark.parametrize(
+    "max_iter, n_iter, limits",
+    [
+        # What the first square does not need is for the others.
+        (1000, [10, 1000, 1000, 1000], [250, 330, 330, 330]),
+        (300, 3 * [1000], 3 * [100]),
+        (50, [1000], [50]),
+    ],
+)
+def test_no_square_takes_the_iterations_of_the_others(
+    max_iter, n_iter, limits, only_counts
+):
+    only_counts(n_iter)
+    _, _, results = _clean(_point_psfs(), [max_iter], "only_counts")
+    params = [call["deconvolve_params"] for call in OnlyCounts.calls]
+    assert [of_call["max_iter_per_cycle_updated"] for of_call in params] == limits
+    assert results["stop_code"] == [MODEL_UPDATE_MAX_ITER_PER_CYCLE]
+
+
+@pytest.mark.parametrize(
+    "of_squares, of_plane",
+    [
+        # The iterations of each square and its stop code.
+        ([(3, 2), (5, 2), (1, 2), (1, 2)], MODEL_UPDATE_THRESHOLD_PER_CYCLE),
+        ([(3, 5), (5, 5), (1, 5), (1, 5)], MODEL_UPDATE_ALGORITHM),
+        ([(3, 2), (5, 5), (1, 2), (1, 2)], MODEL_UPDATE_ALGORITHM),
+        ([(3, 2), (5, 4), (1, 1), (1, 2)], MODEL_UPDATE_DIVERGENCE),
+        ([(3, 2), (97, 1)], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+        # Asp has no code for a limit that its first components spend.
+        ([(3, 2), (97, 0)], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+        # It does nothing where the residual is not a number.
+        ([(0, 0)], MODEL_UPDATE_CONTINUE),
+    ],
+)
+def test_the_stop_code_of_a_plane(of_squares, of_plane, monkeypatch):
+    calls = iter(of_squares)
+
+    class Deconvolver:
+        subtracts_double_size_psf = False
+
+        @staticmethod
+        def deconvolve(residual_cube, deconvolve_params, **_):
+            # A window that diverged is cleaned again, without a history.
+            is_first = deconvolve_params["record_iteration_history"]
+            n_iter, code = next(calls) if is_first else (1, 1)
+            shape = residual_cube.shape[:3]
+            return {
+                "iterations_performed": np.full(shape, n_iter),
+                "stop_code": np.full(shape, code),
+                "n_point_components": np.full(shape, n_iter - 1),
+                "iteration_residual_rms": [[[np.ones(n_iter)]]],
+            }
+
+    monkeypatch.setitem(DECONVOLVERS, "of_squares", Deconvolver)
+    _, _, results = _clean(_point_psfs(), [100], deconvolver="of_squares")
+    assert list(calls) == [], "each of these squares must be cleaned once"
+    n_iter = sum(1 if code == MODEL_UPDATE_DIVERGENCE else n for n, code in of_squares)
+    assert results["stop_code"] == [of_plane]
+    assert results["iterations_performed"] == [n_iter]
+    assert results["n_point_components"] == [n_iter - len(of_squares)]

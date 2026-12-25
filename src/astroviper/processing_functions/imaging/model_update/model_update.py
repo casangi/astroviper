@@ -28,7 +28,9 @@ def model_update_cube_single_field(
     deconvolver : str
         Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
         (C++, threaded across *and* within planes -- faster when there are
-        few planes, e.g. single-channel imaging) or ``"asp"``.
+        few planes, e.g. single-channel imaging) or ``"asp"``. The regions of a
+        mosaic (``psf_region_size``) are cleaned one plane after the other, where
+        ``"hogbom"`` has one thread only.
     deconvolve_params : dict
         Per-cycle deconvolution / iteration control parameters passed straight
         to the deconvolver: ``gain``, the absolute ``threshold`` (floor) and

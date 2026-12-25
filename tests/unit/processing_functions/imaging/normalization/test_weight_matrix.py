@@ -319,9 +319,9 @@ def test_fast_kernel_gives_the_same_sums(tmp_path):
     xr.testing.assert_allclose(sums, expected, rtol=1e-12, atol=1e-12 * scale)
 
 
-def _normalization(observation, img_xds, n_power=0, round_beam=None):
+def _normalization(observation, img_xds, n_power=0, **options):
     ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
-    sums = make_weight_sums(ps_xdt, img_xds, responses, "base", round_beam=round_beam)
+    sums = make_weight_sums(ps_xdt, img_xds, responses, "base", **options)
     return sums, make_normalization(sums, n_power)
 
 
@@ -475,7 +475,7 @@ def test_one_round_beam_over_the_whole_sky():
     np.testing.assert_allclose(primary_beam[0], power, atol=1e-4)
     # For one pointing it does not depend on the beam of a gridder, where this is strong.
     round_beam = make_round_beam(observation.response["beam_models"], [0], frequency)
-    _, with_beam = _normalization(observation, empty, 1, round_beam)
+    _, with_beam = _normalization(observation, empty, 1, round_beam=round_beam)
     of_gridder, strong = effective_primary_beam(with_beam, empty)[0], power > 0.05
     np.testing.assert_allclose(of_gridder[strong], power[strong], atol=1e-3)
 
@@ -637,6 +637,32 @@ def test_only_finite_sums_with_one_raster_can_be_added():
         total[name].values.flat[0] = np.nan
         with pytest.raises(ValueError, match=f"{name} must be finite"):
             make_normalization(total)
+
+
+def test_a_margin_does_not_change_the_normalization_of_the_image():
+    """And with the margin there is one for the places beside the image: that of a larger
+    image, up to the best place of the raster, where ``P`` is 1."""
+    observation = _observation("linear", -0.35, [0, 1, 0], 2e-3)
+    # The larger image has 5 more pixels of 2e-3 rad at each end.
+    img_xds, larger_xds = (_image(CENTER, 2 * n, 2 * n + 2, 2e-3) for n in (4, 9))
+    of_image, normalization_xds = _normalization(observation, img_xds)
+    sums, with_the_same_sums = _normalization(observation, img_xds, margin=0.01)
+    n_margin_nodes = np.ceil(0.01 / of_image.raster_step)
+    assert sums.n_margin_nodes == n_margin_nodes
+    assert sums.sizes["l_raster"] == of_image.sizes["l_raster"] + 2 * n_margin_nodes
+    xr.testing.assert_identical(with_the_same_sums, normalization_xds)
+
+    with_margin = make_normalization(sums, with_margin=True)
+    of_larger_image = _normalization(observation, larger_xds)[1]
+    found, expected = (
+        effective_primary_beam(xds, larger_xds)[0]
+        for xds in (with_margin, of_larger_image)
+    )
+    np.testing.assert_allclose(found, expected, rtol=1e-3)
+    assert expected.min() < 0.6 * expected.max()
+
+    with pytest.raises(ValueError, match="only sums with the same raster"):
+        make_normalization(sums + of_image)
 
 
 @pytest.mark.parametrize(

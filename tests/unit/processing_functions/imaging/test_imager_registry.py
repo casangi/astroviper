@@ -89,7 +89,7 @@ DEFINED = {
         "model_update",
         "imaging_conclude",
     ),
-    "cube_mosaic": ("imaging_setup", "residual_update"),
+    "cube_mosaic": ("imaging_setup", "residual_update", "model_update"),
     "continuum_single_field": (
         "imaging_setup",
         "residual_update",

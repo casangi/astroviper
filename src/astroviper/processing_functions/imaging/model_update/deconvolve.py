@@ -118,6 +118,11 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           subtracts, as
           :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.make_subtraction_point_spread_function_single_field`
           makes it. Read by :func:`deconvolve` only.
+        - ``region_psf_xds`` : xarray.Dataset, the PSFs of the regions of a mosaic, as
+          :func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_region_point_spread_functions`
+          makes them. Read by :func:`deconvolve` only, which then cleans region by region.
+          ``clean_box``, ``record_iteration_history`` and ``exact_psf_subtraction`` need
+          one PSF for the image and are refused beside it.
         - ``asp_stop_after_hogbom_run`` : bool, end an Asp model update after
           a Hogbom run as CASA and LibRA do (see :func:`asp_clean`). Default
           ``False``.
@@ -694,7 +699,8 @@ def deconvolve(
         (see :func:`~astroviper.processing_functions.imaging.config_check.param_check_model_update.check_deconvolver_capability`), or if
         ``exact_psf_subtraction`` is set without a ``subtraction_psf_cube``
         of the PSF's ``(time, frequency, polarization)`` shape and twice the
-        image size.
+        image size, or if ``region_psf_xds`` is for other times, channels or
+        pixels than those of the image.
 
     Notes
     -----
@@ -707,6 +713,10 @@ def deconvolve(
       either side of the component along each axis (see
       :func:`hogbom_clean` and :func:`hogbom_clean_many_threads`). The
       image-sized PSF gives ``max_psf_sidelobe`` either way.
+    - With ``deconvolve_params["region_psf_xds"]`` each region of the image is cleaned
+      with its own PSF
+      (:func:`~astroviper.processing_functions.imaging.model_update.model_update_by_regions.model_update_by_regions`),
+      and the PSF of the image is not used.
     - Deconvolution is performed independently on each
       ``(time, frequency, polarization)`` plane; parallelization across
       planes happens inside the C++ binding.
@@ -756,9 +766,10 @@ def deconvolve(
     residual_name = data_group_in["sky"]
     psf_name = data_group_in["point_spread_function"]
     model_name = data_group_out["sky"]
-    max_sidelobe_point_spread_function_name = data_group_out[
-        "max_sidelobe_point_spread_function"
-    ]
+    # The regions of a mosaic have one level, that of cycle control.
+    max_sidelobe_name = data_group_out.get(
+        "max_sidelobe_all_regions", data_group_out["max_sidelobe_point_spread_function"]
+    )
 
     subtraction_psf_cube = None
     if exact_psf_subtraction:
@@ -770,6 +781,17 @@ def deconvolve(
             raise ValueError(
                 "exact_psf_subtraction needs deconvolve_params"
                 f"['subtraction_psf_cube'] of shape {expected}; got {got}."
+            )
+
+    region_psf_xds = (deconvolve_params or {}).get("region_psf_xds")
+    if region_psf_xds is not None:
+        nt, nf, _, n_l, n_m = img_xds[residual_name].shape
+        squares_end = region_psf_xds.SQUARE_PIXELS.values[:, 1::2].max(axis=0)
+        got = (*region_psf_xds.POINT_SPREAD_FUNCTION.shape[:2], *squares_end.tolist())
+        if got != (nt, nf, n_l, n_m):
+            raise ValueError(
+                "deconvolve_params['region_psf_xds'] must be for the times, channels and "
+                f"pixels of the image, {(nt, nf, n_l, n_m)}, got {got}."
             )
 
     if model_name not in img_xds.data_vars:
@@ -831,7 +853,7 @@ def deconvolve(
     )
     model_arr = img_xds[model_name].values
     max_psf_sidelobe = img_xds[
-        max_sidelobe_point_spread_function_name
+        max_sidelobe_name
     ].values  # time, frequency, polarization
 
     # Pass the optional mask buffer through unchanged. In particular, do not
@@ -857,16 +879,35 @@ def deconvolve(
         DECONVOLVERS,
     )
 
-    results = DECONVOLVERS[deconvolver].deconvolve(
-        residual_cube=residual_arr,
-        psf_cube=psf_arr,
-        model_cube=model_arr,
-        deconvolve_params=deconvolve_params,
-        processing_function_threads=processing_function_threads,
-        mask_cube=mask_arr,
-        kernels=kernels,
-        input_checked=True,
-    )
+    if region_psf_xds is None:
+        results = DECONVOLVERS[deconvolver].deconvolve(
+            residual_cube=residual_arr,
+            psf_cube=psf_arr,
+            model_cube=model_arr,
+            deconvolve_params=deconvolve_params,
+            processing_function_threads=processing_function_threads,
+            mask_cube=mask_arr,
+            kernels=kernels,
+            input_checked=True,
+        )
+    else:
+        from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+            model_update_by_regions,
+        )
+
+        results = model_update_by_regions(
+            deconvolver,
+            region_psf_xds,
+            residual_arr,
+            model_arr,
+            mask_arr,
+            *_per_plane_per_cycle_limits(
+                deconvolve_params, *residual_arr.shape[:3], np.float64
+            ),
+            deconvolve_params,
+            processing_function_threads,
+            kernels=kernels,
+        )
 
     iters = np.asarray(results["iterations_performed"])
     # Every Hogbom component is a point.

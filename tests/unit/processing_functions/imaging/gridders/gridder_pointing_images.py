@@ -4,6 +4,8 @@ It is the reference for the gridders that apply the beam in the uv plane. A test
 into the registry with ``monkeypatch.setitem(GRIDDERS, name, GridderPointingImages)``.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
 from astroviper.processing_functions.antenna_beams.jones_beams import receptor_rotation
@@ -77,13 +79,15 @@ class GridderPointingImages(GridderDirectFourierTransform):
             np.stack(np.meshgrid(img_xds.l, img_xds.m, indexing="ij"), axis=-1)
         ).reshape(-1, 3)
 
-        for time, i in np.ndindex(visibility.shape[0], frequency.size):
+        def sums_over_baselines(index):
+            """The image and the sum of the weights of one time and channel of the data."""
+            time, i = index
             channel = frequency_map[i]
-            plane = (time_map[time], channel, polarization_map)
             center = _directions(phase_center_lm[time])
             is_used = np.all(weights[time, :, i] > 0, axis=-1)
             is_used &= np.all(np.isfinite(uvw[time]), axis=-1)
             baselines = np.flatnonzero(is_used)
+            image_sum, weight_sum = 0.0, 0.0
             # Arrays of baselines times pixels: at most 2**20 elements.
             n_block = 1 + baselines.size * len(lmn) // 2**20
             for block in np.array_split(baselines, n_block):
@@ -114,9 +118,17 @@ class GridderPointingImages(GridderDirectFourierTransform):
                 image = data.reshape(-1, 4)[:, order].T @ (
                     weight[:, :1] * beam * fringe
                 )
-                image = image.reshape(-1, *shape)
+                image_sum = image_sum + image.reshape(-1, *shape)
+                weight_sum = weight_sum + weight.sum(axis=0)
+            return image_sum, weight_sum
+
+        integrations = list(np.ndindex(visibility.shape[0], frequency.size))
+        with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
+            sums = pool.map(sums_over_baselines, integrations)
+            for (time, i), (image, weight) in zip(integrations, sums, strict=True):
+                plane = (time_map[time], frequency_map[i], polarization_map)
                 grid[plane] += image if np.iscomplexobj(grid) else image.real
-                normalization[plane] += weight.sum(axis=0)
+                normalization[plane] += weight
 
     @staticmethod
     def degrid(*args, **kwargs):

@@ -468,7 +468,7 @@ NOT_FORWARDED = {
     },
     "cube_mosaic": {
         "imaging_setup": {
-            "cycle_control_params": "unused",
+            "cycle_control_params": "read",
             "processing_set_data_group_name": "as ms_data_group_in_name",
         },
         "residual_update": {
@@ -608,6 +608,8 @@ PSF = f"{IMAGING}.imaging_setup.make_point_spread_function"
 VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
 SKY_MODEL_PREDICTION = f"{IMAGING}.residual_update.predict_sky_model"
 TANGENT_PLANE = f"{IMAGING}.imaging_setup.tangent_plane_geometry"
+MOSAIC_BEAM = f"{IMAGING}.imaging_setup.mosaic_beam"
+REGION_PSF = f"{IMAGING}.imaging_setup.make_region_point_spread_functions"
 WEIGHT_MATRIX = f"{IMAGING}.normalization.weight_matrix"
 RESIDUAL_VISIBILITIES = f"{IMAGING}.residual_update.calculate_residual_visibilities"
 UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
@@ -819,10 +821,11 @@ def _cube_residual_update(stages, beam_models=False):
             "T_degrid",
             "T_fft_degrid",
             "T_residual_vis",
+            *(timing if beam_models else []),
             "T_grid",
             "T_fft_grid",
             "T_transform_pol",
-            *(["T_flat_noise", *timing] if beam_models else []),
+            *(["T_flat_noise"] if beam_models else []),
             "T_vis_grid",
         ]
         if beam_models:
@@ -860,29 +863,71 @@ def _cube_residual_update_with_beam_models(stages):
     return _cube_residual_update(stages, beam_models=True)
 
 
-def _mosaic_imaging_setup(stages):
+def _mosaic_imaging_setup(stages, with_regions=True):
+    """With the default size of the regions, or without regions."""
     setup_df = pd.DataFrame({"T_wide_field_products": [2.0]})
-    responses = _Token("antenna responses")
-    stages.replace(TANGENT_PLANE, "add_tangent_plane_data_group", None)
-    stages.replace(
-        SETUP,
-        "imaging_setup_single_field",
-        (setup_df, {"antenna_responses": responses}),
+    products = {"antenna_responses": _Token("antenna responses")}
+    side_lobe = (("time", "frequency", "polarization"), np.full((1, 2, 4), 0.1))
+    group = {"max_sidelobe_point_spread_function": "SIDE_LOBE"}
+    img_xds = xr.Dataset(
+        {"SIDE_LOBE": side_lobe},
+        coords={"frequency": [1.4e9, 1.5e9]},
+        attrs={"data_groups": {DISTINCT["image_data_group_out_name"]: group}},
     )
+    region_psf_xds = xr.Dataset(
+        {
+            "MAX_SIDELOBE_POINT_SPREAD_FUNCTION": (
+                ("time", "frequency", "region"),
+                [[[0.2, 0.3], [0.5, 0.4]]],
+            )
+        }
+    )
+    stages.replace(TANGENT_PLANE, "add_tangent_plane_data_group", None)
+    if with_regions:
+        controls = {"max_iter": 5, "primary_beam_limit": 0.3}
+        stages.replace(MOSAIC_BEAM, "default_psf_region_size", 0.01)
+        stages.replace(REGION_PSF, "region_margin", 0.002)
+        stages.replace(REGION_PSF, "make_region_point_spread_functions", region_psf_xds)
+        of_setup = {**products, "normalization_with_margin_xds": _Token("margin")}
+    else:
+        controls = {"max_iter": 5, "psf_region_size": None}
+        of_setup = products
+    stages.replace(SETUP, "imaging_setup_single_field", (setup_df, of_setup))
 
     def check(result):
         timing_df, setup_products = _tuple(result, 2)
         assert timing_df is setup_df and timing_df.T_wide_field_products[0] >= 2.0
-        assert setup_products == {
-            "deconvolve_params": {},
-            "antenna_responses": responses,
-        }
-        add_group, setup = stages.calls
+        assert ("T_region_psf" in timing_df) == with_regions
+        deconvolve_params = {"region_psf_xds": region_psf_xds} if with_regions else {}
+        assert setup_products == {"deconvolve_params": deconvolve_params, **products}
+        add_group, *of_size, setup = stages.calls[: 4 if with_regions else 2]
         assert add_group["ms_data_group_out_name"] == "tangent_plane"
         assert setup["processing_set_data_group_name"] == "tangent_plane"
         assert setup["psf_beam_overlap"] is True
+        assert setup["margin"] == (0.002 if with_regions else 0.0)
+        if with_regions:
+            make_psfs = stages.calls[4]
+            assert of_size[0]["frequency"] == 1.5e9
+            assert of_size[1]["psf_region_size"] == make_psfs["psf_region_size"] == 0.01
+            assert make_psfs["ms_data_group_in_name"] == "tangent_plane"
+            # The largest of all regions, for all polarizations.
+            largest = img_xds.MAX_SIDELOBE_ALL_REGIONS
+            assert largest.dims == img_xds.SIDE_LOBE.dims
+            assert largest.values.tolist() == [[4 * [0.3], 4 * [0.5]]]
 
-    return Case(check, {}, {})
+    two_phase_centers = (("time", "sky_dir_label"), [[1.0, 0.5], [1.01, 0.5]])
+    geometry_xds = xr.Dataset({"PHASE_CENTER_RA_DEC": two_phase_centers})
+    overrides = {
+        "ps_xdt": {"ms_0": {"observation_geometry_xds": geometry_xds}},
+        "img_xds": img_xds,
+        "cycle_control_params": controls,
+    }
+    entries = {"cycle_control_params": ("primary_beam_limit",)} if with_regions else {}
+    return Case(check, overrides, entries)
+
+
+def _mosaic_imaging_setup_without_regions(stages):
+    return _mosaic_imaging_setup(stages, with_regions=False)
 
 
 def _mosaic_residual_update(stages):
@@ -1275,6 +1320,9 @@ BUILDERS = {
     ("cube_single_field", "imaging_conclude"): _cube_imaging_conclude,
     ("cube_mosaic", "imaging_setup"): _mosaic_imaging_setup,
     ("cube_mosaic", "residual_update"): _mosaic_residual_update,
+    ("cube_mosaic", "model_update"): _passes_on(
+        MODEL_UPDATE, "model_update_cube_single_field"
+    ),
     ("continuum_single_field", "imaging_setup"): _mfs_imaging_setup,
     ("continuum_single_field", "residual_update"): _mfs_residual_update,
     ("continuum_single_field", "prepare_combine"): _mfs_prepare_combine,
@@ -1301,12 +1349,7 @@ BUILDERS = {
     ("continuum_mvc_single_field", "imaging_conclude"): _mvc_imaging_conclude,
 }
 # The methods that the imager of a mosaic inherits.
-for _name in (
-    "auto_mask",
-    "residual_imaging_dict",
-    "model_update",
-    "imaging_conclude",
-):
+for _name in ("auto_mask", "residual_imaging_dict", "imaging_conclude"):
     BUILDERS["cube_mosaic", _name] = BUILDERS["cube_single_field", _name]
 # The methods that ImagerContinuum implements for every continuum imager.
 for _name in ("continuum_single_field", "continuum_mvc_single_field"):
@@ -1348,6 +1391,12 @@ BRANCHES = [
         "imaging_conclude",
         _cube_imaging_conclude_with_beam_models,
         id="cube_single_field-imaging_conclude-beam_models",
+    ),
+    pytest.param(
+        "cube_mosaic",
+        "imaging_setup",
+        _mosaic_imaging_setup_without_regions,
+        id="cube_mosaic-imaging_setup-without_regions",
     ),
 ]
 

@@ -50,6 +50,7 @@ ITERATION_HISTORY_FIELDS = (
 # The components of each kind a model update subtracted, per plane: points
 # and scale components for every deconvolver, the rest for Asp (its residual
 # shaped and significance components, its Hogbom runs and what started them).
+# The last one counts the windows of a mosaic in which the deconvolver diverged.
 COMPONENT_COUNT_FIELDS = (
     "n_point_components",
     "n_scale_components",
@@ -59,6 +60,7 @@ COMPONENT_COUNT_FIELDS = (
     "n_switch_no_change",
     "n_switch_point_scales",
     "n_switch_fused",
+    "n_diverged_windows",
 )
 
 # The sums of the positive and of the negative model pixels after each model

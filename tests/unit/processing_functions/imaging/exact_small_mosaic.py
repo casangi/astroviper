@@ -20,6 +20,17 @@ SOURCES = (
 )
 
 
+def blob(pixel):
+    """The sources of a Gaussian blob with a width (FWHM) of 3 arcmin around a pixel: 3 x 3,
+    three pixels apart."""
+    stokes = np.array([1.0, 0.1, -0.06, 0.01])
+    return [
+        ((pixel[0] + 3 * i, pixel[1] + 3 * j), 2.0 ** -(4 * (i**2 + j**2) / 9) * stokes)
+        for i in (-1, 0, 1)
+        for j in (-1, 0, 1)
+    ]
+
+
 def observe(
     basis="circular", center=field.CENTER, n_time=27, sources=SOURCES, **options
 ):
@@ -46,7 +57,13 @@ def image(measurement_sets, *args, **kwargs):
     Returns the image, the timing frame and the convergence record. The data stay as they
     are.
     """
-    options = {"image_size": IMAGE_SIZE, "gridder": "pointing_images", **kwargs}
+    options = {
+        "image_size": IMAGE_SIZE,
+        "gridder": "pointing_images",
+        # The direct sum of this gridder takes most of the time of the tests.
+        "processing_function_threads": 4,
+        **kwargs,
+    }
     arguments, options = field.image_arguments(measurement_sets, *args, **options)
     timing_df, record = image_cube_mosaic(*arguments, **options)
     return arguments[1], timing_df, record
