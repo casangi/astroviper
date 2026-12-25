@@ -68,7 +68,9 @@ def predict_sky_model_visibilities(
         ``antenna_responses`` from
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
     ms_data_group_in_name : str
-        Data group of the Measurement Sets that is imaged; its ``uvw`` is used.
+        Data group of the Measurement Sets that is imaged. The baselines must be those
+        about the phase centre: the role ``uvw_phase_center``, which the group of a mosaic
+        has, else ``uvw``.
     image_data_group_in_name : str, optional
         Data group whose ``sky`` is the model, in Jy/pixel with Q and U relative to the
         axis ``m`` of the image, and whose ``primary_beam`` is ``P``.
@@ -125,7 +127,8 @@ def predict_sky_model_visibilities(
         )
         # The visibilities of the last model are freed before the new ones are made.
         ms_xdt.dataset = ms_xdt.dataset.drop_vars("VISIBILITY_MODEL", errors="ignore")
-        uvw = ms_xdt[data_group_in["uvw"]].transpose("time", "baseline_id", ...).values
+        uvw_name = data_group_in.get("uvw_phase_center", data_group_in["uvw"])
+        uvw = ms_xdt[uvw_name].transpose("time", "baseline_id", ...).values
         frequency = ms_xdt.frequency.values
         antenna1, antenna2 = baseline_antennas(ms_xdt)
         visibility = np.zeros(

@@ -5,6 +5,9 @@ import pytest
 import xarray as xr
 from xradio.image import make_empty_sky_image
 
+from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+    add_tangent_plane_data_group,
+)
 from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
     make_wide_field_products,
 )
@@ -12,6 +15,7 @@ from astroviper.processing_functions.imaging.residual_update.predict_sky_model i
     predict_sky_model_visibilities,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.processing_functions.imaging import mosaic_test_data as data
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
 
@@ -86,6 +90,44 @@ def test_the_prediction_is_that_of_the_exact_interferometer(
     assert model.identical(before) and "SKY_MODEL" not in img_xds
     assert img_xds.polarization.values.tolist() == field.CORRELATIONS["linear"]
     assert T_transform_pol >= 0.0 and T_degrid > 0.0
+
+
+def test_the_phases_of_a_mosaic_are_those_about_the_phase_centre_of_each_time():
+    """The data group has the baselines of the tangent plane for the grid."""
+    tangent_point = (1.0, 0.9)
+    mosaic = data.make_mosaic("circular", tangent_point, [(0.015, 0.0), (-0.01, 0.015)])
+    ps_xdt = {"ms_0": mosaic.ms_xdt}
+    img_xds = data.make_image(tangent_point, 24, 30, 5e-3)
+    img_xds["PRIMARY_BEAM"] = (DIMS, np.full((1, 1, 4, 24, 30), 0.5))
+    img_xds["SKY_MODEL"] = (DIMS, np.zeros((1, 1, 4, 24, 30)), {"type": "sky"})
+    img_xds.attrs["data_groups"]["model"] = {
+        "sky": "SKY_MODEL",
+        "primary_beam": "PRIMARY_BEAM",
+    }
+    pixels = [(9, 16), (14, 20)]
+    stokes = np.array([(1.0, 0.1, -0.06, 0.02), (0.5, -0.04, 0.1, -0.03)])
+    for (i_l, i_m), flux in zip(pixels, stokes, strict=True):
+        img_xds.SKY_MODEL[0, 0, :, i_l, i_m] = 0.5 * flux
+    lm = [(img_xds.l.values[i_l], img_xds.m.values[i_m]) for i_l, i_m in pixels]
+
+    add_tangent_plane_data_group(ps_xdt, img_xds)
+    predict_sky_model_visibilities(
+        ps_xdt,
+        img_xds,
+        {"antenna_responses": {"ms_0": mosaic.response}},
+        "tangent_plane",
+        instrument_polarization_basis="circular",
+        complex_dtype=np.complex128,
+    )
+    response = data.exact_responses(mosaic, tangent_point, lm)
+    exact = np.einsum("...sd,ds", response, stokes)
+    predicted = mosaic.ms_xdt.VISIBILITY_MODEL
+    # Each phase centre has a source in the main lobe of the beams.
+    assert np.abs(exact[..., 0]).min() > 0.1
+    np.testing.assert_allclose(predicted, exact, rtol=0.0, atol=1e-11)
+    # The gridder of the residual visibilities needs the other baselines.
+    group = mosaic.ms_xdt.attrs["data_groups"]["model"]
+    assert group["uvw"] == "UVW_TANGENT_PLANE" and group["uvw_phase_center"] == "UVW"
 
 
 def test_the_model_loses_flux_where_no_antenna_sees_the_sky(observation):
