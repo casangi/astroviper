@@ -83,14 +83,6 @@ DIRECT_STAGE_IMPORTS = {
         "node_tasks/imaging/image_continuum_single_field.py",
         "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry",
     ): "the constants that the deconvolver classes declare",
-    (
-        "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
-        "astroviper.processing_functions.imaging.imaging_conclude.restore",
-    ): "the report's convolution of its figures with the clean beam",
-    (
-        "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
-        "astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north",
-    ): "the axes to which Q and U refer in this convolution",
 }
 
 #: The functions of the stage packages that the public API exports, meant for

@@ -7,6 +7,8 @@ import numpy as np
 # A text may reach this many points beyond the canvas or into another text: the boxes of
 # the renderer are a little larger than the ink.
 TOLERANCE = 0.75
+# Points between two labels of the ticks of a horizontal axis: a space has 2.5.
+SPACE = 2.5
 
 
 def figure_texts(figure):
@@ -124,6 +126,25 @@ def _number(text):
         return None
 
 
+def _smallest_gap(axis):
+    """Points between the nearest two labels of an axis that lie beside each other."""
+    figure = axis.get_figure(root=True)
+    boxes = [
+        label.get_window_extent()
+        for tick in axis.get_major_ticks()
+        for label in (tick.label1, tick.label2)
+        if label.get_visible() and label.get_text() and label.get_rotation() % 180 == 0
+    ]
+    boxes.sort(key=lambda box: box.x0)
+    gaps = [
+        (right.x0 - left.x1) * 72.0 / figure.dpi
+        for left, right in itertools.pairwise(boxes)
+        # Labels in two lines are not beside each other.
+        if min(left.y1, right.y1) > max(left.y0, right.y0)
+    ]
+    return min(gaps, default=np.inf)
+
+
 def _axis_problems(figure):
     """The axes of a drawn figure that a reader cannot use: with a factor or an offset
     beside them, with the same number twice, or with fewer than three numbers though there
@@ -152,6 +173,8 @@ def _axis_problems(figure):
             numbers = [_number(text) for text in texts]
             if len(set(texts)) < len(texts) and None not in numbers:
                 problems.append(f"{where} repeats a number: {texts}")
+            if name == "x" and _smallest_gap(axis) < SPACE:
+                problems.append(f"{where} has no space between its labels: {texts}")
             if room < 0 or not numbers or None in numbers or len(numbers) >= 3:
                 continue  # names, or no labels: those of another panel count
             label = " ".join(axis.get_label().get_text().split())
@@ -171,7 +194,8 @@ def text_problems(figure, tolerance=TOLERANCE):
     The figure is drawn, and the boxes of all visible texts are compared: titles, labels
     of axes and ticks, color bars, legends, annotations and texts of the figure. A text
     must also not run into another panel or color bar than its own, which would hide it.
-    An axis needs three different numbers, without a factor or an offset beside them.
+    An axis needs three different numbers with a space between them, and without a factor
+    or an offset beside them.
 
     Parameters
     ----------

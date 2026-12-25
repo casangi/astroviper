@@ -34,6 +34,7 @@ import numpy as np
 
 __all__ = [
     "COLORS",
+    "DISTANCE_OF_FIELD_LINES",
     "FIGURE_DPI",
     "FIGURE_WIDTH",
     "GRID",
@@ -51,11 +52,13 @@ __all__ = [
     "color_scale",
     "count_axis",
     "count_text",
+    "dots_per_inch",
     "draw_beam",
     "draw_electric_field",
     "draw_image",
     "finish_figure",
     "frequency_axis",
+    "image_aspect",
     "image_layout",
     "label_sky_axes",
     "line_style",
@@ -64,6 +67,8 @@ __all__ = [
     "number_text",
     "page_figure",
     "panel_title",
+    "part_text",
+    "part_unit",
     "place_text",
     "plate",
     "power_text",
@@ -83,6 +88,7 @@ FIGURE_WIDTH = 7.0  # inches
 FIGURE_DPI = 200  # pixels per inch of the images and of the PNG files
 TEXT_SIZE = 8.0  # points
 TITLE_SIZE = 9.0  # points
+DISTANCE_OF_FIELD_LINES = 0.09  # inches between the lines of draw_electric_field
 
 SEQUENTIAL_MAP = "inferno"
 SIGNED_MAP = "RdBu_r"
@@ -90,8 +96,9 @@ SIGNED_MAP = "RdBu_r"
 INK = "#1f2328"
 MUTED = "#57606a"
 GRID = {"color": "#d0d7de", "linewidth": 0.5}
-# The hues of Okabe and Ito, with the light ones darkened to a contrast of 3 to 1.
-COLORS = ("#0072B2", "#B26B00", "#008060", "#A8447F", "#D55E00", "#2F86BF")
+# The hues of Okabe and Ito, with the light ones darkened to a contrast of 3 to 1, and a
+# dark grey.
+COLORS = ("#0072B2", "#B26B00", "#008060", "#A8447F", "#D55E00", "#3B4048")
 _MARKERS = ("o", "s", "^", "D", "v", "P")
 _DASHES = ("-", (0, (5, 1.5)), (0, (1.5, 1)), (0, (6, 1.5, 1.5, 1.5)), "--", ":")
 # A Stokes plane has the same look in every figure.
@@ -103,6 +110,9 @@ STOKES_STYLES = {
 }
 
 # Inches between the edge of the figure and its texts, and between its blocks of text.
+_FAINTEST_PART = (
+    1e-6  # of the end of an asinh scale: the least width of its linear part
+)
 _EDGE = 0.08
 _GAP = 0.05
 _LINE_SPACING = 1.25
@@ -331,6 +341,9 @@ def finish_figure(figure, title, subtitle=None, explanation=None, handles=None):
 
     renderer = FigureCanvasAgg(figure).get_renderer()
     width, height = figure.get_size_inches()
+    if any(ax.get_aspect() != "auto" for ax in figure.axes):
+        height = min(height, _height_of_the_panels(figure, renderer))
+        figure.set_size_inches(width, height)
     room = width - 2 * _EDGE
     options = {"ha": "left", "va": "top", "linespacing": _LINE_SPACING, "color": INK}
 
@@ -369,6 +382,15 @@ def finish_figure(figure, title, subtitle=None, explanation=None, handles=None):
         for artist in artists:
             _place_top(artist, _EDGE / width, top / total)
             top -= inches(artist) + _GAP
+
+
+def _height_of_the_panels(figure, renderer):
+    """Inches that the panels take. Images that fill the width of the figure may be lower
+    than the room that they were given."""
+    figure.get_layout_engine().execute(figure)
+    boxes = [ax.get_tightbbox(renderer) for ax in figure.axes if ax.get_visible()]
+    top, bottom = max(box.y1 for box in boxes), min(box.y0 for box in boxes)
+    return (top - bottom) / figure.dpi + 0.06  # the h_pad of page_figure on both sides
 
 
 def keep_on_page(figure, texts):
@@ -477,6 +499,38 @@ def brightness_unit(largest, unit="Jy/beam"):
     return factor, prefix + name
 
 
+def part_unit(largest):
+    """The unit in which a part of a whole has a short number.
+
+    Parameters
+    ----------
+    largest : float
+        The largest absolute value: a part, 1 for the whole.
+
+    Returns
+    -------
+    factor : float
+        Multiply a part with it.
+    name : str
+        ``"%"``, or for parts below 0.01 % a power of ten as ``"10⁻⁶"``, with which the
+        number is from 0.1 to 100.
+    """
+    if not np.isfinite(largest) or largest <= 0 or largest >= 1e-4:
+        return 1e2, "%"
+    exponent = 3 * int(np.ceil((-np.log10(largest) - 1.0) / 3.0 - 1e-9))
+    return 10.0**exponent, "10" + str(-exponent).translate(_SUPERSCRIPTS)
+
+
+def part_text(part, digits=2):
+    """A part of a whole in words, as ``"0.54 %"`` or ``"3.1 × 10⁻⁶"``. Its spaces keep it
+    on one line."""
+    factor, name = part_unit(abs(part))
+    words = [number_text(part * factor, digits), name]
+    if name != "%":
+        words.insert(1, "\N{MULTIPLICATION SIGN}")
+    return "\N{NO-BREAK SPACE}".join(words)
+
+
 def value_unit(values, unit):
     """The reference and the unit in which values have short numbers.
 
@@ -567,11 +621,13 @@ def beam_text(beam):
         return "no beam was fitted"
     unit, factor = angle_unit(major, beam=True)
     degrees = (angle * RADIANS_TO_DEGREES + 90.0) % 180.0 - 90.0
+    long, short = (number_text(axis * factor, 3) for axis in (major, minor))
     # A line is not broken between a number and its unit.
-    size = (
-        f"{number_text(major * factor, 3)} \N{MULTIPLICATION SIGN} "
-        f"{number_text(minor * factor, 3)} {unit}"
-    ).replace(" ", "\N{NO-BREAK SPACE}")
+    if long == short:
+        return f"{long}\N{NO-BREAK SPACE}{unit}, round"
+    size = f"{long} \N{MULTIPLICATION SIGN} {short} {unit}".replace(
+        " ", "\N{NO-BREAK SPACE}"
+    )
     turned = f"{degrees:.0f}\N{DEGREE SIGN}".replace("-", "\N{MINUS SIGN}")
     return f"{size}, position angle\N{NO-BREAK SPACE}{turned}"
 
@@ -587,30 +643,27 @@ def place_text(l, m):  # noqa: E741
     """
     unit, factor = angle_unit(max(abs(l), abs(m)), beam=True)
     parts = [
-        f"{number_text(abs(offset) * factor, 3)} {unit} {names[offset < 0]}"
-        for offset, names in ((l, ("east", "west")), (m, ("north", "south")))
+        f"{number_text(abs(offset) * factor, 3)} {unit} {below if offset < 0 else above}"
+        for offset, above, below in ((l, "east", "west"), (m, "north", "south"))
         if offset != 0
     ]
     return f"{' and '.join(parts)} of the centre" if parts else "at the centre"
 
 
-def stretch_text(frame, size):
+def stretch_text(frame, aspect):
     """The sentence on an image that is stretched along its shorter side.
 
     Parameters
     ----------
     frame : SkyFrame
-    size : tuple of float
-        Width and height of the drawn image in inches.
+    aspect : float
+        From :func:`image_aspect`.
     """
-    first_l, last_l, first_m, last_m = frame.extent
-    scale_l = size[0] / abs(last_l - first_l)
-    scale_m = size[1] / abs(last_m - first_m)
-    longer, shorter = ("east", "north") if scale_l > scale_m else ("north", "east")
-    factor = max(scale_l, scale_m) / min(scale_l, scale_m)
+    longer, shorter = ("east", "north") if aspect < 1 else ("north", "east")
     return (
-        f"One {frame.unit} to the {longer} is drawn {number_text(factor, 2)} times as "
-        f"long as one to the {shorter}."
+        f"One {frame.unit} to the {longer} is drawn "
+        f"{number_text(max(aspect, 1.0 / aspect), 2)} times as long as one to the "
+        f"{shorter}."
     )
 
 
@@ -777,16 +830,23 @@ def round_numbers(low, high, most=5):
 
 
 class SkyFrame(NamedTuple):
-    """The axes of an image: ``extent``, the offsets of the edges of the first and the
-    last pixel along l and m in ``unit``, and the number of these units in a radian."""
+    """The axes of an image.
+
+    ``extent`` holds the offsets of the edges of the first and the last pixel along l and
+    m in ``unit``, and ``factor`` the number of these units in a radian. The offsets are
+    from ``origin``, a place ``(l, m)`` in radians."""
 
     extent: tuple
     unit: str
     factor: float
+    origin: tuple
 
 
 def sky_frame(l, m):  # noqa: E741
     """The offsets of an image from its reference direction, in a unit that suits it.
+
+    For a region that does not hold the reference direction they are from the middle of
+    the region, which gives short numbers.
 
     Parameters
     ----------
@@ -798,7 +858,7 @@ def sky_frame(l, m):  # noqa: E741
     -------
     SkyFrame
     """
-    edges = []
+    edges, origin = [], (0.0, 0.0)
     for centres in (np.asarray(l, dtype=np.float64), np.asarray(m, dtype=np.float64)):
         step = (
             (centres[-1] - centres[0]) / (centres.size - 1) if centres.size > 1 else 0
@@ -807,7 +867,12 @@ def sky_frame(l, m):  # noqa: E741
             raise ValueError("An image needs at least two pixels along l and along m.")
         edges += [centres[0] - 0.5 * step, centres[-1] + 0.5 * step]
     unit, factor = angle_unit(max(abs(edges[1] - edges[0]), abs(edges[3] - edges[2])))
-    return SkyFrame(tuple(edge * factor for edge in edges), unit, factor)
+    if edges[0] * edges[1] > 0 or edges[2] * edges[3] > 0:
+        origin = (0.5 * (edges[0] + edges[1]), 0.5 * (edges[2] + edges[3]))
+    extent = tuple(
+        (edge - origin[index // 2]) * factor for index, edge in enumerate(edges)
+    )
+    return SkyFrame(extent, unit, factor, origin)
 
 
 def image_layout(n_panels, frame, max_columns=3, room=0.75):
@@ -827,13 +892,13 @@ def image_layout(n_panels, frame, max_columns=3, room=0.75):
     n_rows, n_columns : int
     width, height : float
         Of one image in inches.
-    aspect : str
-        ``"equal"``, or ``"auto"`` for an image that is more than six times longer in one
-        direction than in the other: the shorter direction is then stretched.
+    aspect : float
+        From :func:`image_aspect`: 1, but for an image that is more than six times longer in one
+        direction than in the other. Its shorter direction is stretched.
     """
     first_l, last_l, first_m, last_m = frame.extent
     ratio = abs(last_m - first_m) / abs(last_l - first_l)
-    aspect = "equal" if 1 / 6 <= ratio <= 6 else "auto"
+    is_stretched = not 1 / 6 <= ratio <= 6
     drawn = min(max(ratio, 1 / 6), 6.0)
     if ratio < 0.45:
         max_columns = 1
@@ -849,9 +914,17 @@ def image_layout(n_panels, frame, max_columns=3, room=0.75):
     height = width * drawn
     if height > tallest:
         # A stretched image is as wide as its column.
-        width = width * tallest / height if aspect == "equal" else width
+        width = width if is_stretched else width * tallest / height
         height = tallest
+    aspect = image_aspect(frame, width, height) if is_stretched else 1.0
     return n_rows, n_columns, width, height, aspect
+
+
+def image_aspect(frame, width, height):
+    """How much longer an angle along m is drawn than the same angle along l, in an image
+    of ``width`` by ``height`` inches."""
+    first_l, last_l, first_m, last_m = frame.extent
+    return abs(last_l - first_l) / abs(last_m - first_m) * height / width
 
 
 def size_in_box(frame, width, height):
@@ -863,7 +936,26 @@ def size_in_box(frame, width, height):
     return wide * scale, high * scale
 
 
-def reduce_plane(plane, width, height):
+def dots_per_inch(beam, frame, width):
+    """How fine an image is drawn: a source that is smaller than a dot of a picture gets a
+    dot that can be seen.
+
+    Parameters
+    ----------
+    beam : array_like, [3] or None
+        As for :func:`beam_text`.
+    frame : SkyFrame
+    width : float
+        Of the drawn image in inches.
+    """
+    if beam is None or not np.isfinite(beam[0]):
+        return FIGURE_DPI
+    first_l, last_l, _, _ = frame.extent
+    beam_width = beam[0] * frame.factor / abs(last_l - first_l) * width
+    return FIGURE_DPI if beam_width * FIGURE_DPI > 1.5 else 0.4 * FIGURE_DPI
+
+
+def reduce_plane(plane, width, height, dots=FIGURE_DPI):
     """An image with at most one pixel for each printed dot.
 
     A larger image is drawn in blocks of pixels, each as its value of the largest
@@ -874,6 +966,8 @@ def reduce_plane(plane, width, height):
     plane : numpy.ndarray, [n_l, n_m]
     width, height : float
         Size of the drawn image in inches.
+    dots : float, optional
+        In an inch, from :func:`dots_per_inch`.
 
     Returns
     -------
@@ -882,8 +976,8 @@ def reduce_plane(plane, width, height):
         Pixels of a block along each axis; 1 for an image that is drawn as it is.
     """
     plane = np.asarray(plane)
-    dots = (max(width * FIGURE_DPI, 1.0), max(height * FIGURE_DPI, 1.0))
-    block = max(int(np.ceil(n / d)) for n, d in zip(plane.shape, dots, strict=True))
+    most = (max(width * dots, 1.0), max(height * dots, 1.0))
+    block = max(int(np.ceil(n / d)) for n, d in zip(plane.shape, most, strict=True))
     if block <= 1:
         return plane, 1
     n_l, n_m = (n - n % block for n in plane.shape)
@@ -914,11 +1008,13 @@ def color_scale(
         A scale that is symmetric about 0. Otherwise it starts at 0, unless all values
         are far above it.
     stretch : {"linear", "asinh"}, optional
-        ``"asinh"`` is linear up to a hundredth of the largest value (or three times the
-        noise, if this is larger) and logarithmic above.
+        ``"asinh"`` is linear up to three times the noise and logarithmic above, so that
+        an image shows its faint sources beside the brightest one. Without a noise it is
+        linear up to a hundredth of the end of the scale.
     limit : float, optional
         End of the scale; the largest absolute value by default.
     noise : float, optional
+        Rms of the noise in the unit of the values.
     from_smallest : bool, optional
         A linear scale from the smallest to the largest value, for values whose 0 has no
         meaning (differences from the reference of :func:`value_unit`).
@@ -947,15 +1043,15 @@ def color_scale(
             lowest = smallest if smallest < limit else 0.0
     if stretch == "asinh":
         width = 0.01 * limit
-        if noise is not None and np.isfinite(noise):
-            width = min(max(width, 3.0 * noise), 0.3 * limit)
+        if noise is not None and np.isfinite(noise) and noise > 0:
+            width = min(max(3.0 * noise, _FAINTEST_PART * limit), 0.3 * limit)
         norm = AsinhNorm(linear_width=width, vmin=lowest, vmax=limit)
     else:
         norm = Normalize(vmin=lowest, vmax=limit)
     return {"cmap": SIGNED_MAP if signed else SEQUENTIAL_MAP, "norm": norm}
 
 
-def draw_image(ax, plane, frame, scale, size, aspect="equal"):
+def draw_image(ax, plane, frame, scale, size, aspect=1.0):
     """Draw a plane of an image of the sky, east on the left and north up.
 
     Parameters
@@ -968,15 +1064,13 @@ def draw_image(ax, plane, frame, scale, size, aspect="equal"):
         From :func:`color_scale`.
     size : tuple of float
         Width and height of the drawn image in inches, for the number of the ticks.
-    aspect : str, optional
-        From :func:`image_layout`.
+    aspect : float, optional
+        From :func:`image_aspect`.
 
     Returns
     -------
     matplotlib.image.AxesImage
     """
-    from matplotlib.ticker import MaxNLocator
-
     first_l, last_l, first_m, last_m = frame.extent
     image = ax.imshow(
         np.asarray(plane, dtype=np.float64).T,
@@ -990,15 +1084,45 @@ def draw_image(ax, plane, frame, scale, size, aspect="equal"):
     ax.set_xlim(max(first_l, last_l), min(first_l, last_l))
     ax.set_ylim(min(first_m, last_m), max(first_m, last_m))
     ax.set_facecolor("#c9ced4")
-    for axis, length, room in ((ax.xaxis, size[0], 0.5), (ax.yaxis, size[1], 0.3)):
-        n_ticks = min(max(int(length / room), 1), 5)
-        # A short side has no room for three numbers.
-        least = 3 if length >= 1.6 * room else 1
-        axis.set_major_locator(
-            MaxNLocator(nbins=n_ticks, steps=[1, 2, 5, 10], min_n_ticks=least)
+    for name, first, last, length in (
+        ("x", first_l, last_l, size[0]),
+        ("y", first_m, last_m, size[1]),
+    ):
+        ticks = _offset_ticks(min(first, last), max(first, last), length, name == "x")
+        getattr(ax, f"set_{name}ticks")(
+            ticks, labels=[number_text(tick) for tick in ticks]
         )
-        axis.set_major_formatter(lambda value, _: number_text(value))
     return image
+
+
+def _offset_ticks(low, high, length, is_horizontal):
+    """Round numbers from ``low`` to ``high`` for an axis of ``length`` inches: as many as
+    have room, at most 5.
+
+    Numbers beside each other (``is_horizontal``) take their width and two spaces, numbers
+    above each other the height of three lines. The steps are 1, 2 or 5 times a power of
+    ten, or 4 if these give fewer than three numbers.
+    """
+    inch = length / (high - low)
+    room = 0.33
+    power = 10.0 ** np.floor(np.log10(high - low))
+    chosen = np.array([])
+    for multiples in ((10, 5, 2, 1, 0.5, 0.2, 0.1), (4, 0.4)):
+        if len(chosen) >= 3:
+            break
+        for step in np.multiply(multiples, power):
+            ticks = np.arange(np.ceil(low / step), np.floor(high / step) + 1)
+            ticks = step * ticks + 0.0  # no -0
+            if len(ticks) > 5:
+                break
+            if is_horizontal and len(ticks) > 1:
+                widths = np.array([text_width(number_text(tick)) for tick in ticks])
+                room = 0.07 + 0.5 * np.max(widths[1:] + widths[:-1])
+            if len(ticks) > 1 and step * inch < room:
+                break
+            if len(ticks) > len(chosen):
+                chosen = ticks
+    return chosen
 
 
 def label_sky_axes(axes, frame, size):
@@ -1023,8 +1147,12 @@ def label_sky_axes(axes, frame, size):
                 (first, ax.set_ylabel, "north", size[1]),
             ):
                 if shown:
-                    label = f"Offset to the {direction} ({frame.unit})"
-                    write(wrap_text(label, max(length, 1.0)))
+                    label = (
+                        f"Offset to the {direction}"
+                        if frame.origin == (0.0, 0.0)
+                        else f"{direction.capitalize()} of the middle"
+                    )
+                    write(wrap_text(f"{label} ({frame.unit})", max(1.05 * length, 0.9)))
 
 
 def draw_beam(ax, beam, frame):
@@ -1071,11 +1199,14 @@ def draw_beam(ax, beam, frame):
     )
 
 
-def draw_electric_field(ax, stokes_q, stokes_u, where, frame, n_lines=18):
+def draw_electric_field(ax, stokes_q, stokes_u, where, frame, size):
     """Draw short lines along the electric field of the linearly polarized emission.
 
-    One line stands for a square of the image. Its direction is that of the mean Q and U
-    of the pixels of the square that ``where`` selects; all lines have the same length.
+    One line stands for a square of the figure with sides of
+    :data:`DISTANCE_OF_FIELD_LINES`. Its direction is that of the mean Q and U of the
+    pixels of the square that ``where`` selects, and its place is the middle of their
+    polarized brightness, so that a line for a narrow jet lies on the jet. All lines have
+    the same length.
 
     Parameters
     ----------
@@ -1083,10 +1214,10 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, n_lines=18):
         With an image (:func:`draw_image`), changed in place.
     stokes_q, stokes_u : numpy.ndarray, [n_l, n_m]
     where : numpy.ndarray of bool, [n_l, n_m]
-        A line is drawn if at least half of the pixels of its square are selected.
+        A line is drawn if a fifth of the pixels of its square are selected.
     frame : SkyFrame
-    n_lines : int, optional
-        Lines along the longer side of the image.
+    size : tuple of float
+        Width and height of the drawn image in inches.
 
     Returns
     -------
@@ -1096,36 +1227,48 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, n_lines=18):
     from matplotlib.collections import LineCollection
     from matplotlib.patheffects import Normal, Stroke
 
-    n_l, n_m = stokes_q.shape
-    block = max(1, int(np.ceil(max(n_l, n_m) / n_lines)))
-    blocks = [np.arange(0, n - n % block or n, block) for n in (n_l, n_m)]
+    shape = np.array(np.shape(stokes_q))
+    first_l, last_l, first_m, last_m = frame.extent
+    step = np.array([last_l - first_l, last_m - first_m]) / shape
+    # Pixels in an inch of the figure: along l and m not the same in a stretched image.
+    density = shape / np.asarray(size)
+    block = np.maximum(1, np.ceil(density * DISTANCE_OF_FIELD_LINES).astype(int))
+    starts = [np.arange(0, n, b) for n, b in zip(shape, block, strict=True)]
 
     def total(values):
-        trimmed = values[: n_l - n_l % block or n_l, : n_m - n_m % block or n_m]
-        return np.add.reduceat(
-            np.add.reduceat(trimmed, blocks[0], axis=0), blocks[1], axis=1
-        )
+        rows = np.add.reduceat(values, starts[0], axis=0, dtype=np.float64)
+        return np.add.reduceat(rows, starts[1], axis=1)
 
     where = where & np.isfinite(stokes_q) & np.isfinite(stokes_u)
-    mean_q, mean_u = (
-        total(np.where(where, np.nan_to_num(plane), 0.0).astype(np.float64))
-        for plane in (stokes_q, stokes_u)
-    )
-    drawn = total(where.astype(np.int64)) >= 0.5 * block**2
+    n_selected = total(where)
+    drawn = (n_selected > 0) & (n_selected >= 0.2 * np.prod(block))
+    if not drawn.any():
+        return 0
+    stokes_q, stokes_u = (np.where(where, plane, 0) for plane in (stokes_q, stokes_u))
+    brightness = np.hypot(stokes_q, stokes_u)
+    weight = total(brightness)[drawn]
     # From north through east: along l the sine of the angle, along m its cosine.
-    angle = 0.5 * np.arctan2(mean_u, mean_q)[drawn]
-    first_l, last_l, first_m, last_m = frame.extent
-    step_l, step_m = (last_l - first_l) / n_l, (last_m - first_m) / n_m
-    index_l, index_m = np.nonzero(drawn)
-    centre = np.stack(
+    angle = 0.5 * np.arctan2(total(stokes_u)[drawn], total(stokes_q)[drawn])
+    pixel = np.stack(
         [
-            first_l + (index_l * block + 0.5 * block) * step_l,
-            first_m + (index_m * block + 0.5 * block) * step_m,
+            total(brightness * index)[drawn] / weight + 0.5
+            for index in (np.arange(shape[0])[:, np.newaxis], np.arange(shape[1]))
         ],
         axis=-1,
     )
-    half = 0.4 * block * min(abs(step_l), abs(step_m))
-    reach = half * np.stack([np.sin(angle), np.cos(angle)], axis=-1)
+    # Of two lines that would lie on each other that of the fewer pixels is left out.
+    places, kept = pixel / density, []
+    for line in np.argsort(-n_selected[drawn], kind="stable"):
+        distance = np.linalg.norm(places[kept] - places[line], axis=-1)
+        if np.all(distance >= 0.75 * DISTANCE_OF_FIELD_LINES):
+            kept.append(line)
+    pixel, angle = pixel[kept], angle[kept]
+    # The same length on the paper, also in a stretched image.
+    unit_of_inch = np.abs(step) * density
+    direction = np.stack([np.sin(angle), np.cos(angle)], axis=-1) / unit_of_inch
+    direction /= np.linalg.norm(direction, axis=-1, keepdims=True)
+    reach = 0.4 * DISTANCE_OF_FIELD_LINES * direction * unit_of_inch
+    centre = np.array([first_l, first_m]) + pixel * step
     ax.add_collection(
         LineCollection(
             np.stack([centre - reach, centre + reach], axis=1),
@@ -1136,7 +1279,7 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, n_lines=18):
         ),
         autolim=False,
     )
-    return int(drawn.sum())
+    return len(kept)
 
 
 def add_color_bar(figure, image, axes, label, height):
@@ -1161,7 +1304,8 @@ def add_color_bar(figure, image, axes, label, height):
 
     norm = image.norm
     values = image.get_array()
-    below = values.size > 0 and np.ma.min(values) < norm.vmin
+    span = norm.vmax - norm.vmin
+    below = values.size > 0 and np.ma.min(values) < norm.vmin - 1e-6 * span
     bar = figure.colorbar(
         image, ax=axes, pad=0.02, aspect=22, extend="min" if below else "neither"
     )
@@ -1189,14 +1333,18 @@ def add_color_bar(figure, image, axes, label, height):
 
 
 def _asinh_ticks(norm, distance):
-    """0 and the round numbers 1, 3, 10, 30, ... of both signs, at least ``distance``
-    apart as a part of the color bar."""
+    """0 and the round numbers 1, 3, 10, 30, ... of both signs, or powers of ten alone
+    where the scale has little room, at least ``distance`` apart as a part of the color
+    bar."""
     limit = max(abs(norm.vmin), abs(norm.vmax))
-    lowest = int(np.floor(np.log10(limit))) - 6
+    decade = float(norm(limit) - norm(0.1 * limit))
+    digits = (1, 3) if decade >= 2 * distance else (1,)
+    step = max(1, int(np.ceil(distance / decade)))
+    highest = int(np.floor(np.log10(limit)))
     round_numbers = [
         digit * 10.0**exponent
-        for exponent in range(lowest, lowest + 8)
-        for digit in (1, 3)
+        for exponent in range(highest - 7 * step, highest + 1, step)
+        for digit in digits
     ]
     ticks, last = [0.0], float(norm(0.0))
     for value in round_numbers:

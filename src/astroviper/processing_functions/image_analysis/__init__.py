@@ -4,6 +4,12 @@ from astroviper.processing_functions.image_analysis.common_beam import (
     common_beam,
     correcting_beam,
 )
+from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+    check_known_sky_grid,
+    compare_with_known_sky,
+    known_sky_error_statistics,
+    known_sky_on_image,
+)
 from astroviper.processing_functions.image_analysis.make_auto_mask import (
     make_auto_mask,
 )
@@ -64,6 +70,10 @@ __all__ = [
     "statistics_sumsq",
     "common_beam",
     "correcting_beam",
+    "check_known_sky_grid",
+    "compare_with_known_sky",
+    "known_sky_error_statistics",
+    "known_sky_on_image",
     "make_auto_mask",
     "make_mask",
     "moments",

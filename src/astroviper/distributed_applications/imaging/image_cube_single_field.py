@@ -1136,14 +1136,13 @@ def image_cube_single_field(
         (a run without ``report`` records less for it; see its Notes).
         ``None`` (default): no report.
     report_known_sky_image : str, optional
-        For the report (made with ``report``, or later by :func:`make_report`,
-        which reads it from ``"report_arguments"``): a Zarr image store whose
-        ``SKY`` variable is the known sky in Jy/pixel on the image grid, such
-        as the sky a simulation predicted the visibilities from. The report's
-        maximum over frequency then also compares the images with it (see the
-        ``known_sky_image`` parameter of
-        :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`).
-        ``None`` (default): no comparison.
+        For the report (made with ``report``, or later by :func:`make_report`, which takes
+        another one, too): an image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report then
+        compares the restored image with this sky, convolved with the restoring beam. Its
+        cells must have the size and the places of those of the image, their number may
+        differ. ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Also make findContinuum's first round of the Stokes I cube as each
         chunk is written, into a store next to the image store
@@ -2471,7 +2470,10 @@ def run_cube_imaging(
 @shares_param_docs
 @toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
 def make_report(
-    return_dict: dict, report: str = "html", thread_info: dict | None = None
+    return_dict: dict,
+    report: str = "html",
+    thread_info: dict | None = None,
+    known_sky_image: str | None = None,
 ) -> str | None:
     """Make the report of an ``image_cube_single_field`` run from its return dict.
 
@@ -2506,6 +2508,12 @@ def make_report(
         as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
         it. ``None`` (default): ``moments`` queries the cluster. The run
         passes its own ``thread_info``.
+    known_sky_image : str, optional
+        An image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``), for a
+        comparison of the restored image with it. ``None`` (default): the
+        ``report_known_sky_image`` of the run.
 
     Returns
     -------
@@ -2521,7 +2529,8 @@ def make_report(
     toolviper.utils.parameter.ParameterError
         A ``ValueError``, from the ``"make_report"`` block of the module's
         schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``,
-        ``thread_info`` is not a dict or ``None``, or ``return_dict`` is not
+        ``thread_info`` is not a dict or ``None``, ``known_sky_image`` is not a
+        str or ``None``, or ``return_dict`` is not
         a dict holding ``"report_arguments"`` (not a return dict of the
         application, or one of an AstroVIPER without this function).
 
@@ -2557,9 +2566,8 @@ def make_report(
     The report reads the files where the run had them: the image store,
     the input processing set, ``clean_mask``, the known sky and the kernel
     trace; a relative path is resolved from the current working directory.
-    For an image store that was moved, or a known sky the run was not
-    given, pass a copy of ``return_dict`` whose ``"report_arguments"``
-    holds the new ``"image_store"`` or ``"known_sky_image"``. The dict that
+    For an image store that was moved, pass a copy of ``return_dict`` whose
+    ``"report_arguments"`` holds the new ``"image_store"``. The dict that
     :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
     returns works too.
 
@@ -2575,17 +2583,20 @@ def make_report(
     ...     make_report,
     ... )
     >>> path = make_report(return_dict, report="pdf")  # doctest: +SKIP
+    >>> path = make_report(
+    ...     return_dict, known_sky_image="sky.img.zarr"
+    ... )  # doctest: +SKIP
     """
     # Imported here: the tests replace it, and only a report needs it.
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         image_cube_single_field_report,
     )
 
+    arguments = dict(return_dict["report_arguments"])
+    if known_sky_image is not None:
+        arguments["known_sky_image"] = known_sky_image
     return image_cube_single_field_report(
-        return_dict,
-        report=report,
-        thread_info=thread_info,
-        **return_dict["report_arguments"],
+        return_dict, report=report, thread_info=thread_info, **arguments
     )
 
 

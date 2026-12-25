@@ -110,6 +110,44 @@ def _text(path):
         return file.read()
 
 
+def _write_known_sky(path, n_pixels, flux):
+    """``flux`` Jy at the place of the point source, in the cells of the images."""
+    from xradio.image import make_empty_sky_image
+
+    from astroviper.utils.io.image_store import write_zarr_image_store
+
+    known = make_empty_sky_image(
+        phase_center=PC,
+        image_size=[n_pixels, n_pixels],
+        cell_size=np.array([-8.0, 8.0]) * ARCSEC,
+        frequency_coords=[3e9],
+        pol_coords=["I"],
+        time_coords=[0.0],
+        direction_reference="fk5",
+        do_sky_coords=False,
+    )
+    sky = np.zeros((1, 1, 1, n_pixels, n_pixels))
+    sky[..., n_pixels // 2, n_pixels // 2] = flux
+    known["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
+    return write_zarr_image_store(known, str(path), overwrite=True)
+
+
+def _peaks(path):
+    """The peaks of Stokes I in the first table of the comparison: the true sky with the
+    beam and the restored image, in Jy/beam."""
+    from tests.utils.reports import html_tables
+
+    table = next(
+        table
+        for table in html_tables(path)
+        if any(name.startswith("peak of the true sky") for name in table)
+    )
+    assert table["plane"] == ["I", "Q"]
+    names = [name for name in table if name.startswith("peak of the")]
+    factor = 1e-3 if "mJy" in names[0] else 1.0
+    return [float(table[name][0]) * factor for name in names]
+
+
 def test_html_report_of_a_monitored_single_task_run(
     processing_set, tmp_path, report_figures
 ):
@@ -245,9 +283,15 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
 
     shown = []
     monkeypatch.setattr(IPython.display, "display", shown.append)
-    result = _image(processing_set, str(tmp_path / "cube.img.zarr"), report="notebook")
+    result = _image(
+        processing_set,
+        str(tmp_path / "cube.img.zarr"),
+        report="notebook",
+        report_known_sky_image=_write_known_sky(tmp_path / "sky.img.zarr", 64, 1.0),
+    )
     assert result["report"] is None
     assert len(shown) == 1 and "Deconvolution" in shown[0].data
+    assert "Comparison with the true sky</h2>" in shown[0].data
 
     def failing(*args, **kwargs):
         raise RuntimeError("no report")
@@ -262,14 +306,16 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
 
 
 def test_pdf_report_of_fits_output(processing_set, tmp_path):
-    """FITS output: the moment maps read the FITS files of the run, and the
-    report lists the files with their main header keys."""
+    """FITS output: the comparison with the known sky and the moment maps read the
+    FITS files of the run, and the report lists the files with their main header
+    keys."""
     result = _image(
         processing_set,
         str(tmp_path / "cube.img.fits"),
         io_engine="chunk",
         output_image_format="fits",
         report="pdf",
+        report_known_sky_image=_write_known_sky(tmp_path / "sky.img.zarr", 64, 1.0),
     )
     assert result["report"] == str(tmp_path / "cube_report.pdf")
     with open(result["report"], "rb") as file:
@@ -277,6 +323,7 @@ def test_pdf_report_of_fits_output(processing_set, tmp_path):
     files = tmp_path / "cube_report_files"
     for key in ("sky_residual", "sky_model", "sky_restored_primary_beam_corrected"):
         assert (files / f"moment_maximum_{key}.img.zarr").exists(), key
+    assert (files / "figures" / "01_true_sky_comparison.pdf").exists()
 
 
 def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
@@ -848,255 +895,90 @@ def test_report_of_an_asp_run_with_a_clean_mask(
         assert f"The {title} section could not be made" not in text, title
 
 
-def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0, pixel=None):
-    """A known sky store: ``flux`` Jy in the pixel ``pixel`` (``None``: the centre) of an
-    ``n x n`` grid."""
-    from xradio.image import make_empty_sky_image
-
-    from astroviper.utils.io.image_store import write_zarr_image_store
-
-    known = make_empty_sky_image(
-        phase_center=PC,
-        image_size=[n, n],
-        cell_size=np.array([-cell, cell]) * ARCSEC,
-        frequency_coords=list(frequencies),
-        pol_coords=list(labels),
-        time_coords=[60000.0],
-        do_sky_coords=False,
-    )
-    sky = np.zeros((1, len(frequencies), len(labels), n, n))
-    sky[:, :, 0, *(pixel or (n // 2, n // 2))] = flux
-    known["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
-    return write_zarr_image_store(known, str(path), overwrite=True)
-
-
-def _known_sky_section(
-    tmp_path,
-    model_scale,
-    primary_beam=True,
-    n=16,
-    fft_backend="scipy",
-    processing_function_threads=1,
-    corner=None,
+def test_report_compares_the_run_with_the_known_sky(
+    processing_set, tmp_path, report_figures
 ):
-    """The known sky section of a 2-channel I, Q cube whose model is
-    ``model_scale`` times the known sky (2 Jy in the centre pixel) through a
-    primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere. With
-    ``corner`` the source is in this pixel and the cube has a restored image."""
-    from xradio.image import make_empty_sky_image
+    """The known sky of the run, and another one that is given to the report of the saved
+    return dict in a new process. It has more pixels than the image, and one plane for
+    both channels."""
+    import pickle
+    import subprocess
+    import sys
 
+    known = _write_known_sky(tmp_path / "known.img.zarr", 80, 1.0)
+    image_store = str(tmp_path / "cube.img.zarr")
+    result = _image(
+        processing_set, image_store, report="html", report_known_sky_image=known
+    )
+    text = _text(result["report"])
+    assert text.index("Comparison with the true sky</h2>") < text.index(">Run</h2>")
+    files = tmp_path / "cube_report_files" / "figures"
+    assert (files / "01_true_sky_comparison.png").exists()
+    peaks = _peaks(result["report"])
+    assert peaks[0] == pytest.approx(1.0, abs=1e-6)
+    restored = xr.open_zarr(image_store)["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"]
+    restored = restored.isel(time=0, frequency=1).sel(polarization="I")
+    assert peaks[1] == pytest.approx(float(np.abs(restored).max()), rel=1e-3)
+    texts = " ".join(report_figures["true_sky_comparison_scales"][:3])
+    assert "shortest baseline" in texts.replace("\n", " ")
+
+    other = _write_known_sky(tmp_path / "other.img.zarr", 48, 0.5)
+    with open(tmp_path / "return_dict.pkl", "wb") as file:
+        pickle.dump(result, file)
+    program = """
+import pickle, sys
+from astroviper.distributed_applications.imaging.image_cube_single_field import make_report
+if __name__ == "__main__":
+    with open(sys.argv[1], "rb") as file:
+        print("report:", make_report(pickle.load(file), known_sky_image=sys.argv[2]))
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", program, str(tmp_path / "return_dict.pkl"), other],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"report: {result['report']}" in done.stdout
+    assert _peaks(result["report"])[0] == pytest.approx(0.5, abs=1e-6)
+    assert result["report_arguments"]["known_sky_image"] == known
+
+
+def test_comparison_without_the_shortest_baseline(tmp_path):
+    """The shortest baseline is only a mark in one figure: it is left out if the input is
+    not there any more, and an input that cannot be read is told."""
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_known_sky,
     )
-    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        restore_image_arrays,
-    )
-    from astroviper.utils.io.image_store import write_zarr_image_store
 
-    img_xds = make_empty_sky_image(
-        phase_center=PC,
-        image_size=[16, 16],
-        cell_size=np.array([-1.0, 1.0]) * ARCSEC,
-        frequency_coords=1e11 + 1e7 * np.arange(2),
-        pol_coords=["I", "Q"],
-        time_coords=[60000.0],
-        do_sky_coords=False,
+    known = _write_known_sky(tmp_path / "sky.img.zarr", 64, 1.0)
+    img_xds = xr.open_zarr(known).load()
+    offset = np.arange(64) - 32
+    shape = np.exp(-4.0 * np.log(2.0) * (offset[:, None] ** 2 + offset**2) / 5.0**2)
+    img_xds["SKY_RESTORED"] = img_xds["SKY"].dims, shape[None, None, None]
+    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = (
+        ("time", "frequency", "polarization", "beam_params_label"),
+        np.array([40.0 * ARCSEC, 40.0 * ARCSEC, 0.0])[None, None, None],
     )
-    dims = ("time", "frequency", "polarization", "l", "m")
-    model = np.zeros((1, 2, 2, 16, 16))
-    model[:, :, 0, *(corner or (8, 8))] = model_scale * 2.0 * 0.5
-    beam = np.array([3.0 * ARCSEC, 2.0 * ARCSEC, 0.3])
-    img_xds = img_xds.assign(
-        SKY_MODEL=(dims, model),
-        SKY_RESIDUAL=(dims, np.full(model.shape, 0.01)),
-        PRIMARY_BEAM=(dims, np.full(model.shape, 0.5)),
-        BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION=(
-            ("time", "frequency", "polarization", "beam_params_label"),
-            np.broadcast_to(beam, (1, 2, 2, 3)).copy(),
-        ),
-    )
-    available = {"sky_model", "sky_residual", "beam_fit_params_point_spread_function"}
-    if corner:
-        images, *_ = restore_image_arrays(
-            img_xds.SKY_RESIDUAL.values,
-            model,
-            img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values,
-            ARCSEC,
-        )
-        img_xds["SKY_RESTORED"] = (dims, images["apparent"])
-        available.add("sky_restored")
-    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
-    if primary_beam:
-        available.add("primary_beam")
-    document = RecordedReport()
-    _add_known_sky(
-        document,
-        store,
-        "zarr",
-        available,
-        _known_sky(tmp_path / "known.img.zarr", n, 1.0, pixel=corner),
-        fft_backend,
-        processing_function_threads,
-    )
-    return document
-
-
-@pytest.mark.parametrize("corner", [None, (1, 14)])
-def test_known_sky_of_a_perfect_model(tmp_path, corner):
-    """The model is the known sky through the primary beam: F is 0, the restored
-    error is the residual, also at the edge opposite to a source in a corner, and
-    only Stokes I (the known sky's) is compared."""
-    document = _known_sky_section(tmp_path, 1.0, corner=corner)
-    calls = [call[0] for call in document.calls]
-    assert calls == ["figure", "figure", "figure", "table"]
-    assert "through the primary beam" in document.arguments("figure")[0][2]
-    ((frame,),) = document.arguments("table")
-    assert frame.index.tolist() == ["I"]
-    row = frame.iloc[0]
-    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
-    assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
-    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
-    assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
-
-
-def test_known_sky_of_a_run_with_beam_models(tmp_path):
-    """The imager convolves Q and U relative to the axis m of the image, and turns them to
-    north at each pixel afterwards. The pole is in the image, near the source."""
-    from xradio.image import make_empty_sky_image
-
-    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
-        _add_known_sky,
-    )
-    from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
-        turn_polarization_to_north,
-    )
-    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        clean_beam_kernel_ft,
-        convolve_with_clean_beam,
-    )
-    from astroviper.utils.io.image_store import write_zarr_image_store
-
-    beam = np.array([3.0 * ARCSEC, 2.0 * ARCSEC, 0.3])
-    dims = ("time", "frequency", "polarization", "l", "m")
-    img_xds = make_empty_sky_image(
-        phase_center=np.array([1.0, np.pi / 2 - 3.5 * ARCSEC]),
-        image_size=[24, 24],
-        cell_size=np.array([-1.0, 1.0]) * ARCSEC,
-        frequency_coords=[1e11],
-        pol_coords=list("IQUV"),
-        time_coords=[60000.0],
-        do_sky_coords=False,
-    )
-    model = np.zeros((1, 1, 4, 24, 24))
-    model[0, 0, :, 13, 14] = 1.0, 0.3, -0.2, 0.1
-    kernel_ft = clean_beam_kernel_ft(beam, 24, 24, ARCSEC, model.dtype, 1)
-    restored = [convolve_with_clean_beam(plane, kernel_ft, 1) for plane in model[0, 0]]
-    img_xds = img_xds.assign(
-        SKY_MODEL=(dims, model),
-        SKY_RESIDUAL=(dims, np.zeros_like(model)),
-        SKY_RESTORED=(dims, np.array(restored)[None, None]),
-        BEAM_FIT_PARAMS_SKY_RESTORED=(
-            ("time", "frequency", "polarization", "beam_params_label"),
-            np.broadcast_to(beam, (1, 1, 4, 3)).copy(),
-        ),
-    )
-    img_xds.attrs["data_groups"] = {
-        "model": {"sky": "SKY_MODEL"},
-        "restored": {"sky": "SKY_RESTORED"},
-    }
-    turn_polarization_to_north(img_xds)
-    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
-    known_xds = img_xds[["SKY_MODEL"]].rename(SKY_MODEL="SKY")
-    known_xds.attrs["data_groups"] = {}
-    known = write_zarr_image_store(known_xds, str(tmp_path / "known.img.zarr"))
-    names = {name.lower() for name in img_xds.data_vars}
-    errors = {}
-    for with_beam_models in (True, False):
+    image_store = str(tmp_path / "cube.img.zarr")
+    img_xds.drop_vars("SKY").to_zarr(image_store)
+    no_input = tmp_path / "empty.ps.zarr"
+    no_input.mkdir()
+    for ps_store, is_told in ((tmp_path / "gone.ps.zarr", False), (no_input, True)):
         document = RecordedReport()
         _add_known_sky(
-            document, store, "zarr", names, known, "scipy", 1, None, with_beam_models
+            document,
+            {},
+            image_store,
+            "zarr",
+            {"sky_restored"},
+            None,
+            {"ps_store": str(ps_store)},
+            known,
+            "scipy",
+            1,
         )
-        ((frame,),) = document.arguments("table")
-        assert frame.index.tolist() == list("IQUV")
-        errors[with_beam_models] = frame[
-            "largest |restored - known sky * beam| (Jy/beam)"
-        ]
-        np.testing.assert_allclose(frame["largest |F|"], 0.0, atol=1e-12)
-    np.testing.assert_allclose(errors[True], 0.0, atol=1e-12)
-    assert errors[False][["Q", "U"]].min() > 0.05
-
-
-def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch):
-    """The convolutions with the restoring beam run on the given fft_backend
-    with the given processing_function_threads, to the values of a perfect
-    model."""
-    from astroviper.processing_functions import fft
-
-    calls = []
-
-    def spy(name, real):
-        def wrapper(*args, **kwargs):
-            calls.append(
-                (name, kwargs["fft_backend"], kwargs["processing_function_threads"])
-            )
-            return real(*args, **kwargs)
-
-        return wrapper
-
-    for name in ("fft2", "ifft2", "rfft2", "irfft2", "fft", "ifft", "rfft", "irfft"):
-        monkeypatch.setattr(fft, name, spy(name, getattr(fft, name)))
-    document = _known_sky_section(
-        tmp_path, 1.0, fft_backend="numpy", processing_function_threads=2
-    )
-    assert {name for name, _, _ in calls} == {"rfft2", "ifft", "irfft"}
-    assert {call[1:] for call in calls} == {("numpy", 2)}
-    row = document.arguments("table")[0][0].iloc[0]
-    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
-    assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
-    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
-    assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
-
-
-def test_known_sky_of_an_empty_model_without_a_primary_beam(tmp_path):
-    """No model: |F| reaches 1 at the peak. Without a primary beam the known
-    sky is taken as given (2 Jy/beam at the peak)."""
-    document = _known_sky_section(tmp_path, 0.0, primary_beam=False)
-    caption = document.arguments("figure")[0][2]
-    assert "as given (no primary beam was written)" in caption
-    row = document.arguments("table")[0][0].iloc[0]
-    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
-    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(1.99)
-    assert row["largest |F|"] == pytest.approx(1.0)
-
-
-def test_known_sky_on_another_grid_is_noted(tmp_path):
-    document = _known_sky_section(tmp_path, 1.0, n=8)
-    ((name, (text,), _),) = document.calls
-    assert name == "note"
-    assert text == (
-        "No comparison with the known sky: "
-        f"{tmp_path / 'known.img.zarr'} has 8 x 8 pixels, the image 16 x 16."
-    )
-
-
-def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
-    """report_known_sky_image reaches the report: the 1 Jy point source the
-    processing set was simulated from, on the image grid."""
-    known = _known_sky(tmp_path / "known.img.zarr", 64, 8.0, flux=1.0)
-    result = _image(
-        processing_set,
-        str(tmp_path / "cube.img.zarr"),
-        report="html",
-        report_known_sky_image=known,
-    )
-    import html
-
-    text = html.unescape(_text(result["report"]))
-    for caption in (
-        "convolved with the restoring beam of each channel: the restored image of "
-        "a perfect deconvolution",
-        "The largest absolute difference over the channels of the restored image",
-        "The largest |F| over the channels",
-        "The run's images against the known sky",
-    ):
-        assert caption in text, caption
+        names = [name for _, name, _ in document.arguments("figure")]
+        assert names == ["true_sky_comparison", "true_sky_comparison_scales"]
+        notes = [note for (note,) in document.arguments("note")]
+        told = [note for note in notes if "no mark for the shortest baseline" in note]
+        assert len(told) == is_told

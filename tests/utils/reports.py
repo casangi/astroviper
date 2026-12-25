@@ -1,6 +1,7 @@
 """Helpers of the tests of the distributed applications' reports."""
 
 import re
+import xml.etree.ElementTree as ElementTree
 
 from tests.utils.figures import text_problems
 
@@ -29,6 +30,31 @@ class RecordedReport:
     def arguments(self, name):
         """The positional arguments of the calls of a method."""
         return [args for kind, args, _ in self.calls if kind == name]
+
+
+def html_tables(path):
+    """The tables of an HTML report.
+
+    Parameters
+    ----------
+    path : str
+        The HTML report.
+
+    Returns
+    -------
+    list of dict of str to list of str
+        The texts of the cells of each column by its name.
+    """
+    with open(path, encoding="utf-8") as file:
+        tables = re.findall(r"<table>.*?</table>", file.read(), flags=re.DOTALL)
+    texts = [
+        [[cell.text or "" for cell in row] for row in table.iter("tr")]
+        for table in map(ElementTree.fromstring, tables)
+    ]
+    return [
+        {name: [row[i] for row in rows] for i, name in enumerate(names)}
+        for names, *rows in texts
+    ]
 
 
 def report_without_times(path):

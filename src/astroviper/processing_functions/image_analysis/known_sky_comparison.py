@@ -1,0 +1,889 @@
+"""The restored image of a simulated observation against the sky that was simulated.
+
+The known sky (Jy/pixel) is brought to the form of the restored image: times the primary
+beam where the image has it, and convolved with the restoring beam. This is the image of
+a perfect deconvolution of data without noise. The error of the image is
+
+    F = (restored image - known sky with the beam) / peak
+
+with ``peak``, the largest absolute value of the known sky with the beam in Stokes I (in
+all Stokes planes for an image without I). One peak for all Stokes planes makes their
+errors comparable: a false Q of a source that has none is a part of its total intensity.
+
+``IMAGE_QUALITY_METRICS.md`` at the repository root lists the numbers.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import numpy as np
+import xarray as xr
+
+from astroviper.processing_functions import fft
+from astroviper.utils.param_docs import shares_param_docs
+
+#: The name of the linear polarization beside those of the Stokes planes.
+LINEAR_POLARIZATION = "linear polarization"
+
+_PLANE = ("polarization", "l", "m")
+
+
+# --------------------------------------------------------------------------------------
+# The known sky on the pixels of the image
+# --------------------------------------------------------------------------------------
+
+
+def shared_pixels(places, other_places, tolerance=1e-3):
+    """The pixels that two images have at the same places along one axis.
+
+    Parameters
+    ----------
+    places, other_places : array_like
+        The coordinate ``l`` (or ``m``) of the pixels of two images, in equal steps.
+    tolerance : float, optional
+        Largest distance of two pixels at the same place, as a part of a step.
+
+    Returns
+    -------
+    pixels, other_pixels : slice
+        The shared pixels in the first and in the second image.
+
+    Raises
+    ------
+    ValueError
+        If the images have other steps, pixels beside each other, or none in common. The
+        text describes the second image, in steps of the first one.
+    """
+    places = np.asarray(places, dtype=np.float64)
+    other_places = np.asarray(other_places, dtype=np.float64)
+    if min(places.size, other_places.size) < 2:
+        raise ValueError("An image needs at least two pixels along each axis.")
+    step, other_step = (
+        (axis[-1] - axis[0]) / (axis.size - 1) for axis in (places, other_places)
+    )
+    first = (other_places[0] - places[0]) / step
+    offset = int(np.round(first))
+    start, stop = max(offset, 0), min(offset + other_places.size, places.size)
+    ratio = other_step / step
+    if abs(ratio - 1.0) * other_places.size > tolerance:
+        raise ValueError(f"its cells are {ratio:.6g} times as large")
+    if stop <= start:
+        raise ValueError("it has no pixel in common with the image")
+    pixels, other_pixels = slice(start, stop), slice(start - offset, stop - offset)
+    distance = np.max(np.abs(other_places[other_pixels] - places[pixels])) / abs(step)
+    if distance > tolerance:
+        raise ValueError(f"its pixels lie {distance:.3g} of a cell beside those")
+    return pixels, other_pixels
+
+
+def check_known_sky_grid(known_sky_xds, img_xds, tolerance=1e-3):
+    """Check that the pixels of a known sky lie on those of an image.
+
+    The two may have different numbers of pixels.
+
+    Parameters
+    ----------
+    known_sky_xds, img_xds : xarray.Dataset
+        With the coordinates ``l`` and ``m``. The directions of ``l = m = 0`` are compared
+        if both have ``coordinate_system_info``.
+    tolerance : float, optional
+        As for :func:`shared_pixels`, also for the distance of the two directions.
+
+    Returns
+    -------
+    str
+        ``""``, or the frames of the two directions if these have the same numbers in ICRS
+        and in FK5. Such a pair is accepted: the image of a run has the numbers of the
+        phase centre, and FK5 unless ``image_params`` has another
+        ``"direction_reference"``, also for data in ICRS.
+
+    Raises
+    ------
+    ValueError
+        If the images have other cells, other places of the pixels or another direction.
+        The text tells which.
+    """
+    from astropy.coordinates import SkyCoord
+
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
+
+    for axis in ("l", "m"):
+        try:
+            shared_pixels(img_xds[axis].values, known_sky_xds[axis].values, tolerance)
+        except ValueError as error:
+            raise ValueError(f"along {axis} {error}") from None
+    known, image = map(image_reference_direction, (known_sky_xds, img_xds))
+    if known is None or image is None:
+        return ""
+    directions = [
+        SkyCoord(*direction, unit="rad", frame=frame).transform_to(image[1])
+        for direction, frame in (known, image)
+    ]
+    cell = abs(float(img_xds["l"].values[1] - img_xds["l"].values[0]))
+    distance = float(directions[0].separation(directions[1]).rad) / cell
+    if distance <= tolerance:
+        return ""
+    frames = (
+        ""
+        if known[1] == image[1]
+        else f"its directions are in {known[1]}, those of the image in {image[1]}"
+    )
+    same_numbers = np.allclose(known[0], image[0], rtol=0.0, atol=tolerance * cell)
+    if same_numbers and {known[1], image[1]} == {"icrs", "fk5"}:
+        return frames
+    raise ValueError(
+        f"its centre lies {distance:.3g} cells beside that"
+        + (f" ({frames})" if frames else "")
+    )
+
+
+def known_sky_on_image(known_sky, img_xds, tolerance=1e-3):
+    """A known sky at the pixels and in the Stokes planes of an image.
+
+    Parameters
+    ----------
+    known_sky : xarray.DataArray
+        Dims ``(..., polarization, l, m)``, in Jy/pixel. Of a lazily opened array only the
+        shared pixels are read.
+    img_xds : xarray.Dataset
+        With the coordinates ``polarization``, ``l`` and ``m``.
+    tolerance : float, optional
+        As for :func:`shared_pixels`.
+
+    Returns
+    -------
+    xarray.DataArray
+        Dims ``(..., polarization, l, m)`` with the coordinates of ``img_xds``. A pixel
+        that the known sky does not have is NaN, a Stokes plane that it does not have is
+        0, as in :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`.
+    """
+    known_sky = known_sky.transpose(..., *_PLANE)
+    pixels = {
+        axis: shared_pixels(img_xds[axis].values, known_sky[axis].values, tolerance)
+        for axis in ("l", "m")
+    }
+    stokes = [str(label) for label in img_xds["polarization"].values]
+    known_stokes = [str(label) for label in known_sky["polarization"].values]
+    shape = (len(stokes), img_xds.sizes["l"], img_xds.sizes["m"])
+    planes = np.full(
+        (*known_sky.shape[:-3], *shape),
+        np.nan,
+        np.result_type(known_sky.dtype, np.float32),
+    )
+    on_image = (..., pixels["l"][0], pixels["m"][0])
+    planes[on_image] = 0
+    shared = [label for label in stokes if label in known_stokes]
+    if shared:
+        values = known_sky.isel(
+            polarization=[known_stokes.index(label) for label in shared],
+            l=pixels["l"][1],
+            m=pixels["m"][1],
+        ).values
+        for index, label in enumerate(shared):
+            planes[(..., stokes.index(label), *on_image[1:])] = values[..., index, :, :]
+    return xr.DataArray(
+        planes,
+        dims=known_sky.dims,
+        coords={axis: img_xds[axis].values for axis in _PLANE},
+    )
+
+
+# --------------------------------------------------------------------------------------
+# The comparison
+# --------------------------------------------------------------------------------------
+
+
+@shares_param_docs
+def convolve_with_restoring_beam(
+    sky, beam, cell_size, *, fft_backend, processing_function_threads
+):
+    """The Stokes planes of a sky in Jy/pixel convolved with the restoring beam.
+
+    The beam of a source near an edge does not come back at the opposite one, as in the
+    restored image.
+
+    Parameters
+    ----------
+    sky : numpy.ndarray, [n_stokes, n_l, n_m]
+        In Jy/pixel. Changed in place: the result in Jy/beam takes its memory.
+    beam : array_like, [3]
+        ``[major, minor, position angle]`` in radians.
+    cell_size : float
+        Side of a pixel in radians; the pixels are square, as for the restored image.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+    processing_function_threads : int
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+
+    Returns
+    -------
+    numpy.ndarray, [n_stokes, n_l, n_m]
+        ``sky``.
+    """
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_grid,
+        clean_beam_kernel_ft,
+        convolve_with_clean_beam,
+    )
+
+    kernel_ft = clean_beam_kernel_ft(
+        beam,
+        *clean_beam_grid(beam, sky.shape[-2:], cell_size),
+        cell_size,
+        sky.dtype,
+        processing_function_threads,
+        fft_backend,
+    )
+    if kernel_ft is None:
+        raise ValueError(f"There is no restoring beam: got {np.asarray(beam)}.")
+    for plane in sky:
+        if plane.any():
+            plane[:] = convolve_with_clean_beam(
+                plane, kernel_ft, processing_function_threads, fft_backend
+            )
+    return sky
+
+
+@shares_param_docs
+def compare_with_known_sky(
+    img_xds,
+    known_sky,
+    restored="SKY_RESTORED",
+    model="SKY_MODEL",
+    residual="SKY_RESIDUAL",
+    primary_beam="PRIMARY_BEAM",
+    beam_fit_params="BEAM_FIT_PARAMS_SKY_RESTORED",
+    primary_beam_corrected=False,
+    primary_beam_limit=0.0,
+    peak=None,
+    turned_to_north=False,
+    *,
+    fft_backend,
+    processing_function_threads,
+):
+    """Compare a restored image with the known sky.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        In-memory images with the dimensions ``(..., polarization, l, m)``, for example
+        ``(time, frequency, polarization, l, m)``; not modified.
+    known_sky : xarray.DataArray
+        The known sky in Jy/pixel at the pixels of the images
+        (:func:`known_sky_on_image`), with the same dimensions. A pixel that is NaN
+        belongs to no part of the known sky and is not compared.
+    restored, model, residual, primary_beam, beam_fit_params : str, optional
+        Names of the variables: the restored image, the model (Jy/pixel) and the residual
+        (both times the primary beam), the primary beam, and the restoring beams with the
+        dimensions ``(..., polarization, beam_params_label)``. Without a restored image it
+        is the model with the beam plus the residual. Without a model the error of the
+        model is left out, and without a primary beam the known sky is taken as it is.
+    primary_beam_corrected : bool, optional
+        The restored image is corrected for the primary beam.
+    primary_beam_limit : float, optional
+        Compare the image only where the primary beam is not below this level.
+    peak : float or xarray.DataArray, optional
+        In Jy/beam, for all planes or with the dimensions before ``polarization``. By
+        default the largest absolute value of the known sky with the beam in Stokes I, or
+        in all Stokes planes if I is missing, among the compared pixels.
+    turned_to_north : bool, optional
+        The imager restored Q and U relative to the axis ``m`` of the image and then turned
+        them to north at each pixel, as it does with beam models
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_polarization_to_north`).
+        Q and U of the known sky, which refer to north, then get the restoring beam in the
+        same way. This needs the ``coordinate_system_info`` of ``img_xds``. Without U the
+        known sky stays as it is: that turn is an error of such an image.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+    processing_function_threads : int
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``KNOWN_SKY`` (Jy/beam), the known sky with the beam, for an apparent image times
+        the primary beam before the convolution; ``RESTORED`` (Jy/beam), the image that is
+        compared with it; ``ERROR``, ``F`` of the module's text; ``MODEL_ERROR``, the
+        same for the model alone, ``(model - known sky) * beam / peak``; ``COMPARED``,
+        true at the compared pixels, without the dimension ``polarization``; ``PEAK``, with
+        the dimensions before it. ``ERROR`` and ``MODEL_ERROR`` are NaN at pixels that are
+        not compared.
+
+    Raises
+    ------
+    ValueError
+        If a plane has no restoring beam, if no pixel can be compared, or if the known sky
+        is 0 at all of them.
+    """
+    from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
+        turn_linear_polarization,
+    )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
+
+    known_sky = known_sky.transpose(..., *_PLANE)
+    leading = known_sky.dims[:-3]
+    has = {
+        name: name in img_xds.data_vars
+        for name in (restored, model, residual, primary_beam)
+    }
+    if not has[restored] and not (has[model] and has[residual]):
+        raise ValueError(
+            f"The image has neither {restored} nor {model} and {residual}: nothing can "
+            "be compared with the known sky."
+        )
+
+    def planes(name, dtype=None):
+        values = img_xds[name].transpose(*leading, *_PLANE).values
+        return values if dtype is None else values.astype(dtype)
+
+    dtype = np.result_type(img_xds[restored if has[restored] else residual], np.float32)
+    beams = img_xds[beam_fit_params].transpose(..., "polarization", "beam_params_label")
+    stokes = [str(label) for label in known_sky["polarization"].values]
+    cell_size = abs(float(known_sky["l"].values[1] - known_sky["l"].values[0]))
+    convolution = {
+        "cell_size": cell_size,
+        "fft_backend": fft_backend,
+        "processing_function_threads": processing_function_threads,
+    }
+
+    known = np.isfinite(known_sky.values)
+    compared = known.all(axis=-3)
+    sky = np.where(known, known_sky.values, 0.0).astype(dtype)
+    del known
+    sky_model = planes(model, dtype) if has[model] else None
+    if has[primary_beam]:
+        level = planes(primary_beam)
+        beam_reaches = np.isfinite(level) & (level > 0) & (level >= primary_beam_limit)
+        compared &= beam_reaches.all(axis=-3)
+        if not primary_beam_corrected:
+            sky *= np.where(np.isfinite(level), level, 0)
+        elif sky_model is not None:
+            # As the restore corrects it: 0 where the primary beam is below its limit.
+            sky_model = np.divide(
+                sky_model, level, out=np.zeros_like(sky_model), where=beam_reaches
+            )
+        del level, beam_reaches
+    # The error of the model is convolved as a difference: it keeps its digits.
+    parts = [sky]
+    if sky_model is not None:
+        sky_model -= sky
+        parts.append(sky_model)
+    turn = None
+    if turned_to_north and {"Q", "U"} <= set(stokes):
+        turn = functools.partial(
+            turn_linear_polarization,
+            parts,
+            stokes,
+            known_sky["l"].values,
+            known_sky["m"].values,
+            image_reference_direction(img_xds)[0],
+            processing_function_threads=processing_function_threads,
+        )
+        turn(to_north=False)
+    for index in np.ndindex(sky.shape[:-3]):
+        beam = beams.values[index][0]
+        for part in parts:
+            convolve_with_restoring_beam(part[index], beam, **convolution)
+    if turn is not None:
+        turn()
+    image = (
+        planes(restored) if has[restored] else sky + sky_model + planes(residual, dtype)
+    )
+    compared &= np.isfinite(image).all(axis=-3)
+    if peak is None:
+        peak = _peak(sky, compared, stokes)
+    peak = np.broadcast_to(np.asarray(peak, dtype=np.float64), sky.shape[:-3])
+    if not np.all(peak > 0):
+        raise ValueError(
+            "The known sky is 0 wherever the image is compared with it."
+            if compared.any()
+            else "No pixel of the image can be compared with the known sky."
+        )
+
+    def as_part_of_the_peak(difference):
+        difference /= peak[..., None, None, None].astype(dtype)
+        np.copyto(difference, np.nan, where=~compared[..., None, :, :])
+        return difference
+
+    dims = known_sky.dims
+    variables = {
+        "KNOWN_SKY": (dims, sky),
+        "RESTORED": (dims, image),
+        "ERROR": (dims, as_part_of_the_peak(image - sky)),
+        "COMPARED": ((*leading, "l", "m"), compared),
+        "PEAK": (leading, peak),
+    }
+    if sky_model is not None:
+        variables["MODEL_ERROR"] = (dims, as_part_of_the_peak(sky_model))
+    return xr.Dataset(variables, coords={axis: known_sky[axis] for axis in _PLANE})
+
+
+def _peak(known_sky, compared, stokes):
+    """The largest absolute value of ``known_sky`` (..., polarization, l, m) in Stokes I,
+    or in all Stokes planes without I, among the ``compared`` pixels (..., l, m)."""
+    chosen = [stokes.index("I")] if "I" in stokes else range(len(stokes))
+    return np.max(
+        np.abs(known_sky[..., chosen, :, :]),
+        axis=(-3, -2, -1),
+        where=compared[..., None, :, :],
+        initial=0.0,
+    )
+
+
+def comparison_of_region(comparison_xds, region):
+    """A part of a comparison, with its errors as parts of the peak in this part.
+
+    In an image with many sources the error at one of them says more as a part of its own
+    peak than as a part of the peak of the brightest source of the image.
+
+    Parameters
+    ----------
+    comparison_xds : xarray.Dataset
+        From :func:`compare_with_known_sky`.
+    region : dict of slice
+        The pixels of the part along ``l`` and ``m``.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of ``comparison_xds``. If the known sky is 0 in the part, the peak
+        and the errors stay as they are.
+    """
+    part = comparison_xds.isel(region)
+    stokes = [str(label) for label in part["polarization"].values]
+    peak = part["PEAK"].copy(
+        data=_peak(part["KNOWN_SKY"].values, part["COMPARED"].values, stokes)
+    )
+    peak = peak.where(peak > 0, part["PEAK"])
+    ratio = part["PEAK"] / peak
+    errors = {
+        name: part[name] * ratio.astype(part[name].dtype)
+        for name in ("ERROR", "MODEL_ERROR")
+        if name in part
+    }
+    return part.assign(PEAK=peak, **errors)
+
+
+def linear_polarization(planes):
+    """Add the linear polarization to the Stokes planes of an image.
+
+    Parameters
+    ----------
+    planes : xarray.DataArray
+        With the dimension ``polarization``.
+
+    Returns
+    -------
+    xarray.DataArray
+        ``planes`` and, if Q and U are among them, one more plane with the name
+        :data:`LINEAR_POLARIZATION`, the length ``sqrt(Q**2 + U**2)`` of the vector
+        (Q, U). For the error of an image it is the length of the difference of the two
+        vectors.
+    """
+    stokes = [str(label) for label in planes["polarization"].values]
+    if not {"Q", "U"} <= set(stokes):
+        return planes
+    length = np.hypot(
+        *(planes.sel(polarization=label, drop=True) for label in ("Q", "U"))
+    ).expand_dims(polarization=[LINEAR_POLARIZATION])
+    return xr.concat([planes, length], "polarization").transpose(*planes.dims)
+
+
+def known_sky_error_statistics(comparison_xds):
+    """The numbers of a comparison with the known sky for each plane.
+
+    Parameters
+    ----------
+    comparison_xds : xarray.Dataset
+        From :func:`compare_with_known_sky`.
+
+    Returns
+    -------
+    xarray.Dataset
+        With the dimensions before ``l`` and ``m``, and beside the Stokes planes the
+        linear polarization (:func:`linear_polarization`): ``PEAK_KNOWN_SKY`` and
+        ``PEAK_RESTORED``, the largest absolute values in Jy/beam, and the largest absolute
+        value and the rms of the errors, ``LARGEST_ERROR``, ``RMS_ERROR`` and, with a
+        model, ``LARGEST_MODEL_ERROR`` and ``RMS_MODEL_ERROR``, as parts of the peak. All
+        are taken over the compared pixels.
+    """
+    compared = comparison_xds["COMPARED"]
+    numbers = {}
+    for name, key in (("KNOWN_SKY", "PEAK_KNOWN_SKY"), ("RESTORED", "PEAK_RESTORED")):
+        planes = linear_polarization(comparison_xds[name].where(compared))
+        numbers[key] = np.abs(planes).max(("l", "m"))
+    for name in ("ERROR", "MODEL_ERROR"):
+        if name in comparison_xds:
+            planes = linear_polarization(comparison_xds[name])
+            numbers[f"LARGEST_{name}"] = np.abs(planes).max(("l", "m"))
+            squares = planes.astype(np.float64) ** 2
+            numbers[f"RMS_{name}"] = np.sqrt(squares.mean(("l", "m")))
+    return xr.Dataset(numbers)
+
+
+def polarization_angle_error(comparison_xds, noise, times_noise=10.0):
+    """Rms error of the angle of the linear polarization where it is bright.
+
+    Parameters
+    ----------
+    comparison_xds : xarray.Dataset
+        From :func:`compare_with_known_sky`, with Stokes Q and U.
+    noise : float or xarray.DataArray
+        Noise of Q and U in Jy/beam, a number or an image.
+    times_noise : float, optional
+        The angle is compared where the known linear polarization is above ``times_noise``
+        times the noise.
+
+    Returns
+    -------
+    error : xarray.DataArray
+        In radians, with the dimensions before ``polarization``; NaN without a pixel.
+    n_pixels : xarray.DataArray
+        Number of the pixels.
+    """
+    vectors = [
+        comparison_xds[name].sel(polarization="Q", drop=True)
+        + 1j * comparison_xds[name].sel(polarization="U", drop=True)
+        for name in ("KNOWN_SKY", "RESTORED")
+    ]
+    bright = comparison_xds["COMPARED"] & (np.abs(vectors[0]) > times_noise * noise)
+    # The angle of the electric field is half of that of the vector (Q, U).
+    turned = 0.5 * xr.apply_ufunc(np.angle, vectors[1] * np.conj(vectors[0]))
+    error = np.sqrt((turned.where(bright).astype(np.float64) ** 2).mean(("l", "m")))
+    return error, bright.sum(("l", "m"))
+
+
+# --------------------------------------------------------------------------------------
+# Regions, angular scales and sources
+# --------------------------------------------------------------------------------------
+
+
+def region_of_emission(
+    brightness, beam_width, level=0.01, whole_above=0.5, smallest_beams=16.0
+):
+    """The part of an image that holds its emission.
+
+    A rectangle about the pixels above ``level`` times the largest value, with a margin of
+    three beams or 15 % on each side. Its longer side is at most 1.6 times its shorter
+    one, as far as the image is large enough.
+
+    Parameters
+    ----------
+    brightness : numpy.ndarray, [..., n_l, n_m]
+        The emission of any plane counts. NaN is no emission.
+    beam_width : float
+        Full width at half maximum of the beam in pixels.
+    level : float, optional
+        As a part of the largest absolute value of all planes.
+    whole_above : float, optional
+        The whole image is taken if the rectangle is more than this part of it.
+    smallest_beams : float, optional
+        Smallest side of the rectangle in beams.
+
+    Returns
+    -------
+    l_pixels, m_pixels : slice
+    """
+    magnitude = np.abs(np.nan_to_num(np.asarray(brightness), nan=0.0))
+    shape = magnitude.shape[-2:]
+    whole = (slice(0, shape[0]), slice(0, shape[1]))
+    bright = magnitude > level * magnitude.max(initial=0.0)
+    bright = bright.any(axis=tuple(range(bright.ndim - 2)))
+    if not bright.any():
+        return whole
+    rows, columns = (np.flatnonzero(bright.any(axis=axis)) for axis in (1, 0))
+    first = np.array([rows[0], columns[0]])
+    last = np.array([rows[-1], columns[-1]])
+    length = last - first + 1.0
+    length += 2.0 * np.maximum(3.0 * beam_width, 0.15 * length)
+    length = np.maximum(length, max(smallest_beams * beam_width, 16.0))
+    length = np.maximum(length, length.max() / 1.6)
+    length = np.minimum(np.ceil(length), shape)
+    if np.prod(length) > whole_above * np.prod(shape):
+        return whole
+    start = np.round(0.5 * (first + last + 1.0) - 0.5 * length)
+    start = np.clip(start, 0, np.array(shape) - length).astype(int)
+    return tuple(slice(int(a), int(a + n)) for a, n in zip(start, length, strict=True))
+
+
+@shares_param_docs
+def error_of_angular_scales(
+    error,
+    known_sky,
+    cell_size,
+    smallest_scale,
+    rings_per_octave=3,
+    *,
+    fft_backend,
+    processing_function_threads,
+):
+    """Rms of the error of an image as a part of that of the known sky, for each angular
+    scale.
+
+    Both images are Fourier transformed, and their rms values are taken in rings of the uv
+    plane. A ring at the uv distance ``u`` (in wavelengths) holds the structures of the
+    angular scale ``1 / u``: missing short baselines give errors at the large scales, and
+    a wrong correction of the primary beam gives errors at the small ones, too.
+
+    Parameters
+    ----------
+    error, known_sky : numpy.ndarray, [n_l, n_m]
+        In the same unit. NaN counts as 0.
+    cell_size : float
+        Side of a pixel in radians.
+    smallest_scale : float
+        Of the rings in radians, for example the width of the restoring beam: the known
+        sky with the beam has nothing at smaller scales.
+    rings_per_octave : int, optional
+        Rings for a factor of 2 in the angular scale.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+    processing_function_threads : int
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+
+    Returns
+    -------
+    angular_scale : numpy.ndarray, [n_rings], rad
+        One over the mean uv distance of the ring, from the largest scale on.
+    ratio : numpy.ndarray, [n_rings]
+    """
+    n_l, n_m = error.shape
+    u = fft.fftfreq(n_l, cell_size)[:, None]
+    v = fft.rfftfreq(n_m, cell_size)[None, :]
+    distance = np.hypot(u, v)
+    lowest = 1.0 / (max(n_l, n_m) * cell_size)
+    n_rings = max(
+        1, int(np.ceil(rings_per_octave * np.log2(1.0 / (smallest_scale * lowest))))
+    )
+    edges = lowest * 2.0 ** ((np.arange(n_rings + 1) - 0.5) / rings_per_octave)
+    ring = np.digitize(distance, edges).ravel()
+    # The half spectrum holds a column for its mirror image, except the first and, for an
+    # even number of pixels, the last one.
+    weight = np.full(distance.shape[1], 2.0)
+    weight[0] = 1.0
+    if n_m % 2 == 0:
+        weight[-1] = 1.0
+    weight = np.broadcast_to(weight, distance.shape)
+
+    def in_rings(values):
+        sums = np.bincount(ring, (weight * values).ravel(), minlength=n_rings + 2)
+        return sums[1:-1]
+
+    power = []
+    for plane in (error, known_sky):
+        spectrum = fft.rfft2(
+            np.nan_to_num(np.asarray(plane), nan=0.0),
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+        )
+        power.append(in_rings(np.abs(spectrum).astype(np.float64) ** 2))
+    n_samples = in_rings(1.0)
+    drawn = (n_samples > 0) & (power[1] > 0)
+    mean_distance = in_rings(distance)[drawn] / n_samples[drawn]
+    return 1.0 / mean_distance, np.sqrt(power[0][drawn] / power[1][drawn])
+
+
+def _compact_flux(known_sky, primary_beam):
+    """The flux of the compact sources of a known sky, at their brightest pixels.
+
+    A compact source is a square of 3 by 3 pixels that stands out of its surroundings.
+
+    Parameters
+    ----------
+    known_sky : numpy.ndarray, [n_l, n_m]
+        In Jy/pixel; NaN counts as 0.
+    primary_beam : numpy.ndarray, [n_l, n_m] or None
+        A factor of ``known_sky``.
+
+    Returns
+    -------
+    sky : numpy.ndarray, [n_l, n_m]
+        ``known_sky`` times ``primary_beam``, without NaN.
+    flux : numpy.ndarray, [n_l, n_m]
+        In Jy: at each pixel that is the brightest of the 3 by 3 pixels about it the flux
+        of these pixels above the level of the ring around them, else 0.
+    """
+    from scipy.ndimage import maximum_filter, uniform_filter
+
+    sky = np.nan_to_num(np.asarray(known_sky, dtype=np.float32), nan=0.0)
+    if primary_beam is not None:
+        sky *= np.nan_to_num(np.asarray(primary_beam, dtype=np.float32), nan=0.0)
+    inner, outer = (n**2 * uniform_filter(sky, n, mode="constant") for n in (3, 5))
+    flux = inner - (outer - inner) * (9.0 / 16.0)
+    is_source = (sky > 0) & (sky == maximum_filter(sky, 3, mode="constant"))
+    flux[~is_source] = 0.0
+    return sky, np.maximum(flux, 0.0, out=flux)
+
+
+def brightest_compact_sources(
+    known_sky,
+    known_sky_beam,
+    compared,
+    beam_width,
+    primary_beam=None,
+    n_sources=50,
+    level=1e-3,
+):
+    """Pixels of the brightest compact sources of a known sky.
+
+    A source is compact if at least half of its brightness with the restoring beam comes
+    from a square of 3 by 3 pixels that stands out of its surroundings. The sources are at
+    least one beam apart: the brighter one of two is taken.
+
+    Parameters
+    ----------
+    known_sky : numpy.ndarray, [n_l, n_m]
+        In Jy/pixel; NaN counts as 0.
+    known_sky_beam : numpy.ndarray, [n_l, n_m]
+        The same sky with the restoring beam in Jy/beam.
+    compared : numpy.ndarray of bool, [n_l, n_m]
+        Where a source may be.
+    beam_width : float
+        Full width at half maximum of the beam in pixels.
+    primary_beam : numpy.ndarray, [n_l, n_m], optional
+        The factor of ``known_sky`` that ``known_sky_beam`` holds, for an apparent image.
+    n_sources : int, optional
+        At most this many.
+    level : float, optional
+        Of the faintest source, as a part of the brightest pixel of ``known_sky_beam``.
+
+    Returns
+    -------
+    numpy.ndarray of int, [n, 2]
+        Pixels along ``l`` and ``m``, from the brightest source on.
+    """
+    _, flux = _compact_flux(known_sky, primary_beam)
+    bright = np.where(compared, known_sky_beam, 0.0)
+    places = np.argwhere(
+        (flux > 0) & (flux >= 0.5 * bright) & (bright > level * bright.max(initial=0.0))
+    )
+    order = np.argsort(-bright[tuple(places.T)], kind="stable")
+    chosen = np.empty((0, 2), dtype=int)
+    for place in places[order]:
+        if len(chosen) == n_sources:
+            break
+        if not np.any(np.hypot(*(chosen - place).T) < beam_width):
+            chosen = np.vstack([chosen, place])
+    return chosen
+
+
+def brightest_extended_source(
+    known_sky, known_sky_beam, compared, beam_width, faintest, primary_beam=None
+):
+    """The region of the extended source of a known sky that has the most flux.
+
+    The sources are the connected regions of the sky with the restoring beam above
+    ``faintest``; a gap below one beam does not part them. A source is extended if it is at
+    least three beams longer than a point source with the same peak would be, and if less
+    than half of its flux comes from compact sources (:func:`brightest_compact_sources`),
+    so that a group of point sources is none.
+
+    Parameters
+    ----------
+    known_sky, known_sky_beam, compared, beam_width, primary_beam
+        As for :func:`brightest_compact_sources`.
+    faintest : float
+        In Jy/beam.
+
+    Returns
+    -------
+    l_pixels, m_pixels : slice, or None
+        The pixels of the source with a margin (:func:`region_of_emission`); ``None`` for a
+        sky without an extended source.
+    """
+    from scipy.ndimage import find_objects, label, maximum, sum_labels
+
+    bright = np.where(compared, np.abs(known_sky_beam), 0.0)
+    shape = np.array(bright.shape)
+    # Blocks of about one beam tell the sources as well, and take less time.
+    block = max(1, int(beam_width))
+    starts = [np.arange(0, n, block) for n in shape]
+
+    def of_blocks(combine, values):
+        return combine.reduceat(
+            combine.reduceat(values, starts[0], axis=0), starts[1], axis=1
+        )
+
+    blocks = of_blocks(np.maximum, bright)
+    sources, n_sources = label(blocks > faintest, np.ones((3, 3)))
+    if n_sources == 0:
+        return None
+    numbers = np.arange(1, n_sources + 1)
+    places = find_objects(sources)
+    length = np.array(
+        [max(axis.stop - axis.start for axis in place) for place in places]
+    )
+    # A Gaussian with the peak p is above f over sqrt(log2(p / f)) times its full width at
+    # half maximum.
+    point = np.sqrt(np.log2(maximum(blocks, sources, numbers) / faintest))
+    sky, compact = _compact_flux(known_sky, primary_beam)
+    flux, compact = (
+        sum_labels(of_blocks(np.add, values), sources, numbers)
+        for values in (sky, compact)
+    )
+    extended = (length * block > (point + 3.0) * beam_width) & (compact < 0.5 * flux)
+    if not extended.any():
+        return None
+    place = places[np.argmax(np.where(extended, flux, -np.inf))]
+    margin = int(np.ceil(8.0 * beam_width))
+    around = [
+        slice(
+            max(0, axis.start * block - margin), min(int(n), axis.stop * block + margin)
+        )
+        for axis, n in zip(place, shape, strict=True)
+    ]
+    region = region_of_emission(bright[tuple(around)], beam_width)
+    return tuple(
+        slice(outer.start + inner.start, outer.start + inner.stop)
+        for outer, inner in zip(around, region, strict=True)
+    )

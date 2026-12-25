@@ -79,7 +79,9 @@ _CSS = """
 .astroviper-report th, .astroviper-report td {border: 1px solid #d0d7de;
   padding: 2px 8px; text-align: left; vertical-align: top;}
 .astroviper-report th {background: #f6f8fa;}
-.astroviper-report .number {text-align: right; white-space: nowrap;}
+.astroviper-report .number {text-align: right;}
+.astroviper-report td.number {white-space: nowrap;}
+.astroviper-report .words {min-width: 16em;}
 .astroviper-report figure {margin: 8px 0 16px 0;}
 .astroviper-report img {max-width: 100%; height: auto;}
 .astroviper-report figcaption {color: #57606a; font-size: 12px;}
@@ -554,17 +556,27 @@ def _table_columns(frame, float_format):
 
 
 def _html_table(columns):
-    """The columns of :func:`_table_columns` as an HTML table, numbers to the right."""
+    """The columns of :func:`_table_columns` as an HTML table, numbers to the right. A
+    column of sentences keeps some width."""
+    kinds = [
+        ' class="number"'
+        if numeric
+        else ' class="words"'
+        if not is_index and max(map(len, texts), default=0) > 24
+        else ""
+        for _, texts, numeric, is_index in columns
+    ]
 
-    def cell(tag, text, numeric):
-        look = ' class="number"' if numeric else ""
-        return f"<{tag}{look}>{html.escape(text)}</{tag}>"
+    def cell(tag, text, kind):
+        return f"<{tag}{kind}>{html.escape(text)}</{tag}>"
 
-    head = "".join(cell("th", name, numeric) for name, _, numeric, _ in columns)
+    head = "".join(
+        cell("th", column[0], kind) for column, kind in zip(columns, kinds, strict=True)
+    )
     rows = (
         "".join(
-            cell("th" if is_index else "td", text, numeric)
-            for text, (_, _, numeric, is_index) in zip(texts, columns, strict=True)
+            cell("th" if column[3] else "td", text, kind)
+            for text, column, kind in zip(texts, columns, kinds, strict=True)
         )
         for texts in zip(*(texts for _, texts, _, _ in columns), strict=True)
     )

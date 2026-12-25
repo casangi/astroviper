@@ -25,6 +25,9 @@ The first three functions are in
 the last in `src/astroviper/processing_functions/image_analysis/statistics/chauvenet.py`,
 which the automatic mask and the continuum finders share.
 
+For simulated data, `known_sky_comparison.py` in the same folder compares the
+restored image with the sky that was simulated. The pipeline has no counterpart.
+
 ## Definitions
 
 ### Annulus levels
@@ -123,6 +126,47 @@ starts from. The passes stop when one removes nothing or fewer than two values
 are left. The arithmetic is done in the dtype of the values; the annulus
 statistics pass float64.
 
+### Error against a known sky
+
+`compare_with_known_sky` brings the known sky `S` (Jy/pixel) to the form of the
+restored image `R` (Jy/beam). With the restoring beam `B` and the primary beam
+`P` it is `T = S * B` for an image that is corrected for the primary beam, and
+`T = (S P) * B` for an apparent one. An imager with beam models restores Q and U relative
+to the axis `m` of the image and then turns them to north at each pixel; with
+`turned_to_north` `T` gets the beam in the same way. The error of each pixel is
+
+    F = (R - T) / peak
+
+`peak` is the largest `|T|` of the channel in Stokes I, or in all planes of an
+image without I: one peak for all Stokes planes, so that a false Q is a part of
+the total intensity. Only pixels where `P` is not below the limit of the run, and
+that the known sky has, are compared. The error of the model `M` alone is
+`(M - S P) * B / peak`, and `(M / P - S) * B / peak` for a corrected image. It
+tells how well the deconvolution found the sky, without the noise of the residual.
+
+- `known_sky_error_statistics`: the peaks, the largest `|F|` and the rms of `F`
+  of each plane. For the linear polarization `|F|` is the length of the difference
+  of the two vectors `(Q, U)`, divided by the same peak.
+- `polarization_angle_error`: the rms error of the angle of the linear
+  polarization, `arctan2(U, Q) / 2`, where the known linear polarization is above
+  10 times the noise.
+- `comparison_of_region`: the same comparison for a part of the image, with the
+  peak of this part. An image with many sources needs it: the error at a faint
+  source is small as a part of the brightest one.
+- `error_of_angular_scales`: in rings of the uv plane, the rms of the Fourier
+  transform of `R - T` divided by that of `T`, against the angular scale (one over
+  the distance from the centre of the uv plane in wavelengths). Missing short
+  baselines give errors at the large scales only.
+- `brightest_compact_sources`: the places at which the flux of a compact source is
+  compared, `R` and `T` at its brightest pixel. A source is compact if at least half
+  of its brightness in `T` comes from a square of 3 by 3 pixels that stands out of
+  its surroundings.
+- `brightest_extended_source`: the part of the image with the most flux that is not
+  in compact sources.
+
+The two images need the same cells at the same places, to a thousandth of a cell
+(`check_known_sky_grid`); the number of pixels may differ.
+
 ## Departures from the pipeline
 
 - **z-score.** `chauvenet_sample` uses the root `z(n)`. casacore finds `z` by
@@ -216,6 +260,12 @@ to a relative 1e-12. The largest difference is 7e-16, and medians are equal.
 The unit tests are in
 `tests/unit/processing_functions/image_analysis/test_primary_beam_annulus_statistics.py`
 and `test_chauvenet.py`.
+
+`test_known_sky_comparison.py` in the same folder compares the numbers of the known
+sky with sums over sources whose restored images are known functions: the known sky
+with the beam agrees to 2e-15 Jy/beam for peaks of 1 to 1.5 Jy/beam, and the errors
+that the test puts into an image to a relative 1e-11 (in float32 to 1e-6 of the
+peak).
 
 Performance: on a 2048 x 2048 Stokes I cube of 32 channels with about 445000
 annulus pixels per channel, `calculate_primary_beam_annulus_statistics` measures

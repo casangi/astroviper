@@ -911,14 +911,13 @@ def image_cube_mosaic(
         (a run without ``report`` records less for it; see its Notes).
         ``None`` (default): no report.
     report_known_sky_image : str, optional
-        For the report (made with ``report``, or later by :func:`make_report`,
-        which reads it from ``"report_arguments"``): a Zarr image store whose
-        ``SKY`` variable is the known sky in Jy/pixel on the image grid, such
-        as the sky a simulation predicted the visibilities from. The report's
-        maximum over frequency then also compares the images with it (see the
-        ``known_sky_image`` parameter of
-        :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`).
-        ``None`` (default): no comparison.
+        For the report (made with ``report``, or later by :func:`make_report`, which takes
+        another one, too): an image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report then
+        compares the restored image with this sky, convolved with the restoring beam. Its
+        cells must have the size and the places of those of the image, their number may
+        differ. ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Must be ``False``: the first round is not implemented for a mosaic.
     parameters_file : str, optional
@@ -1332,7 +1331,10 @@ def image_cube_mosaic(
 @shares_param_docs
 @toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
 def make_report(
-    return_dict: dict, report: str = "html", thread_info: dict | None = None
+    return_dict: dict,
+    report: str = "html",
+    thread_info: dict | None = None,
+    known_sky_image: str | None = None,
 ) -> str | None:
     """Make the report of an ``image_cube_mosaic`` run from its return dict.
 
@@ -1352,9 +1354,18 @@ def make_report(
         ``report`` writes it, or ``"notebook"``, displayed in the calling
         Jupyter notebook.
     thread_info : dict, optional
-        Thread information for the maximum over frequency, as
-        :func:`~astroviper.utils.data_partitioning.get_thread_info` returns it. ``None``
-        (default): from the cluster.
+        Thread information for the maximum over frequency, which the report
+        makes with
+        :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
+        as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
+        it. ``None`` (default): ``moments`` queries the cluster. The run
+        passes its own ``thread_info``.
+    known_sky_image : str, optional
+        An image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``), for a
+        comparison of the restored image with it. ``None`` (default): the
+        ``report_known_sky_image`` of the run.
 
     Returns
     -------
@@ -1367,10 +1378,13 @@ def make_report(
         image_cube_single_field_report,
     )
 
+    arguments = dict(return_dict["report_arguments"])
+    if known_sky_image is not None:
+        arguments["known_sky_image"] = known_sky_image
     return image_cube_single_field_report(
         return_dict,
         report=report,
         thread_info=thread_info,
         application_name="image_cube_mosaic",
-        **return_dict["report_arguments"],
+        **arguments,
     )

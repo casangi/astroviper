@@ -15,7 +15,10 @@ import pytest
 import xarray as xr
 from matplotlib.figure import Figure
 
-from astroviper.distributed_applications.reports.figure_style import FIGURE_WIDTH
+from astroviper.distributed_applications.reports.figure_style import (
+    FIGURE_WIDTH,
+    sky_frame,
+)
 from astroviper.distributed_applications.reports.report_plots import (
     _asinh_ticks,
     _spectral_windows,
@@ -26,13 +29,17 @@ from astroviper.distributed_applications.reports.report_plots import (
     plot_continuum_subtraction,
     plot_cycle_convergence,
     plot_deconvolution_summary,
+    plot_error_of_angular_scales,
     plot_image_statistics,
+    plot_known_sky_comparison,
+    plot_known_sky_errors,
     plot_mask,
     plot_plane_deconvolution_summary,
     plot_point_spread_function,
     plot_restoring_beam_axes,
     plot_signed_images,
     plot_sky_images,
+    plot_source_fluxes,
     plot_sources,
     plot_spectra,
     plot_stokes_images,
@@ -70,7 +77,10 @@ def _panels(figure):
 
 def _plane_panels(figure, stokes):
     """``{row: {Stokes plane: axes}}`` of the panels with a column for each plane."""
-    panels = [ax for ax in figure.axes if ax.get_title().startswith("Stokes")]
+    panels = [ax for ax in figure.axes if ax.get_label() != "<colorbar>"]
+    # A row without a unit has no titles: those of the first row tell the planes.
+    first = [ax.get_title().startswith("Stokes") for ax in panels].index(True)
+    panels = panels[first:]
     rows = [panels[i : i + len(stokes)] for i in range(0, len(panels), len(stokes))]
     return {
         row[0].get_ylabel().replace("\n", " "): dict(zip(stokes, row, strict=True))
@@ -248,7 +258,7 @@ def test_sky_images_with_everything(shape):
             "plane": plane,
             "title": "Total intensity",
             "contours": [(plane, (0.1, 0.5), "-")],
-            "electric_field": (stokes_q, stokes_u, plane > 0.2),
+            "electric_field": (stokes_q, stokes_u, 0.004),
             "stretch": "asinh",
         },
         {
@@ -274,9 +284,18 @@ def test_sky_images_with_everything(shape):
     _check(figure, 8)
     drawn = _panels(figure)
     assert drawn["Difference"].images[0].get_clim() == pytest.approx((-2.0, 2.0))
-    notes = [t.get_text() for name in drawn for t in drawn[name].texts]
+    notes = [" ".join(t.get_text().split()) for ax in drawn.values() for t in ax.texts]
     assert {"rms 1 nJy per beam", "0 in all pixels", "no finite value"} <= set(notes)
     assert "Grey: pixels without a value" in figure_texts(figure)[2]
+    assert "White lines: direction of the electric field" in figure_texts(figure)[2]
+    # The lines lie where the polarization, 0.11 times the plane, is above 0.02.
+    (lines,) = [
+        entry
+        for entry in drawn["Total intensity"].collections
+        if type(entry).__name__ == "LineCollection"
+    ]
+    middle = np.abs(np.array(lines.get_segments()).mean(axis=1)[:, 0])
+    assert middle.max() < 0.5 * np.sqrt(np.log(0.112 / 0.02)) * abs(l[0] / ARCSEC) / 60
 
 
 def test_sources_and_mask():
@@ -310,6 +329,15 @@ def test_sources_and_mask():
     first = figure.axes[0]
     assert first.get_xlim() == pytest.approx((10.5, -10.5))  # edges of the pixels
     np.testing.assert_array_equal(first.images[0].get_array(), plane.T)
+    # One narrow column in the middle of the page, and headings with much to say.
+    for n_words in (9, 30):
+        long = source(1, (0.0, 0.0))
+        long.update(title=" ".join(n_words * ["emission"]), panels=long["panels"][:1])
+        figure = plot_sources([long, long], "The brightest sources")
+        _check(figure, 4)
+        heading = figure.axes[0].texts[0].get_text()
+        assert heading.replace("\n", " ") == long["title"]
+        assert ("\n" in heading) == (n_words == 30)
     figure = plot_mask(plane, mask, l, m, "The clean mask", "Stokes I")
     _check(figure, 2)
     vertices = np.concatenate(
@@ -317,6 +345,156 @@ def test_sources_and_mask():
     )
     edge = np.abs(np.where(mask)[0] - 10).max() + 0.5  # pixels from the source
     assert np.abs(vertices[:, 0]).max() == pytest.approx(edge, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "shape, n_rows", [((60, 50), 1), ((40, 45), 2), ((30, 80), 4), ((200, 20), 5)]
+)
+@pytest.mark.parametrize("corner", [(0.0, 0.0), (900 * ARCSEC, -1400 * ARCSEC)])
+def test_known_sky_comparison(shape, n_rows, corner):
+    """The two images share their scale, all planes with a sign have one, and so have the
+    errors. The largest error is written and circled."""
+    rng = np.random.default_rng(4)
+    l = _axis(shape[0], -ARCSEC) + corner[0]  # noqa: E741
+    m = _axis(shape[1], ARCSEC) + corner[1]
+    known = np.exp(-((_axis(shape[0], 0.1)[:, None]) ** 2) - _axis(shape[1], 0.1) ** 2)
+    rows = []
+    for index, peak in enumerate((2.0, -0.2, 0.05, 1e-4, 0.2)[:n_rows]):
+        error = 1e-4 * rng.normal(size=shape).clip(-3, 3)
+        error[3 + index, 5] = -1e-3 * (index + 1)
+        error[-1, -1] = np.nan
+        rows.append(
+            {
+                "name": "Linear polarization"
+                if index == 4
+                else "Stokes " + "IQUV"[index],
+                "known_sky": peak * known,
+                "restored": peak * known + 2.0 * error,
+                "error": error,
+                "signed": 0 < index < 4,
+                "stretch": "asinh",
+                "noise": 2e-4,
+                "at_least": 0.5 if index == 4 else None,
+            }
+        )
+    marks = [(l[8], m[8], "1"), (l[-9], m[10], "2")] if n_rows == 2 else ()
+    # To the right and to the left of the first circle: its number is written above it.
+    beside = np.ptp(l) / 8
+    circles = [(l[8] + side * beside, m[8]) for side in (-1, 1)] if marks else ()
+    figure = plot_known_sky_comparison(
+        rows,
+        l,
+        m,
+        "The restored image against the true sky",
+        "3 GHz",
+        "F is the difference as a part of the peak.",
+        [4 * ARCSEC, 3 * ARCSEC, 0.5],
+        "Grey: outside of the primary beam.",
+        marks,
+        circles,
+    )
+    images = [ax for ax in figure.axes if ax.images and ax.get_label() != "<colorbar>"]
+    _check(figure, len(figure.axes))
+    assert len(images) == 3 * n_rows
+    limits = [ax.images[0].get_clim() for ax in images]
+    for index, row in enumerate(rows):
+        true_sky, restored, error = limits[3 * index : 3 * index + 3]
+        assert true_sky == restored and error == limits[2]
+        assert error == pytest.approx((-0.1 * n_rows, 0.1 * n_rows))  # per cent
+        assert (true_sky[0] < 0) == row["signed"]
+        if row["signed"]:
+            assert true_sky == limits[3]
+        if index == 4:
+            assert true_sky == (0.0, 500.0)  # mJy/beam, although the peak is 200
+        ax = images[3 * index + 2]
+        (note,) = [" ".join(text.get_text().split()) for text in ax.texts]
+        assert note.replace("\N{NO-BREAK SPACE}", " ") == f"largest |F| 0.{index + 1} %"
+        (circle,) = [line for line in ax.lines if line.get_marker() == "o"]
+        frame = sky_frame(l, m)
+        place = (np.array([l[3 + index], m[5]]) - frame.origin) * frame.factor
+        np.testing.assert_allclose(np.ravel(circle.get_data()), place)
+        restored = images[3 * index + 1]
+        assert [text.get_text() for text in restored.texts] == [m[2] for m in marks]
+        if marks:
+            first = restored.texts[0]
+            assert first.get_position()[0] == 0.0 and abs(first.get_position()[1]) == 6
+            n_circles = [len(line.get_xdata()) for line in restored.lines]
+            assert sorted(n_circles) == [len(circles), len(marks)]
+    explanation = figure_texts(figure)[2]
+    assert "Grey: outside of the primary beam." in explanation
+    assert ("Circle at F" in explanation) == bool(marks)
+    away = (
+        "The middle is 15 arcmin east and 23.3 arcmin south of the centre of the image"
+    )
+    assert (away in explanation) == (corner[0] != 0)
+
+
+@pytest.mark.parametrize("n_channel, stokes", [(3, "IQUV"), (60, "I"), (400, "IQUV")])
+def test_known_sky_errors_of_the_channels(n_channel, stokes):
+    """Each plane has a column. The noise is drawn if it is known."""
+    rng = np.random.default_rng(5)
+    shape = (n_channel, len(stokes))
+    largest = 2e-6 * (1 + rng.random(shape))
+    largest[1] = np.nan
+    noise = np.full(shape, 4e-7)
+    frequency = 1.4e9 + 1e6 * np.arange(n_channel)
+    arguments = (frequency, list(stokes), largest, 0.2 * largest)
+    figure = plot_known_sky_errors(*arguments, noise, "The errors", "Against the sky")
+    _check(figure, 2 * len(stokes))
+    assert figure.axes[0].get_ylabel().split("\n")[0].startswith("Largest |F|")
+    assert "noise of the image" in figure_texts(figure)
+    drawn = figure.axes[0].lines[0].get_ydata()
+    np.testing.assert_allclose(
+        drawn[np.isfinite(drawn)], 1e6 * largest[np.isfinite(largest[:, 0]), 0]
+    )
+    figure = plot_known_sky_errors(*arguments, np.nan * noise, "The errors")
+    _check(figure, 2 * len(stokes))
+    assert "noise of the image" not in figure_texts(figure)
+
+
+@pytest.mark.parametrize(
+    "shortest_baseline, names, sentence",
+    [
+        (None, ["restoring beam"], None),
+        # 2 arcsec: beside the mark of the beam
+        (1 / (2 * ARCSEC), ["restoring beam", "shortest baseline"], "hold nothing"),
+        (1 / (100 * ARCSEC), ["restoring beam", "shortest baseline"], "hold nothing"),
+        (1 / (1e4 * ARCSEC), ["restoring beam"], "than those shown, 167 arcmin."),
+    ],
+)
+def test_error_of_angular_scales(shortest_baseline, names, sentence):
+    scale = np.geomspace(300, 2, 20) * ARCSEC
+    curves = [("I", scale, 1e-3 * (scale / scale[0])), ("Q", scale, np.full(20, 0.02))]
+    figure = plot_error_of_angular_scales(
+        curves, "Error", "3 GHz", None, [2.2 * ARCSEC, 2 * ARCSEC, 0], shortest_baseline
+    )
+    _check(figure, 1)
+    ax = figure.axes[0]
+    assert [text.get_text() for text in ax.texts] == names
+    assert ax.get_xlabel() == "Angular scale (arcsec)" and "(%)" in ax.get_ylabel()
+    np.testing.assert_allclose(ax.lines[0].get_xdata(), scale / ARCSEC)
+    np.testing.assert_allclose(ax.lines[1].get_ydata(), 2.0)
+    explanation = " ".join(figure_texts(figure))
+    assert sentence is None or sentence in explanation
+    marked = [line.get_xdata()[0] for line in ax.lines[2:]]
+    assert marked[0] == pytest.approx(np.sqrt(4.4))
+    if len(names) == 2:
+        assert marked[1] == pytest.approx(1 / shortest_baseline / ARCSEC)
+
+
+@pytest.mark.parametrize("n_source, known_noise", [(3, True), (50, True), (3, False)])
+def test_source_fluxes(n_source, known_noise):
+    known = np.geomspace(1.2e-3, 0.9, n_source)
+    measured = known * (1 + 1e-7 * (-1.0) ** np.arange(n_source))
+    noise = np.full(n_source, 1e-10 if known_noise else np.nan)
+    figure = plot_source_fluxes(known, measured, noise, "Fluxes", "Stokes I")
+    _check(figure, 2)
+    left, right = figure.axes
+    assert left.get_xlabel() == "True flux (mJy)"
+    assert right.get_ylabel() == "Difference / true flux (10⁻⁶)"
+    np.testing.assert_allclose(np.abs(right.lines[0].get_ydata()), 0.1, rtol=1e-6)
+    low, high = right.get_ylim()
+    assert low == -high and high > 0.1
 
 
 def test_asinh_ticks_avoid_the_linear_part():

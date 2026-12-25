@@ -721,7 +721,7 @@ def test_every_entry_point_gets_the_count(run, three_thread_runs):
         assert os.path.isfile(outcome["result"]["report"])
     if run == "R1":
         with open(outcome["result"]["report"], encoding="utf-8") as report:
-            assert "The largest |F| over the channels" in report.read()
+            assert 'src="data:image/png' in report.read().split(">Run</h2>")[0]
 
 
 def test_every_count_consumer_is_reached(three_thread_runs):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import os
 
 import numpy as np
@@ -126,6 +125,9 @@ def image_cube_single_field_report(
 ):
     """Make the report of an ``image_cube_single_field`` or ``image_cube_mosaic`` run.
 
+    With ``known_sky_image`` the report starts with the comparison of the restored image
+    with this sky
+    (:func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_known_sky_comparison`).
     The run section gives the parameters of the call
     (:func:`~astroviper.distributed_applications.reports.report.add_parameters_section`, with the image
     grid, the imaging transform, the w term and the uv grid worked out from
@@ -146,8 +148,7 @@ def image_cube_single_field_report(
     over frequency (the ``"maximum"`` moment of
     :func:`~astroviper.distributed_applications.image_analysis.moments.moments`)
     of the residual, the model and the primary beam corrected restored image
-    (the apparent one when only it was kept) per Stokes plane, and with
-    ``known_sky_image`` the known sky against the run's images; the brightest
+    (the apparent one when only it was kept) per Stokes plane; the brightest
     sources of the restored image of the centre channel (Stokes I) with
     their values in the restored images, the model and the residual, and
     zooms on them; every per-plane statistic of the residual, the model and
@@ -206,17 +207,14 @@ def image_cube_single_field_report(
         (``astroviper._kernels.parse_kernels``); ``None`` leaves the selection
         table out.
     known_sky_image : str, optional
-        A Zarr image store whose ``SKY`` variable is the known sky in
-        Jy/pixel on the image grid (one plane for every channel, or one per
-        channel), such as the sky a simulation predicted its visibilities
-        from. The maximum over frequency then also shows, per Stokes plane
-        of both, the known sky through the run's primary beam convolved with
-        the restoring beam of each channel, the absolute difference of the
-        restored image from it, and ``|F|`` (see :func:`_add_known_sky`).
-        ``None`` (default): no comparison.
+        An image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``): with the
+        cells of the image at the same places, and any number of them; one plane for all
+        channels or one for each. ``None`` (default): no comparison.
     fft_backend : {"numpy", "scipy", "pyfftw"}
-        The run's ``fft_backend``: the FFT library of the convolutions with
-        the restoring beam of the comparison with the known sky,
+        The run's ``fft_backend``: the FFT library of the comparison with the
+        known sky,
         ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW).
     processing_function_threads : int
@@ -266,6 +264,21 @@ def image_cube_single_field_report(
         path,
         subtitle=f"Image store {image_store}, report made {stamp}.",
     ) as document:
+        if known_sky_image is not None:
+            _guarded(
+                document,
+                "The comparison with the true sky",
+                _add_known_sky,
+                return_dict,
+                image_store,
+                output_image_format,
+                available,
+                planes_without_fit,
+                parameters,
+                known_sky_image,
+                fft_backend,
+                processing_function_threads,
+            )
         document.section("Run")
         add_parameters_section(
             document,
@@ -327,20 +340,6 @@ def image_cube_single_field_report(
             files_directory,
             thread_info,
         )
-        if known_sky_image is not None:
-            _guarded(
-                document,
-                "The comparison with the known sky",
-                _add_known_sky,
-                image_store,
-                output_image_format,
-                available,
-                known_sky_image,
-                fft_backend,
-                processing_function_threads,
-                planes_without_fit,
-                return_dict.get("measurement_equation") is not None,
-            )
         _guarded(
             document,
             "The clean mask section",
@@ -443,7 +442,11 @@ def _add_input(document, parameters, image_store, output_image_format, available
             f"its phase centre at {field.to_string('hmsdms', precision=3)} ({frame})"
         )
         if available:
-            img_xds = _open_variable(image_store, output_image_format, min(available))
+            # The beams of a FITS image are in the file of the image.
+            name = min(
+                key for key in available if not key.startswith("beam_fit_params")
+            )
+            img_xds = _open_variable(image_store, output_image_format, name)
             direction, image_frame = image_reference_direction(img_xds)
             image = SkyCoord(*direction, unit="rad", frame=image_frame)
             text += (
@@ -1142,249 +1145,118 @@ def _add_moment_maximum(
         )
 
 
+def _open_images(image_store, output_image_format, available, planes_without_fit=None):
+    """All images of the run as one lazily opened dataset, with the names of the
+    variables of a Zarr store also for FITS output."""
+    import xarray as xr
+
+    if output_image_format != "fits":
+        return xr.open_zarr(image_store)
+    images = []
+    for key in sorted(available):
+        name = key.upper()
+        if os.path.exists(os.path.join(image_store, name + ".fits")):
+            images.append(
+                _open_variable(
+                    image_store, output_image_format, key, planes_without_fit
+                )[[name]]
+            )
+    for key in (
+        "beam_fit_params_sky_restored",
+        "beam_fit_params_point_spread_function",
+    ):
+        beams = _open_beam_fit_params(
+            image_store, output_image_format, available, key, planes_without_fit
+        )
+        if beams is not None:
+            images.append(beams.rename(key.upper()).to_dataset())
+    return xr.merge(
+        images, join="override", compat="override", combine_attrs="override"
+    )
+
+
+def _primary_beam_limit(parameters):
+    """The level of the primary beam down to which the run images the sky."""
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        complete_cycle_control_params,
+    )
+
+    parameters = parameters or {}
+    controls = complete_cycle_control_params(
+        parameters.get("cycle_control_params") or {},
+        wide_field=parameters.get("beam_models") is not None,
+    )
+    # The imager takes 0.2 for the corrected image if there is no limit.
+    return float(controls.get("primary_beam_limit") or 0.2)
+
+
+def _shortest_baseline(parameters):
+    """The shortest projected baseline of the input in metres, or None if the input is
+    not a processing set that is still there."""
+    from xradio.measurement_set import open_processing_set
+
+    from astroviper.utils.data_tree import release_data_tree
+    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
+
+    ps_store = (parameters or {}).get("ps_store")
+    if ps_store is None or not os.path.isdir(ps_store):
+        return None
+    if is_measurement_set_v2(ps_store):
+        return None
+    group = parameters.get("processing_set_data_group_name")
+    ps_xdt = open_processing_set(ps_store, scan_intents=parameters.get("scan_intents"))
+    shortest = np.inf
+    try:
+        for ms_xdt in ps_xdt.values():
+            uvw = ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]]
+            distance = np.hypot(*uvw.transpose("uvw_label", ...).values[:2])
+            # Not those of an antenna with itself, nor of data that are missing.
+            shortest = min(shortest, np.min(distance[distance > 0], initial=np.inf))
+    finally:
+        release_data_tree(ps_xdt)
+    return float(shortest) if np.isfinite(shortest) else None
+
+
 def _add_known_sky(
     document,
+    return_dict,
     image_store,
     output_image_format,
     available,
+    planes_without_fit,
+    parameters,
     known_sky_image,
     fft_backend,
     processing_function_threads,
-    planes_without_fit=None,
-    with_beam_models=False,
 ):
-    """The run's images against the known sky, the largest over the channels
-    per Stokes plane of both: the known sky through the primary beam (as given
-    without one) convolved with the restoring beam of the channel, the absolute
-    difference of the restored image from it (the apparent restored image, or
-    model * beam + residual when it was not kept), and ``|F|``, ``F = (model -
-    known sky through the primary beam) * beam / peak`` with ``peak`` the
-    largest ``|known sky through the primary beam * beam|`` of the channel.
-    Channels without a restoring beam are left out. The convolutions run on
-    ``fft_backend`` with ``processing_function_threads`` threads. A run
-    ``with_beam_models`` convolves Q and U relative to the axis ``m`` of the
-    image, so the known sky and the model are convolved in the same way."""
-    import pandas as pd
-    import xarray as xr
-
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_stokes_images,
-    )
-    from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
-        turn_linear_polarization,
-    )
-    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        clean_beam_grid,
-        clean_beam_kernel_ft,
-        convolve_with_clean_beam,
-    )
-    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
-        image_reference_direction,
+    """The images of the run against the known sky
+    (:mod:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report`)."""
+    from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
+        KnownSkyComparison,
+        add_known_sky_comparison,
     )
 
-    missing = [key for key in ("sky_model", "sky_residual") if key not in available]
-    if missing:
+    residual = (return_dict.get("image_statistics") or {}).get("sky_residual")
+    comparison = KnownSkyComparison(
+        _open_images(image_store, output_image_format, available, planes_without_fit),
+        known_sky_image,
+        primary_beam_limit=_primary_beam_limit(parameters),
+        noise=None if residual is None else residual.get("mad_sigma"),
+        turned_to_north=return_dict.get("measurement_equation") is not None,
+        fft_backend=fft_backend,
+        processing_function_threads=processing_function_threads,
+    )
+    try:
+        shortest_baseline, problem = _shortest_baseline(parameters), None
+    except Exception as error:  # the comparison does not need it
+        shortest_baseline, problem = None, error
+    add_known_sky_comparison(document, comparison, shortest_baseline)
+    if problem is not None:
         document.note(
-            f"No comparison with the known sky: {' and '.join(missing)} not written."
+            "The figure of the angular scales has no mark for the shortest baseline, "
+            "which was not found in the input: "
+            f"{type(problem).__name__}: {problem}."
         )
-        return
-    known = xr.open_zarr(known_sky_image)["SKY"]
-    model = _open_variable(image_store, output_image_format, "sky_model")["SKY_MODEL"]
-    residual_xds = _open_variable(image_store, output_image_format, "sky_residual")
-    residual = residual_xds["SKY_RESIDUAL"]
-    restored = (
-        _open_variable(image_store, output_image_format, "sky_restored")["SKY_RESTORED"]
-        if "sky_restored" in available
-        else None
-    )
-    primary_beam = (
-        _open_variable(image_store, output_image_format, "primary_beam")["PRIMARY_BEAM"]
-        if "primary_beam" in available
-        else None
-    )
-    n_l, n_m = residual.sizes["l"], residual.sizes["m"]
-    if (known.sizes["l"], known.sizes["m"]) != (n_l, n_m):
-        document.note(
-            f"No comparison with the known sky: {known_sky_image} has "
-            f"{known.sizes['l']} x {known.sizes['m']} pixels, the image "
-            f"{n_l} x {n_m}."
-        )
-        return
-    image_labels = [str(label) for label in residual["polarization"].values]
-    known_labels = [str(label) for label in known["polarization"].values]
-    labels = [label for label in image_labels if label in known_labels]
-    if not labels:
-        document.note(
-            f"No comparison with the known sky: it has the Stokes planes "
-            f"{known_labels}, the image {image_labels}."
-        )
-        return
-    frequencies = np.asarray(residual["frequency"].values, dtype=np.float64)
-    known_frequencies = np.asarray(known["frequency"].values, dtype=np.float64)
-    dtype = residual.dtype
-    delta = abs(float(residual["l"].values[1] - residual["l"].values[0]))
-    shape = (len(labels), n_l, n_m)
-    known_max = np.full(shape, -np.inf, dtype)
-    error_max = np.zeros(shape, dtype)
-    f_max = np.zeros(shape, dtype)
-    restored_peak = np.full(len(labels), -np.inf)
-    without_beam = []
-    turn_q_and_u = None
-    if with_beam_models and {"Q", "U"} <= set(labels):
-        turn_q_and_u = functools.partial(
-            turn_linear_polarization,
-            stokes=labels,
-            l=residual["l"].values,
-            m=residual["m"].values,
-            reference_direction=image_reference_direction(residual_xds)[0],
-            processing_function_threads=processing_function_threads,
-        )
-    for channel, frequency in enumerate(frequencies):
-        beam = _beam_of_channel(
-            image_store, output_image_format, available, channel, planes_without_fit
-        )
-        if beam is None:
-            without_beam.append(channel)
-            continue
-        kernel_ft = clean_beam_kernel_ft(
-            beam,
-            *clean_beam_grid(beam, (n_l, n_m), delta),
-            delta,
-            dtype,
-            processing_function_threads,
-            fft_backend,
-        )
-        if known.sizes["frequency"] == len(frequencies):
-            known_channel = channel
-        else:
-            known_channel = int(np.argmin(np.abs(known_frequencies - frequency)))
-        through = np.ones((n_l, n_m), dtype)
-        if primary_beam is not None:
-            through = primary_beam.isel(
-                time=0, frequency=channel, polarization=0
-            ).values.astype(dtype)
-        known_beam = (
-            known.isel(time=0, frequency=known_channel)
-            .sel(polarization=labels)
-            .values.astype(dtype)
-            * through
-        )
-        model_beam = (
-            model.isel(time=0, frequency=channel)
-            .sel(polarization=labels)
-            .values.astype(dtype)
-        )
-        for sky in (known_beam, model_beam):
-            if turn_q_and_u is not None:
-                turn_q_and_u([sky], to_north=False)
-            for index, plane in enumerate(sky):
-                sky[index] = convolve_with_clean_beam(
-                    plane, kernel_ft, processing_function_threads, fft_backend
-                )
-            if turn_q_and_u is not None:
-                turn_q_and_u([sky])
-        for index, label in enumerate(labels):
-            plane = {
-                "time": 0,
-                "frequency": channel,
-                "polarization": image_labels.index(label),
-            }
-            known_conv, model_conv = known_beam[index], model_beam[index]
-            restored_plane = (
-                restored.isel(plane).values.astype(dtype)
-                if restored is not None
-                else model_conv + residual.isel(plane).values.astype(dtype)
-            )
-            np.maximum(known_max[index], known_conv, out=known_max[index])
-            np.maximum(
-                error_max[index],
-                np.abs(restored_plane - known_conv),
-                out=error_max[index],
-            )
-            restored_peak[index] = max(
-                restored_peak[index], float(restored_plane.max())
-            )
-        peak = float(np.abs(known_beam).max())
-        if peak > 0:
-            np.maximum(f_max, np.abs(model_beam - known_beam) / peak, out=f_max)
-    if without_beam:
-        document.note(
-            f"Channels {without_beam} have no restoring beam: the comparison with "
-            "the known sky leaves them out."
-        )
-    if len(without_beam) == len(frequencies):
-        return
-    coords = {
-        "polarization": labels,
-        "l": residual["l"].values,
-        "m": residual["m"].values,
-    }
-
-    def planes(values):
-        return xr.DataArray(values, dims=("polarization", "l", "m"), coords=coords)
-
-    through_text = (
-        "through the primary beam"
-        if primary_beam is not None
-        else "as given (no primary beam was written)"
-    )
-    restored_text = (
-        "the restored image"
-        if restored is not None
-        else "the model convolved with the restoring beam plus the residual"
-    )
-    document.figure(
-        plot_stokes_images(
-            planes(known_max),
-            "True sky with the restoring beam: largest value over the channels",
-        ),
-        "true_sky_with_the_beam",
-        caption=f"The largest value over the channels of the known sky "
-        f"({known_sky_image}) {through_text}, convolved with the restoring beam of "
-        "each channel: the restored image of a perfect deconvolution.",
-    )
-    document.figure(
-        plot_stokes_images(
-            planes(error_max),
-            "Largest difference from the true sky over the channels",
-            quantity="Difference",
-        ),
-        "difference_from_the_true_sky",
-        caption=f"The largest absolute difference over the channels of "
-        f"{restored_text} from the known sky {through_text} convolved with the "
-        "restoring beam.",
-    )
-    document.figure(
-        plot_stokes_images(
-            planes(f_max),
-            "Error of the model: largest value over the channels",
-            quantity="Part of the peak",
-            unit="",
-        ),
-        "error_of_the_model",
-        caption="The largest |F| over the channels, F = (model - known sky) * "
-        "restoring beam / peak, with the known sky " + through_text + " and peak "
-        "the largest |known sky * restoring beam| of the channel: the error of the "
-        "model alone, as a fraction of the peak.",
-    )
-    document.table(
-        pd.DataFrame(
-            {
-                "peak of known sky * beam (Jy/beam)": known_max.reshape(
-                    len(labels), -1
-                ).max(axis=1),
-                "peak of restored (Jy/beam)": restored_peak,
-                "largest |restored - known sky * beam| (Jy/beam)": error_max.reshape(
-                    len(labels), -1
-                ).max(axis=1),
-                "largest |F|": f_max.reshape(len(labels), -1).max(axis=1),
-            },
-            index=pd.Index(labels, name="Stokes"),
-        ),
-        caption="The run's images against the known sky, over every channel with "
-        "a restoring beam and every pixel.",
-        float_format="{:.6g}",
-    )
 
 
 def _plane(image_store, output_image_format, key, channel, planes_without_fit=None):
@@ -1920,8 +1792,10 @@ def _threshold(parameters, shape):
         return None
 
 
-def _record(return_dict):
-    """The deconvolution record of time 0, one row per plane, or None."""
+def _record(return_dict, stokes):
+    """The deconvolution record of time 0, one row for each plane, or None. ``stokes``
+    holds the labels of the image's planes: the record of a plane without a model update
+    has none."""
     from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
 
     deconvolution = return_dict.get("deconvolution")
@@ -1929,7 +1803,10 @@ def _record(return_dict):
         return None
     record = imaging_dict_to_dataframe(deconvolution)
     record = record[record["time_index"] == 0]
-    return None if record.empty else record.sort_values(["chan", "pol"])
+    if record.empty:
+        return None
+    record = record.assign(stokes=[stokes[int(pol)] for pol in record["pol"]])
+    return record.sort_values(["chan", "pol"])
 
 
 def _list(value):
@@ -1939,6 +1816,11 @@ def _list(value):
     return np.asarray(
         [np.nan if entry is None else entry for entry in value], dtype=np.float64
     )
+
+
+def _magnitude(value):
+    """The absolute value of a number of the record, NaN for a plane that has none."""
+    return np.nan if value is None else abs(float(value))
 
 
 def _spread(record, limit):
@@ -2112,14 +1994,13 @@ def _add_record(document, return_dict, record, axes=""):
                 "pol": int(row["pol"]),
                 "imaging cycles": row.get("n_cycles"),
                 "iterations": row.get("iter_total"),
-                "|peak| at the start, in the mask": abs(
-                    float(row.get("peakres_start", np.nan))
+                "|peak| at the start, in the mask": _magnitude(
+                    row.get("peakres_start")
                 ),
-                "|peak| final, in the mask": abs(
-                    float(row.get("peakres_final", np.nan))
-                ),
+                "|peak| final, in the mask": _magnitude(row.get("peakres_final")),
                 "|peak| final, whole image": _last_abs(row.get("peakres_nomask")),
-                "mask pixels": masksum[0] if masksum.size else np.nan,
+                "mask pixels, first cycle": masksum[0] if masksum.size else np.nan,
+                "mask pixels, last cycle": masksum[-1] if masksum.size else np.nan,
                 "model flux (Jy)": _last(row.get("model_flux")),
                 "positive (Jy)": _last(row.get("model_flux_positive")),
                 "negative (Jy)": _last(row.get("model_flux_negative")),
@@ -2152,7 +2033,8 @@ def _add_record(document, return_dict, record, axes=""):
         + ": imaging cycles, iterations, the absolute peak residual inside the "
         "mask at the start of the first model update and at the end, and of the "
         "whole final residual (peakres_nomask: outside the mask too), the pixels "
-        "of the mask, the final model flux with its positive and negative parts, "
+        "of the mask in the first and in the last cycle, which a mask that is made "
+        "automatically changes, the final model flux with its positive and negative parts, "
         "and the stop code with its meaning." + axes,
         float_format="{:.6g}",
     )
@@ -2223,7 +2105,7 @@ def _add_asp(document, parameters, record):
         picks = []
         for _, planes in record.groupby("stokes", sort=False):
             ordered = planes.assign(
-                final=planes["peakres_final"].map(lambda value: abs(float(value)))
+                final=planes["peakres_final"].map(_magnitude)
             ).sort_values("final", kind="stable")
             picks += [ordered.index[-1], ordered.index[len(ordered) // 2]]
         record = record.loc[list(dict.fromkeys(picks))]
@@ -2290,21 +2172,22 @@ def _deconvolution_table(per_channel):
             _IMAGING_STOP_TEXTS.get(code, "not recorded")
             for code in np.nan_to_num(codes, nan=-1).astype(int)
         ],
-        "imaging cycles of the channel": pd.array(cycles, dtype="Int64"),
+        "cycles": pd.array(cycles, dtype="Int64"),
         "iterations": pd.array(
             np.asarray(per_channel["iterations"], np.float64).ravel(), dtype="Int64"
         ),
     }
     for name, key in (
-        ("largest residual, first", "peakres_start"),
-        ("largest residual, last", "peakres_final"),
+        ("largest residual, start", "peakres_start"),
+        ("largest residual, end", "peakres_final"),
         ("threshold", "threshold"),
-        ("rms of the residual", "residual_rms"),
+        ("residual rms", "residual_rms"),
     ):
         values = np.asarray(per_channel[key], np.float64)
         values = np.abs(np.broadcast_to(values, shape)).ravel()
         if np.isfinite(values).any():
             factor, unit = brightness_unit(np.nanmax(values))
+            unit = unit.replace(" per ", "/")
             columns[f"{name} ({unit})"] = values * factor
     planes = [(channel, label) for channel in range(shape[0]) for label in stokes]
     return pd.DataFrame(
@@ -2342,9 +2225,9 @@ def _add_deconvolution(document, return_dict, parameters=None):
     if len(per_channel["frequency"]) <= MAX_CHANNELS_IN_TABLES:
         document.table(
             _deconvolution_table(per_channel),
-            caption="The deconvolution of each plane. The largest residual is that inside "
-            "of the mask, at the start of the first model update and at the end."
-            + axes,
+            caption="The deconvolution of each plane. Cycles: the imaging cycles of the "
+            "channel. The largest residual is that inside of the mask, at the start of the "
+            "first model update and at the end." + axes,
         )
     else:
         document.figure(
@@ -2367,7 +2250,7 @@ def _add_deconvolution(document, return_dict, parameters=None):
             "worked out only for a residual whose peak is at most entropy_max_snr "
             "times its RMS (and only for a run made with a report)."
         )
-    record = _record(return_dict)
+    record = _record(return_dict, stokes)
     if record is not None:
         _guarded(
             document,

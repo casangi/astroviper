@@ -85,6 +85,8 @@ def test_angles_get_the_unit_of_a_short_number():
         "\N{MINUS SIGN}10\N{DEGREE SIGN}"
     )
     assert style.beam_text([np.nan] * 3) == "no beam was fitted"
+    round_beam = np.array([3.2004 * ARCSEC, 3.2 * ARCSEC, 0.3])
+    assert style.beam_text(round_beam) == "3.2\N{NO-BREAK SPACE}arcsec, round"
 
 
 @pytest.mark.parametrize("weight", ["normal", "bold"])
@@ -130,10 +132,39 @@ def test_color_scales():
     # Extended emission of a hundredth of the peak is still told from 0.
     stretched = style.color_scale([0.0, 1.0], stretch="asinh")["norm"]
     assert stretched(0.01) > 0.1 and stretched(1.0) == pytest.approx(1.0)
+    # With a known noise a source of 40 times the noise is seen beside one of 14000 times.
+    faint = style.color_scale([0.0, 352.0], stretch="asinh", noise=0.025)["norm"]
+    np.testing.assert_allclose(faint([0.025, 1.0]), [0.036, 0.36], atol=0.001)
+    for noise, width in ((3.0, 0.3), (0.0, 0.01), (np.nan, 0.01), (1e-9, 1e-6)):
+        scale = style.color_scale([0.0, 1.0], stretch="asinh", noise=noise)
+        assert scale["norm"].linear_width == pytest.approx(width)
     for empty in (np.zeros(3), np.full(3, np.nan)):
         assert style.color_scale(empty, signed=True)["norm"].vmax == 1.0
     with pytest.raises(ValueError, match="stretch"):
         style.color_scale(values, stretch="log")
+
+
+@pytest.mark.parametrize("signed", [False, True])
+@pytest.mark.parametrize("height", [0.6, 1.6, 4.0])
+@pytest.mark.parametrize("noise", [2.5e-2, 2e-5])
+def test_the_color_bar_of_a_wide_scale(noise, height, signed):
+    """Round numbers over all decades of the scale, with room for each of them."""
+    figure, axes = style.page_figure(height)
+    plane = np.linspace(-352.0 if signed else 0.0, 352.0, 64).reshape(8, 8)
+    scale = style.color_scale(plane, signed, "asinh", noise=noise)
+    image = axes[0, 0].imshow(plane, **scale)
+    axes[0, 0].set_axis_off()
+    bar = style.add_color_bar(figure, image, axes[0, 0], "Brightness", height)
+    ticks = bar.get_ticks()
+    assert 0.0 in ticks and ticks.max() >= 100.0
+    digits = np.abs(ticks[ticks != 0])
+    digits /= 10.0 ** np.floor(np.log10(digits) + 1e-9)
+    assert np.isin(digits.round(6), (1.0, 3.0)).all()
+    assert np.diff(scale["norm"](ticks)).min() * height >= 0.199
+    if height > 1:  # the scale from the noise to the peak
+        assert digits.size >= 4 and np.abs(ticks[ticks != 0]).min() <= 1.0
+    style.finish_figure(figure, "A wide scale")
+    assert not text_problems(figure)
 
 
 def _image(n_l=40, n_m=30, cell=ARCSEC):
@@ -194,21 +225,119 @@ def test_the_beam_is_drawn_with_its_size_and_position_angle():
 
 
 @pytest.mark.parametrize("degrees", [0.0, 30.0, 90.0, 150.0])
-def test_lines_of_the_electric_field(degrees):
+@pytest.mark.parametrize("size", [(3.0, 2.25), (3.0, 1.0)])
+def test_lines_of_the_electric_field(degrees, size):
     """The lines have the position angle of the electric field from north through east and
-    one length, and lie where the emission is."""
+    one length on the paper, also in a stretched image, and lie where the emission is."""
     ax, frame, l, m = _image()
     q, u = (np.full((40, 30), f(2 * np.radians(degrees))) for f in (np.cos, np.sin))
     where = np.broadcast_to((l > 2 * ARCSEC)[:, np.newaxis], q.shape)
-    n_lines = style.draw_electric_field(ax, q, u, where, frame, n_lines=10)
-    segments = np.array(ax.collections[0].get_segments())
+    n_lines = style.draw_electric_field(ax, q, u, where, frame, size)
+    segments = np.array(ax.collections[0].get_segments()) / frame.factor / ARCSEC
     assert len(segments) == n_lines > 10
     reach = segments[:, 1] - segments[:, 0]
-    np.testing.assert_allclose(np.hypot(*reach.T), np.hypot(*reach[0]))
+    inches = reach * np.array(size) / q.shape  # a pixel has 1 arcsec
+    np.testing.assert_allclose(np.hypot(*inches.T), 0.8 * style.DISTANCE_OF_FIELD_LINES)
     angle = np.degrees(np.arctan2(reach[:, 0], reach[:, 1])) % 180
     np.testing.assert_allclose((angle - degrees + 90) % 180 - 90, 0.0, atol=1e-6)
-    centres = segments.mean(axis=1)[:, 0] / frame.factor
-    assert centres.min() > 0 and centres.max() < l.max() + ARCSEC
+    centres = segments.mean(axis=1)[:, 0]
+    assert centres.min() > 2 and centres.max() < l.max() / ARCSEC + 1
+
+
+def test_a_line_of_the_electric_field_lies_on_a_narrow_jet():
+    """In a square with a jet of one pixel the line lies on the jet; one pixel of noise in
+    a square of 25 gives none, and a square without emission neither."""
+    ax, frame, l, m = _image(100, 100)
+    q, u = np.zeros((100, 100)), np.zeros((100, 100))
+    q[:, 47] = 1.0
+    q[10, 10] = u[80, 80] = 1.0
+    n_lines = style.draw_electric_field(ax, q, u, q + u > 0.5, frame, (1.8, 1.8))
+    segments = np.array(ax.collections[0].get_segments()) / frame.factor / ARCSEC
+    assert n_lines == len(segments) == 20  # 1.8 inches with a line each 0.09 inches
+    np.testing.assert_allclose(segments.mean(axis=1)[:, 1], m[47] / ARCSEC, atol=1e-9)
+    none = np.zeros((100, 100), dtype=bool)
+    assert style.draw_electric_field(ax, q, u, none, frame, (1.8, 1.8)) == 0
+
+
+@pytest.mark.parametrize("width", [0.4, 1.0, 1.5, 3.0])
+@pytest.mark.parametrize(
+    "l_edges", [(20.0, -20.0), (-253.0, -387.0), (5000.2, 5000.1), (0.3, -0.1)]
+)
+def test_the_offsets_of_an_image_have_short_round_numbers(width, l_edges):
+    """A region that does not hold the centre of the image has offsets from its middle.
+    The numbers never touch, and there are three of them if they have room."""
+    n = 64
+    l = np.linspace(*l_edges, n) * ARCSEC  # noqa: E741
+    m = np.linspace(-20.0, 30.0, n) * ARCSEC
+    frame = style.sky_frame(l, m)
+    has_centre = l_edges[0] * l_edges[1] < 0
+    middle = (0.5 * sum(l_edges) * ARCSEC, 5.0 * ARCSEC)
+    assert frame.origin == ((0.0, 0.0) if has_centre else pytest.approx(middle))
+    figure, axes = style.page_figure(2.0)
+    ax = axes[0, 0]
+    ax.set_position([0.3, 0.3, width / style.FIGURE_WIDTH, 0.65])
+    figure.set_layout_engine("none")
+    plane = np.zeros((n, n))
+    style.draw_image(
+        ax,
+        plane,
+        frame,
+        style.color_scale(plane),
+        (width, 1.4),
+        style.image_aspect(frame, width, 1.4),
+    )
+    style.label_sky_axes(axes, frame, (width, 1.4))
+    of_the_middle = "" if has_centre else " of the middle"
+    assert of_the_middle in " ".join(ax.get_xlabel().split())
+    ticks = ax.get_xticks()
+    assert len(ticks) >= (3 if width >= 1.5 else 1)
+    problems = [text for text in text_problems(figure) if "only the number" not in text]
+    assert problems == []
+
+
+def test_numbers_of_an_axis_that_touch_are_a_problem():
+    """The offsets -260, -280, ... of a region far away from the centre in 1.5 inches."""
+    figure, axes = style.page_figure(1.5, 1, 3)
+    for ax in axes[0]:
+        ax.set_xlim(-253, -387)
+        ax.set_xticks(np.arange(-380, -250, 20))
+    assert any("no space between" in text for text in text_problems(figure))
+    for ax in axes[0]:
+        ax.set_xticks([-360, -320, -280])
+    assert text_problems(figure) == []
+
+
+@pytest.mark.parametrize(
+    "part, unit, text",
+    [
+        (0.0054, "%", "0.54 %"),
+        (1.7, "%", "170 %"),
+        (0.0, "%", "0 %"),
+        (np.nan, "%", "nan %"),
+        (3.1e-6, "10⁻⁶", "3.1 × 10⁻⁶"),
+        (9e-5, "10⁻⁶", "90 × 10⁻⁶"),
+        (2.8e-7, "10⁻⁶", "0.28 × 10⁻⁶"),
+        (5e-9, "10⁻⁹", "5 × 10⁻⁹"),
+    ],
+)
+def test_a_part_of_a_whole_in_words(part, unit, text):
+    factor, name = style.part_unit(part)
+    assert name == unit
+    assert factor == pytest.approx({"%": 1e2, "10⁻⁶": 1e6, "10⁻⁹": 1e9}[unit])
+    assert style.part_text(part).replace("\N{NO-BREAK SPACE}", " ") == text
+
+
+def test_a_source_that_is_smaller_than_a_dot_gets_a_larger_one():
+    """A beam of 3 pixels in an image of 3000 pixels that is 2 inches wide has 0.4 dots."""
+    frame = style.sky_frame(-np.arange(3000) * ARCSEC, np.arange(3000) * ARCSEC)
+    beam = np.array([3 * ARCSEC, 2 * ARCSEC, 0.0])
+    assert style.dots_per_inch(beam, frame, 2.0) < style.FIGURE_DPI / 2
+    for other in (None, [np.nan] * 3, 10 * beam):
+        assert style.dots_per_inch(other, frame, 2.0) == style.FIGURE_DPI
+    plane = np.zeros((3000, 3000))
+    plane[1234, 567] = -2.0
+    drawn, block = style.reduce_plane(plane, 2.0, 2.0, 80.0)
+    assert (block, drawn.shape) == (19, (157, 157)) and drawn.min() == -2.0
 
 
 # Machado, Oliveira and Fernandes 2009 (IEEE Trans. Vis. Comput. Graph. 15, 1291), table 1:
@@ -265,17 +394,19 @@ def test_frequencies_of_one_channel_and_of_a_narrow_band():
 @pytest.mark.parametrize(
     "shape, n_panels, expected",
     [
-        ((100, 100), 4, (2, 2, "equal")),
-        ((100, 100), 3, (1, 3, "equal")),
-        ((400, 100), 4, (4, 1, "equal")),
-        ((100, 2000), 2, (1, 2, "auto")),
-        ((2000, 100), 1, (1, 1, "auto")),
+        ((100, 100), 4, (2, 2, False)),
+        ((100, 100), 3, (1, 3, False)),
+        ((400, 100), 4, (4, 1, False)),
+        ((100, 2000), 2, (1, 2, True)),
+        ((2000, 100), 1, (1, 1, True)),
     ],
 )
 def test_layout_of_images(shape, n_panels, expected):
     frame = style.sky_frame(-np.arange(shape[0]) * ARCSEC, np.arange(shape[1]) * ARCSEC)
     n_rows, n_columns, width, height, aspect = style.image_layout(n_panels, frame)
-    assert (n_rows, n_columns, aspect) == expected
+    assert (n_rows, n_columns, aspect != 1.0) == expected
+    if aspect != 1.0:
+        assert aspect == pytest.approx(shape[0] / shape[1] * height / width)
     assert n_columns * width < style.FIGURE_WIDTH and 0.3 < height < 5
     with pytest.raises(ValueError, match="two pixels"):
         style.sky_frame([0.0], [0.0, 1.0])
@@ -295,13 +426,13 @@ def test_numbers_and_places_in_words():
         f"{minus}10\N{SUPERSCRIPT SIX}",
     ]
     assert style.place_text(0.0, 0.0) == "at the centre"
-    assert style.place_text(4 * ARCSEC, -12.5 * ARCSEC) == (
+    assert style.place_text(*np.array([4 * ARCSEC, -12.5 * ARCSEC])) == (
         "4 arcsec east and 12.5 arcsec south of the centre"
     )
     assert style.place_text(-600 * ARCSEC, 0.0) == "10 arcmin west of the centre"
     # 1000 x 100 pixels drawn 6 inches wide and 1 inch high
     frame = style.sky_frame(-np.arange(1000) * ARCSEC, np.arange(100) * ARCSEC)
-    assert style.stretch_text(frame, (6.0, 1.0)) == (
+    assert style.stretch_text(frame, style.image_aspect(frame, 6.0, 1.0)) == (
         "One arcmin to the north is drawn 1.7 times as long as one to the east."
     )
 

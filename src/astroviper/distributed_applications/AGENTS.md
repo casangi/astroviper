@@ -62,7 +62,15 @@ There are two levels: the tasks of the graph, and the threads of one task.
   of the figures), `report_plots.py` (images, spectra, convergence),
   `resource_plots.py` (tasks and resources) and `plotting.py`.
   The results section of an application is in `<application>_report.py`, for
-  `imaging/` in `reports_generation/`.
+  `imaging/` in `reports_generation/`. There, `imaging_report.py` has the sections
+  that the imaging applications share. A section takes the images as a dataset
+  with the names and dimensions of a cube's image store, and does not know the
+  application.
+- The comparison of an image with the sky that was simulated is a section too
+  (`add_known_sky_comparison`): `make_report(return_dict, known_sky_image=...)`
+  adds it to the report of a finished run. Its numbers come from
+  `processing_functions/image_analysis/known_sky_comparison.py`. Do not write such
+  a comparison in a script.
 - A figure of a report is also a picture for a memo. A reader who sees only this
   picture must understand it. Thus:
   - Make it with `page_figure` and `finish_figure`. It is 7 inches wide, with
