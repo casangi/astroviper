@@ -4172,7 +4172,14 @@ def _finalize_continuum_image(
     public_frequency_attrs,
     kernels: str | dict | None = None,
 ):
-    """Finalize flat-sky coefficients on the final graph and record its timing."""
+    """Finalize flat-sky coefficients on the final graph and record its timing.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
     final_payload = {"image": final_return_dict["image"]}
     final_params = {
         "prepared_continuum_image": True,
