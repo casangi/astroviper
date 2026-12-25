@@ -49,6 +49,12 @@ def predict_with(params=None, **keys):
     return {"visibility_prediction_params": params or keys}
 
 
+def image_of(cell):
+    """The parameters of an image whose farthest pixel is 50 cells from its centre."""
+    size = {"image_size": [60, 80], "cell_size": [-cell, cell]}
+    return {**CONFIG["image_params"], **size}
+
+
 # ----------------------------------------------------------------------------
 # parameters
 # ----------------------------------------------------------------------------
@@ -74,8 +80,6 @@ def predict_with(params=None, **keys):
         ({"cycle_control_params": {"primary_beam_limit": 0}}, ValueError, "at least 0.005"),
         ({"cycle_control_params": {"primary_beam_limit": 4e-3}}, ValueError, "at least 0.005"),
         ({"task_coords": {}}, KeyError, "a node task needs .*direction_reference"),
-        # 20 arcsec, but in arcsec
-        ({"image_params": {"image_size": [48, 64], "cell_size": [-20.0, 20.0]}}, ValueError, "640 rad.*cell_size is in radians"),
         ({"beam_params": {"beyond_radius": "zero"}}, ValueError, "unknown keys"),
         ({"beam_params": {"beyond_valid_radius": "cut"}}, ValueError, "beyond_valid_radius"),
         ({"beam_params": ["zero"]}, TypeError, "beam_params must be a mapping"),
@@ -99,6 +103,8 @@ def predict_with(params=None, **keys):
             ValueError,
             r"must be 'dft' or None, got 'gridded': .* beam_params\['mueller_selection'\] .* has no \[2\]",
         ),
+        ({"image_params": image_of(15.0)}, ValueError, r"in radians: \[-15.0, 15.0\] is 3.09e\+06 and 3.09e\+06 arcsec"),
+        ({"image_params": image_of(0.0202)}, ValueError, "reaches 1.01 rad"),
     ],
 )  # fmt: skip
 def test_parameters_that_are_refused(changed, error, message):
@@ -113,9 +119,9 @@ def test_parameters_that_are_refused(changed, error, message):
         {"beam_models": ["evla_s.arm.zarr", AIRY], "beam_model_map": {"ea01": 1}},
         {"beam_params": {"mueller_selection": [0, 3, 12, 15]}, "image_params": IV},
         {"cycle_control_params": {"primary_beam_limit": 5e-3}},
-        # A little more than the whole sky.
-        {"image_params": {"image_size": [100, 100], "cell_size": [-0.025, 0.025]}},
         {"beam_models": None, "beam_params": None, "pointing": "pointing_table"},
+        {"image_params": image_of(0.0199)},
+        {"beam_models": None, "image_params": image_of(0.025)},
         {
             **JONES_MATRICES,
             "image_params": {**CONFIG["image_params"], "fft_padding": 1.2},

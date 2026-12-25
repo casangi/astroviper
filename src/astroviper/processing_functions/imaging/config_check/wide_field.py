@@ -59,9 +59,8 @@ SMALLEST_PRIMARY_BEAM_LIMIT = 5e-3
 # of the 1e-5 that the weight matrix has on its diagonal.
 _SMALLEST_LIMIT_OF_A_GRIDDER_WITH_BEAM = 6e-3
 
-# Largest distance (rad) of the edge of an image from its centre. The sky ends at 1, and an
-# image of all of it can be a little larger.
-_LARGEST_HALF_WIDTH = 2.0
+# Distance of the horizon from the centre of an image, in direction cosines (rad).
+_HORIZON = 1.0
 
 # Largest distance of the centre of the image from the phase centre, in cells.
 _CENTER_TOLERANCE = 0.01
@@ -304,14 +303,15 @@ def check_wide_field_params(config):
 
     # --- Size of the image ---
     if "image_size" in image_params and "cell_size" in image_params:
-        half_width = 0.5 * np.multiply(
-            image_params["image_size"], np.abs(image_params["cell_size"])
-        )
-        if half_width.max() > _LARGEST_HALF_WIDTH:
+        cell_size = np.asarray(image_params["cell_size"])
+        half_size = np.asarray(image_params["image_size"]) // 2
+        farthest = float(np.linalg.norm(half_size * cell_size))
+        if farthest >= _HORIZON:
+            arcsec = np.abs(np.degrees(cell_size) * 3600.0)
             raise ValueError(
-                "image_params['image_size'] times 'cell_size' reaches "
-                f"{half_width.max():.3g} rad from the centre of the image, and the sky "
-                "ends at 1: cell_size is in radians."
+                f"The image reaches {farthest:.3g} rad from its centre, and the sky ends at "
+                f"1. cell_size is in radians: {cell_size.tolist()} is {arcsec[0]:.3g} and "
+                f"{arcsec[1]:.3g} arcsec."
             )
 
     # --- Mueller matrix ---
@@ -1091,7 +1091,7 @@ def _used_radius_and_w_phase(
                 used_radius.get(i_model, 0.0), float(np.max(used * frequency / 1e9))
             )
             radius = np.maximum(radius, np.minimum(of_model, farthest + offset))
-        radius = np.minimum(radius + offset, min(farthest, 1.0))
+        radius = np.minimum(radius + offset, min(farthest, _HORIZON))
         turns = largest_w[ms_name] * frequency / SPEED_OF_LIGHT
         turns = turns * (1.0 - np.sqrt(1.0 - radius**2))
         w_phase = max(w_phase, float(np.max(turns)))
@@ -1108,9 +1108,9 @@ def _beam_radius(beam_model, beam_params, frequency, limit, farthest):
         else packed_model["dish_diameter"]
     )
     # 20 points in the width of a sidelobe, up to 2 % more than the farthest radius: so
-    # that the radius can be scaled to the other frequencies of the step. The sky ends at 1.
+    # that the radius can be scaled to the other frequencies of the step.
     step = 0.05 * SPEED_OF_LIGHT / (frequency * diameter)
-    radius = step * np.arange(np.ceil(1.02 * min(farthest, 1.0) / step) + 1)
+    radius = step * np.arange(np.ceil(1.02 * min(farthest, _HORIZON) / step) + 1)
     power = _power_beam(packed_model, radius, frequency)
     power = power / power.max()
     last = np.flatnonzero(power >= limit)[-1]
