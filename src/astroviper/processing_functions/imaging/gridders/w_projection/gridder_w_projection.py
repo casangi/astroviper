@@ -69,7 +69,12 @@ import numpy as np
 import toolviper.utils.logger as logger
 from scipy.constants import speed_of_light
 
-from astroviper.processing_functions.imaging.gridders.gridder_base import Gridder
+from astroviper.processing_functions.imaging.gridders.gridder_base import (
+    LayeredGridder,
+)
+from astroviper.processing_functions.imaging.utils.plane_mapping import (
+    checked_measurement_set_maps,
+)
 
 # The part of the range of the kernel that ``n - 1`` takes, and the smallest padding
 # along w (see the module docstring).
@@ -82,8 +87,9 @@ _ZERO_VISIBILITY = 1e-200
 _BLOCK_SIZE = 2**16
 
 
-class GridderWProjection(Gridder):
-    """The w-projection gridder; its methods follow the contracts of :class:`Gridder`.
+class GridderWProjection(LayeredGridder):
+    """The w-projection gridder; its methods follow the contracts of :class:`Gridder` and
+    :class:`LayeredGridder`.
 
     It accumulates into the images themselves, as the direct Fourier transform
     does, with the kernel of the anti-alias gridder and its normalization: the sums
@@ -185,19 +191,20 @@ class GridderWProjection(Gridder):
         fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
-        """:meth:`Gridder.grid`: every layer with the C++ ``anti_alias_grid`` and an FFT."""
-        _add_image(
-            ms_xds,
+        """:meth:`Gridder.grid`: :meth:`grid_measurement_sets` with one set."""
+        GridderWProjection.grid_measurement_sets(
+            {"": ms_xds},
             img_xds,
             gcf_xds,
-            weights,
-            (time_map, frequency_map, polarization_map),
+            {"": weights},
+            {"": time_map},
+            {"": frequency_map},
+            polarization_map,
             grid,
             normalization,
             ms_data_group_in_name,
             fft_padding,
             processing_function_threads,
-            uv_sampling=False,
             fft_backend=fft_backend,
             kernels=kernels,
         )
@@ -221,12 +228,14 @@ class GridderWProjection(Gridder):
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid_uv_sampling`: :meth:`grid` of visibilities of 1."""
-        _add_image(
-            ms_xds,
+        GridderWProjection.grid_measurement_sets(
+            {"": ms_xds},
             img_xds,
             gcf_xds,
-            weights,
-            (time_map, frequency_map, polarization_map),
+            {"": weights},
+            {"": time_map},
+            {"": frequency_map},
+            polarization_map,
             grid,
             normalization,
             ms_data_group_in_name,
@@ -257,109 +266,191 @@ class GridderWProjection(Gridder):
         fft_backend: str = "scipy",
         kernels: str | dict | None = None,
     ):
-        """:meth:`Gridder.degrid`: every layer with an FFT and the C++ ``anti_alias_degrid``.
+        """:meth:`Gridder.degrid`: :meth:`degrid_measurement_sets` with one set."""
+        GridderWProjection.degrid_measurement_sets(
+            {"": ms_xds},
+            img_xds,
+            gcf_xds,
+            grid,
+            {"": time_map},
+            {"": frequency_map},
+            polarization_map,
+            ms_data_group_in_name,
+            ms_data_group_out_name,
+            ms_data_group_out_modified,
+            overwrite,
+            fft_padding,
+            processing_function_threads,
+            description,
+            fft_backend=fft_backend,
+            kernels=kernels,
+        )
+
+    @staticmethod
+    def grid_measurement_sets(
+        ps_xdt,
+        img_xds,
+        gcf_xds,
+        weights,
+        time_map,
+        frequency_map,
+        polarization_map,
+        grid,
+        normalization,
+        ms_data_group_in_name,
+        fft_padding,
+        processing_function_threads,
+        *,
+        channel_factor=None,
+        uv_sampling=False,
+        fft_backend: str = "scipy",
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`LayeredGridder.grid_measurement_sets` by :func:`w_projection_image`."""
+        time_map, _, polarization_map, channel_factor = checked_measurement_set_maps(
+            ps_xdt,
+            img_xds,
+            grid.shape[:3],
+            time_map,
+            frequency_map,
+            polarization_map,
+            channel_factor,
+        )
+        ms_data_groups = {
+            name: ms_xds.attrs["data_groups"][ms_data_group_in_name]
+            for name, ms_xds in ps_xdt.items()
+        }
+        planes, correlation = _planes(grid.shape[:2], polarization_map)
+        normalization_of_planes = np.zeros(len(planes))
+        w_projection_image(
+            [grid[plane] for plane in planes],
+            normalization_of_planes,
+            correlation,
+            [
+                samples
+                for name, ms_xds in ps_xdt.items()
+                for samples in _samples_of_measurement_set(
+                    ms_xds,
+                    ms_data_groups[name],
+                    None
+                    if uv_sampling
+                    else ms_xds[ms_data_groups[name]["correlated_data"]].values,
+                    weights[name],
+                    time_map[name],
+                    channel_factor[name],
+                    grid.shape[0],
+                )
+            ],
+            img_xds,
+            gcf_xds,
+            fft_padding,
+            processing_function_threads,
+            fft_backend=fft_backend,
+            kernels=kernels,
+        )
+        for plane, value in zip(planes, normalization_of_planes, strict=True):
+            normalization[plane] += value
+
+    @staticmethod
+    def degrid_measurement_sets(
+        ps_xdt,
+        img_xds,
+        gcf_xds,
+        grid,
+        time_map,
+        frequency_map,
+        polarization_map,
+        ms_data_group_in_name,
+        ms_data_group_out_name,
+        ms_data_group_out_modified,
+        overwrite,
+        fft_padding,
+        processing_function_threads,
+        description,
+        *,
+        channel_factor=None,
+        fft_backend: str = "scipy",
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`LayeredGridder.degrid_measurement_sets` by :func:`w_projection_predict`.
 
         It allocates a missing output variable as complex128 zeros, registers
         the output data group at every call and refuses plane maps that do not
-        fit the model and the measurement set.
+        fit the model and the measurement sets.
         """
-        from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
-            anti_alias_degrid,
-        )
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             model_visibilities,
         )
-        from astroviper.processing_functions.imaging.normalization.fourier_transform import (
-            add_padding,
-            fft_lm_to_uv,
-            remove_padding,
-        )
-        from astroviper.processing_functions.imaging.utils.plane_mapping import (
-            checked_plane_maps,
-        )
         from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
-        if kernels is not None:
-            from astroviper._kernels import resolve
-
-            anti_alias_degrid = resolve(kernels, "grid", "anti_alias_degrid")
-            fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
         if ms_data_group_out_modified is None:
             ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}
-        ms_data_group_in, ms_data_group_out = create_data_groups_in_and_out(
-            ms_xds,
-            data_group_in_name=ms_data_group_in_name,
-            data_group_out_name=ms_data_group_out_name,
-            data_group_out_modified=dict(ms_data_group_out_modified),
-            overwrite=overwrite,
+        ms_data_groups = {
+            name: create_data_groups_in_and_out(
+                ms_xds,
+                data_group_in_name=ms_data_group_in_name,
+                data_group_out_name=ms_data_group_out_name,
+                data_group_out_modified=dict(ms_data_group_out_modified),
+                overwrite=overwrite,
+            )
+            for name, ms_xds in ps_xdt.items()
+        }
+        time_map, _, polarization_map, channel_factor = checked_measurement_set_maps(
+            ps_xdt,
+            img_xds,
+            grid.shape[:3],
+            time_map,
+            frequency_map,
+            polarization_map,
+            channel_factor,
         )
-        plane_maps = checked_plane_maps(
-            ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
+        sample_sets, single_precision = [], []
+        for name, ms_xds in ps_xdt.items():
+            ms_data_group_in, ms_data_group_out = ms_data_groups[name]
+            visibilities = model_visibilities(
+                ms_xds,
+                ms_data_group_in,
+                ms_data_group_out,
+                ms_data_group_out_name,
+                description=description,
+            ).values
+            # The contributions of the layers cancel where the correction along w is
+            # small: their sum is made in double precision, in the output itself if it
+            # is that.
+            predicted = visibilities.astype(np.complex128, copy=False)
+            if predicted is not visibilities:
+                single_precision.append((visibilities, predicted))
+            sample_sets += _samples_of_measurement_set(
+                ms_xds,
+                ms_data_group_in,
+                predicted,
+                None,
+                time_map[name],
+                channel_factor[name],
+                grid.shape[0],
+            )
+        _set_to_zero(
+            sample_sets,
+            img_xds,
+            gcf_xds,
+            fft_padding,
+            processing_function_threads,
+            kernels=kernels,
         )
-        output_visibilities = model_visibilities(
-            ms_xds,
-            ms_data_group_in,
-            ms_data_group_out,
-            ms_data_group_out_name,
-            description=description,
-        ).values
-        # The contributions of the layers cancel where the correction along w is small:
-        # their sum is made in double precision, in the output itself if it is that.
-        predicted = output_visibilities.astype(np.complex128, copy=False)
-        uvw = np.asarray(ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64)
-        frequency = np.asarray(ms_xds.frequency.values, dtype=np.float64)
-        n_uv, arguments, options = _kernel_arguments(
-            img_xds, gcf_xds, fft_padding, processing_function_threads
+        planes, correlation = _planes(grid.shape[:2], polarization_map)
+        w_projection_predict(
+            sample_sets,
+            [grid[plane] for plane in planes],
+            correlation,
+            img_xds,
+            gcf_xds,
+            fft_padding,
+            processing_function_threads,
+            fft_backend=fft_backend,
+            kernels=kernels,
         )
-        layers = _make_layers(
-            uvw, frequency, img_xds, gcf_xds, fft_padding, n_uv, sign=1
-        )
-        padded = np.empty(n_uv, dtype=np.complex128)
-
-        for plane, samples in _planes(uvw, frequency, plane_maps, grid.shape[:3]):
-            # A uv plane of zeros sets the samples that the C++ degridder predicts to
-            # zero. It leaves those that are NaN or beyond the uv grid as they are.
-            padded[...] = 0
-            for rows, _ in _blocks(samples, layers):
-                index, uvw_rows = _select(samples, rows)
-                visibilities = predicted[index]
-                anti_alias_degrid(
-                    padded[None, None, None],
-                    visibilities[None],
-                    uvw_rows[None],
-                    samples.frequency,
-                    *_zero_maps(visibilities),
-                    *arguments,
-                    **options,
-                )
-                predicted[index] = visibilities
-            for screen, blocks in _layers_with_samples(samples, layers):
-                add_padding(grid[plane], padded)
-                _multiply_symmetric(
-                    remove_padding(padded, grid.shape[3:]), screen, layers.beyond
-                )
-                uv_plane = fft_lm_to_uv(
-                    padded,
-                    processing_function_threads=processing_function_threads,
-                    fft_backend=fft_backend,
-                    overwrite_input=True,
-                )
-                for index, uvw_rows, along_w, phase in blocks:
-                    visibilities = np.zeros(
-                        (*along_w.shape[:2], samples.correlations.size), np.complex128
-                    )
-                    anti_alias_degrid(
-                        uv_plane[None, None, None],
-                        visibilities[None],
-                        uvw_rows[None],
-                        samples.frequency,
-                        *_zero_maps(visibilities),
-                        *arguments,
-                        **options,
-                    )
-                    predicted[index] += along_w * phase * visibilities
-        if predicted is not output_visibilities:
-            output_visibilities[...] = predicted
+        for visibilities, predicted in single_precision:
+            visibilities[...] = predicted
 
     @staticmethod
     def uv_to_image(
@@ -434,34 +525,64 @@ class GridderWProjection(Gridder):
         )
 
 
-def _add_image(
-    ms_xds,
+class WSamples(NamedTuple):
+    """Samples of one Measurement Set, for :func:`w_projection_image` and
+    :func:`w_projection_predict`."""
+
+    #: ``[n_time, n_baseline, n_frequency, n_correlation]``, Jy. ``None`` stands for 1, for
+    #: a point spread function. A prediction adds to it, in complex128.
+    visibility: np.ndarray | None
+    #: The same shape. Samples with the weight 0 or NaN are left out. A prediction does not
+    #: read it.
+    weight: np.ndarray | None
+    #: ``[n_time, n_baseline, 3]``, m. Baselines with a value that is not finite are left
+    #: out.
+    uvw: np.ndarray
+    #: ``[n_frequency]``, Hz.
+    frequency: np.ndarray
+    #: ``[n_plane, n_frequency]``, what each channel counts in each image. A channel is left
+    #: out of the images for which it is 0.
+    channel_factor: np.ndarray
+
+
+def w_projection_image(
+    images,
+    normalization,
+    correlation,
+    sample_sets,
     img_xds,
     gcf_xds,
-    weights,
-    plane_maps,
-    grid,
-    normalization,
-    ms_data_group_in_name,
     fft_padding,
-    processing_function_threads,
+    processing_function_threads=1,
     *,
-    uv_sampling,
-    fft_backend,
+    fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
-    """Add the image of the visibilities, or of visibilities of 1, to ``grid``.
+    """Add the images of the samples of some Measurement Sets.
 
-    The body of :meth:`GridderWProjection.grid` and of
-    :meth:`GridderWProjection.grid_uv_sampling`, whose other parameters it takes.
-    One padded plane is in memory at a time.
+    Every layer in w of an image has one FFT, for the samples of all sets. One padded plane
+    is in memory at a time.
 
     Parameters
     ----------
-    plane_maps : tuple of numpy.ndarray
-        The time, frequency and polarization maps.
-    uv_sampling : bool
-        ``True`` for visibilities of 1 (the point spread function).
+    images : sequence of numpy.ndarray, [n_plane][n_l, n_m]
+        Changed in place. A real image gets the real part.
+    normalization : numpy.ndarray, [n_plane]
+        float64. Changed in place: the sums of the weights, times the factors of the channels
+        and the stencil sums of the kernel along u and v, are added.
+    correlation : sequence of int, [n_plane]
+        Number of the correlation of the samples that each image shows.
+    sample_sets : sequence of WSamples
+    img_xds : xarray.Dataset
+        Image dataset; its ``l`` and ``m`` coordinates give the image size and the cell size.
+    gcf_xds : xarray.Dataset
+        The kernel, from :meth:`GridderWProjection.make_gcf_xds`.
+    fft_padding : float
+        Padding factor of the uv grid. The distance of the layers follows from it, too.
+    processing_function_threads : int, optional
+        Threads of the C++ kernels and of the FFTs.
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`).
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -473,64 +594,221 @@ def _add_image(
         ifft_uv_to_lm,
         remove_padding,
     )
-    from astroviper.processing_functions.imaging.utils.plane_mapping import (
-        checked_plane_maps,
-    )
 
     if kernels is not None:
         from astroviper._kernels import resolve
 
         anti_alias_grid = resolve(kernels, "grid", "anti_alias_grid")
         ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
-    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-    plane_maps = checked_plane_maps(ms_xds, grid.shape[:3], *plane_maps)
-    uvw = np.asarray(ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64)
-    frequency = np.asarray(ms_xds.frequency.values, dtype=np.float64)
     n_uv, arguments, options = _kernel_arguments(
         img_xds, gcf_xds, fft_padding, processing_function_threads
     )
-    layers = _make_layers(uvw, frequency, img_xds, gcf_xds, fft_padding, n_uv, sign=-1)
-    correlated_data = (
-        None if uv_sampling else ms_xds[ms_data_group_in["correlated_data"]].values
-    )
+    layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=-1)
     padded = np.empty(n_uv, dtype=np.complex128)
-    image_sum = np.empty(grid.shape[3:], dtype=np.result_type(grid, np.float64))
+    image_sum = np.empty(images[0].shape, dtype=np.result_type(images[0], np.float64))
 
-    for plane, samples in _planes(uvw, frequency, plane_maps, grid.shape[:3]):
+    for plane, image in enumerate(images):
+        parts = _samples_of_plane(sample_sets, plane, correlation[plane])
+        if not parts:
+            continue
         plane_normalization = np.zeros((1, 1, 1))
         image_sum[...] = 0
-        for screen, blocks in _layers_with_samples(samples, layers, weights):
+        for screen, blocks in _layers_with_samples(parts, layers, weighted=True):
             padded[...] = 0
-            for index, uvw_rows, along_w, phase in blocks:
-                if uv_sampling:
-                    visibilities = phase.repeat(samples.correlations.size, axis=-1)
+            for part, index, uvw_rows, along_w, phase in blocks:
+                if part.samples.visibility is None:
+                    visibilities = phase
                 else:
-                    visibilities = correlated_data[index] * phase
+                    visibilities = part.samples.visibility[index] * phase
                     visibilities[visibilities == 0] = _ZERO_VISIBILITY
                 anti_alias_grid(
                     padded[None, None, None],
                     plane_normalization,
                     visibilities[None],
                     uvw_rows[None],
-                    samples.frequency,
+                    part.frequency,
                     *_zero_maps(visibilities),
-                    (weights[index] * along_w)[None],
+                    (part.samples.weight[index] * along_w)[None],
                     *arguments,
                     **options,
                 )
-            image = remove_padding(
+            layer_image = remove_padding(
                 ifft_uv_to_lm(
                     padded,
                     processing_function_threads=processing_function_threads,
                     fft_backend=fft_backend,
                     overwrite_input=True,
                 ),
-                grid.shape[3:],
+                image.shape,
             )
-            _multiply_symmetric(image, screen)
-            image_sum += image if np.iscomplexobj(grid) else image.real
-        grid[plane] += image_sum
+            _multiply_symmetric(layer_image, screen)
+            image_sum += layer_image if np.iscomplexobj(image) else layer_image.real
+        image += image_sum
         normalization[plane] += plane_normalization[0, 0, 0]
+
+
+def w_projection_predict(
+    sample_sets,
+    images,
+    correlation,
+    img_xds,
+    gcf_xds,
+    fft_padding,
+    processing_function_threads=1,
+    *,
+    fft_backend: str = "scipy",
+    kernels: str | dict | None = None,
+):
+    """Add the visibilities of model images to the samples of some Measurement Sets.
+
+    Every layer in w of an image has one FFT, for the samples of all sets. One padded plane
+    is in memory at a time.
+
+    Parameters
+    ----------
+    sample_sets : sequence of WSamples
+        Changed in place: ``visibility`` gets the sum over the images, each times the factor
+        of the channel. Samples beyond the uv grid keep their values.
+    images : sequence of numpy.ndarray, [n_plane][n_l, n_m]
+        They are only read.
+    correlation, img_xds, gcf_xds, fft_padding, processing_function_threads, fft_backend
+        As for :func:`w_projection_image`.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
+        anti_alias_degrid,
+    )
+    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+        add_padding,
+        fft_lm_to_uv,
+        remove_padding,
+    )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_degrid = resolve(kernels, "grid", "anti_alias_degrid")
+        fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
+    n_uv, arguments, options = _kernel_arguments(
+        img_xds, gcf_xds, fft_padding, processing_function_threads
+    )
+    layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=1)
+    padded = np.empty(n_uv, dtype=np.complex128)
+
+    for plane, image in enumerate(images):
+        parts = _samples_of_plane(sample_sets, plane, correlation[plane])
+        for screen, blocks in _layers_with_samples(parts, layers):
+            add_padding(image, padded)
+            _multiply_symmetric(
+                remove_padding(padded, image.shape), screen, layers.beyond
+            )
+            uv_plane = fft_lm_to_uv(
+                padded,
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                overwrite_input=True,
+            )
+            for part, index, uvw_rows, along_w, phase in blocks:
+                visibilities = np.zeros(along_w.shape, np.complex128)
+                anti_alias_degrid(
+                    uv_plane[None, None, None],
+                    visibilities[None],
+                    uvw_rows[None],
+                    part.frequency,
+                    *_zero_maps(visibilities),
+                    *arguments,
+                    **options,
+                )
+                part.samples.visibility[index] += along_w * phase * visibilities
+
+
+def _set_to_zero(
+    sample_sets,
+    img_xds,
+    gcf_xds,
+    fft_padding,
+    processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Set the visibilities that :func:`w_projection_predict` predicts to zero.
+
+    The C++ degridder does this with a uv plane of zeros. It leaves the samples that are NaN
+    or beyond the uv grid as they are. The parameters are those of
+    :func:`w_projection_predict`.
+    """
+    from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
+        anti_alias_degrid,
+    )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_degrid = resolve(kernels, "grid", "anti_alias_degrid")
+    n_uv, arguments, options = _kernel_arguments(
+        img_xds, gcf_xds, fft_padding, processing_function_threads
+    )
+    uv_plane = np.zeros(n_uv, dtype=np.complex128)
+    for samples in sample_sets:
+        is_used = samples.channel_factor.any(axis=0, keepdims=True)
+        for correlation in range(samples.visibility.shape[-1]):
+            for part in _samples_of_plane(
+                [samples._replace(channel_factor=is_used)], 0, correlation
+            ):
+                for rows in _blocks(part):
+                    index, uvw_rows = _select(part, rows)
+                    visibilities = samples.visibility[index]
+                    anti_alias_degrid(
+                        uv_plane[None, None, None],
+                        visibilities[None],
+                        uvw_rows[None],
+                        part.frequency,
+                        *_zero_maps(visibilities),
+                        *arguments,
+                        **options,
+                    )
+                    samples.visibility[index] = visibilities
+
+
+def _planes(n_planes, polarization_map):
+    """The index of each image, for ``n_planes`` times and frequencies (or Taylor terms), and
+    the number of the correlation that it shows."""
+    planes = [
+        (*plane, polarization)
+        for plane in np.ndindex(*n_planes)
+        for polarization in polarization_map
+    ]
+    return planes, np.resize(np.arange(polarization_map.size), len(planes))
+
+
+def _samples_of_measurement_set(
+    ms_xds, ms_data_group_in, visibility, weight, time_map, channel_factor, n_time
+):
+    """The samples of a Measurement Set, a :class:`WSamples` for each of the ``n_time`` time
+    planes that it has. The images are in the order of :func:`_planes`."""
+    uvw = np.asarray(ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64)
+    frequency = np.asarray(ms_xds.frequency.values, dtype=np.float64)
+    sample_sets = []
+    for time_plane in np.unique(time_map):
+        in_plane = time_map == time_plane
+        factor = np.zeros((n_time, *channel_factor.shape))
+        factor[time_plane] = channel_factor
+        sample_sets.append(
+            WSamples(
+                visibility,
+                weight,
+                uvw
+                if in_plane.all()
+                else np.where(in_plane[:, None, None], uvw, np.nan),
+                frequency,
+                factor.reshape(-1, frequency.size).repeat(
+                    ms_xds.sizes["polarization"], axis=0
+                ),
+            )
+        )
+    return sample_sets
 
 
 def _kernel_arguments(img_xds, gcf_xds, fft_padding, processing_function_threads):
@@ -559,68 +837,65 @@ def _zero_maps(visibilities):
     return (np.zeros(n, dtype=np.int64) for n in (n_channels, 1, n_correlations))
 
 
-class _Samples(NamedTuple):
-    """The samples of an image plane, ``[row, channel, correlation]``.
+class _PlaneSamples(NamedTuple):
+    """The samples of one Measurement Set for one image, ``[row, channel, correlation]``.
 
     A row is a time and a baseline. The arrays of the measurement set are read in
     blocks of rows (:func:`_blocks`): copies of all samples of a plane would take
     several times their memory.
     """
 
-    #: Index of the times, channels and correlations in the measurement set.
-    times: np.ndarray
+    samples: WSamples
+    #: Index of the channels and of the one correlation in the measurement set.
     channels: np.ndarray
     correlations: np.ndarray
-    #: Of the channels, Hz.
+    #: Of the channels: what they count in the image, and Hz.
+    factor: np.ndarray
     frequency: np.ndarray
-    #: ``[time, baseline, uvw]`` of the measurement set, metres.
-    uvw: np.ndarray
     #: ``[row]``, metres; NaN for a row without finite ``u, v, w``.
     w: np.ndarray
 
 
-def _planes(uvw, frequency, plane_maps, n_planes):
-    """Yield every image plane with samples, a tuple of int, and its :class:`_Samples`."""
-    w = np.where(np.isfinite(uvw).all(axis=-1), uvw[..., 2], np.nan)
-    for plane in np.ndindex(*n_planes):
-        times, channels, correlations = (
-            np.flatnonzero(plane_map == index)
-            for plane_map, index in zip(plane_maps, plane, strict=True)
-        )
-        if times.size and channels.size and correlations.size:
-            yield (
-                plane,
-                _Samples(
-                    times,
+def _samples_of_plane(sample_sets, plane, correlation):
+    """The :class:`_PlaneSamples` of the Measurement Sets that have samples for an image."""
+    parts = []
+    for samples in sample_sets:
+        factor, uvw = samples.channel_factor[plane], samples.uvw
+        channels = np.flatnonzero(factor)
+        if uvw.size and channels.size:
+            parts.append(
+                _PlaneSamples(
+                    samples,
                     channels,
-                    correlations,
-                    frequency[channels],
-                    uvw,
-                    w[times].ravel(),
-                ),
+                    np.array([correlation]),
+                    factor[channels],
+                    samples.frequency[channels],
+                    np.where(
+                        np.isfinite(uvw).all(axis=-1), uvw[..., 2], np.nan
+                    ).ravel(),
+                )
             )
+    return parts
 
 
-def _blocks(samples, layers):
-    """Yield the rows with finite ``u, v, w`` in blocks, and the place of their samples.
-
-    Yields
-    ------
-    rows : numpy.ndarray
-        ``[row]``, numbers of the rows.
-    position : numpy.ndarray
-        ``[row, channel]``, w in distances of the layers.
-    """
-    scale = samples.frequency / (speed_of_light * layers.distance)
-    n_rows = max(1, _BLOCK_SIZE // scale.size)
-    for start in range(0, samples.w.size, n_rows):
-        w = samples.w[start : start + n_rows]
-        finite = np.flatnonzero(np.isfinite(w))
-        if finite.size:
-            yield start + finite, w[finite, None] * scale
+def _blocks(part):
+    """Yield the numbers of the rows with finite ``u, v, w``, in blocks."""
+    n_rows = max(1, _BLOCK_SIZE // part.frequency.size)
+    for start in range(0, part.w.size, n_rows):
+        rows = start + np.flatnonzero(np.isfinite(part.w[start : start + n_rows]))
+        if rows.size:
+            yield rows
 
 
-def _select(samples, rows):
+def _positions(part, layers):
+    """Yield the blocks of rows, and the place of their samples: ``[row, channel]``, w in
+    distances of the layers."""
+    scale = part.frequency / (speed_of_light * layers.distance)
+    for rows in _blocks(part):
+        yield rows, part.w[rows, None] * scale
+
+
+def _select(part, rows):
     """The index of rows of samples in the measurement set, and their uvw.
 
     Returns
@@ -631,15 +906,14 @@ def _select(samples, rows):
     uvw : numpy.ndarray
         ``[row, uvw]``, metres.
     """
-    time, baseline = np.divmod(rows, samples.uvw.shape[1])
-    time = samples.times[time]
+    time, baseline = np.divmod(rows, part.samples.uvw.shape[1])
     index = (
         time[:, None, None],
         baseline[:, None, None],
-        samples.channels[:, None],
-        samples.correlations,
+        part.channels[:, None],
+        part.correlations,
     )
-    return index, samples.uvw[time, baseline]
+    return index, part.samples.uvw[time, baseline]
 
 
 def _multiply_symmetric(image, quadrant, beyond=None):
@@ -692,15 +966,12 @@ def _width_along_w(fft_padding):
     return _KEPT_FRACTION / max(fft_padding, _LEAST_W_PADDING)
 
 
-def _make_layers(uvw, frequency, img_xds, gcf_xds, fft_padding, n_uv, sign):
-    """The layers in w for the samples of a measurement set.
+def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
+    """The layers in w for the samples of some measurement sets.
 
     Parameters
     ----------
-    uvw : numpy.ndarray
-        ``[time, baseline, uvw]``, metres.
-    frequency : numpy.ndarray
-        Channel frequencies, Hz.
+    sample_sets : sequence of WSamples
     img_xds : xarray.Dataset
         Image dataset with the ``l`` and ``m`` coordinates.
     gcf_xds : xarray.Dataset
@@ -743,8 +1014,12 @@ def _make_layers(uvw, frequency, img_xds, gcf_xds, fft_padding, n_uv, sign):
         beyond = None
 
     w_range = 1 - n.min()
-    largest_w = np.abs(uvw[..., 2][np.isfinite(uvw[..., 2])]).max(initial=0)
-    largest_w *= frequency.max(initial=0) / speed_of_light
+    largest_w = 0.0
+    for samples in sample_sets:
+        w = samples.uvw[..., 2]
+        largest_w_of_set = np.abs(w[np.isfinite(w)]).max(initial=0)
+        largest_w_of_set *= samples.frequency.max(initial=0) / speed_of_light
+        largest_w = max(largest_w, largest_w_of_set)
     # The error of the kernel halfway to the edge of the image: at the edge itself it
     # is far larger for a small padding.
     if 2 * np.pi * largest_w * w_range < map_error(gcf_xds, 0.25 / fft_padding):
@@ -804,18 +1079,17 @@ def _table_along_w(gcf_xds):
     return kernel.values / sums[np.minimum(entry, oversampling - entry)]
 
 
-def _layers_with_samples(samples, layers, weights=None):
+def _layers_with_samples(parts, layers, weighted=False):
     """Yield the layers that samples of a plane reach.
 
     Parameters
     ----------
-    samples : _Samples
+    parts : list of _PlaneSamples
         The samples of the plane.
     layers : _Layers
         The layers of the image.
-    weights : numpy.ndarray, optional
-        ``[time, baseline, frequency, polarization]``: samples whose weights are all
-        zero or NaN do not count.
+    weighted : bool, optional
+        Whether samples with the weight 0 or NaN do not count.
 
     Yields
     ------
@@ -825,11 +1099,13 @@ def _layers_with_samples(samples, layers, weights=None):
         The samples of the layer (:func:`_samples_of_layer`).
     """
     nearest = set()
-    for rows, position in _blocks(samples, layers):
-        if weights is not None:
-            index, _ = _select(samples, rows)
-            position = position[(np.nan_to_num(weights[index]) != 0).any(axis=-1)]
-        nearest.update(np.unique(np.floor(position + 0.5)).astype(int).tolist())
+    for part in parts:
+        for rows, position in _positions(part, layers):
+            if weighted:
+                index, _ = _select(part, rows)
+                weights = part.samples.weight[index]
+                position = position[(np.nan_to_num(weights) != 0).any(axis=-1)]
+            nearest.update(np.unique(np.floor(position + 0.5)).astype(int).tolist())
     reach = range(-layers.half_support, layers.half_support + 1)
     numbers = sorted({number + step for number in nearest for step in reach})
     logger.debug(f"w_projection: {len(numbers)} layers in w for an image plane")
@@ -841,18 +1117,21 @@ def _layers_with_samples(samples, layers, weights=None):
             screen = layers.step**number
             screen *= layers.factor
         previous = number
-        yield screen, _samples_of_layer(samples, layers, number)
+        yield screen, _samples_of_layer(parts, layers, number)
 
 
-def _samples_of_layer(samples, layers, number):
+def _samples_of_layer(parts, layers, number):
     """Yield the samples within the reach of the kernel of a layer, in blocks of rows.
 
     Yields
     ------
+    part : _PlaneSamples
+        Where the samples are from.
     index, uvw : tuple of numpy.ndarray, numpy.ndarray
         The rows of the samples (:func:`_select`).
     along_w : numpy.ndarray
-        ``[row, channel, 1]``, the kernel along w, zero for samples beyond its reach.
+        ``[row, channel, 1]``, the kernel along w times the factor of the channel, zero for
+        samples beyond its reach.
     phase : numpy.ndarray
         ``[row, channel, 1]``, the factor of the w term that belongs to the samples
         (see the module docstring).
@@ -861,17 +1140,20 @@ def _samples_of_layer(samples, layers, number):
         kernel_values,
     )
 
-    for rows, position in _blocks(samples, layers):
-        inside = np.abs(number - np.floor(position + 0.5)) <= layers.half_support
-        reached = np.flatnonzero(inside.any(axis=1))
-        if not reached.size:
-            continue
-        position, inside = position[reached], inside[reached]
-        along_w = np.zeros(position.shape)
-        along_w[inside] = kernel_values(*layers.kernel, number - position[inside])
-        phase = np.exp(1j * layers.phase * position)
-        yield (
-            *_select(samples, rows[reached]),
-            along_w[..., None],
-            phase[..., None],
-        )
+    for part in parts:
+        for rows, position in _positions(part, layers):
+            inside = np.abs(number - np.floor(position + 0.5)) <= layers.half_support
+            reached = np.flatnonzero(inside.any(axis=1))
+            if not reached.size:
+                continue
+            position, inside = position[reached], inside[reached]
+            along_w = np.zeros(position.shape)
+            along_w[inside] = kernel_values(*layers.kernel, number - position[inside])
+            along_w *= part.factor
+            phase = np.exp(1j * layers.phase * position)
+            yield (
+                part,
+                *_select(part, rows[reached]),
+                along_w[..., None],
+                phase[..., None],
+            )

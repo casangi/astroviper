@@ -1,14 +1,18 @@
 """The images and the visibilities of the gridders with the beams of the antennas.
 
+:func:`aw_projection_image` and :func:`aw_projection_predict` are the loop over the w layers:
+the kernels of
+:mod:`~astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid`
+take the visibilities of a layer to a uv grid and back. Here are the layers, the FFTs and the
+factor ``n exp(-2 pi i w_layer (n - 1))`` of the image of a layer. This image stays complex
+until it has the factor, also for RR, LL, XX and YY. There is no correction for a gridding
+kernel, because the beam is the kernel.
+
+:func:`add_aw_projection_image` and :func:`predict_aw_projection_visibilities` read the
+Measurement Sets and write into them. They are the methods of
 :class:`~astroviper.processing_functions.imaging.gridders.aw_projection.gridder_aw_projection.GridderAWProjection`
 and
-:class:`~astroviper.processing_functions.imaging.gridders.a_projection.gridder_a_projection.GridderAProjection`
-share these functions. The kernels of
-:mod:`~astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid`
-take the visibilities of one w layer to a uv grid and back. Here are the layers, the FFTs
-and the factor ``n exp(-2 pi i w_layer (n - 1))`` of the image of a layer. This image stays
-complex until it has the factor, also for RR, LL, XX and YY. There is no correction for a
-gridding kernel, because the beam is the kernel.
+:class:`~astroviper.processing_functions.imaging.gridders.a_projection.gridder_a_projection.GridderAProjection`.
 
 The uv grid is wide enough that no copy of a beam reaches the image
 (:func:`~astroviper.processing_functions.imaging.utils.fft_sizing.beam_grid_size`), so
@@ -23,7 +27,8 @@ The table for predictions can have several frequencies for a channel of the imag
 channel of the data then takes the nearest, from the same uv planes.
 """
 
-from itertools import batched
+import heapq
+from itertools import batched, groupby, repeat
 from typing import NamedTuple
 
 import numpy as np
@@ -51,7 +56,7 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import (
     beam_reaches_image,
 )
 from astroviper.processing_functions.imaging.utils.plane_mapping import (
-    checked_plane_maps,
+    checked_measurement_set_maps,
 )
 from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.utils.polarization_labels import polarization_index
@@ -62,8 +67,235 @@ from astroviper.utils.polarization_labels import polarization_index
 _UV_PLANES_BYTES = int(2.5 * 2**30)
 
 
+class AWSamples(NamedTuple):
+    """Samples of one Measurement Set, for :func:`aw_projection_image` and
+    :func:`aw_projection_predict`.
+
+    Those without a comment are the arguments with the same names of
+    :func:`~astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid.aw_projection_grid_numpy`.
+    """
+
+    #: ``[n_time, n_baseline, n_frequency, n_correlation]``, Jy. A prediction adds to it, in
+    #: complex128.
+    visibility: np.ndarray
+    #: The same shape. A prediction does not read it.
+    weight: np.ndarray | None
+    uvw: np.ndarray
+    frequency: np.ndarray
+    correlation_index: np.ndarray
+    antenna1: np.ndarray
+    antenna2: np.ndarray
+    phase_center_lm: np.ndarray
+    pointing_lm: np.ndarray
+    antenna_axes: np.ndarray
+    receptor_angle: np.ndarray
+    corrected_angle: np.ndarray
+    circular_receptors: bool
+    beam_model_map: np.ndarray
+    #: ``[n_time | 1, 1, n_model, n_model]``, the tables of one frequency.
+    table_index: np.ndarray
+    #: The middle of each w layer that has samples, wavelengths. Samples of other layers are
+    #: left out.
+    w_layers: np.ndarray
+    #: ``[n_plane, n_frequency]``, what each channel counts in each image.
+    channel_factor: np.ndarray
+
+
+def aw_projection_image(
+    images,
+    plane_correlation_index,
+    sample_sets,
+    img_xds,
+    gcf_xds,
+    n_uv,
+    processing_function_threads=1,
+    *,
+    fft_backend: str = "scipy",
+    kernels: str | dict | None = None,
+):
+    """Add the images of the samples of some Measurement Sets.
+
+    Every w layer of an image has one FFT, for the samples of all sets. The uv planes of one
+    layer are in memory at a time: one with a round beam, with Jones matrices as many images
+    as fit into 2.5 GiB.
+
+    Parameters
+    ----------
+    images : sequence of numpy.ndarray, [n_plane][n_l, n_m]
+        Changed in place. A real image gets the real part.
+    plane_correlation_index : numpy.ndarray of int, [n_plane]
+        Number (0 to 3) in ``RR, RL, LR, LL`` or ``XX, XY, YX, YY`` of each image.
+    sample_sets : sequence of AWSamples
+        A channel between the frequencies of two tables can be in two sets, each with the
+        weight of its table in ``channel_factor``. This costs two calls of the kernel, and no
+        FFT.
+    img_xds : xarray.Dataset
+        Image dataset; its ``l`` and ``m`` coordinates give the pixels.
+    gcf_xds : xarray.Dataset
+        The table, from
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`.
+    n_uv : tuple of int
+        Size of the uv grid, for all sets, from
+        :func:`~astroviper.processing_functions.imaging.utils.fft_sizing.beam_grid_size`.
+    processing_function_threads : int, optional
+        Threads of the kernel, of the FFTs and of the factors of the pixels.
+    fft_backend : str, optional
+        FFT library (see :mod:`astroviper.processing_functions.fft`).
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Notes
+    -----
+    Images with the same row of ``channel_factor`` and different correlations share a call of
+    the kernel. So the kernel runs once for each Taylor term.
+    """
+    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+        ifft_uv_to_lm,
+        remove_padding,
+    )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
+    arguments = _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
+    uv_planes = _allocate_uv_planes(gcf_xds, len(images), n_uv, images[0].dtype)
+    for planes in batched(range(len(images)), len(uv_planes)):
+        planes = list(planes)
+        uv = uv_planes[: len(planes)]
+        for w_layer in _all_w_layers(sample_sets):
+            uv[...] = 0
+            for samples, shared in zip(sample_sets, arguments, strict=True):
+                if w_layer not in samples.w_layers:
+                    continue
+                for call, factor in _calls(
+                    samples.channel_factor[planes], plane_correlation_index[planes]
+                ):
+                    aw_projection_grid(
+                        uv[call][None, None],
+                        np.zeros((1, 1, len(planes[call]))),
+                        samples.visibility,
+                        _times_factor(samples.weight, factor),
+                        plane_correlation_index=plane_correlation_index[planes[call]],
+                        w_layer=w_layer,
+                        processing_function_threads=processing_function_threads,
+                        **shared,
+                    )
+            _add_images_of_layer(
+                [images[plane] for plane in planes],
+                [
+                    remove_padding(
+                        ifft_uv_to_lm(
+                            uv_plane,
+                            processing_function_threads=processing_function_threads,
+                            fft_backend=fft_backend,
+                            overwrite_input=True,
+                        ),
+                        images[0].shape,
+                    )
+                    for uv_plane in uv
+                ],
+                # The inverse FFT divides by the number of cells.
+                uv[0].size,
+                img_xds,
+                w_layer,
+                processing_function_threads,
+            )
+
+
+def aw_projection_predict(
+    sample_sets,
+    images,
+    plane_correlation_index,
+    img_xds,
+    gcf_xds,
+    n_uv,
+    processing_function_threads=1,
+    *,
+    fft_backend: str = "scipy",
+    kernels: str | dict | None = None,
+):
+    """Add the visibilities of model images to the samples of some Measurement Sets.
+
+    The adjoint of :func:`aw_projection_image`.
+
+    Parameters
+    ----------
+    sample_sets : sequence of AWSamples
+        Changed in place: ``visibility`` gets the sum over the images, each times the factor
+        of the channel.
+    images : sequence of numpy.ndarray, [n_plane][n_l, n_m]
+        They are only read. One that is zero costs nothing.
+    plane_correlation_index, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
+        As for :func:`aw_projection_image`.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+        fft_lm_to_uv,
+        remove_padding,
+    )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
+    arguments = _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
+    with_flux = [plane for plane, image in enumerate(images) if image.any()]
+    if not with_flux:
+        return
+    uv_planes = _allocate_uv_planes(gcf_xds, len(with_flux), n_uv, images[0].dtype)
+    for planes in batched(with_flux, len(uv_planes)):
+        planes = list(planes)
+        uv = uv_planes[: len(planes)]
+        for w_layer in _all_w_layers(sample_sets):
+            uv[...] = 0
+            _set_images_of_layer(
+                remove_padding(uv, images[0].shape),
+                [images[plane] for plane in planes],
+                img_xds,
+                w_layer,
+                processing_function_threads,
+            )
+            for uv_plane in uv:
+                transformed = fft_lm_to_uv(
+                    uv_plane,
+                    processing_function_threads=processing_function_threads,
+                    fft_backend=fft_backend,
+                    complex_dtype=uv.dtype,
+                    overwrite_input=True,
+                )
+                # The result can be in the memory of the plane, as with scipy.fft. To
+                # assign it to itself takes the memory of one more plane, and time.
+                if not np.may_share_memory(transformed, uv_plane):
+                    uv_plane[...] = transformed
+            for samples, shared in zip(sample_sets, arguments, strict=True):
+                if w_layer not in samples.w_layers:
+                    continue
+                for call, factor in _calls(
+                    samples.channel_factor[planes], plane_correlation_index[planes]
+                ):
+                    is_one = (factor == 1.0).all()
+                    visibility = samples.visibility
+                    if not is_one:
+                        visibility = np.zeros_like(visibility)
+                    aw_projection_degrid(
+                        visibility,
+                        uv[call][None, None],
+                        plane_correlation_index=plane_correlation_index[planes[call]],
+                        w_layer=w_layer,
+                        processing_function_threads=processing_function_threads,
+                        **shared,
+                    )
+                    if not is_one:
+                        visibility *= factor[:, None]
+                        np.add(samples.visibility, visibility, out=samples.visibility)
+
+
 def add_aw_projection_image(
-    ms_xds,
+    ps_xdt,
     img_xds,
     gcf_xds,
     weights,
@@ -75,90 +307,82 @@ def add_aw_projection_image(
     ms_data_group_in_name,
     processing_function_threads,
     *,
+    channel_factor=None,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
-    """Add the image of the visibilities to ``grid``.
+    """Add the images of the visibilities to ``grid``.
 
-    The body of :meth:`Gridder.grid` for the gridders with the beams of the antennas, with
-    the parameters of that method.
+    The body of :meth:`LayeredGridder.grid_measurement_sets` for the gridders with the beams
+    of the antennas, with the parameters of that method.
     """
-    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
-        ifft_uv_to_lm,
-        remove_padding,
-    )
-
-    if kernels is not None:
-        from astroviper._kernels import resolve
-
-        ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
-    _check_products(ms_xds, gcf_xds)
-    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-    time_map, frequency_map, polarization_map = checked_plane_maps(
-        ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
-    )
-    visibility = ms_xds[ms_data_group_in["correlated_data"]].values
-    is_used = np.isfinite(weights) & (weights != 0) & np.isfinite(visibility)
-    correlation_index = polarization_index(ms_xds.polarization.values)
-
-    for part in _parts_of_data(
-        ms_xds,
+    for ms_xds in ps_xdt.values():
+        _check_products(ms_xds, gcf_xds)
+    time_map, frequency_map, polarization_map, factors = checked_measurement_set_maps(
+        ps_xdt,
         img_xds,
-        gcf_xds,
-        ms_data_group_in,
+        grid.shape[:3],
         time_map,
         frequency_map,
-        is_used.all(axis=-1),
+        polarization_map,
+        channel_factor,
+    )
+    visibilities, parts_of_data = {}, {}
+    for name, ms_xds in ps_xdt.items():
+        ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
+        visibilities[name] = ms_xds[ms_data_group_in["correlated_data"]].values
+        is_used = np.isfinite(weights[name]) & (weights[name] != 0)
+        is_used &= np.isfinite(visibilities[name])
+        parts_of_data[name] = _parts_of_data(
+            ms_xds,
+            img_xds,
+            gcf_xds,
+            ms_data_group_in,
+            time_map[name],
+            frequency_map[name],
+            is_used.all(axis=-1),
+        )
+
+    for planes, parts in _images_with_data(
+        parts_of_data,
+        None if channel_factor is None else grid.shape[1],
+        polarization_map,
     ):
-        for data in part.of_tables:
-            sum_of_weights = weights[:, :, data.channels][data.samples].sum(
-                axis=0, dtype=np.float64
-            )
-            for correlation, image_plane in enumerate(polarization_map):
-                normalization[(*part.plane, image_plane)] += sum_of_weights[correlation]
-        uv_planes = _allocate_uv_planes(part, gcf_xds, len(polarization_map), grid)
-        for correlations in batched(range(len(polarization_map)), len(uv_planes)):
-            correlations = list(correlations)
-            uv = uv_planes[: len(correlations)]
-            for w_layer in part.w_layers:
-                uv[...] = 0
-                for data in part.of_tables:
-                    aw_projection_grid(
-                        uv[None, None],
-                        np.zeros((1, 1, len(uv))),
-                        visibility[:, :, data.channels],
-                        weights[:, :, data.channels],
-                        plane_correlation_index=correlation_index[correlations],
-                        w_layer=w_layer,
-                        processing_function_threads=processing_function_threads,
-                        **data.arguments,
-                    )
-                images = [
-                    remove_padding(
-                        ifft_uv_to_lm(
-                            uv_plane,
-                            processing_function_threads=processing_function_threads,
-                            fft_backend=fft_backend,
-                            overwrite_input=True,
-                        ),
-                        grid.shape[3:],
-                    )
-                    for uv_plane in uv
-                ]
-                _add_images_of_layer(
-                    grid[part.plane],
-                    polarization_map[correlations],
-                    images,
-                    # The inverse FFT divides by the number of cells.
-                    uv[0].size,
-                    img_xds,
-                    w_layer,
-                    processing_function_threads,
+        sample_sets = []
+        for name, part in parts:
+            part_weights = weights[name][:, :, part.channels]
+            factor = factors[name][[plane[1] for plane in planes]][:, part.channels]
+            # The correlations of an image plane have the same factors.
+            for first in range(0, len(planes), polarization_map.size):
+                sums = _times_factor(part_weights, factor[first])[part.samples].sum(
+                    axis=0, dtype=np.float64
                 )
+                for plane, value in zip(planes[first:], sums, strict=False):
+                    normalization[plane] += value
+            sample_sets.append(
+                AWSamples(
+                    visibility=visibilities[name][:, :, part.channels],
+                    weight=part_weights,
+                    w_layers=part.w_layers,
+                    channel_factor=factor,
+                    **part.arguments,
+                )
+            )
+        aw_projection_image(
+            [grid[plane] for plane in planes],
+            np.resize(sample_sets[0].correlation_index, len(planes)),
+            sample_sets,
+            img_xds,
+            gcf_xds,
+            _largest([part.n_uv for _, part in parts]),
+            processing_function_threads,
+            fft_backend=fft_backend,
+            kernels=kernels,
+        )
 
 
 def predict_aw_projection_visibilities(
-    ms_xds,
+    ps_xdt,
     img_xds,
     gcf_xds,
     grid,
@@ -172,100 +396,102 @@ def predict_aw_projection_visibilities(
     processing_function_threads,
     description,
     *,
+    channel_factor=None,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
     """Predict the visibilities of the images ``grid``.
 
-    The body of :meth:`Gridder.degrid` for the gridders with the beams of the antennas, with
-    the parameters of that method. ``grid`` can have all four correlations if the data have
-    two: the beams of the antennas take Q and U into RR and LL.
+    The body of :meth:`LayeredGridder.degrid_measurement_sets` for the gridders with the
+    beams of the antennas, with the parameters of that method. ``grid`` can have all four
+    correlations if the data have two: the beams of the antennas take Q and U into RR and LL.
     """
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
         model_visibilities,
     )
-    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
-        fft_lm_to_uv,
-        remove_padding,
-    )
     from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
-    if kernels is not None:
-        from astroviper._kernels import resolve
-
-        fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
-    _check_products(ms_xds, gcf_xds)
+    for ms_xds in ps_xdt.values():
+        _check_products(ms_xds, gcf_xds)
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}
-    ms_data_group_in, ms_data_group_out = create_data_groups_in_and_out(
-        ms_xds,
-        data_group_in_name=ms_data_group_in_name,
-        data_group_out_name=ms_data_group_out_name,
-        data_group_out_modified=dict(ms_data_group_out_modified),
-        overwrite=overwrite,
+    ms_data_groups = {
+        name: create_data_groups_in_and_out(
+            ms_xds,
+            data_group_in_name=ms_data_group_in_name,
+            data_group_out_name=ms_data_group_out_name,
+            data_group_out_modified=dict(ms_data_group_out_modified),
+            overwrite=overwrite,
+        )
+        for name, ms_xds in ps_xdt.items()
+    }
+    time_map, frequency_map, polarization_map, factors = checked_measurement_set_maps(
+        ps_xdt,
+        img_xds,
+        grid.shape[:3],
+        time_map,
+        frequency_map,
+        polarization_map,
+        channel_factor,
     )
-    time_map, frequency_map, polarization_map = checked_plane_maps(
-        ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
-    )
-    plane_correlation_index = _correlations_of_model(
-        ms_xds, grid.shape[2], polarization_map
-    )
-    output_visibilities = model_visibilities(
-        ms_xds,
-        ms_data_group_in,
-        ms_data_group_out,
-        ms_data_group_out_name,
-        description=description,
-    ).values
+    n_polarization = grid.shape[2]
+    for ms_xds in ps_xdt.values():
+        plane_correlation_index = _correlations_of_model(
+            ms_xds, n_polarization, polarization_map
+        )
+    output_visibilities, parts_of_data = {}, {}
+    for name, ms_xds in ps_xdt.items():
+        ms_data_group_in, ms_data_group_out = ms_data_groups[name]
+        output_visibilities[name] = model_visibilities(
+            ms_xds,
+            ms_data_group_in,
+            ms_data_group_out,
+            ms_data_group_out_name,
+            description=description,
+        ).values
+        parts_of_data[name] = _parts_of_data(
+            ms_xds,
+            img_xds,
+            gcf_xds,
+            ms_data_group_in,
+            time_map[name],
+            frequency_map[name],
+        )
 
-    for part in _parts_of_data(
-        ms_xds, img_xds, gcf_xds, ms_data_group_in, time_map, frequency_map
+    for planes, parts in _images_with_data(
+        parts_of_data,
+        None if channel_factor is None else grid.shape[1],
+        range(n_polarization),
     ):
-        predicted = [
-            np.zeros((*data.samples.shape, len(polarization_map)), complex)
-            for data in part.of_tables
+        sample_sets = [
+            AWSamples(
+                visibility=np.zeros(
+                    (*part.samples.shape, polarization_map.size), complex
+                ),
+                weight=None,
+                w_layers=part.w_layers,
+                channel_factor=factors[name][[plane[1] for plane in planes]][
+                    :, part.channels
+                ],
+                **part.arguments,
+            )
+            for name, part in parts
         ]
-        uv_planes = _allocate_uv_planes(part, gcf_xds, grid.shape[2], grid)
-        # A model without linear polarization has planes that add nothing.
-        with_flux = [i for i in range(grid.shape[2]) if grid[(*part.plane, i)].any()]
-        for planes in batched(with_flux, len(uv_planes)):
-            planes = list(planes)
-            uv = uv_planes[: len(planes)]
-            for w_layer in part.w_layers:
-                uv[...] = 0
-                _set_images_of_layer(
-                    remove_padding(uv, grid.shape[3:]),
-                    grid[part.plane],
-                    planes,
-                    img_xds,
-                    w_layer,
-                    processing_function_threads,
-                )
-                for uv_plane in uv:
-                    transformed = fft_lm_to_uv(
-                        uv_plane,
-                        processing_function_threads=processing_function_threads,
-                        fft_backend=fft_backend,
-                        complex_dtype=uv.dtype,
-                        overwrite_input=True,
-                    )
-                    # The result can be in the memory of the plane, as with scipy.fft. To
-                    # assign it to itself takes the memory of one more plane, and time.
-                    if not np.may_share_memory(transformed, uv_plane):
-                        uv_plane[...] = transformed
-                for data, of_table in zip(part.of_tables, predicted, strict=True):
-                    aw_projection_degrid(
-                        of_table,
-                        uv[None, None],
-                        plane_correlation_index=plane_correlation_index[planes],
-                        w_layer=w_layer,
-                        processing_function_threads=processing_function_threads,
-                        **data.arguments,
-                    )
-        for data, of_table in zip(part.of_tables, predicted, strict=True):
-            values = output_visibilities[:, :, data.channels]
-            values[data.samples] = of_table[data.samples]
-            output_visibilities[:, :, data.channels] = values
+        aw_projection_predict(
+            sample_sets,
+            [grid[plane] for plane in planes],
+            np.resize(plane_correlation_index, len(planes)),
+            img_xds,
+            gcf_xds,
+            _largest([part.n_uv for _, part in parts]),
+            processing_function_threads,
+            fft_backend=fft_backend,
+            kernels=kernels,
+        )
+        for (name, part), samples in zip(parts, sample_sets, strict=True):
+            values = output_visibilities[name][:, :, part.channels]
+            values[part.samples] = samples.visibility[part.samples]
+            output_visibilities[name][:, :, part.channels] = values
 
 
 def aw_projection_bytes(
@@ -384,28 +610,24 @@ def check_center_of_uv_sampling(img_xds):
             )
 
 
-class _DataOfTable(NamedTuple):
-    """The data of a part whose beams come from the tables at one frequency."""
+class _Part(NamedTuple):
+    """The data of a Measurement Set that belong to one time and frequency of the image, and
+    take their beams from the tables at one frequency."""
 
+    #: Time and frequency plane of the image.
+    plane: tuple[int, int]
     #: The channels of the data.
     channels: slice | np.ndarray
     #: ``[n_time, n_baseline, n_channel]`` bool, the visibilities to image or to predict.
     #: The kernels take those with a beam that reaches the image.
     samples: np.ndarray
-    #: What both kernels take, apart from the correlations of the planes and ``w_layer``.
-    arguments: dict
-
-
-class _Part(NamedTuple):
-    """The data that belong to one time and frequency plane of the image."""
-
-    #: Time and frequency plane of the image.
-    plane: tuple[int, int]
     #: Size of the uv grid.
     n_uv: tuple[int, int]
     #: The middle of each w layer that the kernels have to take, wavelengths.
     w_layers: np.ndarray
-    of_tables: list[_DataOfTable]
+    #: The other fields of :class:`AWSamples`, but for the visibilities, their weights and
+    #: the factors of the channels.
+    arguments: dict
 
 
 def _check_products(ms_xds, gcf_xds):
@@ -424,7 +646,8 @@ def _check_products(ms_xds, gcf_xds):
 def _parts_of_data(
     ms_xds, img_xds, gcf_xds, ms_data_group_in, time_map, frequency_map, is_used=True
 ):
-    """Yield the data of each time and frequency plane of the image, as :class:`_Part`.
+    """Yield the data of each time and frequency plane of the image, a :class:`_Part` for each
+    frequency of the tables.
 
     ``is_used``, ``[n_time, n_baseline, n_frequency]`` bool, is ``False`` for visibilities to
     leave out. Those whose baseline is not finite, or with an antenna without a direction,
@@ -457,10 +680,7 @@ def _parts_of_data(
     n_center = np.sqrt(1.0 - np.sum(phase_center_lm**2, axis=-1))
     w_layer_width = gcf_xds.attrs["w_layer_width"]
     has_w_term = bool(np.isfinite(w_layer_width))
-    axes = [img_xds.l.values, img_xds.m.values]
     arguments = {
-        # Each call of a kernel has one time and one frequency plane.
-        "time_map": np.zeros(time_map.size, np.int64),
         "correlation_index": polarization_index(ms_xds.polarization.values),
         "antenna1": antenna1,
         "antenna2": antenna2,
@@ -469,14 +689,6 @@ def _parts_of_data(
         **{name.lower(): np.nan_to_num(values) for name, values in of_antennas.items()},
         "circular_receptors": geometry.attrs["circular_receptors"],
         "beam_model_map": geometry.BEAM_MODEL_MAP.values,
-        "table": gcf_xds.A_TERM.values,
-        "table_frequency": gcf_xds.TABLE_FREQUENCY.values,
-        "table_support": gcf_xds.SUPPORT.values,
-        "table_step": gcf_xds.TABLE_STEP.values,
-        "mueller_element": gcf_xds.MUELLER_ELEMENT.values,
-        "w_layer_width": w_layer_width,
-        "w_term": has_w_term,
-        "image_center_lm": np.array([axis[len(axis) // 2] for axis in axes]),
     }
     table_frequency = gcf_xds.frequency.values
     # The number of the frequency from which a channel of the data takes its table.
@@ -499,38 +711,29 @@ def _parts_of_data(
         # In the order of the kernels, which decide in this way on the layer of a visibility.
         w = np.abs(uvw[..., 2:] * frequency[channels] / SPEED_OF_LIGHT)
         w *= n_center[:, None, None]
-        layer = np.unique(np.floor(w[is_gridded] / w_layer_width))
-        of_plane = {
-            **arguments,
-            "uvw": np.where(has_data[..., None], uvw, np.nan),
-            "cell_uv": np.array(
-                [
-                    -1.0 / (n * (axis[1] - axis[0]))
-                    for n, axis in zip(n_uv, axes, strict=True)
-                ]
-            ),
-        }
-        of_tables = []
+        uvw_with_data = np.where(has_data[..., None], uvw, np.nan)
+        parts = []
         for i_table in np.unique(table_of_channel[channels]):
             numbers = np.flatnonzero(table_of_channel[channels] == i_table)
-            of_table = {
-                "frequency": frequency[channels[numbers]],
-                "frequency_map": np.zeros(numbers.size, np.int64),
-                "table_index": gcf_xds.TABLE_INDEX.values[:, [i_table]],
-            }
-            of_tables.append(
-                _DataOfTable(
+            of_table = _as_slice(numbers)
+            w_of_table = w[:, :, of_table][is_gridded[:, :, of_table]]
+            layer = np.unique(np.floor(w_of_table / w_layer_width))
+            parts.append(
+                _Part(
+                    plane,
                     _as_slice(channels[numbers]),
-                    samples[:, :, _as_slice(numbers)],
-                    of_plane | of_table,
+                    samples[:, :, of_table],
+                    n_uv,
+                    (layer + 0.5) * w_layer_width if has_w_term else layer,
+                    {
+                        **arguments,
+                        "uvw": uvw_with_data,
+                        "frequency": frequency[channels[numbers]],
+                        "table_index": gcf_xds.TABLE_INDEX.values[:, [i_table]],
+                    },
                 )
             )
-        yield _Part(
-            plane,
-            n_uv,
-            (layer + 0.5) * w_layer_width if has_w_term else layer,
-            of_tables,
-        )
+        yield from parts
 
 
 def _as_slice(numbers):
@@ -556,57 +759,164 @@ def _correlations_of_model(ms_xds, n_planes, polarization_map):
     )
 
 
-def _allocate_uv_planes(part, gcf_xds, n_polarization, grid):
-    """``[n_plane, n_u, n_v]``, the uv planes of one call of a kernel, in the precision of
-    ``grid``."""
-    dtype = np.result_type(grid.dtype, np.complex64)
-    n_plane = _planes_in_one_call(
-        part.n_uv, dtype, gcf_xds.sizes["mueller_element"], n_polarization
+def _images_with_data(parts_of_data, n_term, polarizations):
+    """Yield the images that share their FFTs, with the data of all Measurement Sets for them.
+
+    Parameters
+    ----------
+    parts_of_data : dict of iterators
+        ``{name: _parts_of_data(...)}``.
+    n_term : int or None
+        Number of Taylor terms, which get the data of all frequencies together. ``None`` for
+        the channels of a cube, which have their own data and tables.
+    polarizations : iterable of int
+        Polarization planes of the images.
+
+    Yields
+    ------
+    planes : list of tuple of int
+        Time, frequency (or Taylor) and polarization plane of each image.
+    parts : list of tuple
+        Name and :class:`_Part` of the data.
+    """
+
+    def of_images(named_part):
+        return named_part[1].plane[: 2 if n_term is None else 1]
+
+    # Each iterator gives its parts in the order of the planes.
+    merged = heapq.merge(
+        *(zip(repeat(name), parts) for name, parts in parts_of_data.items()),
+        key=of_images,
     )
-    return np.empty((n_plane, *part.n_uv), dtype)
+    for plane, parts in groupby(merged, key=of_images):
+        planes = [plane] if n_term is None else [(*plane, i) for i in range(n_term)]
+        yield [(*plane, i) for plane in planes for i in polarizations], list(parts)
 
 
-def _planes_in_one_call(n_uv, dtype, n_element, n_polarization):
+def _largest(sizes):
+    """The largest size along each axis."""
+    return tuple(int(max(along_axis)) for along_axis in zip(*sizes, strict=True))
+
+
+def _all_w_layers(sample_sets):
+    """The middles of the w layers of all sets, in their order."""
+    return np.unique(np.concatenate([samples.w_layers for samples in sample_sets]))
+
+
+def _calls(channel_factor, plane_correlation_index):
+    """Yield the images, a slice, that share a call of the kernel, and their factor of each
+    channel. A kernel takes one weight for a sample and a correlation once, so these are images
+    with the same factors and different correlations. Images whose factors are all 0 need no
+    call."""
+    first, n_plane = 0, len(channel_factor)
+    for last in range(1, n_plane + 1):
+        if (
+            last == n_plane
+            or (channel_factor[last] != channel_factor[first]).any()
+            or plane_correlation_index[last] in plane_correlation_index[first:last]
+        ):
+            if channel_factor[first].any():
+                yield slice(first, last), channel_factor[first]
+            first = last
+
+
+def _times_factor(values, factor):
+    """``values [n_time, n_baseline, n_frequency, n_correlation]`` times the ``factor`` of
+    each channel; ``values`` themselves if this is 1."""
+    return values if (factor == 1.0).all() else values * factor[:, None]
+
+
+def _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv):
+    """For each set what both kernels take, apart from the visibilities, their weights, the
+    correlations of the planes and ``w_layer``."""
+    w_layer_width = gcf_xds.attrs["w_layer_width"]
+    axes = [img_xds.l.values, img_xds.m.values]
+    shared = {
+        "table": gcf_xds.A_TERM.values,
+        "table_frequency": gcf_xds.TABLE_FREQUENCY.values,
+        "table_support": gcf_xds.SUPPORT.values,
+        "table_step": gcf_xds.TABLE_STEP.values,
+        "mueller_element": gcf_xds.MUELLER_ELEMENT.values,
+        "w_layer_width": w_layer_width,
+        "w_term": bool(np.isfinite(w_layer_width)),
+        "image_center_lm": np.array([axis[len(axis) // 2] for axis in axes]),
+        "cell_uv": np.array(
+            [
+                -1.0 / (n * (axis[1] - axis[0]))
+                for n, axis in zip(n_uv, axes, strict=True)
+            ]
+        ),
+    }
+    arguments = []
+    for samples in sample_sets:
+        of_set = samples._asdict()
+        for name in ("visibility", "weight", "w_layers", "channel_factor"):
+            del of_set[name]
+        arguments.append(
+            {
+                **of_set,
+                # Each call of a kernel has one time and one frequency plane.
+                "time_map": np.zeros(len(samples.uvw), np.int64),
+                "frequency_map": np.zeros(samples.frequency.size, np.int64),
+                **shared,
+            }
+        )
+    return arguments
+
+
+def _allocate_uv_planes(gcf_xds, n_image, n_uv, image_dtype):
+    """``[n_plane, n_u, n_v]``, the uv planes of one call of a kernel, in the precision of
+    the images."""
+    dtype = np.result_type(image_dtype, np.complex64)
+    n_plane = _planes_in_one_call(
+        n_uv, dtype, gcf_xds.sizes["mueller_element"], n_image
+    )
+    return np.empty((n_plane, *n_uv), dtype)
+
+
+def _planes_in_one_call(n_uv, dtype, n_element, n_image):
     """One plane for a round beam, and those that fit into the memory for Jones matrices. The
     images do not depend on the number."""
     if not n_element:
         return 1
     n_plane = _UV_PLANES_BYTES // (int(np.prod(n_uv)) * dtype.itemsize)
-    return min(max(1, n_plane), n_polarization)
+    return min(max(1, n_plane), n_image)
 
 
 def _add_images_of_layer(
-    grid, planes, images, scale, img_xds, w_layer, processing_function_threads
+    images, layer_images, scale, img_xds, w_layer, processing_function_threads
 ):
-    """Add the ``images`` of a w layer, times their factor and ``scale``, to the ``planes``
-    of ``grid``."""
+    """Add the ``layer_images`` of a w layer, times their factor and ``scale``, to the
+    ``images``."""
 
     def add(rows):
-        factor = scale * _factor_of_layer(img_xds, rows, w_layer, -1, images[0].dtype)
-        for plane, image in zip(planes, images, strict=True):
-            part = image[rows] * factor
-            grid[plane, rows] += part if np.iscomplexobj(grid) else part.real
+        factor = scale * _factor_of_layer(
+            img_xds, rows, w_layer, -1, layer_images[0].dtype
+        )
+        for image, layer_image in zip(images, layer_images, strict=True):
+            part = layer_image[rows] * factor
+            image[rows] += part if np.iscomplexobj(image) else part.real
 
-    for_row_blocks(add, grid.shape[-2:], processing_function_threads)
+    for_row_blocks(add, images[0].shape, processing_function_threads)
 
 
 def _set_images_of_layer(
-    images, grid, planes, img_xds, w_layer, processing_function_threads
+    layer_images, images, img_xds, w_layer, processing_function_threads
 ):
-    """Write the ``planes`` of ``grid``, times the factor of a w layer, into ``images``."""
+    """Write the ``images``, times the factor of a w layer, into ``layer_images``."""
 
     def write(rows):
-        factor = _factor_of_layer(img_xds, rows, w_layer, 1, images.dtype)
-        for image, plane in zip(images, planes, strict=True):
+        factor = _factor_of_layer(img_xds, rows, w_layer, 1, layer_images.dtype)
+        for layer_image, image in zip(layer_images, images, strict=True):
             np.multiply(
-                grid[plane, rows],
+                image[rows],
                 factor,
-                out=image[rows],
+                out=layer_image[rows],
                 where=factor != 0,
-                dtype=images.dtype,
+                dtype=layer_images.dtype,
             )
 
-    for_row_blocks(write, grid.shape[-2:], processing_function_threads)
+    for_row_blocks(write, images[0].shape, processing_function_threads)
 
 
 def _factor_of_layer(img_xds, rows, w_layer, sign, dtype):

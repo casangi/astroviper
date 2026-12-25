@@ -148,3 +148,76 @@ def checked_plane_maps(ms_xds, n_planes, time_map, frequency_map, polarization_m
             ("time", "frequency", "polarization"), maps, n_planes, strict=True
         )
     )
+
+
+def checked_measurement_set_maps(
+    ps_xdt,
+    img_xds,
+    n_planes,
+    time_map,
+    frequency_map,
+    polarization_map,
+    channel_factor=None,
+):
+    """Check the maps of Measurement Sets that share the planes of a grid.
+
+    Parameters
+    ----------
+    ps_xdt : mapping of str to xarray.Dataset
+        Measurement Sets with the same correlations in the same order.
+    img_xds : xarray.Dataset
+        Image dataset.
+    n_planes : sequence of int
+        Number of time, frequency (or Taylor) and polarization planes of the grid.
+    time_map, frequency_map : mapping of str to array-like of int
+        ``{name: [n_time]}`` and ``{name: [n_frequency]}``, as for
+        :func:`checked_plane_maps`.
+    polarization_map : array-like of int, [n_correlation]
+        As for :func:`checked_plane_maps`.
+    channel_factor : mapping of str to array-like, optional
+        ``{name: [n_planes[1], n_frequency]}``, what each channel counts in each Taylor
+        plane. Then ``frequency_map`` names the frequency of ``img_xds`` for each channel.
+
+    Returns
+    -------
+    time_map, frequency_map : dict of numpy.ndarray
+        The maps as C-contiguous ``int64`` arrays.
+    polarization_map : numpy.ndarray
+    channel_factor : dict of numpy.ndarray
+        float64. Without the argument it is 1 where ``frequency_map`` names the plane, else 0.
+
+    Raises
+    ------
+    ValueError
+        If a map does not fit, or the Measurement Sets have other correlations.
+    """
+    labels = [ms_xds.polarization.values.tolist() for ms_xds in ps_xdt.values()]
+    if any(of_one != labels[0] for of_one in labels):
+        raise ValueError(
+            "The Measurement Sets of an image must have the same correlations in the "
+            f"same order; received {labels}."
+        )
+    n_time, n_plane, n_polarization = n_planes
+    n_frequency = n_plane if channel_factor is None else img_xds.sizes["frequency"]
+    time_maps, frequency_maps, factors = {}, {}, {}
+    for name, ms_xds in ps_xdt.items():
+        time_maps[name], frequency_maps[name], polarization_map = checked_plane_maps(
+            ms_xds,
+            (n_time, n_frequency, n_polarization),
+            time_map[name],
+            frequency_map[name],
+            polarization_map,
+        )
+        if channel_factor is None:
+            factor = frequency_maps[name] == np.arange(n_plane)[:, None]
+        else:
+            factor = np.asarray(channel_factor[name])
+            shape = (n_plane, ms_xds.sizes["frequency"])
+            if factor.shape != shape or not np.isfinite(factor).all():
+                raise ValueError(
+                    f"channel_factor must have a finite value for each of the {shape[0]} "
+                    f"planes of the grid and each of the {shape[1]} visibility channels; "
+                    f"received the shape {factor.shape}."
+                )
+        factors[name] = factor.astype(np.float64)
+    return time_maps, frequency_maps, polarization_map, factors

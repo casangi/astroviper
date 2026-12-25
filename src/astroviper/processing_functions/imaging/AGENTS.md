@@ -42,7 +42,10 @@ package too, so that you can test it alone.
   library (`fft_backend`) for a gridder that makes its FFTs there. A gridder
   does not know the imaging mode. One that multiplies the images by a beam has
   the constant `applies_beam`; the section on several pointings tells what it
-  gets.
+  gets. One that makes its FFTs for layers in w derives from `LayeredGridder`:
+  two more methods take several Measurement Sets, which then share the FFTs.
+  The imagers do not use these two yet and call `grid` and `degrid` for each
+  Measurement Set.
 - **Deconvolver:** see
   [`deconvolvers/AGENTS.md`](model_update/deconvolvers/AGENTS.md).
 
@@ -190,9 +193,9 @@ FFTs and the factor of the layer.
   caller, in a run of the application its node task, prepares the data in this order:
   `add_observation_geometry`, `find_times_that_reach_image`, `drop_times_outside_image`,
   `subtract_sky_components`, `join_measurement_sets`.
-- `join_measurement_sets` is there because a gridder makes its FFTs for each
-  Measurement Set, and a mosaic often has one for each field. The images are the same
-  without it.
+- `join_measurement_sets` is there because the imagers call `grid` for each
+  Measurement Set, which makes its FFTs each time, and a mosaic often has one for each
+  field. The images are the same without it.
 - `config_check/mosaic.py::find_times_that_reach_image` decides, and nothing else, which
   integrations a channel uses: those whose beams reach the image at its frequency. In the
   setup of `ImagerCubeMosaic` the others lose their weight in this channel (NaN). So the
@@ -304,6 +307,11 @@ FFTs and the factor of the layer.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are its reference:
   change both together. The docstring of their module has the equations and the
   factors that belong to the image of a w layer.
+- The loops over the w layers are functions of arrays: `aw_projection_image` and
+  `aw_projection_predict` for the beams, `w_projection_image` and
+  `w_projection_predict` for the gridding kernel. They take any number of
+  Measurement Sets, and a factor for each image and channel, for Taylor terms. The
+  methods of the gridders read and write the Measurement Sets, and call them.
 - The reference of the gridders is `GridderPointingImages` in `tests/`, a direct
   sum. It is checked against a calculation with vectors.
 - Compare a gridder and its degridder with an independent calculation, each for

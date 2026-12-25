@@ -714,3 +714,114 @@ class Gridder(metaclass=Interface):
         ValueError
             If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``.
         """
+
+
+class LayeredGridder(Gridder):
+    """Base class of the gridders that make their FFTs for layers in w.
+
+    ``w_projection``, ``aw_projection``, and ``a_projection`` with a single layer. The
+    distance of the layers depends on the image and not on the data. So the Measurement Sets
+    of an image can share the layers and their FFTs, and that is what the methods here do.
+    The imagers do not use them yet: they call :meth:`Gridder.grid` and
+    :meth:`Gridder.degrid` for each Measurement Set, with an FFT of each layer for each of them.
+
+    Both ways give the same up to the error of the kernel or of the table of the gridder. With
+    the beams of the antennas the size of the uv grid follows from the pointings of all sets of
+    a call. ``w_projection`` takes a single layer if the w terms of all samples of a call are
+    below the error of its kernel.
+    """
+
+    @staticmethod
+    @abstractmethod
+    def grid_measurement_sets(
+        ps_xdt,
+        img_xds,
+        gcf_xds,
+        weights,
+        time_map,
+        frequency_map,
+        polarization_map,
+        grid,
+        normalization,
+        ms_data_group_in_name,
+        fft_padding,
+        processing_function_threads,
+        *,
+        channel_factor=None,
+        uv_sampling=False,
+        fft_backend: str = "scipy",
+        kernels: str | dict | None = None,
+    ):
+        """Accumulate the weighted visibilities of some Measurement Sets.
+
+        Parameters
+        ----------
+        ps_xdt : mapping of str to xarray.DataTree or xarray.Dataset
+            Measurement Sets with the same correlations in the same order.
+        img_xds, gcf_xds : xarray.Dataset
+            As for :meth:`Gridder.grid`.
+        weights, time_map, frequency_map : mapping of str to numpy.ndarray
+            ``{name: value}``, for each Measurement Set what :meth:`Gridder.grid` takes.
+        polarization_map, grid, normalization, ms_data_group_in_name, fft_padding, processing_function_threads, fft_backend
+            As for :meth:`Gridder.grid`.
+        channel_factor : mapping of str to numpy.ndarray, optional
+            ``{name: [n_plane, n_frequency]}``, for the planes of Taylor terms: every channel
+            goes into every plane of the second axis of ``grid``, and its weights get this
+            factor, also in ``normalization``. Then ``frequency_map`` names the frequency of
+            ``img_xds`` whose beam a channel has. By default a channel goes only into the
+            plane that ``frequency_map`` names.
+        uv_sampling : bool, optional
+            Whether to accumulate the weights alone, as :meth:`Gridder.grid_uv_sampling`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        None
+        """
+
+    @staticmethod
+    @abstractmethod
+    def degrid_measurement_sets(
+        ps_xdt,
+        img_xds,
+        gcf_xds,
+        grid,
+        time_map,
+        frequency_map,
+        polarization_map,
+        ms_data_group_in_name,
+        ms_data_group_out_name,
+        ms_data_group_out_modified,
+        overwrite,
+        fft_padding,
+        processing_function_threads,
+        description,
+        *,
+        channel_factor=None,
+        fft_backend: str = "scipy",
+        kernels: str | dict | None = None,
+    ):
+        """Predict the model visibilities of some Measurement Sets.
+
+        Parameters
+        ----------
+        ps_xdt : mapping of str to xarray.DataTree or xarray.Dataset
+            Measurement Sets with the same correlations in the same order. Changed in place,
+            as by :meth:`Gridder.degrid`.
+        time_map, frequency_map : mapping of str to numpy.ndarray
+            ``{name: value}``, for each Measurement Set what :meth:`Gridder.degrid` takes.
+        img_xds, gcf_xds, grid, polarization_map, ms_data_group_in_name, ms_data_group_out_name, ms_data_group_out_modified, overwrite, fft_padding, processing_function_threads, description, fft_backend
+            As for :meth:`Gridder.degrid`.
+        channel_factor : mapping of str to numpy.ndarray, optional
+            As for :meth:`grid_measurement_sets`: a visibility is the sum over the planes of
+            the second axis of ``grid``, each times this factor of its channel.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        None
+        """

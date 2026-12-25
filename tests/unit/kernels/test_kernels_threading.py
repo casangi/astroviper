@@ -298,6 +298,8 @@ CHAIN = {
     (f"{GR}/gridder_base.py", "Gridder.degrid"): KEYWORD,
     (f"{GR}/gridder_base.py", "Gridder.uv_to_image"): KEYWORD,
     (f"{GR}/gridder_base.py", "Gridder.image_to_uv"): KEYWORD,
+    (f"{GR}/gridder_base.py", "LayeredGridder.grid_measurement_sets"): KEYWORD,
+    (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"): KEYWORD,
     (f"{GR}/anti_alias/gridder_anti_alias.py", "GridderAntiAlias.grid"): KEYWORD,
     (
         f"{GR}/anti_alias/gridder_anti_alias.py",
@@ -352,7 +354,16 @@ CHAIN = {
         f"{GR}/w_projection/gridder_w_projection.py",
         "GridderWProjection.image_to_uv",
     ): KEYWORD,
-    (f"{GR}/w_projection/gridder_w_projection.py", "_add_image"): KEYWORD,
+    **{
+        (f"{GR}/w_projection/gridder_w_projection.py", name): KEYWORD
+        for name in (
+            "GridderWProjection.grid_measurement_sets",
+            "GridderWProjection.degrid_measurement_sets",
+            "w_projection_image",
+            "w_projection_predict",
+            "_set_to_zero",
+        )
+    },
     **{
         (f"{GR}/{path}", f"{name}.{method}"): KEYWORD
         for path, name in (
@@ -363,10 +374,14 @@ CHAIN = {
             "grid",
             "grid_uv_sampling",
             "degrid",
+            "grid_measurement_sets",
+            "degrid_measurement_sets",
             "uv_to_image",
             "image_to_uv",
         )
     },
+    (f"{GR}/aw_projection/aw_projection_image.py", "aw_projection_image"): KEYWORD,
+    (f"{GR}/aw_projection/aw_projection_image.py", "aw_projection_predict"): KEYWORD,
     (
         f"{GR}/aw_projection/aw_projection_image.py",
         "add_aw_projection_image",
@@ -520,6 +535,8 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "Gridder.degrid"),
     (f"{GR}/gridder_base.py", "Gridder.uv_to_image"),
     (f"{GR}/gridder_base.py", "Gridder.image_to_uv"),
+    (f"{GR}/gridder_base.py", "LayeredGridder.grid_measurement_sets"),
+    (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"),
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"),
@@ -592,16 +609,20 @@ DOCUMENTED_BY = {
         ":func:`make_weight_sums`",
         (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"),
     ),
+    (f"{GR}/w_projection/gridder_w_projection.py", "_set_to_zero"): (
+        ":func:`w_projection_predict`",
+        (f"{GR}/w_projection/gridder_w_projection.py", "w_projection_predict"),
+    ),
     (f"{GR}/aw_projection/aw_projection_image.py", "add_aw_projection_image"): (
-        ":meth:`Gridder.grid`",
-        (f"{GR}/gridder_base.py", "Gridder.grid"),
+        ":meth:`LayeredGridder.grid_measurement_sets`",
+        (f"{GR}/gridder_base.py", "LayeredGridder.grid_measurement_sets"),
     ),
     (
         f"{GR}/aw_projection/aw_projection_image.py",
         "predict_aw_projection_visibilities",
     ): (
-        ":meth:`Gridder.degrid`",
-        (f"{GR}/gridder_base.py", "Gridder.degrid"),
+        ":meth:`LayeredGridder.degrid_measurement_sets`",
+        (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     ),
 }
 
