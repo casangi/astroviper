@@ -1,0 +1,334 @@
+"""``image_cube_mosaic`` against the true sky, and the images of its imager.
+
+The data come from the exact interferometer. The errors are parts of the brightest source.
+"""
+
+import inspect
+from functools import cache
+
+import numpy as np
+import pytest
+
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    drop_times_outside_image,
+)
+from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.image_cube_mosaic import image_cube_mosaic
+from astroviper.processing_functions.imaging.image_cube_single_field import (
+    image_cube_single_field,
+)
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+    round_beam_radius,
+)
+from astroviper.processing_functions.simulation.subtract_sky_components import (
+    subtract_sky_components,
+)
+from astroviper.processing_functions.visibility_manipulation import (
+    join_measurement_sets,
+)
+from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
+from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
+    GridderPointingImages,
+)
+
+CENTERS = {"circular": (1.0, np.radians(-20.0)), "linear": (1.0, np.radians(75.0))}
+
+
+@pytest.fixture(autouse=True)
+def gridder_with_a_beam(monkeypatch):
+    """``pointing_images`` applies a round beam to the data; it exists for tests only."""
+    monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
+
+
+@cache
+def _observation(basis):
+    return mosaic.observe(basis, center=CENTERS[basis])
+
+
+def _largest(errors):
+    return {name: values.max() for name, values in errors.items()}
+
+
+@pytest.mark.parametrize("basis", CENTERS)
+def test_the_model_and_the_images_are_the_true_sky(basis):
+    img_xds, timing_df, _ = mosaic.image([_observation(basis)], basis, CENTERS[basis])
+    error = _largest(field.errors(img_xds, mosaic.SOURCES))
+    assert max(error.values()) < 1e-6, error
+    assert timing_df.n_cycles.item() <= 14
+    record = img_xds.attrs["measurement_equation"]
+    assert record["tangent_point_ra_dec"] == pytest.approx(CENTERS[basis], abs=1e-15)
+    assert record["n_phase_center"] == 9 and record["n_time_outside_image"] == 0
+
+
+def test_the_images_do_not_depend_on_the_division_of_the_data():
+    """Four parts, each with times of all phase centres, against the joined set. The model
+    update cleans inside of a mask."""
+    mask = np.zeros(mosaic.IMAGE_SIZE, dtype=bool)
+    mask[20:55, 15:60] = True
+    ms_xdt = _observation("circular")
+    parts = [ms_xdt.isel(time=slice(start, None, 4)) for start in (2, 0, 3, 1)]
+    (joined,) = join_measurement_sets(dict(zip("abcd", parts, strict=True))).values()
+    of_parts, of_joined = (
+        mosaic.image(
+            measurement_sets,
+            center=CENTERS["circular"],
+            cycle_controls={"max_cycles": 1},
+            clean_mask=mask,
+            image_data_variables_keep=[
+                "point_spread_function",
+                "sky_residual",
+                "sky_model",
+            ],
+        )[0]
+        for measurement_sets in (parts, [joined])
+    )
+    is_cleaned = of_joined.SKY_MODEL.values[0, 0].any(axis=0)
+    assert is_cleaned[33, 44] and not is_cleaned[~mask].any()
+    assert set(of_parts.data_vars) == set(of_joined.data_vars)
+    for name, image in of_joined.data_vars.items():
+        # The fit of a beam to the PSF stops within a tolerance of its own. The restored
+        # images have this beam, and the largest side lobe is outside of it.
+        of_fit = name.startswith(("BEAM_FIT", "MAX_SIDELOBE", "SKY_RESTORED"))
+        limit = 1e-8 if of_fit else 1e-12
+        tolerance = limit * np.abs(image).max().item()
+        np.testing.assert_allclose(
+            of_parts[name], image, rtol=0, atol=tolerance, err_msg=name
+        )
+
+
+def test_the_functions_that_prepare_the_data():
+    """One Measurement Set for each phase centre, a strong source outside of the image,
+    and an image that the beams of the first pointing do not reach."""
+    beam_models = [field.beam_dataset(model, "circular") for model in field.BEAM_MODELS]
+    ms_xdt, center, image_size = _observation("circular"), CENTERS["circular"], [40, 48]
+    pixel, flux = (-30, 60), (4.0, 0.2, -0.3, 0.1)
+    of_the_source = mosaic.observe(center=center, sources=[(pixel, flux)]).VISIBILITY
+    ps_xdt = {}
+    for i in range(9):
+        part = ms_xdt.isel(time=slice(i, None, 9)).copy(deep=True)
+        part.VISIBILITY.values += of_the_source.values[i::9]
+        ps_xdt[f"field_{i}"] = part
+    image_center = field.source_ra_dec(center, (88, 82), mosaic.IMAGE_SIZE)
+
+    n_dropped = drop_times_outside_image(
+        ps_xdt,
+        image_center,
+        0.5 * field.CELL * np.array(image_size),
+        round_beam_radius(ps_xdt, beam_models, None, field.FREQUENCY),
+    )
+    assert n_dropped == 3 and "field_0" not in ps_xdt
+    source = {
+        "kind": "point",
+        "ra_dec": field.source_ra_dec(center, pixel, mosaic.IMAGE_SIZE),
+        "flux": field.TO_CORRELATIONS["circular"] @ flux,
+    }
+    img_xds = field.empty_image(ms_xdt.polarization.values, image_center)
+    subtract_sky_components(ps_xdt, img_xds, [source], beam_models, None, "base")
+    (joined,) = join_measurement_sets(ps_xdt).values()
+
+    without_the_source = ms_xdt.isel(time=np.arange(27) % 9 != 0)
+    found, expected = (
+        mosaic.image(
+            [measurement_set],
+            center=image_center,
+            image_size=image_size,
+            cycle_controls={"max_cycles": 0},
+        )[0]
+        for measurement_set in (joined, without_the_source)
+    )
+    assert np.abs(expected.SKY_RESIDUAL).max() > 0.05
+    for name in ("SKY_RESIDUAL", "PRIMARY_BEAM"):
+        np.testing.assert_allclose(found[name], expected[name], rtol=0, atol=1e-10)
+
+
+def test_flags_a_dead_antenna_and_a_channel_without_data():
+    """Samples without a use hold wrong visibilities."""
+    ms_xdt = _observation("circular").copy(deep=True)
+    ms_xdt.dataset = (
+        ms_xdt.dataset.isel(frequency=[0, 0])
+        .assign_coords(frequency=[3.0e9, 3.1e9])
+        .copy(deep=True)
+    )
+    visibility, weight, flag, uvw = (
+        ms_xdt[name].values for name in ("VISIBILITY", "WEIGHT", "FLAG", "UVW")
+    )
+    # In each correlation, 1 % of the samples has a flag and 1 % no weight.
+    chance = np.random.default_rng(3).random(flag.shape)
+    for name in ("baseline_antenna1_name", "baseline_antenna2_name"):
+        chance[:, ms_xdt[name].values == "ea04"] = 0.0
+    visibility[chance < 0.02] = 1e3
+    flag[chance < 0.01] = True
+    weight[(chance > 0.01) & (chance < 0.02)] = 0.0
+    # Baselines that are missing in one integration.
+    for values in (visibility, weight, uvw):
+        values[2, 3:6] = np.nan
+    flag[:, :, 1] = True
+    img_xds, _, record = mosaic.image(
+        [ms_xdt],
+        center=CENTERS["circular"],
+        frequency=(3.0e9, 3.1e9),
+        # The other method raises an error for a channel without data.
+        psf_fitting_method="astroviper",
+    )
+    error = _largest(field.errors(img_xds.isel(frequency=[0]), mosaic.SOURCES))
+    assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
+    empty = img_xds.isel(frequency=1)
+    for name in ("SKY_RESIDUAL", "SKY_MODEL", "PRIMARY_BEAM", "MASK"):
+        assert not empty[name].any(), name
+    assert np.isnan(empty.SKY_RESTORED_PRIMARY_BEAM_CORRECTED).all()
+    for plane, fields in record.items():
+        description = np.ravel(fields["stop_description"])[-1]
+        assert description.startswith(("Reached", "Zero mask")[plane.chan])
+
+
+def test_options_lead_to_the_same_sky():
+    """The number of cycles follows from the noise of the flat noise image."""
+    beam = [2.0 * field.ARCMIN, 1.6 * field.ARCMIN, 0.3]
+    img_xds, _, record = mosaic.image(
+        [_observation("circular")],
+        center=CENTERS["circular"],
+        cycle_controls={
+            "max_cycles": "auto",
+            "threshold": 0.0,
+            "clean_box": (16, 72, 10, 65),
+            "record_iteration_history": True,
+        },
+        auto_mask_params={"negative_threshold": 5.0},
+        restoring_beam=beam,
+    )
+    error = _largest(field.errors(img_xds, mosaic.SOURCES))
+    assert max(error.values()) < 1e-5, error
+    np.testing.assert_allclose(img_xds.BEAM_FIT_PARAMS_SKY_RESTORED[0, 0, 0], beam)
+    assert 0.01 < img_xds.MASK.mean() < 0.5
+    for fields in record.values():
+        history = fields["iteration_peak_residual"]
+        assert [len(cycle) for cycle in history] == list(fields["iter_done"])
+
+
+def _setup(imager, measurement_sets, *args, **kwargs):
+    """The setup of an imager, with the arguments of :func:`field.image_arguments`.
+
+    Returns the Measurement Sets, the image, the ``normalization_xds``, and a function
+    that makes the residual image of the data, ``[frequency, polarization, l, m]``.
+    """
+    arguments, options = field.image_arguments(
+        measurement_sets, *args, gridder="pointing_images", **kwargs
+    )
+    ps_xdt, img_xds, image_params, weighting, _ = arguments
+    shared = {
+        "processing_set_data_group_name": "base",
+        "single_precision_image": False,
+        "gridder": "pointing_images",
+    }
+    _, products = IMAGERS[imager].imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        weighting,
+        None,
+        psf_fitting_method="casa",
+        beam_models=options["beam_models"],
+        **shared,
+    )
+
+    def residual_image():
+        IMAGERS[imager].residual_update(
+            ps_xdt,
+            img_xds,
+            image_params,
+            model_exists=False,
+            instrument_polarization_basis=options["instrument_polarization_basis"],
+            setup_products=products,
+            **shared,
+        )
+        return img_xds.SKY_RESIDUAL.values[0]
+
+    return ps_xdt, img_xds, products["normalization_xds"], residual_image
+
+
+def test_one_pointing_gives_the_images_of_the_imager_of_one_field():
+    found = []
+    ms_xdt = field.observe(n_time=6)
+    for imager in ("cube_single_field", "cube_mosaic"):
+        ps_xdt, img_xds, normalization_xds, residual_image = _setup(imager, [ms_xdt])
+        weights = ps_xdt["ms_0"].WEIGHT_IMAGING.values
+        primary_beam, sensitivity = img_xds.PRIMARY_BEAM, normalization_xds.SENSITIVITY
+        found.append([weights, primary_beam, sensitivity, residual_image()])
+    for of_one_field, of_mosaic in zip(*found, strict=True):
+        np.testing.assert_allclose(of_mosaic, of_one_field, rtol=0, atol=1e-10)
+
+
+def test_the_noise_is_flat_and_has_the_sensitivity_of_the_setup():
+    """Ten images of noise alone: in Stokes I at all places, in Q, U and V where the
+    primary beam is nearly 1. The means have a scatter of 1 to 2 %."""
+    ms_xdt = _observation("circular")
+    ps_xdt, img_xds, normalization_xds, residual_image = _setup(
+        "cube_mosaic",
+        [ms_xdt],
+        center=CENTERS["circular"],
+        image_size=mosaic.IMAGE_SIZE,
+    )
+    sigma = ms_xdt.WEIGHT.values**-0.5
+    rng = np.random.default_rng(4)
+    variance = 0.0
+    for _ in range(10):
+        noise = rng.normal(size=sigma.shape) + 1j * rng.normal(size=sigma.shape)
+        ps_xdt["ms_0"].VISIBILITY[:] = sigma * noise
+        variance += residual_image()[0] ** 2 / 10
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    zone = np.digitize(primary_beam, [0.6, 0.9])
+    rms = np.sqrt([variance[:, zone == i].mean(axis=1) for i in range(3)])
+    rms /= normalization_xds.SENSITIVITY.values
+    np.testing.assert_allclose(rms[:, 0], 1.0, rtol=0.03)
+    np.testing.assert_allclose(rms[2], 1.0, rtol=0.03)
+
+
+def test_a_pointing_that_only_the_lower_channel_sees():
+    """The second pointing is 17 arcmin away from the image, and the beam of the gridder
+    ends 23 arcmin from a pointing in one channel and 15 arcmin in the other. There its
+    data count nothing, as if they had flags."""
+    frequency, pixels = (2.5e9, 3.6e9), [(36, 40), (36, 132)]
+    phase_center = [
+        field.source_ra_dec(field.CENTER, pixel, mosaic.IMAGE_SIZE) for pixel in pixels
+    ]
+    ms_xdt = field.observe(
+        frequency=frequency,
+        n_time=4,
+        sources=mosaic.SOURCES[:2],
+        phase_center=np.array(phase_center)[[0, 1, 1, 0]],
+        image_size=mosaic.IMAGE_SIZE,
+    )
+    found = []
+    for flags in (False, True):
+        ms_xdt.FLAG[1:3] = flags
+        _, img_xds, normalization_xds, residual_image = _setup(
+            "cube_mosaic",
+            [ms_xdt],
+            frequency=frequency,
+            image_size=mosaic.IMAGE_SIZE,
+        )
+        primary_beam = img_xds.PRIMARY_BEAM.values[0]
+        found.append([residual_image(), primary_beam, normalization_xds.SENSITIVITY])
+    with_it, without_it = found
+    for name, a, b in zip(("residual", "P", "noise"), with_it, without_it, strict=True):
+        np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-12, err_msg=name)
+    for a, b in zip(with_it[:2], without_it[:2], strict=True):
+        assert np.abs(a[0] - b[0]).max() > 1e-3
+
+
+def test_the_parameters_are_those_of_one_field_and_are_checked_first():
+    of_one_field, of_mosaic = (
+        dict(inspect.signature(function).parameters)
+        for function in (image_cube_single_field, image_cube_mosaic)
+    )
+    assert list(of_mosaic) == list(of_one_field)
+    other = {name for name in of_mosaic if of_mosaic[name] != of_one_field[name]}
+    assert other == {"gridder", "beam_models"}
+    assert of_mosaic["gridder"].default == "aw_projection"
+    assert of_mosaic["beam_models"].default is inspect.Parameter.empty
+    with pytest.raises(ValueError, match="needs a gridder that applies the beam"):
+        image_cube_mosaic(
+            None, None, {}, {}, {}, gridder="w_projection", beam_models=[{}]
+        )

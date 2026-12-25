@@ -45,7 +45,9 @@ Use these. Do not write a second version.
   selected; `baseline_antennas` gives the antennas of the baselines that are
   left. Select times with `ps_xdt[name] = ps_xdt[name].isel(time=...)`: it cuts
   the sub-dataset, too. `drop_times_outside_image` does this for a mosaic: it
-  leaves out the times whose beams do not reach the image.
+  leaves out the times whose beams do not reach the image. `join_measurement_sets`
+  makes one Measurement Set of those that differ only in their times, and joins
+  their sub-datasets as well.
 
 ## C++ kernels
 

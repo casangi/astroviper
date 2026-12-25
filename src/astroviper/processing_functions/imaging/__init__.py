@@ -4,6 +4,9 @@ from astroviper.processing_functions.imaging.find_continuum import (
     find_continuum_cube_reductions,
     merge_find_continuum_reductions,
 )
+from astroviper.processing_functions.imaging.image_cube_mosaic import (
+    image_cube_mosaic,
+)
 from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
 )
@@ -28,6 +31,7 @@ from astroviper.processing_functions.imaging.residual_update_continuum_single_fi
 
 __all__ = [
     "image_cube_single_field",
+    "image_cube_mosaic",
     "accumulate_continuum_model",
     "model_update_continuum_single_field",
     "prepare_model_uv_continuum_single_field",

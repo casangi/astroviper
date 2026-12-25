@@ -37,8 +37,10 @@ def imaging_cycle(
     """Run the imaging cycle loop of one chunk of a cube image.
 
     The loop of
-    :func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`,
-    which checks its configuration and calls this function. Performs the
+    :func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`
+    and
+    :func:`~astroviper.processing_functions.imaging.image_cube_mosaic.image_cube_mosaic`,
+    which check their configuration and call this function. Performs the
     once-per-chunk setup (imaging weights, PSF, primary beam), then iterates
     imaging cycles (a residual update followed by a model update) under cycle
     control until convergence. The stop test is made after every residual

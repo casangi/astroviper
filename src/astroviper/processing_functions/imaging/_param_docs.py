@@ -347,8 +347,32 @@ _IMAGER_OF_BOTH_BEAM_MODELS_DOC = (
     "Each time of the data has its own phase centre there, and the weighting must be\n"
     "natural."
 )
+_MOSAIC_BEAM_MODELS_DOC = (
+    "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
+    "(:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic\n"
+    "dicts, beam polynomial datasets and aperture (Zernike) models, which have a\n"
+    "full Jones matrix. Every pixel of the sky model is a point source, and its\n"
+    "visibilities are the exact sum: through the Jones matrices of the two\n"
+    "antennas, each with its own pointing and parallactic angle, with the ``w``\n"
+    "term about the phase centre of the time. If there are many pixels, a degridder\n"
+    "predicts the faint ones (``visibility_prediction_params``). The time of the sum\n"
+    "is proportional to the visibilities times the pixels that it takes.\n"
+    "``PRIMARY_BEAM`` is the effective primary beam of all pointings\n"
+    "(:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),\n"
+    "the same in all Stokes planes. Q and U of the images refer to north at each\n"
+    "pixel. During the imaging cycles they refer to the axis ``m`` of the image,\n"
+    "which is north at its centre: so do the thresholds, the automatic masks and the\n"
+    "record of the cycles in these two planes.\n"
+    "The visibilities must be corrected for the parallactic angle of each antenna\n"
+    "at the phase centre of the time. A sample with a weight that is not positive\n"
+    "in one correlation counts as flagged. The attribute ``measurement_equation``\n"
+    "of the image tells what was assumed, how far the beams were used, and how many\n"
+    "integrations do not reach the image\n"
+    "(:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`)."
+)
 _IMAGERS_WITH_BEAM_MODELS = {
     "image_cube_single_field": _IMAGER_BEAM_MODELS_DOC,
+    "image_cube_mosaic": _MOSAIC_BEAM_MODELS_DOC,
     "imaging_cycle": _IMAGER_OF_BOTH_BEAM_MODELS_DOC,
     "imaging_setup_single_field": _IMAGER_OF_BOTH_BEAM_MODELS_DOC,
 }
@@ -877,6 +901,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "channels in distributed continuum imaging. Natural weighting is\n"
         "independent of this scope."
     ),
+    "image_cube_mosaic.imaging_weights_params": (
+        '``weighting`` must be ``"natural"``. The other weightings are not\n'
+        "implemented for a mosaic."
+    ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
     "imager": (
         "Registry name of the continuum imager (a key of\n"
@@ -959,6 +987,15 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         f"{_UNDECONVOLVED_IMAGE_GRIDDER_DOC} With the products of\n"
         '``make_wide_field_products`` also ``"aw_projection"`` and\n'
         '``"a_projection"``.'
+    ),
+    "image_cube_mosaic.gridder": (
+        "Registry name of the gridder (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`),\n"
+        "one that applies the beam of each pointing (its constant ``applies_beam``):\n"
+        '``"aw_projection"`` (the default), which also has the ``w`` term, or\n'
+        '``"a_projection"`` without it, for data in which that term is small. The imager\n'
+        "refuses it if the phase that it leaves out is above 0.16 turns, and warns above\n"
+        "0.07 turns."
     ),
     "make_undeconvolved_image_continuum_single_field.gridder": (
         _UNDECONVOLVED_IMAGE_GRIDDER_DOC
@@ -1060,6 +1097,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as\n"
         "1 / frequency) is a cut, beyond which the beam is zero.\n"
         + _PRIMARY_BEAM_TELESCOPE_DOC
+    ),
+    "image_cube_mosaic.primary_beam_params": (
+        "Must be ``None``: the primary beam is that of ``beam_models``."
     ),
     "primary_beam_radius.primary_beam_params": _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC,
     "field_of_view.primary_beam_params": _PRIMARY_BEAM_WITHOUT_ANTENNAS_DOC,

@@ -738,12 +738,13 @@ def _check_phase_center(geometries, img_xds, reference):
             "The data of one field must have one phase centre, got "
             f"{len(ra_dec)} of them, up to {distance:.3g} cells from the centre of the "
             "image. Give the data of one field alone, for example those of "
-            "xr_ps.query(field_name=...) of the processing set."
+            "xr_ps.query(field_name=...) of the processing set, or use image_cube_mosaic."
         )
     raise ValueError(
         "The centre of the image must be the phase centre of the data, but it is "
         f"{distance:.3g} cells away: image_params['phase_direction'] must be "
-        f"{ra_dec[0].tolist()} rad ({frame}), got {direction.tolist()}."
+        f"{ra_dec[0].tolist()} rad ({frame}), got {direction.tolist()}. "
+        "image_cube_mosaic makes images with another centre."
     )
 
 

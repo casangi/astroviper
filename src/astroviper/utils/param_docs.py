@@ -129,6 +129,7 @@ def _target_files():
         "processing_functions/image_analysis/primary_beam_annulus_statistics.py",
         "processing_functions/image_analysis/make_auto_mask.py",
         "processing_functions/imaging/image_cube_single_field.py",
+        "processing_functions/imaging/image_cube_mosaic.py",
         "processing_functions/imaging/imaging_cycle.py",
         "processing_functions/imaging/residual_update_continuum_single_field.py",
         "processing_functions/imaging/weight_statistics.py",

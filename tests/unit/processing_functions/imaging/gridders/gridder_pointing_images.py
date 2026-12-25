@@ -16,6 +16,12 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.g
 from astroviper.utils.polarization_labels import polarization_index
 
 
+def _directions(lm):
+    """The unit vectors ``[..., 3]`` of direction cosines ``[..., 2]``."""
+    n = np.sqrt(1.0 - np.sum(np.square(lm), axis=-1, keepdims=True))
+    return np.concatenate([lm, n], axis=-1)
+
+
 class GridderPointingImages(GridderDirectFourierTransform):
     """Direct Fourier transform with a round beam for each visibility.
 
@@ -51,9 +57,11 @@ class GridderPointingImages(GridderDirectFourierTransform):
         visibility = ms_xds[group["correlated_data"]].values
         uvw = ms_xds[group["uvw"]].values
         geometry = ms_xds["tangent_plane_geometry_xds"]
+        pointing_lm = geometry.POINTING_LM.values
+        phase_center_lm = geometry.PHASE_CENTER_LM.values
         frequency = ms_xds.frequency.values
         image_frequency = img_xds.frequency.values
-        radius = gcf_xds.radius.values
+        radius, round_beam = gcf_xds.radius.values, gcf_xds.ROUND_BEAM.values
         antennas = np.stack(baseline_antennas(ms_xds), axis=-1)
         order = polarization_index(ms_xds.polarization.values)
         circular = geometry.attrs["circular_receptors"]
@@ -64,39 +72,51 @@ class GridderPointingImages(GridderDirectFourierTransform):
             to_axes = receptor_rotation(geometry.RECEPTOR_ANGLE.values, basis)
             to_data = receptor_rotation(geometry.CORRECTED_ANGLE.values, basis)
             turn = to_axes.conj().swapaxes(-1, -2) @ to_data
-        lm = np.stack(np.meshgrid(img_xds.l, img_xds.m, indexing="ij"), axis=-1)
-        lmn = np.concatenate([lm, np.sqrt(1.0 - np.sum(lm**2, -1, keepdims=True))], -1)
+        shape = img_xds.l.size, img_xds.m.size
+        lmn = _directions(
+            np.stack(np.meshgrid(img_xds.l, img_xds.m, indexing="ij"), axis=-1)
+        ).reshape(-1, 3)
 
-        for time, baseline, i in np.ndindex(visibility.shape[:3]):
-            weight = weights[time, baseline, i]
-            if not np.all(weight > 0) or not np.all(np.isfinite(uvw[time, baseline])):
-                continue
-            pair, channel = antennas[baseline], frequency_map[i]
-            pointing = geometry.POINTING_LM.values[time, pair].mean(axis=0)
-            pointing = np.append(pointing, np.sqrt(1.0 - pointing @ pointing))
-            distance = np.linalg.norm(np.cross(lmn, pointing), axis=-1)
-            beam = np.interp(
-                distance * frequency[i] / image_frequency[channel],
-                radius,
-                gcf_xds.ROUND_BEAM.values[channel],
-                right=0.0,
-            )
-            center = geometry.PHASE_CENTER_LM.values[time]
-            center = np.append(center, np.sqrt(1.0 - center @ center))
-            path = (lm - center[:2]) @ uvw[time, baseline, :2]
-            path += uvw[time, baseline, 2] * (lmn @ center - 1.0)
-            fringe = np.exp(-2j * np.pi * path * frequency[i] / 299792458.0)
-            data = np.zeros(4, complex)
-            data[order] = visibility[time, baseline, i]
-            data = (
-                turn[time, pair[0]] @ data.reshape(2, 2) @ turn[time, pair[1]].conj().T
-            )
-            image = (weight[0] * beam * fringe)[None] * data.ravel()[order][
-                :, None, None
-            ]
+        for time, i in np.ndindex(visibility.shape[0], frequency.size):
+            channel = frequency_map[i]
             plane = (time_map[time], channel, polarization_map)
-            grid[plane] += image if np.iscomplexobj(grid) else image.real
-            normalization[plane] += weight
+            center = _directions(phase_center_lm[time])
+            is_used = np.all(weights[time, :, i] > 0, axis=-1)
+            is_used &= np.all(np.isfinite(uvw[time]), axis=-1)
+            baselines = np.flatnonzero(is_used)
+            # Arrays of baselines times pixels: at most 2**20 elements.
+            n_block = 1 + baselines.size * len(lmn) // 2**20
+            for block in np.array_split(baselines, n_block):
+                antenna1, antenna2 = antennas[block].T
+                pointing = _directions(
+                    0.5 * (pointing_lm[time, antenna1] + pointing_lm[time, antenna2])
+                )
+                # The sine of the angle, from the chord between two unit vectors.
+                chord = sum(
+                    (axis - component[:, None]) ** 2
+                    for axis, component in zip(lmn.T, pointing.T, strict=True)
+                )
+                distance = np.sqrt(chord * (1.0 - 0.25 * chord))
+                beam = np.interp(
+                    distance * frequency[i] / image_frequency[channel],
+                    radius,
+                    round_beam[channel],
+                    right=0.0,
+                )
+                path = uvw[time, block, :2] @ (lmn - center)[:, :2].T
+                path += uvw[time, block, 2:] * (lmn @ center - 1.0)
+                fringe = np.exp(-2j * np.pi * path * frequency[i] / 299792458.0)
+                data = np.zeros((block.size, 4), complex)
+                data[:, order] = visibility[time, block, i]
+                data = turn[time, antenna1] @ data.reshape(-1, 2, 2)
+                data = data @ turn[time, antenna2].conj().swapaxes(-1, -2)
+                weight = weights[time, block, i]
+                image = data.reshape(-1, 4)[:, order].T @ (
+                    weight[:, :1] * beam * fringe
+                )
+                image = image.reshape(-1, *shape)
+                grid[plane] += image if np.iscomplexobj(grid) else image.real
+                normalization[plane] += weight.sum(axis=0)
 
     @staticmethod
     def degrid(*args, **kwargs):

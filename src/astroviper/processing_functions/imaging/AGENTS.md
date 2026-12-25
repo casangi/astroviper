@@ -157,7 +157,8 @@ and parallactic angle.
   they could not do: a channel without a valid sample, a strong source below
   `primary_beam_limit`. A run logs each of these warnings once, for all its channels.
 - A small residual does not prove that the model is right. Tests compare the
-  model and the restored image with the true sky (`exact_small_field.py`).
+  model and the restored image with the true sky (`exact_small_field.py`, and
+  `exact_small_mosaic.py` for several pointings).
 
 ## Several pointings in one image
 
@@ -168,16 +169,32 @@ without the w term, `a_projection`. They share the functions of
 `gridders/aw_projection/aw_projection_image.py`: for each w layer the kernel, the
 FFTs and the factor of the layer.
 
+- `image_cube_mosaic` runs the imaging cycles of one field with `ImagerCubeMosaic`. The
+  caller prepares the data, in this order: `add_observation_geometry`,
+  `drop_times_outside_image` (with the radius from `mosaic_beam.py::round_beam_radius`),
+  `subtract_sky_components`, `join_measurement_sets`.
+- `join_measurement_sets` is there because a gridder makes its FFTs for each
+  Measurement Set, and a mosaic often has one for each field. The images are the same
+  without it.
+- `drop_times_outside_image` knows the beam of the lowest channel only. In a higher
+  channel a pointing that is left may not reach the image. The gridder and the weight
+  matrix must agree that its data count nothing there (`test_image_cube_mosaic.py`).
 - `ImagerCubeMosaic` runs the stages of one field and has two methods of its own. Its
   setup first makes the data group `tangent_plane`, from the group of the user, and its
   residual updates grid this group. So the data group of the user keeps its variables.
 - The prediction needs the baselines about the phase centre of each time. The group
   `tangent_plane` has them under the role `uvw_phase_center`.
+- The prediction holds the direction of each pixel from each phase centre.
+  `image_point_sources` gets the number of phase centres (`n_phase_center`) and makes
+  its blocks of pixels small enough: 32 MB for each.
 - The PSF of a mosaic is that of the weights times the overlap of two round beams
   (`mosaic_beam.py::apply_beam_overlap`): the side lobes of a source end where no
   pointing sees both places. The setup does this before it fits the restoring beam. It
-  is the PSF of the middle of an even mosaic. Each source has its own, so no PSF is exact
-  and the residual updates must correct the difference.
+  is the PSF of the middle of an even mosaic.
+- Each source of a mosaic has its own PSF. No PSF is exact, and the residual updates
+  must correct the difference. In the small mosaic of the tests it is up to 0.14 of the
+  peak, more than the largest side lobe (0.11): there the cycles diverge if a model
+  update cleans down to the side lobes.
 - `make_wide_field_products` makes what `grid` reads beside the data, from
   `beam_models`: `tangent_plane_geometry_xds` in each Measurement Set, and
   `gcf_xds` in the products. That is the dataset of the gridder's own

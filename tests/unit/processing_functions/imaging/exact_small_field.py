@@ -153,6 +153,8 @@ def observe(
     models=BEAM_MODELS,
     pointing_error=0.3 * ARCMIN,
     vertical_spread=0.1,
+    phase_center=None,
+    image_size=IMAGE_SIZE,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
 
@@ -160,11 +162,16 @@ def observe(
     others. The baselines are those of antennas on the ground, 20 to 370 m long, and no two
     weights are equal. ``pointing_error`` is the rms (rad) along each axis. The verticals of
     the antennas are up to ``vertical_spread`` (rad) from that of the array in each
-    coordinate: 0.1 is an array of 1300 km.
+    coordinate: 0.1 is an array of 1300 km. ``center`` is the centre of the image, whose
+    pixels have the sources, and ``phase_center`` ``[n_time, 2]`` (rad) that of each time, by
+    default the same.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
     center = np.asarray(center, dtype=np.float64)
+    phase_center = np.broadcast_to(
+        center if phase_center is None else phase_center, (n_time, 2)
+    )
     hour_angle = np.linspace(-1.1, 1.1, n_time)
     # The vertical of each antenna is its own, as on a large array.
     of_antenna = vertical_spread * rng.uniform(-1.0, 1.0, (2, n_antenna))
@@ -178,20 +185,20 @@ def observe(
     number = np.arange(n_antenna)
     radius = 15.0 + 200.0 * (number / (n_antenna - 1)) ** 1.5
     ground = radius[:, None] * np.stack([np.cos(2.4 * number), np.sin(2.4 * number)], 1)
-    direction = exact.unit_vector(center)
-    north, east = exact.north_and_east(direction)
     antenna1, antenna2 = np.triu_indices(n_antenna, 1)
     uvw = np.empty((n_time, antenna1.size, 3))
     for t in range(n_time):
+        direction = exact.unit_vector(phase_center[t])
+        north, east = exact.north_and_east(direction)
         up = exact.unit_vector([center[0] + hour_angle[t], 0.6])
         position = ground @ np.stack(exact.north_and_east(up))
         baseline = position[antenna1] - position[antenna2]
         uvw[t] = baseline @ np.stack([east, north, direction], axis=-1)
     error = rng.normal(0.0, pointing_error, (n_time, n_antenna, 2))
-    error[..., 0] /= np.cos(center[1])
+    error[..., 0] /= np.cos(phase_center[:, 1:])
     geometry = {
-        "phase_center_ra_dec": np.tile(center, (n_time, 1)),
-        "pointing_ra_dec": center + error,
+        "phase_center_ra_dec": phase_center.copy(),
+        "pointing_ra_dec": phase_center[:, None] + error,
         "zenith": exact.unit_vector(vertical),
         "receptor_angle": np.array([0.7, -1.2])[list(beam_model_map)],
         "beam_model_map": np.array(beam_model_map),
@@ -203,7 +210,7 @@ def observe(
         frequency,
         basis == "circular",
         np.array([TO_CORRELATIONS[basis] @ stokes for _, stokes in sources]),
-        np.array([source_ra_dec(center, pixel) for pixel, _ in sources]),
+        np.array([source_ra_dec(center, pixel, image_size) for pixel, _ in sources]),
         models=models,
         **geometry,
     )
@@ -413,27 +420,27 @@ def _write_measurement_set(
     group["FLAG"][:] = flag
 
 
-def source_ra_dec(center, pixel):
+def source_ra_dec(center, pixel, image_size=IMAGE_SIZE):
     """Right ascension and declination (rad) of the centre of a pixel of the image."""
     direction = exact.unit_vector(center)
     north, east = exact.north_and_east(direction)
-    l = -(pixel[0] - IMAGE_SIZE[0] // 2) * CELL  # noqa: E741
-    m = (pixel[1] - IMAGE_SIZE[1] // 2) * CELL
+    l = -(pixel[0] - image_size[0] // 2) * CELL  # noqa: E741
+    m = (pixel[1] - image_size[1] // 2) * CELL
     x, y, z = l * east + m * north + np.sqrt(1.0 - l**2 - m**2) * direction
     return np.array([np.arctan2(y, x), np.arcsin(z)])
 
 
 @cache
-def angle_of_axis_m(center):
+def angle_of_axis_m(center, image_size=tuple(IMAGE_SIZE)):
     """Position angle (rad, through east) of the axis ``m`` at each pixel of the image.
 
     The axis is north at the tangent point, carried along the great circle to the pixel.
     """
     direction = exact.unit_vector(center)
     north, _ = exact.north_and_east(direction)
-    angle = np.empty(IMAGE_SIZE)
-    for pixel in np.ndindex(*IMAGE_SIZE):
-        there = exact.unit_vector(source_ra_dec(center, pixel))
+    angle = np.empty(image_size)
+    for pixel in np.ndindex(*image_size):
+        there = exact.unit_vector(source_ra_dec(center, pixel, image_size))
         axis = exact.carried(north, direction, there)
         north_there, east_there = exact.north_and_east(there)
         angle[pixel] = np.arctan2(axis @ east_there, axis @ north_there)
@@ -454,12 +461,16 @@ CYCLE_CONTROLS = {
 
 
 def empty_image(
-    polarization, center=CENTER, frequency=(FREQUENCY,), direction_reference="icrs"
+    polarization,
+    center=CENTER,
+    frequency=(FREQUENCY,),
+    direction_reference="icrs",
+    image_size=IMAGE_SIZE,
 ):
     """The image of the small field before the imaging, in correlations."""
     return make_empty_sky_image(
         phase_center=np.array(center),
-        image_size=IMAGE_SIZE,
+        image_size=image_size,
         cell_size=np.array([-CELL, CELL]),
         frequency_coords=np.array(frequency),
         pol_coords=polarization,
@@ -476,6 +487,7 @@ def image_arguments(
     frequency=(FREQUENCY,),
     cycle_controls=None,
     weighting=None,
+    image_size=IMAGE_SIZE,
     **options,
 ):
     """The arguments of ``image_cube_single_field`` for copies of Measurement Sets, with the
@@ -499,9 +511,10 @@ def image_arguments(
             [label for label in CORRELATIONS[basis] if label in of_data],
             center,
             frequency,
+            image_size=image_size,
         ),
         {
-            "image_size": IMAGE_SIZE,
+            "image_size": image_size,
             "cell_size": np.array([-CELL, CELL]),
             "phase_direction": np.array(center),
             "polarization_coords": list(stokes),
@@ -547,7 +560,8 @@ def errors(img_xds, sources=SOURCES):
     beam = planes.BEAM_FIT_PARAMS_SKY_RESTORED.values[..., None, None]
     major, minor, angle = np.moveaxis(beam, 2, 0)
     axis_m = angle_of_axis_m(
-        tuple(planes.coordinate_system_info["reference_direction"]["data"])
+        tuple(planes.coordinate_system_info["reference_direction"]["data"]),
+        planes.SKY_MODEL.shape[2:],
     )
     for (i_l, i_m), flux in sources:
         model[:, :, i_l, i_m] = np.array(flux)[stokes]

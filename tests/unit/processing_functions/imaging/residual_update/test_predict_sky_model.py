@@ -142,6 +142,37 @@ def test_the_phases_of_a_mosaic_are_those_about_the_phase_centre_of_each_time():
     assert group["uvw"] == "UVW_TANGENT_PLANE" and group["uvw_phase_center"] == "UVW"
 
 
+def test_many_phase_centres_and_pixels_do_not_take_much_memory(monkeypatch):
+    """The direct sum holds the direction of each pixel from each phase centre, three
+    numbers of 8 bytes. With 600 phase centres and 5000 pixels that would be 72 MB."""
+    centers = np.random.default_rng(1).uniform(-0.01, 0.01, (300, 2))
+    mosaic = data.make_mosaic("circular", (1.0, 0.9), centers, n_time=2)
+    img_xds = data.make_image((1.0, 0.9), 50, 100, 1e-4)
+    for name in ("PRIMARY_BEAM", "SKY_MODEL"):
+        img_xds[name] = (DIMS, np.ones((1, 1, 4, 50, 100)), {"type": "sky"})
+    img_xds.attrs["data_groups"]["model"] = {
+        "sky": "SKY_MODEL",
+        "primary_beam": "PRIMARY_BEAM",
+    }
+    n_pixel = []
+    monkeypatch.setattr(
+        predict_sky_model,
+        "add_point_source_visibilities",
+        lambda visibility, uvw, antenna1, antenna2, frequency, flux, *_, kernels: (
+            n_pixel.append(len(flux))
+        ),
+    )
+    predict_sky_model_visibilities(
+        {"ms_0": mosaic.ms_xdt},
+        img_xds,
+        {"antenna_responses": {"ms_0": mosaic.response}},
+        "corrected",
+        instrument_polarization_basis="circular",
+    )
+    assert sum(n_pixel) == 5000
+    assert 24 * 600 * max(n_pixel) < 10e6
+
+
 def test_flux_where_no_antenna_sees_the_sky(observation, monkeypatch):
     """The model becomes 0 there. Faint tails over the whole image are left out."""
     ms_xdt, img_xds, products = (part.copy() for part in observation)

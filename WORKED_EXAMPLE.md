@@ -156,7 +156,8 @@ on `cycle_control_state`. `"cube_single_field"` is the registry name of the
 cube imager (`IMAGERS` in `imager_registry.py`; the class
 `ImagerCubeSingleField` in `imager_cube_single_field.py`), and
 `imaging_cycle` reaches every stage through a method of it,
-`IMAGERS[imager].<method>`.
+`IMAGERS[imager].<method>`. `image_cube_mosaic` is the same entry for
+several pointings, with the imager `"cube_mosaic"`.
 
 #### 3.2 The call path, stage by stage
 

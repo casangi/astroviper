@@ -185,6 +185,7 @@ CHAIN = {
     ): KEYWORD,
     (f"{IM}/imaging_cycle.py", "imaging_cycle"): KEYWORD,
     (f"{IM}/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
+    (f"{IM}/image_cube_mosaic.py", "image_cube_mosaic"): KEYWORD,
     (
         f"{IM}/residual_update/prepare_continuum_model.py",
         "prepare_model_uv_continuum_single_field",
@@ -663,6 +664,8 @@ ROOTS = {
     ),
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
+    # a processing function that no node task calls
+    (f"{IM}/image_cube_mosaic.py", "image_cube_mosaic"),
 }
 
 POINTER = [

@@ -206,8 +206,8 @@ def give_an_unknown_model(ms_xdt):
     [
         ({"change": without_geometry}, KeyError, "'ms_0'.*add_observation_geometry"),
         ({"image": {"direction_reference": "fk5"}}, ValueError, "must be in the frame.*'fk5'"),
-        ({"change": lambda ms: move_phase_center(ms, time=1)}, ValueError, "one phase centre, got 2"),
-        ({"change": lambda ms: move_phase_center(ms, 0.02)}, ValueError, "is 0.02 cells away"),
+        ({"change": lambda ms: move_phase_center(ms, time=1)}, ValueError, "one phase centre, got 2.*image_cube_mosaic"),
+        ({"change": lambda ms: move_phase_center(ms, 0.02)}, ValueError, "is 0.02 cells away.*image_cube_mosaic"),
         ({"change": turn_around}, ValueError, "cells away"),
         ({"change": give_an_unknown_model}, ValueError, "beam_model_map"),
         ({"beam_models": [field.beam_dataset(field.BEAM_MODELS[0], "linear"), AIRY]}, ValueError, "receptors"),
