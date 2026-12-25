@@ -1,10 +1,10 @@
-"""Sections of the reports that the imaging applications share.
+"""The section of a report that compares the images of a run with the known sky.
 
-A section takes the images as one dataset with the dimensions ``(time, frequency,
-polarization, l, m)`` and the names of the variables of a cube's image store
-(``SKY_RESTORED``, ``PRIMARY_BEAM``, ``BEAM_FIT_PARAMS_SKY_RESTORED``, ...). It may be
-opened lazily: a section holds the planes of one channel in memory at a time. The sections
-do not know the application, which opens its images and puts the sections together.
+It takes the images as one dataset with the dimensions ``(time, frequency, polarization,
+l, m)`` and the names of the variables of a cube's image store (``SKY_RESTORED``,
+``PRIMARY_BEAM``, ``BEAM_FIT_PARAMS_SKY_RESTORED``, ...). It may be opened lazily: the
+planes of one channel are in memory at a time. The section does not know the application,
+which opens its images.
 """
 
 from __future__ import annotations

@@ -1242,6 +1242,31 @@ def add_kernels_section(document, kernels, return_dict, selection=None):
     )
 
 
+def guarded(document, title, function, *args, **kwargs):
+    """``function(document, ...)``; a failure is noted in the report, which keeps its
+    other sections.
+
+    Parameters
+    ----------
+    document : Report
+    title : str
+        What the function makes, the first words of the note.
+    function : callable
+    *args, **kwargs
+        For the function, after the document.
+
+    Returns
+    -------
+    object
+        What the function returned, None after a failure.
+    """
+    try:
+        return function(document, *args, **kwargs)
+    except Exception as error:
+        document.note(f"{title} could not be made: {error!r}")
+        return None
+
+
 def add_report_time(document, return_dict):
     """Add the time the report took, which the run's timing does not hold.
 

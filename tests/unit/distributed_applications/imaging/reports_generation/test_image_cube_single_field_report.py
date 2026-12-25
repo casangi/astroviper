@@ -639,14 +639,16 @@ def test_restoring_beam_section_after_a_skipped_first_task(tmp_path):
 
 
 def test_results_notes_without_statistics_or_record():
+    from astroviper.distributed_applications.imaging.reports_generation.convergence_report import (
+        add_deconvolution,
+    )
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
-        _add_deconvolution,
         _add_image_statistics,
     )
 
     document = RecordedReport()
     _add_image_statistics(document, {"image_statistics": {}})
-    _add_deconvolution(document, {"image_statistics": {}})
+    add_deconvolution(document, {"image_statistics": {}})
     assert [call[0] for call in document.calls] == [
         "subsection",
         "note",
@@ -667,7 +669,7 @@ def test_results_notes_without_statistics_or_record():
     }
     document = RecordedReport()
     _add_image_statistics(document, return_dict)
-    _add_deconvolution(document, return_dict)
+    add_deconvolution(document, return_dict)
     kinds = [call[0] for call in document.calls]
     # two planes each: tables of every statistic, the model's sum as its flux
     assert kinds == ["subsection", "table", "table", "subsection", "note"]

@@ -62,8 +62,9 @@ There are two levels: the tasks of the graph, and the threads of one task.
   of the figures), `report_plots.py` (images, spectra, convergence),
   `resource_plots.py` (tasks and resources) and `plotting.py`.
   The results section of an application is in `<application>_report.py`, for
-  `imaging/` in `reports_generation/`. There, `imaging_report.py` has the sections
-  that the imaging applications share. A section takes the images as a dataset
+  `imaging/` in `reports_generation/`. There, `known_sky_report.py` and
+  `convergence_report.py` have sections that the imaging applications share. A
+  section takes the images as a dataset
   with the names and dimensions of a cube's image store, and does not know the
   application.
 - The comparison of an image with the sky that was simulated is a section too

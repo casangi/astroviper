@@ -1,4 +1,4 @@
-"""Unit tests for astroviper.distributed_applications.imaging.reports_generation.imaging_report.
+"""Unit tests for astroviper.distributed_applications.imaging.reports_generation.known_sky_report.
 
 The images are made here from sources and errors that are known, and the numbers of the
 report are compared with sums over these sources."""
@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
+from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
     KnownSkyComparison,
     add_known_sky_comparison,
     channel_text,
