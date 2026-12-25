@@ -120,7 +120,10 @@ def make_residual_image(
 
     start = time.time()
     transform_polarization_basis(
-        img_xds, new_polarization_basis="stokes", overwrite=True
+        img_xds,
+        new_polarization_basis="stokes",
+        overwrite=True,
+        processing_function_threads=processing_function_threads,
     )
     timing["T_transform_pol"] = time.time() - start
 

@@ -488,8 +488,8 @@ class GridderWProjection(LayeredGridder):
 
         The accumulated arrays are the images of the roles of
         ``image_data_group_out_modified`` in the output data group
-        (:func:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform.normalize_dft_image`).
-        The other parameters are not used.
+        (:func:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform.normalize_dft_image`),
+        in ``processing_function_threads``. The other parameters are not used.
         """
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             normalize_dft_image,
@@ -500,6 +500,7 @@ class GridderWProjection(LayeredGridder):
                 img_xds,
                 image_data_group_out_name,
                 uv_sampling=role == "point_spread_function",
+                processing_function_threads=processing_function_threads,
             )
 
     @staticmethod

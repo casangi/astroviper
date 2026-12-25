@@ -12,10 +12,14 @@ so that the output polarization labels are never computed in two places.
 """
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
+
+# Lines of pixels that a thread takes at a time.
+_LINES = 64
 
 # ── 4-pol transformation matrices ────────────────────────────────────────────
 
@@ -228,11 +232,11 @@ def _correlation_basis_variables(img_xds):
     return names & set(img_xds.data_vars)
 
 
-def _mix_polarization_planes(variable, matrix, *, real, out=None):
+def _mix_polarization_planes(variable, matrix, *, real, out=None, n_threads=1):
     """Combine the polarization planes of a variable with a mixing matrix.
 
-    One line of pixels is combined at a time: the scratch memory is one line per
-    polarization, and ``out`` can be the array of ``variable`` itself.
+    One line of pixels is combined at a time: the scratch memory of a thread is one line
+    per polarization, and ``out`` can be the array of ``variable`` itself.
 
     Parameters
     ----------
@@ -245,6 +249,8 @@ def _mix_polarization_planes(variable, matrix, *, real, out=None):
         Whether to keep the real part of the result only.
     out : numpy.ndarray, optional
         Array that receives the result; a new array by default.
+    n_threads : int, optional
+        Threads that share the lines.
 
     Returns
     -------
@@ -265,10 +271,18 @@ def _mix_polarization_planes(variable, matrix, *, real, out=None):
     axis = variable.dims.index("polarization")
     source = np.moveaxis(planes, axis, 0)
     target = np.moveaxis(out, axis, 0)
-    for line in np.ndindex(source.shape[1:-1]):
-        line = (slice(None), *line)
-        mixed = np.einsum("pq,q...->p...", matrix, source[line])
-        target[line] = mixed.real if real else mixed
+
+    def mix(lines):
+        for line in lines:
+            line = (slice(None), *line)
+            mixed = np.einsum("pq,q...->p...", matrix, source[line])
+            target[line] = mixed.real if real else mixed
+
+    lines = list(np.ndindex(source.shape[1:-1]))
+    parts = [lines[i : i + _LINES] for i in range(0, len(lines), _LINES)]
+    with ThreadPoolExecutor(max(1, n_threads)) as pool:
+        # The list raises the errors of the threads.
+        list(pool.map(mix, parts))
     return out
 
 
@@ -277,6 +291,7 @@ def transform_polarization_basis(
     new_polarization_basis: str,
     transformation_matrix: np.ndarray | None = None,
     overwrite: bool = True,
+    processing_function_threads: int = 1,
 ) -> xr.Dataset | None:
     """Transform the polarization basis of every data variable in an image dataset.
 
@@ -312,6 +327,8 @@ def transform_polarization_basis(
         returned. If ``False`` a new dataset is returned and the input is left
         untouched: the transformed variables have new arrays, the others share
         those of the input.
+    processing_function_threads : int, default 1
+        Threads that share the lines of pixels. The bits do not depend on them.
 
     Returns
     -------
@@ -377,13 +394,22 @@ def transform_polarization_basis(
                 # The data type changes with the basis (complex correlations,
                 # real Stokes parameters), or the input is kept.
                 img_transformed_xds[var_name] = xr.DataArray(
-                    _mix_polarization_planes(variable, matrix, real=real),
+                    _mix_polarization_planes(
+                        variable,
+                        matrix,
+                        real=real,
+                        n_threads=processing_function_threads,
+                    ),
                     dims=variable.dims,
                     attrs=dict(variable.attrs),
                 )
             else:
                 _mix_polarization_planes(
-                    variable, matrix, real=real, out=variable.values
+                    variable,
+                    matrix,
+                    real=real,
+                    out=variable.values,
+                    n_threads=processing_function_threads,
                 )
 
     # Update the polarization labels in place on the (possibly copied) dataset.

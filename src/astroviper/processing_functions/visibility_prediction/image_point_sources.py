@@ -30,6 +30,8 @@ STOKES = ("I", "Q", "U", "V")
 POLARIZATION_FRAMES = ("north", "image_axes")
 # Memory of the arrays for one block of pixels, here and in the kernel.
 PIXEL_BLOCK_BYTES = 32 << 20
+# Pixels whose flux is checked at a time: they fit into the cache of a core.
+_CHECKED_PIXELS = 1 << 18
 
 
 def image_reference_direction(
@@ -152,12 +154,17 @@ def brightest_pixels(planes: np.ndarray, n_pixels: int) -> np.ndarray:
     not_finite = np.count_nonzero(~np.isfinite(peak))
     if not_finite:
         raise ValueError(f"planes is not finite at {not_finite} pixels.")
-    peak = peak.ravel()
-    candidates = np.flatnonzero(peak)
-    order = np.argsort(-peak[candidates], kind="stable")
-    selected = np.zeros(peak.size, dtype=bool)
-    selected[candidates[order[:n_pixels]]] = True
-    return selected.reshape(planes.shape[1:])
+    selected = peak > 0
+    with_flux = peak[selected]
+    if with_flux.size > n_pixels:
+        # The largest value that is not taken. To sort all pixels takes ten times as long.
+        place = with_flux.size - n_pixels - 1
+        with_flux.partition(place)
+        selected = peak > with_flux[place]
+        equal = np.flatnonzero(peak == with_flux[place])
+        n_missing = n_pixels - np.count_nonzero(selected)
+        selected.reshape(-1)[equal[:n_missing]] = True
+    return selected
 
 
 def pixels_with_flux(
@@ -169,6 +176,8 @@ def pixels_with_flux(
     selection: np.ndarray | None = None,
 ) -> np.ndarray:
     """The pixels that are not 0 in one of ``image_channels``.
+
+    With a selection only its pixels are read, not the whole image.
 
     Parameters
     ----------
@@ -187,26 +196,45 @@ def pixels_with_flux(
         For a selected pixel without a flux density or a direction, as in
         :func:`image_point_sources`.
     """
-    has_flux, not_finite, without_beam = np.zeros((3, l.size, m.size), dtype=bool)
-    for i in image_channels:
-        in_channel = np.any(planes[i] != 0, axis=0)
-        if selection is not None:
-            in_channel &= np.asarray(selection, dtype=bool)
-        has_flux |= in_channel
-        not_finite |= in_channel & ~np.isfinite(planes[i]).all(axis=0)
-        if primary_beam is not None:
-            beam = primary_beam[i]
-            without_beam |= in_channel & (~np.isfinite(beam) | (beam == 0))
-    outside = has_flux & (1.0 - l[:, None] ** 2 - m**2 <= 0.0)
-    for problem, pixels in (
-        ("planes is not finite", not_finite),
-        ("primary_beam is 0 or not finite", without_beam),
-        ("l**2 + m**2 is 1 or more, outside of the celestial sphere,", outside),
+    if selection is None:
+        selection = np.zeros((l.size, m.size), dtype=bool)
+        for i in image_channels:
+            for plane in planes[i]:
+                selection |= plane != 0
+    selection = np.asarray(selection, dtype=bool)
+    has_flux = np.zeros((l.size, m.size), dtype=bool)
+    n_wrong = np.zeros(3, dtype=int)
+    n_rows = max(1, _CHECKED_PIXELS // m.size)
+    for first in range(0, l.size, n_rows):
+        rows = slice(first, first + n_rows)
+        # For a mask with two axes numpy.nonzero takes ten times as long.
+        pixels = np.flatnonzero(selection[rows])
+        in_image, not_finite, without_beam = np.zeros((3, pixels.size), dtype=bool)
+        for i in image_channels:
+            flux = planes[i][:, rows].reshape(len(planes[i]), -1).take(pixels, axis=1)
+            in_channel = np.any(flux != 0, axis=0)
+            in_image |= in_channel
+            not_finite |= in_channel & ~np.isfinite(flux).all(axis=0)
+            if primary_beam is not None:
+                beam = primary_beam[i][rows].reshape(-1)[pixels]
+                without_beam |= in_channel & (~np.isfinite(beam) | (beam == 0))
+        has_flux[rows].reshape(-1)[pixels] = in_image
+        i_l, i_m = np.divmod(pixels, m.size)
+        outside = in_image & (1.0 - l[rows][i_l] ** 2 - m[i_m] ** 2 <= 0.0)
+        n_wrong += np.count_nonzero([not_finite, without_beam, outside], axis=1)
+    for problem, n_pixel in zip(
+        (
+            "planes is not finite",
+            "primary_beam is 0 or not finite",
+            "l**2 + m**2 is 1 or more, outside of the celestial sphere,",
+        ),
+        n_wrong,
+        strict=True,
     ):
-        if pixels.any():
+        if n_pixel:
             raise ValueError(
-                f"{problem} at {np.count_nonzero(pixels)} of the "
-                f"{np.count_nonzero(has_flux)} pixels with flux."
+                f"{problem} at {n_pixel} of the {np.count_nonzero(has_flux)} pixels "
+                "with flux."
             )
     return has_flux
 
@@ -246,7 +274,7 @@ def image_point_sources(
         The flux is the image divided by it. The image is not copied. The beam is not
         used where the image is 0: it can be 0 in an empty channel.
     selection : numpy.ndarray, [n_l, n_m] bool, optional
-        Pixels to take. ``None``: all.
+        Pixels to take. ``None``: all, for which the whole image is read.
     frame, direction_frame : {"icrs", "fk5"}
         Frames of the image and of the result.
     n_phase_center : int, optional
@@ -316,7 +344,8 @@ def image_point_sources(
     used = np.unique(channel)
     if used.size == 1:
         channel = used
-    i_l, i_m = np.nonzero(pixels_with_flux(planes, l, m, used, primary_beam, selection))
+    pixels = pixels_with_flux(planes, l, m, used, primary_beam, selection)
+    i_l, i_m = np.divmod(np.flatnonzero(pixels), m.size)
     basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
     matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
     given = [STOKES.index(label) for label in stokes]

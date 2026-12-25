@@ -213,6 +213,7 @@ def predict_model_visibilities_single_field(
         img_xds,
         new_polarization_basis=instrument_polarization_basis,
         overwrite=True,
+        processing_function_threads=processing_function_threads,
     )
     T_transform_pol = time.time() - start
 

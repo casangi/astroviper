@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.visibility_prediction import (
+    image_point_sources as module,
+)
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     brightest_pixels,
     image_point_sources,
@@ -16,6 +19,12 @@ from tests.unit.processing_functions.simulation import exact_interferometer as e
 CENTER = np.array([1.2, 1.1])
 L, M = 0.02 * np.arange(3, -3, -1), 0.03 * np.arange(-2, 3)  # 6 and 5 pixels
 STOKES = ["V", "I", "U", "Q"]
+
+
+@pytest.fixture(autouse=True)
+def few_pixels_at_a_time(monkeypatch):
+    """The flux of the pixels of these images is checked in several blocks."""
+    monkeypatch.setattr(module, "_CHECKED_PIXELS", 7)
 
 
 def _image():

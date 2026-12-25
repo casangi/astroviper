@@ -165,6 +165,7 @@ def normalize_dft_image(
     img_xds,
     image_data_group_name="residual",
     uv_sampling=False,
+    processing_function_threads=1,
 ):
     """Divide an accumulated direct Fourier transform image by its normalization.
 
@@ -187,11 +188,17 @@ def normalize_dft_image(
         (``point_spread_function`` and ``uv_sampling_normalization`` roles),
         ``False`` the sky (``sky`` and ``visibility_normalization``). Default
         ``False``.
+    processing_function_threads : int, optional
+        Threads that share the rows of a plane. The bits do not depend on them.
 
     Returns
     -------
     None
     """
+    from astroviper.processing_functions.imaging.utils.row_blocks import (
+        for_row_blocks,
+    )
+
     image_role, normalization_role = (
         ("point_spread_function", "uv_sampling_normalization")
         if uv_sampling
@@ -207,8 +214,12 @@ def normalize_dft_image(
     normalization = img_xds[data_group[normalization_role]].values.copy()
     normalization[normalization == 0] = 1
     for index in np.ndindex(normalization.shape):
-        plane = image[index]
-        np.divide(plane, normalization[index], out=plane)
+        plane, divisor = image[index], normalization[index]
+
+        def divide(rows, plane=plane, divisor=divisor):
+            np.divide(plane[rows], divisor, out=plane[rows])
+
+        for_row_blocks(divide, plane.shape, processing_function_threads)
 
 
 def register_model_images(

@@ -260,7 +260,10 @@ def predict_sky_model_visibilities(
     del img_xds[model.name]
     start_transform = time.time()
     transform_polarization_basis(
-        img_xds, new_polarization_basis=instrument_polarization_basis, overwrite=True
+        img_xds,
+        new_polarization_basis=instrument_polarization_basis,
+        overwrite=True,
+        processing_function_threads=processing_function_threads,
     )
     T_transform_pol = time.time() - start_transform
 
@@ -382,10 +385,17 @@ def _pixels_to_predict(sky_model, processing_function_threads):
     faintest ones. Refuses values that are not finite. Changes nothing."""
     planes, primary_beam = sky_model.planes, sky_model.primary_beam
     channels, shape = sky_model.image_channels, planes.shape[2:]
-    with_flux = pixels_with_flux(planes, sky_model.l, sky_model.m, channels)
-    unknown = np.zeros(shape, dtype=bool)
-    for i in channels:
-        unknown |= ~np.isfinite(primary_beam[i]) & np.any(planes[i] != 0, axis=0)
+    with_flux, unknown, selected = np.zeros((3, *shape), dtype=bool)
+
+    def find(rows):
+        for i in channels:
+            in_channel = np.any(planes[i][:, rows] != 0, axis=0)
+            with_flux[rows] |= in_channel
+            unknown[rows] |= in_channel & ~np.isfinite(primary_beam[i, rows])
+
+    for_row_blocks(find, shape, processing_function_threads)
+    # This refuses a pixel without a flux density or a direction.
+    pixels_with_flux(planes, sky_model.l, sky_model.m, channels, selection=with_flux)
     if unknown.any():
         raise ValueError(
             f"primary_beam is not finite at {np.count_nonzero(unknown)} of the "
@@ -398,7 +408,6 @@ def _pixels_to_predict(sky_model, processing_function_threads):
         return np.where(primary_beam[channel, rows] == 0.0, 0.0, largest)
 
     of_rows = np.zeros((len(planes), shape[0]))
-    selected = np.zeros(shape, dtype=bool)
 
     def add(rows):
         for i in channels:

@@ -213,6 +213,11 @@ FFTs and the factor of the layer.
   (`kernel_makes_direction_offsets`).
   `image_point_sources` gets the number of phase centres (`n_phase_center`) and makes
   its blocks of pixels small enough: 32 MB for each.
+- With the GPU kernels the steps over all pixels of the image take most of the time of a
+  residual update: the normalization, `transform_polarization_basis`,
+  `apply_flat_noise_matrix`. They run in `processing_function_threads`. Do not read the
+  whole image for each Measurement Set: the prediction searches the model once and gives
+  `image_point_sources` the pixels with flux (`selection`).
 - The PSF of a mosaic is that of the weights times the overlap of two round beams
   (`mosaic_beam.py::apply_beam_overlap`): the side lobes of a source end where no
   pointing sees both places. The setup does this before it fits the restoring beam. It
