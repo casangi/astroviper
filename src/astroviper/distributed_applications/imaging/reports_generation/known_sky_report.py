@@ -491,7 +491,7 @@ def _known_sky_summary(comparison):
 
 
 def _peak_name(comparison):
-    return "Stokes I" if "I" in comparison.stokes else "all planes"
+    return "Stokes\N{NO-BREAK SPACE}I" if "I" in comparison.stokes else "all planes"
 
 
 def _views(comparison, planes, channel):
