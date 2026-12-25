@@ -1023,6 +1023,9 @@ def _check_beams_of_gridder(config, ps_xdt, antenna_responses, frequency, img_xd
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         CORRELATIONS,
     )
+    from astroviper.processing_functions.visibility_prediction.antenna_response import (
+        antenna_response_without_ends,
+    )
 
     make_round_beam(
         next(iter(antenna_responses.values()))["beam_models"],
@@ -1042,7 +1045,10 @@ def _check_beams_of_gridder(config, ps_xdt, antenna_responses, frequency, img_xd
         _check_own_elements(name, selection, correlations)
     _check_tables(
         ps_xdt,
-        antenna_responses,
+        {
+            ms_name: antenna_response_without_ends(response)
+            for ms_name, response in antenna_responses.items()
+        },
         frequency,
         selection,
         TABLE_TOLERANCE,

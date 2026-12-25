@@ -31,12 +31,12 @@ values ``P S`` then only if the other two Stokes parameters, which the data do n
 0 or do not leak into these.
 
 A beam model can end where it still has power, and ``D`` has a step there. The splines below
-cannot follow a step. So the sums take beams that go on
+cannot follow a step. So the sums take beams that go on, also for ``G_k``
 (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.beam_without_end`), and
 :func:`cut_primary_beam` multiplies ``P`` at the pixels by the part of the response in Stokes
 I that is left with the ends::
 
-    c = sum_k W_k M_k,II (both antennas of k have a beam there) / sum_k W_k M_k,II
+    c = sum_k G_k W_k M_k,II (both antennas of k have a beam there) / sum_k G_k W_k M_k,II
 
 The noise is the same with and without ends, so ``c P`` is the effective primary beam of the
 data. ``F I_W`` has the value ``c P S`` at a source, apart from leakage between the Stokes
@@ -97,6 +97,7 @@ from astroviper.processing_functions.imaging.utils.plane_mapping import (
 from astroviper.processing_functions.imaging.weight_statistics import valid_sample_mask
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     ANTENNA_ANGLES,
+    antenna_response_without_ends,
     mean_antenna_response,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
@@ -167,8 +168,8 @@ def make_weight_sums(
     source with 1 Jy in one Stokes parameter, on baselines of length zero. There is one
     antenna for each beam model
     (:func:`~astroviper.processing_functions.visibility_prediction.antenna_response.mean_antenna_response`),
-    and successive integrations that see the same beam are one. No beam ends here
-    (:func:`cut_primary_beam`).
+    and successive integrations that see the same beam are one. No beam ends here, also not
+    that of the gridder (:func:`cut_primary_beam`).
 
     Parameters
     ----------
@@ -328,20 +329,16 @@ def make_weight_sums(
             n_frequency=img_xds.sizes["frequency"],
             n_radius=len(radius),
         )
+    responses = {
+        name: antenna_response_without_ends(antenna_responses[name]) for name in ps_xdt
+    }
     gridder_elements = None
     if gridding_mueller_selection is not None:
         gridder_elements = elements_of_table(
-            gridding_mueller_selection,
-            {name: antenna_responses[name] for name in ps_xdt},
-            "gridding_mueller_selection",
+            gridding_mueller_selection, responses, "gridding_mueller_selection"
         )
-        beams_of_gridder = beam_models_of_table(ps_xdt, img_xds, antenna_responses)
-        # What the products of the beams have in common for all correlations.
-        beam_radius = radius_of_beam_products(
-            ps_xdt, img_xds.frequency.values, antenna_responses
-        )
-        radius = np.linspace(0.0, beam_radius.max(), _CUT_RADII)
-        round_beam = (radius, cut_of_beam_products(radius / beam_radius[:, None]))
+        beams_of_gridder = beam_models_of_table(ps_xdt, img_xds, responses)
+        round_beam = _cut_of_table(ps_xdt, img_xds, responses)
     reference_direction = _reference_direction(img_xds)
     to_stokes, correlations, stokes = select_transform_matrix(
         frozenset(next(iter(labels.values()))), "stokes"
@@ -365,12 +362,8 @@ def make_weight_sums(
     for name, ms_xdt in ps_xdt.items():
         # From here on the correlations have the order of the matrix.
         response = {
-            **antenna_responses[name],
+            **responses[name],
             "correlation_index": polarization_index(correlations),
-            "beam_models": [
-                beam_without_end(model)
-                for model in antenna_responses[name]["beam_models"]
-            ],
         }
         pairs, pair_weight, antenna_weight, noise = _sum_weights(
             ms_xdt,
@@ -646,6 +639,9 @@ def cut_primary_beam(
     antenna_responses,
     ms_data_group_in_name,
     processing_function_threads=1,
+    *,
+    round_beam=None,
+    gridding_mueller_selection=None,
 ):
     """Multiply the primary beam by the part of the response that is left with the ends of
     the beams, in place.
@@ -665,7 +661,8 @@ def cut_primary_beam(
     ----------
     primary_beam : numpy.ndarray, [n_frequency, n_l, n_m]
         From :func:`effective_primary_beam`. It becomes 0 where less than a hundredth of
-        the response is left, and does not change if no beam model has an end.
+        the response is left, and where the gridder gives no data. It does not change if no
+        beam model has an end.
     ps_xdt : xarray.DataTree or dict
         The Measurement Sets of :func:`make_weight_sums`.
     img_xds : xarray.Dataset
@@ -677,6 +674,8 @@ def cut_primary_beam(
     processing_function_threads : int, optional
         Number of threads, each of which changes another block of pixels. A count
         below 1 runs one thread.
+    round_beam, gridding_mueller_selection : optional
+        The beam that the gridder applies, as for :func:`make_weight_sums`.
     """
     if all(
         np.isinf(model["max_rad_1GHz"])
@@ -687,6 +686,13 @@ def cut_primary_beam(
     l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
     reference_direction = _reference_direction(img_xds)
     resolution = _beam_resolution(img_xds, antenna_responses)
+    has_jones_matrices = gridding_mueller_selection is not None
+    if has_jones_matrices:
+        responses = {
+            name: antenna_response_without_ends(antenna_responses[name])
+            for name in ps_xdt
+        }
+        round_beam = _cut_of_table(ps_xdt, img_xds, responses)
     views = [[] for _ in primary_beam]
     for name, ms_xdt in ps_xdt.items():
         for channel, view in _views_of_the_sky(
@@ -697,6 +703,9 @@ def cut_primary_beam(
             reference_direction,
             resolution,
             _unit_vectors(l[[0, -1]], m[[0, -1]]),
+            img_xds.frequency.values,
+            round_beam,
+            has_jones_matrices,
         ):
             views[channel].append(view)
 
@@ -790,6 +799,14 @@ def _reference_direction(img_xds):
             "img_xds must have a reference direction (coordinate_system_info)."
         )
     return reference[0]
+
+
+def _cut_of_table(ps_xdt, img_xds, responses):
+    """What the products of the beams in the table of a gridder have in common for all
+    correlations, as a round beam. The ``responses`` have beams without ends."""
+    beam_radius = radius_of_beam_products(ps_xdt, img_xds.frequency.values, responses)
+    radius = np.linspace(0.0, beam_radius.max(), _CUT_RADII)
+    return radius, cut_of_beam_products(radius / beam_radius[:, None])
 
 
 def _unit_vectors(l, m):  # noqa: E741
@@ -921,7 +938,7 @@ class _View(NamedTuple):
 
     center: np.ndarray  # [3], the mean of the directions
     angle: np.ndarray  # [n_node], from the centre
-    response: np.ndarray  # [n_node], sum W M_II there, for beams that go on
+    response: np.ndarray  # [n_node], sum G W M_II there, for beams that go on
     reach: float  # angle beyond which this response is 0
     direction: np.ndarray  # [n_time, n_antenna, 3]
     end: np.ndarray  # [n_antenna], angle at which the beam ends
@@ -941,10 +958,15 @@ def _views_of_the_sky(
     reference_direction,
     resolution,
     corners,
+    image_frequency,
+    round_beam,
+    has_jones_matrices,
 ):
     """Yield the data of an MSv4 as ``(channel of the image, _View)``.
 
-    ``corners``, [3, n_corner], are the unit vectors to the corners of the image.
+    ``corners``, [3, n_corner], are the unit vectors to the corners of the image. The
+    gridder applies ``round_beam``, if there is one, with ``has_jones_matrices`` together
+    with the beams of the antennas.
     """
     numbers, model = np.unique(antenna_response["beam_model_map"], return_inverse=True)
     models = [antenna_response["beam_models"][number] for number in numbers]
@@ -991,6 +1013,10 @@ def _views_of_the_sky(
         )
         for number in first_of_kind
     ]
+    beam_of_gridder = np.ones((len(frequency), len(sine)))
+    if round_beam is not None:
+        ratio = frequency / image_frequency[image_channel]
+        beam_of_gridder = _round_beam_at(round_beam, sine, image_channel, ratio).T
     end = np.sqrt(1.0 - np.minimum(ends[model] / (frequency[:, None] / 1e9), 1.0) ** 2)
 
     band = np.stack([image_channel, np.round(np.log(frequency) / _ONE_END)])
@@ -1000,6 +1026,7 @@ def _views_of_the_sky(
     ):
         response = np.einsum("rafe,rafe->fr", jones[pair[0]], jones[pair[1]].conj())
         response = response.real / (2 * jones[0].shape[1])
+        response = beam_of_gridder * response ** (1 + has_jones_matrices)
         for i_band in np.unique(band[weight_of_pair.any(axis=0)]):
             channels = np.flatnonzero((band == i_band) & weight_of_pair.any(axis=0))
             # The beams end farthest out at the lowest frequency.
@@ -1062,10 +1089,15 @@ def _part_of_the_response(pixels, views):
     in :func:`apply_flat_noise_matrix`.
     """
     left, whole = np.zeros((2, pixels.shape[1]))
+    center = pixels.sum(axis=1)
+    center /= np.linalg.norm(center)
+    size = np.arccos(min(np.einsum("ip,i->p", pixels, center).min(), 1.0))
     for view in views:
-        angle = np.einsum("ip,i->p", pixels, view.center)
-        if angle.max() <= view.reach:
+        # Most of the places of a mosaic are too far from these pixels.
+        distance = np.arccos(min(np.sum(center * view.center), 1.0)) - size
+        if np.cos(max(distance, 0.0)) <= view.reach:
             continue
+        angle = np.einsum("ip,i->p", pixels, view.center)
         part = (angle > view.all_see).astype(np.float64)
         rim = np.flatnonzero((angle <= view.all_see) & (angle >= view.none_sees))
         n_block = 1 + rim.size * view.first.size // _BLOCK_ANTENNAS
@@ -1098,24 +1130,29 @@ def _round_beam_at_nodes(
     """The power beam that the gridder applies, as a function of the numbers of
     integrations and of nodes, [n_item] each, with the result [n_item, n_frequency].
 
-    The beam of an image channel gets narrower with the frequency of the data, by
-    ``frequency_ratio``. ``pointing_ra_dec`` is [n_time, 2] and ``node_ra_dec`` [n_node,
-    2].
+    ``pointing_ra_dec`` is [n_time, 2] and ``node_ra_dec`` [n_node, 2].
     """
-    radius, power_beam = round_beam
 
     def beam(time, node):
         offset = sin_project(pointing_ra_dec[time], node_ra_dec[node])
         distance = np.linalg.norm(offset, axis=-1)
-        return np.stack(
-            [
-                np.interp(distance * ratio, radius, power_beam[channel], right=0.0)
-                for ratio, channel in zip(frequency_ratio, image_channel, strict=True)
-            ],
-            axis=-1,
-        )
+        return _round_beam_at(round_beam, distance, image_channel, frequency_ratio)
 
     return beam
+
+
+def _round_beam_at(round_beam, distance, image_channel, frequency_ratio):
+    """The power beam that the gridder applies at each ``distance`` (rad) from the pointing,
+    [n_distance, n_frequency]. The beam of an image channel gets narrower with the frequency
+    of the data, by ``frequency_ratio``."""
+    radius, power_beam = round_beam
+    return np.stack(
+        [
+            np.interp(distance * ratio, radius, power_beam[channel], right=0.0)
+            for ratio, channel in zip(frequency_ratio, image_channel, strict=True)
+        ],
+        axis=-1,
+    )
 
 
 def _add_mueller_matrices(

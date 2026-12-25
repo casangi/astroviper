@@ -38,8 +38,6 @@ JONES_MATRICES = {
     "gridder": "aw_projection",
     "gridding_kernel_params": {"mueller_selection": [0, 5, 10, 15]},
 }
-# This beam ends with a step, far inside of its main lobe.
-WITH_AN_EDGE = {**AIRY, "max_rad_1GHz": 0.003}
 
 
 def elements_of_gridder(*mueller_selection, gridder="aw_projection"):
@@ -216,8 +214,8 @@ def give_an_unknown_model(ms_xdt):
         ({"clean_mask": np.ones((64, 48))}, ValueError, r"expected \(48, 64\)"),
         ({"instrument_polarization_basis": "linear"}, ValueError, "must be 'circular', that of .* 'ms_0', got 'linear'"),
         (elements_of_gridder(0, 15), ValueError, r"must have the elements \[0, 5, 10, 15\]"),
-        ({"gridder": "a_projection", "beam_models": [{**WITH_AN_EDGE, "func": "none"}] * 2}, ValueError, "does not fall from its centre"),
-        ({**elements_of_gridder(*range(16)), "beam_models": [WITH_AN_EDGE] * 2}, ValueError, "more than 2048 MB .* ends at 0.00"),
+        ({"gridder": "a_projection", "beam_models": [{**AIRY, "func": "none", "max_rad_1GHz": 0.003}] * 2}, ValueError, "does not fall from its centre"),
+        ({**elements_of_gridder(*range(16)), "beam_models": [{**AIRY, "dish_diameter": 0.25}] * 2}, ValueError, "too wide for a table .* behind the horizon"),
     ],
 )  # fmt: skip
 def test_data_that_do_not_fit_the_image_are_refused(check, options, error, message):

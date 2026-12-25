@@ -14,6 +14,7 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     aperture_diameters,
+    beam_without_end,
 )
 from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
     sample_jones_cpp,
@@ -41,7 +42,11 @@ def make_round_beam(
 
     The power beam of a receptor is what it gets from unpolarized radiation. The mean is
     over the antennas, their two receptors and the position angle. The beam ends at its
-    first minimum, or earlier if a beam model is not valid out to the minimum.
+    first minimum. A beam model that ends earlier goes on to there
+    (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.beam_without_end`):
+    an end where the beam has power would be too sharp for the splines of the
+    normalization, which has the end of a model at the pixels
+    (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.cut_primary_beam`).
 
     There it falls to zero without a step and without a slope: the value at the end is
     subtracted, and the beam is multiplied by ``1 - (r / r_end)**4``. The noise of an
@@ -78,7 +83,7 @@ def make_round_beam(
     """
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
     used, n_antenna = np.unique(beam_model_map, return_counts=True)
-    models = [packed_beam_models[i_model] for i_model in used]
+    models = [beam_without_end(packed_beam_models[i_model]) for i_model in used]
     if elevation is None:
         if any(np.size(model.get("elevation", 0.0)) > 1 for model in models):
             raise ValueError(

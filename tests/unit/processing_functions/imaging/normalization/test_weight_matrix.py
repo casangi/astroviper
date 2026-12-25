@@ -41,6 +41,7 @@ from astroviper.processing_functions.visibility_prediction import (
     point_source_visibilities,
 )
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    antenna_response_without_ends,
     make_antenna_response,
 )
 from tests.unit.kernels.vis_cases import needs_fast_kernel
@@ -795,24 +796,33 @@ def _mosaic(
     polarization=STOKES,
     gridder="pointing_images",
     mueller_selection=None,
+    finer=1,
     **observation,
 ):
     """3 x 3 phase centres, half a resolution of the antennas apart, each at three hour
     angles, with pointing errors of 1/50 of the resolution. The image has the channels of
     ``FREQUENCY`` and 24 x 26 pixels around ``middle``, ``(l, m)`` in the axes of the
-    tangent point. The gridder applies a round beam, or the Mueller elements
-    ``mueller_selection``.
+    tangent point, or smaller ones, ``finer`` times as many along each axis. The gridder
+    applies a round beam, or the Mueller elements ``mueller_selection``.
 
-    Returns the mosaic, the image, the normalization, and a function that makes the flat
-    noise image, ``[frequency, polarization, l, m]``, of visibilities on the pixels of
-    another image."""
+    Returns the mosaic, the image, the normalization, and two functions of another image:
+    the flat noise image, ``[frequency, polarization, l, m]``, of visibilities, and its
+    primary beam."""
     monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
     tangent_point = np.array([1.0, np.radians(declination)])
     offset = 0.01 * np.array([[i, j] for i in (1, 0, -1) for j in (-1, 0, 1)])
     mosaic = make_mosaic(
         basis, tangent_point, middle + offset, pointing_error=4e-4, **observation
     )
-    field = make_image(tangent_point, 24, 26, 3e-3, FREQUENCY, polarization, middle)
+    field = make_image(
+        tangent_point,
+        24 * finer,
+        26 * finer,
+        3e-3 / finer,
+        FREQUENCY,
+        polarization,
+        middle,
+    )
     models = [
         as_dataset(model, CORRELATIONS[basis]) for model in mosaic.truth["models"]
     ]
@@ -836,8 +846,9 @@ def _mosaic(
         make_weight_sums(ps_xdt, field, responses, "tangent_plane", 2, **beam)
     )
     if "a_term" in GRIDDERS[gridder].gcf_terms:
-        beam = beam.get("round_beam"), mueller_selection
-        gcf_xds = make_aw_term(ps_xdt, field, responses, "tangent_plane", *beam)
+        of_gridder = {"a": antenna_response_without_ends(mosaic.response)}
+        recipe = beam.get("round_beam"), mueller_selection
+        gcf_xds = make_aw_term(ps_xdt, field, of_gridder, "tangent_plane", *recipe)
 
     def flat_noise_image(visibility, image):
         mosaic.ms_xdt.VISIBILITY[:] = visibility
@@ -847,7 +858,12 @@ def _mosaic(
         apply_flat_noise_matrix(image, normalization)
         return image.SKY_RESIDUAL.values[0]
 
-    return mosaic, field, normalization, flat_noise_image
+    def primary_beam(image):
+        values = effective_primary_beam(normalization, image)
+        cut_primary_beam(values, ps_xdt, image, responses, "tangent_plane", **beam)
+        return values
+
+    return mosaic, field, normalization, flat_noise_image, primary_beam
 
 
 # The Mueller elements that take each correlation to itself.
@@ -886,7 +902,7 @@ def test_a_source_in_a_mosaic_gets_its_flux_times_the_primary_beam(
     tangent point the projection makes the beams narrower, by 2.5 %."""
     # The Jones matrices of a gridder have no elevation.
     fixed = [aperture_model(1), aperture_model(2)]
-    mosaic, field, normalization, flat_noise_image = _mosaic(
+    mosaic, field, _, flat_noise_image, primary_beam_at = _mosaic(
         basis,
         declination,
         np.array(middle),
@@ -909,7 +925,7 @@ def test_a_source_in_a_mosaic_gets_its_flux_times_the_primary_beam(
         flux = _axis_to_north(tangent_point, direction) @ stokes
         visibility = exact_visibilities(mosaic, [direction], [flux])
         found = flat_noise_image(visibility, window)[..., 1, 1]
-        primary_beam = effective_primary_beam(normalization, window)[:, 1, 1]
+        primary_beam = primary_beam_at(window)[:, 1, 1]
         expected = np.outer(primary_beam, stokes[: found.shape[1]])
         # The mean pointing of the antennas has the weights of all channels together. For
         # three baselines with random weights this is most of the error. The table of the
@@ -920,6 +936,43 @@ def test_a_source_in_a_mosaic_gets_its_flux_times_the_primary_beam(
     in_mosaic = np.array(in_mosaic)
     assert in_mosaic[0, 1] > 0.8 and 0.1 < in_mosaic[:, 1].min() < 0.35
     assert in_mosaic[:, 0].any() == (FREQUENCY[0] in frequency)
+
+
+@pytest.mark.parametrize(
+    "gridder, selection", [("pointing_images", None), ("aw_projection", range(16))]
+)
+def test_a_mosaic_with_beams_that_end_where_they_have_power(
+    gridder, selection, monkeypatch
+):
+    """An antenna sees a source up to 0.0125 rad from its pointing, where it has half of its
+    power, and the pointings are 0.01 rad apart: one to six of the nine see a source. The
+    beam of the gridder goes on, and gives the other pointings a weight, too."""
+    mosaic, field, _, flat_noise_image, primary_beam_at = _mosaic(
+        "circular",
+        -20,
+        np.zeros(2),
+        monkeypatch,
+        STOKES,
+        gridder,
+        selection,
+        finer=3,
+        models=[{**aperture_model(i), "max_radius_1ghz": 0.01375} for i in (1, 2)],
+    )
+    tangent_point = field.coordinate_system_info["reference_direction"]["data"]
+    stokes = np.array([1.0, 0.1, -0.2, 0.05])
+    beam = []
+    for i in range(9):
+        place = 0.003 * i * np.array([1.0, 0.7])
+        window = make_image(tangent_point, 3, 2, 8e-4, FREQUENCY, center=place)
+        direction = direction_at(tangent_point, place)
+        flux = _axis_to_north(tangent_point, direction) @ stokes
+        visibility = exact_visibilities(mosaic, [direction], [flux])
+        found = flat_noise_image(visibility, window)[1, :, 1, 1]
+        beam.append(primary_beam_at(window)[1, 1, 1])
+        np.testing.assert_allclose(found, beam[-1] * stokes, rtol=0, atol=0.03)
+        assert found.any() == (beam[-1] > 0.0)
+    assert max(beam) > 0.8 and 0.1 < min(b for b in beam if b > 0.0) < 0.3
+    assert beam[-1] == 0.0
 
 
 def test_the_antennas_of_other_data_change_nothing(monkeypatch):
@@ -956,7 +1009,7 @@ def test_the_antennas_of_other_data_change_nothing(monkeypatch):
 def test_the_noise_of_a_mosaic_is_flat(gridder, selection, size, cell, monkeypatch):
     """The mean of ten images of noise alone, over all pixels that a beam reaches. It has
     a scatter of 1 %."""
-    mosaic, field, normalization, flat_noise_image = _mosaic(
+    mosaic, field, normalization, flat_noise_image, primary_beam_at = _mosaic(
         "circular",
         75,
         np.zeros(2),
@@ -970,7 +1023,7 @@ def test_the_noise_of_a_mosaic_is_flat(gridder, selection, size, cell, monkeypat
     )
     tangent_point = field.coordinate_system_info["reference_direction"]["data"]
     image = make_image(tangent_point, *size, cell, FREQUENCY)
-    inside = effective_primary_beam(normalization, image)[1] > 0.1
+    inside = primary_beam_at(image)[1] > 0.1
     sigma = mosaic.ms_xdt.WEIGHT.values**-0.5
     rng = np.random.default_rng(4)
     variance = 0.0
@@ -983,11 +1036,11 @@ def test_the_noise_of_a_mosaic_is_flat(gridder, selection, size, cell, monkeypat
     )
 
 
-@pytest.mark.parametrize("max_rad_1GHz, power_at_end", [(0.0132, 0.008), (0.009, 0.2)])
-def test_a_beam_that_ends_before_its_first_minimum(max_rad_1GHz, power_at_end):
+@pytest.mark.parametrize("max_rad_1GHz", [0.0132, 0.009])
+def test_a_beam_that_ends_before_its_first_minimum(max_rad_1GHz):
     """For one pointing the effective primary beam is the power of the antennas, whatever
-    the beam of the gridder. Beside the end of the beam its error is as large as the power
-    there. The splines of the noise are below 0 in places, the noise is not."""
+    the beam of the gridder. The beams end at 0.008 or 0.2 of their power. The splines of
+    the noise are below 0 in places, the noise is not."""
     dish = {"dish_diameter": 25.0, "blockage_diameter": 2.0}
     packed = pack_beam_models(
         [{"func": "airy", "max_rad_1GHz": max_rad_1GHz, **dish}], [1.1e9]
@@ -997,17 +1050,19 @@ def test_a_beam_that_ends_before_its_first_minimum(max_rad_1GHz, power_at_end):
     field = _image(CENTER, 120, 3, 2.4e-4)
     round_beam = make_round_beam(packed, [0], field.frequency.values)
     _, normalization = _normalization(observation, field, round_beam=round_beam)
-    primary_beam = effective_primary_beam(normalization, field)[0]
+    primary_beam = effective_primary_beam(normalization, field)
+    ps_xdt, responses = {"a": observation.ms_xdt}, {"a": observation.response}
+    cut_primary_beam(
+        primary_beam, ps_xdt, field, responses, "base", round_beam=round_beam
+    )
 
     model = {**dish, "max_radius_1ghz": max_rad_1GHz}
-    distance, power = np.zeros((2, 120, 3))
+    power = np.zeros((120, 3))
     for i, j in np.ndindex(120, 3):
         l, m = field.l.values[i], field.m.values[j]  # noqa: E741
-        distance[i, j] = np.hypot(l, m)
         power[i, j] = abs(exact.jones_matrix(model, l, m, 1.1e9, 0.0)[0, 0]) ** 2
-    inner = distance < 0.8 * round_beam[0][-1]
-    np.testing.assert_allclose(primary_beam[inner], power[inner], atol=3e-3)
-    np.testing.assert_allclose(primary_beam, power, atol=1.1 * power_at_end + 5e-3)
+    np.testing.assert_allclose(primary_beam[0], power, atol=3e-3)
+    np.testing.assert_array_equal(primary_beam[0] == 0.0, power == 0.0)
 
     weight_imaging = observation.weight_imaging
     variance = (weight_imaging**2 / observation.weight).sum((0, 1, 2))

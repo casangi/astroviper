@@ -23,7 +23,9 @@ beam models ``i`` and ``j`` holds::
   larger radius (:func:`radius_for_predictions`).
 
 A beam that ends with an edge has a transform without an end: the visibilities of a source
-at the edge. The table then gets too large, and is refused.
+at the edge. A gridder gets beams that go on there
+(:func:`~astroviper.processing_functions.visibility_prediction.antenna_response.antenna_response_without_ends`),
+as the weight matrix has them. For predictions the table gets too large, and is refused.
 
 A gridder that needs no more than a weight for each pointing takes the round beam of the
 array (:mod:`~astroviper.processing_functions.antenna_beams.round_beam`) in place of the
@@ -140,7 +142,8 @@ def make_aw_term(
     antenna_responses : dict
         ``{name: antenna response}`` from
         :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`,
-        all with the same beam models.
+        all with the same beam models. For images from
+        :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.antenna_response_without_ends`.
     ms_data_group_in_name : str
         Data group of the Measurement Sets that is gridded.
     round_beam : tuple of numpy.ndarray, optional

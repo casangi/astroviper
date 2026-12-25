@@ -189,13 +189,17 @@ FFTs and the factor of the layer.
   of the tangent point.
 - North has another direction at each pointing. So this gridder turns Q and U
   into the axes of the tangent plane before it adds the pointings.
-  `apply_flat_noise_matrix` turns them to north at the pixel.
 - `make_weight_sums` needs the beam that the gridder applies: `round_beam`, or
   `gridding_mueller_selection` for the Jones matrices. The beam only sets the
   weight of each pointing: the normalization takes it out again. So one round
   beam for all antennas (`make_round_beam`) makes the image less sensitive, but
   not wrong. The beam must end without a slope: `make_normalization`
   interpolates its square with splines, which swing below zero behind a kink.
+- The beams of a gridder go on beyond the ends of the beam models, as those of
+  the weight matrix (`antenna_response_without_ends`). `cut_primary_beam` puts the
+  ends into `PRIMARY_BEAM` at the pixels. It gets the same beam of the gridder as
+  `make_weight_sums`, which weights the baselines. A gridder's beam that ends where
+  the antennas have power lets the splines swing, and the cycles diverge.
 - Give the weight matrix exactly the beam of the table (`beam_models_of_table`),
   not the best beam. The table has one frequency for each channel of the image,
   and the data beside it get this beam, scaled with the wavelength. With the
@@ -207,12 +211,12 @@ FFTs and the factor of the layer.
   matrices of each pair of beam models that a baseline has, together with the rest
   of the w term in a w layer. One table serves all pointings, parallactic angles
   and uv grids.
-- A beam that ends with an edge, as a beam polynomial or an Airy disk with
-  `max_rad_1GHz`, has a wide transform. `make_aw_term` tests the steps and the
-  support of a table before it makes it, and refuses a table that would need more
-  than 2 GiB (`MAX_TABLE_SIZE`) for its tolerance. The setup then stops with an
-  error, and the prediction takes the exact sum. Never cut a table to make it fit:
-  an image shows nothing of the error.
+- The predictions need the ends of the beams. A beam that ends with an edge, as an
+  Airy disk with `max_rad_1GHz`, or with a kink, as a beam polynomial, has a wide
+  transform. `make_aw_term` tests the steps and the support of a table before it
+  makes it, and refuses a table that would need more than 2 GiB (`MAX_TABLE_SIZE`)
+  for its tolerance. The prediction then takes the exact sum. Never cut a table to
+  make it fit: an image shows nothing of the error.
 - `aw_projection_bytes` and `degridder_bytes` give the memory of the uv planes and
   the tables, for an estimate of the memory of a task
   (`_bytes_of_beam_tables` in the application of the cube).

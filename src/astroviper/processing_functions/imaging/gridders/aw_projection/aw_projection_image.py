@@ -27,6 +27,9 @@ from typing import NamedTuple
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    beam_without_end,
+)
 from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
@@ -315,6 +318,9 @@ def aw_projection_bytes(
         If there can be no table with these beam models.
     """
     frequency = float(np.min(img_xds.frequency.values))
+    if beam_radius is None:
+        # The beams of a gridder go on beyond the ends of the models.
+        packed_beam_models = [beam_without_end(model) for model in packed_beam_models]
     if beam_radius is None and n_element:
         # Without pointings there are no sidelobes to add.
         beam_radius = radius_with_sidelobes(

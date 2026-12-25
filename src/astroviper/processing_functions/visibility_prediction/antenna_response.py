@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from astroviper.processing_functions.antenna_beams.jones_beams import (
+    beam_without_end,
     check_beam_model_map,
     check_receptors,
     mueller_elements,
@@ -217,6 +218,30 @@ def mean_antenna_response(
         "beam_models": [antenna_response["beam_models"][i] for i in models],
         **dict(zip(ANTENNA_ANGLES, np.moveaxis(mean_angles, -1, 0), strict=True)),
     }
+
+
+def antenna_response_without_ends(antenna_response: dict) -> dict:
+    """An antenna response with beams that go on beyond their ends, for an image.
+
+    The beam that a gridder gives the data, and the sums of the weight matrix, are smooth
+    functions of the direction. The step at the end of a beam model is put into the primary
+    beam at the pixels
+    (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.cut_primary_beam`).
+
+    Parameters
+    ----------
+    antenna_response : dict
+        From :func:`make_antenna_response`.
+
+    Returns
+    -------
+    dict
+        The response with the beam models of
+        :func:`~astroviper.processing_functions.antenna_beams.jones_beams.beam_without_end`.
+        The other parts are those of ``antenna_response``.
+    """
+    beam_models = [beam_without_end(model) for model in antenna_response["beam_models"]]
+    return {**antenna_response, "beam_models": beam_models}
 
 
 def select_antenna_response(

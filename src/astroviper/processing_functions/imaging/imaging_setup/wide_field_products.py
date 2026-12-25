@@ -30,6 +30,7 @@ from astroviper.processing_functions.imaging.primary_beam.make_primary_beam impo
 )
 from astroviper.processing_functions.imaging.weight_statistics import valid_sample_mask
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    antenna_response_without_ends,
     make_antenna_response,
 )
 from astroviper.utils.data_group_tools import create_data_groups_in_and_out
@@ -65,7 +66,7 @@ def make_wide_field_products(
     img_xds : xarray.Dataset
         Image with one time. Changed in place: the data group gets ``PRIMARY_BEAM``, the
         :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.effective_primary_beam`,
-        for a gridder without a beam cut where the beams of the antennas have ended
+        cut where the beams of the antennas have ended
         (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.cut_primary_beam`).
         It is the same in all polarization planes.
     beam_models : list of dict or xarray.Dataset
@@ -104,9 +105,9 @@ def make_wide_field_products(
         :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
         for the channels of the image and the coordinate ``radius`` in rad. It is the
         mean over the antennas with a baseline, at their mean elevation in the data of this
-        call: tasks that share the times of an image do not have the same beam. It ends
-        where the first of their beams ends, or earlier: the weight matrix has these beams
-        without their ends. If the gridder has ``"a_term"`` in its ``gcf_terms``,
+        call: tasks that share the times of an image do not have the same beam. A gridder
+        gives the data beams without the ends of the beam models, as the weight matrix
+        has them. If it has ``"a_term"`` in its ``gcf_terms``,
         ``gcf_xds`` has the variables and attributes of
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`,
         too: the table of this round beam, or of the Jones matrices that
@@ -179,7 +180,10 @@ def make_wide_field_products(
             aw_term_xds = make_aw_term(
                 copies,
                 img_xds,
-                antenna_responses,
+                {
+                    ms_name: antenna_response_without_ends(response)
+                    for ms_name, response in antenna_responses.items()
+                },
                 ms_data_group_in_name,
                 round_beam=beam_of_gridder.get("round_beam"),
                 mueller_selection=mueller_selection,
@@ -207,16 +211,15 @@ def make_wide_field_products(
         gridder_class.n_power,
     )
     primary_beam = effective_primary_beam(normalization_xds, img_xds)
-    if not gridder_class.applies_beam:
-        # The beam of a gridder is 0 where a beam of the antennas has ended.
-        cut_primary_beam(
-            primary_beam,
-            ps_xdt,
-            img_xds,
-            antenna_responses,
-            ms_data_group_in_name,
-            processing_function_threads,
-        )
+    cut_primary_beam(
+        primary_beam,
+        ps_xdt,
+        img_xds,
+        antenna_responses,
+        ms_data_group_in_name,
+        processing_function_threads,
+        **beam_of_gridder,
+    )
     for ms_name, geometry_xds in tangent_plane.items():
         ps_xdt[ms_name]["tangent_plane_geometry_xds"] = geometry_xds
     add_primary_beam(

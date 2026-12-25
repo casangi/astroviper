@@ -487,6 +487,8 @@ def _beams_that_end(ends, basis="circular"):
     "basis, ends, primary_beam, n_time, options",
     [
         ("linear", (8.0, 8.0), 0.55, 12, {}),
+        # The beam of the gridder goes on beyond the end.
+        ("circular", (8.0, 8.0), 0.6, 12, {"gridder": "aw_projection"}),
         (
             "circular",
             (7.1, 7.1),
@@ -509,7 +511,7 @@ def _beams_that_end(ends, basis="circular"):
             },
         ),
     ],
-    ids=["one end", "clean mask beyond the end", "two ends"],
+    ids=["one end", "gridder with a beam", "clean mask beyond the end", "two ends"],
 )
 def test_beams_that_end_where_they_have_power(
     basis, ends, primary_beam, n_time, options
@@ -521,7 +523,7 @@ def test_beams_that_end_where_they_have_power(
     center = CENTERS[basis]
     beam_models, beams = _beams_that_end(ends, basis)
     observation = field.observe(basis, center=center, n_time=n_time, models=beam_models)
-    img_xds, _, _ = field.image([observation], basis, center, **beams, **options)
+    img_xds, _, _ = field.image([observation], basis, center, **{**beams, **options})
     error = _largest(field.errors(img_xds))
     assert max(error.values()) < 1e-6, error
     beam = img_xds.PRIMARY_BEAM.values
@@ -575,6 +577,35 @@ def test_the_pointing_of_an_antenna_without_data_changes_nothing(
     ]
     assert np.isfinite(images[0].SKY_RESIDUAL).all() and images[0].SKY_MODEL.any()
     xr.testing.assert_equal(*images)
+
+
+def test_extended_emission_beyond_the_end_of_the_beams():
+    """Asp finds a Gaussian source at the end of the beams, whose last pixels no antenna
+    sees, and a source at a pixel. Its Gaussian components reach far beyond the end, where
+    the model loses their flux."""
+    i_l, i_m = np.argwhere(np.ones((9, 9))).T - 4
+    shape = np.exp(-(i_l**2 + i_m**2) / (2.0 * 1.5**2))
+    polarization = np.array([1.0, 0.1, -0.06, 0.02])
+    sources = [
+        ((41 + i, 47 + j), tuple(flux * polarization))
+        for i, j, flux in zip(i_l, i_m, shape / shape.sum(), strict=True)
+        if flux > 2e-3
+    ]
+    sources.append(((21, 30), tuple(polarization)))
+    beam_models, beams = _beams_that_end((8.0, 8.0))
+    observation = field.observe(models=beam_models, sources=sources, n_time=6)
+    img_xds, _, _ = field.image(
+        [observation],
+        **{**beams, "gridder": "aw_projection"},
+        deconvolver="asp",
+        cycle_controls={"threshold": 1e-4, "max_iter": 600},
+    )
+    beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    assert not img_xds.SKY_MODEL.values[..., beam == 0.0].any()
+    seen = [source for source in sources if beam[source[0]] > 0.0]
+    assert 40 < len(seen) < len(sources)
+    error = _largest(field.errors(img_xds, seen))
+    assert error["residual"] < 1e-3 and error["restored"] < 0.02, error
 
 
 def _faint_pixels():

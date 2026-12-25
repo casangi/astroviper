@@ -79,19 +79,24 @@ def test_the_mean_of_the_antennas():
     make_round_beam(packed, [0, 0, 0], frequency)
 
 
-def test_a_beam_ends_where_its_model_ends():
-    """Here at a third of its peak, before its first minimum: without a step and without
-    a slope, too."""
-    model = {**aperture_model(1), "max_radius_1ghz": 0.012}
-    packed = pack_beam_models([as_dataset(model, CORRELATIONS)], [1.2e9])
-    radius, power_beam = make_round_beam(packed, [0], [1.2e9])
-    np.testing.assert_allclose(radius[-1], 0.01, rtol=1e-2)
-    assert power_beam[0, -1] == 0.0 < power_beam[0, -2] < 1e-3
+def test_a_beam_goes_on_beyond_the_end_of_its_model():
+    """To its first minimum, at 0.0255 rad."""
+    beams = []
+    for end in (0.012, np.inf):
+        model = {**aperture_model(1), "max_radius_1ghz": end}
+        packed = pack_beam_models([as_dataset(model, CORRELATIONS)], [1.2e9])
+        beams.append(make_round_beam(packed, [0], [1.2e9]))
+    (radius, power_beam), (longer_radius, longer_beam) = beams
+    np.testing.assert_allclose(radius[-1], longer_radius[-1], rtol=0.02)
+    n = len(radius) - 1
+    np.testing.assert_allclose(power_beam[0, :n], longer_beam[0, :n], atol=1e-3)
 
-    model["max_radius_1ghz"] = 1e-6
-    packed = pack_beam_models([as_dataset(model, CORRELATIONS)], [1.2e9])
     with pytest.raises(ValueError, match="does not fall from its centre at"):
-        make_round_beam(packed, [0], [1.2e9])
+        make_round_beam(
+            pack_beam_models([airy_disk_model("vla_nvss", func="none")], [1.2e9]),
+            [0],
+            [1.2e9],
+        )
 
 
 def test_the_overlap_of_two_gaussian_beams():
