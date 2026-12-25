@@ -427,6 +427,48 @@ class TestComplexCrossHandFluxes:
         )
         assert legacy[0]["flux"].dtype == np.complex128
 
+    @pytest.mark.parametrize("shape", [(4,), (3, 4), (2, 3, 4)])
+    def test_the_stokes_parameters_of_a_source(self, shape):
+        """They take the place of the flux, with the same axes."""
+        stokes = np.arange(1.0, 7.0).reshape(2, 3, 1) * self.STOKES
+        stokes = stokes[tuple([0] * (3 - len(shape)))]
+        i, q, u, v = np.moveaxis(stokes, -1, 0)
+        assert stokes.shape == shape
+        for basis, flux in (
+            ("linear", [i + q, u + 1j * v, u - 1j * v, i - q]),
+            ("circular", [i + v, q + 1j * u, q - 1j * u, i - v]),
+        ):
+            of_stokes, of_flux = (
+                normalize_sky_component(
+                    {"kind": "point", "ra_dec": PC[0], **given}, 2, 3, "icrs", basis
+                )
+                for given in ({"stokes": stokes}, {"flux": np.stack(flux, axis=-1)})
+            )
+            assert of_stokes.keys() == of_flux.keys()
+            np.testing.assert_array_equal(of_stokes["flux"], of_flux["flux"])
+
+    @pytest.mark.parametrize(
+        "given, basis, message",
+        [
+            ({}, "linear", "point component needs either 'flux'"),
+            ({"flux": 1.0, "stokes": STOKES}, "linear", "either 'flux'"),
+            (
+                {"stokes": STOKES},
+                None,
+                "point stokes.*'linear' or 'circular'; got None",
+            ),
+            ({"stokes": 1.0}, "linear", r"four real values \[I, Q, U, V\]"),
+            ({"stokes": STOKES[:2]}, "linear", r"shape \(2,\)"),
+            ({"stokes": STOKES + 0j}, "circular", "got complex128"),
+            ({"stokes": [np.nan, 0, 0, 0]}, "circular", "finite"),
+        ],
+    )
+    def test_wrong_stokes_parameters(self, given, basis, message):
+        with pytest.raises(ValueError, match=message):
+            normalize_sky_component(
+                {"kind": "point", "ra_dec": PC[0], **given}, polarization_basis=basis
+            )
+
     @pytest.mark.parametrize("implementation", ["numpy", "cpp"])
     def test_visibilities_carry_the_cross_hands(self, implementation):
         """A source at the phase centre without a beam: every visibility equals the correlation flux."""
@@ -437,7 +479,7 @@ class TestComplexCrossHandFluxes:
             **kwargs,
             point_source_flux=None,
             point_source_ra_dec=None,
-            sky_components=[{"kind": "point", "flux": flux, "ra_dec": PC[0]}],
+            sky_components=[{"kind": "point", "stokes": self.STOKES, "ra_dec": PC[0]}],
             implementation=implementation,
         )
         visibility = xds.VISIBILITY.values  # [time, baseline, frequency, polarization]
@@ -458,9 +500,14 @@ class TestComplexCrossHandFluxes:
         m_axis = (np.arange(16) - 8) * 2e-5
         position = inverse_sin_project(PC[0], np.array([l_axis[5], m_axis[11]]))
         component = {"kind": "point", "flux": self.linear_flux(), "ra_dec": position}
-        planes = stokes_sky_model_images(
-            [component], l_axis, m_axis, PC[0], "linear", ["I", "Q", "U", "V"]
+        of_stokes = {"kind": "point", "stokes": self.STOKES, "ra_dec": position}
+        planes, same = (
+            stokes_sky_model_images(
+                [given], l_axis, m_axis, PC[0], "linear", ["I", "Q", "U", "V"]
+            )
+            for given in (component, of_stokes)
         )
+        np.testing.assert_array_equal(same, planes)
         assert planes.dtype == np.float64
         np.testing.assert_allclose(planes[:, 5, 11], self.STOKES, atol=1e-15)
         assert np.count_nonzero(planes) == 4
@@ -495,7 +542,7 @@ class TestComplexCrossHandFluxes:
         components = [
             {"kind": "gaussian", "flux": spectrum[:, None] * [1.0, 0, 0, 0.5], "ra_dec": PC[0],
              "major": 1e-4, "minor": 1e-4},
-            {"kind": "point", "flux": self.linear_flux(), "ra_dec": PC[0]},
+            {"kind": "point", "stokes": self.STOKES, "ra_dec": PC[0]},
         ]  # fmt: skip
         grid = -(np.arange(64) - 32) * 1e-5, (np.arange(70) - 35) * 1e-5, PC[0]
         cube = stokes_sky_model_cube(components, *grid, "linear", "IQUV", 100)
@@ -540,7 +587,7 @@ class TestComplexCrossHandFluxes:
         the sum of the Stokes images they make without the pixelisation."""
         i, q, u, v = self.STOKES
         position = inverse_sin_project(PC[0], np.array([1e-4, -5e-5]))
-        linear = {"kind": "point", "flux": self.linear_flux(), "ra_dec": position}
+        linear = {"kind": "point", "stokes": self.STOKES, "ra_dec": position}
         # a frequency dependent unpolarised Gaussian: I = 1, 2, 3 Jy over 3 channels
         gaussian = {
             "kind": "gaussian",

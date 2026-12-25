@@ -1113,7 +1113,7 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path):
             {"kind": "point", "flux": 1.0, "ra_dec": SRC[0, 0]},
             {
                 "kind": "gaussian",
-                "flux": [1.0, 0.0, 0.0, 0.6],
+                "stokes": [0.8, 0.0, 0.0, 0.2],
                 "ra_dec": PC[0],
                 "major": 60 * arcsec,
                 "minor": 40 * arcsec,

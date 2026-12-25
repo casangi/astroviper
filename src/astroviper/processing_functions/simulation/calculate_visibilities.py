@@ -40,6 +40,7 @@ from astroviper.processing_functions.visibility_prediction.component_flux import
 from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
     add_point_source_visibilities,
 )
+from astroviper.utils.polarization_labels import normalize_polarization
 from astroviper.utils.value_checks import require_shape
 
 
@@ -215,6 +216,7 @@ def calculate_visibilities(
     from astroviper.processing_functions.simulation.sky_components import (
         component_uv_response,
         normalize_sky_components,
+        polarization_basis_of,
         sky_components_from_arrays,
     )
 
@@ -272,7 +274,12 @@ def calculate_visibilities(
             components += sky_components_from_arrays(kind, flux, ra_dec, shape, extra)
     components = normalize_sky_components(
         components, n_time, n_frequency
-    ) + normalize_sky_components(sky_components, n_time, n_frequency)
+    ) + normalize_sky_components(
+        sky_components,
+        n_time,
+        n_frequency,
+        polarization_basis=polarization_basis_of(normalize_polarization(polarization)),
+    )
 
     point_groups = []
     if point_source_flux is not None:

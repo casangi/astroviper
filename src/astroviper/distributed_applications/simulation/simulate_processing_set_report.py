@@ -901,7 +901,8 @@ def _add_sky_components(
     if not sky_components:
         document.note("No sky components were simulated (or given to the report).")
         return
-    components = normalize_sky_components(sky_components)
+    basis = polarization_basis_of(observation["polarization"])
+    components = normalize_sky_components(sky_components, polarization_basis=basis)
     at_time = ""
     if any(len(c["flux"]) > 1 or len(c["ra_dec"]) > 1 for c in components):
         time = Time(observation["time"][time_index], format="unix", scale="utc")
@@ -909,7 +910,6 @@ def _add_sky_components(
     components = slice_sky_components(
         components, slice(time_index, time_index + 1), slice(None)
     )
-    basis = polarization_basis_of(observation["polarization"])
     frequency = observation["frequency"]
     centre = len(frequency) // 2
     if sky_image_store is not None:

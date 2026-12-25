@@ -1293,10 +1293,11 @@ def image_cube_single_field(
         (:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame
         of the image. ``flux`` is the true flux density in Jy, not that behind the
         primary beam: a scalar for a source without polarization, or the four
-        correlations, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
-        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones, not Stokes parameters. Its
-        axis of the frequency is that of the image channels, or has length 1; an axis of
-        the time must have length 1. ``None`` (default): nothing is subtracted.
+        correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
+        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
+        with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
+        of the image channels, or has length 1; an axis of the time must have length 1.
+        ``None`` (default): nothing is subtracted.
 
     Returns
     -------
@@ -1918,7 +1919,7 @@ def run_cube_imaging(
             }
         if sky_components is not None:
             _give_sky_components_to_tasks(
-                node_task_data_mapping, sky_components, img_xds
+                node_task_data_mapping, sky_components, img_xds, correlation_coords
             )
         timing_distributed_application["T_input_preflight"] += time.time() - start
 
@@ -2456,7 +2457,9 @@ def _kept_image_variables(
     return image_data_variables_keep
 
 
-def _give_sky_components_to_tasks(node_task_data_mapping, sky_components, img_xds):
+def _give_sky_components_to_tasks(
+    node_task_data_mapping, sky_components, img_xds, correlations
+):
     """Check the known sources and give each task those of its image channels.
 
     Parameters
@@ -2468,9 +2471,12 @@ def _give_sky_components_to_tasks(node_task_data_mapping, sky_components, img_xd
         The known sources of the run.
     img_xds : xarray.Dataset
         The image of the run.
+    correlations : list of str
+        Correlations of the data, for the Stokes parameters of a source.
     """
     from astroviper.processing_functions.simulation.sky_components import (
         normalize_sky_components,
+        polarization_basis_of,
         slice_sky_components,
     )
     from astroviper.processing_functions.visibility_prediction.image_point_sources import (
@@ -2479,7 +2485,11 @@ def _give_sky_components_to_tasks(node_task_data_mapping, sky_components, img_xd
 
     _, frame = image_reference_direction(img_xds)
     components = normalize_sky_components(
-        sky_components, 1, img_xds.sizes["frequency"], frame
+        sky_components,
+        1,
+        img_xds.sizes["frequency"],
+        frame,
+        polarization_basis_of(correlations),
     )
     for task in node_task_data_mapping.values():
         task["sky_components"] = slice_sky_components(

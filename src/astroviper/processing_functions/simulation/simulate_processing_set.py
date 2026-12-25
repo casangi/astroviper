@@ -253,6 +253,7 @@ def simulate_processing_set(
         m_ring, crescent, annulus, exponential_disk, tapered_power_law,
         shapelet): ``{"kind", "flux", "ra_dec", <shape parameters>}`` as
         described in :mod:`~astroviper.processing_functions.simulation.sky_components`.
+        ``stokes``, the ``[I, Q, U, V]`` of a source, can take the place of ``flux``.
     phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
         Phase centre of the array per time (time-varying for mosaics) or fixed.
     beam_models : list

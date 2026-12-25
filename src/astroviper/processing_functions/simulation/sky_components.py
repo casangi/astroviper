@@ -20,6 +20,10 @@ with the keys
     ``LR = Q - iU``, ``LL = I - V``: the cross hands are complex conjugates
     of each other
     (:func:`~astroviper.processing_functions.visibility_prediction.component_flux.as_correlation_flux`).
+``stokes``
+    In place of ``flux``: the Stokes parameters ``[I, Q, U, V]`` in Jy, with
+    the same axes of the frequency and the time before them. The correlations
+    of the data follow from them as above.
 ``ra_dec``
     Right ascension and declination in radians, ``[2]`` or ``[n_time | 1, 2]``
     (a moving source), or an :class:`astropy.coordinates.SkyCoord`.
@@ -221,20 +225,49 @@ def _as_angle(value, name, kind):
     return float(array) if array.ndim == 0 else array
 
 
+def _flux_from_stokes(stokes, kind, polarization_basis):
+    """The correlations of the data, [..., 4], for the Stokes parameters [..., 4]."""
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        CIRCULAR_STOKES_TO_CORR,
+        LINEAR_STOKES_TO_CORR,
+    )
+
+    of_basis = {"linear": LINEAR_STOKES_TO_CORR, "circular": CIRCULAR_STOKES_TO_CORR}
+    if polarization_basis not in of_basis:
+        raise ValueError(
+            f"{kind} stokes becomes the correlations of the data: polarization_basis must "
+            f"be 'linear' or 'circular'; got {polarization_basis!r}."
+        )
+    stokes = np.asarray(stokes)
+    if stokes.ndim == 0 or stokes.shape[-1] != 4 or np.iscomplexobj(stokes):
+        raise ValueError(
+            f"{kind} stokes must have the four real values [I, Q, U, V] on its last axis; "
+            f"got {stokes.dtype} of shape {stokes.shape}."
+        )
+    return stokes @ of_basis[polarization_basis].T
+
+
 def normalize_sky_component(
-    component, n_time=None, n_frequency=None, direction_frame="icrs"
+    component,
+    n_time=None,
+    n_frequency=None,
+    direction_frame="icrs",
+    polarization_basis=None,
 ):
     """Validate one component dictionary and return it in canonical form.
 
     Parameters
     ----------
     component : dict
-        ``{"kind", "flux", "ra_dec", <shape parameters>, ["name"]}`` (module
-        docstring).
+        ``{"kind", "flux" or "stokes", "ra_dec", <shape parameters>, ["name"]}``
+        (module docstring).
     n_time, n_frequency : int, optional
         Simulated axis lengths the flux / position arrays must be compatible with.
     direction_frame : str
         Frame of ``ra_dec`` (``SkyCoord`` inputs are transformed to it).
+    polarization_basis : {"linear", "circular"} or None
+        Correlations of the data (:func:`polarization_basis_of`), which a component
+        with ``stokes`` needs.
 
     Returns
     -------
@@ -249,9 +282,10 @@ def normalize_sky_component(
     TypeError
         The component is not a dictionary.
     ValueError
-        A key is missing or unknown, or a value has a wrong shape or is not
-        possible: not finite, a size that is negative or not below 1 radian, a
-        declination beyond ``pi / 2``, cross hands that are not complex conjugates.
+        A key is missing or unknown, ``flux`` and ``stokes`` are both given, or a value
+        has a wrong shape or is not possible: not finite, a size that is negative or not
+        below 1 radian, a declination beyond ``pi / 2``, cross hands that are not complex
+        conjugates.
     """
     if not isinstance(component, dict):
         raise TypeError(
@@ -266,19 +300,27 @@ def normalize_sky_component(
             f"unknown sky component kind {kind_name!r}; expected one of {sorted(COMPONENT_KINDS)}."
         )
     kind = COMPONENT_KINDS[kind_name]
-    allowed = {"kind", "flux", "ra_dec", "name", *kind.parameters}
+    allowed = {"kind", "flux", "stokes", "ra_dec", "name", *kind.parameters}
     unknown = set(component) - allowed
     if unknown:
         raise ValueError(
             f"{kind_name} component has unknown parameter(s) {sorted(unknown)}; "
             f"allowed: {sorted(allowed)}."
         )
-    missing = [p for p in ("flux", "ra_dec", *kind.required()) if p not in component]
+    if ("flux" in component) == ("stokes" in component):
+        raise ValueError(
+            f"{kind_name} component needs either 'flux', a scalar or the correlations of the "
+            "data, or 'stokes', [I, Q, U, V]."
+        )
+    missing = [p for p in ("ra_dec", *kind.required()) if p not in component]
     if missing:
         raise ValueError(f"{kind_name} component is missing {missing}.")
 
+    flux = component.get("flux")
+    if "stokes" in component:
+        flux = _flux_from_stokes(component["stokes"], kind_name, polarization_basis)
     out = {"kind": kind_name, "name": component.get("name")}
-    out["flux"] = normalize_flux(component["flux"], kind_name, n_time, n_frequency)
+    out["flux"] = normalize_flux(flux, kind_name, n_time, n_frequency)
     out["ra_dec"] = normalize_ra_dec(
         component["ra_dec"], kind_name, n_time, direction_frame
     )
@@ -315,7 +357,11 @@ def normalize_sky_component(
 
 
 def normalize_sky_components(
-    components, n_time=None, n_frequency=None, direction_frame="icrs"
+    components,
+    n_time=None,
+    n_frequency=None,
+    direction_frame="icrs",
+    polarization_basis=None,
 ):
     """Validate a list of component dictionaries (see :func:`normalize_sky_component`)."""
     if components is None:
@@ -323,7 +369,9 @@ def normalize_sky_components(
     if isinstance(components, dict):
         components = [components]
     return [
-        normalize_sky_component(component, n_time, n_frequency, direction_frame)
+        normalize_sky_component(
+            component, n_time, n_frequency, direction_frame, polarization_basis
+        )
         for component in components
     ]
 
@@ -445,7 +493,8 @@ def sky_model_image(
     Parameters
     ----------
     components : list of dict
-        Sky components (normalised or not; see :func:`normalize_sky_components`).
+        Sky components (normalised or not; see :func:`normalize_sky_components`), with
+        ``flux``: ``stokes`` needs the correlations of the data.
     l_axis, m_axis : numpy.ndarray, [n_l], [n_m], radians
         Regular direction-cosine axes of the image (the ``l`` and ``m``
         coordinates of an AstroVIPER image, ``l`` increasing to the east).
@@ -555,7 +604,8 @@ def stokes_sky_model_images(
     Parameters
     ----------
     components, l_axis, m_axis, phase_center_ra_dec, time_index, frequency_index
-        As for :func:`sky_model_image`, which also has the errors.
+        As for :func:`sky_model_image`, which also has the errors. A component can have
+        ``stokes``.
     polarization_basis : str
         ``"linear"`` or ``"circular"`` (:func:`polarization_basis_of`).
     stokes : list of str
@@ -566,7 +616,9 @@ def stokes_sky_model_images(
     numpy.ndarray, [n_stokes, n_l, n_m]
     """
     channel = slice_sky_components(
-        normalize_sky_components(components), slice(None), [frequency_index]
+        normalize_sky_components(components, polarization_basis=polarization_basis),
+        slice(None),
+        [frequency_index],
     )
     return stokes_sky_model_cube(
         channel,
@@ -598,7 +650,7 @@ def stokes_sky_model_cube(
     Parameters
     ----------
     components, l_axis, m_axis, phase_center_ra_dec, time_index
-        As for :func:`sky_model_image`, which also has the errors.
+        As for :func:`stokes_sky_model_images`.
     polarization_basis, stokes
         As for :func:`stokes_sky_model_images`.
     n_frequency : int
@@ -611,7 +663,9 @@ def stokes_sky_model_cube(
     matrix = _stokes_from_correlations(polarization_basis, stokes)
     cube = np.zeros((n_frequency, len(matrix), len(l_axis), len(m_axis)))
     for component, tile, share in _component_tiles(
-        normalize_sky_components(components, n_frequency=n_frequency),
+        normalize_sky_components(
+            components, n_frequency=n_frequency, polarization_basis=polarization_basis
+        ),
         l_axis,
         m_axis,
         phase_center_ra_dec,
@@ -656,7 +710,9 @@ def total_stokes_flux(
     """
     matrix = _stokes_from_correlations(polarization_basis, stokes)
     total = np.zeros((n_frequency, len(matrix)), dtype=np.float64)
-    for component in normalize_sky_components(components):
+    for component in normalize_sky_components(
+        components, polarization_basis=polarization_basis
+    ):
         flux = component["flux"]
         total += np.real(flux[time_index if flux.shape[0] > 1 else 0] @ matrix.T)
     return total

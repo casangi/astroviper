@@ -18,6 +18,7 @@ from astroviper.processing_functions.simulation.calculate_visibilities import (
 )
 from astroviper.processing_functions.simulation.sky_components import (
     normalize_sky_components,
+    polarization_basis_of,
     slice_sky_components,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
@@ -65,11 +66,11 @@ def subtract_sky_components(
         Components of any kind of
         :mod:`~astroviper.processing_functions.simulation.sky_components`. ``flux`` is the
         true flux density in Jy, not that behind the primary beam, in the four
-        correlations or as a scalar. If it has an axis of the frequency, this has the
-        channels of ``img_xds``, and each channel of the data takes the flux of the image
-        channel to which it belongs. ``flux`` and ``ra_dec`` (rad, in the frame of
-        ``img_xds``, or a ``SkyCoord``) are the same at all times. The beam of an extended
-        component is that at its centre.
+        correlations or as a scalar; ``stokes`` can take its place. If it has an axis of
+        the frequency, this has the channels of ``img_xds``, and each channel of the data
+        takes the flux of the image channel to which it belongs. The flux and ``ra_dec``
+        (rad, in the frame of ``img_xds``, or a ``SkyCoord``) are the same at all times.
+        The beam of an extended component is that at its centre.
     beam_models : list of dict or xarray.Dataset
     beam_params : dict or None
         As for
@@ -95,7 +96,12 @@ def subtract_sky_components(
     _, frame = image_reference_direction(img_xds)
     beam_params = resolve_imaging_beam_params(beam_params)
     components = normalize_sky_components(
-        sky_components, 1, img_xds.sizes["frequency"], frame
+        sky_components,
+        1,
+        img_xds.sizes["frequency"],
+        frame,
+        # The data of one image have the same correlations.
+        polarization_basis_of(next(iter(ps_xdt.values())).polarization.values),
     )
     components_of = {
         ms_name: slice_sky_components(

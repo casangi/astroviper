@@ -172,6 +172,7 @@ def simulate_processing_set(
         m_ring, crescent, annulus, exponential_disk, tapered_power_law,
         shapelet): ``{"kind", "flux", "ra_dec", <shape parameters>}`` as
         described in :mod:`~astroviper.processing_functions.simulation.sky_components`.
+        ``stokes``, the ``[I, Q, U, V]`` of a source, can take the place of ``flux``.
     sky_model_image : str, optional
         A sky image added to the components and seen through the same beams: an
         XRADIO image (the path of a FITS, CASA or Zarr image for the distributed
@@ -539,6 +540,7 @@ def simulate_processing_set(
     from astroviper.processing_functions.simulation.sky_components import (
         describe_sky_components,
         normalize_sky_components,
+        polarization_basis_of,
         sky_components_from_arrays,
         slice_axis,
         slice_sky_components,
@@ -638,7 +640,11 @@ def simulate_processing_set(
     )  # fmt: skip
     beam_model_map = check_beam_model_map(beam_model_map, len(beam_models), n_antenna)
     sky_components = normalize_sky_components(
-        sky_components, n_time, n_frequency, direction_frame
+        sky_components,
+        n_time,
+        n_frequency,
+        direction_frame,
+        polarization_basis_of(polarization),
     )
     _check_extended_source_shapes(
         "gaussian", gaussian_source_flux, gaussian_source_ra_dec,

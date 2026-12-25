@@ -36,7 +36,12 @@ SOURCES = mosaic.SOURCES[1:]
 
 @pytest.fixture(scope="module")
 def small_mosaic(tmp_path_factory):
-    return mosaic.write_small_mosaic(tmp_path_factory.mktemp("small_mosaic"))
+    """The known source has its Stokes parameters in place of its correlations."""
+    arguments = mosaic.write_small_mosaic(tmp_path_factory.mktemp("small_mosaic"))
+    (component,) = arguments["sky_components"]
+    del component["flux"]
+    component["stokes"] = field.SPECTRUM[:, None] * mosaic.SOURCES[0][1]
+    return arguments
 
 
 def image(small_mosaic, image_store, **options):
@@ -162,7 +167,12 @@ def test_the_bits_are_those_of_the_processing_function(run, small_mosaic):
         arguments[1].frequency.attrs["frequency_boundaries"] = {
             str(frequency): [frequency - 0.05e9, frequency + 0.05e9]
         }
-        known_source = {**component, "flux": component["flux"][[channel]]}
+        stokes = component["stokes"][[channel]]
+        known_source = {
+            "kind": "point",
+            "ra_dec": component["ra_dec"],
+            "flux": stokes @ field.TO_CORRELATIONS["circular"].T,
+        }
         subtract_sky_components(
             *arguments[:2], [known_source], options["beam_models"], None, "base"
         )

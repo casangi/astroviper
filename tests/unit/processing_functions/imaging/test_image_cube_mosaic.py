@@ -251,7 +251,7 @@ def test_the_functions_that_prepare_the_data():
     source = {
         "kind": "point",
         "ra_dec": field.source_ra_dec(center, pixel, mosaic.IMAGE_SIZE),
-        "flux": field.TO_CORRELATIONS["circular"] @ flux,
+        "stokes": flux,
     }
     # This group has the same visibilities, and other baselines beside those of the data.
     add_tangent_plane_data_group(ps_xdt, img_xds, "base", "tangent_plane")

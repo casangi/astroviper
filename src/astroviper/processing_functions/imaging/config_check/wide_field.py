@@ -782,7 +782,7 @@ def check_wide_field_data(
         else np.count_nonzero(clean_mask),
     )
     sky_components, distance = _known_sources(
-        config.get("sky_components"), img_xds, centers
+        config.get("sky_components"), ps_xdt, img_xds, centers
     )
     distance_1ghz = (distance + pointing_offset) * frequency / 1e9
     of_beam_models = []
@@ -1017,17 +1017,22 @@ def _antennas_of_model(antennas, i_model):
     }
 
 
-def _known_sources(sky_components, img_xds, phase_center_ra_dec):
+def _known_sources(sky_components, ps_xdt, img_xds, phase_center_ra_dec):
     """The checked ``sky_components``, and the distances (rad) of each one from the nearest
     and from the farthest of the phase centres, ``[n_component, 2]``."""
     # The simulator uses this module.
     from astroviper.processing_functions.simulation.sky_components import (
         normalize_sky_components,
+        polarization_basis_of,
     )
 
     _, frame = image_reference_direction(img_xds)
     components = normalize_sky_components(
-        sky_components, 1, img_xds.sizes["frequency"], frame
+        sky_components,
+        1,
+        img_xds.sizes["frequency"],
+        frame,
+        polarization_basis_of(next(iter(ps_xdt.values())).polarization.values),
     )
     distance = np.empty((len(components), 2))
     for i, component in enumerate(components):

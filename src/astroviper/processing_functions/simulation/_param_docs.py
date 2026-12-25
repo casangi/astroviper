@@ -17,7 +17,8 @@ SIMULATION_PARAM_DOCS = {
         "Sky components of any kind (point, gaussian, disk, gaussian_ring,\n"
         "m_ring, crescent, annulus, exponential_disk, tapered_power_law,\n"
         'shapelet): ``{"kind", "flux", "ra_dec", <shape parameters>}`` as\n'
-        "described in :mod:`~astroviper.processing_functions.simulation.sky_components`."
+        "described in :mod:`~astroviper.processing_functions.simulation.sky_components`.\n"
+        "``stokes``, the ``[I, Q, U, V]`` of a source, can take the place of ``flux``."
     ),
     "sky_model_image": (
         "A sky image added to the components and seen through the same beams: an\n"

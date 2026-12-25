@@ -1835,10 +1835,11 @@ def image_cube_single_field(
         (:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame
         of the image. ``flux`` is the true flux density in Jy, not that behind the
         primary beam: a scalar for a source without polarization, or the four
-        correlations, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
-        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones, not Stokes parameters. Its
-        axis of the frequency is that of the image channels, or has length 1; an axis of
-        the time must have length 1. ``None`` (default): nothing is subtracted.
+        correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
+        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
+        with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
+        of the image channels, or has length 1; an axis of the time must have length 1.
+        ``None`` (default): nothing is subtracted.
 
     Returns
     -------

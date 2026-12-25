@@ -130,6 +130,7 @@ def simulate_processing_set(
         m_ring, crescent, annulus, exponential_disk, tapered_power_law,
         shapelet): ``{"kind", "flux", "ra_dec", <shape parameters>}`` as
         described in :mod:`~astroviper.processing_functions.simulation.sky_components`.
+        ``stokes``, the ``[I, Q, U, V]`` of a source, can take the place of ``flux``.
     sky_model_image : str, optional
         A sky image added to the components and seen through the same beams: an
         XRADIO image (the path of a FITS, CASA or Zarr image for the distributed

@@ -444,13 +444,13 @@ def test_a_clean_mask_takes_the_place_of_the_limit(check):
 def test_the_record_tells_how_the_image_is_made(check):
     """All parameters, with their defaults, and the known sources."""
     direction = field.source_ra_dec(field.CENTER, (60.3, 32.0))  # 36.3 cells away
-    flux = np.array([[1.0, 0.2j, -0.2j, 2.0], [4.0, 0.0, 0.0, 3.0]])
+    stokes = np.array([[1.5, 0.0, 0.2, -0.5], [3.5, 0.0, 0.0, 0.5]])
     record = check(
         image={"frequency": (2.9e9, field.FREQUENCY)},
         beam_params={"mueller_selection": [0, 5, 10, 15]},
         cycle_control_params={"primary_beam_limit": 0.3},
         sky_components=[
-            {"kind": "point", "flux": flux, "ra_dec": direction, "name": "3C 0"},
+            {"kind": "point", "stokes": stokes, "ra_dec": direction, "name": "3C 0"},
             {"kind": "disk", "flux": 0.5, "ra_dec": field.CENTER, "major": 1e-4, "minor": 1e-4},
         ],
     )  # fmt: skip
