@@ -1640,7 +1640,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
         "the DFT imaging (``dft_image``), the Hogbom and Asp model updates\n"
         "(``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder\n"
-        "(``grid``), the imaging-weight gridder (``weights``) and the visibilities\n"
+        "(``grid``), the gridder with the beams of the antennas (``aw``), the\n"
+        "imaging-weight gridder (``weights``) and the visibilities\n"
         "of point sources with the beam of each antenna (``vis``). It does not\n"
         "choose the gridding convolution kernel (the table that ``grid``\n"
         "convolves with). ``None`` (default) calls the reference kernels, as\n"
@@ -1648,7 +1649,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``\n"
         'tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named\n'
         'stay ``"ref"``. ``fast`` and ``gpu`` give the reference\'s results\n'
-        "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,\n"
+        "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``, ``aw=fast``,\n"
         "``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,\n"
         "which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give\n"
         "``grid=ref1``'s bits on the calls they take; a call they decline (a\n"

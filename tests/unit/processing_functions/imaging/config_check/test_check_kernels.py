@@ -86,7 +86,7 @@ INVALID = [
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, dft_image, fft, grid, hogbom, vis, weights",
+        "kernels: asp, aw, dft, dft_image, fft, grid, hogbom, vis, weights",
     ),
     (
         "pol=fast",

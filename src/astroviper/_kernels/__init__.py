@@ -26,13 +26,15 @@ kernel         entries                           implementations
 ``dft_image``  ``dft_image``,                    ``ref``, ``fast``, ``gpu``
                ``dft_image_uv_sampling``
 ``vis``        ``calculate_visibilities``        ``ref``, ``fast``, ``gpu``
+``aw``         ``aw_projection_grid``,           ``ref``, ``fast``
+               ``aw_projection_degrid``
 =============  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
 ``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``,
 ``dft_image=fast``, ``dft_image=gpu`` (which writes the bytes of
-``dft_image=fast``'s engine IR), ``vis=fast`` and ``vis=gpu``, which agree with
-it to rounding, and ``grid=fast`` and ``grid=gpu``, which give, on the calls they
+``dft_image=fast``'s engine IR), ``vis=fast``, ``vis=gpu`` and ``aw=fast``, which
+agree with it to rounding, and ``grid=fast`` and ``grid=gpu``, which give, on the calls they
 take, ``grid=ref1``'s grids and normalizations bit for bit (the reference
 gridder at one thread; the reference's grids at more than one thread change
 from run to run), and the reference's degridded visibilities. A call they decline
@@ -78,6 +80,10 @@ complex64, which the reference refuses, with an error below 1e-6 Jy for a
 source of 1 Jy out to 10 degrees from the phase centre. ``vis=gpu``
 (``_kernels.gpu.vis``) has the same bound for complex64, and hands complex128,
 in which the simulator and the weight matrix calculate, over to ``vis=fast``.
+The ``aw`` entries (one w layer of the gridder with the beams of the antennas, and
+its adjoint) are those of ``gridders/aw_projection/aw_projection_grid_cpp``.
+``aw=fast`` (``_kernels.fast.aw``) agrees with the reference to 1e-6 of the largest
+value for a complex64 grid, and to 1e-13 for a complex128 one.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
 ``processing_function_threads=1`` wherever the binding takes the count it is
@@ -95,11 +101,11 @@ a selection::
     token     := <impl>              (allowed only as the first token)
                | <kernel>=<impl>
     <impl>    := ref | fast | gpu | ref1
-    <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image | vis
+    <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image | vis | aw
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
 ``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``,
-``weights=fast``, ``dft_image=fast`` and ``vis=fast``, ``"gpu"`` selects ``dft=gpu``,
+``weights=fast``, ``dft_image=fast``, ``vis=fast`` and ``aw=fast``, ``"gpu"`` selects ``dft=gpu``,
 ``hogbom=gpu``, ``asp=gpu``, ``fft=gpu``, ``grid=gpu``, ``weights=gpu``,
 ``dft_image=gpu`` and ``vis=gpu``, and ``"ref1"`` selects ``grid=ref1``); each
 ``<kernel>=<impl>`` then sets one kernel; kernels that no token names stay

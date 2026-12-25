@@ -103,6 +103,9 @@ _WEIGHTS = {"weights": ("grid_imaging_weights", "degrid_imaging_weights")}
 _DFT_IMAGE = {"dft_image": ("dft_image", "dft_image_uv_sampling")}
 _DFT_IMAGE_UV = {"dft_image": ("dft_image_uv_sampling",)}
 _VIS = {"vis": ("calculate_visibilities",)}
+_AW = {"aw": ("aw_projection_grid", "aw_projection_degrid")}
+_AW_GRID = {"aw": ("aw_projection_grid",)}
+_AW_DEGRID = {"aw": ("aw_projection_degrid",)}
 
 #: ``{test file: {kernel: entries}}``: the files whose calls (in process or in
 #: Dask workers) execute these hooked entries, measured on the sharded
@@ -112,7 +115,9 @@ _VIS = {"vis": ("calculate_visibilities",)}
 #: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
 #: 3c2b3ec0; for ``dft_image``, the sharded run with ``dft_image=fast`` and a run
 #: of the two component files that image by the DFT; for ``vis``, the files of the
-#: simulator, of the exact prediction and of the weight matrix). A switched session
+#: simulator, of the exact prediction and of the weight matrix; for ``aw``, those of
+#: the gridders with beams, of their products and of the images and predictions with
+#: these gridders). A switched session
 #: fails when a collected file listed here executes none of the selected
 #: implementation of one of its entries for an explicitly selected kernel (or,
 #: for the files of ``DECLINED_BY_DESIGN``, reaches none). Other files are
@@ -130,7 +135,9 @@ MANIFEST = {
     f"{_DA}/imaging/test_early_imaging_capabilities.py": _GRID,
     f"{_DA}/imaging/test_feather.py": _FFT,
     f"{_DA}/imaging/test_image_cube_cycle_control_record.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_image_cube_mosaic.py": _AW_GRID,
     f"{_DA}/imaging/test_image_cube_single_field.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
+    f"{_DA}/imaging/test_image_cube_single_field_beam_models.py": _AW,
     f"{_DA}/imaging/test_image_cube_single_field_delphi.py": _GRID
     | _HOGBOM_CUBE
     | _WEIGHTS,
@@ -154,6 +161,9 @@ MANIFEST = {
         "grid": ("anti_alias_grid", "anti_alias_degrid")
     },
     f"{_PF}/imaging/gridders/test_anti_alias_grid_uv_sampling_cpp.py": _GRID_UV,
+    f"{_PF}/imaging/gridders/aw_projection/test_aw_projection_grid_cpp.py": _AW,
+    f"{_PF}/imaging/gridders/aw_projection/test_gridder_aw_projection.py": _AW,
+    f"{_PF}/imaging/gridders/test_layered_gridders.py": _AW,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
@@ -172,10 +182,14 @@ MANIFEST = {
     | _GRID,
     f"{_PF}/imaging/test_exact_psf_subtraction.py": _GRID | _HOGBOM_BOTH | _WEIGHTS,
     f"{_PF}/imaging/test_feather.py": _FFT,
+    f"{_PF}/imaging/test_image_cube_mosaic.py": _AW_GRID,
+    f"{_PF}/imaging/test_image_cube_single_field.py": _AW,
     f"{_PF}/imaging/normalization/test_fft_ifft.py": _FFT,
     f"{_PF}/imaging/normalization/test_fft_plane_dimensions.py": _FFT,
     f"{_PF}/imaging/normalization/test_weight_matrix.py": _VIS,
+    f"{_PF}/imaging/residual_update/test_degrid_sky_model.py": _AW_DEGRID,
     f"{_PF}/imaging/residual_update/test_get_visibility_grid.py": _GRID_DEGRID,
+    f"{_PF}/imaging/residual_update/test_predict_sky_model.py": _AW_DEGRID,
     f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_clean.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/model_update/test_hogbom_many_threads.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_stop_tests.py": _HOGBOM_BOTH,
@@ -184,6 +198,7 @@ MANIFEST = {
     f"{_PF}/imaging/test_max_cycles_auto.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
     f"{_PF}/imaging/residual_update/test_residual_update.py": _GRID,
     f"{_PF}/imaging/imaging_setup/test_weighting_frequency_policy.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_setup/test_wide_field_products.py": _AW_GRID,
     f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
     f"{_PF}/simulation/test_calculate_visibilities.py": _VIS,
     f"{_PF}/simulation/test_extended_components.py": _VIS,
@@ -266,6 +281,9 @@ SHIMS = {
     ),
     "astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp": (
         ("vis", ("calculate_visibilities",)),
+    ),
+    f"{_IMAGING}.gridders.aw_projection.aw_projection_grid_cpp": (
+        ("aw", ("aw_projection_grid", "aw_projection_degrid")),
     ),
 }
 

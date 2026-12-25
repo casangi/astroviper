@@ -380,6 +380,8 @@ CHAIN = {
             "image_to_uv",
         )
     },
+    (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_grid"): KEYWORD,
+    (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_degrid"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_image.py", "aw_projection_image"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_image.py", "aw_projection_predict"): KEYWORD,
     (
@@ -668,6 +670,7 @@ _WEIGHTS_SHIM = f"{_SHIMS}.imaging_setup.imaging_weighting.grid_imaging_weights_
 _VIS_SHIM = (
     "astroviper.processing_functions.visibility_prediction.visibility_kernel_cpp"
 )
+_AW_SHIM = f"{_SHIMS}.gridders.aw_projection.aw_projection_grid_cpp"
 ENTRIES = {
     (_DFT_SHIM, "dft_predict"): "dft",
     (f"{_SHIMS}.model_update.deconvolvers.hogbom", "clean_cube"): "hogbom",
@@ -684,6 +687,8 @@ ENTRIES = {
     (_DFT_SHIM, "dft_image"): "dft_image",
     (_DFT_SHIM, "dft_image_uv_sampling"): "dft_image",
     (_VIS_SHIM, "calculate_visibilities"): "vis",
+    (_AW_SHIM, "aw_projection_grid"): "aw",
+    (_AW_SHIM, "aw_projection_degrid"): "aw",
 }
 
 #: Shared bodies that read their kernel entry by name: (file, function) ->

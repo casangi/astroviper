@@ -14,8 +14,8 @@ import: the finder lets it through (before zarr has imported CuPy, as in a
 finder). A process given a ``kernels`` value (in its arguments) then checks it
 (``python -m astroviper._kernels --check``), imports every shim and the
 production modules that call them, and calls a Hogbom, the FFT, an Asp, the
-gridder, the DFT, the imaging-weight, the DFT imager's and the visibility
-entries through ``resolve`` with that value, as the call sites do. A positive
+gridder, the DFT, the imaging-weight, the DFT imager's, the visibility and the
+beam gridder's entries through ``resolve`` with that value, as the call sites do. A positive
 control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
 ``fourier_transform`` defines its own entries: it is imported with the shims, and
 feather.py, which imports them by name, with the callers. The prewarm module
@@ -39,6 +39,7 @@ from tests.unit.kernels.conftest import (
     SELF_HOOKED,
     SHIMS,
     TINY_ASP,
+    TINY_AW,
     TINY_DFT,
     TINY_DFT_IMAGE,
     TINY_FFT,
@@ -56,6 +57,7 @@ CALLERS = [
     "astroviper.processing_functions.imaging.model_update.deconvolve",
     "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform",
     "astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp",
+    "astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image",
 ]
 CALLERS += [caller for _, _, callers in SELF_HOOKED.values() for caller in callers]
 
@@ -133,6 +135,7 @@ for module in {HOOKED!r} + {CALLERS!r}:
 {TINY_WEIGHTS}
 {TINY_DFT_IMAGE}
 {TINY_VIS}
+{TINY_AW}
 errors = {{}}
 # vis=gpu runs calls in single precision, which the reference refuses.
 dtype = "complex64" if "vis=gpu" in text else "complex128"
@@ -145,6 +148,7 @@ calls = (
     ("weights", tiny_weights),
     ("dft_image", tiny_dft_image),
     ("vis", lambda kernels: tiny_vis(kernels, dtype)),
+    ("aw", tiny_aw),
 )
 for kernel, call in calls:
     try:
@@ -224,6 +228,13 @@ FAST_VIS = pytest.param(
         reason="fast visibility module not built",
     ),
 )
+FAST_AW = pytest.param(
+    "aw=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/aw/_aw_fast_ext"),
+        reason="fast module of the gridder with beams not built",
+    ),
+)
 
 # A hogbom=gpu or fft=gpu call of 8 x 8 pixels, an asp=gpu call of 32 x 32
 # pixels and a dft=gpu or dft_image=gpu call of 32 terms run on the CPU (below
@@ -298,6 +309,7 @@ def _gpu_check(kernels):
         FAST_GRID,
         FAST_WEIGHTS,
         FAST_VIS,
+        FAST_AW,
         GPU_HOGBOM,
         GPU_FFT,
         GPU_ASP,

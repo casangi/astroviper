@@ -95,13 +95,29 @@ def aw_projection_grid(
     image_center_lm,
     cell_uv,
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Add the visibilities of one w layer to a uv grid, with the C++ kernel.
 
     The parameters and the result, to rounding, are those of
     :func:`aw_projection_grid_numpy`. ``grid`` and ``table`` must be C-contiguous. The result
     does not depend on ``processing_function_threads``; a number below 1 gives one thread.
-    With a ``grid`` of complex64 the kernel calculates in single precision.
+
+    With a ``grid`` of complex64 the kernel calculates in single precision. Each sample is
+    added to the sums in its cells, and each addition rounds a sum. So the error grows with the
+    number of samples in a cell. For samples with the same phase, all in the same cells, it was
+    5e-7 of the largest value with 1,000 samples, 3e-6 with 10,000 and 8e-5 with 100,000. The
+    gridder only makes the residual image, and its error is a part of that residual. A model
+    that follows the error is corrected in the next residual update, because the prediction is
+    exact. So the error does not limit the restored image. ``kernels="aw_image=gpu"`` sums in
+    double precision.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Raises
     ------
@@ -113,11 +129,15 @@ def aw_projection_grid(
     TypeError
         For indices that are not integers.
     """
-    from astroviper.processing_functions.imaging.gridders.aw_projection import (
-        aw_projection_grid_cpp,
+    from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid_cpp import (
+        aw_projection_grid as _kernel,
     )
 
-    aw_projection_grid_cpp.aw_projection_grid(
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        _kernel = resolve(kernels, "aw", "aw_projection_grid")
+    _kernel(
         grid,
         normalization,
         visibility,
@@ -163,18 +183,31 @@ def aw_projection_degrid(
     image_center_lm,
     cell_uv,
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Add the visibilities of one w layer from a uv grid, with the C++ kernel.
 
     The parameters and the result, to rounding, are those of
-    :func:`aw_projection_degrid_numpy`. ``visibility`` must be C-contiguous. All else is as
-    in :func:`aw_projection_grid`.
+    :func:`aw_projection_degrid_numpy`. ``visibility`` must be C-contiguous. A visibility is
+    the sum of some hundred cells, so its rounding does not grow with the number of samples.
+    All else is as in :func:`aw_projection_grid`.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
-    from astroviper.processing_functions.imaging.gridders.aw_projection import (
-        aw_projection_grid_cpp,
+    from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid_cpp import (
+        aw_projection_degrid as _kernel,
     )
 
-    aw_projection_grid_cpp.aw_projection_degrid(
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        _kernel = resolve(kernels, "aw", "aw_projection_degrid")
+    _kernel(
         visibility,
         grid,
         *_for_cpp(

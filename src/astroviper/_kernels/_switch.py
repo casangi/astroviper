@@ -43,6 +43,7 @@ _ENTRIES = {
     "weights": ("grid_imaging_weights", "degrid_imaging_weights"),
     "dft_image": ("dft_image", "dft_image_uv_sampling"),
     "vis": ("calculate_visibilities",),
+    "aw": ("aw_projection_grid", "aw_projection_degrid"),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: defines them, which is then their shim (the others' shims are the packages
@@ -98,6 +99,11 @@ _REGISTRY = {
         "._visibility_kernel_ext",
         "fast": "astroviper._kernels.fast.vis",
         "gpu": "astroviper._kernels.gpu.vis",
+    },
+    "aw": {
+        "ref": f"{_IMAGING}.gridders.aw_projection.aw_projection_grid_cpp"
+        "._aw_projection_grid_ext",
+        "fast": "astroviper._kernels.fast.aw",
     },
 }
 

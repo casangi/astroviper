@@ -44,6 +44,7 @@ ALL_REFERENCE = {
     "weights": "ref",
     "dft_image": "ref",
     "vis": "ref",
+    "aw": "ref",
 }
 
 
@@ -113,6 +114,7 @@ def test_registry_holds_the_reference_pairs():
         "weights": {"ref", "fast", "gpu"},
         "dft_image": {"ref", "fast", "gpu"},
         "vis": {"ref", "fast", "gpu"},
+        "aw": {"ref", "fast"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -418,8 +420,8 @@ def test_check_command(run_python):
     out = run_python("-m", "astroviper._kernels", "--check", ALL_REF)
     last = out.strip().splitlines()[-1]
     assert last == (
-        f"kernels={ALL_REF!r}: asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
-        "hogbom=ref, vis=ref, weights=ref"
+        f"kernels={ALL_REF!r}: asp=ref, aw=ref, dft=ref, dft_image=ref, fft=ref, "
+        "grid=ref, hogbom=ref, vis=ref, weights=ref"
     )
     done = run_python("-m", "astroviper._kernels", "--check", "asp=ref1", check=False)
     assert done.returncode == 1
@@ -522,7 +524,7 @@ INVALID_VALUES = [
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, dft_image, fft, grid, hogbom, vis, weights",
+        "kernels: asp, aw, dft, dft_image, fft, grid, hogbom, vis, weights",
     ),
     *[
         (
@@ -544,6 +546,12 @@ INVALID_VALUES = [
         ValueError,
         "kernels='fft=fast', token 'fft=fast': 'fft' has no implementation 'fast'; "
         "its implementations: gpu, ref",
+    ),
+    (
+        "aw=gpu",
+        ValueError,
+        "kernels='aw=gpu', token 'aw=gpu': 'aw' has no implementation 'gpu'; "
+        "its implementations: fast, ref",
     ),
     (
         "weights=ref1",
@@ -685,56 +693,64 @@ def test_none_is_not_parsed():
 
 
 #: The registered kernels, in the order of the expected selections below.
-KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image", "vis")
+KERNELS = (
+    "dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image", "vis", "aw"
+)  # fmt: skip
 
 
 @pytest.mark.parametrize(
     "value, selection",
     [
-        ("ref", "ref ref ref ref ref ref ref ref"),
-        ("fast", "fast fast fast ref fast fast fast fast"),
-        ("gpu", "gpu gpu gpu gpu gpu gpu gpu gpu"),
-        ("gpu,fft=ref", "gpu gpu gpu ref gpu gpu gpu gpu"),
-        ("asp=gpu", "ref ref gpu ref ref ref ref ref"),
-        ("fast,asp=gpu", "fast fast gpu ref fast fast fast fast"),
-        ("gpu,asp=fast", "gpu gpu fast gpu gpu gpu gpu gpu"),
-        ("dft=gpu", "gpu ref ref ref ref ref ref ref"),
-        ("gpu,dft=fast", "fast gpu gpu gpu gpu gpu gpu gpu"),
-        ("fast,dft=gpu", "gpu fast fast ref fast fast fast fast"),
-        ("fast,hogbom=gpu", "fast gpu fast ref fast fast fast fast"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast fast fast"),
-        ("dft=fast", "fast ref ref ref ref ref ref ref"),
-        ("ref,hogbom=fast", "ref fast ref ref ref ref ref ref"),
-        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref ref ref"),
-        ({}, "ref ref ref ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast fast fast"),
-        ("grid=ref1", "ref ref ref ref ref1 ref ref ref"),
-        ("ref1", "ref ref ref ref ref1 ref ref ref"),
-        ("ref1,grid=ref", "ref ref ref ref ref ref ref ref"),
-        ("fast,grid=ref1", "fast fast fast ref ref1 fast fast fast"),
-        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 gpu gpu gpu"),
-        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref fast fast fast"),
-        ("weights=ref", "ref ref ref ref ref ref ref ref"),
-        ("grid=fast", "ref ref ref ref fast ref ref ref"),
-        ("fast,grid=ref", "fast fast fast ref ref fast fast fast"),
-        ("weights=fast", "ref ref ref ref ref fast ref ref"),
-        ("fast,weights=ref", "fast fast fast ref fast ref fast fast"),
-        ("grid=gpu", "ref ref ref ref gpu ref ref ref"),
-        ("gpu,grid=ref", "gpu gpu gpu gpu ref gpu gpu gpu"),
-        ("weights=gpu", "ref ref ref ref ref gpu ref ref"),
-        ("gpu,weights=fast", "gpu gpu gpu gpu gpu fast gpu gpu"),
-        ("dft_image=fast", "ref ref ref ref ref ref fast ref"),
-        ("fast,dft_image=ref", "fast fast fast ref fast fast ref fast"),
-        ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast ref"),
-        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu gpu fast gpu"),
-        ("dft_image=gpu", "ref ref ref ref ref ref gpu ref"),
-        ("gpu,dft_image=ref", "gpu gpu gpu gpu gpu gpu ref gpu"),
-        ("fast,dft_image=gpu", "fast fast fast ref fast fast gpu fast"),
-        ("vis=fast", "ref ref ref ref ref ref ref fast"),
-        ("fast,vis=ref", "fast fast fast ref fast fast fast ref"),
-        ("vis=gpu", "ref ref ref ref ref ref ref gpu"),
-        ("gpu,vis=fast", "gpu gpu gpu gpu gpu gpu gpu fast"),
-        ("fast,vis=gpu", "fast fast fast ref fast fast fast gpu"),
+        ("ref", "ref ref ref ref ref ref ref ref ref"),
+        ("fast", "fast fast fast ref fast fast fast fast fast"),
+        ("gpu", "gpu gpu gpu gpu gpu gpu gpu gpu ref"),
+        ("gpu,fft=ref", "gpu gpu gpu ref gpu gpu gpu gpu ref"),
+        ("asp=gpu", "ref ref gpu ref ref ref ref ref ref"),
+        ("fast,asp=gpu", "fast fast gpu ref fast fast fast fast fast"),
+        ("gpu,asp=fast", "gpu gpu fast gpu gpu gpu gpu gpu ref"),
+        ("dft=gpu", "gpu ref ref ref ref ref ref ref ref"),
+        ("gpu,dft=fast", "fast gpu gpu gpu gpu gpu gpu gpu ref"),
+        ("fast,dft=gpu", "gpu fast fast ref fast fast fast fast fast"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast fast fast fast fast"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast fast fast fast"),
+        ("dft=fast", "fast ref ref ref ref ref ref ref ref"),
+        ("ref,hogbom=fast", "ref fast ref ref ref ref ref ref ref"),
+        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref ref ref ref"),
+        ({}, "ref ref ref ref ref ref ref ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast fast fast fast"),
+        ("grid=ref1", "ref ref ref ref ref1 ref ref ref ref"),
+        ("ref1", "ref ref ref ref ref1 ref ref ref ref"),
+        ("ref1,grid=ref", "ref ref ref ref ref ref ref ref ref"),
+        ("fast,grid=ref1", "fast fast fast ref ref1 fast fast fast fast"),
+        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 gpu gpu gpu ref"),
+        (
+            "fast,hogbom=gpu,fft=gpu,grid=ref",
+            "fast gpu fast gpu ref fast fast fast fast",
+        ),
+        ("weights=ref", "ref ref ref ref ref ref ref ref ref"),
+        ("grid=fast", "ref ref ref ref fast ref ref ref ref"),
+        ("fast,grid=ref", "fast fast fast ref ref fast fast fast fast"),
+        ("weights=fast", "ref ref ref ref ref fast ref ref ref"),
+        ("fast,weights=ref", "fast fast fast ref fast ref fast fast fast"),
+        ("grid=gpu", "ref ref ref ref gpu ref ref ref ref"),
+        ("gpu,grid=ref", "gpu gpu gpu gpu ref gpu gpu gpu ref"),
+        ("weights=gpu", "ref ref ref ref ref gpu ref ref ref"),
+        ("gpu,weights=fast", "gpu gpu gpu gpu gpu fast gpu gpu ref"),
+        ("dft_image=fast", "ref ref ref ref ref ref fast ref ref"),
+        ("fast,dft_image=ref", "fast fast fast ref fast fast ref fast fast"),
+        ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast ref ref"),
+        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu gpu fast gpu ref"),
+        ("dft_image=gpu", "ref ref ref ref ref ref gpu ref ref"),
+        ("gpu,dft_image=ref", "gpu gpu gpu gpu gpu gpu ref gpu ref"),
+        ("fast,dft_image=gpu", "fast fast fast ref fast fast gpu fast fast"),
+        ("vis=fast", "ref ref ref ref ref ref ref fast ref"),
+        ("fast,vis=ref", "fast fast fast ref fast fast fast ref fast"),
+        ("vis=gpu", "ref ref ref ref ref ref ref gpu ref"),
+        ("gpu,vis=fast", "gpu gpu gpu gpu gpu gpu gpu fast ref"),
+        ("fast,vis=gpu", "fast fast fast ref fast fast fast gpu fast"),
+        ("aw=fast", "ref ref ref ref ref ref ref ref fast"),
+        ("fast,aw=ref", "fast fast fast ref fast fast fast fast ref"),
+        ("gpu,aw=fast", "gpu gpu gpu gpu gpu gpu gpu gpu fast"),
     ],
     ids=str,
 )
@@ -841,7 +857,7 @@ def test_resolve_runs_the_selection(fake_fast, fresh):
     with pytest.raises(ValueError, match="'clean' is not an entry of kernel"):
         resolve("ref", "hogbom", "clean")
     with pytest.raises(
-        ValueError, match="'clean': unknown kernel 'pol'; kernels: asp, dft"
+        ValueError, match="'clean': unknown kernel 'pol'; kernels: asp, aw, dft"
     ):
         resolve("ref", "pol", "clean")
 
@@ -1166,15 +1182,15 @@ def test_check_of_gpu_without_cupy(fresh, monkeypatch):
 def test_check_command_of_a_value(fresh, tmp_path, capsys):
     assert check_main(["--check", "ref"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
-        "kernels='ref': asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
-        "hogbom=ref, vis=ref, weights=ref"
+        "kernels='ref': asp=ref, aw=ref, dft=ref, dft_image=ref, fft=ref, "
+        "grid=ref, hogbom=ref, vis=ref, weights=ref"
     )
     trace = tmp_path / "trace"
     value = json.dumps({"selection": "ref", "trace": str(trace)})
     assert check_main(["--check", value]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
-        f"kernels={value!r}: asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
-        "hogbom=ref, vis=ref, weights=ref"
+        f"kernels={value!r}: asp=ref, aw=ref, dft=ref, dft_image=ref, fft=ref, "
+        "grid=ref, hogbom=ref, vis=ref, weights=ref"
     )
     assert trace.is_dir()
     for value, reason in [

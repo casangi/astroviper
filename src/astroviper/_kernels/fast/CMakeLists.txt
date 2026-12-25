@@ -7,14 +7,15 @@ include(AstroviperKernels)
 
 if(NOT ASTROVIPER_BUILD_FAST_KERNELS)
     message(STATUS "AstroVIPER: fast kernels are not built (ASTROVIPER_BUILD_FAST_KERNELS=OFF)")
-    foreach(_module IN ITEMS _aspclean_fast_ext _dft_fast_ext _dft_image_fast_ext _grid_fast_ext
-                             _hogbom_fast_ext _vis_fast_ext _weights_fast_ext
+    foreach(_module IN ITEMS _aspclean_fast_ext _aw_fast_ext _dft_fast_ext _dft_image_fast_ext
+                             _grid_fast_ext _hogbom_fast_ext _vis_fast_ext _weights_fast_ext
                              _aspclean_dev_ext)
         _av_record_skipped(${_module} "ASTROVIPER_BUILD_FAST_KERNELS=OFF")
     endforeach()
     return()
 endif()
 add_subdirectory(aspclean)
+add_subdirectory(aw)
 add_subdirectory(dft)
 add_subdirectory(dft_image)
 add_subdirectory(grid)

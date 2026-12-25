@@ -7,8 +7,9 @@ The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
 and ``get_visibility_grid_single_field``, the imaging-weight wrappers
 ``grid_imaging_weights`` and ``degrid_imaging_weights``, the DFT imager's
 ``add_visibility_grid_single_field`` and
-``add_uv_sampling_grid_continuum_single_field``, and the simulator's
-``calculate_visibilities``; the ``[dft]`` sites with
+``add_uv_sampling_grid_continuum_single_field``, the simulator's
+``calculate_visibilities``, and the wrappers ``aw_projection_grid`` and
+``aw_projection_degrid`` of the gridder with beams; the ``[dft]`` sites with
 ``gridder="direct_fourier_transform"``)
 are called in one fresh interpreter on tiny inputs, first with their
 defaults, and ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
@@ -55,6 +56,10 @@ from astroviper.processing_functions.imaging.residual_update.make_visibility_gri
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     get_visibility_grid_single_field,
 )
+from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid import (
+    aw_projection_degrid,
+    aw_projection_grid,
+)
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_prolate_spheroidal import (
     create_prolate_spheroidal_kernel_1D,
 )
@@ -82,6 +87,11 @@ from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,
     SUPPORT,
     build_datasets,
+)
+from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projection_test_data import (
+    kernel_arguments,
+    round_beam_case,
+    w_layers,
 )
 
 ARGS = json.loads(sys.argv[1])
@@ -458,6 +468,29 @@ def vis_inputs():
     }
 
 
+def aw_inputs(degrid):
+    """The first w layer of a mosaic of three pointings with a round beam."""
+
+    def make():
+        case = round_beam_case("circular", (0, 1, 2, 3), (1.1e9,))
+        ms_xds = case.mosaic.ms_xdt
+        shared, n_uv = kernel_arguments(ms_xds, case.img_xds, case.aw_term_xds)
+        shared["w_layer"] = w_layers(shared)[0]
+        grid = np.zeros((1, 1, 4, *n_uv), complex)
+        visibility = np.zeros(ms_xds.VISIBILITY.shape, complex)
+        if degrid:
+            grid += 1.0
+            return {"visibility": visibility, "grid": grid} | shared
+        return {
+            "grid": grid,
+            "normalization": np.zeros((1, 1, 4)),
+            "visibility": visibility + 1.0,
+            "weight": ms_xds.WEIGHT_IMAGING.values,
+        } | shared
+
+    return make
+
+
 def array_peak(name):
     def effect(inputs, result):
         return float(np.abs(inputs[name] if result is None else result).max())
@@ -529,6 +562,12 @@ SITES = {
         peak("POINT_SPREAD_FUNCTION", "img_xds"),
     ),
     "calculate_visibilities": (calculate_visibilities, vis_inputs, array_peak(None)),
+    "aw_projection_grid": (aw_projection_grid, aw_inputs(False), array_peak("grid")),
+    "aw_projection_degrid": (
+        aw_projection_degrid,
+        aw_inputs(True),
+        array_peak("visibility"),
+    ),
 }
 
 
@@ -620,6 +659,8 @@ SITES = (
     "add_visibility_grid_single_field[dft]",
     "add_uv_sampling_grid_continuum_single_field[dft]",
     "calculate_visibilities",
+    "aw_projection_grid",
+    "aw_projection_degrid",
 )
 
 
@@ -651,6 +692,8 @@ TRACES = {
         "dft_image", "dft_image_uv_sampling", 2
     ),
     "calculate_visibilities": _trace("vis", "calculate_visibilities"),
+    "aw_projection_grid": _trace("aw", "aw_projection_grid"),
+    "aw_projection_degrid": _trace("aw", "aw_projection_degrid"),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"

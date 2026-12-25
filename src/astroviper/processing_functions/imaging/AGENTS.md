@@ -303,8 +303,9 @@ FFTs and the factor of the layer.
   the tables, for an estimate of the memory of a task
   (`distributed_applications/imaging/task_memory.py`). `region_psf_bytes` and
   `largest_window` do the same for the regions of a mosaic.
-- `aw_projection_grid` and `aw_projection_degrid` call the C++ kernel.
-  `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are its reference:
+- `aw_projection_grid` and `aw_projection_degrid` call the kernel `aw` of `kernels`:
+  the C++ reference, or its fast version, which is 3 to 7 times as fast.
+  `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the oracle of the C++ one:
   change both together. The docstring of their module has the equations and the
   factors that belong to the image of a w layer.
 - The loops over the w layers are functions of arrays: `aw_projection_image` and

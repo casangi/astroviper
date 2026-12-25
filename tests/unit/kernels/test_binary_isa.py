@@ -82,6 +82,7 @@ FAST_MODULES = [
     "_kernels/fast/grid/_grid_fast_ext",
     "_kernels/fast/hogbom/_hogbom_fast_ext",
     "_kernels/fast/vis/_vis_fast_ext",
+    "_kernels/fast/aw/_aw_fast_ext",
 ]
 #: The fast-kernel modules with no AVX2 unit (no AVX2 code at all).
 BASELINE_FAST_MODULES = [

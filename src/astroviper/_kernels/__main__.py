@@ -41,6 +41,7 @@ FAST_MODULES = {
     "grid": "astroviper._kernels.fast.grid._grid_fast_ext",
     "hogbom": "astroviper._kernels.fast.hogbom._hogbom_fast_ext",
     "vis": "astroviper._kernels.fast.vis._vis_fast_ext",
+    "aw": "astroviper._kernels.fast.aw._aw_fast_ext",
     "weights": "astroviper._kernels.fast.weights._weights_fast_ext",
 }
 DEV_MODULE = "astroviper._kernels.fast.aspclean._aspclean_dev_ext"

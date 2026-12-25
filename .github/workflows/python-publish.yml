@@ -35,7 +35,7 @@ jobs:
   test-wheels:
     # The template's wheel test only imports the package, which loads no compiled module. This job installs this
     # run's wheel for each platform and checks its kernels: the build manifest, --check fast, and that every module
-    # the platform should have is there (seven fast modules everywhere, asp=gpu's host module on Linux). #499
+    # the platform should have is there (eight fast modules everywhere, asp=gpu's host module on Linux). #499
     needs: call-publish
     if: ${{ github.event_name != 'release' }}
     strategy:

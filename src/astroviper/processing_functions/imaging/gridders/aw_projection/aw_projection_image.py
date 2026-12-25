@@ -187,6 +187,7 @@ def aw_projection_image(
                         plane_correlation_index=plane_correlation_index[planes[call]],
                         w_layer=w_layer,
                         processing_function_threads=processing_function_threads,
+                        kernels=kernels,
                         **shared,
                     )
             _add_images_of_layer(
@@ -280,6 +281,7 @@ def aw_projection_predict(
                         plane_correlation_index=plane_correlation_index[planes[call]],
                         w_layer=w_layer,
                         processing_function_threads=processing_function_threads,
+                        kernels=kernels,
                         **shared,
                     )
                     if not is_one:

@@ -86,6 +86,11 @@ SHIMS = {
         "_visibility_kernel_ext",
         ("calculate_visibilities",),
     ),
+    "aw": (
+        f"{_IMAGING}.gridders.aw_projection.aw_projection_grid_cpp",
+        "_aw_projection_grid_ext",
+        ("aw_projection_grid", "aw_projection_degrid"),
+    ),
 }
 
 #: kernel -> (module, switched entries, modules that import the entries by
@@ -101,7 +106,8 @@ SELF_HOOKED = {
 
 #: Selection that names every kernel and runs the reference everywhere.
 ALL_REF = (
-    "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref,vis=ref"
+    "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref,vis=ref,"
+    "aw=ref"
 )
 
 #: Source of ``tiny_hogbom(kernels=None)``: one small ``hogbom.clean_cube`` call
@@ -331,6 +337,47 @@ def tiny_vis(kernels=None, dtype=complex):
         np.arange(16),
     )
     return vis
+"""
+
+
+#: Source of ``tiny_aw(kernels=None)``: one call of each entry of the gridder with beams
+#: through the shim (or through ``resolve``, as ``tiny_hogbom``), of one sample at the
+#: centre of a 16 x 16 grid, with a round beam that has the value 1 in this cell alone.
+TINY_AW = """
+def tiny_aw(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders.aw_projection import (
+        aw_projection_grid_cpp as shim,
+    )
+
+    names = ("aw_projection_grid", "aw_projection_degrid")
+    grid_vis, degrid = (getattr(shim, name) for name in names)
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        grid_vis, degrid = (resolve(kernels, "aw", name) for name in names)
+    one, zero = np.ones(1), np.zeros(1, np.int64)
+    axes = np.broadcast_to(np.eye(2), (1, 2, 2, 2)).copy()
+    table = np.ones((1, 1, 2, 1, 1), np.complex64)
+    shared = (
+        np.zeros((1, 1, 3)), 1.0e9 * one,  # uvw and the frequency
+        *[zero] * 4,  # the time and frequency maps and the correlations
+        zero, zero + 1,  # the antennas of the baseline
+        np.zeros((1, 2)), np.zeros((1, 2, 2)), axes,  # the directions
+        np.zeros((1, 2)), np.zeros((1, 2)), True,  # the angles and the receptors
+        np.zeros(2, np.int64),  # the beam model of each antenna
+        table, np.zeros((1, 1, 1, 1), np.int64), 1.0e9 * one,
+        np.ones((1, 1)), np.ones((1, 3)),  # its support and its steps
+        np.zeros(0, np.int64),  # no Mueller elements: a round beam
+        0.0, np.inf, False,  # one w layer, no w term
+        np.zeros(2), np.array([10.0, 10.0]),  # the centre and the cells
+    )
+    grid, normalization = np.zeros((1, 1, 1, 16, 16), complex), np.zeros((1, 1, 1))
+    vis, weight = np.ones((1, 1, 1, 1), complex), np.ones((1, 1, 1, 1))
+    grid_vis(grid, normalization, vis, weight, *shared)
+    degrid(vis, grid, *shared)
+    return grid, normalization, vis
 """
 
 

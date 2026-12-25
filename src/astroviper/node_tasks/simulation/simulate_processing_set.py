@@ -271,7 +271,8 @@ def simulate_processing_set(
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
         (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
-        (``grid``), the imaging-weight gridder (``weights``) and the visibilities
+        (``grid``), the gridder with the beams of the antennas (``aw``), the
+        imaging-weight gridder (``weights``) and the visibilities
         of point sources with the beam of each antenna (``vis``). It does not
         choose the gridding convolution kernel (the table that ``grid``
         convolves with). ``None`` (default) calls the reference kernels, as
@@ -279,7 +280,7 @@ def simulate_processing_set(
         leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
         tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
         stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
-        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``, ``aw=fast``,
         ``dft_image=fast``, ``dft_image=gpu``, ``vis=fast`` and ``vis=gpu``,
         which agree to rounding, and ``grid=fast`` and ``grid=gpu``, which give
         ``grid=ref1``'s bits on the calls they take; a call they decline (a
