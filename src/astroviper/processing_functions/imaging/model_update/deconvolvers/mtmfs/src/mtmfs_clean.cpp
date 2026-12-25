@@ -195,10 +195,9 @@ bool all_finite(const T* a, std::size_t n) {
 }
 
 template <typename T>
-bool all_finite_taylor_stack(const T* data, int nterms, std::size_t nimg,
-                             std::ptrdiff_t term_stride) {
-    for (int term = 0; term < nterms; ++term)
-        if (!all_finite(data + static_cast<std::ptrdiff_t>(term) * term_stride, nimg)) return false;
+bool all_finite_stack(const T* stack, int n_planes, std::size_t nimg, std::ptrdiff_t stride) {
+    for (int plane = 0; plane < n_planes; ++plane)
+        if (!all_finite(stack + plane * stride, nimg)) return false;
     return true;
 }
 
@@ -214,28 +213,33 @@ struct Work {
     using complex_t = std::complex<T>;
 
     int nx = 0, ny = 0, ncx = 0, nterms = 0, npsf = 0, nscales = 0, threads = 1;
+    TermStrides strides;
     int psf_peak_x = 0, psf_peak_y = 0, psf_support = 0, psf_support_x = 0, psf_support_y = 0;
     float small_scale_bias = 0.0f;
 
     std::vector<float> scales;
     std::vector<T> scale_bias;
     std::vector<Buf<complex_t>> scale_ft;     // the spectrum of each scale, until the search arrays are made
-    std::vector<std::vector<T>> vec_scales;   // the patch of each scale
+    Buf<T> vec_scales;                        // the patch of each scale (scale_patch)
     std::vector<std::vector<double>> mat_a;
     std::vector<std::vector<double>> inv_mat_a;
     std::vector<double> hessian_condition_number;
-    std::vector<std::vector<T>> cube_a;  // the PSF convolved with two scales: patches (patch_index)
+    Buf<T> cube_a;  // the PSF convolved with two scales: patches (psf_patch)
+    Box kept;       // the pixels of a patch of the PSF that cube_a holds
 
     std::size_t nimg() const { return static_cast<std::size_t>(nx) * ny; }
     std::size_t nspec() const { return static_cast<std::size_t>(ny) * ncx; }
-    // The patch of the PSF Taylor order t1 + t2 convolved with the scales s1 and s2.
-    std::size_t patch_index(int t1, int t2, int s1, int s2) const {
+    std::size_t patch_size() const { return static_cast<std::size_t>(psf_support_x) * psf_support_y; }
+    T* scale_patch(int scale) { return vec_scales.data() + static_cast<std::size_t>(scale) * patch_size(); }
+    // The patch of the PSF Taylor order t1 + t2 convolved with the scales s1 and s2, an array on `kept`.
+    T* psf_patch(int t1, int t2, int s1, int s2) {
         const int S1 = std::max(s1, s2), S2 = std::min(s1, s2);
-        return static_cast<std::size_t>(t1 + t2) * (nscales * (nscales + 1) / 2) + (S1 * (S1 + 1) / 2 + S2);
+        const int index = (t1 + t2) * (nscales * (nscales + 1) / 2) + (S1 * (S1 + 1) / 2 + S2);
+        return cube_a.data() + static_cast<std::size_t>(index) * kept.size();
     }
 
     void init(int nt, int inx, int iny, const std::vector<float>& user_scales, float bias,
-              int processing_function_threads) {
+              int processing_function_threads, TermStrides term_strides) {
         check_geometry(nt, inx, iny);
         nterms = nt;
         npsf = 2 * nt - 1;
@@ -246,6 +250,13 @@ struct Work {
         scales = effective_scales(user_scales, nx, ny);
         nscales = static_cast<int>(scales.size());
         small_scale_bias = clamp_small_scale_bias(bias);
+        const std::ptrdiff_t plane = static_cast<std::ptrdiff_t>(nimg());
+        for (std::ptrdiff_t* stride : {&term_strides.residual, &term_strides.model, &term_strides.psf}) {
+            if (*stride == 0) *stride = plane;
+            if (*stride < plane)
+                throw std::invalid_argument("the Taylor-term stride of a stack must be at least ny*nx elements");
+        }
+        strides = term_strides;
     }
 
     // The half spectrum of an image whose rows load(iy, row) writes, on any thread.
@@ -285,9 +296,11 @@ struct Work {
         }
     }
 
-    int setup_from_psf(const T* psf) {
-        if (!all_finite(psf, static_cast<std::size_t>(npsf) * nimg()))
-            throw std::invalid_argument("psf must be finite");
+    // The scales, their patches and spectra, and the place of the PSF's peak.
+    void setup_scales(const T* psf) {
+        if (!all_finite_stack(psf, npsf, nimg(), strides.psf)) throw std::invalid_argument("psf must be finite");
+        // The check of the Taylor Hessian leaves arrays as large as the spectra here.
+        astroviper::give_back_free_memory(nspec() * sizeof(complex_t));
         {
             const T* p0 = psf;
             const std::array<int, 2> support = beam_patch_shape(0.0f, nx, ny, 4.0f, 20.0f);
@@ -321,55 +334,63 @@ struct Work {
             for (int s = 0; s < nscales; ++s)
                 scale_bias[s] = static_cast<T>(1 - small_scale_bias * scales[s] / scales[static_cast<std::size_t>(nscales - 1)]);
 
-        // Row fy of an image into its patch around (cx, cy), which is 0 outside the image.
-        const std::size_t patch_size = static_cast<std::size_t>(psf_support_x) * psf_support_y;
-        auto patch_row = [&](std::vector<T>& patch, int cx, int cy, int fy, const T* row) {
-            const int j = fy - (cy - psf_support_y / 2);
-            if (j < 0 || j >= psf_support_y) return;
-            const int first = cx - psf_support_x / 2;
-            const int i0 = std::max(0, -first), i1 = std::min(psf_support_x, nx - first);
-            if (i1 > i0) std::copy(row + first + i0, row + first + i1, patch.begin() + static_cast<std::size_t>(j) * psf_support_x + i0);
-        };
-
         scale_ft.resize(nscales);
-        vec_scales.assign(nscales, std::vector<T>(patch_size, static_cast<T>(0)));
+        vec_scales.resize(static_cast<std::size_t>(nscales) * patch_size());
+        std::fill_n(vec_scales.data(), vec_scales.size(), static_cast<T>(0));
         {
             Buf<T> scale_img(nimg());
             for (int s = 0; s < nscales; ++s) {
                 make_scale<T>(scale_img.data(), nx, ny, scales[static_cast<std::size_t>(s)]);
                 forward_image(scale_ft[static_cast<std::size_t>(s)], scale_img.data());
                 for (int fy = 0; fy < ny; ++fy)
-                    patch_row(vec_scales[static_cast<std::size_t>(s)], nx / 2, ny / 2, fy,
+                    patch_row(scale_patch(s), patch_box(), nx / 2, ny / 2, fy,
                               scale_img.data() + static_cast<std::size_t>(fy) * nx);
             }
         }
+    }
 
+    // The pixels of a patch.
+    Box patch_box() const { return {0, 0, psf_support_x - 1, psf_support_y - 1}; }
+    // Row fy of an image into the pixels `box` of its patch around (cx, cy), which is 0 outside the image.
+    void patch_row(T* patch, const Box& box, int cx, int cy, int fy, const T* row) const {
+        const int j = fy - (cy - psf_support_y / 2);
+        if (j < box.j0 || j > box.j1) return;
+        const int first = cx - psf_support_x / 2;
+        const int i0 = std::max(box.i0, -first), i1 = std::min(box.i1, nx - 1 - first);
+        if (i1 >= i0) std::copy(row + first + i0, row + first + i1 + 1, patch + box.at(i0, j));
+    }
+
+    // The patches of the PSF and the Hessians. A pixel of the patches is kept where it is at most `reach` pixels
+    // from the centre along x and y.
+    void setup_psf(const T* psf, std::array<int, 2> reach) {
+        const int centre_x = psf_support_x / 2, centre_y = psf_support_y / 2;
+        kept = patch_box().overlap(
+            {centre_x - reach[0], centre_y - reach[1], centre_x + reach[0], centre_y + reach[1]});
         const int nt = nterms;
         const int ns = nscales;
-        const std::size_t peak_local =
-            static_cast<std::size_t>(psf_support_y / 2) * psf_support_x + (psf_support_x / 2);
-        cube_a.assign(static_cast<std::size_t>(npsf) * (ns * (ns + 1) / 2), std::vector<T>());
+        const std::size_t peak_local = kept.at(centre_x, centre_y);
+        cube_a.resize(static_cast<std::size_t>(npsf) * (ns * (ns + 1) / 2) * kept.size());
+        std::fill_n(cube_a.data(), cube_a.size(), static_cast<T>(0));
         mat_a.assign(ns, std::vector<double>(static_cast<std::size_t>(nt) * nt, 0.0));
         inv_mat_a.assign(ns, std::vector<double>(static_cast<std::size_t>(nt) * nt, 0.0));
         hessian_condition_number.assign(ns, 0.0);
 
         {
-            const int first = std::max(0, psf_peak_y - psf_support_y / 2);
-            const int last = std::min(ny, psf_peak_y - psf_support_y / 2 + psf_support_y) - 1;
+            const int first = std::max(0, psf_peak_y - centre_y + kept.j0);
+            const int last = std::min(ny - 1, psf_peak_y - centre_y + kept.j1);
             Buf<complex_t> psf_ft, spec;
             for (int order = 0; order < npsf; ++order) {
-                forward_image(psf_ft, psf + static_cast<std::size_t>(order) * nimg());
+                forward_image(psf_ft, psf + order * strides.psf);
                 for (int s1 = 0; s1 < ns; ++s1)
                     for (int s2 = 0; s2 <= s1; ++s2) {
-                        std::vector<T>& patch = cube_a[patch_index(order, 0, s1, s2)];
-                        patch.assign(patch_size, static_cast<T>(0));
+                        T* patch = psf_patch(order, 0, s1, s2);
                         const complex_t* pf = psf_ft.data();
                         const complex_t* x1 = scale_ft[static_cast<std::size_t>(s1)].data();
                         const complex_t* x2 = scale_ft[static_cast<std::size_t>(s2)].data();
                         inverse(spec, 2, first, last, [&](int kx, int ky) {
                             const std::size_t k = static_cast<std::size_t>(ky) * ncx + kx;
                             return pf[k] * x1[k] * x2[k];
-                        }, [&](int fy, const T* row) { patch_row(patch, psf_peak_x, psf_peak_y, fy, row); });
+                        }, [&](int fy, const T* row) { patch_row(patch, kept, psf_peak_x, psf_peak_y, fy, row); });
                     }
             }
         }
@@ -378,7 +399,7 @@ struct Work {
             for (int t1 = 0; t1 < nt; ++t1)
                 for (int t2 = 0; t2 < nt; ++t2)
                     mat_a[static_cast<std::size_t>(scale)][static_cast<std::size_t>(t1) * nt + t2] =
-                        static_cast<double>(cube_a[patch_index(t1, t2, scale, scale)][peak_local]);
+                        static_cast<double>(psf_patch(t1, t2, scale, scale)[peak_local]);
             const double normalization = mat_a[static_cast<std::size_t>(scale)][0];
             if (!(normalization > 0.0)) {
                 std::ostringstream message;
@@ -406,7 +427,6 @@ struct Work {
             }
             hessian_condition_number[static_cast<std::size_t>(scale)] = condition_number;
         }
-        return 0;
     }
 
     void pack_hessians(std::vector<double>& hessian, std::vector<double>& inverse) const {
@@ -488,12 +508,11 @@ std::vector<ScaleSearch<T, W>> make_searches(const Work<T>& w, const deconvolver
 // each scale, and their scores' storage. The spectrum of a scale is freed after
 // its use.
 template <typename T, typename W>
-void make_right_hand_sides(Work<T>& w, const T* residual, std::ptrdiff_t residual_term_stride,
-                           std::vector<ScaleSearch<T, W>>& searches) {
+void make_right_hand_sides(Work<T>& w, const T* residual, std::vector<ScaleSearch<T, W>>& searches) {
     using complex_t = typename Work<T>::complex_t;
     std::vector<Buf<complex_t>> dirty_ft(static_cast<std::size_t>(w.nterms));
     for (int t = 0; t < w.nterms; ++t)
-        w.forward_image(dirty_ft[static_cast<std::size_t>(t)], residual + static_cast<std::ptrdiff_t>(t) * residual_term_stride);
+        w.forward_image(dirty_ft[static_cast<std::size_t>(t)], residual + t * w.strides.residual);
     Buf<complex_t> spec;
     for (int s = 0; s < w.nscales; ++s) {
         ScaleSearch<T, W>& search = searches[static_cast<std::size_t>(s)];
@@ -544,17 +563,17 @@ float clamp_small_scale_bias(float bias) {
 template <typename T>
 int taylor_hessian(const T* psf, int nterms, int nx, int ny, std::vector<float>& scales, float small_scale_bias,
                    std::vector<double>& hessian, std::vector<double>& inverse_hessian,
-                   std::vector<double>& hessian_condition_number, int& psf_support) {
+                   std::vector<double>& hessian_condition_number, int& psf_support,
+                   std::ptrdiff_t psf_term_stride) {
     Work<T> w;
-    w.init(nterms, nx, ny, scales, small_scale_bias, 1);
-    const int rc = w.setup_from_psf(psf);
+    w.init(nterms, nx, ny, scales, small_scale_bias, 1, {.psf = psf_term_stride});
+    w.setup_scales(psf);
+    w.setup_psf(psf, {0, 0});
     scales = w.scales;
     psf_support = w.psf_support;
-    if (rc == 0) {
-        w.pack_hessians(hessian, inverse_hessian);
-        hessian_condition_number = w.hessian_condition_number;
-    }
-    return rc;
+    w.pack_hessians(hessian, inverse_hessian);
+    hessian_condition_number = w.hessian_condition_number;
+    return 0;
 }
 
 namespace {
@@ -562,8 +581,8 @@ namespace {
 template <typename T, typename W>
 void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvolvers::CleanMask<T>& mask,
                   int max_iter_per_cycle_updated, T gain, T threshold_per_cycle,
-                  const deconvolvers::DivergenceControl<T>& divergence, std::ptrdiff_t residual_term_stride,
-                  bool record_iteration_history, CleanResult<T>& out);
+                  const deconvolvers::DivergenceControl<T>& divergence, bool record_iteration_history,
+                  CleanResult<T>& out);
 
 }  // namespace
 
@@ -571,7 +590,7 @@ template <typename T>
 CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::CleanMask<T>& mask, int nterms, int nx,
                      int ny, const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated,
                      T gain, T threshold_per_cycle, T mask_threshold,
-                     const deconvolvers::DivergenceControl<T>& divergence, std::ptrdiff_t residual_term_stride,
+                     const deconvolvers::DivergenceControl<T>& divergence, TermStrides strides,
                      bool record_iteration_history, int processing_function_threads) {
     if (max_iter_per_cycle_updated < 0) throw std::invalid_argument("max_iter_per_cycle_updated must be >= 0");
     if (!std::isfinite(static_cast<double>(gain)) ||
@@ -584,35 +603,26 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::Cl
         throw std::invalid_argument("fixed gain must be <= 1; gain <= 0 selects adaptive gain");
 
     Work<T> w;
-    w.init(nterms, nx, ny, scales, small_scale_bias, processing_function_threads);
-    if (residual_term_stride == 0) residual_term_stride = static_cast<std::ptrdiff_t>(w.nimg());
-    if (residual_term_stride < static_cast<std::ptrdiff_t>(w.nimg()))
-        throw std::invalid_argument("residual Taylor-term stride must be at least ny*nx elements");
+    w.init(nterms, nx, ny, scales, small_scale_bias, processing_function_threads, strides);
     // A non-finite pixel spreads through every FFT convolution and ends the search as converged.
-    if (!all_finite_taylor_stack(residual, nterms, w.nimg(), residual_term_stride) ||
-        !all_finite(model, static_cast<std::size_t>(nterms) * w.nimg()) ||
+    if (!all_finite_stack(residual, nterms, w.nimg(), w.strides.residual) ||
+        !all_finite_stack(model, nterms, w.nimg(), w.strides.model) ||
         (mask.values != nullptr && !all_finite(mask.values, w.nimg())))
         throw std::invalid_argument("residual, model and mask must be finite");
-    if (w.setup_from_psf(psf) == kSingularHessian)
-        throw std::runtime_error(
-            "MT-Cleaner error : Non-invertible Hessian. Please check if the multi-frequency data "
-            "selection is appropriate for a polynomial fit of the desired order.");
+    w.setup_scales(psf);
 
     CleanResult<T> out;
     out.scales = w.scales;
     out.small_scale_bias = w.small_scale_bias;
     out.psf_support = w.psf_support;
-    w.pack_hessians(out.hessian, out.inverse_hessian);
-    out.hessian_condition_number = w.hessian_condition_number;
 
     // Without a threshold the convolved mask weighs the search with its own values.
     if (mask.given() && !(mask_threshold > static_cast<T>(0)))
         clean_scales<T, T>(w, residual, model, psf, mask, max_iter_per_cycle_updated, gain, threshold_per_cycle,
-                           divergence, residual_term_stride, record_iteration_history, out);
+                           divergence, record_iteration_history, out);
     else
         clean_scales<T, unsigned char>(w, residual, model, psf, mask, max_iter_per_cycle_updated, gain,
-                                       threshold_per_cycle, divergence, residual_term_stride,
-                                       record_iteration_history, out);
+                                       threshold_per_cycle, divergence, record_iteration_history, out);
 
     if (mask.given())
         out.peak_residual = peak_abs_masked<T>(residual, mask, w.nimg());
@@ -630,8 +640,8 @@ namespace {
 template <typename T, typename W>
 void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvolvers::CleanMask<T>& mask,
                   int max_iter_per_cycle_updated, T gain, T threshold_per_cycle,
-                  const deconvolvers::DivergenceControl<T>& divergence, std::ptrdiff_t residual_term_stride,
-                  bool record_iteration_history, CleanResult<T>& out) {
+                  const deconvolvers::DivergenceControl<T>& divergence, bool record_iteration_history,
+                  CleanResult<T>& out) {
     using complex_t = typename Work<T>::complex_t;
     const int ns = w.nscales;
     const int nt = w.nterms;
@@ -639,7 +649,16 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
     const std::size_t nimg = w.nimg();
 
     std::vector<ScaleSearch<T, W>> searches = make_searches<T, W>(w, mask);
-    make_right_hand_sides(w, residual, residual_term_stride, searches);
+    // A component changes the right-hand sides in the searched boxes, at the offsets between two of their pixels.
+    Box all{nx, ny, -1, -1};
+    for (const ScaleSearch<T, W>& search : searches)
+        if (!search.box.empty())
+            all = {std::min(all.i0, search.box.i0), std::min(all.j0, search.box.j0), std::max(all.i1, search.box.i1),
+                   std::max(all.j1, search.box.j1)};
+    w.setup_psf(psf, all.empty() ? std::array<int, 2>{0, 0} : std::array<int, 2>{all.i1 - all.i0, all.j1 - all.j0});
+    w.pack_hessians(out.hessian, out.inverse_hessian);
+    out.hessian_condition_number = w.hessian_condition_number;
+    make_right_hand_sides(w, residual, searches);
 
     T loopgain = (gain > static_cast<T>(0)) ? gain : static_cast<T>(0.5);
     T prev_max = static_cast<T>(0);
@@ -765,7 +784,7 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
             verify_box(blc_psf, trc_psf, psf_shape);
             make_boxes_same_size(blc, trc, blc_psf, trc_psf);
 
-            const std::vector<T>& scale_sub = w.vec_scales[static_cast<std::size_t>(max_scale_index)];
+            const T* scale_sub = w.scale_patch(max_scale_index);
             const int bw = trc[0] - blc[0];
             const int bh = trc[1] - blc[1];
             std::array<T, kMaxTaylorTerms> coeffs{};
@@ -775,7 +794,7 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
             double flux = 0.0;
             for (int t = 0; t < nt; ++t) {
                 const T coeff = coeffs[t];
-                T* mdl = model + static_cast<std::size_t>(t) * nimg;
+                T* mdl = model + t * w.strides.model;
                 T* dlt = delta_model[static_cast<std::size_t>(t)].data();
                 for (int dy = 0; dy <= bh; ++dy)
                     for (int dx = 0; dx <= bw; ++dx) {
@@ -791,18 +810,18 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
             for (int scale = 0; scale < ns; ++scale) {
                 ScaleSearch<T, W>& search = searches[static_cast<std::size_t>(scale)];
                 const Box patch = search.box.overlap({blc[0], blc[1], trc[0], trc[1]});
+                if (patch.empty()) continue;
                 for (int t1 = 0; t1 < nt; ++t1) {
                     T* resid = search.rhs[static_cast<std::size_t>(t1)].data();
                     for (int t2 = 0; t2 < nt; ++t2) {
-                        const std::vector<T>& smooth = w.cube_a[w.patch_index(t1, t2, scale, max_scale_index)];
+                        const T* smooth = w.psf_patch(t1, t2, scale, max_scale_index);
                         const T g = loopgain * coeffs[t2];
-                        for (int iy = patch.j0; iy <= patch.j1; ++iy)
-                            for (int ix = patch.i0; ix <= patch.i1; ++ix) {
-                                const std::size_t kp =
-                                    static_cast<std::size_t>(blc_psf[1] + (iy - blc[1])) * w.psf_support_x +
-                                    (blc_psf[0] + (ix - blc[0]));
-                                resid[search.box.at(ix, iy)] -= smooth[kp] * g;
-                            }
+                        for (int iy = patch.j0; iy <= patch.j1; ++iy) {
+                            T* to = resid + search.box.at(patch.i0, iy);
+                            const T* from =
+                                smooth + w.kept.at(blc_psf[0] + (patch.i0 - blc[0]), blc_psf[1] + (iy - blc[1]));
+                            for (int i = 0; i < patch.width(); ++i) to[i] -= from[i] * g;
+                        }
                     }
                 }
             }
@@ -828,7 +847,7 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
         // The residual after the components: minus the spectrum of each Taylor
         // term of them, which replaces it, times that of each PSF Taylor order.
         searches.clear();
-        w.cube_a.clear();
+        w.cube_a.release();
         std::vector<Buf<complex_t>> model_ft(static_cast<std::size_t>(nt));
         for (int t = 0; t < nt; ++t) {
             w.forward_image(model_ft[static_cast<std::size_t>(t)], delta_model[static_cast<std::size_t>(t)].data());
@@ -836,11 +855,11 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
         }
         Buf<complex_t> psf_ft, spec;
         for (int order = 0; order < w.npsf; ++order) {
-            w.forward_image(psf_ft, psf + static_cast<std::size_t>(order) * nimg);
+            w.forward_image(psf_ft, psf + order * w.strides.psf);
             for (int t2 = std::max(0, order - (nt - 1)); t2 <= std::min(order, nt - 1); ++t2) {
                 const complex_t* pf = psf_ft.data();
                 const complex_t* mf = model_ft[static_cast<std::size_t>(t2)].data();
-                T* d = residual + static_cast<std::ptrdiff_t>(order - t2) * residual_term_stride;
+                T* d = residual + (order - t2) * w.strides.residual;
                 w.inverse(spec, 1, 0, ny - 1, [&](int kx, int ky) {
                     const std::size_t k = static_cast<std::size_t>(ky) * w.ncx + kx;
                     return pf[k] * mf[k];
@@ -876,15 +895,15 @@ void principal_solution(T* residual, const double* inverse_hessian, int nterms, 
 }
 
 template int taylor_hessian<float>(const float*, int, int, int, std::vector<float>&, float, std::vector<double>&,
-                                   std::vector<double>&, std::vector<double>&, int&);
+                                   std::vector<double>&, std::vector<double>&, int&, std::ptrdiff_t);
 template int taylor_hessian<double>(const double*, int, int, int, std::vector<float>&, float, std::vector<double>&,
-                                    std::vector<double>&, std::vector<double>&, int&);
+                                    std::vector<double>&, std::vector<double>&, int&, std::ptrdiff_t);
 template CleanResult<float> clean<float>(float*, float*, const float*, const deconvolvers::CleanMask<float>&, int, int, int,
                                          const std::vector<float>&, float, int, float, float, float,
-                                         const deconvolvers::DivergenceControl<float>&, std::ptrdiff_t, bool, int);
+                                         const deconvolvers::DivergenceControl<float>&, TermStrides, bool, int);
 template CleanResult<double> clean<double>(double*, double*, const double*, const deconvolvers::CleanMask<double>&, int, int, int,
                                            const std::vector<float>&, float, int, double, double, double,
-                                           const deconvolvers::DivergenceControl<double>&, std::ptrdiff_t, bool, int);
+                                           const deconvolvers::DivergenceControl<double>&, TermStrides, bool, int);
 template void principal_solution<float>(float*, const double*, int, int, int);
 template void principal_solution<double>(double*, const double*, int, int, int);
 

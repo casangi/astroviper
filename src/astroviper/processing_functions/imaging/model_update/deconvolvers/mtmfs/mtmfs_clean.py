@@ -11,6 +11,20 @@ from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
 
+def taylor_stack(stack):
+    """The Taylor stack of one polarization as the kernel takes it: the view itself where
+    its spatial planes are contiguous, else (Taylor terms after the image axes) a copy."""
+    import numpy as np
+
+    itemsize, plane_bytes = stack.itemsize, stack[0].nbytes
+    is_native = (
+        stack.strides[1:] == (stack.shape[2] * itemsize, itemsize)
+        and stack.strides[0] >= plane_bytes
+        and stack.strides[0] % itemsize == 0
+    )
+    return stack if is_native else np.array(stack, copy=True, order="C")
+
+
 @shares_param_docs
 def model_update_native_mtmfs(
     img_xds,
@@ -132,7 +146,7 @@ def model_update_native_mtmfs(
     )
     residual = residual_da.values
     psf = psf_da.values
-    ntime, n_taylor_terms, npol, nl, nm = residual.shape
+    ntime, _, npol = residual.shape[:3]
 
     # A read-only source cannot receive the native kernel's residual update.
     # Give the dataset writable storage while preserving its current layout;
@@ -212,35 +226,13 @@ def model_update_native_mtmfs(
     start = time.time()
     for tt in range(ntime):
         for pp in range(npol):
-            residual_view = residual[tt, :, pp, :, :]
-            itemsize = residual_view.dtype.itemsize
-            plane_bytes = nl * nm * itemsize
-            native_layout = (
-                residual_view.flags.writeable
-                and residual_view.strides[2] == itemsize
-                and residual_view.strides[1] == nm * itemsize
-                and residual_view.strides[0] >= plane_bytes
-                and residual_view.strides[0] % itemsize == 0
-            )
-            # Preserve the zero-copy path for canonical image storage. MVC and
-            # external callers may instead place Taylor terms after the image
-            # axes; copy those stacks into the native layout and write them back.
-            residual_work = (
-                residual_view
-                if native_layout
-                else np.array(residual_view, copy=True, order="C")
-            )
-            psf_view = psf[tt, :, pp, :, :]
-            psf_work = (
-                psf_view
-                if psf_view.flags.c_contiguous
-                else np.ascontiguousarray(psf_view)
-            )
-            model_view = model[tt, :, pp, :, :]
-            model_native_layout = model_view.flags.c_contiguous
-            model_work = (
-                model_view if model_native_layout else np.ascontiguousarray(model_view)
-            )
+            # Images with their Taylor terms before the polarizations are cleaned in place.
+            # MVC and external callers may put the terms after the image axes: these stacks
+            # are copied and written back.
+            residual_view, model_view = residual[tt, :, pp], model[tt, :, pp]
+            residual_work = taylor_stack(residual_view)
+            psf_work = taylor_stack(psf[tt, :, pp])
+            model_work = taylor_stack(model_view)
             start_model_flux = float(model_work[0].sum())
             mask_work = np.ascontiguousarray(support[tt, pp])
             selected = support[tt, pp] & np.isfinite(residual_work[0])
@@ -272,9 +264,9 @@ def model_update_native_mtmfs(
                 record_iteration_history=record_iteration_history,
                 processing_function_threads=processing_function_threads,
             )
-            if not native_layout:
+            if residual_work is not residual_view:
                 residual_view[...] = residual_work
-            if not model_native_layout:
+            if model_work is not model_view:
                 model_view[...] = model_work
             final_selected = support[tt, pp] & np.isfinite(residual_work[0])
             model_update_stop_code = int(result["stop_code"])
@@ -404,9 +396,7 @@ def mtmfs_principal_residual_for_restoration(residual_da, psf_da):
     psf_values = psf_ordered.values
     for time_index in range(residual_ordered.sizes["time"]):
         for polarization_index in range(residual_ordered.sizes["polarization"]):
-            psf_stack = np.ascontiguousarray(
-                psf_values[time_index, :, polarization_index]
-            )
+            psf_stack = taylor_stack(psf_values[time_index, :, polarization_index])
             inverse_hessian = mtmfs.hessian(psf_stack)["inverse_hessian"][0]
             residual_stack = np.ascontiguousarray(
                 principal_values[time_index, :, polarization_index]

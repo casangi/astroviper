@@ -882,13 +882,6 @@ class TestArrayValidation:
         with pytest.raises(RuntimeError, match="dtype"):
             mtmfs.clean(residual, make_psf_stack(2, 48, 40, np.float64), model)
 
-    def test_psf_non_contiguous_raises(self):
-        residual = np.zeros((2, 40, 48), dtype=np.float32)
-        model = np.zeros_like(residual)
-        big = make_psf_stack(2, 96, 40)
-        with pytest.raises(RuntimeError, match="C-contiguous"):
-            mtmfs.clean(residual, big[:, :, ::2], model)
-
     def test_residual_dtype_mismatch_raises(self):
         residual = make_dirty_stack(2, 48, 40)
         model = np.zeros_like(residual)
@@ -898,45 +891,45 @@ class TestArrayValidation:
         with pytest.raises(RuntimeError, match="dtype"):
             mtmfs.clean(residual, psf, model.astype(np.float64))
 
-    def test_non_contiguous_residual_raises(self):
-        residual = np.zeros((2, 40, 96), dtype=np.float32)
-        model = np.zeros((2, 40, 48), dtype=np.float32)
-        with pytest.raises(RuntimeError, match="C-contiguous"):
-            mtmfs.clean(residual[:, :, ::2], make_psf_stack(2, 48, 40), model)
+    @pytest.mark.parametrize("nterms", [1, 2, 3])
+    def test_stacks_of_one_polarization_are_used_without_copy(self, nterms):
+        """The Taylor stacks of a polarization of larger images: the same bits as with stacks
+        of their own, and the other polarization stays as it is."""
+        images = [
+            np.repeat(stack[:, None], 2, axis=1)
+            for stack in (
+                make_dirty_stack(nterms, 48, 40),
+                make_psf_stack(nterms, 48, 40),
+                np.zeros((nterms, 40, 48), dtype=np.float32),
+            )
+        ]
+        before = [image.copy() for image in images]
+        residual, psf, model = (image[:, 1].copy() for image in images)
+        views = [image[:, 1] for image in images]
+        assert nterms == 1 or not any(view.flags.c_contiguous for view in views)
+        options = {"max_iter_per_cycle_updated": 5, "gain": 0.1, "scales": [0.0, 3.0]}
 
-    def test_taylor_strided_residual_updates_parent_without_copy(self):
-        dirty = make_dirty_stack(2, 48, 40)
-        psf = make_psf_stack(2, 48, 40)
-        expected_residual = dirty.copy()
-        expected_model = np.zeros_like(dirty)
-        expected = mtmfs.clean(
-            expected_residual,
-            psf,
-            expected_model,
-            max_iter_per_cycle_updated=1,
-            gain=0.1,
-        )
+        expected = mtmfs.clean(residual, psf, model, **options)
+        actual = mtmfs.clean(*views, **options)
 
-        parent = np.zeros((1, 2, 2, 40, 48), dtype=np.float32)
-        parent[0, :, 1] = dirty
-        residual_view = parent[0, :, 1]
-        assert not residual_view.flags.c_contiguous
-        assert residual_view.strides[1:] == dirty.strides[1:]
-        model = np.zeros_like(dirty)
+        assert expected["iterations_performed"] == 5
+        np.testing.assert_equal(actual, expected)
+        for view, own in zip(views, (residual, psf, model), strict=True):
+            np.testing.assert_array_equal(view, own)
+        for image, old in zip(images, before, strict=True):
+            np.testing.assert_array_equal(image[:, 0], old[:, 0])
+        np.testing.assert_equal(mtmfs.hessian(views[1]), mtmfs.hessian(psf))
 
-        actual = mtmfs.clean(
-            residual_view,
-            psf,
-            model,
-            max_iter_per_cycle_updated=1,
-            gain=0.1,
-        )
-
-        np.testing.assert_array_equal(parent[0, :, 0], 0.0)
-        np.testing.assert_allclose(residual_view, expected_residual)
-        np.testing.assert_allclose(model, expected_model)
-        assert actual["iterations_performed"] == expected["iterations_performed"]
-        assert actual["peak_residual"] == pytest.approx(expected["peak_residual"])
+    def test_stacks_whose_images_are_not_contiguous_are_refused(self):
+        stacks = {
+            "residual": np.zeros((2, 40, 48), dtype=np.float32),
+            "psf": make_psf_stack(2, 48, 40),
+            "model": np.zeros((2, 40, 48), dtype=np.float32),
+        }
+        for name, stack in stacks.items():
+            wide = np.repeat(stack, 2, axis=2)[:, :, ::2]
+            with pytest.raises(RuntimeError, match=f"{name} spatial planes must be C-"):
+                mtmfs.clean(**(stacks | {name: wide}))
 
     def test_readonly_arrays_raise(self):
         residual = make_dirty_stack(2, 48, 40)

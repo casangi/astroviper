@@ -300,6 +300,24 @@ def test_spatial_block_batches_keep_correct_mode_locations(
     assert result["worst_mode"]["frequency_m"] == 64
 
 
+def test_single_precision_transfers_give_the_digits_of_double_precision():
+    psfs = np.fft.ifftshift(coupled_psfs(size=96, coupling=0.5), axes=(1, 2))
+    transfer = np.fft.rfft2(psfs).astype(np.complex64)
+    assert transfer[0].size > 4096  # more than one block of modes
+    single, double = (
+        check_spatial_hessian_blocks(
+            values,
+            np.fft.fftfreq(96),
+            np.fft.rfftfreq(96),
+            precision="float32",
+            frequency_units="cycles_per_pixel",
+        )
+        for values in (transfer, transfer.astype(np.complex128))
+    )
+    assert single == double
+    assert single["assessed_mode_count"] > 0
+
+
 def test_frequency_dependent_gaussian_width_changes_spatial_coupling(
     diagnostic_warnings,
 ):

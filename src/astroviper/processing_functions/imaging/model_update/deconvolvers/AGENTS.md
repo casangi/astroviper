@@ -48,6 +48,9 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   depend on it.
 - A sum over an image is in the order of its rows. An array is not necessary for
   that: `irfft_rows_in_order` gives the rows in their order.
+- malloc can keep the arrays that a step before the kernel has freed. A kernel
+  with large arrays gives this memory back first (`give_back_free_memory` in
+  `processing_functions/include/work_buffer.hpp`).
 
 ## Asp
 
@@ -72,7 +75,7 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
 
 ## MT-MFS
 
-- The spatial planes of the residual must be contiguous. The stride between
-  Taylor terms can be larger than one plane, so that one polarization can be a
-  view of the image.
+- The spatial planes of the residual, the PSF and the model must be contiguous.
+  The stride between Taylor terms can be larger than one plane, so that one
+  polarization can be a view of the image.
 - `prepare_restoration` gives the residual that the restore adds to the model.

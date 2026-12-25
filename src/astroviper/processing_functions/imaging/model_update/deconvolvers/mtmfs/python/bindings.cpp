@@ -38,24 +38,33 @@ py::buffer_info check_array(py::array& arr, const char* name, const std::vector<
     return info;
 }
 
+// A Taylor stack, whose terms may lie farther apart than a plane.
 template <typename T>
-py::buffer_info check_strided_residual(py::array& arr, const std::vector<py::ssize_t>& shape) {
-    astroviper::require_dtype<T>(arr, "residual");
-    if (!arr.writeable()) throw std::runtime_error("residual must be writeable (modified in place)");
-    py::buffer_info info = arr.request(true);
-    if (info.ndim != 3) throw std::runtime_error("residual must be a 3-D array");
+py::buffer_info check_taylor_stack(py::array& arr, const char* name, const std::vector<py::ssize_t>& shape,
+                                   bool writable) {
+    astroviper::require_dtype<T>(arr, name);
+    if (writable && !arr.writeable())
+        throw std::runtime_error(std::string(name) + " must be writeable (modified in place)");
+    py::buffer_info info = arr.request(writable);
+    if (info.ndim != 3) throw std::runtime_error(std::string(name) + " must be a 3-D array");
     for (int d = 0; d < 3; ++d)
         if (info.shape[d] != shape[d])
-            throw std::runtime_error("residual has wrong shape; expected (" + std::to_string(shape[0]) + ", " +
-                                     std::to_string(shape[1]) + ", " + std::to_string(shape[2]) + ")");
+            throw std::runtime_error(std::string(name) + " has wrong shape; expected (" + std::to_string(shape[0]) +
+                                     ", " + std::to_string(shape[1]) + ", " + std::to_string(shape[2]) + ")");
 
     const py::ssize_t itemsize = static_cast<py::ssize_t>(sizeof(T));
     const py::ssize_t plane_bytes = shape[1] * shape[2] * itemsize;
     if (info.strides[2] != itemsize || info.strides[1] != shape[2] * itemsize ||
-        info.strides[0] < plane_bytes || info.strides[0] % itemsize != 0)
-        throw std::runtime_error(
-            "residual spatial planes must be C-contiguous with a positive Taylor-term stride (no copy is made)");
+        (shape[0] > 1 && (info.strides[0] < plane_bytes || info.strides[0] % itemsize != 0)))
+        throw std::runtime_error(std::string(name) + " spatial planes must be C-contiguous with a positive "
+                                 "Taylor-term stride (no copy is made)");
     return info;
+}
+
+// Its distance of the terms in values, or 0 (one plane) for a stack of one term.
+template <typename T>
+std::ptrdiff_t term_stride(const py::buffer_info& stack) {
+    return stack.shape[0] > 1 ? stack.strides[0] / static_cast<py::ssize_t>(sizeof(T)) : 0;
 }
 
 struct MemoryInterval {
@@ -114,9 +123,9 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     const std::vector<py::ssize_t> stack = {nterms, ny, nx};
     const std::vector<py::ssize_t> psf_shape = {2 * nterms - 1, ny, nx};
 
-    py::buffer_info ri = check_strided_residual<T>(residual, stack);
-    py::buffer_info mi = check_array<T>(model, "model", stack, true);
-    py::buffer_info pi = check_array<T>(psf, "psf", psf_shape, false);
+    py::buffer_info ri = check_taylor_stack<T>(residual, "residual", stack, true);
+    py::buffer_info mi = check_taylor_stack<T>(model, "model", stack, true);
+    py::buffer_info pi = check_taylor_stack<T>(psf, "psf", psf_shape, false);
     auto overlaps = [](const py::buffer_info& a, const py::buffer_info& b) {
         const MemoryInterval ai = memory_interval(a);
         const MemoryInterval bi = memory_interval(b);
@@ -161,8 +170,8 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
         result = mtmfs::clean<T>(res, mod, psf_ptr, mask, nterms, nx, ny, scales, small_scale_bias,
                                  max_iter_per_cycle_updated, static_cast<T>(gain), static_cast<T>(threshold_per_cycle),
                                  static_cast<T>(mask_threshold), divergence,
-                                 ri.strides[0] / static_cast<py::ssize_t>(sizeof(T)), record_iteration_history,
-                                 processing_function_threads);
+                                 {term_stride<T>(ri), term_stride<T>(mi), term_stride<T>(pi)},
+                                 record_iteration_history, processing_function_threads);
     }
 
     const int nscales = static_cast<int>(result.scales.size());
@@ -216,7 +225,7 @@ py::dict hessian_impl(py::array psf, const std::vector<float>& scales, float sma
     int npsf, ny, nx;
     stack_dims(psf, "psf", npsf, ny, nx, true);
     const int nterms = npsf / 2 + 1;
-    py::buffer_info pi = check_array<T>(psf, "psf", {npsf, ny, nx}, false);
+    py::buffer_info pi = check_taylor_stack<T>(psf, "psf", {npsf, ny, nx}, false);
 
     std::vector<float> eff = scales;
     std::vector<double> H, invH, condition_number;
@@ -225,7 +234,7 @@ py::dict hessian_impl(py::array psf, const std::vector<float>& scales, float sma
     {
         py::gil_scoped_release release;
         rc = mtmfs::taylor_hessian<T>(static_cast<const T*>(pi.ptr), nterms, nx, ny, eff, small_scale_bias, H, invH,
-                                      condition_number, support);
+                                      condition_number, support, term_stride<T>(pi));
     }
     if (rc == mtmfs::kSingularHessian)
         throw std::runtime_error(
@@ -278,10 +287,9 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
 
     m.def("clean", &clean_dispatch,
           "One MTMFS model update in place, with 1 <= nterms <= 4. residual and model are (nterms, ny, nx) "
-          "writeable arrays of the same dtype (float32 or float64). Each residual spatial plane must be "
-          "C-contiguous; the Taylor-term axis may be strided so views into a larger image are updated without "
-          "a copy. model must be fully C-contiguous. psf is "
-          "(2*nterms-1, ny, nx), read-only. mask is an optional (ny, nx) array of the same "
+          "writeable arrays of the same dtype (float32 or float64), and psf is (2*nterms-1, ny, nx), read-only. "
+          "Each spatial plane must be C-contiguous; the Taylor-term axis may be strided, so that views into larger "
+          "images are used without a copy. mask is an optional (ny, nx) array of the same "
           "dtype or bool, or None. scales are pixel sizes (empty -> [0]; otherwise 0 is required; sorted and de-duplicated; "
           "sizes larger than half the image are dropped). small_scale_bias is clamped to "
           "[-1, 1]. gain <= 0 selects casacore adaptive gain. max_iter_per_cycle_updated [CASA cycleniter] caps "
@@ -318,7 +326,8 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
           py::arg("processing_function_threads") = 1);
 
     m.def("hessian", &hessian_dispatch,
-          "Taylor Hessians and inverses for a (2*nterms-1, ny, nx) PSF stack, with 1 <= nterms <= 4. Returns a dict "
+          "Taylor Hessians and inverses for a (2*nterms-1, ny, nx) PSF stack, with 1 <= nterms <= 4, whose "
+          "Taylor-term axis may be strided. Returns a dict "
           "with hessian and inverse_hessian of shape (nscales, nterms, nterms) float64, the per-scale "
           "infinity-norm hessian_condition_number, plus scales, small_scale_bias, psf_support and nterms.",
           py::arg("psf"), py::arg("scales") = std::vector<float>{}, py::arg("small_scale_bias") = 0.0f);

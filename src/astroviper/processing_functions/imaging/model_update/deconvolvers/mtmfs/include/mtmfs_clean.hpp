@@ -21,10 +21,10 @@
 // spectra are made where they are used and freed there (mtmfs_clean.cpp).
 //
 // Layout: row-major (ny, nx), pixel (ix, iy) at iy*nx + ix. Taylor stacks
-// are (nterms, ny, nx); the PSF stack is (2*nterms-1, ny, nx). Residual
-// spatial planes must be contiguous, but residual_term_stride may exceed
-// ny*nx so a polarization slice of a larger image can be updated without a
-// copy. Model and PSF stacks remain fully contiguous.
+// are (nterms, ny, nx); the PSF stack is (2*nterms-1, ny, nx). The spatial
+// planes are contiguous. The distance of the terms may exceed ny*nx
+// (TermStrides), so that the stacks of a polarization are slices of larger
+// images.
 
 #include <cstddef>
 #include <vector>
@@ -45,6 +45,12 @@ enum StopCode : int {
 
 constexpr int kSingularHessian = -2;
 constexpr int kMaxTaylorTerms = 4;
+
+// The distance of the Taylor terms of each stack in values, at least ny * nx;
+// 0 stands for ny * nx.
+struct TermStrides {
+    std::ptrdiff_t residual = 0, model = 0, psf = 0;
+};
 
 template <typename T>
 struct CleanResult {
@@ -84,7 +90,8 @@ template <typename T>
 int taylor_hessian(const T* psf, int nterms, int nx, int ny, std::vector<float>& scales,
                    float small_scale_bias, std::vector<double>& hessian,
                    std::vector<double>& inverse_hessian,
-                   std::vector<double>& hessian_condition_number, int& psf_support);
+                   std::vector<double>& hessian_condition_number, int& psf_support,
+                   std::ptrdiff_t psf_term_stride = 0);
 
 // One MTMFS model update in place (MultiTermMatrixCleaner::mtclean).
 //   residual : (nterms, ny, nx) in/out
@@ -101,7 +108,7 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::Cl
                      int nx, int ny,
                      const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated, T gain,
                      T threshold_per_cycle, T mask_threshold,
-                     const deconvolvers::DivergenceControl<T>& divergence, std::ptrdiff_t residual_term_stride = 0,
+                     const deconvolvers::DivergenceControl<T>& divergence, TermStrides strides = {},
                      bool record_iteration_history = false, int processing_function_threads = 1);
 
 // residual[t1] = sum_t2 inverse_hessian[t1, t2] * residual[t2] in place
@@ -112,19 +119,19 @@ void principal_solution(T* residual, const double* inverse_hessian, int nterms, 
 
 extern template int taylor_hessian<float>(const float*, int, int, int, std::vector<float>&, float,
                                           std::vector<double>&, std::vector<double>&,
-                                          std::vector<double>&, int&);
+                                          std::vector<double>&, int&, std::ptrdiff_t);
 extern template int taylor_hessian<double>(const double*, int, int, int, std::vector<float>&, float,
                                            std::vector<double>&, std::vector<double>&,
-                                           std::vector<double>&, int&);
+                                           std::vector<double>&, int&, std::ptrdiff_t);
 extern template CleanResult<float> clean<float>(float*, float*, const float*,
                                                 const deconvolvers::CleanMask<float>&, int, int, int,
                                                 const std::vector<float>&, float, int, float, float, float,
-                                                const deconvolvers::DivergenceControl<float>&, std::ptrdiff_t, bool,
+                                                const deconvolvers::DivergenceControl<float>&, TermStrides, bool,
                                                 int);
 extern template CleanResult<double> clean<double>(double*, double*, const double*,
                                                 const deconvolvers::CleanMask<double>&, int, int, int,
                                                   const std::vector<float>&, float, int, double, double, double,
-                                                  const deconvolvers::DivergenceControl<double>&, std::ptrdiff_t, bool,
+                                                  const deconvolvers::DivergenceControl<double>&, TermStrides, bool,
                                                   int);
 extern template void principal_solution<float>(float*, const double*, int, int, int);
 extern template void principal_solution<double>(double*, const double*, int, int, int);

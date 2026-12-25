@@ -1115,10 +1115,10 @@ def check_model_products(
             raise TypeError(
                 "Floating masks must use the residual precision; Boolean masks are also accepted."
             )
-        # A non-finite mask has no defined support. Check the actual values
-        # even for trusted configuration, before any comparison or bool cast
-        # can hide NaNs. Empty finite support remains valid for derived masks.
-        if not np.all(np.isfinite(mask.values)):
+        # A mask of numbers with a non-finite one has no defined support. Check the
+        # actual values even for trusted configuration, before any comparison or bool
+        # cast can hide NaNs. Empty finite support remains valid for derived masks.
+        if mask.dtype != bool and not np.all(np.isfinite(mask.values)):
             raise ValueError("Mask contains non-finite values.")
         for dim in mask.dims:
             if mask.sizes[dim] not in (1, residual.sizes[dim]):
@@ -1195,6 +1195,9 @@ def check_model_products(
         check_psf_spatial_hessian,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean import (
+        taylor_stack,
+    )
 
     psf_values = psf.transpose(*psf_dims).values
     fft_backend = config.get("fft_backend", "numpy")
@@ -1244,7 +1247,7 @@ def check_model_products(
             # not a scientific accuracy target; native guards remain active.
             try:
                 result = mtmfs.hessian(
-                    np.ascontiguousarray(psf_values[time_index, :, polarization_index]),
+                    taylor_stack(psf_values[time_index, :, polarization_index]),
                     scales=scales,
                     small_scale_bias=controls.get("small_scale_bias", 0.0),
                 )

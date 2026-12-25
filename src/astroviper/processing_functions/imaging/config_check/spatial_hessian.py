@@ -76,15 +76,22 @@ def check_spatial_hessian_blocks(
     relative_tolerance = nterms * epsilon
     values = transfer.reshape(transfer.shape[0], -1)
 
+    # The modes in blocks: the transfers can be the largest arrays of a model update, so
+    # they stay in their own precision and only a block is in double precision.
+    def blocks():
+        for start in range(0, values.shape[1], 4096):
+            yield start, values[:, start : start + 4096].astype(np.complex128)
+
     # --- Spatial support ---
     # Interferometers need not measure every image-grid Fourier mode. A weak
     # order-zero response is missing support, not evidence that the requested
     # Taylor model is invalid. Use a working-precision relative floor rather
     # than inverting those modes or imposing a scientific bandwidth cutoff.
     # The floor is a numerical convention, not a sensitivity/noise estimate.
-    support_scale = float(np.max(np.abs(values[0])))
-    support_tolerance = relative_tolerance * support_scale
-    order_scales = np.max(np.abs(values), axis=1)
+    order_scales = np.max(
+        [np.max(np.abs(block), axis=1) for _, block in blocks()], axis=0
+    )
+    support_tolerance = relative_tolerance * float(order_scales[0])
     if hermitian_absolute_tolerance is None:
         hermitian_tolerance = relative_tolerance * order_scales
     else:
@@ -145,8 +152,7 @@ def check_spatial_hessian_blocks(
     # Assemble only bounded batches of p-by-p matrices. Never allocate the
     # (p * n_pixels)-squared spatial Hessian. The Fourier PSFs remain read-only.
     order_indices = np.add.outer(np.arange(nterms), np.arange(nterms))
-    for start in range(0, values.shape[1], 4096):
-        block_values = values[:, start : start + 4096]
+    for start, block_values in blocks():
         indices = np.arange(start, start + block_values.shape[1])
         supported = np.abs(block_values[0]) > support_tolerance
         result["unsupported_mode_count"] += int((~supported).sum())
@@ -470,18 +476,19 @@ def check_psf_spatial_hessian(
 
     # Center-to-origin shifting removes the common Fourier phase. No PSF
     # symmetrization or projection onto real transfer values is performed.
-    transfer = np.empty(
-        (psf.shape[0], psf.shape[1], psf.shape[2] // 2 + 1), dtype=np.complex128
-    )
+    transfer = None
     for order in range(psf.shape[0]):
         # Reduce one plane at a time, avoiding another full Taylor stack.
         absolute_scale = np.sum(np.abs(psf[order]), dtype=np.float64)
         hermitian_tolerance[order] = fft_relative_tolerance * absolute_scale
-        transfer[order] = fft.rfft2(
+        spectrum = fft.rfft2(
             fft.ifftshift(psf[order]),
             processing_function_threads=1,
             fft_backend=fft_backend,
         )
+        if transfer is None:
+            transfer = np.empty((psf.shape[0], *spectrum.shape), dtype=spectrum.dtype)
+        transfer[order] = spectrum
     result = check_spatial_hessian_blocks(
         transfer,
         fft.fftfreq(psf.shape[1], d=cells[0]),
