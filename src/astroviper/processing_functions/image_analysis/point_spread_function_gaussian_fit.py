@@ -94,6 +94,8 @@ def point_spread_function_gaussian_fit(
     Notes:
     -----
     - Returns NaN values for beam parameters if the fitting fails
+    - A plane without data, whose pixels are all 0, has no beam: its parameters are 0
+      with both fitting methods. The common beam of a cube leaves it out.
     - L-BFGS-B optimization method is used with bounds on parameters
     - Fitted covariance is transformed from the resampled grid to angular
       coordinates before extracting the major/minor FWHM and position angle.
@@ -159,12 +161,18 @@ def point_spread_function_gaussian_fit(
             fit_psf_beam,
         )
 
-        ellipse_params = fit_psf_beam(
-            img_xds[psf_name].values,
-            delta,
-            psfcutoff=cutoff,
-            processing_function_threads=processing_function_threads,
-        )
+        psf = img_xds[psf_name].values
+        # The fit of CASA refuses a plane without data.
+        has_data = np.array([psf[plane].any() for plane in np.ndindex(psf.shape[:3])])
+        has_data = has_data.reshape(psf.shape[:3])
+        ellipse_params = np.zeros((*psf.shape[:3], 3))
+        if has_data.any():
+            ellipse_params[has_data] = fit_psf_beam(
+                psf if has_data.all() else psf[has_data][None, None],
+                delta,
+                psfcutoff=cutoff,
+                processing_function_threads=processing_function_threads,
+            ).reshape(-1, 3)
     elif fitting_method == "astroviper":
         ellipse_params = psf_gaussian_fit_core(
             img_xds[psf_name].values,
@@ -584,6 +592,11 @@ def psf_gaussian_fit_core(
         # Pre-compute mask and masked PSF values once per slice
         psf_mask = ~np.isnan(interp_image_to_fit.ravel())
         psf_ravel_masked = interp_image_to_fit.ravel()[psf_mask]
+        if not psf_mask.any():
+            # The minimizer would return its first guess as the beam.
+            has_data = image_to_fit[time, chan, pol].any()
+            ellipse_params[time, chan, pol] = np.nan if has_data else 0.0
+            return
 
         res = optimize.minimize(
             beam_chi2,

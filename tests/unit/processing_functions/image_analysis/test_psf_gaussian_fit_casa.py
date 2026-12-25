@@ -2,7 +2,12 @@
 
 import numpy as np
 import pytest
+import xarray as xr
 
+from astroviper.processing_functions.image_analysis.common_beam import common_beam
+from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
+    point_spread_function_gaussian_fit,
+)
 from astroviper.processing_functions.image_analysis.psf_gaussian_fit_cpp import (
     casa_psf_fit_available,
     fit_psf_beam,
@@ -85,12 +90,7 @@ def test_peak_checks():
 def test_pipeline_fitting_method(tmp_path):
     """fitting_method='casa' is selectable in the fit processing function and
     agrees with the astroviper fit on a clean synthetic PSF."""
-    import xarray as xr
     from xradio.image import make_empty_sky_image
-
-    from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
-        point_spread_function_gaussian_fit,
-    )
 
     cell = np.array([-1.0, 1.0]) * ARCSEC
     img_xds = make_empty_sky_image(
@@ -142,6 +142,34 @@ def test_pipeline_fitting_method(tmp_path):
             image_data_group_out_name="residual",
             fitting_method="bogus",
         )
+
+
+@pytest.mark.parametrize("method", ["astroviper", "casa"])
+def test_a_plane_without_data_has_no_beam(method):
+    """Its parameters are 0. The other planes keep their beams, and the common beam leaves
+    it out."""
+    psf = np.stack(
+        [
+            elliptical_gaussian_kernel(64, 64, major, 4.0, 0.3, np.float64)
+            for major in (6.0, 5.0)
+        ]
+    )
+
+    def fit(planes):
+        img_xds = xr.Dataset(
+            {"PSF": (("time", "frequency", "polarization", "l", "m"), planes)},
+            coords={"l": -ARCSEC * np.arange(64), "m": ARCSEC * np.arange(64)},
+            attrs={"data_groups": {"image": {"point_spread_function": "PSF"}}},
+        )
+        point_spread_function_gaussian_fit(img_xds, fitting_method=method)
+        return img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION
+
+    expected = fit(psf[None, :, None])
+    beams = fit(np.insert(psf, 1, 0.0, axis=0)[None, :, None])
+    assert not beams[0, 1].any()
+    np.testing.assert_array_equal(beams[0, [0, 2]], expected[0])
+    np.testing.assert_array_equal(common_beam(beams), common_beam(expected))
+    assert not fit(np.zeros((1, 2, 1, 64, 64))).any()
 
 
 def test_psf_fit_native_alignment_contract(unaligned_array):

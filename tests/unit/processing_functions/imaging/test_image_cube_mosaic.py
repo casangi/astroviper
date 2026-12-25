@@ -283,13 +283,12 @@ def test_flags_a_dead_antenna_and_a_channel_without_data():
         center=CENTERS["circular"],
         frequency=(3.0e9, 3.1e9),
         cycle_controls=TWO_BY_TWO_REGIONS,
-        # The other method raises an error for a channel without data.
-        psf_fitting_method="astroviper",
     )
     error = _largest(field.errors(img_xds.isel(frequency=[0]), mosaic.SOURCES))
     assert error["residual"] < 1e-6 and error["model"] < 1e-6, error
     empty = img_xds.isel(frequency=1)
-    for name in ("SKY_RESIDUAL", "SKY_MODEL", "PRIMARY_BEAM", "MASK"):
+    fitted_beam = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+    for name in ("SKY_RESIDUAL", "SKY_MODEL", "PRIMARY_BEAM", "MASK", fitted_beam):
         assert not empty[name].any(), name
     assert np.isnan(empty.SKY_RESTORED_PRIMARY_BEAM_CORRECTED).all()
     for plane, fields in record.items():
