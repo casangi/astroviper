@@ -37,6 +37,8 @@ def make_round_beam(
     frequency: np.ndarray,
     elevation: float | None = None,
     processing_function_threads: int = 1,
+    *,
+    antenna_weight: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The mean power beam of the antennas, made round and cut at its first minimum.
 
@@ -67,6 +69,10 @@ def make_round_beam(
         aperture model that depends on it.
     processing_function_threads : int, optional
         Threads that sample the beam models. The result does not depend on it.
+    antenna_weight : np.ndarray, [n_frequency, n_antenna], optional
+        The part of each antenna in the mean at each frequency, not negative and with a
+        sum above 0. An antenna without any weight does not count at all. All are equal by
+        default.
 
     Returns
     -------
@@ -82,8 +88,15 @@ def make_round_beam(
         If a model needs the elevation, or if the beam does not fall from its centre.
     """
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
-    used, n_antenna = np.unique(beam_model_map, return_counts=True)
+    beam_model_map = np.asarray(beam_model_map)
+    if antenna_weight is None:
+        antenna_weight = np.ones((frequency.size, beam_model_map.size))
+    antenna_weight = np.asarray(antenna_weight)
+    used = np.unique(beam_model_map[antenna_weight.any(axis=0)])
     models = [beam_without_end(packed_beam_models[i_model]) for i_model in used]
+    model_weight = np.array(
+        [antenna_weight[:, beam_model_map == i].sum(axis=1) for i in used]
+    )
     if elevation is None:
         if any(np.size(model.get("elevation", 0.0)) > 1 for model in models):
             raise ValueError(
@@ -99,7 +112,7 @@ def make_round_beam(
     lm = np.stack([np.outer(radius, f(angle)) for f in (np.cos, np.sin)], axis=-1)
 
     power = np.zeros((frequency.size, n_radius))
-    for model, n in zip(models, n_antenna, strict=True):
+    for model, weight in zip(models, model_weight, strict=True):
         jones = sample_jones_cpp(
             model,
             lm.reshape(-1, 2),
@@ -108,9 +121,12 @@ def make_round_beam(
             processing_function_threads,
         )
         of_direction = np.sum(np.abs(jones) ** 2, axis=-1)
-        power += n * of_direction.reshape(*lm.shape[:2], -1).mean(axis=1).T
+        of_radius = of_direction.reshape(*lm.shape[:2], -1).mean(axis=1).T
+        power += weight[:, None] * of_radius
     power /= power[:, :1]
-    valid_radius = min(model["max_rad_1GHz"] for model in models) / (frequency / 1e9)
+    max_rad_1ghz = np.array([model["max_rad_1GHz"] for model in models])
+    max_rad_1ghz = np.where(model_weight > 0, max_rad_1ghz[:, None], np.inf)
+    valid_radius = max_rad_1ghz.min(axis=0) / (frequency / 1e9)
     falls = (np.diff(power) < 0) & (radius[1:] < valid_radius[:, None])
     end = np.where(falls.all(axis=1), n_radius - 1, np.argmin(falls, axis=1))
     if not end.all():

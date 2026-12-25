@@ -17,6 +17,10 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     resolve_imaging_beam_params,
 )
+from astroviper.processing_functions.imaging.weight_statistics import (
+    BLOCK_SAMPLES,
+    valid_sample_mask,
+)
 
 # The overlap is calculated for this number of pixels at once: 8 MB for each array.
 _BLOCK_PIXELS = 1 << 20
@@ -44,11 +48,10 @@ def round_beam_radius(ps_xdt, beam_models, beam_params, frequency):
     Returns
     -------
     float, rad
-        Of the beam from
-        :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
-        the mean over the antennas with a baseline, at their mean elevation.
+        Of the beam from :func:`mean_round_beam`, in which all integrations of the antennas
+        with a baseline count alike.
     """
-    radius, _ = _round_beam(ps_xdt, beam_models, beam_params, frequency)
+    radius, _ = mean_round_beam(ps_xdt, beam_models, beam_params, frequency)
     return float(radius[-1])
 
 
@@ -73,7 +76,7 @@ def default_psf_region_size(ps_xdt, beam_models, beam_params, frequency):
     -------
     float, rad
     """
-    radius, power_beam = _round_beam(ps_xdt, beam_models, beam_params, frequency)
+    radius, power_beam = mean_round_beam(ps_xdt, beam_models, beam_params, frequency)
     return 0.5 * float(round_beam_width(radius, power_beam[0]))
 
 
@@ -82,34 +85,135 @@ def round_beam_width(radius, power_beam):
     return 2.0 * np.interp(-0.5, -power_beam, radius)
 
 
-def _round_beam(ps_xdt, beam_models, beam_params, frequency):
-    """The radius ``[n_radius]`` and the power beam ``[1, n_radius]`` at one frequency."""
-    beam_model_map, elevation = [], []
-    for ms_xdt in ps_xdt.values():
+def mean_round_beam(
+    ps_xdt,
+    beam_models,
+    beam_params,
+    frequency,
+    ms_data_group_name=None,
+    image_channel=None,
+    processing_function_threads=1,
+):
+    """The beam of the gridder: one for the antennas of all Measurement Sets.
+
+    It is the mean over the antennas, at their mean elevation. The division of the data into
+    Measurement Sets does not change it.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+    beam_models : list of dict or xarray.Dataset
+    beam_params : dict or None
+        As for :func:`round_beam_radius`. The beam is only a weight, so it goes on beyond
+        the end of a beam model.
+    frequency : float or numpy.ndarray, [n_channel], Hz
+    ms_data_group_name : str, optional
+        Data group with the imaging weights. The part of an antenna in the mean of a channel
+        is then the sum of the weights of its baselines there. ``None`` (default): each
+        integration of an antenna with a baseline counts alike, and no data are read.
+    image_channel : dict of numpy.ndarray, optional
+        With a data group: for each Measurement Set and each of its channels the number of
+        the channel in ``frequency`` that it belongs to.
+    processing_function_threads : int, optional
+        For ``make_round_beam``.
+
+    Returns
+    -------
+    radius : numpy.ndarray, [n_radius], rad
+    power_beam : numpy.ndarray, [n_channel, n_radius]
+        From
+        :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`.
+        A channel without data has the mean of the other channels.
+    """
+    frequency = np.atleast_1d(frequency)
+    beam_model_map, antenna_weight, elevation, elevation_weight = [], [], [], []
+    for ms_name, ms_xdt in ps_xdt.items():
         geometry_xds = ms_xdt["observation_geometry_xds"].dataset
-        antennas = np.unique(baseline_antennas(ms_xdt))
-        beam_model_map.append(geometry_xds.BEAM_MODEL_MAP.values[antennas])
+        beam_model_map.append(geometry_xds.BEAM_MODEL_MAP.values)
         elevation.append(
             calculate_elevations(
-                geometry_xds.ZENITH_DIRECTION.values[:, antennas],
-                geometry_xds.POINTING_RA_DEC.values[:, antennas],
-            ).ravel()
+                geometry_xds.ZENITH_DIRECTION.values,
+                geometry_xds.POINTING_RA_DEC.values,
+            )
         )
-    elevation = np.concatenate(elevation)
+        if ms_data_group_name is None:
+            of_time = np.zeros(elevation[-1].shape)
+            of_time[:, np.unique(baseline_antennas(ms_xdt))] = 1.0
+            of_channel = np.tile(of_time.sum(axis=0), (frequency.size, 1))
+        else:
+            of_channel, of_time = _sum_antenna_weights(
+                ms_xdt, ms_data_group_name, image_channel[ms_name], frequency.size
+            )
+        antenna_weight.append(of_channel)
+        elevation_weight.append(of_time)
+    antenna_weight = np.concatenate(antenna_weight, axis=1)
+    if ms_data_group_name is not None and not antenna_weight.any():
+        # Without any data: the image is empty with each beam.
+        return mean_round_beam(
+            ps_xdt,
+            beam_models,
+            beam_params,
+            frequency,
+            processing_function_threads=processing_function_threads,
+        )
+    has_no_data = ~antenna_weight.any(axis=1)
+    antenna_weight[has_no_data] = antenna_weight.sum(axis=0)
+    elevation = np.concatenate([of_ms.ravel() for of_ms in elevation])
+    elevation_weight = np.concatenate([of_ms.ravel() for of_ms in elevation_weight])
     # An antenna without data can have no direction.
-    elevation = elevation[np.isfinite(elevation)]
-    frequency = np.array([frequency])
+    is_used = np.isfinite(elevation) & (elevation_weight > 0)
+    beam_params = resolve_imaging_beam_params(beam_params)
     return make_round_beam(
         pack_beam_models(
             beam_models,
             frequency,
-            resolve_imaging_beam_params(beam_params)["frequency_interpolation"],
-            "extrapolate",
+            beam_params["frequency_interpolation"],
+            beam_params["beyond_valid_radius"],
         ),
         np.concatenate(beam_model_map),
         frequency,
-        elevation.mean() if elevation.size else None,
+        np.average(elevation[is_used], weights=elevation_weight[is_used])
+        if is_used.any()
+        else None,
+        processing_function_threads,
+        antenna_weight=antenna_weight,
     )
+
+
+def _sum_antenna_weights(ms_xdt, ms_data_group_name, image_channel, n_channel):
+    """Sums of the imaging weights of the baselines of each antenna, without its
+    autocorrelation: in each channel of the image, ``[n_channel, n_antenna]``, and at each
+    time, ``[n_time, n_antenna]``."""
+    data_group = ms_xdt.attrs["data_groups"][ms_data_group_name]
+    antennas = np.array(baseline_antennas(ms_xdt))
+    cross = antennas[0] != antennas[1]
+    n_time, n_antenna = (
+        ms_xdt["observation_geometry_xds"].sizes[dim]
+        for dim in ("time", "antenna_name")
+    )
+    of_channel, of_time = (
+        np.zeros((n_channel, n_antenna)),
+        np.zeros((n_time, n_antenna)),
+    )
+    n_sample = ms_xdt[data_group["flag"]].size
+    n_block = max(1, BLOCK_SAMPLES * n_time // max(1, n_sample))
+    for start in range(0, n_time, n_block):
+        times = np.arange(start, min(start + n_block, n_time))
+        weight, weight_imaging, flag = (
+            ms_xdt[data_group[role]]
+            .isel(time=slice(start, start + n_block))
+            .transpose("time", "baseline_id", "frequency", "polarization")
+            .values
+            for role in ("weight", "weight_imaging", "flag")
+        )
+        valid = valid_sample_mask(weight, weight_imaging, flag)
+        # [time, baseline, channel of the data]
+        used = np.where(valid, weight_imaging, 0.0).sum(axis=-1, dtype=np.float64)
+        used = used[:, cross]
+        for antenna in antennas[:, cross]:
+            np.add.at(of_time, (times[:, None], antenna), used.sum(axis=2))
+            np.add.at(of_channel, (image_channel[:, None], antenna), used.sum(axis=0).T)
+    return of_channel, of_time
 
 
 def apply_beam_overlap(img_xds, gcf_xds, image_data_group_name="residual"):

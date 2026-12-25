@@ -260,9 +260,11 @@ FFTs and the factor of the layer.
 - `make_weight_sums` needs the beam that the gridder applies: `round_beam`, or
   `gridding_mueller_selection` for the Jones matrices. The beam only sets the
   weight of each pointing: the normalization takes it out again. So one round
-  beam for all antennas (`make_round_beam`) makes the image less sensitive, but
-  not wrong. The beam must end without a slope: `make_normalization`
-  interpolates its square with splines, which swing below zero behind a kink.
+  beam for all antennas (`mosaic_beam.py::mean_round_beam`) makes the image less
+  sensitive, but not wrong. Each antenna counts with the weights of its data, so
+  the image does not depend on how the data are divided into Measurement Sets. The
+  beam must end without a slope: `make_normalization` interpolates its square with
+  splines, which swing below zero behind a kink.
 - The beams of a gridder go on beyond the ends of the beam models, as those of
   the weight matrix (`antenna_response_without_ends`). `cut_primary_beam` puts the
   ends into `PRIMARY_BEAM` at the pixels. It gets the same beam of the gridder as

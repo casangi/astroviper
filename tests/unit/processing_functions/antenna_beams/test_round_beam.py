@@ -42,15 +42,20 @@ def _airy_beam(x):
     return np.where(x < end, beam, 0.0)
 
 
-def test_the_mean_of_the_antennas():
+@pytest.mark.parametrize("antenna_weight", [None, [[1, 6, 2], [4, 0, 1]]])
+def test_the_mean_of_the_antennas(antenna_weight):
     """Of 3 antennas, over the receptors and the position angle. The antennas have squint,
     leakage and a beam that is not round."""
     models = [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
     frequency, elevation = np.array([1.1e9, 1.3e9]), 0.8
     packed = pack_beam_models([as_dataset(m, CORRELATIONS) for m in models], frequency)
-    radius, power_beam = make_round_beam(packed, [1, 0, 1], frequency, elevation)
+    radius, power_beam = make_round_beam(
+        packed, [1, 0, 1], frequency, elevation, antenna_weight=antenna_weight
+    )
+    # Of the two models, at each frequency.
+    parts = [[1 / 3, 2 / 3]] * 2 if antenna_weight is None else [[2 / 3, 1 / 3], [0, 1]]
 
-    def power(r, nu):
+    def power(r, nu, part):
         angle = 2 * np.pi * np.arange(40) / 40
         jones = [
             [
@@ -60,16 +65,16 @@ def test_the_mean_of_the_antennas():
             for m in models
         ]
         of_model = np.sum(np.abs(jones) ** 2, axis=(-2, -1)).mean(axis=1) / 2
-        return of_model @ [1 / 3, 2 / 3]
+        return of_model @ part
 
-    for beam, nu in zip(power_beam, frequency, strict=True):
+    for beam, nu, part in zip(power_beam, frequency, parts, strict=True):
         end = np.flatnonzero(beam)[-1] + 1
-        minimum = power(radius[end], nu)
+        minimum = power(radius[end], nu, part)
         assert 0.0 < minimum < 0.1
-        assert minimum < min(power(radius[end] * f, nu) for f in (0.97, 1.03))
+        assert minimum < min(power(radius[end] * f, nu, part) for f in (0.97, 1.03))
         assert np.all(np.diff(beam[: end + 1]) < 0)
         for i in (0, end // 5, end // 2, end - 5):
-            expected = (power(radius[i], nu) - minimum) / (1 - minimum)
+            expected = (power(radius[i], nu, part) - minimum) / (1 - minimum)
             expected *= 1 - (i / end) ** 4
             np.testing.assert_allclose(beam[i], expected, rtol=0, atol=1e-6)
 

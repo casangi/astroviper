@@ -4,7 +4,6 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
-from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
@@ -15,6 +14,9 @@ from astroviper.processing_functions.imaging.config_check.wide_field import (
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
     make_aw_term,
+)
+from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+    mean_round_beam,
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_geometry,
@@ -27,6 +29,9 @@ from astroviper.processing_functions.imaging.normalization.weight_matrix import 
 )
 from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
     add_primary_beam,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
 )
 from astroviper.processing_functions.imaging.weight_statistics import valid_sample_mask
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
@@ -107,9 +112,9 @@ def make_wide_field_products(
         raster. For a gridder with a beam also ``gcf_xds``: the dataset of its
         ``make_gcf_xds``, if it makes one, with the beam ``ROUND_BEAM``
         ``(frequency, radius)``, float64, from
-        :func:`~astroviper.processing_functions.antenna_beams.round_beam.make_round_beam`,
-        for the channels of the image and the coordinate ``radius`` in rad. It is the
-        mean over the antennas with a baseline, at their mean elevation in the data of this
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.mean_round_beam`,
+        for the channels of the image and the coordinate ``radius`` in rad. It is the mean
+        over the antennas, each with the sum of its imaging weights in the data of this
         call: tasks that share the times of an image do not have the same beam. A gridder
         gives the data beams without the ends of the beam models, as the weight matrix
         has them. If it has ``"a_term"`` in its ``gcf_terms``,
@@ -164,10 +169,10 @@ def make_wide_field_products(
         gcf_xds = _add_round_beam(
             gridder_class.make_gcf_xds(gridding_kernel_params, fft_padding),
             ps_xdt,
-            antenna_responses,
+            img_xds,
             beam_models,
-            params,
-            img_xds.frequency.values,
+            beam_params,
+            ms_data_group_in_name,
             processing_function_threads,
         )
         mueller_selection = kernel_params.get("mueller_selection")
@@ -296,33 +301,22 @@ def _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder):
 def _add_round_beam(
     gcf_xds,
     ps_xdt,
-    antenna_responses,
+    img_xds,
     beam_models,
     beam_params,
-    frequency,
+    ms_data_group_in_name,
     processing_function_threads,
 ):
     """A new dataset with the tables of ``gcf_xds``, if it is not None, and ``ROUND_BEAM``
-    at ``frequency``: one beam for the antennas of all Measurement Sets."""
-    beam_model_map, elevation = [], []
-    for ms_name, ms_xdt in ps_xdt.items():
-        response = antenna_responses[ms_name]
-        antennas = np.unique(baseline_antennas(ms_xdt))
-        beam_model_map.append(response["beam_model_map"][antennas])
-        elevation.append(response["elevation"][:, antennas].ravel())
-    elevation = np.concatenate(elevation)
-    # An antenna without data can have no direction.
-    elevation = elevation[np.isfinite(elevation)]
-    radius, power_beam = make_round_beam(
-        pack_beam_models(
-            beam_models,
-            frequency,
-            beam_params["frequency_interpolation"],
-            beam_params["beyond_valid_radius"],
-        ),
-        np.concatenate(beam_model_map),
+    at the frequencies of the image: one beam for the antennas of all Measurement Sets."""
+    frequency = img_xds.frequency.values
+    radius, power_beam = mean_round_beam(
+        ps_xdt,
+        beam_models,
+        beam_params,
         frequency,
-        elevation.mean() if elevation.size else None,
+        ms_data_group_in_name,
+        {name: get_frequency_map(img_xds, ms_xdt) for name, ms_xdt in ps_xdt.items()},
         processing_function_threads,
     )
     gcf_xds = xr.Dataset() if gcf_xds is None else gcf_xds

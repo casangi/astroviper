@@ -173,16 +173,25 @@ def test_a_source_gets_its_flux_times_the_primary_beam_of_the_products(
         fft_padding=1.2,
     )
     assert all("tangent_plane_geometry_xds" in ms.children for ms in ps_xdt.values())
-    # The antennas with data are the first three of each set.
-    sin_elevation = [
-        np.sum(m.truth["zenith"] * exact.unit_vector(m.truth["pointing_ra_dec"]), -1)
-        for m in mosaics.values()
-    ]
+    # The antennas with data are the first three of each set. Each one counts with the
+    # weights of its two baselines.
+    antenna_weight, elevation, elevation_weight = np.zeros((2, 6)), [], []
+    for number, (name, channels) in enumerate({"a": [0, 1], "b": [0, 0, 1]}.items()):
+        truth, weight = mosaics[name].truth, ps_xdt[name].WEIGHT_IMAGING.values
+        direction = exact.unit_vector(truth["pointing_ra_dec"])
+        of_ms = np.arcsin(np.sum(truth["zenith"] * direction, axis=-1))
+        for baseline, antennas in enumerate(((0, 1), (0, 2), (1, 2))):
+            of_channel = weight[:, baseline].sum(axis=(0, 2))
+            for antenna in antennas:
+                np.add.at(antenna_weight[:, 3 * number + antenna], channels, of_channel)
+                elevation.extend(of_ms[:, antenna])
+                elevation_weight.extend(weight[:, baseline].sum(axis=(1, 2)))
     radius, power_beam = make_round_beam(
         pack_beam_models(beam_models, frequency),
         [0, 1, 1, 0, 0, 1],
         frequency,
-        np.arcsin(np.concatenate([s[:, :3] for s in sin_elevation])).mean(),
+        np.average(elevation, weights=elevation_weight),
+        antenna_weight=antenna_weight,
     )
     round_beam = products["gcf_xds"].ROUND_BEAM
     np.testing.assert_allclose(round_beam.radius, radius, rtol=1e-12)

@@ -10,7 +10,7 @@ from astroviper.processing_functions.image_analysis.point_spread_function_gaussi
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-from astroviper.processing_functions.imaging.imaging_setup import wide_field_products
+from astroviper.processing_functions.imaging.imaging_setup import mosaic_beam
 from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
     default_psf_region_size,
     round_beam_radius,
@@ -46,7 +46,15 @@ def test_the_radius_and_the_width_of_the_beam():
     assert half_of_the_width == pytest.approx(0.50406 * resolution, rel=1e-3)
 
 
-def gaussian_beam(packed_beam_models, beam_model_map, frequency, elevation, threads):
+def gaussian_beam(
+    packed_beam_models,
+    beam_model_map,
+    frequency,
+    elevation,
+    threads,
+    *,
+    antenna_weight,
+):
     """A power beam in place of that of the antennas."""
     np.testing.assert_array_equal(frequency, FREQUENCY)
     radius = np.linspace(0.0, 6.0 * BEAM_WIDTH[0], 8001)
@@ -86,7 +94,7 @@ def test_the_psf_of_a_mosaic_ends_where_no_pointing_sees_both_places(
 ):
     """The overlap of two Gaussian beams is one that is wider by the square root of 2."""
     monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
-    monkeypatch.setattr(wide_field_products, "make_round_beam", gaussian_beam)
+    monkeypatch.setattr(mosaic_beam, "make_round_beam", gaussian_beam)
     mosaic = data.make_mosaic(
         basis, TANGENT_POINT, PHASE_CENTER_LM, frequency=FREQUENCY
     )
