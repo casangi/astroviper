@@ -945,8 +945,9 @@ def test_a_mosaic_with_beams_that_end_where_they_have_power(
     gridder, selection, monkeypatch
 ):
     """An antenna sees a source up to 0.0125 rad from its pointing, where it has half of its
-    power, and the pointings are 0.01 rad apart: one to six of the nine see a source. The
-    beam of the gridder goes on, and gives the other pointings a weight, too."""
+    power, and the pointings are 0.01 rad apart: one to five of the nine see a source, and
+    none the last one. The beam of the gridder goes on, and gives the other pointings a
+    weight, too."""
     mosaic, field, _, flat_noise_image, primary_beam_at = _mosaic(
         "circular",
         -20,

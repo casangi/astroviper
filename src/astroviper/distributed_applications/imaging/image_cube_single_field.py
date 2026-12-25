@@ -1532,7 +1532,7 @@ def image_cube_single_field(
     n_frequency_chunks = (
         None if n_mapping_parallelism is None else n_mapping_parallelism["frequency"]
     )
-    memory_with_beam_models = {}
+    memory_with_beam_models = {"visibility_bytes": 0}
     if beam_models is not None and n_frequency_chunks is None:
         memory_with_beam_models = {
             "visibility_bytes": _largest_visibility_bytes(
