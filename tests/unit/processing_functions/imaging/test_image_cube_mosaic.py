@@ -24,6 +24,9 @@ from astroviper.processing_functions.imaging.imaging_setup import (
 from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
     round_beam_radius,
 )
+from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+    add_tangent_plane_data_group,
+)
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
@@ -158,6 +161,33 @@ def test_the_images_do_not_depend_on_the_division_of_the_data():
         )
 
 
+def test_an_image_of_the_residual_visibilities():
+    """The residual visibilities that a run leaves have baselines about the tangent point
+    and about the phase centres. Imaged again they give the residual image of the run."""
+    ms_xdt, center = _observation("circular"), CENTERS["circular"]
+    arguments, options = field.image_arguments(
+        [ms_xdt],
+        center=center,
+        cycle_controls={"max_cycles": 1, "psf_region_size": None},
+        image_size=mosaic.IMAGE_SIZE,
+        gridder="pointing_images",
+        processing_function_threads=4,
+    )
+    ps_xdt, img_xds, *parameters, controls = arguments
+    image_cube_mosaic(*arguments, **options)
+    residual = img_xds.SKY_RESIDUAL.values.copy()
+    after_the_run = ps_xdt["ms_0"]
+    after_the_run.dataset = after_the_run.dataset.drop_vars("WEIGHT_IMAGING")
+    options["processing_set_data_group_name"] = "residual"
+    again_xds = field.empty_image(
+        ms_xdt.polarization.values, center, image_size=mosaic.IMAGE_SIZE
+    )
+    controls["max_cycles"] = 0
+    image_cube_mosaic(ps_xdt, again_xds, *parameters, controls, **options)
+    assert np.abs(residual).max() > 0.1
+    np.testing.assert_allclose(again_xds.SKY_RESIDUAL, residual, rtol=0, atol=1e-10)
+
+
 def test_the_functions_that_prepare_the_data():
     """One Measurement Set for each phase centre, a strong source outside of the image,
     and an image that the beams of the first pointing do not reach."""
@@ -185,7 +215,11 @@ def test_the_functions_that_prepare_the_data():
         "flux": field.TO_CORRELATIONS["circular"] @ flux,
     }
     img_xds = field.empty_image(ms_xdt.polarization.values, image_center)
-    subtract_sky_components(ps_xdt, img_xds, [source], beam_models, None, "base")
+    # This group has the same visibilities, and other baselines beside those of the data.
+    add_tangent_plane_data_group(ps_xdt, img_xds, "base", "tangent_plane")
+    subtract_sky_components(
+        ps_xdt, img_xds, [source], beam_models, None, "tangent_plane"
+    )
     (joined,) = join_measurement_sets(ps_xdt).values()
 
     without_the_source = ms_xdt.isel(time=np.arange(27) % 9 != 0)

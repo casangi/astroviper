@@ -583,7 +583,8 @@ def check_wide_field_data(
         largest_w = {}
         for ms_name, xds in geometry.items():
             ms_xdt = ps_xdt[ms_name]
-            uvw = ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]]
+            data_group = ms_xdt.attrs["data_groups"][group]
+            uvw = ms_xdt[data_group.get("uvw_phase_center", data_group["uvw"])]
             if is_mosaic:
                 uvw = uvw.transpose("time", ...).isel(time=reaches[ms_name])
                 uvw, _ = tangent_plane_uvw(

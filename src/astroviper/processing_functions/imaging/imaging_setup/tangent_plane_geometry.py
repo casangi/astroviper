@@ -48,8 +48,9 @@ def add_tangent_plane_data_group(
         Data group with the baselines about the phase centre of each time.
     ms_data_group_out_name : str, optional
         The new data group. Its role ``uvw`` is ``UVW_TANGENT_PLANE`` and its role
-        ``uvw_phase_center`` the ``uvw`` of the input group; the other roles are those of
-        the input group.
+        ``uvw_phase_center`` the baselines of the input group: its ``uvw_phase_center``,
+        if it has this role, such as the residual visibilities of a mosaic, else its
+        ``uvw``. The other roles are those of the input group.
 
     Raises
     ------
@@ -73,17 +74,18 @@ def add_tangent_plane_data_group(
             )
     for ms_xdt in ps_xdt.values():
         data_group_in = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        uvw_name = data_group_in.get("uvw_phase_center", data_group_in["uvw"])
         _, data_group_out = create_data_groups_in_and_out(
             ms_xdt,
             data_group_in_name=ms_data_group_in_name,
             data_group_out_name=ms_data_group_out_name,
             data_group_out_modified={
                 "uvw": "UVW_TANGENT_PLANE",
-                "uvw_phase_center": data_group_in["uvw"],
+                "uvw_phase_center": uvw_name,
             },
             overwrite=True,
         )
-        uvw = ms_xdt[data_group_in["uvw"]].transpose("time", "baseline_id", ...)
+        uvw = ms_xdt[uvw_name].transpose("time", "baseline_id", ...)
         uvw_tangent_plane, _ = tangent_plane_uvw(
             uvw.values,
             ms_xdt["observation_geometry_xds"].PHASE_CENTER_RA_DEC.values,

@@ -113,7 +113,8 @@ def subtract_sky_components(
             beam_params["beyond_valid_radius"],
         )
         antenna1, antenna2 = baseline_antennas(ms_xdt)
-        uvw = ms_xdt[data_group["uvw"]].transpose("time", "baseline_id", ...).values
+        uvw_name = data_group.get("uvw_phase_center", data_group["uvw"])
+        uvw = ms_xdt[uvw_name].transpose("time", "baseline_id", ...).values
         # The values of a lazy array are a copy, and a change of them would be lost.
         visibility = (
             ms_xdt[data_group["correlated_data"]]
