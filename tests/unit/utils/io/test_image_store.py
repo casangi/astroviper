@@ -605,7 +605,7 @@ def test_continuum_bandwidth_uses_selected_observation_channel_edges():
     import numpy as np
     import xarray as xr
 
-    from astroviper.utils.io import continuum_frequency_span
+    from astroviper.utils.io.image_store import continuum_frequency_span
 
     ds = xr.Dataset(coords={"frequency": [1e9, 2e9, 3e9, 4e9]})
     ds.frequency.attrs["channel_width"] = {"data": [1e8, 2e8, 4e8, 8e8]}
@@ -622,7 +622,7 @@ def test_cube_beam_fill_uses_largest_fit_across_all_written_regions(tmp_path, mi
     import numpy as np
     import zarr
 
-    from astroviper.utils.io import fill_zarr_restored_beams_without_fit
+    from astroviper.utils.io.image_store import fill_zarr_restored_beams_without_fit
 
     store = str(tmp_path / "assembled.img.zarr")
     root = zarr.open_group(store, mode="w")
