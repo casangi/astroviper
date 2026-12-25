@@ -11,6 +11,7 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from astroviper.processing_functions.antenna_beams.beam_models import beam_model_kind
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     aperture_diameters,
+    beam_model_effects,
     check_beam_model_map,
     check_receptors,
     pack_beam_models,
@@ -654,11 +655,12 @@ def check_wide_field_data(
         - ``pointing_offset``: 90 % of the pointings, each antenna at each time, are at
           most so far (rad) from the phase centre,
         - ``beam_models``: for each one that an antenna has, its ``number`` and ``name``,
-          the number of these antennas, ``n_antenna``, its valid radius ``max_rad_1GHz``
-          (``None`` for a model without one), the largest radius at which the image or a
-          known source uses it, ``largest_used_rad_1GHz``, and whether it was
-          ``extrapolated``. Both radii are in rad at 1 GHz, from the direction in which
-          the antenna points,
+          the number of these antennas, ``n_antenna``, its ``effects``
+          (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.beam_model_effects`),
+          its valid radius ``max_rad_1GHz`` (``None`` for a model without one), the
+          largest radius at which the image or a known source uses it,
+          ``largest_used_rad_1GHz``, and whether it was ``extrapolated``. Both radii are
+          in rad at 1 GHz, from the direction in which the antenna points,
         - ``largest_w_phase``: ``|w| (1 - n)`` at the farthest pixel that the sky model
           can use, in turns. In a mosaic: at the distance from a phase centre at which the
           beam of a pointing falls to the limit of the primary beam,
@@ -826,6 +828,7 @@ def check_wide_field_data(
                 "number": i_model,
                 "name": _name_of_beam_model(beam_models[i_model], packed_model),
                 "n_antenna": len(_antennas_of_model(antennas, i_model)),
+                "effects": beam_model_effects(packed_model),
                 "max_rad_1GHz": _finite_or_none(valid_radius),
                 "largest_used_rad_1GHz": float(f"{radius:.4g}"),
                 "extrapolated": goes_on and radius > valid_radius,
@@ -1463,12 +1466,11 @@ def _leakage(names, packed_models, selection):
     beam model has a response to the other two, and the selection of its elements, too."""
     if not np.isin([1, 2, 13, 14], selection).any():
         return []
-    with_leakage = []
-    for name, packed_model in zip(names, packed_models, strict=True):
-        if packed_model["kind"] == "aperture":
-            coefficients = np.abs(packed_model["coefficients"])
-            if coefficients[..., 1:3].max() > 1e-6 * coefficients.max():
-                with_leakage.append(name)
+    with_leakage = [
+        name
+        for name, packed_model in zip(names, packed_models, strict=True)
+        if "leakage" in beam_model_effects(packed_model)
+    ]
     if not with_leakage:
         return []
     return [

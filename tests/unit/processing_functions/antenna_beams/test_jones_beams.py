@@ -20,6 +20,7 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     MAP_MUELLER_TO_JONES,
     apply_mueller,
+    beam_model_effects,
     beam_without_end,
     check_receptors,
     make_jones_beam,
@@ -595,6 +596,38 @@ def test_resolve_beam_params():
     ]:
         with pytest.raises(ValueError, match=message):
             resolve_beam_params(bad)
+
+
+def test_effects_of_a_beam_model():
+    """A round aperture that both receptors share gets one property after the other. The
+    polynomial 4 is round and the polynomial 5 is not."""
+    round_model = aperture_model(0)
+    round_model["axis_ratio"] = np.ones_like(round_model["axis_ratio"])
+    coefficients = np.zeros_like(round_model["coefficients"])
+    coefficients[..., [0, 1], [0, 1], 0] = 1.0
+    coefficients[..., [0, 1], [0, 1], 4] = 0.2
+
+    def effects(receptor_1, receptor_2, polynomial, value, **changes):
+        model = {**round_model, "coefficients": coefficients.copy(), **changes}
+        number = model["index"].tolist().index(polynomial)
+        model["coefficients"][..., receptor_1, receptor_2, number] += value
+        (packed_model,) = pack_beam_models([as_dataset(model, LINEAR)], [1.1e9])
+        return beam_model_effects(packed_model)
+
+    both = [0, 1]
+    assert effects(both, both, 4, 0.1) == []
+    assert effects(0, 0, 4, 0.1) == ["squint"]
+    assert effects(both, both, 5, 0.1) == ["rotation"]
+    assert effects(1, 1, 5, 0.1) == ["squint", "rotation"]
+    assert effects(1, 0, 4, 0.1) == ["leakage", "rotation"]
+    assert effects(1, 0, 4, 1e-9) == []
+    oval = {"axis_ratio": 1.1 * round_model["axis_ratio"]}
+    assert effects(both, both, 4, 0.1, **oval) == ["rotation"]
+    for model in (
+        airy_disk_model("alma"),
+        read_beam_polynomial_coefficients("EVLA_"),
+    ):
+        assert beam_model_effects(*pack_beam_models([model], [3e9])) == []
 
 
 def test_check_receptors():

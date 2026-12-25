@@ -433,6 +433,7 @@ def test_the_beam_is_used_up_to_the_limit_of_the_primary_beam(check):
         "number": 1,
         "name": "airy, 25 m",
         "n_antenna": 4,
+        "effects": [],
         "max_rad_1GHz": None,
         "largest_used_rad_1GHz": pytest.approx(HALF_POWER, rel=2e-3),
         "extrapolated": False,
@@ -576,6 +577,7 @@ def test_a_beam_beyond_its_valid_radius(check, diagnostic_warnings):
     assert all("is extrapolated" in item.message for item in messages)
     model = record["beam_models"][0]
     assert model["extrapolated"] is True
+    assert model["effects"] == ["squint", "leakage", "rotation"]
     assert model["max_rad_1GHz"] == pytest.approx(15 * field.ARCMIN)
     assert model["largest_used_rad_1GHz"] == pytest.approx(120 * field.CELL, rel=1e-3)
 

@@ -10,6 +10,8 @@ Beam models are described in
 * :func:`sample_jones` gives the Jones matrix of a packed model in the basis of
   the receptors, at directions in the frame of the antenna, and
   :func:`sample_jones_on_rings` around its axis;
+* :func:`beam_model_effects` tells what a packed model has: squint, leakage, or a
+  beam that is not round;
 * :func:`receptor_rotation` turns the polarization of the sky into the basis of
   the receptors, and :func:`apply_mueller` applies the selected elements of the
   Mueller matrix of two antennas to a flux;
@@ -572,6 +574,48 @@ def make_jones_beam(
     xds.parallactic_angle.attrs.update({"units": "rad"})
     xds.frequency.attrs.update({"units": "Hz", "type": "spectral_coord"})
     return xds
+
+
+def beam_model_effects(packed_model: dict) -> list[str]:
+    """What a beam model has besides a round beam that is the same for both receptors.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+
+    Returns
+    -------
+    list of str
+        - ``"squint"``: the beams of the two receptors are different,
+        - ``"leakage"``: a receptor has a response to the polarization of the other one,
+        - ``"rotation"``: the beam changes on the sky with the parallactic angle, because
+          it is not round or has leakage.
+
+        Coefficients below 1e-6 of the largest one do not count.
+    """
+    if packed_model["kind"] != "aperture":
+        return []
+    coefficients = packed_model["coefficients"]
+    smallest = 1e-6 * np.abs(coefficients).max()
+
+    def is_there(values):
+        return np.abs(values).max(initial=0.0) > smallest
+
+    squint = is_there(coefficients[..., 0] - coefficients[..., 3])
+    leakage = is_there(coefficients[..., 1:3])
+    is_round = not is_there(
+        coefficients[:, :, packed_model["azimuthal_frequency"] != 0]
+    ) and np.allclose(packed_model["axis_ratio"], 1.0, rtol=0.0, atol=1e-6)
+    return [
+        effect
+        for effect, has_it in (
+            ("squint", squint),
+            ("leakage", leakage),
+            ("rotation", leakage or not is_round),
+        )
+        if has_it
+    ]
 
 
 def check_receptors(packed_model: dict, polarization_basis: tuple[str, str]) -> None:
