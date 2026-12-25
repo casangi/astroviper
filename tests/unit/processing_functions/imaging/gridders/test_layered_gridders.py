@@ -159,6 +159,50 @@ def test_which_gridders_have_layers():
     assert layered == {"w_projection", "a_projection", "aw_projection"}
 
 
+@pytest.mark.parametrize("n_times_longer", [1.0, 10.0])
+@pytest.mark.parametrize("name", CASES)
+def test_the_ffts_leave_out_only_what_does_not_count(name, n_times_longer, monkeypatch):
+    """They leave out the rows without pixels and the columns without cells of the samples:
+    a plane is zero there before an FFT, and NaN there after it does not get into a result.
+    Baselines can be longer than the grid. Their cells with a beam are at the other edge."""
+    case = _case(name)
+    ps_xdt = {part: ms_xds.copy() for part, ms_xds in case.parts.items()}
+    uvw = "UVW" if case.group == "base" else "UVW_TANGENT_PLANE"
+    ps_xdt["first times"][uvw] = ps_xdt["first times"][uvw] * [
+        n_times_longer, n_times_longer, 1.0
+    ]  # fmt: skip
+    model = _random_model(case)
+    expected = _grid(case, ps_xdt)[0], *_degrid(case, ps_xdt, model).values()
+    left_out = []
+
+    def with_nan(transform, is_inverse):
+        def check_and_transform(plane, *args, **options):
+            in_rows, in_columns = (np.zeros(n, bool) for n in plane.shape)
+            for rows in options["image_rows"]:
+                in_rows[rows] = True
+            in_columns[options["uv_columns"]] = True
+            left_out.append((1.0 - in_rows.mean(), 1.0 - in_columns.mean()))
+            no_pixels, no_cells = np.s_[~in_rows, :], np.s_[:, ~in_columns]
+            before, after = (
+                (no_cells, no_pixels) if is_inverse else (no_pixels, no_cells)
+            )
+            assert not plane[before].any()
+            transformed = transform(plane, *args, **options)
+            transformed[after] = np.nan
+            return transformed
+
+        return check_and_transform
+
+    for function, is_inverse in (("ifft_uv_to_lm", True), ("fft_lm_to_uv", False)):
+        transform = with_nan(getattr(fourier_transform, function), is_inverse)
+        monkeypatch.setattr(fourier_transform, function, transform)
+    actual = _grid(case, ps_xdt)[0], *_degrid(case, ps_xdt, model).values()
+    for with_gaps, reference in zip(actual, expected, strict=True):
+        _assert_same(with_gaps, reference)
+    rows, columns = np.max(left_out, axis=0)
+    assert rows > 0.05 and (columns > 0.1) == (n_times_longer == 1.0), (rows, columns)
+
+
 # --------------------------------------------------------------------------
 # Several Measurement Sets
 # --------------------------------------------------------------------------

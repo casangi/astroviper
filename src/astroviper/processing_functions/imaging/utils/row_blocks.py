@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
-# Pixels of an image that one thread takes at a time.
+# Pixels of an image that one thread takes at a time: they fit into the cache of a core.
 _BLOCK_PIXELS = 1 << 16
 
 

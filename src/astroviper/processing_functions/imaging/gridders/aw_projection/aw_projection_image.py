@@ -55,10 +55,14 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import (
     beam_grid_size,
     beam_reaches_image,
 )
+from astroviper.processing_functions.imaging.utils.image_blocks import (
+    clear_planes,
+    for_blocks_of_image,
+    parts_of_axis,
+)
 from astroviper.processing_functions.imaging.utils.plane_mapping import (
     checked_measurement_set_maps,
 )
-from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.utils.polarization_labels import polarization_index
 
 # Memory (bytes) for the uv planes of one call of a kernel with Jones matrices. A call reads
@@ -152,7 +156,6 @@ def aw_projection_image(
     """
     from astroviper.processing_functions.imaging.normalization.fourier_transform import (
         ifft_uv_to_lm,
-        remove_padding,
     )
 
     if kernels is not None:
@@ -160,12 +163,16 @@ def aw_projection_image(
 
         ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
     arguments = _kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
+    fft_options = _fft_options(
+        sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
+    )
+    pixels = _pixels(img_xds)
     uv_planes = _allocate_uv_planes(gcf_xds, len(images), n_uv, images[0].dtype)
     for planes in batched(range(len(images)), len(uv_planes)):
         planes = list(planes)
         uv = uv_planes[: len(planes)]
         for w_layer in _all_w_layers(sample_sets):
-            uv[...] = 0
+            clear_planes(uv, processing_function_threads)
             for samples, shared in zip(sample_sets, arguments, strict=True):
                 if w_layer not in samples.w_layers:
                     continue
@@ -184,21 +191,8 @@ def aw_projection_image(
                     )
             _add_images_of_layer(
                 [images[plane] for plane in planes],
-                [
-                    remove_padding(
-                        ifft_uv_to_lm(
-                            uv_plane,
-                            processing_function_threads=processing_function_threads,
-                            fft_backend=fft_backend,
-                            overwrite_input=True,
-                        ),
-                        images[0].shape,
-                    )
-                    for uv_plane in uv
-                ],
-                # The inverse FFT divides by the number of cells.
-                uv[0].size,
-                img_xds,
+                [ifft_uv_to_lm(uv_plane, **fft_options) for uv_plane in uv],
+                pixels,
                 w_layer,
                 processing_function_threads,
             )
@@ -235,7 +229,6 @@ def aw_projection_predict(
     """
     from astroviper.processing_functions.imaging.normalization.fourier_transform import (
         fft_lm_to_uv,
-        remove_padding,
     )
 
     if kernels is not None:
@@ -246,26 +239,26 @@ def aw_projection_predict(
     with_flux = [plane for plane, image in enumerate(images) if image.any()]
     if not with_flux:
         return
+    fft_options = _fft_options(
+        sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
+    )
+    pixels = _pixels(img_xds)
     uv_planes = _allocate_uv_planes(gcf_xds, len(with_flux), n_uv, images[0].dtype)
     for planes in batched(with_flux, len(uv_planes)):
         planes = list(planes)
         uv = uv_planes[: len(planes)]
         for w_layer in _all_w_layers(sample_sets):
-            uv[...] = 0
+            clear_planes(uv, processing_function_threads)
             _set_images_of_layer(
-                remove_padding(uv, images[0].shape),
+                uv,
                 [images[plane] for plane in planes],
-                img_xds,
+                pixels,
                 w_layer,
                 processing_function_threads,
             )
             for uv_plane in uv:
                 transformed = fft_lm_to_uv(
-                    uv_plane,
-                    processing_function_threads=processing_function_threads,
-                    fft_backend=fft_backend,
-                    complex_dtype=uv.dtype,
-                    overwrite_input=True,
+                    uv_plane, complex_dtype=uv.dtype, **fft_options
                 )
                 # The result can be in the memory of the plane, as with scipy.fft. To
                 # assign it to itself takes the memory of one more plane, and time.
@@ -883,54 +876,158 @@ def _planes_in_one_call(n_uv, dtype, n_element, n_image):
     return min(max(1, n_plane), n_image)
 
 
-def _add_images_of_layer(
-    images, layer_images, scale, img_xds, w_layer, processing_function_threads
+def _fft_options(
+    sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
 ):
-    """Add the ``layer_images`` of a w layer, times their factor and ``scale``, to the
-    ``images``."""
+    """The arguments of both FFTs: the image is not centred, and only the rows with pixels
+    and the columns with cells of the samples count."""
+    return {
+        "processing_function_threads": processing_function_threads,
+        "fft_backend": fft_backend,
+        "overwrite_input": True,
+        "centred_image": False,
+        "image_rows": [
+            in_plane for _, in_plane, _ in parts_of_axis(img_xds.sizes["l"], n_uv[0])
+        ],
+        "uv_columns": _uv_columns(sample_sets, img_xds, gcf_xds, n_uv[1]),
+    }
 
-    def add(rows):
-        factor = scale * _factor_of_layer(
-            img_xds, rows, w_layer, -1, layer_images[0].dtype
+
+def _uv_columns(sample_sets, img_xds, gcf_xds, n_v):
+    """The columns of the uv grid with the cells of all samples, as a slice.
+
+    The equations are those of
+    :func:`~astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid.aw_projection_grid_numpy`
+    along v, at the highest frequency.
+    """
+    w_layer_width = gcf_xds.attrs["w_layer_width"]
+    reach = 0.0
+    for samples in sample_sets:
+        frequency = samples.frequency.max()
+        v, w = np.moveaxis(samples.uvw, -1, 0)[1:] * (frequency / SPEED_OF_LIGHT)
+        pointing_lm, axes = (
+            0.5 * (values[:, samples.antenna1] + values[:, samples.antenna2])
+            for values in (samples.pointing_lm, samples.antenna_axes)
         )
-        for image, layer_image in zip(images, layer_images, strict=True):
-            part = layer_image[rows] * factor
-            image[rows] += part if np.iscomplexobj(image) else part.real
+        n_pointing = np.sqrt(1.0 - np.sum(pointing_lm**2, axis=-1))
+        determinant = np.abs(
+            axes[..., 0, 0] * axes[..., 1, 1] - axes[..., 0, 1] * axes[..., 1, 0]
+        )
+        tables = np.unique(samples.table_index)
+        half_width = (
+            gcf_xds.SUPPORT.values[tables].max()
+            * (frequency / gcf_xds.TABLE_FREQUENCY.values[tables].min())
+            * np.hypot(axes[..., 0, 1], axes[..., 1, 1])
+        )
+        # The axes of antennas without a direction are 0 or NaN.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            half_width /= np.sqrt(determinant * n_pointing)
+        w_rest = w_layer_width if np.isfinite(w_layer_width) else np.abs(w)
+        of_samples = (
+            np.abs(v + w * samples.phase_center_lm[:, None, 1])
+            + np.abs(pointing_lm[..., 1]) * w_rest / n_pointing
+            + half_width
+        )
+        reach = np.max(of_samples, initial=reach, where=np.isfinite(of_samples))
+    m = img_xds.m.values
+    # One more cell for the rounding.
+    n_reach = int(np.ceil(reach * n_v * abs(m[1] - m[0]))) + 1
+    # The cells beyond the edge of the grid are those at the other edge.
+    is_part = 2 * n_reach + 1 < n_v
+    return slice(n_v // 2 - n_reach, n_v // 2 + n_reach + 1) if is_part else slice(n_v)
 
-    for_row_blocks(add, images[0].shape, processing_function_threads)
+
+class _Pixels(NamedTuple):
+    """What the factors of all w layers need of the pixels of an image."""
+
+    #: ``l**2`` and ``m**2``.
+    square_l: np.ndarray
+    square_m: np.ndarray
+    #: The signs of an image that is not centred, ``(-1)**x``, along l and m.
+    sign_l: np.ndarray
+    sign_m: np.ndarray
+
+
+def _pixels(img_xds):
+    """The :class:`_Pixels` of an image."""
+    axes = (img_xds.l.values, img_xds.m.values)
+    return _Pixels(
+        *(axis**2 for axis in axes),
+        *(1.0 - 2.0 * ((np.arange(axis.size) - axis.size // 2) % 2) for axis in axes),
+    )
+
+
+def _add_images_of_layer(
+    images, layer_images, pixels, w_layer, processing_function_threads
+):
+    """Add the ``layer_images`` of a w layer, as the FFT gives them, times their factor to the
+    ``images``."""
+    layer_shape, dtype = layer_images[0].shape, layer_images[0].dtype
+    # The inverse FFT divides by the number of cells.
+    n_cell = layer_images[0].size
+
+    def add(rows, columns):
+        in_image, in_plane, _ = rows
+        factor = _factor_of_layer(pixels, in_image, w_layer, -1, dtype, n_cell)
+        for image, layer_image in zip(images, layer_images, strict=True):
+            for of_image, of_plane, _ in columns:
+                part = layer_image[in_plane, of_plane] * factor[:, of_image]
+                image[in_image, of_image] += (
+                    part if np.iscomplexobj(image) else part.real
+                )
+
+    for_blocks_of_image(add, images[0].shape, layer_shape, processing_function_threads)
 
 
 def _set_images_of_layer(
-    layer_images, images, img_xds, w_layer, processing_function_threads
+    layer_images, images, pixels, w_layer, processing_function_threads
 ):
-    """Write the ``images``, times the factor of a w layer, into ``layer_images``."""
+    """Write the ``images``, times the factor of a w layer, into ``layer_images``, as the FFT
+    takes them."""
+    layer_shape, dtype = layer_images[0].shape, layer_images.dtype
+    all_inside = pixels.square_l.max() + pixels.square_m.max() < 1.0
 
-    def write(rows):
-        factor = _factor_of_layer(img_xds, rows, w_layer, 1, layer_images.dtype)
+    def write(rows, columns):
+        in_image, in_plane, _ = rows
+        factor = _factor_of_layer(pixels, in_image, w_layer, 1, dtype)
         for layer_image, image in zip(layer_images, images, strict=True):
-            np.multiply(
-                image[rows],
-                factor,
-                out=layer_image[rows],
-                where=factor != 0,
-                dtype=layer_images.dtype,
-            )
+            for of_image, of_plane, _ in columns:
+                of_pixels = factor[:, of_image]
+                np.multiply(
+                    image[in_image, of_image],
+                    of_pixels,
+                    out=layer_image[in_plane, of_plane],
+                    # Pixels outside of the celestial sphere can be NaN.
+                    where=True if all_inside else of_pixels != 0,
+                    dtype=dtype,
+                )
 
-    for_row_blocks(write, images[0].shape, processing_function_threads)
+    for_blocks_of_image(
+        write, images[0].shape, layer_shape, processing_function_threads
+    )
 
 
-def _factor_of_layer(img_xds, rows, w_layer, sign, dtype):
-    """``n exp(sign 2 pi i w_layer (n - 1))`` of the pixels of some rows of the image, zero
-    outside of the celestial sphere. It is real for ``w_layer = 0``."""
-    square = img_xds.l.values[rows, None] ** 2 + img_xds.m.values**2
-    n = np.sqrt(np.maximum(1.0 - square, 0.0))
+def _factor_of_layer(pixels, rows, w_layer, sign, dtype, scale=1.0):
+    """``scale n exp(sign 2 pi i w_layer (n - 1))`` of the pixels of some rows of the image,
+    with the signs of an image that is not centred, and zero outside of the celestial
+    sphere. It is real for ``w_layer = 0``."""
+    square = pixels.square_l[rows, None] + pixels.square_m
+    n = np.subtract(1.0, square)
+    np.maximum(n, 0.0, out=n)
+    np.sqrt(n, out=n)
     real_dtype = np.zeros(0, dtype).real.dtype
+    amplitude = (n * pixels.sign_m).astype(real_dtype)
+    amplitude *= scale * pixels.sign_l[rows, None]
     if w_layer == 0.0:
-        return n.astype(real_dtype)
-    turns = -w_layer * square / (1.0 + n)
+        return amplitude
+    n += 1.0
+    turns = np.divide(square, n, out=square)
+    turns *= -sign * w_layer
     # Whole turns take digits from single precision.
     turns -= np.rint(turns)
-    phase = (sign * 2.0 * np.pi * turns).astype(real_dtype)
-    factor = np.empty(n.shape, dtype)
-    factor.real, factor.imag = n * np.cos(phase), n * np.sin(phase)
+    turns *= 2.0 * np.pi
+    phase = turns.astype(real_dtype)
+    factor = np.empty(phase.shape, dtype)
+    np.multiply(np.cos(phase), amplitude, out=factor.real)
+    np.multiply(np.sin(phase), amplitude, out=factor.imag)
     return factor

@@ -30,7 +30,8 @@ Use these. Do not write a second version.
   The functions of `fft.py` have no default: pass the backend of the run. The
   arguments are those of `scipy.fft`, with `processing_function_threads` for
   the number of threads. A transform with `overwrite_x=True` works in the
-  memory of its input: use the array that it returns. No other module imports
+  memory of its input: use the array that it returns. `fft2` and `ifft2` take
+  `lines` if only some lines have values, or are needed. No other module imports
   an FFT library (`tests/unit/test_fft_module_rule.py`). numpy runs one thread.
   The last bits of a scipy transform depend on the number of threads.
 - **Beams.** Start from a beam model of `antenna_beams/beam_models.py`. Add the

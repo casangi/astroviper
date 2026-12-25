@@ -195,6 +195,26 @@ def test_the_gpu_and_the_reference_are_within_the_fft_bound(
     assert again.tobytes() == result.tobytes()
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("shape", [(8, 10), (2, 90, 120)], ids=str)
+def test_an_image_that_is_not_centred(gpu, entry, dtype, shape):
+    """With ``centred_image=False`` there are no shifts and no signs; the rows and the
+    columns that count change nothing. Both the GPU and the reference are within the
+    bound of the exact transform."""
+    x = _plane(shape, dtype, "random", seed=sum(shape))
+    kwargs = {"complex_dtype": dtype} if entry == "fft_lm_to_uv" else {}
+    kwargs["centred_image"] = False
+    result = GPU[entry](x.copy(), **kwargs)
+    reference = REFERENCE[entry](x.copy(), fft_backend="scipy", **kwargs)
+    assert result.dtype == reference.dtype and result.shape == reference.shape
+    norm, element = _ratios(result, reference.astype(LONG))
+    assert norm.max() <= 2.0 and element.max() <= 2.0, (norm, element)
+    lines = {"image_rows": [slice(0, 3)], "uv_columns": slice(2, 7)}
+    assert GPU[entry](x.copy(), **kwargs, **lines).tobytes() == result.tobytes()
+    assert gpu == [entry] * 2
+
+
 @needs_oracle
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_real_images_and_complex_dtypes(gpu, dtype):
@@ -448,6 +468,12 @@ DECLINED = {
     "overwrite 1": _args(overwrite_input=1),
     "overwrite None": _args(overwrite_input=None),
     "read-only, overwrite": _args(plane=_readonly, overwrite_input=True),
+    "centred 0": _args(centred_image=0),
+    "not centred, odd": _args(
+        plane=lambda: _plane((12, 9), np.complex128, "random"), centred_image=False
+    ),
+    "one slice of rows": _args(image_rows=slice(0, 3)),
+    "indices of columns": _args(uv_columns=[1, 2]),
     "unknown keyword": _args(threads=2),
     "too many arguments": _args((-2, -1), 1, "pyfftw", False, np.complex128, 7),
 }

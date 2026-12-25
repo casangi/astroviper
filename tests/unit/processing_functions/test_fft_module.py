@@ -136,6 +136,59 @@ def test_each_option_gives_its_library_bits(
         np.testing.assert_array_equal(x, values)
 
 
+@pytest.mark.parametrize("overwrite_x", [False, True])
+@pytest.mark.parametrize("layout", ["aligned", "spilled"])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize(
+    "shape,axes", [((40, 54), (0, 1)), ((54, 40), (-1, -2)), ((3, 40, 2, 54), (1, 3))]
+)
+@pytest.mark.parametrize("name", ["fft2", "ifft2"])
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+def test_some_lines_are_those_of_the_whole_transform(
+    fft_backend, name, shape, axes, dtype, layout, overwrite_x
+):
+    """``lines[0]`` counts along the second one of ``axes``, ``lines[1]`` along the first."""
+    lines = (slice(5, 20), slice(22, 23), slice(9, 9)), [slice(0, 9), slice(30, 40)]
+    kept = np.zeros(54, dtype=bool)
+    for part in lines[0]:
+        kept[part] = True
+    along_second = [1] * len(shape)
+    along_second[axes[1]] = 54
+    values = _values(shape, dtype) * kept.reshape(along_second)
+    transform = getattr(fft, name)
+    options = {"axes": axes, "fft_backend": fft_backend}
+    expected = transform(values.copy(), **options)
+    x = _laid_out(values, layout)
+    got = transform(
+        x,
+        overwrite_x=overwrite_x,
+        processing_function_threads=2,
+        lines=lines,
+        **options,
+    )
+    assert got.dtype == dtype and got.shape == shape and (got is x) == overwrite_x
+    for part in lines[1]:
+        index = [slice(None)] * len(shape)
+        index[axes[0]] = part
+        _assert_within_rounding(got[tuple(index)], expected[tuple(index)])
+    if not overwrite_x:
+        np.testing.assert_array_equal(x, values)
+
+
+@pytest.mark.parametrize(
+    "dtype,options",
+    [
+        (np.float64, {}),
+        (np.complex128, {"s": (4, 4)}),
+        (np.complex64, {"norm": "ortho"}),
+    ],
+)
+def test_some_lines_need_a_plain_complex_transform(dtype, options):
+    lines = [slice(None)], [slice(None)]
+    with pytest.raises(ValueError, match="lines needs a complex x, and neither s nor"):
+        fft.fft2(np.ones((4, 4), dtype), fft_backend="scipy", lines=lines, **options)
+
+
 @pytest.mark.parametrize("layout", ["aligned", "spilled"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])

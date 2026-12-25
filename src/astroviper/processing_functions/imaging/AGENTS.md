@@ -312,6 +312,11 @@ FFTs and the factor of the layer.
   `w_projection_predict` for the gridding kernel. They take any number of
   Measurement Sets, and a factor for each image and channel, for Taylor terms. The
   methods of the gridders read and write the Measurement Sets, and call them.
+- The FFTs of the layers have no shifts, which take longer than a large FFT in threads:
+  `centred_image=False` of `ifft_uv_to_lm` and `fft_lm_to_uv`. They also leave out the
+  rows without pixels and the columns without samples. `utils/image_blocks.py` gives the
+  places of the pixels, and runs a function for blocks of them in threads. The signs
+  that replace the shifts belong into the factor of the pixels.
 - The reference of the gridders is `GridderPointingImages` in `tests/`, a direct
   sum. It is checked against a calculation with vectors.
 - Compare a gridder and its degridder with an independent calculation, each for

@@ -262,10 +262,62 @@ def _numpy_lines(function, x, out, axis, other, **kwargs):
     return out
 
 
+def _transform_lines(
+    x, lines, axes, overwrite_x, processing_function_threads, fft_backend, inverse
+):
+    """fft2 (``inverse=False``) or ifft2 of a complex array of which only some ``lines``
+    count (see :func:`fft2`), by 1-D transforms in place."""
+    library = _library(fft_backend)
+    function = library.ifft if inverse else library.fft
+    out = x if overwrite_x else np.array(x)
+    first, second = axes
+    for axis, other, slices in ((first, second, lines[0]), (second, first, lines[1])):
+        for part in slices:
+            index = [slice(None)] * x.ndim
+            index[other] = part
+            some = out[tuple(index)]
+            if some.size == 0:
+                continue
+            if fft_backend == "numpy":
+                _numpy_lines(function, some, some, axis, other)
+            elif fft_backend == "pyfftw":
+                _fftw_transform2(some, (axis,), processing_function_threads, inverse)
+            else:
+                transformed = function(
+                    some,
+                    axis=axis,
+                    overwrite_x=True,
+                    workers=processing_function_threads,
+                )
+                if not np.may_share_memory(transformed, some):
+                    some[...] = transformed
+    return out
+
+
 def _transform2(
-    x, s, axes, norm, overwrite_x, processing_function_threads, fft_backend, inverse
+    x,
+    s,
+    axes,
+    norm,
+    overwrite_x,
+    processing_function_threads,
+    fft_backend,
+    inverse,
+    lines,
 ):
     """fft2 (``inverse=False``) or ifft2 in the library ``fft_backend`` names."""
+    if lines is not None:
+        if x.dtype.kind != "c" or s is not None or norm is not None:
+            raise ValueError("lines needs a complex x, and neither s nor norm.")
+        return _transform_lines(
+            x,
+            lines,
+            axes,
+            overwrite_x,
+            processing_function_threads,
+            fft_backend,
+            inverse,
+        )
     library = _library(fft_backend)
     if fft_backend == "numpy":
         if s is None and x.dtype.kind == "c":
@@ -299,6 +351,7 @@ def fft2(
     processing_function_threads=None,
     *,
     fft_backend,
+    lines=None,
 ):
     """Two-dimensional FFT in the library ``fft_backend`` names.
 
@@ -324,6 +377,13 @@ def fft2(
         whatever the count.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
+    lines : tuple of sequences of slice, optional
+        For a complex ``x`` that is zero in many lines, or a transform of which only some
+        lines are needed, without ``s`` and ``norm``. The transforms along ``axes[0]`` run
+        first, for the indices ``lines[0]`` along ``axes[1]``: all others must be zero. Then
+        those along ``axes[1]`` run, for the indices ``lines[1]`` along ``axes[0]``. Only
+        these lines of the result are the transform; the values of the others have no
+        meaning.
 
     Returns
     -------
@@ -333,7 +393,7 @@ def fft2(
     Raises
     ------
     ValueError
-        ``fft_backend`` is not one of the three names.
+        ``fft_backend`` is not one of the three names, or ``lines`` does not fit.
     ImportError
         The library is not installed.
     """
@@ -346,6 +406,7 @@ def fft2(
         processing_function_threads,
         fft_backend,
         inverse=False,
+        lines=lines,
     )
 
 
@@ -358,6 +419,7 @@ def ifft2(
     processing_function_threads=None,
     *,
     fft_backend,
+    lines=None,
 ):
     """Two-dimensional inverse FFT in the library ``fft_backend`` names.
 
@@ -383,6 +445,8 @@ def ifft2(
         whatever the count.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
+    lines : tuple of sequences of slice, optional
+        As ``fft2``.
 
     Returns
     -------
@@ -392,7 +456,7 @@ def ifft2(
     Raises
     ------
     ValueError
-        ``fft_backend`` is not one of the three names.
+        ``fft_backend`` is not one of the three names, or ``lines`` does not fit.
     ImportError
         The library is not installed.
     """
@@ -405,6 +469,7 @@ def ifft2(
         processing_function_threads,
         fft_backend,
         inverse=True,
+        lines=lines,
     )
 
 

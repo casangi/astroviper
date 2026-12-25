@@ -72,9 +72,15 @@ from scipy.constants import speed_of_light
 from astroviper.processing_functions.imaging.gridders.gridder_base import (
     LayeredGridder,
 )
+from astroviper.processing_functions.imaging.utils.image_blocks import (
+    clear_planes,
+    for_blocks_of_image,
+    parts_of_axis,
+)
 from astroviper.processing_functions.imaging.utils.plane_mapping import (
     checked_measurement_set_maps,
 )
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 
 # The part of the range of the kernel that ``n - 1`` takes, and the smallest padding
 # along w (see the module docstring).
@@ -592,7 +598,6 @@ def w_projection_image(
     )
     from astroviper.processing_functions.imaging.normalization.fourier_transform import (
         ifft_uv_to_lm,
-        remove_padding,
     )
 
     if kernels is not None:
@@ -602,6 +607,9 @@ def w_projection_image(
         ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
     n_uv, arguments, options = _kernel_arguments(
         img_xds, gcf_xds, fft_padding, processing_function_threads
+    )
+    fft_options = _fft_options(
+        sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
     )
     layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=-1)
     padded = np.empty(n_uv, dtype=np.complex128)
@@ -613,8 +621,10 @@ def w_projection_image(
             continue
         plane_normalization = np.zeros((1, 1, 1))
         image_sum[...] = 0
-        for screen, blocks in _layers_with_samples(parts, layers, weighted=True):
-            padded[...] = 0
+        for screen, blocks in _layers_with_samples(
+            parts, layers, processing_function_threads, weighted=True
+        ):
+            clear_planes(padded, processing_function_threads)
             for part, index, uvw_rows, along_w, phase in blocks:
                 if part.samples.visibility is None:
                     visibilities = phase
@@ -632,17 +642,12 @@ def w_projection_image(
                     *arguments,
                     **options,
                 )
-            layer_image = remove_padding(
-                ifft_uv_to_lm(
-                    padded,
-                    processing_function_threads=processing_function_threads,
-                    fft_backend=fft_backend,
-                    overwrite_input=True,
-                ),
-                image.shape,
+            _add_image_of_layer(
+                image_sum,
+                ifft_uv_to_lm(padded, **fft_options),
+                screen,
+                processing_function_threads,
             )
-            _multiply_symmetric(layer_image, screen)
-            image_sum += layer_image if np.iscomplexobj(image) else layer_image.real
         image += image_sum
         normalization[plane] += plane_normalization[0, 0, 0]
 
@@ -681,9 +686,7 @@ def w_projection_predict(
         anti_alias_degrid,
     )
     from astroviper.processing_functions.imaging.normalization.fourier_transform import (
-        add_padding,
         fft_lm_to_uv,
-        remove_padding,
     )
 
     if kernels is not None:
@@ -694,22 +697,22 @@ def w_projection_predict(
     n_uv, arguments, options = _kernel_arguments(
         img_xds, gcf_xds, fft_padding, processing_function_threads
     )
+    fft_options = _fft_options(
+        sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
+    )
     layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=1)
     padded = np.empty(n_uv, dtype=np.complex128)
 
     for plane, image in enumerate(images):
         parts = _samples_of_plane(sample_sets, plane, correlation[plane])
-        for screen, blocks in _layers_with_samples(parts, layers):
-            add_padding(image, padded)
-            _multiply_symmetric(
-                remove_padding(padded, image.shape), screen, layers.beyond
+        for screen, blocks in _layers_with_samples(
+            parts, layers, processing_function_threads
+        ):
+            clear_planes(padded, processing_function_threads)
+            _set_image_of_layer(
+                padded, image, screen, layers.beyond, processing_function_threads
             )
-            uv_plane = fft_lm_to_uv(
-                padded,
-                processing_function_threads=processing_function_threads,
-                fft_backend=fft_backend,
-                overwrite_input=True,
-            )
+            uv_plane = fft_lm_to_uv(padded, **fft_options)
             for part, index, uvw_rows, along_w, phase in blocks:
                 visibilities = np.zeros(along_w.shape, np.complex128)
                 anti_alias_degrid(
@@ -916,33 +919,77 @@ def _select(part, rows):
     return index, part.samples.uvw[time, baseline]
 
 
-def _multiply_symmetric(image, quadrant, beyond=None):
-    """Multiply an image in place by a function that is symmetric about its centre.
+def _fft_options(
+    sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
+):
+    """The arguments of both FFTs: the image is not centred, and only the rows with pixels
+    and the columns with cells of the samples count."""
+    n_u, n_v = n_uv
+    cell_m = abs(img_xds.xr_img.get_lm_cell_size()[1])
+    reach = 0.0
+    for samples in sample_sets:
+        v = np.abs(samples.uvw[..., 1])
+        largest_v = np.max(v, initial=0.0, where=np.isfinite(v))
+        largest_v *= samples.frequency.max(initial=0.0) / speed_of_light
+        reach = max(reach, largest_v * cell_m * n_v)
+    # The nearest cell, and half of the kernel. One more cell for the rounding.
+    n_reach = int(reach + 0.5) + gcf_xds["ANTI_ALIAS"].attrs["support"] // 2 + 1
+    return {
+        "processing_function_threads": processing_function_threads,
+        "fft_backend": fft_backend,
+        "overwrite_input": True,
+        "centred_image": False,
+        "image_rows": [
+            in_plane for _, in_plane, _ in parts_of_axis(img_xds.sizes["l"], n_u)
+        ],
+        # Samples beyond the edge of the grid are left out.
+        "uv_columns": slice(max(0, n_v // 2 - n_reach), n_v // 2 + n_reach + 1),
+    }
 
-    ``quadrant[i, j]`` is the function ``i`` rows and ``j`` columns from the pixel
-    ``n_pixels // 2`` of both axes. The pixels of ``beyond``, a quadrant of bool, are
-    set to zero, NaN pixels too.
-    """
-    rows, columns = (
-        (
-            (slice(n // 2, None), slice(0, n - n // 2)),
-            (slice(0, n // 2), slice(n // 2, 0, -1)),
-        )
-        for n in image.shape
+
+def _add_image_of_layer(image, layer_image, screen, processing_function_threads):
+    """Add the image of a layer, as the FFT gives it, times the quadrant ``screen`` of the
+    factor of the pixels to ``image``."""
+
+    def add(rows, columns):
+        in_image, in_plane, distance = rows
+        for of_image, of_plane, column_distance in columns:
+            part = layer_image[in_plane, of_plane]
+            part *= screen[distance, column_distance]
+            image[in_image, of_image] += part if np.iscomplexobj(image) else part.real
+
+    for_blocks_of_image(
+        add, image.shape, layer_image.shape, processing_function_threads
     )
-    for image_rows, quadrant_rows in rows:
-        for image_columns, quadrant_columns in columns:
-            part = image[image_rows, image_columns]
+
+
+def _set_image_of_layer(
+    layer_image, image, screen, beyond, processing_function_threads
+):
+    """Write ``image`` times the quadrant ``screen`` of the factor of the pixels into
+    ``layer_image``, as the FFT takes it. The pixels of the quadrant ``beyond`` become zero,
+    NaN pixels too."""
+
+    def write(rows, columns):
+        in_image, in_plane, distance = rows
+        for of_image, of_plane, column_distance in columns:
+            part = layer_image[in_plane, of_plane]
+            part[...] = image[in_image, of_image]
             if beyond is not None:
-                part[beyond[quadrant_rows, quadrant_columns]] = 0
-            part *= quadrant[quadrant_rows, quadrant_columns]
+                part[beyond[distance, column_distance]] = 0
+            part *= screen[distance, column_distance]
+
+    for_blocks_of_image(
+        write, image.shape, layer_image.shape, processing_function_threads
+    )
 
 
 class _Layers(NamedTuple):
     """The layers in w of an image, and the kernel along w.
 
     The arrays of pixels are one quadrant of the image, because every factor of the
-    pixels is symmetric about the phase centre (see :func:`_multiply_symmetric`).
+    pixels is symmetric about the phase centre: ``[i, j]`` belongs to the four pixels ``i``
+    rows and ``j`` columns from it.
     """
 
     #: Between two layers, wavelengths.
@@ -953,10 +1000,12 @@ class _Layers(NamedTuple):
     kernel: tuple
     #: The phase of a sample over its w in distances of the layers, radians.
     phase: float
-    #: What all layers have in common: ``n`` or ``1 / n``, and the corrections.
+    #: What all layers have in common: ``n`` or ``1 / n``, the corrections, and the signs of
+    #: an image that is not centred (see
+    #: :mod:`~astroviper.processing_functions.imaging.utils.image_blocks`).
     factor: np.ndarray
     #: The factor from one layer to the next one, ``exp(+-2 pi i x)``.
-    step: np.ndarray | float
+    step: np.ndarray
     #: The pixels beyond the celestial sphere; None for none.
     beyond: np.ndarray | None
 
@@ -1007,6 +1056,8 @@ def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
     n = np.sqrt(n_squared, out=np.ones_like(n_squared), where=~beyond)
     factor = np.where(beyond, 0, n if sign < 0 else 1 / n)
     factor /= correction_l[:, None] * correction_m
+    factor[1::2] *= -1
+    factor[:, 1::2] *= -1
     if sign < 0:
         # The inverse FFT divides by the number of pixels.
         factor *= np.prod(n_uv)
@@ -1030,7 +1081,7 @@ def _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign):
             kernel=(np.ones(1), 1, "nearest"),
             phase=0.0,
             factor=factor,
-            step=1.0,
+            step=np.broadcast_to(1.0, factor.shape),
             beyond=beyond,
         )
     width = _width_along_w(fft_padding)
@@ -1079,7 +1130,7 @@ def _table_along_w(gcf_xds):
     return kernel.values / sums[np.minimum(entry, oversampling - entry)]
 
 
-def _layers_with_samples(parts, layers, weighted=False):
+def _layers_with_samples(parts, layers, processing_function_threads, weighted=False):
     """Yield the layers that samples of a plane reach.
 
     Parameters
@@ -1088,6 +1139,8 @@ def _layers_with_samples(parts, layers, weighted=False):
         The samples of the plane.
     layers : _Layers
         The layers of the image.
+    processing_function_threads : int
+        Threads of the factor of the pixels.
     weighted : bool, optional
         Whether samples with the weight 0 or NaN do not count.
 
@@ -1109,15 +1162,26 @@ def _layers_with_samples(parts, layers, weighted=False):
     reach = range(-layers.half_support, layers.half_support + 1)
     numbers = sorted({number + step for number in nearest for step in reach})
     logger.debug(f"w_projection: {len(numbers)} layers in w for an image plane")
-    screen, previous = None, None
+    screen, previous = np.empty(layers.step.shape, layers.step.dtype), None
     for number in numbers:
-        if screen is not None and number == previous + 1:
-            screen *= layers.step
-        else:
-            screen = layers.step**number
-            screen *= layers.factor
+        _write_screen(screen, layers, number, previous, processing_function_threads)
         previous = number
         yield screen, _samples_of_layer(parts, layers, number)
+
+
+def _write_screen(screen, layers, number, previous, processing_function_threads):
+    """Write one quadrant of the factor of the pixels of the layer ``number`` into
+    ``screen``, which has that of the layer ``previous``."""
+
+    def write(rows):
+        if number - 1 == previous:
+            screen[rows] *= layers.step[rows]
+        else:
+            np.multiply(
+                layers.step[rows] ** number, layers.factor[rows], out=screen[rows]
+            )
+
+    for_row_blocks(write, screen.shape, processing_function_threads)
 
 
 def _samples_of_layer(parts, layers, number):

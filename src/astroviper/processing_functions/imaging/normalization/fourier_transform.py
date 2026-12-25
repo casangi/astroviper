@@ -12,6 +12,10 @@ def ifft_uv_to_lm(
     processing_function_threads=1,
     fft_backend="scipy",
     overwrite_input=False,
+    *,
+    centred_image=True,
+    image_rows=None,
+    uv_columns=None,
 ):
     """Apply a 2-D inverse FFT to transform a UV grid to a sky-plane image.
 
@@ -49,6 +53,18 @@ def ifft_uv_to_lm(
         skips the one plane-sized defensive copy — ≈ 1.5 GB for a
         13 500 × 13 500 complex64 grid).  The caller must not use ``grid_2d``
         after the call.  Default ``False`` (input preserved).
+    centred_image : bool, optional
+        ``False`` leaves out the two shifts, which take longer than the FFT of a large
+        plane in threads; for even sizes only.  The pixel ``x`` rows or columns from the
+        centre of the image is then at the index ``x`` modulo the size, and has the
+        factor ``(-1)**x``.  The UV grid has its centre in the middle also then.
+        Default ``True``.
+    image_rows : sequence of slice, optional
+        The rows of the image that the caller needs, along the first axis of
+        ``fft_plane_dims``; the values of the others have no meaning.  Default: all.
+    uv_columns : slice, optional
+        The columns of the UV grid with values, along the second axis of
+        ``fft_plane_dims``; all others are zero.  Default: all.
 
     Returns
     -------
@@ -58,6 +74,11 @@ def ifft_uv_to_lm(
         caller (see
         :func:`~astroviper.processing_functions.imaging.normalization.normalize_image.ifft_norm_img_xds`).
 
+    Raises
+    ------
+    ValueError
+        If ``centred_image`` is ``False`` and a size is odd.
+
     Notes
     -----
     Inside a Dask worker the count is the one the distributed application
@@ -66,7 +87,7 @@ def ifft_uv_to_lm(
     :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
     """
     start = time.time()
-    even = all(grid_2d.shape[ax] % 2 == 0 for ax in fft_plane_dims)
+    even = _is_even(grid_2d.shape, fft_plane_dims, centred_image)
     if even:
         # Fold the ifftshift/fftshift into checkerboard multiplies (lower peak
         # memory, fewer passes): fftshift(ifft2(ifftshift(x))) ==
@@ -76,15 +97,21 @@ def ifft_uv_to_lm(
         # (next_fft_friendly_size(even=True)).
         # Own the buffer unless the caller ceded it via overwrite_input.
         work = grid_2d if overwrite_input else grid_2d.copy()
-        fft.fold_shift_checkerboard(work, fft_plane_dims)
+        if centred_image:
+            fft.fold_shift_checkerboard(work, fft_plane_dims)
+        options = {}
+        if image_rows is not None or uv_columns is not None:
+            options["lines"] = _lines(image_rows, uv_columns)[::-1]
         sky = fft.ifft2(
             work,
             axes=fft_plane_dims,
             processing_function_threads=processing_function_threads,
             overwrite_x=True,
             fft_backend=fft_backend,
+            **options,
         )
-        fft.fold_shift_checkerboard(sky, fft_plane_dims, centred=True)
+        if centred_image:
+            fft.fold_shift_checkerboard(sky, fft_plane_dims, centred=True)
     else:
         # Odd axis: the two shifts are not a simple checkerboard; use the rolls.
         sky = fft.fftshift(
@@ -100,6 +127,25 @@ def ifft_uv_to_lm(
     return sky
 
 
+def _is_even(shape, fft_plane_dims, centred_image):
+    """Whether both sizes of the planes are even; an image that is not centred needs it."""
+    even = all(shape[axis] % 2 == 0 for axis in fft_plane_dims)
+    if not even and not centred_image:
+        raise ValueError(
+            f"centred_image=False needs planes of even sizes; received the shape {shape}."
+        )
+    return even
+
+
+def _lines(image_rows, uv_columns):
+    """The rows of the image and the columns of the UV grid that count, as slices."""
+    everything = [slice(None)]
+    return (
+        everything if image_rows is None else image_rows,
+        everything if uv_columns is None else [uv_columns],
+    )
+
+
 def fft_lm_to_uv(
     image,
     fft_plane_dims=(-2, -1),
@@ -107,6 +153,10 @@ def fft_lm_to_uv(
     fft_backend="scipy",
     complex_dtype=np.complex128,
     overwrite_input=False,
+    *,
+    centred_image=True,
+    image_rows=None,
+    uv_columns=None,
 ):
     """Apply a 2-D FFT to transform a sky-plane image to a UV grid.
 
@@ -143,6 +193,15 @@ def fft_lm_to_uv(
         (skips the one plane-sized defensive copy — ≈ 1.5 GB for a
         13 500 × 13 500 complex64 grid).  The caller must not rely on
         ``image``'s contents after the call.  Default ``False``.
+    centred_image : bool, optional
+        ``False``: ``image`` has the order and the signs that :func:`ifft_uv_to_lm` gives
+        with this value, and the shifts are left out.  Default ``True``.
+    image_rows : sequence of slice, optional
+        The rows of the image with values, along the first axis of ``fft_plane_dims``;
+        all others are zero.  Default: all.
+    uv_columns : slice, optional
+        The columns of the UV grid that the caller needs, along the second axis of
+        ``fft_plane_dims``; the values of the others have no meaning.  Default: all.
 
     Returns
     -------
@@ -150,9 +209,14 @@ def fft_lm_to_uv(
         Complex UV grid (dtype ``complex_dtype``), the 2-D FFT of the input
         image with the DC component shifted to the array centre.  Same shape
         as ``image``.
+
+    Raises
+    ------
+    ValueError
+        If ``centred_image`` is ``False`` and a size is odd.
     """
     work = np.asarray(image, dtype=complex_dtype)
-    even = all(work.shape[ax] % 2 == 0 for ax in fft_plane_dims)
+    even = _is_even(work.shape, fft_plane_dims, centred_image)
     if even:
         # Fold the shifts into checkerboard multiplies (see ifft_uv_to_lm):
         # fftshift(fft2(ifftshift(x))) == cb_centred * fft2(cb * x).
@@ -160,15 +224,23 @@ def fft_lm_to_uv(
         # (asarray is a no-copy view when the dtype already matches).
         if work is image and not overwrite_input:
             work = work.copy()
-        fft.fold_shift_checkerboard(work, fft_plane_dims)
+        if centred_image:
+            fft.fold_shift_checkerboard(work, fft_plane_dims)
+        axes, options = fft_plane_dims, {}
+        if image_rows is not None or uv_columns is not None:
+            # The rows of the image come first, so the axes change places.
+            axes = tuple(axes)[::-1]
+            options["lines"] = _lines(image_rows, uv_columns)
         uv = fft.fft2(
             work,
-            axes=fft_plane_dims,
+            axes=axes,
             processing_function_threads=processing_function_threads,
             overwrite_x=True,
             fft_backend=fft_backend,
+            **options,
         )
-        fft.fold_shift_checkerboard(uv, fft_plane_dims, centred=True)
+        if centred_image:
+            fft.fold_shift_checkerboard(uv, fft_plane_dims, centred=True)
         return uv
     return fft.fftshift(
         fft.fft2(

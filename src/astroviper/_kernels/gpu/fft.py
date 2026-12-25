@@ -9,8 +9,10 @@ and the forward one unscaled, between the reference's shifts:
 fftshift(F(ifftshift(x))) (see ``cuda/fft_shift.cu``). When both axes are even
 those are the reference's checkerboard sign flips, cb_centred * F(cb * x) with
 cb = (-1)^(i + j) and cb_centred = (-1)^(i - n0/2 + j - n1/2); otherwise they
-are the two rolls, ifftshift before and fftshift after. The result is in the
-complex dtype of the input's precision (``complex_dtype`` for
+are the two rolls, ifftshift before and fftshift after. With
+``centred_image=False`` there is neither a sign nor a shift. ``image_rows`` and
+``uv_columns`` change nothing: all rows and columns are transformed. The result
+is in the complex dtype of the input's precision (``complex_dtype`` for
 ``fft_lm_to_uv``), of the input's shape and in C order, for any leading axes.
 With ``overwrite_input`` the input's buffer may be destroyed: it receives the
 result, which the call returns, when the input is already of the result's
@@ -73,8 +75,10 @@ Each call takes one path, reported to the kernel switch for its trace line:
     axes other than the last two in order, a ``complex_dtype`` other than
     complex64 and complex128, a thread count that is not an integer of 1 or
     more, an ``fft_backend`` that the reference's ``check_fft_backend`` refuses
-    or cannot import, an ``overwrite_input`` that is not a bool, and a
-    read-only input with ``overwrite_input``.
+    or cannot import, an ``overwrite_input`` or a ``centred_image`` that is not
+    a bool, a read-only input with ``overwrite_input``, planes with an odd size
+    without ``centred_image``, and ``image_rows`` and ``uv_columns`` that are not
+    slices.
 
 The kernels plugin (``tests/kernels_plugin.py``) sets the pixel floor to 0 for
 an ``fft=gpu`` session, so that the GPU runs the tests' planes. Errors are not
@@ -145,6 +149,9 @@ _PARAMETERS = {
         "processing_function_threads",
         "fft_backend",
         "overwrite_input",
+        "centred_image",
+        "image_rows",
+        "uv_columns",
     ),
     "fft_lm_to_uv": (
         "image",
@@ -153,6 +160,9 @@ _PARAMETERS = {
         "fft_backend",
         "complex_dtype",
         "overwrite_input",
+        "centred_image",
+        "image_rows",
+        "uv_columns",
     ),
 }
 #: (n0, n1, dtype) -> cuFFT plan, the latest used last (under the device lock).
@@ -288,6 +298,7 @@ class _Call(NamedTuple):
     array: np.ndarray  # the caller's input
     dtype: np.dtype  # the result's: complex64 or complex128
     overwrite: bool
+    centred: bool  # the image; if not, the shifts are left out
 
 
 @functools.lru_cache(maxsize=8)
@@ -354,6 +365,18 @@ def _bind(entry, reference, args, kwargs):
     overwrite = bool(overwrite)
     if overwrite and not array.flags.writeable:
         return None
+    centred = get["centred_image"]
+    if type(centred) not in (bool, np.bool_):
+        return None
+    if not centred and any(n % 2 for n in array.shape[-2:]):
+        return None
+    rows, columns = get["image_rows"], get["uv_columns"]
+    if rows is not None and not (
+        type(rows) in (tuple, list) and all(type(part) is slice for part in rows)
+    ):
+        return None
+    if columns is not None and type(columns) is not slice:
+        return None
     dtype = _COMPLEX[array.dtype]
     if entry == "fft_lm_to_uv":
         try:
@@ -362,7 +385,7 @@ def _bind(entry, reference, args, kwargs):
             return None
         if dtype not in _TYPES:
             return None
-    return _Call(entry, array, dtype, overwrite)
+    return _Call(entry, array, dtype, overwrite, bool(centred))
 
 
 def _routing(call, floor):
@@ -515,7 +538,12 @@ class _Transform:
         direction = _INVERSE if self.inverse else _FORWARD
         work = self.buffers[0]
         work.set(plane)
-        if self.even:  # the reference's fold: cb_centred * F(cb * x)
+        if not self.call.centred:
+            plan.fft(work, work, direction)
+            if self.inverse:  # the scale alone: the signs of the two launches cancel
+                self._launch(self.checkerboard, (work,), scale, (0,))
+                self._launch(self.checkerboard, (work,), 1.0, (0,))
+        elif self.even:  # the reference's fold: cb_centred * F(cb * x)
             self._launch(self.checkerboard, (work,), 1.0, (0,))
             plan.fft(work, work, direction)
             self._launch(self.checkerboard, (work,), scale, ((n0 // 2 + n1 // 2) % 2,))

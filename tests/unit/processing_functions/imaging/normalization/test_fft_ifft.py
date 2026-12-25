@@ -554,6 +554,71 @@ def test_scipy_with_three_workers_stays_within_rounding(n, dtype):
         assert np.abs(three - one).max() <= bound
 
 
+def _in_order_of_the_fft(image):
+    """The planes (last two axes) of an image as ``centred_image=False`` has them: the
+    pixel x from the centre at the index x modulo the size, times (-1)**x."""
+    for axis in (-2, -1):
+        n = image.shape[axis]
+        offset = np.arange(n)
+        offset = np.where(offset < n // 2, offset, offset - n)
+        sign = 1.0 - 2.0 * (offset % 2)
+        image = np.take(image, offset + n // 2, axis=axis)
+        image = image * (sign if axis == -1 else sign[:, None])
+    return image
+
+
+@pytest.mark.parametrize("overwrite_input", [False, True])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("shape", [(18, 24), (16, 16), (2, 30, 10)], ids=str)
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+def test_an_image_that_is_not_centred(fft_backend, shape, dtype, overwrite_input):
+    """Both transforms of an image in the order of the FFT, whole and with the rows and
+    columns that count alone."""
+    rng = np.random.default_rng(4)
+    values = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    rows, columns = [slice(0, 4), slice(shape[-2] - 5, shape[-2])], slice(3, 9)
+    in_columns, in_rows = np.zeros(shape[-1], bool), np.zeros((shape[-2], 1), bool)
+    in_columns[columns] = True
+    for part in rows:
+        in_rows[part] = True
+    everywhere = np.ones(shape, dtype=bool)
+    in_double = {"fft_backend": fft_backend}
+    options = {
+        "fft_backend": fft_backend,
+        "processing_function_threads": 2,
+        "overwrite_input": overwrite_input,
+        "centred_image": False,
+    }
+    bound = 8 * np.finfo(dtype).eps
+    for counts, lines in (
+        ((everywhere, everywhere), {}),
+        ((in_columns, in_rows), {"image_rows": rows, "uv_columns": columns}),
+    ):
+        grid, needed = values * counts[0], np.broadcast_to(counts[1], shape)
+        expected = _in_order_of_the_fft(ifft_uv_to_lm(grid, **in_double))
+        image = ifft_uv_to_lm(grid.astype(dtype), **options, **lines)
+        assert image.dtype == dtype
+        error = np.abs(image - expected)[needed].max()
+        assert error <= bound * np.abs(expected).max()
+
+        image, needed = values * counts[1], np.broadcast_to(counts[0], shape)
+        # The new order of the new order is the old one, but for this sign.
+        sign = (-1.0) ** ((shape[-2] + shape[-1]) // 2)
+        expected = fft_lm_to_uv(sign * _in_order_of_the_fft(image), **in_double)
+        grid = fft_lm_to_uv(
+            image.astype(dtype), complex_dtype=dtype, **options, **lines
+        )
+        assert grid.dtype == dtype
+        error = np.abs(grid - expected)[needed].max()
+        assert error <= bound * np.abs(expected).max()
+
+
+@pytest.mark.parametrize("transform", [ifft_uv_to_lm, fft_lm_to_uv])
+def test_an_image_that_is_not_centred_has_even_sizes(transform):
+    with pytest.raises(ValueError, match=r"even sizes; received the shape \(8, 9\)"):
+        transform(np.ones((8, 9), np.complex128), centred_image=False)
+
+
 @pytest.mark.parametrize("shape", [(8, 12), (9, 12), (11, 13)], ids=str)
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
 def test_both_transforms_hand_on_their_fft_backend(fft_backend, shape, monkeypatch):
