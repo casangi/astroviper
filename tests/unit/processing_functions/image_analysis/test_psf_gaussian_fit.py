@@ -583,6 +583,42 @@ def test_extract_main_lobe_per_slice_independent():
     assert np.all(size_wide > size_narrow)
 
 
+@pytest.mark.parametrize("shape", [(120, 90), (90, 120), (100, 100)])
+def test_the_beam_does_not_depend_on_the_shape_of_the_image(shape):
+    """The same PSF gives the same beam and sidelobe in every image that holds it."""
+    cell = 1e-6
+    # pixels: full width at half maximum, position angle (rad)
+    major, minor, angle = 6.0, 4.0, 0.5
+    l, m = np.meshgrid(  # noqa: E741
+        *((np.arange(size) - size // 2) * 1.0 for size in shape), indexing="ij"
+    )
+    along = l * np.sin(angle) - m * np.cos(angle)
+    across = l * np.cos(angle) + m * np.sin(angle)
+    psf = np.exp(-4 * np.log(2) * ((along / major) ** 2 + (across / minor) ** 2))
+    psf += 0.2 * np.exp(-((l - 20) ** 2 + (m + 25) ** 2) / 4)
+    img_xds = xr.Dataset(
+        {
+            "PSF": (
+                ("time", "frequency", "polarization", "l", "m"),
+                psf[None, None, None],
+            )
+        },
+        coords={
+            "l": -(np.arange(shape[0]) - shape[0] // 2) * cell,
+            "m": (np.arange(shape[1]) - shape[1] // 2) * cell,
+        },
+        attrs={"data_groups": {"image": {"point_spread_function": "PSF"}}},
+    )
+    psf_gaussian_fit(img_xds)
+
+    beam = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0, 0, 0]
+    np.testing.assert_allclose(beam[:2] / cell, [major, minor], rtol=0.01)
+    np.testing.assert_allclose(beam[2], angle, atol=0.01)
+    np.testing.assert_allclose(
+        img_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.values, 0.2, atol=0.01
+    )
+
+
 def test_extract_main_lobe_uses_largest_absolute_sidelobe():
     """A negative sidelobe controls the model update safety threshold."""
     data = np.zeros((1, 1, 1, 9, 9), dtype=np.float64)

@@ -286,16 +286,17 @@ def _max_sidelobe_2d(psf_2d, beam, delta):
     return max(abs(original_minimum), abs(delobed_maximum))
 
 
-def _get_main_lobe_bounding_box(masked_psf_2d):
+def _get_main_lobe_bounding_box(masked_psf_2d, peak):
     """
     Given a 2D image of the main lobe with zero values outside the lobe, find the
-    bounding box that encloses all of its non-zero pixels. The l-extent is
-    widened to cover the m-extent where needed (the original near-square
-    heuristic, preserved here).
+    bounding box that encloses all of its non-zero pixels. On each side of the
+    peak the box reaches at least as many pixels along l as along m, within the
+    image.
 
     Args:
         masked_psf_2d (np.ndarray): A 2D (l, m) image where the main lobe is
             non-zero and all other pixels are zero.
+        peak (tuple): Pixel (l, m) of the peak.
     Returns:
         tuple: Bounding box corners (blc, trc) as
             (np.array([l_min, m_min]), np.array([l_max, m_max])), or (None, None)
@@ -311,11 +312,11 @@ def _get_main_lobe_bounding_box(masked_psf_2d):
     l_min, l_max = valid_indices[0].min(), valid_indices[0].max()
     m_min, m_max = valid_indices[1].min(), valid_indices[1].max()
 
-    # Ensure the bounding box is square
-    if l_min > m_min:
-        l_min = m_min
-    if l_max < m_max:
-        l_max = m_max
+    # The distances from the peak are compared, not the pixel numbers: the peak
+    # has another number along l than along m if the image is not square.
+    peak_l, peak_m = peak
+    l_min = max(min(l_min, peak_l - (peak_m - m_min)), 0)
+    l_max = min(max(l_max, peak_l + (m_max - peak_m)), masked_psf_2d.shape[0] - 1)
 
     return np.array([l_min, m_min]), np.array([l_max, m_max])
 
@@ -384,7 +385,7 @@ def _extract_main_lobe_2d(npix_window, threshold, psf_2d):
     max_sidelobe = np.max(sidelobes)
     del sidelobes
 
-    blc, trc = _get_main_lobe_bounding_box(main_lobe_only)
+    blc, trc = _get_main_lobe_bounding_box(main_lobe_only, (peak_l, peak_m))
     if blc is None:
         # No non-zero pixels survived; fall back to the full slice.
         blc = np.array([0, 0])
