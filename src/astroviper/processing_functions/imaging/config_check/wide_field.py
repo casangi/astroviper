@@ -18,11 +18,15 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     direction_offset,
+    sin_project,
 )
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
-from astroviper.processing_functions.imaging.config_check.common import require_mapping
+from astroviper.processing_functions.imaging.config_check.common import (
+    require_integer,
+    require_mapping,
+)
 from astroviper.processing_functions.imaging.config_check.gridding import check_gridder
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_primary_beam_limit,
@@ -55,6 +59,17 @@ _FREQUENCY_STEP = 0.02
 # Largest difference between the dish of a beam model and that of its antennas, as a part of
 # the latter. Analytic models have an effective diameter, 11 % smaller for ALMA.
 _DISH_TOLERANCE = 0.2
+
+# The direct sum over n_dft_pixels with its fast kernel takes about as long as the degridder
+# for one channel of the VLASS: 303000 visibilities, an image of 7200 x 7200 pixels, 4 threads.
+_VISIBILITY_PREDICTION_DEFAULTS = {
+    "predict": None,
+    "n_dft_pixels": 1_000_000,
+    "convolution_function_tolerance": 1e-4,
+}
+# At the first tolerance the table of one pair of beam models has 1.6 GiB for the VLASS, near
+# the limit MAX_TABLE_SIZE. Above the second a table with a few samples has no use.
+_TOLERANCE_RANGE = (3e-5, 1e-2)
 
 
 def resolve_imaging_beam_params(beam_params):
@@ -99,6 +114,91 @@ def describe_beam_models(beam_models):
     ]
 
 
+def resolve_visibility_prediction_params(
+    visibility_prediction_params, antenna_responses
+):
+    """How the visibilities of the sky model are predicted, with the defaults filled in.
+
+    Parameters
+    ----------
+    visibility_prediction_params : dict or None
+    antenna_responses : dict
+        ``{name: antenna response}`` from
+        :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`.
+        Of each are used ``mueller_selection``, ``circular_receptors``,
+        ``beam_model_map`` and ``beam_models``. Empty if they are not known yet: then the
+        degridder is taken to be possible.
+
+    Returns
+    -------
+    dict
+        A new dict with ``predict``, which is ``"gridded"`` or ``"dft"``,
+        ``n_dft_pixels`` and ``convolution_function_tolerance``.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For an unknown key or a wrong value, and for ``"gridded"`` if there can be no
+        table for the degridder because of ``mueller_selection``, or because a beam model
+        of an antenna depends on the elevation.
+    """
+    name = "visibility_prediction_params"
+    params = dict(_VISIBILITY_PREDICTION_DEFAULTS)
+    if visibility_prediction_params is not None:
+        params.update(require_mapping(name, visibility_prediction_params))
+    unknown = set(params) - set(_VISIBILITY_PREDICTION_DEFAULTS)
+    if unknown:
+        raise ValueError(
+            f"{name} has the unknown keys {sorted(unknown)}; allowed are "
+            f"{list(_VISIBILITY_PREDICTION_DEFAULTS)}."
+        )
+    if params["predict"] not in (None, "dft", "gridded"):
+        raise ValueError(
+            f"{name}['predict'] must be 'dft', 'gridded' or None, got "
+            f"{params['predict']!r}."
+        )
+    require_integer(f"{name}['n_dft_pixels']", params["n_dft_pixels"])
+    tolerance = params["convolution_function_tolerance"]
+    smallest, largest = _TOLERANCE_RANGE
+    if not isinstance(tolerance, float) or not smallest <= tolerance <= largest:
+        raise ValueError(
+            f"{name}['convolution_function_tolerance'] must be a float from {smallest} "
+            f"to {largest}, got {tolerance!r}. A larger n_dft_pixels and predict='dft' "
+            "make the prediction more accurate, too."
+        )
+    error = _error_without_table(antenna_responses)
+    if error is not None and params["predict"] == "gridded":
+        raise _error_of_request(error)
+    if params["predict"] is None:
+        params["predict"] = "gridded" if error is None else "dft"
+    return params
+
+
+def _error_without_table(antenna_responses):
+    """The error that says why the degridder can have no table, or ``None``."""
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+        elements_of_table,
+    )
+
+    for response in antenna_responses.values():
+        try:
+            elements_of_table(
+                response["mueller_selection"],
+                {"": response},
+                "beam_params['mueller_selection']",
+            )
+        except ValueError as error:
+            return error
+    return None
+
+
+def _error_of_request(error):
+    return ValueError(
+        "visibility_prediction_params['predict'] must be 'dft' or None, got 'gridded': the "
+        f"degridder can have no table for the beam_models and beam_params. {error}"
+    )
+
+
 def check_wide_field_params(config):
     """Check ``beam_models`` and the parameters that belong to them.
 
@@ -106,13 +206,18 @@ def check_wide_field_params(config):
     ----------
     config : mapping
         The parameters of a cube application, node task or processing function. Only
-        supplied keys are checked.
+        supplied keys are checked. ``setup_products`` with ``antenna_responses`` take the
+        place of ``beam_models``.
 
     Raises
     ------
     KeyError, TypeError, ValueError
     """
     beam_models = config.get("beam_models")
+    prediction_params = config.get("visibility_prediction_params")
+    antenna_responses = (config.get("setup_products") or {}).get("antenna_responses")
+    if antenna_responses is not None:
+        resolve_visibility_prediction_params(prediction_params, antenna_responses)
     if beam_models is None:
         given = [
             name
@@ -126,6 +231,8 @@ def check_wide_field_params(config):
         ]
         if config.get("pointing", "pointing_table") != "pointing_table":
             given.append("pointing")
+        if prediction_params is not None and antenna_responses is None:
+            given.append("visibility_prediction_params")
         if given:
             raise ValueError(
                 f"{' and '.join(given)} can only be used with beam_models."
@@ -187,6 +294,7 @@ def check_wide_field_params(config):
     selection = resolve_imaging_beam_params(config.get("beam_params"))[
         "mueller_selection"
     ]
+    selection_of_gridder = _selection_of_gridder(config)
     if (
         "polarization_coords" in image_params
         and "instrument_polarization_basis" in config
@@ -198,44 +306,53 @@ def check_wide_field_params(config):
         correlations = correlations_for_stokes(
             image_params["polarization_coords"], config["instrument_polarization_basis"]
         )
-        # Without them a correlation does not hold the flux that it measures.
-        needed = [0, 15] if len(correlations) == 2 else [0, 5, 10, 15]
-        if not np.isin(needed, selection).all():
-            raise ValueError(
-                f"beam_params['mueller_selection'] must have the elements {needed}, the "
-                f"response of {', '.join(correlations)} to themselves, got "
-                f"{selection.tolist()}."
-            )
+        _check_own_elements("beam_params", selection, correlations)
+        _check_own_elements(
+            "gridding_kernel_params", selection_of_gridder, correlations
+        )
+    of_antennas = {}
     if "instrument_polarization_basis" in config:
         circular = config["instrument_polarization_basis"] == "circular"
-        _check_table_of_gridder(config, circular)
+        if selection_of_gridder is not None:
+            from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+                elements_of_table,
+            )
+
+            receptors = {"circular_receptors": circular}
+            elements_of_table(
+                selection_of_gridder,
+                {"": {**receptors, "beam_model_map": (), "beam_models": ()}},
+                "gridding_kernel_params['mueller_selection']",
+            )
+        of_antennas[""] = {
+            "mueller_selection": selection,
+            "circular_receptors": circular,
+            "beam_model_map": (),
+            "beam_models": (),
+        }
+    resolve_visibility_prediction_params(prediction_params, of_antennas)
 
 
-def _check_table_of_gridder(
-    config, circular_receptors, beam_model_map=(), beam_models=()
-):
-    """Refuse a gridder with Jones matrices for which there can be no table.
-
-    ``beam_models`` are packed, and ``beam_model_map`` has the numbers of those that an
-    antenna has.
-    """
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
-        elements_of_table,
-    )
-
+def _selection_of_gridder(config):
+    """The elements of the Mueller matrix in the table of the gridder, or ``None`` if its
+    table has none."""
     recipe = config.get("gridding_kernel_params")
-    if (
-        "a_term" not in check_gridder(config.get("gridder", "anti_alias")).gcf_terms
-        or not isinstance(recipe, Mapping)
-        or recipe.get("mueller_selection") is None
-    ):
-        return
-    antenna_response = {
-        "circular_receptors": circular_receptors,
-        "beam_model_map": beam_model_map,
-        "beam_models": beam_models,
-    }
-    elements_of_table(recipe["mueller_selection"], {"": antenna_response})
+    gridder = check_gridder(config.get("gridder", "anti_alias"))
+    if "a_term" not in gridder.gcf_terms or not isinstance(recipe, Mapping):
+        return None
+    return recipe.get("mueller_selection")
+
+
+def _check_own_elements(name, selection, correlations):
+    """Refuse elements of the Mueller matrix without those that take each correlation to
+    itself: without them it does not hold the flux that it measures."""
+    needed = [0, 15] if len(correlations) == 2 else [0, 5, 10, 15]
+    if selection is not None and not np.isin(needed, selection).all():
+        raise ValueError(
+            f"{name}['mueller_selection'] must have the elements {needed}, the response "
+            f"of {', '.join(correlations)} to themselves, got "
+            f"{np.asarray(selection).tolist()}."
+        )
 
 
 def observation_geometry(ms_name, ms_xdt, image_frame):
@@ -341,8 +458,10 @@ def check_wide_field_data(
         The image. Its coordinates and its reference direction are read.
     config : mapping
         The parameters of the caller: ``beam_models`` in memory, ``beam_params``,
-        ``gridder``, ``clean_mask`` (an array or ``None``), ``sky_components``,
-        ``processing_set_data_group_name``, and ``cycle_control_params`` with the defaults of
+        ``visibility_prediction_params``, ``gridder``, ``gridding_kernel_params``,
+        ``instrument_polarization_basis``, ``clean_mask`` (an array or ``None``),
+        ``sky_components``, ``processing_set_data_group_name``,
+        ``processing_function_threads``, and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     largest_w : dict of float, optional
         The largest ``|w|`` (m) of each Measurement Set (:func:`largest_abs_w`). ``None``
@@ -356,8 +475,10 @@ def check_wide_field_data(
         The attribute ``measurement_equation`` of the image, with values for JSON. It tells
         how the image was made:
 
-        - ``prediction``, ``polarization_frame``, ``parallactic_angle_correction`` and
-          ``primary_beam``: what they mean, in words,
+        - ``prediction``: how many pixels of the sky model the direct sum predicts, and
+          whether the degridder predicts the others,
+        - ``polarization_frame``, ``parallactic_angle_correction`` and ``primary_beam``:
+          what they mean, in words,
         - ``gridder``, ``beam_params``, ``primary_beam_limit`` and
           ``polarization_threshold_fraction``: the parameters with their defaults,
         - ``pointing`` and ``parallactic_angle_site``: those that were used,
@@ -380,9 +501,13 @@ def check_wide_field_data(
     KeyError
         If a Measurement Set has no ``observation_geometry_xds``.
     ValueError
-        As for :func:`observation_geometries`, if a beam model has other receptors than
-        the data, for a known source that is not valid, and if the gridder leaves out a w
-        term that is too large.
+        As for :func:`observation_geometries`, if a beam model or
+        ``instrument_polarization_basis`` has other receptors than the data, for a known
+        source that is not valid, and if the gridder leaves out a w term that is too large.
+        Also if there can be no beam for a gridder that applies one, or no table of the
+        Jones matrices for it or for the degridder that ``visibility_prediction_params``
+        ask for: for a beam model that depends on the elevation, for one that ends with an
+        edge, and for too many.
     """
     geometry = observation_geometries(ps_xdt, img_xds)
     beam_models = config["beam_models"]
@@ -420,11 +545,29 @@ def check_wide_field_data(
             check_receptors(
                 packed_models[i_model], polarization_basis(ms_xdt.polarization.values)
             )
-    circular = all(
-        polarization_basis(ms_xdt.polarization.values) == ("R", "L")
-        for ms_xdt in ps_xdt.values()
+    antenna_responses = _responses_at_frequency(
+        ps_xdt, geometry, used_radius, beam_models, beam_params, frequency, config
     )
-    _check_table_of_gridder(config, circular, list(used_radius), packed_models)
+    _check_beams_of_gridder(config, ps_xdt, antenna_responses, frequency, img_xds)
+    prediction, prediction_messages = _prediction_of_model(
+        config,
+        ps_xdt,
+        antenna_responses,
+        frequency,
+        img_xds,
+        np.concatenate(
+            [
+                sin_project(
+                    image_reference_direction(img_xds)[0],
+                    xds.PHASE_CENTER_RA_DEC.values,
+                )
+                for xds in geometry.values()
+            ]
+        ),
+        np.prod(img_xds.l.shape + img_xds.m.shape)
+        if clean_mask is None
+        else np.count_nonzero(clean_mask),
+    )
     sky_components, distance = _known_sources(config.get("sky_components"), img_xds)
     distance_1ghz = (distance + pointing_offset) * frequency / 1e9
     of_beam_models = []
@@ -455,6 +598,7 @@ def check_wide_field_data(
         if clean_mask is not None
         else f"where the primary beam is above {limit}",
     )
+    messages += prediction_messages
     if log_warnings:
         import toolviper.utils.logger as logger
 
@@ -473,7 +617,7 @@ def check_wide_field_data(
         for message in messages:
             logger.warning(message)
     record = {
-        "prediction": "direct sum over the pixels of the sky model",
+        "prediction": prediction,
         "gridder": gridder,
         "beam_models": of_beam_models,
         "beam_params": {
@@ -548,11 +692,11 @@ def _check_phase_center(geometries, img_xds, reference):
 
 
 def _distance(center, ra_dec):
-    """``sqrt(l**2 + m**2)`` of directions from a centre, [..., 2] in rad, and 1 for the
-    other half of the sky."""
+    """``sqrt(l**2 + m**2)`` of directions from a centre, [..., 2] in rad, 1 for the other
+    half of the sky, and NaN for a direction that is not known."""
     offset = direction_offset(center, ra_dec)
     distance = np.hypot(offset[..., 0], offset[..., 1])
-    return np.where(offset[..., 2] > -1.0, distance, 1.0)
+    return np.where(offset[..., 2] <= -1.0, 1.0, distance)
 
 
 def _farthest_pixel(img_xds, clean_mask):
@@ -594,11 +738,13 @@ def _observing_antennas(ps_xdt, geometry, n_beam_model):
             xds.PHASE_CENTER_RA_DEC.values[:, None],
             xds.POINTING_RA_DEC.values[:, observing],
         )
+        # An antenna without data can have no direction.
+        offset = offset[np.isfinite(offset)]
         antennas[ms_name] = {
             "name": antenna_xds.antenna_name.values[observing],
             "beam_model": beam_model_map[observing],
             "dish_diameter": dish_diameter[observing],
-            "pointing_offset": float(np.quantile(offset, 0.9)),
+            "pointing_offset": float(np.quantile(offset, 0.9)) if offset.size else 0.0,
         }
     return antennas
 
@@ -788,6 +934,169 @@ def _end_of_the_beam(model, frequency, sky_components, distance_1ghz):
             "'extrapolate'}, that of an analytic model with a larger max_rad_1GHz."
         ]
     return []
+
+
+def _responses_at_frequency(
+    ps_xdt, geometry, used_models, beam_models, beam_params, frequency, config
+):
+    """What the checks of the tables take of the antenna responses, with the beam models at
+    one frequency (Hz): ``{ms_name: dict}``. Refuses another polarization basis than that
+    of the data.
+    """
+    packed_models = pack_beam_models(
+        beam_models,
+        np.array([frequency]),
+        beam_params["frequency_interpolation"],
+        beam_params["beyond_valid_radius"],
+    )
+    responses = {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        circular = polarization_basis(ms_xdt.polarization.values) == ("R", "L")
+        basis = "circular" if circular else "linear"
+        given = config.get("instrument_polarization_basis", basis)
+        if given != basis:
+            raise ValueError(
+                f"instrument_polarization_basis must be {basis!r}, that of the Measurement "
+                f"Set {ms_name!r}, got {given!r}."
+            )
+        # The model of an antenna without a baseline does not count.
+        beam_model_map = geometry[ms_name].BEAM_MODEL_MAP.values
+        beam_model_map = np.where(
+            np.isin(beam_model_map, list(used_models)), beam_model_map, min(used_models)
+        )
+        responses[ms_name] = {
+            "mueller_selection": beam_params["mueller_selection"],
+            "circular_receptors": circular,
+            "beam_model_map": beam_model_map,
+            "beam_models": packed_models,
+        }
+    return responses
+
+
+def _check_tables(
+    ps_xdt,
+    antenna_responses,
+    frequency,
+    selection,
+    tolerance,
+    name,
+    processing_function_threads,
+    radius=None,
+):
+    """Refuse beam models and elements of the Mueller matrix for which there can be no
+    table. ``name`` is the parameter with the ``selection``, and ``radius`` gives the end of
+    the products of the beams (rad) from ``{number: packed beam model}``. ``None``: that of
+    a gridder."""
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+        check_beam_products,
+        elements_of_table,
+        pairs_of_beam_models,
+    )
+
+    elements = elements_of_table(
+        selection, antenna_responses, f"{name}['mueller_selection']"
+    )
+    pairs = pairs_of_beam_models(ps_xdt, antenna_responses)
+    packed_models = next(iter(antenna_responses.values()))["beam_models"]
+    packed_models = {int(i): packed_models[i] for i in np.unique(pairs)}
+    check_beam_products(
+        packed_models,
+        pairs,
+        frequency,
+        elements,
+        tolerance,
+        None if radius is None else radius(packed_models),
+        processing_function_threads,
+    )
+
+
+def _check_beams_of_gridder(config, ps_xdt, antenna_responses, frequency, img_xds):
+    """Refuse beam models of which a gridder that applies a beam can have none, and elements
+    of the Mueller matrix that do not fit the image. The beam models of the responses are
+    those at ``frequency`` (Hz)."""
+    if not check_gridder(config.get("gridder", "anti_alias")).applies_beam:
+        return
+    from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+        TABLE_TOLERANCE,
+    )
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        CORRELATIONS,
+    )
+
+    make_round_beam(
+        next(iter(antenna_responses.values()))["beam_models"],
+        np.concatenate([r["beam_model_map"] for r in antenna_responses.values()]),
+        frequency,
+        # The beam has to fall from its centre at any elevation.
+        np.pi / 4,
+        config.get("processing_function_threads", 1),
+    )
+    selection = _selection_of_gridder(config)
+    if selection is None:
+        return
+    name = "gridding_kernel_params"
+    for response in antenna_responses.values():
+        basis = "circular" if response["circular_receptors"] else "linear"
+        correlations = CORRELATIONS[basis][img_xds.sizes["polarization"]]
+        _check_own_elements(name, selection, correlations)
+    _check_tables(
+        ps_xdt,
+        antenna_responses,
+        frequency,
+        selection,
+        TABLE_TOLERANCE,
+        name,
+        config.get("processing_function_threads", 1),
+    )
+
+
+def _prediction_of_model(
+    config, ps_xdt, antenna_responses, frequency, img_xds, pointing_lm, n_pixels
+):
+    """What the record says of the prediction, and the warning, in a list, if the degridder
+    is not possible for a sky model that needs it. This has at most ``n_pixels``.
+    ``pointing_lm``, ``[n, 2]``, are the directions of the phase centres."""
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+        radius_with_sidelobes,
+    )
+
+    params = config.get("visibility_prediction_params")
+    threads = config.get("processing_function_threads", 1)
+    resolved = resolve_visibility_prediction_params(params, antenna_responses)
+    direct_sum = "direct sum over the pixels of the sky model"
+    request = (params or {}).get("predict")
+    if request == "dft" or (request is None and n_pixels <= resolved["n_dft_pixels"]):
+        return direct_sum, []
+    tolerance = resolved["convolution_function_tolerance"]
+    try:
+        _check_tables(
+            ps_xdt,
+            antenna_responses,
+            frequency,
+            next(iter(antenna_responses.values()))["mueller_selection"],
+            tolerance,
+            "beam_params",
+            threads,
+            lambda packed_models: radius_with_sidelobes(
+                packed_models, frequency, img_xds, pointing_lm, tolerance, threads
+            ),
+        )
+    except ValueError as error:
+        if request == "gridded":
+            raise _error_of_request(error) from error
+        return direct_sum, [
+            f"The direct sum predicts all pixels of the sky model, up to {n_pixels}, and "
+            "its time is proportional to their number. The degridder can have no table "
+            f"for the beam_models and beam_params. {error}"
+        ]
+    if n_pixels <= resolved["n_dft_pixels"]:
+        return direct_sum, []
+    return (
+        f"direct sum over the {resolved['n_dft_pixels']} brightest pixels of the sky model, "
+        f"degridder with a tolerance of {tolerance} for the others",
+        [],
+    )
 
 
 def _leakage(names, packed_models, selection):

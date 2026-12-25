@@ -210,9 +210,11 @@ _IMAGER_BEAM_MODELS_DOC = (
     "With beam models every pixel of the sky model is a point source, and its\n"
     "visibilities are the exact sum: through the Jones matrices of the two\n"
     "antennas, each with its own pointing and parallactic angle, with the ``w``\n"
-    "term. The gridder makes only the images. So the residual is zero where the\n"
-    "sky model is right, also with beams that are different, turn on the sky or\n"
-    "mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam\n"
+    "term. If there are many pixels, a degridder predicts the faint ones\n"
+    "(``visibility_prediction_params``). The gridder makes only the images. So the\n"
+    "residual is zero where the sky model is right, also with beams that are\n"
+    "different, turn on the sky or mix the polarizations.\n"
+    "``PRIMARY_BEAM`` is then the effective primary beam\n"
     "(:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),\n"
     "the same in all Stokes planes. It is 0 where the beams of the antennas have\n"
     "ended: nothing is cleaned there. The residual, the sky model and the apparent\n"
@@ -295,6 +297,47 @@ _IMAGER_SKY_COMPONENTS_DOC = (
     "``[I + Q, U + iV, U - iV, I - Q]`` for linear ones, not Stokes parameters. Its\n"
     "axis of the frequency is that of the image channels, or has length 1; an axis of\n"
     "the time must have length 1. ``None`` (default): nothing is subtracted."
+)
+_VISIBILITY_PREDICTION_PARAMS_DOC = (
+    "How the visibilities of the sky model are predicted with ``beam_models``;\n"
+    "``None`` without them. ``None`` or a dict with some of these keys:\n"
+    "\n"
+    '- ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that\n'
+    '  are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels\n'
+    "  with the largest absolute value in any Stokes parameter or channel, and a\n"
+    "  degridder for the others. The degridder is that of\n"
+    '  ``gridder="aw_projection"`` with the Jones matrices of the beam models, for\n'
+    '  every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a\n'
+    '  table of the beams, else ``"dft"``. There is none for a beam model that\n'
+    "  depends on the elevation, for a ``mueller_selection`` without all 16\n"
+    "  elements for linear receptors, or with an element ``(ab, cd)`` but not\n"
+    "  ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for\n"
+    "  many beam models, or for a beam that ends with an edge, as beam polynomials\n"
+    "  do, with a small tolerance.\n"
+    "- ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not\n"
+    "  used. For one channel of the VLASS (303000 visibilities, an image of 7200 x\n"
+    "  7200 pixels, 4 threads) the sum with its fast kernel takes about as long for\n"
+    "  this number as the degridder. With the reference kernel this is so for 60000\n"
+    "  pixels, and in a smaller image for fewer, too. 0: no sum.\n"
+    "- ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error\n"
+    "  of the degridder, rms, in units of the visibilities of its pixels. It sets\n"
+    "  the steps, the support and the radius of the tables of the beams, and their\n"
+    "  number: with the default nearly each channel of the data has its own.\n"
+    "\n"
+    "One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02\n"
+    "GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel\n"
+    "of the image after the other, and has at most 2 GiB of them in the memory at a\n"
+    "time.\n"
+    "\n"
+    "The degridder takes the mean of the pointings and of the parallactic angles of\n"
+    "two antennas. If they differ, its error is larger than the tolerance: for the\n"
+    "VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and\n"
+    "more for antennas with different beams. Each prediction measures the error\n"
+    "with a part of the data. There is a warning if it is more than 10 times the\n"
+    "tolerance in units of the visibilities of all pixels. The record of the\n"
+    "deconvolution has the error in units of the visibilities of the faint pixels\n"
+    "as ``gridded_prediction_error`` (NaN: not measured), and as\n"
+    "``gridded_model_flux`` the flux that went through the degridder."
 )
 _IMAGERS_WITH_BEAM_MODELS = (
     "image_cube_single_field",
@@ -858,6 +901,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_cube_single_field.beam_model_map": _IMAGER_BEAM_MODEL_MAP_DOC,
     "image_cube_single_field.pointing": _IMAGER_POINTING_DOC,
     "image_cube_single_field.sky_components": _IMAGER_SKY_COMPONENTS_DOC,
+    "visibility_prediction_params": _VISIBILITY_PREDICTION_PARAMS_DOC,
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"

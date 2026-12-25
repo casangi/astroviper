@@ -39,6 +39,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from tests.unit.processing_functions.imaging import exact_small_field as small_field
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,
     SUPPORT,
@@ -401,6 +402,67 @@ def test_residual_update_leaves_the_model_unchanged(
     xr.testing.assert_identical(img_xds["SKY_MODEL"], before)
     assert list(img_xds.polarization.values) == stokes
     assert img_xds.attrs["data_groups"]["model"]["sky"] == "SKY_MODEL"
+
+
+def _without_tables(ps_xdt, img_xds, setup_products):
+    setup_products["gcf_xds"] = None
+
+
+def _without_directions(ps_xdt, img_xds, setup_products):
+    del ps_xdt["ms_0"]["tangent_plane_geometry_xds"]
+
+
+def _with_a_model_that_is_not_finite(ps_xdt, img_xds, setup_products):
+    img_xds.SKY_MODEL[0, 0, 1, 20, 30] = np.nan
+
+
+@pytest.mark.parametrize(
+    "gridder, change, error, message",
+    [
+        ("aw_projection", _without_tables, KeyError, "ROUND_BEAM"),
+        ("aw_projection", _without_directions, KeyError, "'ms_0'.*tangent_plane_geom"),
+        ("aw_projection", _with_a_model_that_is_not_finite, ValueError, "not finite"),
+        ("w_projection", _with_a_model_that_is_not_finite, ValueError, "not finite"),
+    ],
+)
+def test_a_refused_residual_update_changes_nothing(gridder, change, error, message):
+    """With the beams of the antennas. The residual image is still there, too."""
+    (ps_xdt, img_xds, image_params, *_), options = small_field.image_arguments(
+        [small_field.observe(n_time=1, sources=small_field.SOURCES[:1])]
+    )
+    common = {
+        "processing_set_data_group_name": "base",
+        "single_precision_image": False,
+        "gridder": gridder,
+    }
+    _, setup_products = ImagerCubeSingleField.imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        {"weighting": "natural"},
+        None,
+        beam_models=options["beam_models"],
+        psf_fitting_method="casa",
+        **common,
+    )
+    common["instrument_polarization_basis"] = "circular"
+    common["setup_products"] = setup_products
+    ImagerCubeSingleField.residual_update(
+        ps_xdt, img_xds, image_params, False, **common
+    )
+    img_xds["SKY_MODEL"] = xr.zeros_like(img_xds.SKY_RESIDUAL)
+    img_xds.SKY_MODEL[0, 0, :, 24, 32] = 1.0
+    img_xds.attrs["data_groups"]["model"] = {
+        **img_xds.attrs["data_groups"]["residual"],
+        "sky": "SKY_MODEL",
+    }
+    change(ps_xdt, img_xds, setup_products)
+    before = ps_xdt.copy(deep=True), img_xds.copy(deep=True)
+    with pytest.raises(error, match=message):
+        ImagerCubeSingleField.residual_update(
+            ps_xdt, img_xds, image_params, True, **common
+        )
+    assert ps_xdt.identical(before[0]) and img_xds.identical(before[1])
 
 
 def test_imaging_setup_uses_the_primary_beam_params():

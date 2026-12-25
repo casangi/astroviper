@@ -32,14 +32,10 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 import astroviper.distributed_applications as distributed_applications
 import astroviper.processing_functions
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
-from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
 from tests.unit.processing_functions.imaging import exact_small_field
-from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projection_test_data import (
-    round_beam_case,
-)
 
 PF = "astroviper.processing_functions"
 COUNT = "processing_function_threads"
@@ -159,18 +155,20 @@ REACHED = {
     "R6": {VISIBILITY_KERNEL, AA_DEGRID, IMAGE_FFT2, AA_UV_SAMPLING, IMAGE_IFFT2},
     "R7": {"fft.fft2[scipy]", "fft.ifft2[scipy]"},
     "R8": GRIDDED_IMAGING - {AA_UV_SAMPLING} | {"hogbom.clean_cube"},
-    "R9": {
+    # The FFTs of SciPy are those of the tables of the beams.
+    "R9": {label.replace("scipy", "numpy") for label in RESTORE}
+    | {
         "aw_projection_grid_cpp.aw_projection_grid",
         "aw_projection_grid_cpp.aw_projection_degrid",
         "beam_model_cpp.sample_jones",
         "_psf_gaussian_fit_ext.fit_psf_beam",
         VISIBILITY_KERNEL,
         AA_GRID,
-        IMAGE_IFFT2,
-        IMAGE_FFT2,
+        "fft.fft2[scipy]",
+        "fft.ifft2[numpy]",
+        "fft.fft2[numpy]",
         "hogbom.clean_cube",
-    }
-    | RESTORE,
+    },
     "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "I2": DFT_KERNELS | {"hogbom.clean_cube_many_threads"},
     "I3": DFT_KERNELS | {"aspclean.clean_cube"},
@@ -275,8 +273,7 @@ class _Recorder:
 @pytest.fixture(scope="module")
 def inputs(tmp_path_factory):
     """A processing set (6 ALMA antennas, 4 times, 2 channels, XX and YY, two
-    point sources), a 2-channel sky model image, two feather images, and the data,
-    image and table of a gridder with a beam."""
+    point sources), a 2-channel sky model image and two feather images."""
     root = tmp_path_factory.mktemp("processing_function_threads")
     ps_store = str(root / "two_hands.ps.zarr")
     _simulate(ps_store, 1)
@@ -329,7 +326,6 @@ def inputs(tmp_path_factory):
     return {
         "ps": ps_store,
         "model": model_store,
-        "round_beam_case": round_beam_case("circular", (0, 1, 2, 3), (1.1e9,)),
         **feather_stores,
     }
 
@@ -533,24 +529,23 @@ def _feather(inputs, threads, directory):
 
 
 def _antenna_beams(inputs, threads, directory):
-    """No application has beam models. So this is the processing function of the cube, and
-    the degridder of its gridder: an imager with beam models predicts without it."""
+    """No application has beam models, so this is the processing function of the cube. The
+    degridder predicts all pixels of the sky model. The FFTs of the uv grids are those of
+    NumPy: a call that gets no library runs those of SciPy."""
     models = exact_small_field.FIXED_BEAM_MODELS
     exact_small_field.image(
         [exact_small_field.observe(n_time=2, models=models)],
         gridder="aw_projection",
         gridding_kernel_params={"mueller_selection": list(range(16))},
         beam_models=[exact_small_field.beam_dataset(m, "circular") for m in models],
+        visibility_prediction_params={
+            "n_dft_pixels": 0,
+            "convolution_function_tolerance": 1e-3,
+        },
         cycle_controls={"max_cycles": 2},
         processing_function_threads=threads,
+        fft_backend="numpy",
     )
-    case = inputs["round_beam_case"]
-    ms_xdt, model = case.ps_xdt["a"], np.ones((1, 1, 4, 144, 156), complex)
-    maps = np.zeros(ms_xdt.sizes["time"], int), np.zeros(1, int), np.arange(4)
-    GRIDDERS["aw_projection"].degrid(
-        ms_xdt, case.img_xds, case.aw_term_xds, model, *maps, "tangent_plane", "model",
-        None, True, 1.2, threads, "of a constant sky",
-    )  # fmt: skip
     return None, None
 
 

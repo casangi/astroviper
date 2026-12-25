@@ -234,28 +234,29 @@ def beam_without_end(packed_model: dict) -> dict:
     return longer
 
 
-def packed_model_at_channel(packed_model: dict, channel: int) -> dict:
-    """The values of a packed beam model at one of its channels.
+def packed_model_at_channels(packed_model: dict, channels: Sequence[int]) -> dict:
+    """The values of a packed beam model at some of its channels.
 
     Parameters
     ----------
     packed_model : dict
         One element of :func:`pack_beam_models`.
-    channel : int
+    channels : sequence of int
 
     Returns
     -------
     dict
-        A packed beam model with one channel.
+        A packed beam model with these channels, in their order.
     """
+    channels = np.asarray(channels)
     selected = dict(packed_model)
     if "frequency" in packed_model:
-        selected["frequency"] = packed_model["frequency"][[channel]]
+        selected["frequency"] = packed_model["frequency"][channels]
     if packed_model["kind"] == "aperture":
         for name in ("coefficients", "radius", "axis_ratio"):
-            selected[name] = packed_model[name][:, [channel]]
+            selected[name] = packed_model[name][:, channels]
     elif packed_model["kind"] == "polynomial":
-        selected["coefficients"] = packed_model["coefficients"][[channel]]
+        selected["coefficients"] = packed_model["coefficients"][channels]
     return selected
 
 
@@ -265,7 +266,7 @@ def join_packed_models(packed_models: Sequence[dict], frequency: np.ndarray) -> 
     Parameters
     ----------
     packed_models : sequence of dict
-        From :func:`packed_model_at_channel`, all of the same beam model.
+        From :func:`packed_model_at_channels`, all of the same beam model.
     frequency : np.ndarray, [n_frequency], Hz
         The channels that take these values, in the same order. They can be others than
         those of ``packed_models``.

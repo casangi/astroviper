@@ -738,7 +738,7 @@ def test_integrations_that_see_the_same_beam_are_one(
         ),
         (
             lambda a: a.update(gridding_mueller_selection=range(16)),
-            NotImplementedError,
+            ValueError,
             "beam model 1 depends on the elevation",
         ),
         (
@@ -920,6 +920,30 @@ def test_a_source_in_a_mosaic_gets_its_flux_times_the_primary_beam(
     in_mosaic = np.array(in_mosaic)
     assert in_mosaic[0, 1] > 0.8 and 0.1 < in_mosaic[:, 1].min() < 0.35
     assert in_mosaic[:, 0].any() == (FREQUENCY[0] in frequency)
+
+
+def test_the_antennas_of_other_data_change_nothing(monkeypatch):
+    """A part of the data can come with the antenna responses of all. Those of another
+    Measurement Set have beams that end earlier."""
+    mosaic, field, *_ = _mosaic(
+        "circular", 40, np.zeros(2), monkeypatch, n_time=1, beam_model_map=(0, 0)
+    )
+    beam = {"func": "airy", "dish_diameter": 14.0}
+    of_own, of_other = (
+        {**mosaic.response, "beam_models": 2 * pack_beam_models([model], [1.1e9])}
+        for model in ({**beam, "max_rad_1GHz": None}, {**beam, "max_rad_1GHz": 0.02})
+    )
+    sums = [
+        make_weight_sums(
+            {"a": mosaic.ms_xdt},
+            field,
+            responses,
+            "tangent_plane",
+            gridding_mueller_selection=range(16),
+        )
+        for responses in ({"a": of_own}, {"a": of_own, "b": of_other})
+    ]
+    xr.testing.assert_identical(*sums)
 
 
 @pytest.mark.parametrize(

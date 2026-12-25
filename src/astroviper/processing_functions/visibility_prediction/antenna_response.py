@@ -10,6 +10,7 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
     check_beam_model_map,
     check_receptors,
     mueller_elements,
+    packed_model_at_channels,
 )
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
     calculate_elevations,
@@ -215,4 +216,56 @@ def mean_antenna_response(
         "beam_model_map": np.arange(len(models)),
         "beam_models": [antenna_response["beam_models"][i] for i in models],
         **dict(zip(ANTENNA_ANGLES, np.moveaxis(mean_angles, -1, 0), strict=True)),
+    }
+
+
+def select_antenna_response(
+    antenna_response: dict,
+    times: np.ndarray | None = None,
+    antennas: np.ndarray | None = None,
+    channels: np.ndarray | None = None,
+) -> dict:
+    """The antenna response of some of the integrations, antennas and channels.
+
+    Parameters
+    ----------
+    antenna_response : dict
+        From :func:`make_antenna_response`.
+    times, antennas, channels : np.ndarray of int, optional
+        Numbers of the integrations, of the antennas, and of the channels for which the
+        beam models were packed. ``None``: all.
+
+    Returns
+    -------
+    dict
+        As from :func:`make_antenna_response`, with the antennas in the order of
+        ``antennas``. An axis with one row for all integrations or antennas keeps it.
+    """
+    n_time, n_antenna = antenna_response["parallactic_angle"].shape
+    times = np.arange(n_time) if times is None else times
+    antennas = np.arange(n_antenna) if antennas is None else antennas
+    beam_models = antenna_response["beam_models"]
+    if channels is not None:
+        beam_models = [
+            packed_model_at_channels(model, channels) for model in beam_models
+        ]
+    phase_center, pointing = (
+        antenna_response[name] for name in ("phase_center_ra_dec", "pointing_ra_dec")
+    )
+    if len(phase_center) > 1:
+        phase_center = phase_center[times]
+    if len(pointing) > 1:
+        pointing = pointing[times]
+    if pointing.shape[1] > 1:
+        pointing = pointing[:, antennas]
+    return {
+        **antenna_response,
+        "phase_center_ra_dec": phase_center,
+        "pointing_ra_dec": pointing,
+        "beam_model_map": antenna_response["beam_model_map"][antennas],
+        "beam_models": beam_models,
+        **{
+            name: antenna_response[name][np.ix_(times, antennas)]
+            for name in ANTENNA_ANGLES
+        },
     }

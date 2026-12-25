@@ -27,6 +27,9 @@ EXCEPTIONS = {
     "processing_functions/imaging/config_check/wide_field.py": (
         "gives the radii of the beams in its warning in arcmin"
     ),
+    "processing_functions/imaging/residual_update/degrid_sky_model.py": (
+        "gives the pointings and the angles of the antennas in its warning in arcsec and degrees"
+    ),
     "utils/io/chunk_io/fits_blocks.py": "FITS headers are in degrees",
 }
 

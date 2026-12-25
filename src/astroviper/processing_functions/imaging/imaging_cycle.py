@@ -31,6 +31,7 @@ def imaging_cycle(
     gridder="anti_alias",
     beam_models=None,
     beam_params=None,
+    visibility_prediction_params=None,
     log_warnings=True,
 ):
     """Run the imaging cycle loop of one single-field image chunk.
@@ -707,9 +708,11 @@ def imaging_cycle(
         With beam models every pixel of the sky model is a point source, and its
         visibilities are the exact sum: through the Jones matrices of the two
         antennas, each with its own pointing and parallactic angle, with the ``w``
-        term. The gridder makes only the images. So the residual is zero where the
-        sky model is right, also with beams that are different, turn on the sky or
-        mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
+        term. If there are many pixels, a degridder predicts the faint ones
+        (``visibility_prediction_params``). The gridder makes only the images. So the
+        residual is zero where the sky model is right, also with beams that are
+        different, turn on the sky or mix the polarizations.
+        ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have
         ended: nothing is cleaned there. The residual, the sky model and the apparent
@@ -761,6 +764,46 @@ def imaging_cycle(
         there (the attribute ``measurement_equation`` of the image tells how far it
         was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
         models and beam polynomials always end at their own radius.
+    visibility_prediction_params : dict or None, optional
+        How the visibilities of the sky model are predicted with ``beam_models``;
+        ``None`` without them. ``None`` or a dict with some of these keys:
+
+        - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+          are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+          with the largest absolute value in any Stokes parameter or channel, and a
+          degridder for the others. The degridder is that of
+          ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+          every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+          table of the beams, else ``"dft"``. There is none for a beam model that
+          depends on the elevation, for a ``mueller_selection`` without all 16
+          elements for linear receptors, or with an element ``(ab, cd)`` but not
+          ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+          many beam models, or for a beam that ends with an edge, as beam polynomials
+          do, with a small tolerance.
+        - ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not
+          used. For one channel of the VLASS (303000 visibilities, an image of 7200 x
+          7200 pixels, 4 threads) the sum with its fast kernel takes about as long for
+          this number as the degridder. With the reference kernel this is so for 60000
+          pixels, and in a smaller image for fewer, too. 0: no sum.
+        - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+          of the degridder, rms, in units of the visibilities of its pixels. It sets
+          the steps, the support and the radius of the tables of the beams, and their
+          number: with the default nearly each channel of the data has its own.
+
+        One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+        GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+        of the image after the other, and has at most 2 GiB of them in the memory at a
+        time.
+
+        The degridder takes the mean of the pointings and of the parallactic angles of
+        two antennas. If they differ, its error is larger than the tolerance: for the
+        VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+        more for antennas with different beams. Each prediction measures the error
+        with a part of the data. There is a warning if it is more than 10 times the
+        tolerance in units of the visibilities of all pixels. The record of the
+        deconvolution has the error in units of the visibilities of the faint pixels
+        as ``gridded_prediction_error`` (NaN: not measured), and as
+        ``gridded_model_flux`` the flux that went through the degridder.
     log_warnings : bool, optional
         Whether a cube with ``beam_models`` logs its warnings on the data and on the
         images. Default ``True``. ``False`` is for a caller with a part of the
@@ -777,8 +820,10 @@ def imaging_cycle(
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
         size, which ``T_prep`` includes. With ``beam_models`` it also holds
         ``T_prep_wide_field_products`` and ``T_flat_noise``, which ``T_prep`` and
-        ``T_residual_update`` include, and ``T_polarization_to_north``, the turn
-        of Q and U after the last cycle.
+        ``T_residual_update`` include, the parts of ``T_degrid``
+        (``T_direct_sum``, ``T_degridder_table``, ``T_degridder`` and
+        ``T_degridder_error``, the measurement of its error), and
+        ``T_polarization_to_north``, the turn of Q and U after the last cycle.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
@@ -800,7 +845,10 @@ def imaging_cycle(
         with ``max_cycles="auto"`` it holds ``max_cycles_auto``, the limit
         predicted for the plane (the channel's limit is the largest of its
         planes'); with ``beam_models`` it has the fields of
-        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`.
+        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`,
+        every entry holds the ``gridded_model_flux`` of the residual update, and once
+        the degridder was used, the plane holds its ``gridded_prediction_error``
+        (``visibility_prediction_params``).
     """
     from astroviper.processing_functions.imaging.config_check import check_config
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
@@ -833,6 +881,7 @@ def imaging_cycle(
         make_cycle_control_state_from_params,
         merge_imaging_dicts,
         record_cycle_time,
+        record_gridded_prediction,
         record_model_update,
         resolve_auto_max_cycles,
         update_counts,
@@ -931,6 +980,7 @@ def imaging_cycle(
             input_checked=True,
             gridder=gridder,
             setup_products=setup_products,
+            visibility_prediction_params=visibility_prediction_params,
         )
         t_residual_update = time.time() - start
         timing["T_residual_update"] += t_residual_update
@@ -986,6 +1036,7 @@ def imaging_cycle(
             cycle_control_params=cycle_control_params,
         )
         record_cycle_time(residual_imaging_dict, "t_residual_update", t_residual_update)
+        record_gridded_prediction(residual_imaging_dict, setup_products)
         # max_cycles="auto" becomes a number from the dirty image, the
         # residual of the first cycle, and for a plane with threshold 0 from
         # the sensitivity of the imaging weights (a no-op afterwards, and for

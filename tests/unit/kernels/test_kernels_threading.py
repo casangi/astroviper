@@ -427,6 +427,13 @@ CHAIN = {
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_single_field",
     ): KEYWORD,
+    (f"{IM}/residual_update/predict_sky_model.py", "add_direct_sum"): KEYWORD,
+    (f"{IM}/residual_update/degrid_sky_model.py", "make_degridder"): KEYWORD,
+    (
+        f"{IM}/residual_update/degrid_sky_model.py",
+        "make_degridder.direct_sum",
+    ): CLOSURE,
+    (f"{IM}/residual_update/degrid_sky_model.py", "make_degridder.degrid"): CLOSURE,
     (
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_continuum_single_field",

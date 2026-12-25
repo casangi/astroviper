@@ -151,22 +151,26 @@ def observe(
     sources=SOURCES,
     seed=1,
     models=BEAM_MODELS,
+    pointing_error=0.3 * ARCMIN,
+    vertical_spread=0.1,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
 
-    ``order`` are the correlations of the data, and ``beam_models`` are :data:`BEAM_MODELS`
-    or two others. The baselines are those of antennas on the ground, 20 to 370 m long,
-    and no two weights are equal.
+    ``order`` are the correlations of the data, and ``models`` are :data:`BEAM_MODELS` or two
+    others. The baselines are those of antennas on the ground, 20 to 370 m long, and no two
+    weights are equal. ``pointing_error`` is the rms (rad) along each axis. The verticals of
+    the antennas are up to ``vertical_spread`` (rad) from that of the array in each
+    coordinate: 0.1 is an array of 1300 km.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
     center = np.asarray(center, dtype=np.float64)
     hour_angle = np.linspace(-1.1, 1.1, n_time)
     # The vertical of each antenna is its own, as on a large array.
+    of_antenna = vertical_spread * rng.uniform(-1.0, 1.0, (2, n_antenna))
     vertical = np.stack(
         np.broadcast_arrays(
-            center[0] + hour_angle[:, None] + rng.uniform(-0.1, 0.1, n_antenna),
-            0.6 + rng.uniform(-0.1, 0.1, n_antenna),
+            center[0] + hour_angle[:, None] + of_antenna[0], 0.6 + of_antenna[1]
         ),
         axis=-1,
     )
@@ -183,11 +187,11 @@ def observe(
         position = ground @ np.stack(exact.north_and_east(up))
         baseline = position[antenna1] - position[antenna2]
         uvw[t] = baseline @ np.stack([east, north, direction], axis=-1)
-    pointing_error = rng.normal(0.0, 0.3 * ARCMIN, (n_time, n_antenna, 2))
-    pointing_error[..., 0] /= np.cos(center[1])
+    error = rng.normal(0.0, pointing_error, (n_time, n_antenna, 2))
+    error[..., 0] /= np.cos(center[1])
     geometry = {
         "phase_center_ra_dec": np.tile(center, (n_time, 1)),
-        "pointing_ra_dec": center + pointing_error,
+        "pointing_ra_dec": center + error,
         "zenith": exact.unit_vector(vertical),
         "receptor_angle": np.array([0.7, -1.2])[list(beam_model_map)],
         "beam_model_map": np.array(beam_model_map),

@@ -450,6 +450,8 @@ NOT_FORWARDED = {
             "single_precision_image": "read",
             "input_checked": "read",
             "setup_products": "read",
+            # Of the model visibilities with beam models, which are another case below.
+            "visibility_prediction_params": "unused",
         },
         "imaging_conclude": {
             "cycle_control_params": "read",
@@ -750,6 +752,8 @@ def _cube_residual_update(stages, beam_models=False):
     grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
 
     def make_residual_image(image):
+        if beam_models:  # the prediction, here a recorder, deletes the old image
+            del image["SKY_RESIDUAL"]
         assert "SKY_RESIDUAL" not in image
         image["SKY_RESIDUAL"] = _taylor_plane()
         group = image.attrs["data_groups"][DISTINCT["image_data_group_out_name"]]
@@ -761,8 +765,12 @@ def _cube_residual_update(stages, beam_models=False):
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
     if beam_models:
+        parts = ("direct_sum", "degridder_table", "degridder", "degridder_error")
+        timing = {f"T_{part}": 0.01 * i for i, part in enumerate(parts, 1)}
         stages.replace(
-            SKY_MODEL_PREDICTION, "predict_sky_model_visibilities", (model, 0.2, 0.3)
+            SKY_MODEL_PREDICTION,
+            "predict_sky_model_visibilities",
+            (model, {"T_transform_pol": 0.2, "T_degrid": 0.3, **timing}),
         )
         stages.replace(WEIGHT_MATRIX, "apply_flat_noise_matrix", None)
     else:
@@ -789,9 +797,15 @@ def _cube_residual_update(stages, beam_models=False):
             "T_grid",
             "T_fft_grid",
             "T_transform_pol",
-            *(["T_flat_noise"] if beam_models else []),
+            *(["T_flat_noise", *timing] if beam_models else []),
             "T_vis_grid",
         ]
+        if beam_models:
+            assert timing_df[list(timing)].iloc[0].to_dict() == timing
+            to_delete = "image_data_variables_delete"
+            assert [c[to_delete] for c in stages.calls if to_delete in c] == [
+                ["SKY_RESIDUAL"]
+            ]
         assert timing_df.T_fft_degrid[0] == (0.0 if beam_models else 0.1)
         assert timing_df.T_degrid[0] == 0.3
         assert timing_df.T_transform_pol[0] >= 0.2 and len(timing_df) == 1
@@ -809,7 +823,12 @@ def _cube_residual_update(stages, beam_models=False):
         normalization_xds=_Token("normalization_xds"),
     )
     entries["setup_products"] = ("normalization_xds",)
-    return Case(check, overrides, entries, forwarded=("setup_products",))
+    return Case(
+        check,
+        overrides,
+        entries,
+        forwarded=("setup_products", "visibility_prediction_params"),
+    )
 
 
 def _cube_residual_update_with_beam_models(stages):

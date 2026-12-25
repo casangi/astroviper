@@ -160,9 +160,33 @@ def brightest_pixels(planes: np.ndarray, n_pixels: int) -> np.ndarray:
     return selected.reshape(planes.shape[1:])
 
 
-def _pixels_with_flux(planes, l, m, image_channels, primary_beam, selection):  # noqa: E741
-    """Numbers ``i_l, i_m`` of the selected pixels that are not 0 in one of
-    ``image_channels``. Refuses pixels without a flux density or a direction."""
+def pixels_with_flux(
+    planes: np.ndarray,
+    l: np.ndarray,  # noqa: E741
+    m: np.ndarray,
+    image_channels: Sequence[int],
+    primary_beam: np.ndarray | None = None,
+    selection: np.ndarray | None = None,
+) -> np.ndarray:
+    """The pixels that are not 0 in one of ``image_channels``.
+
+    Parameters
+    ----------
+    planes, l, m, primary_beam, selection
+        As for :func:`image_point_sources`.
+    image_channels : sequence of int
+        Channels of the image.
+
+    Returns
+    -------
+    numpy.ndarray, [n_l, n_m] bool
+
+    Raises
+    ------
+    ValueError
+        For a selected pixel without a flux density or a direction, as in
+        :func:`image_point_sources`.
+    """
     has_flux, not_finite, without_beam = np.zeros((3, l.size, m.size), dtype=bool)
     for i in image_channels:
         in_channel = np.any(planes[i] != 0, axis=0)
@@ -184,7 +208,7 @@ def _pixels_with_flux(planes, l, m, image_channels, primary_beam, selection):  #
                 f"{problem} at {np.count_nonzero(pixels)} of the "
                 f"{np.count_nonzero(has_flux)} pixels with flux."
             )
-    return np.nonzero(has_flux)
+    return has_flux
 
 
 def image_point_sources(
@@ -292,7 +316,7 @@ def image_point_sources(
     used = np.unique(channel)
     if used.size == 1:
         channel = used
-    i_l, i_m = _pixels_with_flux(planes, l, m, used, primary_beam, selection)
+    i_l, i_m = np.nonzero(pixels_with_flux(planes, l, m, used, primary_beam, selection))
     basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
     matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
     given = [STOKES.index(label) for label in stokes]

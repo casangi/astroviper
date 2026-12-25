@@ -333,6 +333,9 @@ The layers, the stages and the cycles are the same. What is different:
   - Degridding (model uv grid → vis): `residual_update/make_visibility_model.py`
     (`make_visibility_model_single_field`) →
     `residual_update/make_visibility_grid.py` (`get_visibility_grid_single_field`).
+  - Prediction with `beam_models`: `residual_update/predict_sky_model.py`
+    (`predict_sky_model_visibilities`: the exact sum over the brightest pixels of the
+    model) and `residual_update/degrid_sky_model.py` (`Degridder`: the others).
   - Residual visibilities: `residual_update/calculate_residual_visibilities.py`
     (`calculate_residual_visibilities`).
   - Gridding (vis → uv grid): `residual_update/make_visibility_grid.py`

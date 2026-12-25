@@ -927,9 +927,11 @@ def imaging_setup_single_field(
         With beam models every pixel of the sky model is a point source, and its
         visibilities are the exact sum: through the Jones matrices of the two
         antennas, each with its own pointing and parallactic angle, with the ``w``
-        term. The gridder makes only the images. So the residual is zero where the
-        sky model is right, also with beams that are different, turn on the sky or
-        mix the polarizations. ``PRIMARY_BEAM`` is then the effective primary beam
+        term. If there are many pixels, a degridder predicts the faint ones
+        (``visibility_prediction_params``). The gridder makes only the images. So the
+        residual is zero where the sky model is right, also with beams that are
+        different, turn on the sky or mix the polarizations.
+        ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
         the same in all Stokes planes. It is 0 where the beams of the antennas have
         ended: nothing is cleaned there. The residual, the sky model and the apparent

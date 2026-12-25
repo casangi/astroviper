@@ -10,6 +10,9 @@ import pytest
 import toolviper.utils.logger as logger
 import xarray as xr
 
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    baseline_antennas,
+)
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imaging_conclude import (
     polarization_to_north,
@@ -526,6 +529,127 @@ def test_beams_that_end_where_they_have_power(
     np.testing.assert_array_equal(
         np.isnan(img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED), beam < 0.05
     )
+
+
+@pytest.mark.parametrize(
+    "gridder, jones_matrices", [("w_projection", False), ("aw_projection", True)]
+)
+def test_the_pointing_of_an_antenna_without_data_changes_nothing(
+    gridder, jones_matrices
+):
+    """One antenna is parked, one has no pointing, and a third one has none in one
+    integration. Their data there have flags. The degridder predicts most of the pixels."""
+    usual = field.observe(n_time=4, models=field.FIXED_BEAM_MODELS)
+    antennas = np.stack(baseline_antennas(usual), axis=-1)
+    for times, antenna in ((slice(None), 8), (slice(None), 7), (1, 5)):
+        usual.FLAG[times, (antennas == antenna).any(axis=-1)] = True
+    other = usual.copy(deep=True)
+    pointing = other["observation_geometry_xds"].POINTING_RA_DEC
+    pointing[:, 8, 0] += 2.0  # more than 90 degrees
+    pointing[:, 7] = pointing[1, 5] = np.nan
+    options = _with_jones_matrices("circular")
+    if not jones_matrices:
+        del options["gridding_kernel_params"]
+    images = [
+        field.image(
+            [ms_xdt],
+            gridder=gridder,
+            cycle_controls={"max_cycles": 2},
+            visibility_prediction_params={
+                "n_dft_pixels": 1,
+                "convolution_function_tolerance": 1e-3,
+            },
+            **options,
+        )[0]
+        for ms_xdt in (usual, other)
+    ]
+    assert np.isfinite(images[0].SKY_RESIDUAL).all() and images[0].SKY_MODEL.any()
+    xr.testing.assert_equal(*images)
+
+
+def _faint_pixels():
+    """Pixels all over the field with 0.25 % of the flux density of the sources.
+
+    They are farther apart than the beam, so a deconvolution finds the flux density of
+    each. The edge of the image has none: the convolution with the restoring beam goes on
+    at the other side.
+    """
+    pixels = [
+        (i_l, i_m)
+        for i_l in range(8, 40, 8)
+        for i_m in range(8, 56, 8)
+        if all(np.hypot(i_l - s_l, i_m - s_m) >= 3 for (s_l, s_m), _ in field.SOURCES)
+    ]
+    flux = np.array([1.0 + 0.5 * np.sin(0.7 * i_l + 0.4 * i_m) for i_l, i_m in pixels])
+    flux *= 0.0025 * sum(stokes[0] for _, stokes in field.SOURCES) / flux.sum()
+    polarization = np.array([1.0, 0.3, -0.2, 0.05])
+    return [(p, tuple(f * polarization)) for p, f in zip(pixels, flux, strict=True)]
+
+
+@cache
+def _observation_of_faint_pixels(basis):
+    """By antennas of one site, which have nearly the same parallactic angle. The pointings
+    of two of them are 11 arcsec apart (rms), as in the VLASS."""
+    return field.observe(
+        basis,
+        center=CENTERS[basis],
+        sources=(*field.SOURCES, *_faint_pixels()),
+        models=field.FIXED_BEAM_MODELS,
+        pointing_error=0.09 * field.ARCMIN,
+        vertical_spread=0.002,
+    )
+
+
+@pytest.mark.parametrize(
+    "basis, gridder, jones_matrices",
+    [
+        ("circular", "direct_fourier_transform", False),
+        ("linear", "anti_alias", False),
+        ("circular", "aw_projection", False),
+        ("linear", "aw_projection", True),
+    ],
+)
+def test_a_degridder_predicts_the_faint_pixels(basis, gridder, jones_matrices):
+    """The direct sum takes the 13 brightest of 26 pixels, whatever makes the images."""
+    sources = (*field.SOURCES, *_faint_pixels())
+    clean_mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
+    clean_mask[tuple(np.transpose([pixel for pixel, _ in sources]))] = True
+    options = _with_jones_matrices(basis)
+    if not jones_matrices:
+        del options["gridding_kernel_params"]
+    img_xds, timing_df, record = field.image(
+        [_observation_of_faint_pixels(basis)],
+        basis,
+        CENTERS[basis],
+        gridder=gridder,
+        clean_mask=clean_mask,
+        cycle_controls={
+            "exact_psf_subtraction": True,
+            "threshold": 2e-8,
+            "min_psf_fraction": 0.1,
+            "max_psf_fraction": 0.1,
+        },
+        visibility_prediction_params={
+            "n_dft_pixels": 13,
+            # A table with a tenth of the default size. The pointings make the error.
+            "convolution_function_tolerance": 1e-3,
+        },
+        **options,
+    )
+    error = _largest(field.errors(img_xds, sources))
+    assert max(error.values()) < 1e-6, error
+    assert timing_df.n_cycles.item() <= 14
+    model = img_xds.SKY_MODEL.values.reshape(4, -1)
+    faintest = np.argsort(np.abs(model).max(axis=0))[:-13]
+    for plane, fields in record.items():
+        flux = fields["gridded_model_flux"]
+        # The models of the first cycles have fewer than 13 pixels.
+        assert len(flux) == timing_df.n_cycles.item() + 1 and flux[1] == 0.0
+        # In the record Q and U refer to the axis m, and in the image to north.
+        tolerance = 1e-6 if plane.pol in (0, 3) else 1e-2
+        expected = model[plane.pol, faintest].sum()
+        np.testing.assert_allclose(flux[-1], expected, tolerance)
+        assert 1e-3 < fields["gridded_prediction_error"] < 4e-3
 
 
 def _around(sources):

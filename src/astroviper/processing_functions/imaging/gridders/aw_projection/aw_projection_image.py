@@ -16,21 +16,30 @@ The uv grid is wide enough that no copy of a beam reaches the image
 have a beam that reaches the image in one channel only. In the other channels its
 visibilities are not gridded, but their weights count in the normalization, as in
 :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_weight_sums`.
+
+The table for predictions can have several frequencies for a channel of the image. Each
+channel of the data then takes the nearest, from the same uv planes.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from itertools import batched
 from typing import NamedTuple
 
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
 from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_grid import (
     aw_projection_degrid,
     aw_projection_grid,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+    TABLE_TOLERANCE,
+    largest_table_size,
+    nearest_table,
+    radius_with_sidelobes,
 )
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
     beam_grid_size,
@@ -39,14 +48,13 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import (
 from astroviper.processing_functions.imaging.utils.plane_mapping import (
     checked_plane_maps,
 )
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.utils.polarization_labels import polarization_index
 
 # Memory (bytes) for the uv planes of one call of a kernel with Jones matrices. A call reads
 # the table once for all its planes, so two planes in one call take half of the time of two
 # calls. Two planes of the VLASS fit, with 11664 x 11520 cells in single precision.
 _UV_PLANES_BYTES = int(2.5 * 2**30)
-# Pixels of an image that one thread takes at a time.
-_BLOCK_PIXELS = 1 << 16
 
 
 def add_aw_projection_image(
@@ -97,26 +105,29 @@ def add_aw_projection_image(
         frequency_map,
         is_used.all(axis=-1),
     ):
-        part_weights = weights[:, :, part.channels]
-        sum_of_weights = part_weights[part.samples].sum(axis=0, dtype=np.float64)
-        for correlation, image_plane in enumerate(polarization_map):
-            normalization[(*part.plane, image_plane)] += sum_of_weights[correlation]
+        for data in part.of_tables:
+            sum_of_weights = weights[:, :, data.channels][data.samples].sum(
+                axis=0, dtype=np.float64
+            )
+            for correlation, image_plane in enumerate(polarization_map):
+                normalization[(*part.plane, image_plane)] += sum_of_weights[correlation]
         uv_planes = _allocate_uv_planes(part, gcf_xds, len(polarization_map), grid)
         for correlations in batched(range(len(polarization_map)), len(uv_planes)):
             correlations = list(correlations)
             uv = uv_planes[: len(correlations)]
             for w_layer in part.w_layers:
                 uv[...] = 0
-                aw_projection_grid(
-                    uv[None, None],
-                    np.zeros((1, 1, len(uv))),
-                    visibility[:, :, part.channels],
-                    part_weights,
-                    plane_correlation_index=correlation_index[correlations],
-                    w_layer=w_layer,
-                    processing_function_threads=processing_function_threads,
-                    **part.arguments,
-                )
+                for data in part.of_tables:
+                    aw_projection_grid(
+                        uv[None, None],
+                        np.zeros((1, 1, len(uv))),
+                        visibility[:, :, data.channels],
+                        weights[:, :, data.channels],
+                        plane_correlation_index=correlation_index[correlations],
+                        w_layer=w_layer,
+                        processing_function_threads=processing_function_threads,
+                        **data.arguments,
+                    )
                 images = [
                     remove_padding(
                         ifft_uv_to_lm(
@@ -205,9 +216,14 @@ def predict_aw_projection_visibilities(
     for part in _parts_of_data(
         ms_xds, img_xds, gcf_xds, ms_data_group_in, time_map, frequency_map
     ):
-        predicted = np.zeros((*part.samples.shape, len(polarization_map)), complex)
+        predicted = [
+            np.zeros((*data.samples.shape, len(polarization_map)), complex)
+            for data in part.of_tables
+        ]
         uv_planes = _allocate_uv_planes(part, gcf_xds, grid.shape[2], grid)
-        for planes in batched(range(grid.shape[2]), len(uv_planes)):
+        # A model without linear polarization has planes that add nothing.
+        with_flux = [i for i in range(grid.shape[2]) if grid[(*part.plane, i)].any()]
+        for planes in batched(with_flux, len(uv_planes)):
             planes = list(planes)
             uv = uv_planes[: len(planes)]
             for w_layer in part.w_layers:
@@ -232,17 +248,108 @@ def predict_aw_projection_visibilities(
                     # assign it to itself takes the memory of one more plane, and time.
                     if not np.may_share_memory(transformed, uv_plane):
                         uv_plane[...] = transformed
-                aw_projection_degrid(
-                    predicted,
-                    uv[None, None],
-                    plane_correlation_index=plane_correlation_index[planes],
-                    w_layer=w_layer,
-                    processing_function_threads=processing_function_threads,
-                    **part.arguments,
-                )
-        values = output_visibilities[:, :, part.channels]
-        values[part.samples] = predicted[part.samples]
-        output_visibilities[:, :, part.channels] = values
+                for data, of_table in zip(part.of_tables, predicted, strict=True):
+                    aw_projection_degrid(
+                        of_table,
+                        uv[None, None],
+                        plane_correlation_index=plane_correlation_index[planes],
+                        w_layer=w_layer,
+                        processing_function_threads=processing_function_threads,
+                        **data.arguments,
+                    )
+        for data, of_table in zip(part.of_tables, predicted, strict=True):
+            values = output_visibilities[:, :, data.channels]
+            values[data.samples] = of_table[data.samples]
+            output_visibilities[:, :, data.channels] = values
+
+
+def aw_projection_bytes(
+    img_xds,
+    pointing_lm,
+    packed_beam_models,
+    n_polarization,
+    complex_dtype,
+    n_element=0,
+    tolerance=TABLE_TOLERANCE,
+    beam_radius=None,
+    processing_function_threads=1,
+):
+    """Largest memory of a gridder with the beams of the antennas, beside the images and the
+    data. An application needs it before it reads the data, for the number of its tasks.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image, or a window of it. Its pixels are used, and its lowest frequency, where the
+        beams are widest.
+    pointing_lm : numpy.ndarray, [..., 2]
+        Direction cosines ``(l, m)`` in which the antennas point.
+    packed_beam_models : list of dict
+        With one channel, at the lowest frequency of the image.
+    n_polarization : int
+        Number of the polarization planes of the image.
+    complex_dtype : numpy.dtype
+        Of the images, as in the imager.
+    n_element : int, optional
+        Number of the elements of the Mueller matrix in the table. 0 (default): a round beam.
+    tolerance : float, optional
+        Of the table of the Jones matrices.
+    beam_radius : float, rad, optional
+        Where the beams end at the lowest frequency. ``None`` (default): where those of the
+        gridder end. A table for predictions can have a larger radius.
+    processing_function_threads : int, optional
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels.
+
+    Returns
+    -------
+    uv_planes : int
+        Bytes, once for any number of channels.
+    table : int
+        Bytes for each channel of the image. The table of a round beam, below 1 MB, is
+        given as 0.
+
+    Raises
+    ------
+    ValueError
+        If there can be no table with these beam models.
+    """
+    frequency = float(np.min(img_xds.frequency.values))
+    if beam_radius is None and n_element:
+        # Without pointings there are no sidelobes to add.
+        beam_radius = radius_with_sidelobes(
+            dict(enumerate(packed_beam_models)),
+            frequency,
+            img_xds,
+            np.empty((0, 2)),
+            tolerance,
+        )
+    elif beam_radius is None:
+        radius, _ = make_round_beam(
+            packed_beam_models,
+            np.arange(len(packed_beam_models)),
+            np.array([frequency]),
+            # The radius depends little on the elevation.
+            np.pi / 4,
+            processing_function_threads,
+        )
+        beam_radius = radius[-1]
+    n_uv = beam_grid_size(img_xds, pointing_lm, beam_radius)
+    dtype = np.result_type(complex_dtype, np.complex64)
+    n_plane = _planes_in_one_call(n_uv, dtype, n_element, n_polarization)
+    table = 0
+    if n_element:
+        pixel = [abs(float(img_xds[axis][1] - img_xds[axis][0])) for axis in ("l", "m")]
+        table = largest_table_size(
+            packed_beam_models,
+            frequency,
+            n_element,
+            beam_radius,
+            tolerance,
+            min(1.0 / (n * d) for n, d in zip(n_uv, pixel, strict=True)),
+            processing_function_threads,
+        )
+    return n_plane * int(np.prod(n_uv)) * dtype.itemsize, table
 
 
 def check_center_of_uv_sampling(img_xds):
@@ -269,22 +376,28 @@ def check_center_of_uv_sampling(img_xds):
             )
 
 
-class _Part(NamedTuple):
-    """The data that belong to one time and frequency plane of the image."""
+class _DataOfTable(NamedTuple):
+    """The data of a part whose beams come from the tables at one frequency."""
 
-    #: Time and frequency plane of the image.
-    plane: tuple[int, int]
     #: The channels of the data.
     channels: slice | np.ndarray
     #: ``[n_time, n_baseline, n_channel]`` bool, the visibilities to image or to predict.
     #: The kernels take those with a beam that reaches the image.
     samples: np.ndarray
+    #: What both kernels take, apart from the correlations of the planes and ``w_layer``.
+    arguments: dict
+
+
+class _Part(NamedTuple):
+    """The data that belong to one time and frequency plane of the image."""
+
+    #: Time and frequency plane of the image.
+    plane: tuple[int, int]
     #: Size of the uv grid.
     n_uv: tuple[int, int]
     #: The middle of each w layer that the kernels have to take, wavelengths.
     w_layers: np.ndarray
-    #: What both kernels take, apart from the correlations of the planes and ``w_layer``.
-    arguments: dict
+    of_tables: list[_DataOfTable]
 
 
 def _check_products(ms_xds, gcf_xds):
@@ -357,14 +470,19 @@ def _parts_of_data(
         "w_term": has_w_term,
         "image_center_lm": np.array([axis[len(axis) // 2] for axis in axes]),
     }
+    table_frequency = gcf_xds.frequency.values
+    # The number of the frequency from which a channel of the data takes its table.
+    table_of_channel = nearest_table(
+        table_frequency, gcf_xds.IMAGE_CHANNEL.values, frequency, frequency_map
+    )
+    # The beam gets wider with the wavelength.
+    beam_radius = gcf_xds.BEAM_RADIUS.values[table_of_channel]
+    beam_radius = beam_radius * table_frequency[table_of_channel] / frequency
     for plane in np.ndindex(time_map.max() + 1, frequency_map.max() + 1):
         channels = np.flatnonzero(frequency_map == plane[1])
         if not channels.size:
             continue
-        # The beam is largest at the lowest frequency.
-        radius = gcf_xds.BEAM_RADIUS.values[plane[1]] * (
-            img_xds.frequency.values[plane[1]] / frequency[channels].min()
-        )
+        radius = beam_radius[channels].max()
         samples = is_used[:, :, channels] & (time_map == plane[0])[:, None, None]
         reaches_image = beam_reaches_image(img_xds, pointing_lm, radius)
         is_gridded = samples & reaches_image[..., None]
@@ -374,25 +492,36 @@ def _parts_of_data(
         w = np.abs(uvw[..., 2:] * frequency[channels] / SPEED_OF_LIGHT)
         w *= n_center[:, None, None]
         layer = np.unique(np.floor(w[is_gridded] / w_layer_width))
+        of_plane = {
+            **arguments,
+            "uvw": np.where(has_data[..., None], uvw, np.nan),
+            "cell_uv": np.array(
+                [
+                    -1.0 / (n * (axis[1] - axis[0]))
+                    for n, axis in zip(n_uv, axes, strict=True)
+                ]
+            ),
+        }
+        of_tables = []
+        for i_table in np.unique(table_of_channel[channels]):
+            numbers = np.flatnonzero(table_of_channel[channels] == i_table)
+            of_table = {
+                "frequency": frequency[channels[numbers]],
+                "frequency_map": np.zeros(numbers.size, np.int64),
+                "table_index": gcf_xds.TABLE_INDEX.values[:, [i_table]],
+            }
+            of_tables.append(
+                _DataOfTable(
+                    _as_slice(channels[numbers]),
+                    samples[:, :, _as_slice(numbers)],
+                    of_plane | of_table,
+                )
+            )
         yield _Part(
             plane,
-            _as_slice(channels),
-            samples,
             n_uv,
             (layer + 0.5) * w_layer_width if has_w_term else layer,
-            {
-                **arguments,
-                "uvw": np.where(has_data[..., None], uvw, np.nan),
-                "frequency": frequency[channels],
-                "frequency_map": np.zeros(channels.size, np.int64),
-                "table_index": gcf_xds.TABLE_INDEX.values[:, [plane[1]]],
-                "cell_uv": np.array(
-                    [
-                        -1.0 / (n * (axis[1] - axis[0]))
-                        for n, axis in zip(n_uv, axes, strict=True)
-                    ]
-                ),
-            },
+            of_tables,
         )
 
 
@@ -421,13 +550,21 @@ def _correlations_of_model(ms_xds, n_planes, polarization_map):
 
 def _allocate_uv_planes(part, gcf_xds, n_polarization, grid):
     """``[n_plane, n_u, n_v]``, the uv planes of one call of a kernel, in the precision of
-    ``grid``: one plane for a round beam, and those that fit into the memory for Jones
-    matrices. The images do not depend on the number."""
+    ``grid``."""
     dtype = np.result_type(grid.dtype, np.complex64)
-    n_plane = 1
-    if gcf_xds.sizes["mueller_element"]:
-        n_plane = max(1, _UV_PLANES_BYTES // (np.prod(part.n_uv) * dtype.itemsize))
-    return np.empty((min(n_plane, n_polarization), *part.n_uv), dtype)
+    n_plane = _planes_in_one_call(
+        part.n_uv, dtype, gcf_xds.sizes["mueller_element"], n_polarization
+    )
+    return np.empty((n_plane, *part.n_uv), dtype)
+
+
+def _planes_in_one_call(n_uv, dtype, n_element, n_polarization):
+    """One plane for a round beam, and those that fit into the memory for Jones matrices. The
+    images do not depend on the number."""
+    if not n_element:
+        return 1
+    n_plane = _UV_PLANES_BYTES // (int(np.prod(n_uv)) * dtype.itemsize)
+    return min(max(1, n_plane), n_polarization)
 
 
 def _add_images_of_layer(
@@ -442,7 +579,7 @@ def _add_images_of_layer(
             part = image[rows] * factor
             grid[plane, rows] += part if np.iscomplexobj(grid) else part.real
 
-    _for_all_rows(add, grid.shape[-2:], processing_function_threads)
+    for_row_blocks(add, grid.shape[-2:], processing_function_threads)
 
 
 def _set_images_of_layer(
@@ -461,7 +598,7 @@ def _set_images_of_layer(
                 dtype=images.dtype,
             )
 
-    _for_all_rows(write, grid.shape[-2:], processing_function_threads)
+    for_row_blocks(write, grid.shape[-2:], processing_function_threads)
 
 
 def _factor_of_layer(img_xds, rows, w_layer, sign, dtype):
@@ -479,12 +616,3 @@ def _factor_of_layer(img_xds, rows, w_layer, sign, dtype):
     factor = np.empty(n.shape, dtype)
     factor.real, factor.imag = n * np.cos(phase), n * np.sin(phase)
     return factor
-
-
-def _for_all_rows(function, shape, processing_function_threads):
-    """Call ``function`` with all rows of an image, some of them at a time, in threads."""
-    step = max(1, _BLOCK_PIXELS // shape[1])
-    blocks = (slice(first, first + step) for first in range(0, shape[0], step))
-    with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
-        # The list raises the errors of the threads.
-        list(pool.map(function, blocks))

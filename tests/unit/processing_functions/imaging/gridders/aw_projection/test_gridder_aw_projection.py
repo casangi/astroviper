@@ -7,6 +7,9 @@ visibilities have. The kernels alone are tested in ``test_aw_projection_grid.py`
 import numpy as np
 import pytest
 
+from astroviper.processing_functions.antenna_beams.jones_beams import (
+    packed_model_at_channels,
+)
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
@@ -179,6 +182,37 @@ def test_the_jones_matrices_are_those_of_the_antennas(
         np.testing.assert_allclose(found, together, rtol=0, atol=1e-10)
 
 
+def test_each_channel_of_the_data_takes_the_nearest_table():
+    """The tables for a channel of the image have two frequencies, those of the data. Each
+    channel of the data gives the same as with its table alone."""
+    frequency = (1.09e9, 1.11e9)
+    case = make_case("circular", frequency=frequency)
+    ms_xdt, rng = case.ps_xdt["a"], np.random.default_rng(6)
+    ms_xdt.VISIBILITY[:] = random_samples(rng, ms_xdt.VISIBILITY.shape)
+    model = random_samples(rng, (1, 1, 4, 144, 156))
+    weight = ms_xdt.WEIGHT_IMAGING.values.copy()
+
+    def predict_and_image(channels):
+        ms_xdt.WEIGHT_IMAGING[:] = 0.0
+        ms_xdt.WEIGHT_IMAGING[:, :, channels] = weight[:, :, channels]
+        gcf_xds = make_table(
+            case,
+            mueller_selection=range(16),
+            n_w_layers=2,
+            table_frequency=np.array(frequency)[channels],
+        )
+        arguments = (GRIDDERS["aw_projection"], ms_xdt, case.img_xds, gcf_xds)
+        predicted = _degrid(*arguments, model, np.arange(4))[:, :, channels]
+        return predicted, *_grid(*arguments)
+
+    both, first, second = (predict_and_image(i) for i in ([0, 1], [0], [1]))
+    predicted = np.concatenate([first[0], second[0]], axis=2)
+    np.testing.assert_allclose(both[0], predicted, atol=1e-10 * _rms(predicted))
+    image = first[1] + second[1]
+    np.testing.assert_allclose(both[1], image, atol=1e-10 * _rms(image))
+    np.testing.assert_allclose(both[2], first[2] + second[2])
+
+
 def test_a_pointing_counts_in_the_channels_in_which_its_beam_reaches_the_image():
     """The beam of the second pointing ends beside the image at the highest frequency. The uv
     grid is not wide enough for it there: a copy would be in the middle of the image. One
@@ -219,6 +253,47 @@ def test_an_antenna_without_a_direction_has_no_visibilities():
     for found, wanted in zip(_grid(*arguments), expected, strict=True):
         np.testing.assert_array_equal(found, wanted)
     np.testing.assert_array_equal(_degrid(*arguments, model, np.arange(4)), predicted)
+
+
+@pytest.mark.parametrize("mueller_selection", [None, range(16), (0, 5, 10, 15)])
+def test_the_memory_is_known_before_the_data(mueller_selection, monkeypatch):
+    """That of the uv planes from the pointings. The table is for any ``w``, so it may have a
+    few times the size of this one. Two correlations have one plane each."""
+    order = FOUR if mueller_selection is None else (0, 3)
+    if mueller_selection is None:
+        case = round_beam_case("circular", order, (1.09e9, 1.11e9))
+        gcf_xds, n_element = case.aw_term_xds, 0
+    else:
+        case = make_case("circular", order=order)
+        gcf_xds = make_table(case, mueller_selection=mueller_selection)
+        n_element = len(mueller_selection)
+    ms_xdt, img_xds = case.ps_xdt["a"], case.img_xds
+    allocated = []
+    allocate = aw_projection_image._allocate_uv_planes
+
+    def record(*args):
+        planes = allocate(*args)
+        allocated.append(planes.nbytes)
+        return planes
+
+    monkeypatch.setattr(aw_projection_image, "_allocate_uv_planes", record)
+    _grid(GRIDDERS["aw_projection"], ms_xdt, img_xds, gcf_xds, np.complex64)
+    uv_planes, table = aw_projection_image.aw_projection_bytes(
+        img_xds,
+        ms_xdt["tangent_plane_geometry_xds"].POINTING_LM.values,
+        [
+            packed_model_at_channels(model, [0])
+            for model in case.mosaic.response["beam_models"]
+        ],
+        len(order),
+        np.complex64,
+        n_element,
+    )
+    assert max(allocated) <= uv_planes <= 1.1 * max(allocated)
+    if mueller_selection is None:
+        assert table == 0 and gcf_xds.A_TERM.nbytes < 1e6
+    else:
+        assert gcf_xds.A_TERM.nbytes <= table <= 5 * gcf_xds.A_TERM.nbytes
 
 
 @pytest.mark.parametrize("gridder", ["aw_projection", "a_projection"])

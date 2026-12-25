@@ -4,6 +4,8 @@ beams right is tested in ``gridders/aw_projection/test_aw_projection_grid.py``."
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.constants import speed_of_light
+from scipy.special import j1
 
 from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
@@ -18,7 +20,10 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions impo
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
     beam_models_of_table,
+    groups_of_tables,
     make_aw_term,
+    radius_for_predictions,
+    radius_of_beam_products,
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_data_group,
@@ -39,7 +44,7 @@ ALL_ELEMENTS = {"mueller_selection": range(16)}
 
 
 def _observation(
-    basis="circular", image_frequency=(1.1e9,), beam_models=None, **options
+    basis="circular", image_frequency=(1.1e9,), beam_models=None, pixel=1e-3, **options
 ):
     """The first four arguments of ``make_aw_term``. ``beam_models`` are packed models in
     place of those of the mosaic."""
@@ -52,7 +57,7 @@ def _observation(
         mosaic.response["beam_models"] = beam_models
     ps_xdt, responses = {"a": mosaic.ms_xdt}, {"a": mosaic.response}
     img_xds = make_image(
-        tangent_point, 60, 64, 1e-3, image_frequency, CORRELATIONS[basis]
+        tangent_point, 60, 64, pixel, image_frequency, CORRELATIONS[basis]
     )
     add_tangent_plane_data_group(ps_xdt, img_xds)
     add_tangent_plane_geometry(ps_xdt, img_xds, responses)
@@ -115,16 +120,24 @@ def _aperture_dataset(max_radius_1ghz):
         (_packed(_aperture_dataset(0.02)), {"n_w_layers": 1}),
         (_packed(airy_disk_model("vla_nvss", "casa_airy")), {"n_w_layers": 1}),
         (_packed(read_beam_polynomial_coefficients("EVLA_")), {"n_w_layers": 1}),
+        (
+            _packed({"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": 0.0149}),
+            {"n_w_layers": 1, "beam_radius": np.array([0.02])},
+        ),
     ],
-    ids=["no edge", "aperture model", "casa_airy", "polynomial"],
+    ids=["no edge", "aperture model", "casa_airy", "polynomial", "edge inside"],
 )  # fmt: skip
 def test_the_products_of_the_beams(beam_models, options):
     """The sum over the cells of a uv grid, with the table interpolated linearly to them,
     against the product of the beams, over the part of the beam that is not cut. The error
     is half of the tolerance. Without the solid angle, or without the correction for the
-    interpolation along one of the axes, it is 0.7 or more."""
+    interpolation along one of the axes, it is 0.7 or more. In a table for predictions, the
+    beam of a model can end before the cut begins."""
     observation = _observation(
-        beam_models=beam_models, beam_model_map=(0, 0, 0, 0), baseline_length=300.0
+        beam_models=beam_models,
+        beam_model_map=(0, 0, 0, 0),
+        baseline_length=300.0,
+        pixel=2e-4,
     )
     xds = make_aw_term(*observation, mueller_selection=[0, 5, 10, 15], **options)
     tolerance, beam_radius = xds.attrs["tolerance"], xds.attrs["beam_radius"]
@@ -191,14 +204,14 @@ def test_the_number_of_w_layers(power_of_cosine):
     assert not follows_the_rule(fewer)
 
 
-def test_the_largest_table_of_a_pair(monkeypatch):
+def test_the_largest_table_of_a_channel(monkeypatch):
     """The table gets more w layers in place of too many values of ``w'``. If the number of
     w layers is given and too small, the error names the smallest number that works."""
     observation = _observation(beam_model_map=(0, 0, 0, 0), baseline_length=6000.0)
     options = {"mueller_selection": [0, 5, 10, 15]}
     xds = make_aw_term(*observation, **options)
     size = xds.A_TERM.nbytes // 3
-    monkeypatch.setattr(aw_term, "_MAX_PAIR_SIZE", size)
+    monkeypatch.setattr(aw_term, "MAX_TABLE_SIZE", size)
     smaller = make_aw_term(*observation, **options)
     assert smaller.attrs["w_layer_width"] < xds.attrs["w_layer_width"]
     # The limit is for the support at w' = 0.
@@ -255,6 +268,75 @@ def test_the_tables_of_two_channels():
         np.testing.assert_allclose(part, expected, atol=1e-6 * np.abs(expected).max())
 
 
+def test_only_pairs_that_a_baseline_has():
+    """One antenna has the second beam model. So no baseline has it twice."""
+    xds = make_aw_term(*_observation(beam_model_map=(0, 0, 0, 1)), **ALL_ELEMENTS)
+    np.testing.assert_array_equal(xds.TABLE_INDEX.values[0, 0], [[0, 1], [2, -1]])
+    assert xds.sizes["table"] == 3
+
+
+@pytest.mark.parametrize("same_shape", [False, True])
+def test_the_frequencies_of_the_tables_for_predictions(monkeypatch, same_shape):
+    """Each channel of the data has a table whose beams are its own, with an error of less
+    than a third of the tolerance (rms over the beam). The beams of an analytic model only
+    get wider with the wavelength: one table is enough."""
+    frequency, tolerance = 1.098e9 + 2e5 * np.arange(21), 1e-3
+    model = as_dataset(aperture_model(1), CORRELATIONS["circular"])
+    if same_shape:
+        model = {"func": "airy", "dish_diameter": 14.0, "max_rad_1GHz": None}
+    beam_models = pack_beam_models(
+        [model], frequency, beyond_valid_radius="extrapolate"
+    )
+    ps_xdt, img_xds, responses, group = _observation(
+        beam_models=beam_models,
+        beam_model_map=(0, 0, 0, 0),
+        frequency=frequency,
+        baseline_length=30.0,
+    )
+    arguments = (ps_xdt, img_xds, responses, group, range(16), tolerance)
+    groups = groups_of_tables(*arguments)
+    if same_shape:
+        np.testing.assert_array_equal(groups, [[frequency[10]]])
+        return
+    (tables,) = groups
+    assert 3 <= tables.size < 10
+
+    lm = np.random.default_rng(5).normal(scale=0.005, size=(200, 2))
+
+    def products(channel, at_frequency):
+        """The products of the beams of a channel, made wider or narrower."""
+        scaled = lm * at_frequency / frequency[channel]
+        jones = sample_jones(beam_models[0], scaled, frequency, 0.0)[:, channel]
+        return np.einsum("pi,pj->pij", jones.conj(), jones)
+
+    def error(channel, table):
+        own = products(channel, frequency[channel])
+        difference = products(table, frequency[channel]) - own
+        return np.linalg.norm(difference) / np.linalg.norm(own)
+
+    numbers = np.searchsorted(frequency, tables)
+    for channel, f in enumerate(frequency):
+        nearest = numbers[np.argmin(np.abs(tables - f))]
+        assert error(channel, nearest) < 0.5 * tolerance
+    assert error(0, 10) > 1.5 * tolerance
+
+    xds = make_aw_term(
+        *arguments[:4],
+        mueller_selection=range(16),
+        table_frequency=tables,
+        tolerance=tolerance,
+    )
+    np.testing.assert_array_equal(xds.frequency, tables)
+    np.testing.assert_array_equal(xds.IMAGE_CHANNEL, 0)
+    np.testing.assert_array_equal(xds.TABLE_INDEX[0, :, 0, 0], np.arange(tables.size))
+    # Memory for the tables at two of the frequencies.
+    size = 2.2 * xds.A_TERM.nbytes / tables.size
+    monkeypatch.setattr(aw_term, "MAX_TABLE_SIZE", int(size))
+    fewer = groups_of_tables(*arguments)
+    assert len(fewer[0]) == 2
+    np.testing.assert_array_equal(np.concatenate(fewer), tables)
+
+
 def test_an_antenna_without_a_direction_changes_nothing():
     """An antenna without data can have NaN as its direction."""
     observation = _observation(pointing_error=0.0)
@@ -300,6 +382,60 @@ def test_the_beams_that_the_data_get_from_the_table():
             assert change < 1e-13 if i_model == 2 else change > 1e-3
 
 
+def test_the_radius_for_predictions():
+    """Beyond it is less than a third of the tolerance, as the rms over the pixels of the
+    image and the pointings, of what two antennas with Airy disks see together."""
+    tolerance, diameter, frequency = 3e-3, 100.0, 1.1e9
+    ps_xdt, img_xds, responses, group = _observation()
+    airy = {"func": "airy", "dish_diameter": diameter, "max_rad_1GHz": None}
+    responses["a"]["beam_models"] = pack_beam_models([airy, airy], [frequency])
+
+    def product(offset):
+        x = np.pi * diameter * frequency / speed_of_light * np.maximum(offset, 1e-9)
+        return (2.0 * j1(x) / x) ** 2
+
+    def cut(offset, radius):
+        """The beams of the table fall to 0 from 0.8 of the radius on."""
+        fall = np.clip((offset / radius - 0.8) / 0.2, 0.0, 1.0)
+        return np.cos(0.5 * np.pi * fall) ** 2
+
+    pointing = ps_xdt["a"]["tangent_plane_geometry_xds"].POINTING_LM.values
+    pointing = pointing.reshape(-1, 1, 1, 2)
+    l, m = np.meshgrid(img_xds.l, img_xds.m, indexing="ij")
+    offset = np.hypot(l - pointing[..., 0], m - pointing[..., 1])
+    seen = product(offset)
+
+    def beyond(radius):
+        missing = seen * (1.0 - cut(offset, radius))
+        return np.sqrt(np.sum(missing**2) / np.sum(seen**2))
+
+    (radius,) = radius_for_predictions(
+        ps_xdt, img_xds, responses, [frequency], tolerance
+    )
+    # It is found in steps of 2 %.
+    assert beyond(radius) < 1.05 * tolerance / 3.0
+    assert beyond(radius / 1.02) > 0.95 * tolerance / 3.0
+    of_images = radius_of_beam_products(ps_xdt, [frequency], responses, tolerance)
+    assert radius > 3.0 * of_images
+    # It is not smaller than the radius for images, also if all pixels are at the pointing.
+    ps_xdt["a"]["tangent_plane_geometry_xds"].POINTING_LM[:] = 0.0
+    middle = img_xds.isel(l=slice(30, 32), m=slice(32, 34))
+    found = radius_for_predictions(ps_xdt, middle, responses, [frequency], tolerance)
+    np.testing.assert_array_equal(found, of_images)
+    # Also if no antenna has data, and so a pointing.
+    ps_xdt["a"]["tangent_plane_geometry_xds"].POINTING_LM[:] = np.nan
+    found = radius_for_predictions(ps_xdt, img_xds, responses, [frequency], tolerance)
+    np.testing.assert_array_equal(found, of_images)
+
+    # These beams are too narrow for the pixels of the image.
+    arguments = {"beam_radius": 2.0 * found, **ALL_ELEMENTS}
+    with pytest.raises(ValueError, match="must be smaller than 0.000984. rad"):
+        make_aw_term(ps_xdt, img_xds, responses, group, **arguments)
+    finer = img_xds.assign_coords(l=0.98 * img_xds.l, m=0.98 * img_xds.m)
+    xds = make_aw_term(ps_xdt, finer, responses, group, **arguments)
+    assert xds.attrs["beam_radius"] == 2.0 * found.item()
+
+
 def test_without_the_w_term():
     xds = make_aw_term(*_observation(), w_term=False, **ALL_ELEMENTS)
     assert xds.sizes["w"] == 1
@@ -312,6 +448,7 @@ def test_without_the_w_term():
         ({}, {}, ValueError, "either round_beam or mueller_selection"),
         ({}, {**ALL_ELEMENTS, "tolerance": 0.0}, ValueError, "tolerance"),
         ({}, {**ALL_ELEMENTS, "n_w_layers": 0}, ValueError, "n_w_layers"),
+        ({}, {**ALL_ELEMENTS, "beam_radius": np.ones(2)}, ValueError, "beam_radius"),
         (
             {},
             {**ALL_ELEMENTS, "n_w_layers": 2, "w_term": False},
@@ -333,9 +470,30 @@ def test_without_the_w_term():
         ),
         (
             {"beam_models": _packed(airy_disk_model("vla_nvss", "casa_airy"))},
-            {**ALL_ELEMENTS, "tolerance": 1e-4},
+            {**ALL_ELEMENTS, "tolerance": 3e-5},
             ValueError,
-            r"0 \(casa_airy\) at .* 1024 MB .* reaches .\..e-04",
+            r"2048 MB .* error is .\..e-04 for the beam model 0 \(casa_airy\), which ends at",
+        ),
+        (
+            {},
+            {**ALL_ELEMENTS, "beam_radius": np.array([1.05])},
+            ValueError,
+            r"0 \(aperture\) is too wide .* 1.1e\+09 Hz: .* 1.05 rad .*predict='dft'",
+        ),
+        (
+            {},
+            {
+                "round_beam": (np.linspace(0.0, 0.03, 301), np.ones((1, 301))),
+                "beam_radius": np.array([0.03]),
+            },
+            ValueError,
+            "only for mueller_selection",
+        ),
+        (
+            {"frequency": (1.1e9, 1.2e9), "image_frequency": (1.1e9, 1.2e9)},
+            {**ALL_ELEMENTS, "table_frequency": np.array([1.1e9])},
+            ValueError,
+            "an image with one channel, got one with 2",
         ),
         ({}, {"mueller_selection": [0, 1]}, ValueError, r"which has no \[2\]"),
         (
@@ -347,8 +505,8 @@ def test_without_the_w_term():
         (
             {"models": [aperture_model(1, (0.5, 1.3))]},
             ALL_ELEMENTS,
-            NotImplementedError,
-            "elevation",
+            ValueError,
+            "depends on the elevation",
         ),
     ],
 )

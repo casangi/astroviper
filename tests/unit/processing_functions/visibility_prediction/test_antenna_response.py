@@ -3,13 +3,21 @@
 import numpy as np
 import pytest
 
+from astroviper.processing_functions.antenna_beams.beam_models import (
+    read_beam_polynomial_coefficients,
+)
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     ANTENNA_ANGLES,
     make_antenna_response,
     mean_antenna_response,
+    select_antenna_response,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
 
 FREQUENCY = np.array([1.0e9, 1.4e9, 2.0e9])
 DISC = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": 0.02}
@@ -124,6 +132,49 @@ def test_a_fixed_phase_center_has_one_row():
 def test_unusable_arguments_are_refused(changed, message):
     with pytest.raises(ValueError, match=message):
         make_antenna_response(**{**_arguments(), **changed})
+
+
+@pytest.mark.parametrize("pointing", ["own", "phase centre"])
+@pytest.mark.parametrize("n_phase_center", [1, 2])
+def test_some_times_and_antennas(n_phase_center, pointing):
+    """The response is the one that is made for them alone."""
+    arguments = _arguments()
+    arguments["phase_center_ra_dec"] = arguments["phase_center_ra_dec"][:n_phase_center]
+    if pointing == "phase centre":
+        arguments["pointing_ra_dec"] = None
+    times, antennas = np.array([1]), np.array([2, 0])
+    found = select_antenna_response(make_antenna_response(**arguments), times, antennas)
+    if n_phase_center == 2:
+        arguments["phase_center_ra_dec"] = arguments["phase_center_ra_dec"][times]
+    for name in ("pointing_ra_dec", "zenith_direction"):
+        if arguments[name] is not None:
+            arguments[name] = arguments[name][np.ix_(times, antennas)]
+    for name in ("beam_model_map", "antenna_receptor_angle"):
+        arguments[name] = arguments[name][antennas]
+    expected = make_antenna_response(**arguments)
+    assert found.keys() == expected.keys()
+    for name in expected.keys() - {"beam_models"}:
+        np.testing.assert_array_equal(found[name], expected[name], err_msg=name)
+
+
+def test_some_channels():
+    """The beam models are those that are packed for these channels alone."""
+    models = [
+        DISC,
+        read_beam_polynomial_coefficients("EVLA_"),
+        as_dataset(aperture_model(1), ["RR", "RL", "LR", "LL"]),
+    ]
+    arguments = {**_arguments(), "beam_model_map": np.array([1, 0, 2])}
+    frequency, channels = np.array([1.05e9, 1.3e9, 1.45e9]), np.array([2, 0])
+    arguments["packed_beam_models"] = pack_beam_models(models, frequency)
+    response = make_antenna_response(**arguments)
+    found = select_antenna_response(response, channels=channels)["beam_models"]
+    for one, other in zip(
+        found, pack_beam_models(models, frequency[channels]), strict=True
+    ):
+        assert one.keys() == other.keys()
+        for name in one:
+            np.testing.assert_array_equal(one[name], other[name], err_msg=name)
 
 
 def test_mean_antennas():

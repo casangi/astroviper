@@ -97,6 +97,7 @@ class ImagerCube(Imager):
         input_checked: bool = False,
         gridder="anti_alias",
         setup_products=None,
+        visibility_prediction_params=None,
     ):
         """Run one residual update.
 
@@ -328,15 +329,56 @@ class ImagerCube(Imager):
             Their normalization is the sum of the imaging weights.
         setup_products : dict or None, optional
             The products of :meth:`imaging_setup`. With its ``antenna_responses`` and
-            ``normalization_xds`` (``beam_models``) the model visibilities are the exact
-            sum through the beams of the antennas
-            (:func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`),
-            and the residual image gets flat noise and is free of the mixture of the
-            Stokes parameters
+            ``normalization_xds`` (``beam_models``) the model visibilities are those
+            through the beams of the antennas
+            (:func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`,
+            which adds the products of its degridder: changed in place), and the
+            residual image gets flat noise and is free of the mixture of the Stokes
+            parameters
             (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`).
             Q and U of the residual and of the model refer to the axis ``m`` of the image.
             A gridder with ``applies_beam`` needs its ``gcf_xds``, too, and the products
             must be those of the same gridder.
+        visibility_prediction_params : dict or None, optional
+            How the visibilities of the sky model are predicted with ``beam_models``;
+            ``None`` without them. ``None`` or a dict with some of these keys:
+
+            - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+              are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+              with the largest absolute value in any Stokes parameter or channel, and a
+              degridder for the others. The degridder is that of
+              ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+              every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+              table of the beams, else ``"dft"``. There is none for a beam model that
+              depends on the elevation, for a ``mueller_selection`` without all 16
+              elements for linear receptors, or with an element ``(ab, cd)`` but not
+              ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+              many beam models, or for a beam that ends with an edge, as beam polynomials
+              do, with a small tolerance.
+            - ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not
+              used. For one channel of the VLASS (303000 visibilities, an image of 7200 x
+              7200 pixels, 4 threads) the sum with its fast kernel takes about as long for
+              this number as the degridder. With the reference kernel this is so for 60000
+              pixels, and in a smaller image for fewer, too. 0: no sum.
+            - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+              of the degridder, rms, in units of the visibilities of its pixels. It sets
+              the steps, the support and the radius of the tables of the beams, and their
+              number: with the default nearly each channel of the data has its own.
+
+            One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+            GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+            of the image after the other, and has at most 2 GiB of them in the memory at a
+            time.
+
+            The degridder takes the mean of the pointings and of the parallactic angles of
+            two antennas. If they differ, its error is larger than the tolerance: for the
+            VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+            more for antennas with different beams. Each prediction measures the error
+            with a part of the data. There is a warning if it is more than 10 times the
+            tolerance in units of the visibilities of all pixels. The record of the
+            deconvolution has the error in units of the visibilities of the faint pixels
+            as ``gridded_prediction_error`` (NaN: not measured), and as
+            ``gridded_model_flux`` the flux that went through the degridder.
 
         Returns
         -------

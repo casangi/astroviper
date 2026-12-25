@@ -119,9 +119,20 @@ and parallactic angle.
 - The setup makes the response of the antennas and the weight matrix once
   (`wide_field_products.py`). They go to the residual update in `setup_products`.
 - The model visibilities are the exact sum over the pixels of the model
-  (`predict_sky_model.py`). The gridder makes only images. It needs no beam and
-  its errors do not stay in the result, because the residual goes to zero.
-  For the same reason a small residual does not show a wrong weight matrix.
+  (`predict_sky_model.py`). If there are more than `n_dft_pixels`, a degridder
+  predicts the faint ones (`degrid_sky_model.py`), whatever gridder makes the
+  images. The gridder makes only images. It needs no beam and its errors do not
+  stay in the result, because the residual goes to zero. For the same reason a
+  small residual does not show a wrong weight matrix.
+- The errors of the predicted visibilities stay in the model, and the residual does
+  not show them. So the degridder has tables of the beams of its own, at the
+  frequencies of the data, and each prediction measures its error with the exact
+  sum: `gridded_prediction_error` in the record of the deconvolution. Most of it
+  comes from the mean pointing and the mean parallactic angle that the degridder
+  takes for two antennas.
+- These tables are large. They are made, used and dropped for one channel of the
+  image after the other, and at most 2 GiB of them are in the memory
+  (`groups_of_tables`).
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.
@@ -193,8 +204,17 @@ FFTs and the factor of the layer.
   beams do not reach the image first. A beam can reach the image in the lower of
   two channels only: the higher one does not grid this pointing.
 - `make_aw_term` makes the convolution function: the round beam, or the Jones
-  matrices of each pair of beam models, together with the rest of the w term in
-  a w layer. One table serves all pointings, parallactic angles and uv grids.
+  matrices of each pair of beam models that a baseline has, together with the rest
+  of the w term in a w layer. One table serves all pointings, parallactic angles
+  and uv grids.
+- A beam that ends with an edge, as a beam polynomial or an Airy disk with
+  `max_rad_1GHz`, has a wide transform. `make_aw_term` tests the steps and the
+  support of a table before it makes it, and refuses a table that would need more
+  than 2 GiB (`MAX_TABLE_SIZE`) for its tolerance. The setup then stops with an
+  error, and the prediction takes the exact sum. Never cut a table to make it fit:
+  an image shows nothing of the error.
+- `aw_projection_bytes` and `degridder_bytes` give the memory of the uv planes and
+  the tables, for an estimate of the memory of a task.
 - `aw_projection_grid` and `aw_projection_degrid` call the C++ kernel.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are its reference:
   change both together. The docstring of their module has the equations and the

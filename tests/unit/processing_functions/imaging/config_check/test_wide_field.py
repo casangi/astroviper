@@ -5,6 +5,7 @@ The image has 48 x 64 pixels: its farthest pixel is 40 cells from the centre.
 
 import json
 import re
+from functools import partial
 
 import numpy as np
 import pytest
@@ -37,6 +38,17 @@ JONES_MATRICES = {
     "gridder": "aw_projection",
     "gridding_kernel_params": {"mueller_selection": [0, 5, 10, 15]},
 }
+# This beam ends with a step, far inside of its main lobe.
+WITH_AN_EDGE = {**AIRY, "max_rad_1GHz": 0.003}
+
+
+def elements_of_gridder(*mueller_selection, gridder="aw_projection"):
+    recipe = {"mueller_selection": list(mueller_selection)}
+    return {"gridder": gridder, "gridding_kernel_params": recipe}
+
+
+def predict_with(params=None, **keys):
+    return {"visibility_prediction_params": params or keys}
 
 
 # ----------------------------------------------------------------------------
@@ -53,6 +65,7 @@ JONES_MATRICES = {
                 "pointing": "phase_center",
                 "parallactic_angle_site": "array",
                 "sky_components": [],
+                "visibility_prediction_params": {},
             }.items()
         ),
         ({"beam_models": AIRY}, TypeError, "must be a list of beam models"),
@@ -72,6 +85,22 @@ JONES_MATRICES = {
         ({"beam_params": {"mueller_selection": [0, 3]}, "image_params": IV}, ValueError, r"\[0, 15\]"),
         ({"image_params": {"polarization_coords": ["I"]}}, ValueError, "polarization_coords"),
         ({**JONES_MATRICES, "instrument_polarization_basis": "linear"}, ValueError, "all 16 elements for linear"),
+        (elements_of_gridder(0, 15), ValueError, r"gridding_kernel_params\['mueller_selection'\] .* \[0, 5, 10, 15\], .* RR, RL, LR, LL .* got \[0, 15\]"),
+        ({**elements_of_gridder(5, 10), "image_params": IV}, ValueError, r"\[0, 15\], the response of RR, LL to themselves, got \[5, 10\]"),
+        (elements_of_gridder(0, 1, 5, 10, 15), ValueError, r"gridding_kernel_params\['mueller_selection'\] must hold .* has no \[2\]"),
+        ({"gridder": "aw_projection", "gridding_kernel_params": {"n_w_layers": 0}}, ValueError, r"\['n_w_layers'\] must be >= 1, got 0"),
+        (predict_with("dft"), TypeError, "visibility_prediction_params must be a mapping"),
+        (predict_with(n_pixels=5), ValueError, r"unknown keys \['n_pixels'\]"),
+        (predict_with(predict="degrid"), ValueError, "'dft', 'gridded' or None, got 'degrid'"),
+        (predict_with(n_dft_pixels=-1), ValueError, r"\['n_dft_pixels'\] must be >= 0, got -1"),
+        (predict_with(n_dft_pixels=1e5), TypeError, r"\['n_dft_pixels'\] must be an integer, got 100000.0"),
+        (predict_with(convolution_function_tolerance=2e-5), ValueError, "from 3e-05 to 0.01, got 2e-05"),
+        (predict_with(convolution_function_tolerance=1), ValueError, "from 3e-05 to 0.01, got 1"),
+        (
+            {**predict_with(predict="gridded"), "beam_params": {"mueller_selection": [0, 1, 5, 10, 15]}},
+            ValueError,
+            r"must be 'dft' or None, got 'gridded': .* beam_params\['mueller_selection'\] .* has no \[2\]",
+        ),
     ],
 )  # fmt: skip
 def test_parameters_that_are_refused(changed, error, message):
@@ -93,6 +122,11 @@ def test_parameters_that_are_refused(changed, error, message):
             **JONES_MATRICES,
             "image_params": {**CONFIG["image_params"], "fft_padding": 1.2},
         },
+        {**elements_of_gridder(0, 15), "image_params": {**IV, "fft_padding": 1.2}},
+        # The defaults take the direct sum where there can be no table.
+        {"beam_params": {"mueller_selection": [0, 1, 5, 10, 15]}},
+        predict_with(predict="gridded", n_dft_pixels=0),
+        predict_with(predict="dft", convolution_function_tolerance=3e-5),
     ],
 )
 def test_parameters_that_are_accepted(changed):
@@ -180,6 +214,10 @@ def give_an_unknown_model(ms_xdt):
         ({"change": give_an_unknown_model}, ValueError, "beam_model_map"),
         ({"beam_models": [field.beam_dataset(field.BEAM_MODELS[0], "linear"), AIRY]}, ValueError, "receptors"),
         ({"clean_mask": np.ones((64, 48))}, ValueError, r"expected \(48, 64\)"),
+        ({"instrument_polarization_basis": "linear"}, ValueError, "must be 'circular', that of .* 'ms_0', got 'linear'"),
+        (elements_of_gridder(0, 15), ValueError, r"must have the elements \[0, 5, 10, 15\]"),
+        ({"gridder": "a_projection", "beam_models": [{**WITH_AN_EDGE, "func": "none"}] * 2}, ValueError, "does not fall from its centre"),
+        ({**elements_of_gridder(*range(16)), "beam_models": [WITH_AN_EDGE] * 2}, ValueError, "more than 2048 MB .* ends at 0.00"),
     ],
 )  # fmt: skip
 def test_data_that_do_not_fit_the_image_are_refused(check, options, error, message):
@@ -193,12 +231,52 @@ def test_the_jones_matrices_in_a_gridder_have_no_elevation(check):
         [field.beam_dataset(model, "circular") for model in models]
         for models in (field.BEAM_MODELS, field.FIXED_BEAM_MODELS)
     )
-    with pytest.raises(NotImplementedError, match="model 0 .*elevation.* must be None"):
+    with pytest.raises(ValueError, match="model 0 .*elevation"):
         check(beam_models=models, **JONES_MATRICES)
     check(beam_models=models, gridder="aw_projection", gridding_kernel_params=None)
     check(beam_models=fixed, **JONES_MATRICES)
     # The models of the antennas count, not all of the list.
     check(beam_models=[*fixed, models[0]], **JONES_MATRICES)
+
+
+@pytest.mark.parametrize("why", ["elevation", "ends at 0.00"])
+def test_the_record_tells_how_the_sky_model_is_predicted(
+    check, why, diagnostic_warnings
+):
+    """The image has 3072 pixels. The degridder can have no table with beams that depend on
+    the elevation, nor with those that end with a step."""
+    models, fixed = (
+        [field.beam_dataset(model, "circular", valid_radius=1.0) for model in models]
+        for models in (field.BEAM_MODELS, field.FIXED_BEAM_MODELS)
+    )
+    if why != "elevation":
+        # At this radius the voltage of the beam is 13 % of its peak, in a sidelobe.
+        models = [{**AIRY, "max_rad_1GHz": 0.02}] * 2
+    with pytest.raises(ValueError, match=f"or None, got 'gridded': .*{why}"):
+        check(beam_models=models, **predict_with(predict="gridded"))
+    with diagnostic_warnings() as messages:
+        gridded = check(beam_models=fixed, **predict_with(n_dft_pixels=100))
+        by_default = check(beam_models=fixed)
+        summed = check(
+            beam_models=fixed, **predict_with(predict="dft", n_dft_pixels=100)
+        )
+        check(beam_models=models, **predict_with(predict="dft", n_dft_pixels=100))
+        # The direct sum takes them all in any case.
+        check(beam_models=models, **predict_with(n_dft_pixels=3072))
+        clean_mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
+        clean_mask[24, 32] = True
+        check(beam_models=models, clean_mask=clean_mask, **predict_with(n_dft_pixels=1))
+    assert not messages
+    assert gridded["prediction"] == (
+        "direct sum over the 100 brightest pixels of the sky model, degridder with a "
+        "tolerance of 0.0001 for the others"
+    )
+    assert summed["prediction"] == "direct sum over the pixels of the sky model"
+    # The image has fewer pixels than the default number.
+    assert by_default["prediction"] == summed["prediction"]
+    with diagnostic_warnings(match=f"predicts all pixels .* up to 3072, .*{why}"):
+        record = check(beam_models=models, **predict_with(n_dft_pixels=3071))
+    assert record["prediction"] == summed["prediction"]
 
 
 def test_a_phase_center_close_to_the_centre_of_the_image_is_accepted(check):
@@ -256,6 +334,14 @@ def test_the_beam_is_used_up_to_the_limit_of_the_primary_beam(check):
         "extrapolated": False,
     }
     assert record["largest_w_phase"] == pytest.approx(0.1, rel=5e-3)
+
+    # An antenna without data can have no direction.
+    def without_direction(where, ms_xdt):
+        ms_xdt["observation_geometry_xds"].POINTING_RA_DEC[where] = np.nan
+
+    for where in ((0, 2), slice(None)):
+        change = partial(without_direction, where)
+        assert check(change, largest_w=w_of_phase(0.1, cells), **limit) == record
 
     # The beams are 5 cells from the centre of the image, but for one antenna once and for
     # another one that has no baseline.

@@ -25,7 +25,7 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
     make_jones_beam,
     make_mueller_matrix,
     pack_beam_models,
-    packed_model_at_channel,
+    packed_model_at_channels,
     receptor_rotation,
     resolve_beam_params,
     sample_jones,
@@ -510,7 +510,7 @@ def test_a_packed_model_at_one_channel_has_the_beam_of_the_channel():
         jones = sample_jones(packed_model, lm, frequency, 0.7)
         assert np.abs(np.diff(jones[..., 0], axis=1)).max(axis=0).min() > 1e-2
         for i in range(3):
-            of_channel = packed_model_at_channel(packed_model, i)
+            of_channel = packed_model_at_channels(packed_model, [i])
             np.testing.assert_array_equal(
                 sample_jones(of_channel, lm, frequency[[i]], 0.7)[:, 0], jones[:, i]
             )

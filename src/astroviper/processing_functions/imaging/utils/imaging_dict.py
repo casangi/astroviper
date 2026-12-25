@@ -85,6 +85,7 @@ FIELD_ACCUM = {
     "residual_snr",  # Peak / RMS of the residual at the start of each cycle
     "model_update_stop_code",  # Stop code of the deconvolver in each model update
     "threshold_per_cycle",  # Threshold each model update cleaned to (Jy)
+    "gridded_model_flux",  # Model flux the degridder predicted for the residual (Jy)
     *RESIDUAL_STATISTICS,
     *(f"start_{field}" for field in RESIDUAL_STATISTICS),
     *ITERATION_HISTORY_FIELDS,
@@ -100,6 +101,7 @@ FIELD_SINGLE_VALUE = {
     "max_iter",  # Max iterations requested (parameter, not measurement)
     "threshold",  # Threshold used (parameter, not measurement)
     "max_cycles_auto",  # Imaging cycles max_cycles="auto" gives the plane
+    "gridded_prediction_error",  # Error of the degridder in its last use (part of 1)
 }
 
 

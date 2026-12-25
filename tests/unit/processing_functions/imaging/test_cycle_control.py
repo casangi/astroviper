@@ -412,6 +412,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "model_flux_negative",
             "t_residual_update",
             "t_model_update",
+            "gridded_model_flux",
         }
         self.assertEqual(FIELD_ACCUM, expected_fields)
 
@@ -423,6 +424,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "max_iter",
             "threshold",
             "max_cycles_auto",
+            "gridded_prediction_error",
         }
         self.assertEqual(FIELD_SINGLE_VALUE, expected_fields)
 
@@ -475,6 +477,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
                 "max_iter": 1000,
                 "threshold": 0.01,
                 "max_cycles_auto": 7,
+                "gridded_prediction_error": 1e-4,
             },
             time=0,
             pol=0,
@@ -3369,6 +3372,41 @@ class TestResidualEntropyInImagingDict(unittest.TestCase):
         record_cycle_time(record, "t_residual_update", 1.5)
         for fields in record.values():
             self.assertEqual(fields["t_residual_update"], [1.5])
+
+    def test_record_gridded_prediction(self):
+        """The degridder is used from the third cycle on."""
+        from astroviper.processing_functions.imaging.utils.cycle_control import (
+            copy_residual_statistics,
+            merge_imaging_dicts,
+            record_gridded_prediction,
+        )
+
+        def cycle(setup_products):
+            residual = build_residual_imaging_dict(
+                self._img_xds(), "residual", {"gain": 0.1}
+            )
+            record_gridded_prediction(residual, setup_products)
+            update = {key: {"peakres": [0.1]} for key in residual}
+            copy_residual_statistics(update, residual)
+            return update
+
+        for fields in cycle({"gcf_xds": None}).values():
+            self.assertNotIn("gridded_model_flux", fields)
+        products = {"antenna_responses": {}}
+        updates = [cycle(products)]
+        products["gridded_model_flux"] = np.zeros((2, 2))
+        updates.append(cycle(products))
+        for update in updates:
+            self.assertNotIn("gridded_prediction_error", next(iter(update.values())))
+        products["gridded_model_flux"] = np.array([[1.0, 2.0], [3.0, 4.0]])
+        products["gridded_prediction_error"] = np.array([1e-4, 2e-4])
+        updates.append(cycle(products))
+        record = merge_imaging_dicts(updates)
+        self.assertEqual(len(record), 4)
+        for key, fields in record.items():
+            flux = [[1.0, 2.0], [3.0, 4.0]][key.chan][key.pol]
+            self.assertEqual(fields["gridded_model_flux"], [0.0, 0.0, flux])
+            self.assertEqual(fields["gridded_prediction_error"], [1e-4, 2e-4][key.chan])
 
 
 if __name__ == "__main__":

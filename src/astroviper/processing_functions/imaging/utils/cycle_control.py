@@ -2845,14 +2845,45 @@ def record_cycle_time(imaging_dict, field, seconds):
         fields[field] = [float(seconds)]
 
 
+def record_gridded_prediction(imaging_dict, setup_products):
+    """Record the part of the sky model that the degridder predicted, for every plane.
+
+    With beam models the direct sum predicts the brightest pixels of the sky model and a
+    degridder the others
+    (:func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`).
+    ``gridded_model_flux`` is the sum of the pixels of the plane that went through the
+    degridder in the residual update, 0 if there was none, and
+    ``gridded_prediction_error`` the error of the degridder in the channel, NaN where
+    nothing was measured. Without beam models nothing is recorded.
+
+    Parameters
+    ----------
+    imaging_dict : dict
+        Record of the cycle. Modified in place.
+    setup_products : dict
+        The products of the setup, with what the residual update has added.
+    """
+    if "antenna_responses" not in setup_products:
+        return
+    flux = setup_products.get("gridded_model_flux")
+    error = setup_products.get("gridded_prediction_error")
+    for key, fields in imaging_dict.items():
+        fields["gridded_model_flux"] = [
+            0.0 if flux is None else float(flux[key.chan, key.pol])
+        ]
+        if error is not None:
+            fields["gridded_prediction_error"] = float(error[key.chan])
+
+
 def copy_residual_statistics(imaging_dict, residual_imaging_dict):
     """Record the statistics of the residual in the result of a model update.
 
     A model update reports what the deconvolver did. The statistics of the
     residual it started from belong to the residual update before it, which
     :func:`build_residual_imaging_dict` has measured. This copies ``entropy``,
-    ``residual_snr`` and ``t_residual_update`` of every plane into
-    ``imaging_dict``, and the residual statistics
+    ``residual_snr``, ``t_residual_update``, ``gridded_model_flux`` and
+    ``gridded_prediction_error`` of every plane into ``imaging_dict``, and the
+    residual statistics
     (:data:`~astroviper.processing_functions.image_analysis.image_statistics.RESIDUAL_STATISTICS`)
     with the prefix ``start_``, so that the merged record holds one value per
     imaging cycle.
@@ -2865,7 +2896,13 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
         Statistics of the residual the model update started from.
     """
     copied = {
-        field: field for field in ("entropy", "residual_snr", "t_residual_update")
+        field: field
+        for field in (
+            "entropy",
+            "residual_snr",
+            "t_residual_update",
+            "gridded_model_flux",
+        )
     }
     copied.update({field: f"start_{field}" for field in imgstats.RESIDUAL_STATISTICS})
     for key, residual_fields in residual_imaging_dict.items():
@@ -2877,6 +2914,10 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
                 imaging_dict[key][name] = (
                     list(value) if isinstance(value, list) else [value]
                 )
+        if "gridded_prediction_error" in residual_fields:
+            imaging_dict[key]["gridded_prediction_error"] = residual_fields[
+                "gridded_prediction_error"
+            ]
 
 
 def get_per_cycle_limits(cycle_control_state, residual_imaging_dict):

@@ -122,6 +122,7 @@ class ImagerCubeSingleField(ImagerCube):
         input_checked: bool = False,
         gridder="anti_alias",
         setup_products=None,
+        visibility_prediction_params=None,
     ):
         """Run one residual update (:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.residual_update`).
 
@@ -176,6 +177,7 @@ class ImagerCubeSingleField(ImagerCube):
             predict_model_visibilities_single_field,
         )
         from astroviper.processing_functions.imaging.residual_update.predict_sky_model import (
+            PREDICTION_STAGES,
             predict_sky_model_visibilities,
         )
         from astroviper.utils.io.image_store import SKY_CONVENTIONS
@@ -199,17 +201,20 @@ class ImagerCubeSingleField(ImagerCube):
         # The degrid and residual visibility times stay zero on the first (dirty
         # image) cycle.
         T_fft_degrid = T_degrid = T_residual_vis = 0.0
+        prediction_timing = dict.fromkeys(PREDICTION_STAGES, 0.0)
         if model_exists:
             # Delete the SKY_RESIDUAL so the gridded residual image is rebuilt below.
             residual_data_group = img_xds.attrs["data_groups"][
                 image_data_group_out_name
             ]
-            img_xds.xr_img.delete_data_variables(variables=[residual_data_group["sky"]])
+            old_residual = [residual_data_group["sky"]]
+            if not has_beam_models:
+                img_xds.xr_img.delete_data_variables(variables=old_residual)
 
             # The model stays out of the dataset, in the Stokes basis, until the
             # dataset is back in that basis below.
             if has_beam_models:
-                model, T_transform_pol, T_degrid = predict_sky_model_visibilities(
+                model, prediction_timing = predict_sky_model_visibilities(
                     ps_xdt,
                     img_xds,
                     setup_products,
@@ -218,8 +223,13 @@ class ImagerCubeSingleField(ImagerCube):
                     instrument_polarization_basis=instrument_polarization_basis,
                     processing_function_threads=processing_function_threads,
                     complex_dtype=complex_dtype,
+                    visibility_prediction_params=visibility_prediction_params,
+                    fft_backend=fft_backend,
                     kernels=kernels,
+                    image_data_variables_delete=old_residual,
                 )
+                T_transform_pol = prediction_timing["T_transform_pol"]
+                T_degrid = prediction_timing["T_degrid"]
             else:
                 model, T_fft_degrid, T_transform_pol, T_degrid = (
                     predict_model_visibilities_single_field(
@@ -336,6 +346,8 @@ class ImagerCubeSingleField(ImagerCube):
         )
         if has_beam_models:
             return_df["T_flat_noise"] = T_flat_noise
+            for stage in PREDICTION_STAGES:
+                return_df[stage] = prediction_timing[stage]
         # The fine-grained gridding timings (T_vis_mask, T_uv_sampling_grid, zero
         # as the setup makes that grid, and T_vis_grid).
         return_df = pd.concat([return_df, make_undeconvolved_image_return_df], axis=1)

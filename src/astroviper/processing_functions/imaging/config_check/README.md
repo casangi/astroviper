@@ -78,7 +78,9 @@ A gridder that applies a beam to the data (`applies_beam`: `aw_projection`,
 continuum, the PSF alone) refuse it. `check_wide_field_params` compares the
 `mueller_selection` of its `gridding_kernel_params` with the receptors: linear
 ones need all 16 elements. `check_wide_field_data` refuses Jones matrices that
-depend on the elevation: such beam models work with the round beam (`None`) only.
+depend on the elevation, a selection without the elements that take each
+correlation of the image to itself, and beams whose table would need more than
+2 GiB: such beam models work with the round beam (`None`) only.
 `residual_update` takes the products of the setup in their place, and only those
 that were made for such a gridder; the other gridders refuse them.
 
@@ -148,12 +150,13 @@ merges them without changing the caller's dictionary.
 `wide_field.py` has the checks for `beam_models`, in two parts:
 
 - `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
-  only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site` and
-  `sky_components` need `beam_models`. `primary_beam_params` cannot stand beside
-  them, `primary_beam_limit` must be at least 0.005, and `mueller_selection` must
-  have the elements that take each correlation of the image to itself. A node task
-  needs `direction_reference`, because it makes its image before it loads the data.
-  The image must not be larger than the sky, which finds a `cell_size` in degrees.
+  only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
+  `sky_components` and `visibility_prediction_params` need `beam_models`.
+  `primary_beam_params` cannot stand beside them, `primary_beam_limit` must be at
+  least 0.005, and `mueller_selection` must have the elements that take each
+  correlation of the image to itself. A node task needs `direction_reference`,
+  because it makes its image before it loads the data. The image must not be larger
+  than the sky, which finds a `cell_size` in degrees.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
@@ -163,6 +166,14 @@ merges them without changing the caller's dictionary.
   leakage from Stokes parameters that the image does not have, and antennas that do
   not point at the field. It returns the attribute `measurement_equation` of the
   image, which tells how the image was made.
+
+Both call `resolve_visibility_prediction_params`, which has the defaults of the
+prediction of the sky model. The degridder needs a table of the Jones matrices, as a
+gridder with `mueller_selection`: `predict="gridded"` is refused where there can be
+none, and `None` takes the exact sum there. The second check also computes how large
+the table would be, with the beams at the lowest frequency of the image. If the model
+can have more than `n_dft_pixels` and there can be no table, a warning says why. The
+record says which prediction it is (`prediction`).
 
 `check_input_storage` refuses to switch off the pointing table of a Measurement Set v2
 (`msv2_open_options`) that is to be used.

@@ -8,6 +8,7 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
     brightest_pixels,
     image_point_sources,
     image_reference_direction,
+    pixels_with_flux,
     turn_of_north,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
@@ -266,6 +267,25 @@ def test_brightest_pixels():
     planes[1, 2, 2] = np.nan
     with pytest.raises(ValueError, match="not finite at 1 pixels"):
         brightest_pixels(planes, 1)
+
+
+def test_pixels_with_flux():
+    """In one of the given channels, inside of the selection."""
+    planes = np.zeros((3, 2, 3, 4))
+    planes[0, 0, 0, 1] = 0.5
+    planes[1, 1, 2, 3] = -1e-9
+    planes[2, 0, 1, 0] = 2.0
+    l, m = np.linspace(0.1, -0.1, 3), np.linspace(-0.1, 0.2, 4)  # noqa: E741
+    selection = np.ones((3, 4), dtype=bool)
+    selection[0, 1] = False
+    for options, expected in [
+        ({"image_channels": [0, 1, 2]}, [(0, 1), (1, 0), (2, 3)]),
+        ({"image_channels": [1]}, [(2, 3)]),
+        ({"image_channels": [0, 2], "selection": selection}, [(1, 0)]),
+    ]:
+        found = pixels_with_flux(planes, l, m, **options)
+        assert found.shape == (3, 4) and found.dtype == bool
+        assert list(zip(*np.nonzero(found), strict=True)) == expected
 
 
 def test_reference_direction_of_an_image():

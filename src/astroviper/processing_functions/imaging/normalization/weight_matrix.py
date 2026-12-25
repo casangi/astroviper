@@ -268,9 +268,8 @@ def make_weight_sums(
         with data, if the correlations of two Measurement Sets differ, if times,
         correlations or frequencies do not fit the image, if the round beam does not have
         the frequencies of the image, if both beams of a gridder are given, for elements
-        that its table cannot have, or if the image has no reference direction.
-    NotImplementedError
-        For Jones matrices in the gridder of a beam model that depends on the elevation.
+        that its table cannot have, for Jones matrices in the gridder of a beam model that
+        depends on the elevation, or if the image has no reference direction.
 
     Notes
     -----
@@ -334,6 +333,7 @@ def make_weight_sums(
         gridder_elements = elements_of_table(
             gridding_mueller_selection,
             {name: antenna_responses[name] for name in ps_xdt},
+            "gridding_mueller_selection",
         )
         beams_of_gridder = beam_models_of_table(ps_xdt, img_xds, antenna_responses)
         # What the products of the beams have in common for all correlations.
