@@ -63,6 +63,157 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from astroviper.processing_functions.antenna_beams.jones_beams import receptor_rotation
 
 
+def aw_projection_grid(
+    grid,
+    normalization,
+    visibility,
+    weight,
+    uvw,
+    frequency,
+    time_map,
+    frequency_map,
+    correlation_index,
+    plane_correlation_index,
+    antenna1,
+    antenna2,
+    phase_center_lm,
+    pointing_lm,
+    antenna_axes,
+    receptor_angle,
+    corrected_angle,
+    circular_receptors,
+    beam_model_map,
+    table,
+    table_index,
+    table_frequency,
+    table_support,
+    table_step,
+    mueller_element,
+    w_layer,
+    w_layer_width,
+    w_term,
+    image_center_lm,
+    cell_uv,
+    processing_function_threads=1,
+):
+    """Add the visibilities of one w layer to a uv grid, with the C++ kernel.
+
+    The parameters and the result, to rounding, are those of
+    :func:`aw_projection_grid_numpy`. ``grid`` and ``table`` must be C-contiguous. The result
+    does not depend on ``processing_function_threads``; a number below 1 gives one thread.
+    With a ``grid`` of complex64 the kernel calculates in single precision.
+
+    Raises
+    ------
+    RuntimeError
+        For an array with a wrong shape or dtype, and for values that the equations do not
+        allow. Then no output changes.
+    ValueError
+        As :func:`aw_projection_grid_numpy`.
+    TypeError
+        For indices that are not integers.
+    """
+    from astroviper.processing_functions.imaging.gridders.aw_projection import (
+        aw_projection_grid_cpp,
+    )
+
+    aw_projection_grid_cpp.aw_projection_grid(
+        grid,
+        normalization,
+        visibility,
+        weight,
+        *_for_cpp(
+            uvw, frequency, time_map, frequency_map, correlation_index, plane_correlation_index,
+            antenna1, antenna2, phase_center_lm, pointing_lm, antenna_axes, receptor_angle,
+            corrected_angle, circular_receptors, beam_model_map, table, table_index,
+            table_frequency, table_support, table_step, mueller_element, w_layer, w_layer_width,
+            w_term, image_center_lm, cell_uv,
+        ),
+        processing_function_threads,
+    )  # fmt: skip
+
+
+def aw_projection_degrid(
+    visibility,
+    grid,
+    uvw,
+    frequency,
+    time_map,
+    frequency_map,
+    correlation_index,
+    plane_correlation_index,
+    antenna1,
+    antenna2,
+    phase_center_lm,
+    pointing_lm,
+    antenna_axes,
+    receptor_angle,
+    corrected_angle,
+    circular_receptors,
+    beam_model_map,
+    table,
+    table_index,
+    table_frequency,
+    table_support,
+    table_step,
+    mueller_element,
+    w_layer,
+    w_layer_width,
+    w_term,
+    image_center_lm,
+    cell_uv,
+    processing_function_threads=1,
+):
+    """Add the visibilities of one w layer from a uv grid, with the C++ kernel.
+
+    The parameters and the result, to rounding, are those of
+    :func:`aw_projection_degrid_numpy`. ``visibility`` must be C-contiguous. All else is as
+    in :func:`aw_projection_grid`.
+    """
+    from astroviper.processing_functions.imaging.gridders.aw_projection import (
+        aw_projection_grid_cpp,
+    )
+
+    aw_projection_grid_cpp.aw_projection_degrid(
+        visibility,
+        grid,
+        *_for_cpp(
+            uvw, frequency, time_map, frequency_map, correlation_index, plane_correlation_index,
+            antenna1, antenna2, phase_center_lm, pointing_lm, antenna_axes, receptor_angle,
+            corrected_angle, circular_receptors, beam_model_map, table, table_index,
+            table_frequency, table_support, table_step, mueller_element, w_layer, w_layer_width,
+            w_term, image_center_lm, cell_uv,
+        ),
+        processing_function_threads,
+    )  # fmt: skip
+
+
+def _for_cpp(*values):
+    """The arguments that both kernels share, with the dtype and the layout that the C++
+    kernel reads. The table stays as it is, because it can be too large for a copy."""
+    floats, integers = np.float64, np.int64
+    dtypes = [
+        *[floats] * 2,  # uvw, frequency
+        *[integers] * 6,  # to antenna2
+        *[floats] * 5,  # to corrected_angle
+        None,  # circular_receptors
+        integers,  # beam_model_map
+        None,  # table
+        integers,  # table_index
+        *[floats] * 3,  # to table_step
+        integers,  # mueller_element
+        *[None] * 3,  # w_layer, w_layer_width, w_term
+        *[floats] * 2,  # image_center_lm, cell_uv
+    ]
+    # "same_kind" refuses an index that is not an integer.
+    return [
+        value
+        if dtype is None
+        else np.asarray(value).astype(dtype, order="C", casting="same_kind", copy=False)
+        for value, dtype in zip(values, dtypes, strict=True)
+    ]
+
+
 def aw_projection_grid_numpy(
     grid,
     normalization,
@@ -353,8 +504,10 @@ def _samples_of_layer(
         nu = offset @ np.linalg.inv(axes) * ratio
         inside = np.linalg.norm(nu, axis=-1) <= support
         # Over the cells w' changes a little: to first order in the same interval.
-        w_change = offset @ pointing * ratio**2 / table_step[i_table, 2]
-        w_fraction = w_position - w_nodes[0] + (w_change if other_half else -w_change)
+        w_fraction = np.full(inside.shape, w_position - w_nodes[0])
+        if w_term:
+            w_change = offset @ pointing * ratio**2 / table_step[i_table, 2]
+            w_fraction += w_change if other_half else -w_change
         kernel = _look_up(
             table[i_table],
             table_step[i_table],

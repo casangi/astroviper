@@ -59,7 +59,8 @@ in place and writes in place.
    elements can be converted.
 2. **Check first.** Check the dtype, the shape, C-contiguity
    (`array_contiguity.hpp`) and, for an output, that it is writeable. Use the
-   helpers of `array_dtype.hpp`. Raise a clear error.
+   helpers of `array_dtype.hpp`; `checked_buffer` (`checked_buffer.hpp`) checks
+   all of these but the shape. Raise a clear error.
 3. **Visibility samples** (data, weights) come in single or double precision,
    with any strides, for example one channel of a chunk. Read them through
    `SampleView` (`sample_view.hpp`). The caller makes no copy.

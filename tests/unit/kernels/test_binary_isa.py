@@ -66,6 +66,8 @@ REFERENCE_MODULES = [
     "processing_functions/imaging/model_update/deconvolvers/hogbom/_hogbom_ext",
     "processing_functions/imaging/model_update/deconvolvers/mtmfs/_mtmfs_ext",
     "processing_functions/imaging/gridders/anti_alias/anti_alias_grid_cpp/_anti_alias_grid_ext",
+    "processing_functions/imaging/gridders/aw_projection/aw_projection_grid_cpp/"
+    "_aw_projection_grid_ext",
     "processing_functions/imaging/gridders/direct_fourier_transform/direct_fourier_transform_cpp/"
     "_direct_fourier_transform_ext",
     "processing_functions/imaging/imaging_setup/imaging_weighting/grid_imaging_weights_cpp/"

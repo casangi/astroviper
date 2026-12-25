@@ -168,8 +168,9 @@ visibility by the beam at its pointing.
 - `make_aw_term` makes the convolution function: the round beam, or the Jones
   matrices of each pair of beam models, together with the rest of the w term in
   a w layer. One table serves all pointings, parallactic angles and uv grids.
-- `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the reference
-  of the kernels. The docstring of their module has the equations and the
+- `aw_projection_grid` and `aw_projection_degrid` call the C++ kernel.
+  `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are its reference:
+  change both together. The docstring of their module has the equations and the
   factors that belong to the image of a w layer.
 - The reference of the gridders is `GridderPointingImages` in `tests/`, a direct
   sum. It is checked against a calculation with vectors.

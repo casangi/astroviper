@@ -45,6 +45,10 @@ NATIVE = {
         "anti_alias_grid_uv_sampling",
         "anti_alias_degrid",
     ),
+    f"{PF}.imaging.gridders.aw_projection.aw_projection_grid_cpp": (
+        "aw_projection_grid",
+        "aw_projection_degrid",
+    ),
     f"{PF}.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp": (
         "dft_image",
         "dft_image_uv_sampling",
@@ -75,6 +79,7 @@ EXTENSIONS = {
     f"{PF}.imaging.model_update.deconvolvers.aspclean._aspclean_ext",
     f"{PF}.imaging.model_update.deconvolvers.mtmfs._mtmfs_ext",
     f"{PF}.imaging.gridders.anti_alias.anti_alias_grid_cpp._anti_alias_grid_ext",
+    f"{PF}.imaging.gridders.aw_projection.aw_projection_grid_cpp._aw_projection_grid_ext",
     f"{PF}.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp."
     "_direct_fourier_transform_ext",
     f"{PF}.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp."
@@ -608,7 +613,7 @@ def _record(result):
 
 
 def test_every_binding_with_a_count_is_listed():
-    """The extension modules are the nine of CMakeLists.txt, and their
+    """The extension modules are the ten of CMakeLists.txt, and their
     functions whose signature names the count are those of NATIVE."""
     found = set()
     for info in pkgutil.walk_packages(
@@ -661,7 +666,8 @@ def test_every_entry_point_gets_the_count(run, three_thread_runs):
 
 def test_every_count_consumer_is_reached(three_thread_runs):
     """Every native function with a count is reached by a run, but Asp's plane
-    clean and the Jones matrices of a beam image, which no application calls."""
+    clean, the Jones matrices of a beam image and the gridder with a beam, which
+    no application calls."""
     reached = {
         label
         for outcome in three_thread_runs.values()
@@ -672,7 +678,12 @@ def test_every_count_consumer_is_reached(three_thread_runs):
         for module_name, names in NATIVE.items()
         for name in names
     }
-    assert listed - reached <= {"aspclean.clean", "beam_model_cpp.sample_jones"}
+    assert listed - reached <= {
+        "aspclean.clean",
+        "beam_model_cpp.sample_jones",
+        "aw_projection_grid_cpp.aw_projection_grid",
+        "aw_projection_grid_cpp.aw_projection_degrid",
+    }
 
 
 def test_the_count_is_recorded(three_thread_runs):

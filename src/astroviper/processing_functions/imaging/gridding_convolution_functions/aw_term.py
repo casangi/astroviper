@@ -228,9 +228,7 @@ def make_aw_term(
         [beam.size(np.max(s)) for beam, s in zip(beams, support, strict=True)], axis=0
     )
     n_table, n_w = support.shape[1:]
-    table = np.empty(
-        (len(beams), n_table, n_w, *size, max(elements.size, 1)), dtype=np.complex64
-    )
+    table = _empty_table((len(beams), n_table, n_w, *size, max(elements.size, 1)))
     for of_channel, beam, w in zip(table, beams, w_values, strict=True):
         beam.fill_table(of_channel, w)
     table_index = pair_table + n_table * np.arange(len(beams))[:, None, None]
@@ -270,6 +268,15 @@ def make_aw_term(
             "mueller_selection": elements.tolist(),
         },
     )
+
+
+def _empty_table(shape):
+    """A complex64 array that begins at a cache line (64 bytes). The kernels read two
+    neighbours of 16 elements at a time. These are then on 4 lines instead of 5."""
+    n_value = int(np.prod(shape))
+    values = np.empty(n_value + 8, dtype=np.complex64)
+    first = -values.ctypes.data % 64 // values.itemsize
+    return values[first : first + n_value].reshape(shape)
 
 
 def _checked_elements(mueller_selection, responses):

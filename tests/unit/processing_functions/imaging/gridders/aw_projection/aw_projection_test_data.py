@@ -1,16 +1,136 @@
-"""What the tests of the gridder with a beam share: the arguments of the kernels, and sums
-over the cells of the uv grid in place of the FFTs."""
+"""What the tests of the gridder with a beam share: small mosaics with their tables, the
+arguments of the kernels, and sums over the cells of the uv grid in place of the FFTs."""
+
+from functools import cache
+from types import SimpleNamespace
 
 import numpy as np
 
+from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.antenna_beams.round_beam import make_round_beam
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
+    make_aw_term,
+)
+from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+    add_tangent_plane_data_group,
+    add_tangent_plane_geometry,
 )
 from astroviper.processing_functions.imaging.utils.fft_sizing import beam_grid_size
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
 from astroviper.utils.polarization_labels import polarization_index
+from tests.unit.processing_functions.imaging.mosaic_test_data import (
+    CORRELATIONS,
+    make_image,
+    make_mosaic,
+)
+from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+    aperture_model,
+    as_dataset,
+)
+
+IMAGE_FREQUENCY = 1.1e9
+
+
+def make_case(
+    basis,
+    center_lm=(0.12, -0.09),
+    frequency=(IMAGE_FREQUENCY + 5e6,),
+    order=(0, 1, 2, 3),
+    **options,
+):
+    """Three phase centres half a beam apart, at two hour angles each, and an image around
+    them with its middle at ``center_lm``. The data are 5 MHz beside the image. The antennas
+    have two models with squint and leakage, own receptor angles, and one zenith."""
+    tangent_point = np.array([0.4, {"circular": 1.1, "linear": -0.35}[basis]])
+    center_lm = np.array(center_lm)
+    options = {
+        "models": [aperture_model(1), aperture_model(2)],
+        "pointing_error": 0.0,
+        "zenith_step": 0.0,
+        "baseline_length": np.array([90.0, 90.0, 400.0]),
+        **options,
+    }
+    mosaic = make_mosaic(
+        basis,
+        tangent_point,
+        center_lm + [(0.012, 0.004), (-0.011, 0.013), (0.0, -0.012)],
+        n_time=2,
+        frequency=frequency,
+        order=order,
+        **options,
+    )
+    img_xds = make_image(
+        tangent_point, 144, 156, 5e-4, (IMAGE_FREQUENCY,),
+        [CORRELATIONS[basis][i] for i in order], center_lm + [0.004, -0.007],
+    )  # fmt: skip
+    ps_xdt = {"a": mosaic.ms_xdt}
+    add_tangent_plane_data_group(ps_xdt, img_xds)
+    add_tangent_plane_geometry(ps_xdt, img_xds, {"a": mosaic.response})
+    return SimpleNamespace(
+        mosaic=mosaic, img_xds=img_xds, ps_xdt=ps_xdt, tangent_point=tangent_point
+    )
+
+
+def make_table(case, **options):
+    return make_aw_term(
+        case.ps_xdt,
+        case.img_xds,
+        {"a": case.mosaic.response},
+        "tangent_plane",
+        **options,
+    )
+
+
+@cache
+def table_case(basis):
+    """A case with the table of all 16 elements, for a tolerance of 1e-3."""
+    case = make_case(basis)
+    case.aw_term_xds = make_table(case, mueller_selection=range(16), n_w_layers=3)
+    return case
+
+
+def lose_directions(arguments):
+    """Take away the direction, an axis or an angle of one antenna at four times. Returns
+    which samples have both directions, ``[n_time, n_baseline]``."""
+    lost = {
+        "pointing_lm": 2,
+        "antenna_axes": 3,
+        "receptor_angle": 0,
+        "corrected_angle": 1,
+    }
+    has_direction = np.ones(arguments["uvw"].shape[:2], bool)
+    for i_time, (name, antenna) in enumerate(lost.items(), start=1):
+        arguments[name] = arguments[name].copy()
+        arguments[name][i_time, antenna, ...] = np.nan
+        for antennas in (arguments["antenna1"], arguments["antenna2"]):
+            has_direction[i_time, antennas == antenna] = False
+    return has_direction
+
+
+def round_beam_case(basis, order, frequency):
+    """A case with the table and the ``round_beam`` of two antenna types, of which one needs
+    its elevation. All antennas have own pointings and zeniths."""
+    models = [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
+    case = make_case(
+        basis, (0.2, -0.15), frequency, order,
+        models=models, pointing_error=3e-4, zenith_step=0.02,
+    )  # fmt: skip
+    image_frequency = case.img_xds.frequency.values
+    packed = pack_beam_models(
+        [as_dataset(model, CORRELATIONS[basis]) for model in models], image_frequency
+    )
+    case.round_beam = make_round_beam(packed, [0, 1, 1, 0], image_frequency, 0.9)
+    case.aw_term_xds = make_table(case, round_beam=case.round_beam, n_w_layers=3)
+    return case
+
+
+def random_samples(rng, shape):
+    return rng.normal(size=(*shape, 2)) @ [1.0, 1.0j]
 
 
 def kernel_arguments(ms_xdt, img_xds, aw_term_xds, w_term=True):
