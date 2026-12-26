@@ -34,7 +34,12 @@ def layered_case(name):
     if name == "w_projection":
         img_xds = w_projection._image(4)
         ms_xds, weights = w_projection._random_measurement_set(img_xds)
+        img_xds["frequency"] = [1.05e9, 1.3e9]
         ms_xds["WEIGHT_IMAGING"] = (w_projection.VISIBILITY_DIMS, weights)
+        ms_xds.data_groups["base"]["weight_imaging"] = "WEIGHT_IMAGING"
+        for antenna in ("baseline_antenna1_name", "baseline_antenna2_name"):
+            names = [f"{antenna} {i}" for i in range(ms_xds.sizes["baseline_id"])]
+            ms_xds[antenna] = ("baseline_id", names)
         group, uvw = "base", ms_xds.UVW
         products = GRIDDERS[name].make_gcf_xds(None, 1.2)
     else:

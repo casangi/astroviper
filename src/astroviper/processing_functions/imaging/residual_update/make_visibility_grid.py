@@ -135,7 +135,7 @@ def add_visibility_grid_single_field(
         C++ separable anti-aliasing gridder.
     """
     add_grid_single_field(
-        ms_xds,
+        {"": ms_xds},
         gcf_xds,
         img_xds,
         ms_data_group_in_name=ms_data_group_in_name,
@@ -143,14 +143,13 @@ def add_visibility_grid_single_field(
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
-        frequency_map=frequency_map,
+        frequency_map={"": frequency_map},
         n_frequency_planes=n_frequency_planes,
         fft_padding=fft_padding,
         processing_function_threads=processing_function_threads,
         complex_dtype=complex_dtype,
         gridder=gridder,
         uv_sampling=False,
-        description="Added gridded visibilities to img_xds with add_visibility_grid_single_field.",
         fft_backend=fft_backend,
         kernels=kernels,
     )
@@ -158,7 +157,7 @@ def add_visibility_grid_single_field(
 
 @shares_param_docs
 def add_grid_single_field(
-    ms_xds,
+    ps_xdt,
     gcf_xds,
     img_xds,
     *,
@@ -174,21 +173,22 @@ def add_grid_single_field(
     complex_dtype,
     gridder,
     uv_sampling,
-    description,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
-    """Grid the visibilities, or the weights, of one measurement set into ``img_xds``.
+    """Grid the visibilities, or the weights, of measurement sets into ``img_xds``.
 
     The body of :func:`add_visibility_grid_single_field` and of
     :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.add_uv_sampling_grid_single_field`,
-    whose other parameters it takes.
+    whose other parameters it takes. The imagers call it with all measurement
+    sets of an image, which a gridder with ``w`` layers takes together
+    (:func:`~astroviper.processing_functions.imaging.gridders.measurement_sets.grid_measurement_sets`).
 
     Parameters
     ----------
-    ms_xds : xarray.Dataset
-        Measurement set, not modified. Its data group ``ms_data_group_in_name``
-        provides the ``weight_imaging`` and ``uvw`` roles, and
+    ps_xdt : mapping of str to xarray.DataTree or xarray.Dataset
+        Measurement sets, not modified. The data group ``ms_data_group_in_name``
+        of each provides the ``weight_imaging`` and ``uvw`` roles, and
         ``correlated_data`` when the visibilities are gridded, and its
         ``frequency`` coordinate.
     gcf_xds : xarray.Dataset
@@ -203,7 +203,7 @@ def add_grid_single_field(
         accumulated on later calls.
     ms_data_group_in_name : str
         Key of the measurement-set input data group in
-        ``ms_xds.attrs["data_groups"]``.
+        ``ms_xdt.attrs["data_groups"]``.
     image_data_group_in_name : str
         Key of the image input data group in ``img_xds.attrs["data_groups"]``;
         the output data group takes its roles, with
@@ -219,9 +219,9 @@ def add_grid_single_field(
     overwrite : bool
         ``False`` refuses output data variables that ``img_xds`` already holds
         (:func:`~astroviper.utils.data_group_tools.create_data_groups_in_and_out`).
-    frequency_map : numpy.ndarray
-        Integer frequency plane of the grid of every channel of ``ms_xds``:
-        for a cube the map of
+    frequency_map : mapping of str to numpy.ndarray
+        ``{name: value}``, for each measurement set the integer frequency plane of
+        the grid of every channel: for a cube the map of
         :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`;
         all zeros (with ``n_frequency_planes`` 1) collapses the channels onto
         one plane.
@@ -265,9 +265,6 @@ def add_grid_single_field(
         ``True`` grids the weights with the gridder's ``grid_uv_sampling``
         into the roles of its ``grid_uv_sampling_roles``, ``False`` the
         visibilities with its ``grid`` into those of its ``grid_roles``.
-    description : str
-        Description of the output data group, registered when the arrays
-        are created.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -309,11 +306,11 @@ def add_grid_single_field(
     ------
     ValueError
         If ``frequency_map`` does not have an integer dtype or does not give
-        every channel of ``ms_xds`` a frequency plane of the grid, ``img_xds``
-        then being unchanged; or if ``img_xds`` holds arrays of another layout.
+        every channel a frequency plane of the grid, ``img_xds`` then being
+        unchanged; or if ``img_xds`` holds arrays of another layout.
     """
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
+    from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+        grid_measurement_sets,
     )
     from astroviper.processing_functions.imaging.utils.plane_mapping import (
         checked_plane_map,
@@ -321,13 +318,18 @@ def add_grid_single_field(
         get_time_map,
     )
 
-    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-    weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]].values
-    time_map = get_time_map(img_xds, ms_xds)
-    frequency_map = checked_plane_map(
-        "frequency", frequency_map, ms_xds.sizes["frequency"], n_frequency_planes
-    )
-    polarization_map = get_polarization_map(img_xds, ms_xds)
+    weights, time_map, checked_map, polarization_map = {}, {}, {}, {}
+    for name, ms_xdt in ps_xdt.items():
+        data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        weights[name] = ms_xdt[data_group["weight_imaging"]].values
+        time_map[name] = get_time_map(img_xds, ms_xdt)
+        checked_map[name] = checked_plane_map(
+            "frequency",
+            frequency_map[name],
+            ms_xdt.sizes["frequency"],
+            n_frequency_planes,
+        )
+        polarization_map[name] = get_polarization_map(img_xds, ms_xdt)
     grid, normalization = accumulation_arrays(
         img_xds,
         gridder,
@@ -340,25 +342,28 @@ def add_grid_single_field(
         overwrite=overwrite,
         fft_padding=fft_padding,
         complex_dtype=complex_dtype,
-        description=description,
+        description=(
+            "Added UV sampling grid to img_xds with add_uv_sampling_grid_single_field."
+            if uv_sampling
+            else "Added gridded visibilities to img_xds with "
+            "add_visibility_grid_single_field."
+        ),
     )
-
-    grid_method = (
-        GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
-    )
-    grid_method(
-        ms_xds,
+    grid_measurement_sets(
+        gridder,
+        ps_xdt,
         img_xds,
         gcf_xds,
-        weights=weight_imaging,
-        time_map=time_map,
-        frequency_map=frequency_map,
-        polarization_map=polarization_map,
-        grid=grid,
-        normalization=normalization,
-        ms_data_group_in_name=ms_data_group_in_name,
-        fft_padding=fft_padding,
-        processing_function_threads=processing_function_threads,
+        weights,
+        time_map,
+        checked_map,
+        polarization_map,
+        grid,
+        normalization,
+        ms_data_group_in_name,
+        fft_padding,
+        processing_function_threads,
+        uv_sampling=uv_sampling,
         fft_backend=fft_backend,
         kernels=kernels,
     )
@@ -405,7 +410,7 @@ def grid_processing_set(ps_xdt, add_grid):
     ps_xdt : xarray.DataTree
         Processing set. Changed in place: the autocorrelations are dropped.
     add_grid : callable
-        Called with each measurement set.
+        Called with ``ps_xdt``.
 
     Returns
     -------
@@ -416,15 +421,13 @@ def grid_processing_set(ps_xdt, add_grid):
 
     from astroviper.processing_functions.imaging.utils import drop_auto_correlations
 
-    T_vis_mask = T_grid = 0.0
+    start = time.time()
     for ms_xdt in ps_xdt.values():
-        start = time.time()
         drop_auto_correlations(ms_xdt)
-        T_vis_mask += time.time() - start
-        start = time.time()
-        add_grid(ms_xdt)
-        T_grid += time.time() - start
-    return T_vis_mask, T_grid
+    T_vis_mask = time.time() - start
+    start = time.time()
+    add_grid(ps_xdt)
+    return T_vis_mask, time.time() - start
 
 
 def accumulation_arrays(
@@ -554,7 +557,7 @@ def accumulation_arrays(
 
 
 def add_taylor_grid_single_field(
-    ms_xds,
+    ps_xdt,
     gcf_xds,
     img_xds,
     *,
@@ -571,11 +574,10 @@ def add_taylor_grid_single_field(
     complex_dtype,
     gridder,
     uv_sampling,
-    description,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
-    """Grid one measurement set with the weights of every Taylor term into ``img_xds``.
+    """Grid measurement sets with the weights of every Taylor term into ``img_xds``.
 
     The body of :func:`add_visibility_grid_continuum_single_field` and of
     :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.add_uv_sampling_grid_continuum_single_field`.
@@ -586,7 +588,7 @@ def add_taylor_grid_single_field(
 
     Parameters
     ----------
-    ms_xds, gcf_xds, img_xds
+    ps_xdt, gcf_xds, img_xds
         As for :func:`add_grid_single_field`; ``img_xds`` is changed in place.
     plane_dim : {"taylor_term", "psf_taylor_order"}
         The plane dimension.
@@ -594,7 +596,7 @@ def add_taylor_grid_single_field(
         Number of Taylor planes.
     reference_frequency : float
         Reference frequency of the Taylor terms in Hz.
-    ms_data_group_in_name, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, overwrite, fft_padding, processing_function_threads, fft_backend, complex_dtype, gridder, uv_sampling, description
+    ms_data_group_in_name, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, overwrite, fft_padding, processing_function_threads, fft_backend, complex_dtype, gridder, uv_sampling
         As for :func:`add_grid_single_field`.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
@@ -608,28 +610,36 @@ def add_taylor_grid_single_field(
     ------
     ValueError
         If the imaging weights are not ``(time, baseline, frequency,
-        polarization)`` of the channels of ``ms_xds``, or ``img_xds`` holds
-        arrays of another layout.
+        polarization)`` of the channels of their measurement set, or ``img_xds``
+        holds arrays of another layout.
     """
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
+    from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+        grid_measurement_sets,
     )
     from astroviper.processing_functions.imaging.utils.plane_mapping import (
         get_polarization_map,
         get_time_map,
     )
 
-    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-    weight_imaging = np.ascontiguousarray(
-        ms_xds[ms_data_group_in["weight_imaging"]].values, dtype=np.float64
+    weights, taylor_factor, time_map, frequency_map, polarization_map = (
+        {} for _ in range(5)
     )
-    frequency = np.asarray(ms_xds.frequency.values, dtype=np.float64)
-    if weight_imaging.ndim != 4 or weight_imaging.shape[2:3] != frequency.shape:
-        raise ValueError(
-            "The imaging weights must have dimensions (time, baseline, frequency, "
-            f"polarization) with the {frequency.size} channels of the measurement "
-            f"set; received shape {weight_imaging.shape}."
-        )
+    for name, ms_xdt in ps_xdt.items():
+        data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        weights[name] = ms_xdt[data_group["weight_imaging"]].values
+        frequency = np.asarray(ms_xdt.frequency.values, dtype=np.float64)
+        if weights[name].ndim != 4 or weights[name].shape[2:3] != frequency.shape:
+            raise ValueError(
+                "The imaging weights must have dimensions (time, baseline, frequency, "
+                f"polarization) with the {frequency.size} channels of the measurement "
+                f"set; received shape {weights[name].shape}."
+            )
+        offset = (frequency - reference_frequency) / reference_frequency
+        taylor_factor[name] = np.stack([offset**term for term in range(n_planes)])
+        time_map[name] = get_time_map(img_xds, ms_xdt)
+        # The image has one frequency.
+        frequency_map[name] = np.zeros(frequency.size, dtype=np.int64)
+        polarization_map[name] = get_polarization_map(img_xds, ms_xdt)
     grid, normalization = accumulation_arrays(
         img_xds,
         gridder,
@@ -642,44 +652,35 @@ def add_taylor_grid_single_field(
         overwrite=overwrite,
         fft_padding=fft_padding,
         complex_dtype=complex_dtype,
-        description=description,
+        description=(
+            "Added MT-MFS Taylor-weighted UV-sampling grids with "
+            "add_uv_sampling_grid_continuum_single_field."
+            if uv_sampling
+            else "Added Taylor-weighted gridded visibilities to img_xds "
+            "with add_visibility_grid_continuum_single_field."
+        ),
     )
-
-    grid_method = (
-        GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
+    of_planes = np.zeros_like(normalization)
+    grid_measurement_sets(
+        gridder,
+        ps_xdt,
+        img_xds,
+        gcf_xds,
+        weights,
+        time_map,
+        frequency_map,
+        polarization_map,
+        grid,
+        of_planes,
+        ms_data_group_in_name,
+        fft_padding,
+        processing_function_threads,
+        channel_factor=taylor_factor,
+        uv_sampling=uv_sampling,
+        fft_backend=fft_backend,
+        kernels=kernels,
     )
-    offset = (frequency - reference_frequency) / reference_frequency
-    time_map = get_time_map(img_xds, ms_xds)
-    polarization_map = get_polarization_map(img_xds, ms_xds)
-    # Every channel goes to the one plane of the view of its Taylor term.
-    frequency_map = np.zeros(frequency.size, dtype=np.int64)
-    taylor_weight = np.empty_like(weight_imaging) if n_planes > 1 else None
-    for taylor_term in range(n_planes):
-        if taylor_term == 0:
-            weights = weight_imaging
-        else:
-            weights = np.multiply(
-                weight_imaging, (offset**taylor_term)[:, None], out=taylor_weight
-            )
-        plane_normalization = np.zeros_like(normalization[:, :1])
-        grid_method(
-            ms_xds,
-            img_xds,
-            gcf_xds,
-            weights=weights,
-            time_map=time_map,
-            frequency_map=frequency_map,
-            polarization_map=polarization_map,
-            grid=grid[:, taylor_term : taylor_term + 1],
-            normalization=plane_normalization,
-            ms_data_group_in_name=ms_data_group_in_name,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            kernels=kernels,
-        )
-        if taylor_term == 0:
-            normalization += plane_normalization
+    normalization += of_planes[:, :1]
 
 
 def add_visibility_grid_continuum_single_field(
@@ -800,7 +801,7 @@ def add_visibility_grid_continuum_single_field(
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
     add_taylor_grid_single_field(
-        ms_xds,
+        {"": ms_xds},
         gcf_xds,
         img_xds,
         plane_dim="taylor_term",
@@ -816,10 +817,6 @@ def add_visibility_grid_continuum_single_field(
         complex_dtype=complex_dtype,
         gridder=gridder,
         uv_sampling=False,
-        description=(
-            "Added Taylor-weighted gridded visibilities to img_xds "
-            "with add_visibility_grid_continuum_single_field."
-        ),
         fft_backend=fft_backend,
         kernels=kernels,
     )
@@ -958,8 +955,66 @@ def get_visibility_grid_single_field(
     degrid_visibility_grid_single_field :
         Shared anti-aliasing gridder numerical primitive.
     """
+    degrid_single_field(
+        {"": ms_xds},
+        gcf_xds,
+        img_xds,
+        ms_data_group_in_name=ms_data_group_in_name,
+        ms_data_group_out_name=ms_data_group_out_name,
+        ms_data_group_out_modified=ms_data_group_out_modified,
+        image_data_group_in_name=image_data_group_in_name,
+        overwrite=overwrite,
+        fft_padding=fft_padding,
+        processing_function_threads=processing_function_threads,
+        gridder=gridder,
+        frequency_map={"": frequency_map},
+        fft_backend=fft_backend,
+        kernels=kernels,
+    )
+
+
+def degrid_single_field(
+    ps_xdt,
+    gcf_xds,
+    img_xds,
+    *,
+    ms_data_group_in_name,
+    ms_data_group_out_name,
+    ms_data_group_out_modified,
+    image_data_group_in_name,
+    overwrite,
+    fft_padding,
+    processing_function_threads,
+    gridder,
+    frequency_map,
+    fft_backend: str = "scipy",
+    kernels: str | dict | None = None,
+):
+    """Predict the visibilities of measurement sets from the model of an image.
+
+    The body of :func:`get_visibility_grid_single_field`, whose other parameters
+    it takes. The imagers call it with all measurement sets of an image, which a
+    gridder with ``w`` layers takes together
+    (:func:`~astroviper.processing_functions.imaging.gridders.measurement_sets.degrid_measurement_sets`).
+
+    Parameters
+    ----------
+    ps_xdt : mapping of str to xarray.DataTree or xarray.Dataset
+        Measurement sets, changed in place.
+    frequency_map : mapping of str to numpy.ndarray
+        ``{name: value}``, for each measurement set the image channel of every
+        channel.
+    gcf_xds, img_xds, ms_data_group_in_name, ms_data_group_out_name, ms_data_group_out_modified, image_data_group_in_name, overwrite, fft_padding, processing_function_threads, gridder, fft_backend
+        As for :func:`get_visibility_grid_single_field`.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+        degrid_measurement_sets,
     )
     from astroviper.processing_functions.imaging.utils.plane_mapping import (
         get_polarization_map,
@@ -977,20 +1032,24 @@ def get_visibility_grid_single_field(
         "time", "frequency", "polarization", *GRIDDERS[gridder].degrid_dims
     )
 
-    GRIDDERS[gridder].degrid(
-        ms_xds,
+    degrid_measurement_sets(
+        gridder,
+        ps_xdt,
         img_xds,
         gcf_xds,
         model.values,
-        get_time_map(img_xds, ms_xds),
+        {name: get_time_map(img_xds, ms_xdt) for name, ms_xdt in ps_xdt.items()},
         frequency_map,
-        get_polarization_map(img_xds, ms_xds),
-        ms_data_group_in_name=ms_data_group_in_name,
-        ms_data_group_out_name=ms_data_group_out_name,
-        ms_data_group_out_modified=ms_data_group_out_modified,
-        overwrite=overwrite,
-        fft_padding=fft_padding,
-        processing_function_threads=processing_function_threads,
+        {
+            name: get_polarization_map(img_xds, ms_xdt)
+            for name, ms_xdt in ps_xdt.items()
+        },
+        ms_data_group_in_name,
+        ms_data_group_out_name,
+        ms_data_group_out_modified,
+        overwrite,
+        fft_padding,
+        processing_function_threads,
         description="Degridded visibilities from img_xds "
         + image_data_group_in_name
         + " to ms_xds "

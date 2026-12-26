@@ -734,13 +734,14 @@ class LayeredGridder(Gridder):
     ``w_projection``, ``aw_projection``, and ``a_projection`` with a single layer. The
     distance of the layers depends on the image and not on the data. So the Measurement Sets
     of an image can share the layers and their FFTs, and that is what the methods here do.
-    The imagers do not use them yet: they call :meth:`Gridder.grid` and
-    :meth:`Gridder.degrid` for each Measurement Set, with an FFT of each layer for each of them.
+    The imagers call them through
+    :mod:`~astroviper.processing_functions.imaging.gridders.measurement_sets`.
 
-    Both ways give the same up to the error of the kernel or of the table of the gridder. With
-    the beams of the antennas the size of the uv grid follows from the pointings of all sets of
-    a call. ``w_projection`` takes a single layer if the w terms of all samples of a call are
-    below the error of its kernel.
+    :meth:`Gridder.grid` and :meth:`Gridder.degrid` for each Measurement Set give the same up
+    to the error of the kernel or of the table of the gridder. With the beams of the antennas
+    the size of the uv grid follows from the pointings of all sets of a call.
+    ``w_projection`` takes a single layer if the w terms of all samples of a call are below
+    the error of its kernel.
     """
 
     @staticmethod

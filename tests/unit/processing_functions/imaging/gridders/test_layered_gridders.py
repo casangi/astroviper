@@ -17,7 +17,18 @@ from astroviper.processing_functions.imaging.gridders.gridder_base import (
     LayeredGridder,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+    grid_point_spread_function_single_field,
+)
 from astroviper.processing_functions.imaging.normalization import fourier_transform
+from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
+    make_undeconvolved_image_continuum_single_field,
+    make_undeconvolved_image_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
+    make_visibility_model_continuum_single_field,
+    make_visibility_model_single_field,
+)
 from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projection_test_data import (
     kernel_arguments,
     w_layers,
@@ -335,6 +346,86 @@ def test_a_channel_between_two_tables(name, n_fft):
     np.testing.assert_allclose(
         np.vdot(model, images).real, np.vdot(visibility, weighted).real, rtol=1e-12
     )
+
+
+# --------------------------------------------------------------------------
+# The functions of the imagers
+# --------------------------------------------------------------------------
+
+TAYLOR = {"n_taylor_terms": 2, "reference_frequency": 1.1e9, "input_checked": True}
+
+
+def _of_an_imager(case, ps_xdt, n_taylor_terms, n_fft):
+    """What the functions of an imager make: the images and the sums of their weights, the
+    visibilities of a model ``{name: visibilities}``, and the number of FFTs of each function.
+    The point spread function has no beams, so it is made with ``w_projection`` only."""
+    ps_xdt = {name: ms_xds.copy() for name, ms_xds in ps_xdt.items()}
+    img_xds = case.img_xds.isel(frequency=slice(0, 1 if n_taylor_terms else None))
+    planes = "taylor_term" if n_taylor_terms else "frequency"
+    model = (("time", planes, "polarization", "l", "m"), random_model(case))
+    data_groups = {"residual": {}, "model": {"sky": "SKY_MODEL"}}
+    model_xds = img_xds.assign(SKY_MODEL=model)
+    img_xds.attrs = model_xds.attrs = {
+        "type": "image_dataset",
+        "data_groups": data_groups,
+    }
+    make_images = make_undeconvolved_image_single_field
+    predict = make_visibility_model_single_field
+    taylor, of_psf, params = {}, {}, {"fft_padding": 1.2}
+    if n_taylor_terms:
+        make_images = make_undeconvolved_image_continuum_single_field
+        predict = make_visibility_model_continuum_single_field
+        taylor, of_psf = TAYLOR, {
+            "n_psf_taylor_terms": 3, "reference_frequency": 1.1e9
+        }  # fmt: skip
+    options = {
+        "ms_data_group_in_name": case.group,
+        "gridder": case.gridder.name,
+        "processing_function_threads": THREADS,
+    }
+    counts = [len(n_fft)]
+    make_images(ps_xdt, img_xds, params, case.gcf_xds, **taylor, **options)
+    counts.append(len(n_fft))
+    if case.gridder.name == "w_projection":
+        grid_point_spread_function_single_field(
+            ps_xdt, img_xds, params,
+            image_data_group_in_name="residual", image_data_group_out_name="residual",
+            gridding_kernel_params=None, complex_dtype=None, **of_psf, **options,
+        )  # fmt: skip
+    counts.append(len(n_fft))
+    predict(ps_xdt, model_xds, case.gcf_xds, **taylor, **options)
+    counts.append(len(n_fft))
+    images = [img_xds[name].values for name in img_xds.data_vars]
+    visibilities = {name: ms.VISIBILITY_MODEL.values for name, ms in ps_xdt.items()}
+    return images, visibilities, np.diff(counts).tolist()
+
+
+@pytest.mark.parametrize("n_taylor_terms", [None, 2])
+@pytest.mark.parametrize("name", CASES)
+def test_the_imagers_give_a_gridder_all_measurement_sets(
+    name, n_taylor_terms, n_fft, one_uv_grid
+):
+    """Three sets have the images and the visibilities of the observation that they are parts
+    of, with as many FFTs. One of them can have another order of the correlations."""
+    case = layered_case(name)
+    images, visibilities, n_of_one = _of_an_imager(
+        case, case.together, n_taylor_terms, n_fft
+    )
+    visibilities, order = visibilities["all"], [0, 1, 2, 3]
+    for has_other_order in (False, True):
+        parts = dict(case.parts)
+        if has_other_order:
+            order = [3, 1, 0, 2]
+            parts["low channels"] = parts["low channels"].isel(polarization=order)
+        actual, predicted, n_of_parts = _of_an_imager(
+            case, parts, n_taylor_terms, n_fft
+        )
+        assert has_other_order or n_of_parts == n_of_one
+        for one, reference in zip(actual, images, strict=True):
+            _assert_same(one, reference)
+        _assert_same(predicted["first times"], visibilities[:2])
+        _assert_same(predicted["low channels"], visibilities[2:, :, :2][..., order])
+        _assert_same(predicted["last channel"], visibilities[2:, :, 2:])
 
 
 # --------------------------------------------------------------------------

@@ -19,6 +19,9 @@ import numpy as np
 import pytest
 from xradio.image import make_empty_sky_image
 
+from astroviper.processing_functions.imaging.residual_update import (
+    make_visibility_grid,
+)
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     CYCLE_TIMING_FIELDS,
 )
@@ -258,13 +261,13 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
     else:
         weights[::2, :, :, 1] *= 0.5
     grids = []
-    original = mpsf.add_uv_sampling_grid_single_field
+    original = make_visibility_grid.add_grid_single_field
 
-    def spy(ms_xdt, cgk_1D, psf_xds, **kwargs):
-        original(ms_xdt, cgk_1D, psf_xds, **kwargs)
+    def spy(ps_xdt, cgk_1D, psf_xds, **kwargs):
+        original(ps_xdt, cgk_1D, psf_xds, **kwargs)
         grids.append(psf_xds["UV_SAMPLING"].sizes["polarization"])
 
-    monkeypatch.setattr(mpsf, "add_uv_sampling_grid_single_field", spy)
+    monkeypatch.setattr(make_visibility_grid, "add_grid_single_field", spy)
     # the measurement sets as a dict, as the node task hands them over
     psf, _ = mpsf.make_subtraction_point_spread_function_single_field(
         dict(ps_xdt.items()),

@@ -382,6 +382,8 @@ CHAIN = {
     },
     # reads the selection: the memory of a gridder depends on it
     (f"{GR}/gridder_bytes.py", "gridder_bytes"): KEYWORD,
+    (f"{GR}/measurement_sets.py", "grid_measurement_sets"): KEYWORD,
+    (f"{GR}/measurement_sets.py", "degrid_measurement_sets"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_grid"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_degrid"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_image.py", "aw_projection_image"): KEYWORD,
@@ -418,6 +420,7 @@ CHAIN = {
         f"{IM}/residual_update/make_visibility_grid.py",
         "get_visibility_grid_single_field",
     ): KEYWORD,
+    (f"{IM}/residual_update/make_visibility_grid.py", "degrid_single_field"): KEYWORD,
     (
         f"{IM}/imaging_setup/make_point_spread_function.py",
         "add_uv_sampling_grid_single_field",
@@ -486,10 +489,6 @@ CHAIN = {
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_continuum_single_field",
     ): KEYWORD,
-    (
-        f"{IM}/residual_update/make_visibility_model.py",
-        "make_visibility_model_continuum_single_field.predict",
-    ): CLOSURE,
     (f"{IM}/imaging_setup/imaging_setup.py", "prepare_continuum_setup"): KEYWORD,
     # the imaging-weight gridder (weights)
     (
@@ -572,6 +571,15 @@ REACHES = {
         "imaging_setup",
     ): {
         (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField"),
+    },
+    # only a LayeredGridder has these methods
+    **{
+        (f"{GR}/measurement_sets.py", method, method): {
+            (f"{GR}/w_projection/gridder_w_projection.py", "GridderWProjection"),
+            (f"{GR}/a_projection/gridder_a_projection.py", "GridderAProjection"),
+            (f"{GR}/aw_projection/gridder_aw_projection.py", "GridderAWProjection"),
+        }
+        for method in ("grid_measurement_sets", "degrid_measurement_sets")
     },
 }
 
@@ -734,7 +742,9 @@ COMMON = f"{IM}/config_check/common.py"
 INSPECTING = {"signature"}
 
 #: The CHAIN functions that no CHAIN function calls or hands on: the entry
-#: points (the cube and PSF drivers are also called by delphi and the report).
+#: points (the cube and PSF drivers are also called by delphi and the report),
+#: and the gridding functions for one Measurement Set (an imager gives all of
+#: them at once to the functions that these call).
 ROOTS = {
     (
         f"{DA}/imaging/image_continuum_single_field.py",
@@ -747,6 +757,27 @@ ROOTS = {
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
     (f"{GR}/gridder_bytes.py", "gridder_bytes"),
+    *(
+        (f"{IM}/{module}.py", function)
+        for module, function in (
+            (
+                "residual_update/make_visibility_grid",
+                "add_visibility_grid_single_field",
+            ),
+            (
+                "residual_update/make_visibility_grid",
+                "add_visibility_grid_continuum_single_field",
+            ),
+            (
+                "imaging_setup/make_point_spread_function",
+                "add_uv_sampling_grid_single_field",
+            ),
+            (
+                "imaging_setup/make_point_spread_function",
+                "add_uv_sampling_grid_continuum_single_field",
+            ),
+        )
+    ),
 }
 
 POINTER = [
@@ -1860,7 +1891,7 @@ def test_the_walk_sees_every_edge(tree):
         # a method read on a registry: called, and read into a name (grid_method)
         ((deconvolve, "deconvolve"), (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve")),
         (
-            (f"{IM}/residual_update/make_visibility_grid.py", "add_grid_single_field"),
+            (f"{GR}/measurement_sets.py", "grid_measurement_sets"),
             (f"{GR}/direct_fourier_transform/gridder_direct_fourier_transform.py", "GridderDirectFourierTransform.grid_uv_sampling"),
         ),
         # a method read on a name bound to a read of a registry (imager)
@@ -1970,18 +2001,17 @@ MUTANTS = {
     ),
     "a registry method read into a name, called without kernels": (
         "forwards",
-        f"{IM}/residual_update/make_visibility_grid.py",
-        "        fft_backend=fft_backend,\n"
-        "        kernels=kernels,\n    )\n\n\ndef delete_accumulated_grid",
-        "        fft_backend=fft_backend,\n    )\n\n\ndef delete_accumulated_grid",
-        "add_grid_single_field -> GridderAntiAlias.grid: kernels is not passed on",
+        f"{GR}/measurement_sets.py",
+        "                kernels=kernels,\n            )\n            if factor is not None:",
+        "            )\n            if factor is not None:",
+        "grid_measurement_sets -> GridderAntiAlias.grid: kernels is not passed on",
     ),
     "a registry method read into a name, handed on": (
         "forwards",
-        f"{IM}/residual_update/make_visibility_grid.py",
-        "    grid_method(\n        ms_xds,",
-        "    run(\n        grid_method,\n        ms_xds,",
-        "add_grid_single_field -> GridderAntiAlias.grid: grid_method is not only "
+        f"{GR}/measurement_sets.py",
+        "grid_method(\n                ms_xdt,",
+        "run(\n                grid_method,\n                ms_xdt,",
+        "grid_measurement_sets -> GridderAntiAlias.grid: grid_method is not only "
         "called",
     ),
     "a configuration without kernels": (

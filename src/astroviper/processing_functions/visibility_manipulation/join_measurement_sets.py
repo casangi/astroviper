@@ -9,9 +9,8 @@ import xarray as xr
 def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.DataTree:
     """Join the Measurement Sets that differ only in their times.
 
-    A mosaic often has one Measurement Set for each field. All pointings share the grid of
-    the image, but a gridder with ``w`` layers makes its FFTs for each Measurement Set.
-    After the join it makes them once. The images stay the same.
+    A mosaic often has one Measurement Set for each field, and every stage of the imaging
+    takes some time for each of them. The images are the same without the join.
 
     Parameters
     ----------

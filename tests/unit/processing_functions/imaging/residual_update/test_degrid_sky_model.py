@@ -130,6 +130,29 @@ def test_the_error_is_that_of_the_data_that_are_imaged(observe, n_lattice, monke
     assert measure(0.0, has_data=False) == (recorded, error)
 
 
+def test_measurement_sets_share_the_ffts(observe, monkeypatch):
+    """The gridder gets both sets at once, and each has the visibilities it has alone."""
+    names_of_sets = []
+    degrid = degrid_sky_model.degrid_measurement_sets
+
+    def spy(gridder, ps_xdt, *args, **kwargs):
+        names_of_sets.append(list(ps_xdt))
+        degrid(gridder, ps_xdt, *args, **kwargs)
+
+    monkeypatch.setattr(degrid_sky_model, "degrid_measurement_sets", spy)
+    ps_xdt, _, products = observation = observe()
+    expected = predict(observation)
+    assert names_of_sets.pop(0) == ["ms_0"]
+    names_of_sets.clear()
+    ps_xdt["ms_1"] = ps_xdt["ms_0"].copy()
+    responses = products["antenna_responses"]
+    responses["ms_1"] = responses["ms_0"]
+    for found in (predict(observation), ps_xdt["ms_1"].VISIBILITY_MODEL.values):
+        np.testing.assert_allclose(found, expected, rtol=1e-12)
+    # The other calls measure the error with a small part of the data.
+    assert names_of_sets[0] == ["ms_0", "ms_1"]
+
+
 def test_tables_that_do_not_fit_into_the_memory_together(observe, monkeypatch):
     """The three channels of the data belong to one of the image, and each has its table."""
     frequency = [1.02e9, 1.1e9, 1.18e9]

@@ -38,8 +38,8 @@ from astroviper.processing_functions.image_analysis.transform_polarization_basis
 from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
     aw_projection_bytes,
 )
-from astroviper.processing_functions.imaging.gridders.aw_projection.gridder_aw_projection import (
-    GridderAWProjection,
+from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+    degrid_measurement_sets,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
     MAX_TABLE_SIZE,
@@ -138,22 +138,29 @@ def make_degridder(
     if table_frequency is None and tolerance in plans and not is_required:
         return None
 
-    def degrid(ms_xdt, image, gcf_xds, planes):
-        """The visibilities, complex128, of the four correlation ``planes`` of an image."""
-        ms_xdt = ms_xdt.copy()
-        shape = [ms_xdt.sizes[dim] for dim in VISIBILITY_DIMS]
-        # What the degridder leaves out stays NaN.
-        ms_xdt["VISIBILITY_MODEL"] = xr.DataArray(
-            np.full(shape, np.nan, dtype=np.complex128), dims=VISIBILITY_DIMS
-        )
-        GridderAWProjection.degrid(
-            ms_xdt,
+    def degrid(parts, image, gcf_xds, planes):
+        """``{ms_name: visibilities}``, complex128, of the four correlation ``planes`` of an
+        image, for parts of the Measurement Sets."""
+        parts = {ms_name: part.copy() for ms_name, part in parts.items()}
+        time_map, frequency_map, polarization_map = {}, {}, {}
+        for ms_name, part in parts.items():
+            shape = [part.sizes[dim] for dim in VISIBILITY_DIMS]
+            # What the degridder leaves out stays NaN.
+            part["VISIBILITY_MODEL"] = xr.DataArray(
+                np.full(shape, np.nan, dtype=np.complex128), dims=VISIBILITY_DIMS
+            )
+            time_map[ms_name] = np.zeros(part.sizes["time"], dtype=np.int64)
+            frequency_map[ms_name] = np.zeros(part.sizes["frequency"], dtype=np.int64)
+            polarization_map[ms_name] = polarization_index(part.polarization.values)
+        degrid_measurement_sets(
+            "aw_projection",
+            parts,
             image,
             gcf_xds,
             planes,
-            np.zeros(ms_xdt.sizes["time"], dtype=np.int64),
-            np.zeros(ms_xdt.sizes["frequency"], dtype=np.int64),
-            polarization_index(ms_xdt.polarization.values),
+            time_map,
+            frequency_map,
+            polarization_map,
             ms_data_group_in_name,
             "model",
             {"correlated_data": "VISIBILITY_MODEL"},
@@ -165,7 +172,9 @@ def make_degridder(
             fft_backend=fft_backend,
             kernels=kernels,
         )
-        return ms_xdt.VISIBILITY_MODEL.values
+        return {
+            ms_name: part.VISIBILITY_MODEL.values for ms_name, part in parts.items()
+        }
 
     def direct_sum(visibility, data, sky_model):
         """Add the exact visibilities of all pixels of a sky model to ``visibility``."""
@@ -270,7 +279,7 @@ def degridder_bytes(
 class Degridder:
     """The data and the tables for the predictions of faint pixels. The parameters are those
     of :func:`make_degridder`, which also gives it ``table_frequency``, and its functions
-    ``degrid(ms_xdt, image, gcf_xds, planes)`` and
+    ``degrid(parts, image, gcf_xds, planes)`` and
     ``direct_sum(visibility, data, sky_model)``."""
 
     def __init__(
@@ -437,10 +446,9 @@ class Degridder:
         self.timing["T_degridder_table"] += time.time() - start
 
         start = time.time()
-        predicted = {}
-        for ms_name, part in parts.items():
-            predicted[ms_name] = self._degrid(part, image, gcf_xds, planes)
-            visibilities[ms_name][:, :, channels[ms_name]] += predicted[ms_name]
+        predicted = self._degrid(parts, image, gcf_xds, planes)
+        for ms_name, visibility in predicted.items():
+            visibilities[ms_name][:, :, channels[ms_name]] += visibility
         self.timing["T_degridder"] += time.time() - start
 
         start = time.time()
@@ -469,17 +477,15 @@ class Degridder:
             ms_name, i_time, i_channel, baselines, is_used = sample
             number = channels[ms_name][i_channel]
             exact = self._direct_sum(lattice, ms_name, i_time, number, baselines)
+            part = _part_of_ms(
+                parts[ms_name],
+                time=[i_time],
+                baseline_id=baselines,
+                frequency=[i_channel],
+            )
             found = self._degrid(
-                _part_of_ms(
-                    parts[ms_name],
-                    time=[i_time],
-                    baseline_id=baselines,
-                    frequency=[i_channel],
-                ),
-                _image(lattice),
-                gcf_xds,
-                planes_of_lattice,
-            )[0, :, 0]
+                {ms_name: part}, _image(lattice), gcf_xds, planes_of_lattice
+            )[ms_name][0, :, 0]
             is_known = is_used & np.isfinite(found)
             squares += [
                 np.sum(np.abs(values) ** 2, where=is_known, dtype=np.float64)

@@ -15,10 +15,11 @@ def make_visibility_model_single_field(
 ):
     """Degrid the model image into model visibilities for every measurement set.
 
-    Wraps
+    Does what
     :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`
-    over each measurement set in the processing set, writing the degridded model
-    visibilities (``VISIBILITY_MODEL``) into the ``model`` data group.
+    does for each measurement set in the processing set, writing the degridded model
+    visibilities (``VISIBILITY_MODEL``) into the ``model`` data group. A gridder with
+    ``w`` layers makes their FFTs once for all of them.
 
     Parameters
     ----------
@@ -68,33 +69,30 @@ def make_visibility_model_single_field(
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
-        get_visibility_grid_single_field,
+        degrid_single_field,
     )
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         get_frequency_map,
     )
 
-    if ms_data_group_out_modified is None:
-        ms_data_group_out_modified = {
-            "correlated_data": "VISIBILITY_MODEL",
-        }
-    for ms_xdt in ps_xdt.values():
-        get_visibility_grid_single_field(
-            ms_xdt,
-            gcf_xds,
-            img_xds,
-            ms_data_group_in_name=ms_data_group_in_name,
-            ms_data_group_out_name=ms_data_group_out_name,
-            ms_data_group_out_modified=ms_data_group_out_modified,
-            image_data_group_in_name=image_data_group_in_name,
-            overwrite=True,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            gridder=gridder,
-            frequency_map=get_frequency_map(img_xds, ms_xdt),
-            fft_backend=fft_backend,
-            kernels=kernels,
-        )
+    degrid_single_field(
+        ps_xdt,
+        gcf_xds,
+        img_xds,
+        ms_data_group_in_name=ms_data_group_in_name,
+        ms_data_group_out_name=ms_data_group_out_name,
+        ms_data_group_out_modified=ms_data_group_out_modified,
+        image_data_group_in_name=image_data_group_in_name,
+        overwrite=True,
+        fft_padding=fft_padding,
+        processing_function_threads=processing_function_threads,
+        gridder=gridder,
+        frequency_map={
+            name: get_frequency_map(img_xds, ms_xdt) for name, ms_xdt in ps_xdt.items()
+        },
+        fft_backend=fft_backend,
+        kernels=kernels,
+    )
 
 
 def predict_model_visibilities_single_field(
@@ -369,6 +367,9 @@ def make_visibility_model_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
+    from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+        degrid_measurement_sets,
+    )
     from astroviper.processing_functions.imaging.utils.plane_mapping import (
         get_polarization_map,
         get_time_map,
@@ -382,7 +383,6 @@ def make_visibility_model_continuum_single_field(
         ms_data_group_out_modified = {
             "correlated_data": "VISIBILITY_MODEL",
         }
-    output_visibility_name = ms_data_group_out_modified["correlated_data"]
 
     n_taylor_terms = int(n_taylor_terms)
     reference_frequency = float(reference_frequency)
@@ -412,44 +412,37 @@ def make_visibility_model_continuum_single_field(
         "time", "taylor_term", "polarization", *GRIDDERS[gridder].degrid_dims
     )
 
-    def predict(ms_xdt, taylor_term):
-        """Predict one Taylor term into the model visibilities of ``ms_xdt``."""
-        GRIDDERS[gridder].degrid(
-            ms_xdt,
-            model_xds,
-            gcf_xds,
-            model.isel(taylor_term=slice(taylor_term, taylor_term + 1)).values,
-            get_time_map(model_xds, ms_xdt),
-            # Every channel is predicted from the one plane of the term.
-            np.zeros(ms_xdt.sizes["frequency"], dtype=np.int64),
-            get_polarization_map(model_xds, ms_xdt),
-            ms_data_group_in_name=ms_data_group_in_name,
-            ms_data_group_out_name=ms_data_group_out_name,
-            ms_data_group_out_modified=ms_data_group_out_modified,
-            overwrite=True,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            description="Continuum Taylor model sampled with the standard degridder.",
-            fft_backend=fft_backend,
-            kernels=kernels,
-        )
-
-    for ms_xdt in ps_xdt.values():
+    taylor_factor, time_map, frequency_map, polarization_map = ({} for _ in range(4))
+    for name, ms_xdt in ps_xdt.items():
         frequency = np.asarray(ms_xdt["frequency"].values, dtype=np.float64)
         if frequency.ndim != 1 or not np.all(np.isfinite(frequency)):
             raise ValueError(
                 "The measurement-set frequency coordinate must be one-dimensional "
                 "and finite."
             )
-        predict(ms_xdt, 0)
-        if n_taylor_terms == 1:
-            continue
-        # The gridder writes each term into the same array.
-        visibility = ms_xdt[output_visibility_name].values
-        accumulated = visibility.copy()
         offset = (frequency - reference_frequency) / reference_frequency
-        for taylor_term in range(1, n_taylor_terms):
-            predict(ms_xdt, taylor_term)
-            visibility *= (offset**taylor_term)[:, None]
-            accumulated += visibility
-        visibility[...] = accumulated
+        taylor_factor[name] = np.stack([offset**t for t in range(n_taylor_terms)])
+        time_map[name] = get_time_map(model_xds, ms_xdt)
+        # The image has one frequency.
+        frequency_map[name] = np.zeros(frequency.size, dtype=np.int64)
+        polarization_map[name] = get_polarization_map(model_xds, ms_xdt)
+    degrid_measurement_sets(
+        gridder,
+        ps_xdt,
+        model_xds,
+        gcf_xds,
+        model.isel(taylor_term=slice(0, n_taylor_terms)).values,
+        time_map,
+        frequency_map,
+        polarization_map,
+        ms_data_group_in_name,
+        ms_data_group_out_name,
+        ms_data_group_out_modified,
+        True,
+        fft_padding,
+        processing_function_threads,
+        description="Continuum Taylor model sampled with the standard degridder.",
+        channel_factor=taylor_factor,
+        fft_backend=fft_backend,
+        kernels=kernels,
+    )

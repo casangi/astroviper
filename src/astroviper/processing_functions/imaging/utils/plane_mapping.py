@@ -198,7 +198,10 @@ def checked_measurement_set_maps(
             f"same order; received {labels}."
         )
     n_time, n_plane, n_polarization = n_planes
-    n_frequency = n_plane if channel_factor is None else img_xds.sizes["frequency"]
+    # A model of Taylor terms has no frequency axis.
+    n_frequency = (
+        n_plane if channel_factor is None else img_xds.sizes.get("frequency", 1)
+    )
     time_maps, frequency_maps, factors = {}, {}, {}
     for name, ms_xds in ps_xdt.items():
         time_maps[name], frequency_maps[name], polarization_map = checked_plane_maps(

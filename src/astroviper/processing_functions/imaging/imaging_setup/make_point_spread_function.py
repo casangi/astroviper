@@ -151,7 +151,7 @@ def add_uv_sampling_grid_single_field(
     )
 
     add_grid_single_field(
-        ms_xdt,
+        {"": ms_xdt},
         gcf_xds,
         img_xds,
         ms_data_group_in_name=ms_data_group_in_name,
@@ -159,14 +159,13 @@ def add_uv_sampling_grid_single_field(
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
-        frequency_map=frequency_map,
+        frequency_map={"": frequency_map},
         n_frequency_planes=n_frequency_planes,
         fft_padding=fft_padding,
         processing_function_threads=processing_function_threads,
         complex_dtype=complex_dtype,
         gridder=gridder,
         uv_sampling=True,
-        description="Added UV sampling grid to img_xds with add_uv_sampling_grid_single_field.",
         fft_backend=fft_backend,
         kernels=kernels,
     )
@@ -550,6 +549,8 @@ def grid_point_spread_function_single_field(
         GRIDDERS,
     )
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+        add_grid_single_field,
+        add_taylor_grid_single_field,
         delete_accumulated_grid,
         grid_processing_set,
     )
@@ -569,32 +570,38 @@ def grid_point_spread_function_single_field(
         "ms_data_group_in_name": ms_data_group_in_name,
         "image_data_group_in_name": image_data_group_in_name,
         "image_data_group_out_name": image_data_group_out_name,
+        "image_data_group_out_modified": None,
+        "overwrite": True,
         "fft_padding": fft_padding,
         "processing_function_threads": processing_function_threads,
         "fft_backend": fft_backend,
         "complex_dtype": complex_dtype,
         "gridder": gridder,
+        "uv_sampling": True,
     }
 
-    def add_grid(ms_xdt):
+    def add_grid(ps_xdt):
         if n_psf_taylor_terms is None:
-            add_uv_sampling_grid_single_field(
-                ms_xdt,
+            add_grid_single_field(
+                ps_xdt,
                 gcf_xds,
                 img_xds,
-                frequency_map=get_frequency_map(img_xds, ms_xdt),
+                frequency_map={
+                    name: get_frequency_map(img_xds, ms_xdt)
+                    for name, ms_xdt in ps_xdt.items()
+                },
                 n_frequency_planes=img_xds.sizes["frequency"],
                 kernels=kernels,
                 **settings,
             )
         else:
-            add_uv_sampling_grid_continuum_single_field(
-                ms_xdt,
+            add_taylor_grid_single_field(
+                ps_xdt,
                 gcf_xds,
                 img_xds,
-                n_psf_taylor_terms=n_psf_taylor_terms,
+                plane_dim="psf_taylor_order",
+                n_planes=n_psf_taylor_terms,
                 reference_frequency=reference_frequency,
-                input_checked=True,
                 kernels=kernels,
                 **settings,
             )
@@ -1080,7 +1087,7 @@ def add_uv_sampling_grid_continuum_single_field(
     )
 
     add_taylor_grid_single_field(
-        ms_xdt,
+        {"": ms_xdt},
         gcf_xds,
         img_xds,
         plane_dim="psf_taylor_order",
@@ -1096,10 +1103,6 @@ def add_uv_sampling_grid_continuum_single_field(
         complex_dtype=complex_dtype,
         gridder=gridder,
         uv_sampling=True,
-        description=(
-            "Added MT-MFS Taylor-weighted UV-sampling grids with "
-            "add_uv_sampling_grid_continuum_single_field."
-        ),
         fft_backend=fft_backend,
         kernels=kernels,
     )

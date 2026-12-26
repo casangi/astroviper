@@ -97,8 +97,7 @@ def test_channel_psf_grid_accepts_shifted_frequency():
     with (
         patch(module + "utils.drop_auto_correlations"),
         patch(
-            module
-            + "imaging_setup.make_point_spread_function.add_uv_sampling_grid_single_field"
+            module + "residual_update.make_visibility_grid.add_grid_single_field"
         ) as grid,
     ):
         grid_point_spread_function_single_field(
@@ -114,7 +113,8 @@ def test_channel_psf_grid_accepts_shifted_frequency():
             gridder="anti_alias",
         )
     grid.assert_called_once()
-    np.testing.assert_array_equal(grid.call_args.kwargs["frequency_map"], [2, 0])
+    frequency_map = grid.call_args.kwargs["frequency_map"]
+    np.testing.assert_array_equal(frequency_map["ms"], [2, 0])
     assert grid.call_args.kwargs["n_frequency_planes"] == 3
 
 

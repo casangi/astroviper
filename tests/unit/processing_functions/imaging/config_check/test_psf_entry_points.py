@@ -38,13 +38,15 @@ def test_mfs_dft_dispatch_preserves_configuration_and_skips_kernel(
     )
     transform = Mock()
     monkeypatch.setattr(
-        module, "add_uv_sampling_grid_continuum_single_field", transform
+        "astroviper.processing_functions.imaging.residual_update."
+        "make_visibility_grid.add_taylor_grid_single_field",
+        transform,
     )
-    ms_xdt = object()
+    ps_xdt = {"ms": object()}
     img_xds = xr.Dataset(attrs={"data_groups": {"residual": {}}})
     params = {"n_taylor_terms": 2, "reference_frequency": 1e9}
     module.make_point_spread_function_continuum_single_field(
-        {"ms": ms_xdt},
+        ps_xdt,
         img_xds,
         params,
         input_checked=checked,
@@ -52,8 +54,9 @@ def test_mfs_dft_dispatch_preserves_configuration_and_skips_kernel(
     )
     assert img_xds is img_xds
     assert check.call_count == (0 if checked else 1)
-    assert transform.call_args.args == (ms_xdt, None, img_xds)
-    assert transform.call_args.kwargs["n_psf_taylor_terms"] == 3
+    transform.assert_called_once()
+    assert transform.call_args.args == (ps_xdt, None, img_xds)
+    assert transform.call_args.kwargs["n_planes"] == 3
     assert transform.call_args.kwargs["reference_frequency"] == 1e9
     assert transform.call_args.kwargs["fft_padding"] is None
     assert transform.call_args.kwargs["gridder"] == "direct_fourier_transform"

@@ -143,7 +143,7 @@ def make_undeconvolved_image_single_field(
     import pandas as pd
 
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
-        add_visibility_grid_single_field,
+        add_grid_single_field,
         delete_accumulated_grid,
         grid_processing_set,
     )
@@ -157,21 +157,26 @@ def make_undeconvolved_image_single_field(
         img_xds, gridder, image_data_group_out_name, uv_sampling=False
     )
 
-    def add_grid(ms_xdt):
-        add_visibility_grid_single_field(
-            ms_xdt,
+    def add_grid(ps_xdt):
+        add_grid_single_field(
+            ps_xdt,
             gcf_xds,
             img_xds,
             ms_data_group_in_name=ms_data_group_in_name,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
+            image_data_group_out_modified=None,
             overwrite=True,
+            frequency_map={
+                name: get_frequency_map(img_xds, ms_xdt)
+                for name, ms_xdt in ps_xdt.items()
+            },
+            n_frequency_planes=img_xds.sizes["frequency"],
             fft_padding=image_params.get("fft_padding"),
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             gridder=gridder,
-            frequency_map=get_frequency_map(img_xds, ms_xdt),
-            n_frequency_planes=img_xds.sizes["frequency"],
+            uv_sampling=False,
             fft_backend=fft_backend,
             kernels=kernels,
         )
@@ -355,7 +360,7 @@ def make_undeconvolved_image_continuum_single_field(
     import pandas as pd
 
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
-        add_visibility_grid_continuum_single_field,
+        add_taylor_grid_single_field,
         delete_accumulated_grid,
         grid_processing_set,
     )
@@ -370,22 +375,24 @@ def make_undeconvolved_image_continuum_single_field(
         img_xds, gridder, image_data_group_out_name, uv_sampling=False
     )
 
-    def add_grid(ms_xdt):
-        add_visibility_grid_continuum_single_field(
-            ms_xdt,
+    def add_grid(ps_xdt):
+        add_taylor_grid_single_field(
+            ps_xdt,
             gcf_xds,
             img_xds,
-            n_taylor_terms=int(n_taylor_terms),
+            plane_dim="taylor_term",
+            n_planes=int(n_taylor_terms),
             reference_frequency=float(reference_frequency),
             ms_data_group_in_name=ms_data_group_in_name,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
+            image_data_group_out_modified=None,
             overwrite=True,
             fft_padding=image_params.get("fft_padding"),
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
-            input_checked=True,
             gridder=gridder,
+            uv_sampling=False,
             fft_backend=fft_backend,
             kernels=kernels,
         )

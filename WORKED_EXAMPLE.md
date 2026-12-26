@@ -326,11 +326,11 @@ The layers, the stages and the cycles are the same. What is different:
   - Weighting: `imaging_setup/imaging_weighting/calculate_imaging_weights.py`
     (`"natural"`, `"uniform"`, `"briggs"`, `"briggs_abs"`).
   - PSF / UV-sampling grid: `imaging_setup/make_point_spread_function.py`
-    (`make_point_spread_function_single_field`, plus the
-    `add_uv_sampling_grid_single_field` / `add_uv_sampling_grid_mosaic` gridders
-    that build the PSF numerator — gridding the imaging weights *is* the first
-    step of forming the PSF; `make_subtraction_point_spread_function_single_field`
-    for `exact_psf_subtraction`).
+    (`make_point_spread_function_single_field`, which grids the imaging weights
+    with `add_grid_single_field` of `residual_update/make_visibility_grid.py`: this
+    *is* the first step of forming the PSF;
+    `make_subtraction_point_spread_function_single_field` for
+    `exact_psf_subtraction`).
   - PSFs of the regions of a mosaic:
     `imaging_setup/make_region_point_spread_functions.py`.
   - Primary beam: `primary_beam/make_primary_beam.py`
@@ -342,14 +342,14 @@ The layers, the stages and the cycles are the same. What is different:
     (`predict_model_visibilities_single_field`).
   - Degridding (model uv grid → vis): `residual_update/make_visibility_model.py`
     (`make_visibility_model_single_field`) →
-    `residual_update/make_visibility_grid.py` (`get_visibility_grid_single_field`).
+    `residual_update/make_visibility_grid.py` (`degrid_single_field`).
   - Prediction with `beam_models`: `residual_update/predict_sky_model.py`
     (`predict_sky_model_visibilities`: the exact sum over the brightest pixels of the
     model) and `residual_update/degrid_sky_model.py` (`Degridder`: the others).
   - Residual visibilities: `residual_update/calculate_residual_visibilities.py`
     (`calculate_residual_visibilities`).
   - Gridding (vis → uv grid): `residual_update/make_visibility_grid.py`
-    (`add_visibility_grid_single_field`).
+    (`add_grid_single_field`).
   - Residual image (gridding, FFT, Stokes): `residual_update/make_residual_image.py`
     (`make_residual_image`).
   - Undeconvolved (dirty/residual) image gridding: `residual_update/make_undeconvolved_image.py`
@@ -363,7 +363,8 @@ The layers, the stages and the cycles are the same. What is different:
     `make_visibility_model_single_field` pass the image plane of each time,
     channel and correlation of a measurement set (`utils/plane_mapping.py`,
     `utils/frequency_mapping.py::get_frequency_map`) to the gridding and
-    degridding functions above.
+    degridding functions above. These call the gridder with all measurement sets of
+    the image (`gridders/measurement_sets.py`).
   - FFT + normalization: `normalization/fourier_transform.py` and
     `normalization/normalize_image.py` (`ifft_norm_img_xds`, `fft_norm_img_xds`:
     the anti-alias gridder's `uv_to_image` and `image_to_uv`).
@@ -436,11 +437,11 @@ Threading the precision: the distributed application sets
 `input_params["single_precision_image"]`. The setup (`imaging_setup_single_field`)
 derives `complex_dtype`/`float_dtype` from it and forwards `complex_dtype` to
 the PSF builder (`make_point_spread_function_single_field`:
-`add_uv_sampling_grid_single_field` and the gridder's `uv_to_image`) and
+`add_grid_single_field` and the gridder's `uv_to_image`) and
 `float_dtype` to the primary beam; every residual update
 (`ImagerCubeSingleField.residual_update`) derives `complex_dtype` and
 forwards it to the gridder's `image_to_uv` and to `make_residual_image`, for
-`make_undeconvolved_image_single_field` (`add_visibility_grid_single_field`) and the
+`make_undeconvolved_image_single_field` (`add_grid_single_field`) and the
 gridder's `uv_to_image`; for the anti-alias gridder the two transforms are
 `fft_norm_img_xds` and `ifft_norm_img_xds`. The cube imager's `imaging_setup`
 derives it for the PSF of twice the image size. On-disk Zarr

@@ -44,8 +44,9 @@ package too, so that you can test it alone.
   the constant `applies_beam`; the section on several pointings tells what it
   gets. One that makes its FFTs for layers in w derives from `LayeredGridder`:
   two more methods take several Measurement Sets, which then share the FFTs.
-  The imagers do not use these two yet and call `grid` and `degrid` for each
-  Measurement Set.
+  An imager calls `grid_measurement_sets` and `degrid_measurement_sets` of
+  `gridders/measurement_sets.py` with all Measurement Sets of its image, for any
+  gridder: only there is it known which of them take the sets together.
 - **Deconvolver:** see
   [`deconvolvers/AGENTS.md`](model_update/deconvolvers/AGENTS.md).
 
@@ -193,9 +194,10 @@ FFTs and the factor of the layer.
   caller, in a run of the application its node task, prepares the data in this order:
   `add_observation_geometry`, `find_times_that_reach_image`, `drop_times_outside_image`,
   `subtract_sky_components`, `join_measurement_sets`.
-- `join_measurement_sets` is there because the imagers call `grid` for each
-  Measurement Set, which makes its FFTs each time, and a mosaic often has one for each
-  field. The images are the same without it.
+- `join_measurement_sets` is there because a mosaic often has a Measurement Set for each
+  field, and each of them takes its own time in every stage: the small mosaic of the tests
+  needs four times as long with one for each of its 27 times. The images are the same
+  without it.
 - `config_check/mosaic.py::find_times_that_reach_image` decides, and nothing else, which
   integrations a channel uses: those whose beams reach the image at its frequency. In the
   setup of `ImagerCubeMosaic` the others lose their weight in this channel (NaN). So the
