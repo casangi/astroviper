@@ -1,6 +1,7 @@
 """Helpers of the tests of figures: what a figure says, and whether it can be read."""
 
 import itertools
+import re
 
 import numpy as np
 
@@ -9,6 +10,10 @@ import numpy as np
 TOLERANCE = 0.75
 # Points between two labels of the ticks of a horizontal axis: a space has 2.5.
 SPACE = 2.5
+# Smaller letters cannot be read. A figure that is wider than a page, in points, is made as
+# wide as the page, with its letters.
+SMALLEST_LETTERS = 6.5
+PAGE_WIDTH = 7.0 * 72.0
 
 
 def figure_texts(figure):
@@ -30,13 +35,14 @@ def drawn_texts(figure):
     -------
     texts : list of (matplotlib.text.Text, numpy.ndarray)
         Each text and the corners of its box in points, shape (4, 2), also if it is
-        rotated. A text that is clipped away completely is left out.
+        rotated. A transparent text and one that is clipped away completely are left out.
     size : numpy.ndarray, [2]
         Width and height of the canvas in points.
     """
     from unittest import mock
 
     from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.colors import to_rgba
     from matplotlib.text import Text
 
     canvas = FigureCanvasAgg(figure)
@@ -55,12 +61,16 @@ def drawn_texts(figure):
     texts = []
     for text, renderer in found.values():
         box = text.get_window_extent(renderer)
-        if text.get_clip_on() and text.get_clip_box() is not None:
-            clip = text.get_clip_box()
-            if not clip.overlaps(box):
-                continue
-        texts.append((text, _corners(text, box, renderer) * points))
+        clip = _clip_of(text)
+        is_seen = to_rgba(text.get_color(), text.get_alpha())[3] > 0
+        if is_seen and (clip is None or clip.overlaps(box)):
+            texts.append((text, _corners(text, box, renderer) * points))
     return texts, np.array(figure.get_size_inches()) * 72.0
+
+
+def _clip_of(text):
+    """The box in pixels outside of which a text is cut, None without one."""
+    return text.get_clip_box() if text.get_clip_on() else None
 
 
 def _box_corners(box):
@@ -104,26 +114,41 @@ def _depth(first, second):
     return depth
 
 
-_SUPERSCRIPTS = str.maketrans(
-    "\u2070\xb9\xb2\xb3\u2074\u2075\u2076\u2077\u2078\u2079\u207b", "0123456789-"
+_SUPERSCRIPTS = "\u2070\xb9\xb2\xb3\u2074\u2075\u2076\u2077\u2078\u2079\u207b"
+_DIGITS_OF = str.maketrans(_SUPERSCRIPTS, "0123456789-")
+# A number or a power of ten, and a unit.
+_NUMBER = re.compile(
+    r"(?:(?:(?P<factor>-?[\d.]+) ?\* ?|(?P<sign>-?))10\^(?P<power>-?\d+)"
+    r"|(?P<number>-?[\d.]+(?:e[-+]?\d+)?))(?: ?[^\d\s]+(?: per \w+)?)?"
 )
 
 
 def _number(text):
-    """The number that a label of a tick writes, None for another text."""
-    text = text.replace("\N{MINUS SIGN}", "-").replace(" \N{MULTIPLICATION SIGN} ", "*")
-    digits, power = text, ""
-    for index, letter in enumerate(text):
-        if letter.translate(_SUPERSCRIPTS) != letter:
-            digits, power = text[:index], text[index:].translate(_SUPERSCRIPTS)
-            break
-    try:
-        if power:
-            factor, _, _ = digits.rpartition("10")
-            return float(factor.rstrip("*") or 1) * 10.0 ** int(power)
-        return float(digits)
-    except ValueError:
+    """The number that a label of a tick writes, also in mathtext or with a unit behind it;
+    None for another text."""
+    text = re.sub(r"\$|\\mathdefault|[{}]", "", text).replace("\\times", "*")
+    text = text.replace("\N{MULTIPLICATION SIGN}", "*").replace("\N{MINUS SIGN}", "-")
+    text = re.sub(
+        f"[{_SUPERSCRIPTS}]+", lambda power: "^" + power[0].translate(_DIGITS_OF), text
+    )
+    found = _NUMBER.fullmatch(text)
+    if found is None:
         return None
+    if found["number"] is not None:
+        return float(found["number"])
+    return float(found["factor"] or f"{found['sign']}1") * 10.0 ** int(found["power"])
+
+
+def _labels(axis):
+    """The texts at the ticks of an axis that are in its range, and are shown."""
+    low, high = sorted(axis.get_view_interval())
+    texts = [
+        tick.label1.get_text() or tick.label2.get_text()
+        for tick in axis.get_major_ticks()
+        if low <= tick.get_loc() <= high
+        and (tick.label1.get_visible() or tick.label2.get_visible())
+    ]
+    return [text for text in texts if text]
 
 
 def _smallest_gap(axis):
@@ -147,8 +172,9 @@ def _smallest_gap(axis):
 
 def _axis_problems(figure):
     """The axes of a drawn figure that a reader cannot use: with a factor or an offset
-    beside them, with the same number twice, or with fewer than three numbers though there
-    is room for them."""
+    beside them, with the same number twice, with fewer than three numbers though there is
+    room for them, or with a label but no numbers, neither here nor at the panels that
+    share the axis."""
     problems = []
     for ax in figure.axes:
         if not ax.get_visible() or not ax.axison:
@@ -158,18 +184,15 @@ def _axis_problems(figure):
             (ax.xaxis, "x", box.width / figure.dpi - 0.9),
             (ax.yaxis, "y", box.height / figure.dpi - 0.55),
         ):
-            where = f"The {name} axis {axis.get_label().get_text()!r}"
+            label = " ".join(axis.get_label().get_text().split())
+            where = f"The {name} axis {label!r}"
             if axis.get_offset_text().get_text():
                 offset = axis.get_offset_text().get_text()
                 problems.append(f"{where} has {offset!r} beside it")
-            low, high = sorted(axis.get_view_interval())
-            texts = [
-                tick.label1.get_text() or tick.label2.get_text()
-                for tick in axis.get_major_ticks()
-                if low <= tick.get_loc() <= high
-                and (tick.label1.get_visible() or tick.label2.get_visible())
-            ]
-            texts = [text for text in texts if text]
+            texts = _labels(axis)
+            sharing = getattr(ax, f"get_shared_{name}_axes")().get_siblings(ax)
+            if label and not any(_labels(getattr(a, f"{name}axis")) for a in sharing):
+                problems.append(f"{where} has no numbers")
             numbers = [_number(text) for text in texts]
             if len(set(texts)) < len(texts) and None not in numbers:
                 problems.append(f"{where} repeats a number: {texts}")
@@ -177,10 +200,10 @@ def _axis_problems(figure):
                 problems.append(f"{where} has no space between its labels: {texts}")
             if room < 0 or not numbers or None in numbers or len(numbers) >= 3:
                 continue  # names, or no labels: those of another panel count
-            label = " ".join(axis.get_label().get_text().split())
             if len(numbers) == 1 and "one channel" in label:
                 continue
             # Counts and indices: all the whole numbers that the axis has.
+            low, high = sorted(axis.get_view_interval())
             whole = np.arange(np.ceil(low), np.floor(high) + 1)
             if np.array_equal(numbers, whole):
                 continue
@@ -189,13 +212,14 @@ def _axis_problems(figure):
 
 
 def text_problems(figure, tolerance=TOLERANCE):
-    """The texts of a figure that are cut or that overlap, and axes without numbers.
+    """The texts of a figure that are too small, that are cut or that overlap, and axes
+    without numbers.
 
     The figure is drawn, and the boxes of all visible texts are compared: titles, labels
     of axes and ticks, color bars, legends, annotations and texts of the figure. A text
     must also not run into another panel or color bar than its own, which would hide it.
     An axis needs three different numbers with a space between them, and without a factor
-    or an offset beside them.
+    or an offset beside them. The letters have at least :data:`SMALLEST_LETTERS` points.
 
     Parameters
     ----------
@@ -206,18 +230,27 @@ def text_problems(figure, tolerance=TOLERANCE):
     Returns
     -------
     list of str
-        One line for each text that leaves the canvas or runs into another panel, for
-        each pair of texts that overlap and for each axis whose numbers do not help; empty
-        for a figure without a problem.
+        One line for each text that is too small, is cut, leaves the canvas or runs into
+        another panel, for each pair of texts that overlap and for each axis whose numbers
+        do not help; empty for a figure without a problem.
     """
     texts, size = drawn_texts(figure)
+    points = 72.0 / figure.dpi
     panels = [
-        (ax, _box_corners(ax.get_window_extent()) * 72.0 / figure.dpi)
+        (ax, _box_corners(ax.get_window_extent()) * points)
         for ax in figure.axes
         if ax.get_visible()
     ]
     problems = []
     for text, corners in texts:
+        letters = text.get_fontsize() * min(1.0, PAGE_WIDTH / size[0])
+        if letters < SMALLEST_LETTERS:
+            problems.append(f"{text.get_text()!r} has letters of {letters:.1f} points")
+        clip = _clip_of(text)
+        if clip is not None:
+            low, high = np.reshape(clip.extents, (2, 2)) * points
+            if (corners < low - tolerance).any() or (corners > high + tolerance).any():
+                problems.append(f"{text.get_text()!r} is cut at the edge of its panel")
         if (corners < -tolerance).any() or (corners > size + tolerance).any():
             problems.append(
                 f"{text.get_text()!r} leaves the canvas: "

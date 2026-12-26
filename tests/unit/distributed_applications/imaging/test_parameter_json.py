@@ -107,19 +107,20 @@ def test_a_mosaic_has_the_parameters_of_one_field():
     "module_name", [name for name, keys in SCHEMAS.items() if "make_report" in keys]
 )
 @pytest.mark.parametrize(
-    "return_dict, report",
+    "return_dict, options",
     [
-        ({"deconvolution": {}}, "html"),
-        ({"report_arguments": {}}, "docx"),
-        ({"report_arguments": {}}, None),
+        ({"deconvolution": {}}, {}),
+        ({"report_arguments": {}}, {"report": "docx"}),
+        ({"report_arguments": {}}, {"report": None}),
+        ({"report_arguments": {}}, {"figure_formats": ["png", "svg"]}),
     ],
-    ids=["no report_arguments", "an unknown format", "no format"],
+    ids=["no report_arguments", "unknown format", "no format", "unknown figure format"],
 )
 def test_make_report_refuses_what_it_cannot_make(
-    module_name, return_dict, report, no_package_search
+    module_name, return_dict, options, no_package_search
 ):
     from toolviper.utils.parameter import ParameterError
 
     module = importlib.import_module(f"{imaging.__name__}.{module_name}")
     with pytest.raises(ParameterError):  # the "make_report" block of the schema
-        module.make_report(return_dict, report=report)
+        module.make_report(return_dict, **options)

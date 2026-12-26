@@ -46,6 +46,7 @@ from astroviper.processing_functions.simulation.sky_components import (
     polarization_basis_of,
     sky_components_from_arrays,
     sky_model_image,
+    stokes_of_correlations,
     stokes_sky_model_cube,
     stokes_sky_model_images,
 )
@@ -65,6 +66,7 @@ __all__ = [
     "component_uv_response",
     "component_image",
     "polarization_basis_of",
+    "stokes_of_correlations",
     "sky_model_image",
     "stokes_sky_model_images",
     "stokes_sky_model_cube",

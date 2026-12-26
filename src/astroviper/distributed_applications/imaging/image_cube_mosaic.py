@@ -888,8 +888,9 @@ def image_cube_mosaic(
     report : str, optional
         Make a report of the run: ``"html"`` (one self contained file) or
         ``"pdf"``, written next to the output store as
-        ``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``
-        gives ``cube_report.html``), or ``"notebook"``, displayed in the
+        ``<name>_report.html`` or ``<name>_report.pdf``, ``<name>`` being the
+        output store without ``.zarr`` (``cube.img.zarr`` gives
+        ``cube.img_report.html``), or ``"notebook"``, displayed in the
         calling Jupyter notebook. The report has a processing section common
         to all distributed applications (performance measures, timing, task
         stream, task times and, with ``monitor_resources_seconds``, the CPU,
@@ -897,10 +898,12 @@ def image_cube_mosaic(
         and a results section of the application's own; the products it
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. Each figure of an
-        ``html`` or ``pdf`` report is also a PNG and a PDF file in
+        ``html`` or ``pdf`` report is also a PNG file in
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. The reports of ``image_cube_single_field``,
+        the results intact. It takes from about ten seconds to a minute, the
+        longest for images of thousands of pixels and for hundreds of
+        channels. The reports of ``image_cube_single_field``,
         ``image_cube_mosaic``, ``image_continuum_single_field`` and
         ``simulate_processing_set`` tell the parameters of the call and the
         kernels that ran: for them a ``kernels`` selection without a
@@ -909,7 +912,9 @@ def image_cube_mosaic(
         The report of a finished run can also be made later, from the dict
         it returns, with
         :func:`~astroviper.distributed_applications.imaging.image_cube_mosaic.make_report`
-        (a run without ``report`` records less for it; see its Notes).
+        (a run without ``report`` records less for it; see its Notes). For
+        memos its ``figure_formats=("png", "pdf")`` also writes each figure as
+        a PDF file.
         ``None`` (default): no report.
     report_known_sky_image : str, optional
         For the report (made with ``report``, or later by :func:`make_report`, which
@@ -918,7 +923,8 @@ def image_cube_mosaic(
         takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
         then compares the restored image with this sky, convolved with the restoring
         beam. Its cells must have the size and the places of those of the image, their
-        number may differ. ``None`` (default): no comparison.
+        number may differ; a run checks this before the imaging. Each frequency of the
+        image takes the plane of the sky that is nearest to it. ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Must be ``False``: the first round is not implemented for a mosaic.
     parameters_file : str, optional
@@ -1336,6 +1342,7 @@ def make_report(
     report: str = "html",
     thread_info: dict | None = None,
     known_sky_image: str | None = None,
+    figure_formats: tuple[str, ...] = ("png",),
 ) -> str | None:
     """Make the report of an ``image_cube_mosaic`` run from its return dict.
 
@@ -1362,11 +1369,13 @@ def make_report(
         it. ``None`` (default): ``moments`` queries the cluster. The run
         passes its own ``thread_info``.
     known_sky_image : str, optional
-        An image of the known sky in Jy/pixel, as
-        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
-        takes it (``sky_model_image``) or writes it (``sky_image_params``), for a
-        comparison of the restored image with it. ``None`` (default): the
-        ``report_known_sky_image`` of the run.
+        An image of the known sky in Jy/pixel, as for ``report_known_sky_image`` of the
+        application. ``None`` (default): the ``report_known_sky_image`` of the run.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that the report writes of each figure into
+        ``<name>_report_files/figures``. Default ``("png",)``. For memos
+        ``("png", "pdf")``: the text and the lines of a PDF file are vectors.
+        With the PDF files the report takes up to one and a half times as long.
 
     Returns
     -------
@@ -1386,6 +1395,7 @@ def make_report(
         return_dict,
         report=report,
         thread_info=thread_info,
+        figure_formats=figure_formats,
         application_name="image_cube_mosaic",
         **arguments,
     )

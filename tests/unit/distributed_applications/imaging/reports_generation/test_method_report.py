@@ -1,0 +1,229 @@
+"""Unit tests for the method of a run in words
+(astroviper.distributed_applications.imaging.reports_generation.method_report)."""
+
+import types
+
+import numpy as np
+import pytest
+
+from astroviper.distributed_applications.imaging.reports_generation import method_report
+from tests.utils.imaging_runs import (
+    LIMIT,
+    images_of_a_run,
+    report_of,
+    table_with,
+)
+from tests.utils.reports import RecordedReport
+
+
+@pytest.mark.parametrize(
+    "parameters, expected",
+    [
+        (
+            {"gridder": "w_projection", "deconvolver": "asp"},
+            {
+                "Transform": "w projection",
+                "Weights": "natural",
+                "Deconvolver": "Asp (Coral)",
+                "Clean mask": "none: the whole image",
+            },
+        ),
+        (
+            {
+                "deconvolver": "asp",
+                "cycle_control_params": {"asp_residual_components": False},
+                "auto_mask_params": {"noise_threshold": 4.0},
+                "imaging_weights_params": {"weighting": "briggs", "robust": 0.5},
+            },
+            {
+                "Transform": "gridding with an anti-aliasing kernel",
+                "Weights": "Briggs, robust 0.5",
+                "Deconvolver": "Asp",
+                "Clean mask": "automatic: what is above 4 \N{MULTIPLICATION SIGN} the noise "
+                "and 3 \N{MULTIPLICATION SIGN} the largest sidelobe, grown down to 1.5 "
+                "\N{MULTIPLICATION SIGN} the noise",
+            },
+        ),
+        (
+            {"gridder": "direct_fourier_transform", "clean_mask": "box.npy"},
+            {
+                "Transform": "direct Fourier transform, without a grid",
+                "Weights": "natural",
+                "Deconvolver": "H\N{LATIN SMALL LETTER O WITH DIAERESIS}gbom CLEAN "
+                "(hogbom)",
+                "Clean mask": "given: box.npy",
+            },
+        ),
+    ],
+)
+def test_method_in_words(parameters, expected):
+    images = types.SimpleNamespace(primary_beam_limit=LIMIT, axis="frequency")
+    assert dict(method_report.method_rows(images, parameters)) == expected
+
+
+@pytest.mark.parametrize(
+    "parameters, area, limit",
+    [
+        ({}, "the whole image", 0.2),
+        ({"cycle_control_params": {"primary_beam_limit": 0.0}}, "the whole image", 0.2),
+        ({"beam_models": []}, "where the primary beam is at or above 0.05", 0.05),
+        (
+            {"beam_models": [], "cycle_control_params": {"primary_beam_limit": 0.01}},
+            "where the primary beam is at or above 0.01",
+            0.01,
+        ),
+        ({"primary_beam_limit": 0.3}, "where the primary beam is at or above 0.3", 0.3),
+    ],
+)
+def test_where_a_run_without_a_mask_seeks_emission(parameters, area, limit):
+    """A cube without beam models seeks it in the whole image, and corrects the image down
+    to 0.2 of the primary beam; a continuum run has one limit for both."""
+    assert method_report.searched_area(parameters) == area
+    assert method_report.primary_beam_limit(parameters) == limit
+
+
+EFFECTS = [
+    "w term",
+    "Primary beam",
+    "Squint",
+    "Off-axis leakage",
+    "Beam rotation",
+    "Pointing of the antennas",
+    "Direction of Q and U",
+]
+
+
+def _corrections(parameters, models=None, stokes="IQUV", corrected=True):
+    """The rows of the effects. ``models`` holds the name and the effects of each beam
+    model of a run."""
+    record = None
+    if models is not None:
+        names = ("name", "effects")
+        record = {"beam_models": [dict(zip(names, m, strict=False)) for m in models]}
+    rows = method_report.correction_rows(
+        types.SimpleNamespace(
+            corrected=corrected,
+            stokes=list(stokes),
+            axis="frequency",
+            phase_centers=None,
+        ),
+        parameters,
+        method_report.grid_of_run(parameters),
+        record,
+    )
+    assert [effect for effect, _ in rows] == EFFECTS
+    return dict(rows)
+
+
+def test_corrections_without_beam_models():
+    rows = _corrections({})
+    assert rows.pop("Primary beam") == (
+        "not corrected in the visibilities; the restored image is divided by one Airy "
+        "disk for all antennas"
+    )
+    assert set(rows.values()) == {"not corrected"}
+    assert _corrections({"gridder": "w_projection"})["w term"] == (
+        "corrected by the gridder, to the error of its kernel"
+    )
+    assert _corrections({"gridder": "direct_fourier_transform"})["w term"] == (
+        "corrected, exactly for each baseline and pixel"
+    )
+    polynomial = {"primary_beam_params": {"telescope": "vla"}}
+    assert _corrections(polynomial, corrected=False)["Primary beam"] == (
+        "not corrected: the images are the sky times one round beam for all antennas"
+    )
+    assert _corrections({}, stokes="IV")["Direction of Q and U"] == (
+        "no Q and U in the image"
+    )
+
+
+def test_corrections_with_beam_models():
+    vla = ("evla_s", ["squint", "leakage", "rotation"])
+    each = "for each antenna and integration"
+    projection = {"gridder": "w_projection"}
+    assert _corrections(projection, [vla]) == {
+        "w term": "corrected, exactly for each baseline and pixel in the prediction",
+        "Primary beam": "corrected at each frequency, with one beam model for all "
+        "antennas (evla_s); the restored image is divided by the primary beam",
+        "Squint": "corrected, with a beam for each receptor",
+        "Off-axis leakage": "corrected, with all 16 Mueller terms",
+        "Beam rotation": f"corrected, with the parallactic angle {each}",
+        "Pointing of the antennas": f"corrected, from the pointing table, {each}",
+        "Direction of Q and U": "corrected, to north at each pixel",
+    }
+    many = _corrections({}, [(name, []) for name in "aabcdef"])["Primary beam"]
+    assert "7 beam models for the antennas (a, b, c, d, 2 others);" in many
+    # The two parallel hands, a gridder without the w term and no pointing table.
+    rows = _corrections({"pointing": "phase_center"}, [vla], "IQ", corrected=False)
+    assert rows["w term"].endswith("in the prediction; the gridder leaves it out")
+    assert rows["Primary beam"].endswith(
+        "; the images are the sky times the primary beam"
+    )
+    assert rows["Off-axis leakage"] == (
+        "not corrected: that needs Stokes I, Q, U and V in the image"
+    )
+    assert rows["Pointing of the antennas"] == (
+        "not corrected: all antennas at the phase centre"
+    )
+    assert rows["Direction of Q and U"] == (
+        "corrected in part: the turn to north needs both Q and U"
+    )
+
+
+@pytest.mark.parametrize(
+    "models, squint, leakage",
+    [
+        ([("airy, 25 m", [])], "not in the beam model", "not in the beam model"),
+        (
+            [("ray traced", ["squint", "rotation"])],
+            "corrected, with a beam for each receptor",
+            "not in the beam model",
+        ),
+        (
+            [("a", []), ("b", ["leakage", "rotation"]), ("b", [])],
+            "not in the beam models",
+            "corrected, with all 16 Mueller terms",
+        ),
+        (
+            [("of an older run",)],
+            "corrected, with a beam for each receptor, as far as it is in the beam model",
+            "corrected, with all 16 Mueller terms, as far as it is in the beam model",
+        ),
+    ],
+)
+def test_effects_that_are_not_in_the_beam_models(models, squint, leakage):
+    rows = _corrections({}, models)
+    assert (rows["Squint"], rows["Off-axis leakage"]) == (squint, leakage)
+
+
+@pytest.mark.parametrize(
+    "terms, expected",
+    [
+        ([0, 5, 10, 15], "not corrected: only the Mueller terms without leakage"),
+        (range(0, 16, 5), "not corrected: only the Mueller terms without leakage"),
+        ([0, 1, 5, 10, 15], "corrected in part, with 5 of the 16 Mueller terms"),
+    ],
+)
+def test_selected_mueller_terms(terms, expected):
+    parameters = {"beam_params": {"mueller_selection": terms}}
+    rows = _corrections(parameters, [("evla_s", ["leakage", "rotation"])])
+    assert rows["Off-axis leakage"] == expected
+
+
+def test_the_summary_tells_what_is_corrected():
+    """The effects stand in one group of its table, and below it those that no run
+    corrects."""
+    for return_dict, first in (
+        ({}, "not corrected"),
+        ({"measurement_equation": {"beam_models": [{"name": "a"}]}}, "corrected"),
+    ):
+        document = RecordedReport()
+        run = report_of(images_of_a_run(), return_dict, {"gridder": "anti_alias"})
+        run.add_summary(document)
+        table = table_with(document, "quantity")
+        group = np.flatnonzero(table.index == "Corrections")[0]
+        rows = table.iloc[group : group + len(EFFECTS)]
+        assert rows["quantity"].tolist() == EFFECTS
+        assert all(value.startswith(first) for value in rows["value"])
+        *_, (sentence,) = document.arguments("text")
+        assert sentence == method_report.NOT_CORRECTED

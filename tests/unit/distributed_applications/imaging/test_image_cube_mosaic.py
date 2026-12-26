@@ -604,8 +604,8 @@ def test_the_samples_beyond_the_uv_grid_are_counted(
 
 def test_a_report_can_be_made_later(run):
     path = pathlib.Path(make_report(run[1]))
-    assert path.name == "mosaic_report.html"
-    assert "<title>image_cube_mosaic report" in path.read_text()
+    assert path.name == "mosaic.img_report.html"
+    assert "<title>Mosaic of" in path.read_text()
 
 
 FAR = {"phase_direction": np.array([4.9, 0.5])}

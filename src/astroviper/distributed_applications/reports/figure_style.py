@@ -5,6 +5,7 @@ understood without the report around it. Every figure function
 (:mod:`astroviper.distributed_applications.reports.report_plots`,
 :mod:`astroviper.distributed_applications.reports.resource_plots`) takes from here:
 
+- the settings of matplotlib, which are not those of the session (:func:`in_report_style`);
 - the size: :data:`FIGURE_WIDTH` inches wide, the width of the text of a page, with
   text of :data:`TEXT_SIZE` points (:func:`page_figure`);
 - the title above the panels, and below them the legend and the line that says what
@@ -28,6 +29,8 @@ process.
 
 from __future__ import annotations
 
+import functools
+import math
 import re
 from typing import NamedTuple
 
@@ -40,17 +43,21 @@ __all__ = [
     "FIGURE_WIDTH",
     "GRID",
     "INK",
+    "LOWEST_BAR",
     "MUTED",
     "SEQUENTIAL_MAP",
     "SIGNED_MAP",
     "STOKES_STYLES",
+    "SkyFrame",
     "TEXT_SIZE",
     "TITLE_SIZE",
     "add_color_bar",
     "angle_unit",
     "beam_text",
+    "brightness_text",
     "brightness_unit",
     "color_scale",
+    "columns_in_one_unit",
     "count_axis",
     "count_text",
     "dots_per_inch",
@@ -59,13 +66,19 @@ __all__ = [
     "draw_image",
     "finish_figure",
     "frequency_axis",
-    "image_aspect",
+    "has_bar_below",
     "image_layout",
+    "in_report_style",
+    "keep_on_page",
     "label_sky_axes",
+    "label_width",
+    "limit_text",
     "line_style",
     "linear_axis",
     "logarithmic_axis",
+    "longest_word_width",
     "number_text",
+    "offset_text",
     "page_figure",
     "panel_title",
     "part_text",
@@ -91,6 +104,7 @@ FIGURE_DPI = 200  # pixels per inch of the images and of the PNG files
 TEXT_SIZE = 8.0  # points
 TITLE_SIZE = 9.0  # points
 DISTANCE_OF_FIELD_LINES = 0.09  # inches between the lines of draw_electric_field
+LOWEST_BAR = 0.6  # inches: a color bar beside a lower image has no room for its numbers
 
 SEQUENTIAL_MAP = "inferno"
 SIGNED_MAP = "RdBu_r"
@@ -111,15 +125,33 @@ STOKES_STYLES = {
     )
 }
 
+# What the figures take from the settings of matplotlib besides its defaults: the sizes and
+# colors that it reads when it makes the axes and the texts.
+_SETTINGS = {
+    "font.size": TEXT_SIZE,
+    "axes.labelsize": TEXT_SIZE,
+    "axes.titlepad": 3.0,
+    "axes.labelpad": 2.0,
+    "axes.linewidth": 0.6,
+    "axes.edgecolor": INK,
+    "axes.labelcolor": INK,
+    "text.color": INK,
+}
+
+# An image that is more than _LONG times longer in one direction than in the other is
+# stretched in the shorter one, by at most _MOST_STRETCH.
+_LONG = 3.0
+_MOST_STRETCH = 2.0
 # Inches between the edge of the figure and its texts, and between its blocks of text.
-_FAINTEST_PART = (
-    1e-6  # of the end of an asinh scale: the least width of its linear part
-)
 _EDGE = 0.08
-# Inches of a beam that is still seen beside an image.
-_SMALLEST_BEAM = 0.025
 _GAP = 0.05
 _LINE_SPACING = 1.25
+# The spaces at which no line ends.
+_TOGETHER = re.compile(r"(?<=Stokes) (?=[IQUV]\b)|(?<=\d) (?=×)|(?<=×) (?=\S)")
+# Inches of a beam that is still seen beside an image.
+_SMALLEST_BEAM = 0.025
+# The least width of the linear part of an asinh scale, as a part of its end.
+_FAINTEST_PART = 1e-6
 
 RADIANS_TO_DEGREES = 180.0 / np.pi
 # Units of an angle: number in a radian, and the smallest number that a field and a beam
@@ -150,7 +182,12 @@ _PREFIXES = (
 
 
 def line_style(index):
-    """Color, marker and dash of the line number ``index`` of a figure."""
+    """Color, marker and dash of the line number ``index`` of a figure.
+
+    Parameters
+    ----------
+    index : int
+    """
     return {
         "color": COLORS[index % len(COLORS)],
         "marker": _MARKERS[index % len(_MARKERS)],
@@ -159,39 +196,78 @@ def line_style(index):
 
 
 def stokes_style(stokes, index=0):
-    """The style of a Stokes plane, or :func:`line_style` for another label."""
+    """The style of a Stokes plane, or :func:`line_style` for another label.
+
+    Parameters
+    ----------
+    stokes : str
+    index : int, optional
+    """
     return dict(STOKES_STYLES.get(str(stokes), line_style(index)))
 
 
 def number_text(value, digits=4):
-    """A number with ``digits`` digits and a minus sign; one below 0.0001 or from a million
-    on as ``2.5e-12``."""
+    """A number with ``digits`` digits and a minus sign, from 10,000 on with commas; one
+    below 0.0001 or from a million on as ``2.5e-12``.
+
+    Parameters
+    ----------
+    value : float
+    digits : int, optional
+    """
     text = f"{float(value):.{digits}g}"
-    if "e+0" in text and abs(float(text)) < 1e6:
+    if 1e4 <= abs(float(text)) < 1e6:
+        text = f"{float(text):,.0f}"
+    elif "e+0" in text and abs(float(text)) < 1e4:
         text = f"{float(text):.0f}"
     return text.replace("-", "\N{MINUS SIGN}")
 
 
+def limit_text(value, digits=4):
+    """A positive number that another one must not exceed, as :func:`number_text` but
+    rounded down.
+
+    Parameters
+    ----------
+    value : float
+    digits : int, optional
+    """
+    step = 10.0 ** (math.floor(math.log10(value)) - digits + 1)
+    return number_text(math.floor(value / step) * step, digits)
+
+
 def count_text(n, nouns):
     """``"1 channel"``, ``"20,480 pixels"``: a count with its noun, given as the
-    plural."""
+    plural.
+
+    Parameters
+    ----------
+    n : int or str
+    nouns : str
+    """
     number = f"{n:,}" if isinstance(n, (int, np.integer)) and n >= 10_000 else str(n)
     return f"{number} {nouns[:-1] if number == '1' else nouns}"
 
 
-def power_text(value, plain=(1e-3, 1e5)):
-    """A round number for an axis: as :func:`number_text`, but with a power of ten below
-    the first and from the second value of ``plain`` on."""
+def power_text(value, plain=(1e-3, 1e5), digits=3):
+    """A round number for an axis: as :func:`number_text`, but below the first and from the
+    second value of ``plain`` on ``digits`` digits and a power of ten.
+
+    Parameters
+    ----------
+    value : float
+    plain : tuple of float, optional
+    digits : int, optional
+    """
     value = float(value)
     if value == 0 or plain[0] <= abs(value) < plain[1]:
         return number_text(value)
-    digits, exponent = f"{value:.2e}".split("e")
-    exponent = int(exponent)
-    digits = number_text(digits, 3)
-    power = "10" + str(exponent).translate(_SUPERSCRIPTS)
-    if digits.lstrip("\N{MINUS SIGN}") == "1":
-        return digits.replace("1", power)
-    return f"{digits} \N{MULTIPLICATION SIGN} {power}"
+    number, exponent = f"{value:.{digits - 1}e}".split("e")
+    number = number_text(number, digits)
+    power = "10" + str(int(exponent)).translate(_SUPERSCRIPTS)
+    if number.lstrip("\N{MINUS SIGN}") == "1":
+        return number.replace("1", power)
+    return f"{number} \N{MULTIPLICATION SIGN} {power}"
 
 
 # --------------------------------------------------------------------------------------
@@ -199,8 +275,44 @@ def power_text(value, plain=(1e-3, 1e5)):
 # --------------------------------------------------------------------------------------
 
 
+def in_report_style(function):
+    """Let a function draw with the settings of matplotlib that the figures need.
+
+    A session may have others, such as a dark style or larger letters. They would show in
+    all that a function does not set itself; and matplotlib reads most of them when a line
+    or a text is made, not when the figure is.
+
+    Parameters
+    ----------
+    function : callable
+        A function that makes a figure, or a method.
+
+    Returns
+    -------
+    callable
+        The same function; the settings of the session are back when it returns.
+    """
+
+    @functools.wraps(function)
+    def with_settings(*args, **kwargs):
+        from matplotlib import style
+
+        with style.context(["default", _SETTINGS]):
+            return function(*args, **kwargs)
+
+    return with_settings
+
+
 def text_width(text, size=TEXT_SIZE, weight="normal"):
-    """The width of one line of text in inches."""
+    """The width of one line of text in inches.
+
+    Parameters
+    ----------
+    text : str
+    size : float, optional
+        In points.
+    weight : str, optional
+    """
     from matplotlib.font_manager import FontProperties
     from matplotlib.textpath import text_to_path
 
@@ -210,11 +322,34 @@ def text_width(text, size=TEXT_SIZE, weight="normal"):
     return width / 72.0
 
 
+def longest_word_width(text, size=TEXT_SIZE, weight="normal"):
+    """The width in inches of the longest part of ``text`` in which :func:`wrap_text` begins
+    a new line only if it must.
+
+    Parameters
+    ----------
+    text : str
+    size : float, optional
+        In points.
+    weight : str, optional
+    """
+    words = set(re.split("[ \n]", _TOGETHER.sub("\N{NO-BREAK SPACE}", str(text))))
+    return max(text_width(word, size, weight) for word in words)
+
+
 def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
     """``text`` with line breaks, so that each line fits into ``width`` inches.
 
-    A line is broken at a space, and inside of a word only if the word alone is too
-    long (the path of a file, for example).
+    A line is broken at a space, but not inside of "Stokes I" or "3 × 4", and inside of a
+    word only if the word alone is too long (the path of a file, for example).
+
+    Parameters
+    ----------
+    text : str
+    width : float
+    size : float, optional
+        In points.
+    weight : str, optional
     """
 
     def fits(line):
@@ -222,7 +357,7 @@ def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
         return 1.04 * text_width(line, size, weight) <= width
 
     lines = []
-    for paragraph in str(text).split("\n"):
+    for paragraph in _TOGETHER.sub("\N{NO-BREAK SPACE}", str(text)).split("\n"):
         line = ""
         for word in paragraph.split(" "):
             joined = f"{line} {word}" if line else word
@@ -239,11 +374,13 @@ def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
                 word = word[n:]
             line = word
         lines.append(line)
-    return "\n".join(lines)
+    return "\n".join(lines).replace("\N{NO-BREAK SPACE}", " ")
 
 
+@in_report_style
 def page_figure(height, n_rows=1, n_columns=1, mosaic=None, compress=False, **subplots):
-    """A figure of the width of a page with a grid of axes.
+    """A figure of the width of a page with a grid of axes, for a function that draws
+    :func:`in_report_style`.
 
     Parameters
     ----------
@@ -266,33 +403,20 @@ def page_figure(height, n_rows=1, n_columns=1, mosaic=None, compress=False, **su
     axes : numpy.ndarray of matplotlib.axes.Axes, [n_rows, n_columns], or dict
         The dict has the names of ``mosaic``.
     """
-    from matplotlib import rc_context
     from matplotlib.figure import Figure
 
-    # Sizes that matplotlib reads when it makes the axes.
-    sizes = {
-        "font.size": TEXT_SIZE,
-        "axes.labelsize": TEXT_SIZE,
-        "axes.titlepad": 3.0,
-        "axes.labelpad": 2.0,
-        "axes.linewidth": 0.6,
-        "axes.edgecolor": INK,
-        "axes.labelcolor": INK,
-        "text.color": INK,
-    }
-    with rc_context(sizes):
-        figure = Figure(
-            figsize=(FIGURE_WIDTH, height),
-            facecolor="white",
-            layout="compressed" if compress else "constrained",
-        )
-        figure.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.03, hspace=0.03)
-        if mosaic is None:
-            axes = figure.subplots(n_rows, n_columns, squeeze=False, **subplots)
-            drawn = axes.flat
-        else:
-            axes = figure.subplot_mosaic(mosaic, **subplots)
-            drawn = axes.values()
+    figure = Figure(
+        figsize=(FIGURE_WIDTH, height),
+        facecolor="white",
+        layout="compressed" if compress else "constrained",
+    )
+    figure.get_layout_engine().set(w_pad=0.03, h_pad=0.03, wspace=0.03, hspace=0.03)
+    if mosaic is None:
+        axes = figure.subplots(n_rows, n_columns, squeeze=False, **subplots)
+        drawn = axes.flat
+    else:
+        axes = figure.subplot_mosaic(mosaic, **subplots)
+        drawn = axes.values()
     for ax in drawn:
         style_axes(ax)
         linear_axis(ax, "x")
@@ -302,7 +426,13 @@ def page_figure(height, n_rows=1, n_columns=1, mosaic=None, compress=False, **su
 
 def style_axes(ax):
     """Give the ticks of ``ax`` the size of the texts. They are made when they are drawn,
-    so they do not see the sizes that :func:`page_figure` sets."""
+    so they do not see the sizes that :func:`page_figure` sets.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    """
     ax.tick_params(
         which="both",
         labelsize=TEXT_SIZE,
@@ -318,7 +448,16 @@ def style_axes(ax):
 
 
 def panel_title(ax, text, width=None, weight="normal"):
-    """Write the title of one panel; ``width`` inches wrap it."""
+    """Write the title of one panel; ``width`` inches wrap it.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    text : str
+    width : float, optional
+    weight : str, optional
+    """
     if width is not None:
         text = wrap_text(text, width, weight=weight)
     ax.set_title(text, fontsize=TEXT_SIZE, fontweight=weight)
@@ -417,7 +556,14 @@ def _break_labels_of_images(figure):
 
 
 def keep_on_page(figure, texts):
-    """Move annotations of a finished figure to the left that go over its right edge."""
+    """Move annotations of a finished figure to the left that go over its right edge.
+
+    Parameters
+    ----------
+    figure : matplotlib.figure.Figure
+    texts : list of matplotlib.text.Annotation
+        Changed in place.
+    """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
     renderer = FigureCanvasAgg(figure).get_renderer()
@@ -468,6 +614,15 @@ def plate(ax, text, x=0.03, y=0.97, ha="left", va="top"):
     """Write ``text`` over the image of ``ax``, on a plate that keeps it readable.
 
     ``x`` and ``y`` are in units of the axes.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    text : str
+    x, y : float, optional
+    ha, va : str, optional
+        What of the text is at this place, as in matplotlib.
     """
     return ax.text(
         x,
@@ -522,6 +677,76 @@ def brightness_unit(largest, unit="Jy/beam"):
     return factor, prefix + name
 
 
+def brightness_text(value, unit="Jy/beam", digits=3):
+    """A brightness, or a flux with ``"Jy"``, in words: ``"12.8 mJy per beam"``.
+
+    Parameters
+    ----------
+    value : float
+    unit : {"Jy/beam", "Jy"}, optional
+    digits : int, optional
+    """
+    factor, name = brightness_unit(abs(value), unit)
+    return f"{number_text(value * factor, digits)} {name}"
+
+
+def columns_in_one_unit(columns, unit="Jy/beam"):
+    """Columns of a table that hold the same quantity, in a unit in which their numbers can
+    be compared.
+
+    It is the unit of the largest value (:func:`brightness_unit`), or a smaller one in which
+    no value is below 0.1. If the largest value has more than five digits before the point
+    in it, it is the smallest one in which this value has four. The columns whose values are
+    all more than a thousand times smaller than the largest one get a unit of their own.
+
+    Parameters
+    ----------
+    columns : dict of str to array_like
+        The values of each column in ``unit``; NaN and infinite ones are left out of the
+        choice.
+    unit : str, optional
+        As for :func:`brightness_unit`.
+
+    Returns
+    -------
+    dict of str to numpy.ndarray
+        The columns with the unit in their names, as ``"rms (mJy per beam)"``.
+    """
+
+    def unit_of(sizes):
+        largest = sizes.max(initial=0.0)
+        factor, name = brightness_unit(largest, unit)
+        if not largest or sizes.min() * factor >= 0.1:
+            return factor, name
+        factors = [factor for _, factor in _PREFIXES]
+        factor = next(x for x in (*factors, np.inf) if sizes.min() * x >= 0.1)
+        if largest * factor >= 1e5:
+            factor = next((x for x in factors[::-1] if largest * x < 1e4), factors[0])
+        return brightness_unit(1.0 / factor, unit)  # that of a value which is 1 in it
+
+    columns = {
+        title: np.asarray(values, dtype=np.float64) for title, values in columns.items()
+    }
+    sizes = {
+        title: np.abs(values[np.isfinite(values) & (values != 0)])
+        for title, values in columns.items()
+    }
+    largest_of = {title: size.max(initial=0.0) for title, size in sizes.items()}
+    units, left = {}, list(columns)
+    while left:
+        # A column of zeros goes with any other.
+        limit = 1e-3 * max(largest_of[title] for title in left)
+        together = [x for x in left if largest_of[x] >= limit or not largest_of[x]]
+        found = unit_of(np.concatenate([sizes[title] for title in together]))
+        units |= dict.fromkeys(together, found)
+        left = [title for title in left if title not in units]
+    return {
+        f"{title} ({units[title][1]})" if units[title][1] else title: units[title][0]
+        * values
+        for title, values in columns.items()
+    }
+
+
 def part_unit(largest):
     """The unit in which a part of a whole has a short number.
 
@@ -546,7 +771,13 @@ def part_unit(largest):
 
 def part_text(part, digits=2):
     """A part of a whole in words, as ``"0.54 %"`` or ``"3.1 × 10⁻⁶"``. Its spaces keep it
-    on one line."""
+    on one line.
+
+    Parameters
+    ----------
+    part : float
+    digits : int, optional
+    """
     factor, name = part_unit(abs(part))
     words = [number_text(part * factor, digits), name]
     if name != "%":
@@ -643,7 +874,7 @@ def beam_text(beam):
     if not np.isfinite([major, minor, angle]).all():
         return "no beam was fitted"
     unit, factor = angle_unit(major, beam=True)
-    degrees = (angle * RADIANS_TO_DEGREES + 90.0) % 180.0 - 90.0
+    degrees = round((angle * RADIANS_TO_DEGREES + 90.0) % 180.0 - 90.0) + 0
     long, short = (number_text(axis * factor, 3) for axis in (major, minor))
     # A line is not broken between a number and its unit.
     if long == short:
@@ -651,7 +882,7 @@ def beam_text(beam):
     size = f"{long} \N{MULTIPLICATION SIGN} {short} {unit}".replace(
         " ", "\N{NO-BREAK SPACE}"
     )
-    turned = f"{degrees:.0f}\N{DEGREE SIGN}".replace("-", "\N{MINUS SIGN}")
+    turned = f"{degrees}\N{DEGREE SIGN}".replace("-", "\N{MINUS SIGN}")
     return f"{size}, position angle\N{NO-BREAK SPACE}{turned}"
 
 
@@ -667,29 +898,43 @@ def place_text(l, m, frame=None):  # noqa: E741
         Of the image whose unit the offsets get. ``None`` (default): the unit in which
         they are short numbers.
     """
+    text = offset_text(l, m, frame)
+    return f"{text} of the centre" if text else "at the centre"
+
+
+def offset_text(l, m, frame=None):  # noqa: E741
+    """An offset on the sky in words, as ``"4 arcsec east and 12 arcsec south"``, with the
+    arguments of :func:`place_text`; ``""`` for none.
+
+    Parameters
+    ----------
+    l, m : float
+    frame : SkyFrame, optional
+    """
     unit, factor = angle_unit(max(abs(l), abs(m)), beam=True)
     if frame is not None:
         unit, factor = frame.unit, frame.factor
-    parts = [
+    return " and ".join(
         f"{number_text(abs(offset) * factor, 3)} {unit} {below if offset < 0 else above}"
         for offset, above, below in ((l, "east", "west"), (m, "north", "south"))
         if offset != 0
-    ]
-    return f"{' and '.join(parts)} of the centre" if parts else "at the centre"
+    )
 
 
-def stretch_text(frame, aspect):
-    """The sentence on an image that is stretched along its shorter side.
+def stretch_text(frame):
+    """The sentence for the subtitle on an image that is stretched along its shorter side
+    (:func:`_image_aspect`), ``""`` for one that is not.
 
     Parameters
     ----------
     frame : SkyFrame
-    aspect : float
-        From :func:`image_aspect`.
     """
+    aspect = _image_aspect(frame)
+    if aspect == 1.0:
+        return ""
     longer, shorter = ("east", "north") if aspect < 1 else ("north", "east")
     return (
-        f"One {frame.unit} to the {longer} is drawn "
+        f"Stretched: one {frame.unit} to the {longer} is drawn "
         f"{number_text(max(aspect, 1.0 / aspect), 2)} times as long as one to the "
         f"{shorter}."
     )
@@ -762,7 +1007,7 @@ def count_axis(ax, *counts, name="y", most=5):
     most : int, optional
         At most about this many numbers.
     """
-    from matplotlib.ticker import MaxNLocator
+    from matplotlib.ticker import MaxNLocator, MultipleLocator
 
     counts = np.concatenate([np.ravel(np.asarray(c, dtype=np.float64)) for c in counts])
     counts = counts[np.isfinite(counts)]
@@ -783,14 +1028,25 @@ def count_axis(ax, *counts, name="y", most=5):
     limits(0, 1.12 * max(largest, 2.0))
     axis = getattr(ax, f"{name}axis")
     axis.set_major_locator(
-        MaxNLocator(nbins=most, integer=True, min_n_ticks=3, steps=[1, 2, 5, 10])
+        MultipleLocator(1)
+        if largest <= most
+        else MaxNLocator(nbins=most, integer=True, min_n_ticks=3, steps=[1, 2, 5, 10])
     )
     axis.set_major_formatter(lambda value, _: number_text(value, 6))
 
 
 def linear_axis(ax, name="y", most=5):
     """Write 3 or more round numbers at a linear axis of a plot, without a factor or an
-    offset beside it."""
+    offset beside it.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    name : {"x", "y"}, optional
+    most : int, optional
+        Of the intervals between the numbers.
+    """
     from matplotlib.ticker import MaxNLocator, ScalarFormatter
 
     axis = getattr(ax, f"{name}axis")
@@ -907,7 +1163,7 @@ def sky_frame(l, m):  # noqa: E741
     return SkyFrame(extent, unit, factor, origin)
 
 
-def image_layout(n_panels, frame, max_columns=3, room=0.75):
+def image_layout(n_panels, frame, max_columns=3, room=0.75, tallest=4.2):
     """How images of the same region share a figure.
 
     Parameters
@@ -918,54 +1174,62 @@ def image_layout(n_panels, frame, max_columns=3, room=0.75):
         At most this many images in a row. Images that are much wider than high get fewer.
     room : float, optional
         Inches in each column beside the image, for tick labels and color bar.
+    tallest : float, optional
+        Inches: an image is not higher, so that one image does not fill the page. Beside
+        others it is not higher than 3.4.
 
     Returns
     -------
     n_rows, n_columns : int
-    width, height : float
-        Of one image in inches.
-    aspect : float
-        From :func:`image_aspect`: 1, but for an image that is more than six times longer in one
-        direction than in the other. Its shorter direction is stretched.
+    width, height, aspect : float
+        Of one image, from :func:`size_in_box`.
     """
-    first_l, last_l, first_m, last_m = frame.extent
-    ratio = abs(last_m - first_m) / abs(last_l - first_l)
-    is_stretched = not 1 / 6 <= ratio <= 6
-    drawn = min(max(ratio, 1 / 6), 6.0)
-    if ratio < 0.45:
+    wide, high, _ = size_in_box(frame, 1.0, 1.0)
+    if high < 0.45 * wide:
         max_columns = 1
-    elif ratio < 0.7:
+    elif high < 0.7 * wide:
         max_columns = min(max_columns, 2)
     n_columns = min(max_columns, n_panels)
     if n_panels == 4 and n_columns == 3:
         n_columns = 2
     n_rows = int(np.ceil(n_panels / n_columns))
     width = (FIGURE_WIDTH - 0.3) / n_columns - room
-    # One image does not fill the page, and all rows fit on it.
-    tallest = min(4.2 if n_columns == 1 else 3.4, 7.2 / n_rows - 0.35)
-    height = width * drawn
-    if height > tallest:
-        # A stretched image is as wide as its column.
-        width = width if is_stretched else width * tallest / height
-        height = tallest
-    aspect = image_aspect(frame, width, height) if is_stretched else 1.0
-    return n_rows, n_columns, width, height, aspect
+    tallest = min(tallest, 4.2 if n_columns == 1 else 3.4)
+    # All rows fit on the page.
+    return (
+        n_rows,
+        n_columns,
+        *size_in_box(frame, width, min(tallest, 7.2 / n_rows - 0.35)),
+    )
 
 
-def image_aspect(frame, width, height):
-    """How much longer an angle along m is drawn than the same angle along l, in an image
-    of ``width`` by ``height`` inches."""
+def _image_aspect(frame):
+    """How much longer an angle along m is drawn than the same angle along l: 1, but for an
+    image that is more than :data:`_LONG` times longer in one direction than in the other.
+    Its shorter direction is stretched, by at most :data:`_MOST_STRETCH`, in all figures by
+    the same factor."""
     first_l, last_l, first_m, last_m = frame.extent
-    return abs(last_l - first_l) / abs(last_m - first_m) * height / width
+    ratio = abs(last_l - first_l) / abs(last_m - first_m)
+    stretch = min(max(ratio, 1.0 / ratio) / _LONG, _MOST_STRETCH)
+    if stretch <= 1.0:
+        return 1.0
+    return stretch if ratio > 1.0 else 1.0 / stretch
 
 
 def size_in_box(frame, width, height):
-    """Width and height in inches of an image with square pixels that is as large as a box
-    of ``width`` by ``height`` inches lets it be."""
+    """Width and height in inches of an image that is as large as a box of ``width`` by
+    ``height`` inches lets it be, and its :func:`_image_aspect`.
+
+    Parameters
+    ----------
+    frame : SkyFrame
+    width, height : float
+    """
     first_l, last_l, first_m, last_m = frame.extent
-    wide, high = abs(last_l - first_l), abs(last_m - first_m)
+    aspect = _image_aspect(frame)
+    wide, high = abs(last_l - first_l), aspect * abs(last_m - first_m)
     scale = min(width / wide, height / high)
-    return wide * scale, high * scale
+    return wide * scale, high * scale, aspect
 
 
 def dots_per_inch(beam, frame, width):
@@ -1097,7 +1361,7 @@ def draw_image(ax, plane, frame, scale, size, aspect=1.0):
     size : tuple of float
         Width and height of the drawn image in inches, for the number of the ticks.
     aspect : float, optional
-        From :func:`image_aspect`.
+        From :func:`_image_aspect`.
 
     Returns
     -------
@@ -1155,7 +1419,7 @@ def _offset_ticks(low, high, length, is_horizontal):
     power = 10.0 ** np.floor(np.log10(high - low))
     usual = (10, 5, 2, 1, 0.5, 0.2, 0.1)
     others = (8, 6, 4, 3, 2.5, 1.5, 0.8, 0.6, 0.4, 0.3, 0.25, 0.15)
-    wide, narrow = (0.07, 0.045) if is_horizontal else (0.33, 0.2)
+    wide, narrow, least = (0.07, 0.045, 0.045) if is_horizontal else (0.33, 0.2, 0.15)
     chosen = np.array([])
     for most, multiples, space in (
         (5, usual, wide),
@@ -1164,6 +1428,8 @@ def _offset_ticks(low, high, length, is_horizontal):
         (6, usual, wide),
         (5, usual, narrow),
         (5, others, narrow),
+        (5, usual, least),
+        (5, others, least),
     ):
         if len(chosen) >= 3:
             break
@@ -1216,7 +1482,12 @@ def label_sky_axes(axes, frame, size):
 def label_width(length):
     """Inches that the label of an axis of ``length`` inches may take: a little more than
     the axis (images beside each other are 0.1 inch apart), and never less than its longest
-    word needs."""
+    word needs.
+
+    Parameters
+    ----------
+    length : float
+    """
     return max(length + 0.08, 0.9)
 
 
@@ -1364,8 +1635,10 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, size):
     return len(kept)
 
 
-def add_color_bar(figure, image, axes, label, height):
-    """A color bar with round numbers beside one image or a row of images.
+def add_color_bar(figure, image, axes, label, height, width=None, row_height=None):
+    """A color bar with round numbers beside one image or a row of images, or below images
+    that are too low for its numbers. It has an arrow at an end that some values lie
+    beyond.
 
     Parameters
     ----------
@@ -1377,6 +1650,11 @@ def add_color_bar(figure, image, axes, label, height):
         The quantity and its unit. ``" per "`` is written as ``"/"`` beside a small image.
     height : float
         Of the images in inches, for the number of the ticks.
+    width : float, optional
+        Of the images in inches, with their distances: without it the bar is beside them.
+    row_height : float, optional
+        Of the row of the figure in inches, if it is higher than the images: the bar is as
+        long as the images.
 
     Returns
     -------
@@ -1386,34 +1664,46 @@ def add_color_bar(figure, image, axes, label, height):
 
     norm = image.norm
     values = image.get_array()
-    span = norm.vmax - norm.vmin
-    below = values.size > 0 and np.ma.min(values) < norm.vmin - 1e-6 * span
-    bar = figure.colorbar(
-        image, ax=axes, pad=0.02, aspect=22, extend="min" if below else "neither"
-    )
+    margin = 1e-6 * (norm.vmax - norm.vmin)
+    has_values = np.ma.count(values) > 0
+    below = has_values and np.ma.min(values) < norm.vmin - margin
+    above = has_values and np.ma.max(values) > norm.vmax + margin
+    ends = ("neither", "min", "max", "both")[below + 2 * above]
+    is_flat = width is not None and has_bar_below(width, height)
+    length = width if is_flat else height
+    part = 1.0 if row_height is None else min(height / row_height, 1.0)
+    # Matplotlib gives a bar 0.15 of the width of the images: beside narrow ones it must
+    # be thinner to be as long as they are.
+    thin = height / (0.14 * (width or height))
+    look = {"shrink": part, "aspect": max(22.0 * part, thin)}
+    if is_flat:
+        # As long as the images, and a fifth as high.
+        look = {"location": "bottom", "aspect": 5.0 * width / height, "fraction": 0.2}
+    bar = figure.colorbar(image, ax=axes, pad=0.02, extend=ends, **look)
     # The longest name of the unit decides, for the same form in all rows of a figure.
-    if text_width(re.sub(r"\([a-z\N{MICRO SIGN}]?Jy", "(mJy", label)) > height:
+    if text_width(re.sub(r"\([a-z\N{MICRO SIGN}]?Jy", "(mJy", label)) > length:
         label = label.replace(" per ", "/")
-    bar.set_label(wrap_text(label, max(1.05 * height, 0.8)), size=TEXT_SIZE, color=INK)
+    bar.set_label(wrap_text(label, max(1.05 * length, 0.8)), size=TEXT_SIZE, color=INK)
     bar.outline.set_linewidth(0.6)
     style_axes(bar.ax)
     if isinstance(norm, AsinhNorm):
-        ticks = _asinh_ticks(norm, 0.2 / height)
+        ticks = _asinh_ticks(norm, (0.4 if is_flat else 0.2) / length)
     else:
         from matplotlib.ticker import MaxNLocator
 
-        n_ticks = min(max(int(height / 0.3), 1), 5)
-        least = 3 if height >= 0.5 else 1
-        locator = MaxNLocator(
-            nbins=n_ticks, steps=[1, 2, 2.5, 5, 10], min_n_ticks=least
-        )
+        n_ticks = min(max(int(length / (0.5 if is_flat else 0.3)), 1), 5)
+        locator = MaxNLocator(nbins=n_ticks, steps=[1, 2, 2.5, 5, 10], min_n_ticks=3)
         ticks = [
             tick
             for tick in locator.tick_values(norm.vmin, norm.vmax)
             if norm.vmin <= tick <= norm.vmax
         ]
+    # A number at the end that is not round needs three digits.
+    ends = (norm.vmin, norm.vmax)
     labels = [
-        power_text(tick) if 0 < abs(tick) < 0.99e-4 else number_text(tick, 6)
+        power_text(tick)
+        if 0 < abs(tick) < 0.99e-4
+        else number_text(tick, 3 if tick in ends else 6)
         for tick in ticks
     ]
     bar.set_ticks(ticks, labels=labels)
@@ -1421,10 +1711,21 @@ def add_color_bar(figure, image, axes, label, height):
     return bar
 
 
+def has_bar_below(width, height):
+    """Whether the color bar of an image of ``width`` by ``height`` inches stands below it
+    (:func:`add_color_bar`).
+
+    Parameters
+    ----------
+    width, height : float
+    """
+    return height < LOWEST_BAR and width > height
+
+
 def _asinh_ticks(norm, distance):
     """0 and the round numbers 1, 3, 10, 30, ... of both signs, at least ``distance`` apart
     as a part of the color bar; powers of ten alone where the scale has little room or
-    more than four decades."""
+    more than four decades. The end of the scale follows if it has room."""
     limit = max(abs(norm.vmin), abs(norm.vmax))
     decade = float(norm(limit) - norm(0.1 * limit))
     is_long = limit > 1e4 * norm.linear_width
@@ -1441,6 +1742,8 @@ def _asinh_ticks(norm, distance):
         if value <= norm.vmax * (1 + 1e-9) and float(norm(value)) - last >= distance:
             ticks.append(value)
             last = float(norm(value))
+    if 1.0 - last >= distance:
+        ticks.append(norm.vmax)
     if norm.vmin < 0:
         ticks += [-tick for tick in ticks if 0 < tick <= -norm.vmin * (1 + 1e-9)]
     return sorted(ticks)

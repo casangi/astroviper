@@ -18,8 +18,6 @@ import pytest
 from astroviper.distributed_applications.reports.figure_style import page_figure
 from astroviper.distributed_applications.reports.report import (
     Report,
-    _table_columns,
-    _text_table,
     add_processing_section,
     captured,
     make_report,
@@ -81,14 +79,16 @@ def _return_dict(**kwargs):
 @pytest.mark.parametrize(
     "store, name",
     [
-        ("cube.img.zarr", "cube"),
-        ("data/sim.ps.zarr/", "data/sim"),
+        ("cube.img.zarr", "cube.img"),
+        ("data/sim.ps.zarr/", "data/sim.ps"),
         ("cube.zarr", "cube"),
-        ("cube.img.fits", "cube"),
+        ("cube.img.fits", "cube.img.fits"),
         ("cube", "cube"),
     ],
 )
 def test_report_path_and_files_directory(store, name):
+    """Stores of one run (the simulated data, the image, its FITS file) have reports of
+    their own."""
     assert report_path(store, "html") == f"{name}_report.html"
     assert report_path(store, "pdf") == f"{name}_report.pdf"
     assert report_path(store, "notebook") is None
@@ -102,23 +102,102 @@ def test_unknown_report_format_is_refused(tmp_path):
         Report("title", "docx", str(tmp_path / "x"))
     with pytest.raises(ValueError, match="needs a path"):
         Report("title", "html")
+    for formats in (("png", "svg"), "png"):
+        with pytest.raises(ValueError, match="figure_formats must hold some of"):
+            Report("title", "html", str(tmp_path / "x"), figure_formats=formats)
 
 
-@pytest.mark.parametrize("report_format", ["html", "pdf"])
-def test_table_in_a_fold(tmp_path, report_format):
-    """In the HTML the table and its caption open by a click on the title."""
-    path = str(tmp_path / "x_report")
-    frame = pd.DataFrame({"value": [1.5]}, index=["first"])
-    with Report("title", report_format, path) as document:
-        document.table(frame, caption="Seldom read.", fold="More numbers")
-        document.text("After the table.")
-    if report_format == "html":
-        with open(path, encoding="utf-8") as file:
-            text = file.read()
-        fold = text[text.index("<details>") : text.index("</details>")]
-        assert fold.startswith("<details><summary>More numbers</summary>\n<table>")
-        assert "1.5" in fold and "Seldom read." in fold
-        assert "After the table." not in fold
+def test_folds_of_an_html_report(tmp_path):
+    """What is in a fold opens by a click on its title; a fold can hold others."""
+    path = tmp_path / "x_report.html"
+    with Report("title", "html", str(path)) as document:
+        with document.fold("More numbers"):
+            document.table(pd.DataFrame({"value": [1.5]}), caption="Seldom read.")
+            with document.fold("Raw <record>", in_pdf=True):
+                document.preformatted("1 < 2")
+        document.text("After the fold.")
+    text = path.read_text()
+    outer, rest = text[text.index("<details>") :].rsplit("</details>", 1)
+    assert outer.startswith("<details><summary>More numbers</summary>")
+    assert "1.5" in outer and "Seldom read." in outer
+    inner = outer[outer.rindex("<details>") :]
+    assert inner.startswith("<details><summary>Raw &lt;record&gt;</summary>")
+    assert "1 &lt; 2" in inner and "1.5" not in inner
+    assert "After the fold." in rest
+
+
+def test_a_pdf_leaves_the_folds_out_and_names_them(tmp_path, pdf_pages):
+    """Raw records do not fill the pages of a PDF: a line tells what only the HTML has, but
+    for the folds that a reader of the PDF needs."""
+    with Report("title", "pdf", str(tmp_path / "x_report.pdf")) as document:
+        document.section("First")
+        with document.fold("All numbers"):
+            document.text("secret one")
+            document.figure(_figure(), "a_figure")
+            with document.fold("Inner", in_pdf=True):
+                document.text("secret two")
+        with document.fold("The record"):
+            document.preformatted("secret three")
+        with document.fold("Parameters", in_pdf=True):
+            document.text("shown")
+        document.section("Second")
+        document.text("the end")
+    words = [text.get_text() for page in pdf_pages for text in page.texts]
+    assert not any("secret" in text for text in words)
+    start = words.index("Parameters")
+    assert words[start + 1] == "shown"
+    (named,) = (text for text in words if text.startswith("Only in the report as html"))
+    assert named == "Only in the report as html: All numbers; The record."
+    assert words.index("First") < words.index(named) < words.index("Second")
+    # A figure in a fold is a file in both reports.
+    assert "01_a_figure.png" in os.listdir(document.figures_directory)
+
+
+def test_html_page_has_links_to_its_sections(tmp_path):
+    """A line under the title leads to each section, and not to the subsections."""
+    path = tmp_path / "x_report.html"
+    with Report("title", "html", str(path)) as document:
+        document.section("One & two")
+        document.subsection("Within")
+        document.section("Three")
+    text = path.read_text()
+    (links,) = re.findall(r"<nav>(.*?)</nav>", text, flags=re.DOTALL)
+    found = re.findall(r'<a href="#([^"]+)">([^<]+)</a>', links)
+    assert [name for _, name in found] == ["One &amp; two", "Three"]
+    for place, name in found:
+        assert text.count(f'id="{place}"') == 1
+        assert re.search(rf'<h2 id="{place}">{name}</h2>', text)
+    assert text.index("<h1>") < text.index("<nav>") < text.index("<h2")
+    with Report("title", "html", str(path)) as document:
+        document.section("The only one")
+    assert "<nav>" not in path.read_text()
+
+
+def test_numbers_of_a_table(tmp_path):
+    """Numbers have four digits and a real minus sign, large and small ones a power of ten;
+    the numbers of a column stand below each other at its right side."""
+    frame = pd.DataFrame(
+        {
+            "number": [1.23456, -0.5, 1234567.0, 2.5e-7, 12345.6, np.nan],
+            "count": [1, 20, 300, 4000, 50000, 6],
+            "text": list("abcdef"),
+        }
+    )
+    path = tmp_path / "x_report.html"
+    with Report("title", "html", str(path)) as document:
+        document.table(frame)
+    text = path.read_text()
+    numbers = re.findall(r'<td class="number">([^<]*)</td>', text)
+    power = " \N{MULTIPLICATION SIGN} 10"
+    assert numbers[::2] == [
+        "1.235",
+        "\N{MINUS SIGN}0.5",
+        f"1.235{power}\N{SUPERSCRIPT SIX}",
+        f"2.5{power}\N{SUPERSCRIPT MINUS}\N{SUPERSCRIPT SEVEN}",
+        "12,350",
+        "",
+    ]
+    assert numbers[1::2] == ["1", "20", "300", "4000", "50,000", "6"]
 
 
 def test_html_report_is_one_self_contained_file(tmp_path):
@@ -128,35 +207,43 @@ def test_html_report_is_one_self_contained_file(tmp_path):
         document.subsection("Subsection")
         document.text("x < y & z")
         document.note("not recorded")
+        document.problem("flux is missing")
         document.preformatted("a  b\nc  d")
         document.table(pd.DataFrame({"mean": [1.234567]}, index=["T_x"]), "caption")
         document.figure(_figure(), "a_figure", caption="a figure")
-        document.details("All numbers", "1 < 2\n3")
     text = (tmp_path / "sub" / "run_report.html").read_text()
     assert text.startswith("<!doctype html>")
     assert "<title>A &lt;title&gt;</title>" in text
     assert "<h1>A &lt;title&gt;</h1>" in text
-    assert "<h2>Section</h2>" in text and "<h3>Subsection</h3>" in text
+    assert re.search(r"<h2[^>]*>Section</h2>", text)
+    assert re.search(r"<h3[^>]*>Subsection</h3>", text)
     assert "x &lt; y &amp; z" in text
     assert '<p class="note">not recorded</p>' in text
+    assert '<p class="problem">flux is missing</p>' in text
     assert "<pre>a  b\nc  d</pre>" in text
     assert '<th>T_x</th><td class="number">1.235</td>' in text
     assert text.count("data:image/png;base64,") == 1
     assert "<figcaption>a figure</figcaption>" in text
-    details = "<details><summary>All numbers</summary><pre>1 &lt; 2\n3</pre></details>"
-    assert details in text
+    # The page loads nothing from another place.
+    links = re.findall(r'(?:src|href)="([^"]*)"', text)
+    assert [link for link in links if not link.startswith("data:")] == [
+        "run_report_files/figures/01_a_figure.png"
+    ]
 
 
-@pytest.mark.parametrize("report", ["html", "pdf"])
-def test_the_figures_of_a_report_are_files(tmp_path, report):
-    """Each figure is a PNG file, which is the picture that the HTML shows, and a PDF file.
+@pytest.mark.parametrize(
+    "report, formats", [("html", ("png",)), ("pdf", ("pdf", "png")), ("html", ("pdf",))]
+)
+def test_the_figures_of_a_report_are_files(tmp_path, report, formats):
+    """Each figure is a PNG file, which is the picture that the HTML shows, or a PDF file.
     A report that is made again replaces the figures of the earlier one, and nothing else;
-    a report that failed replaces nothing."""
+    a report that failed replaces nothing, and the next one does not take its figures."""
+    options = {} if formats == ("png",) else {"figure_formats": formats}
     path = tmp_path / f"run_report.{report}"
     figures = tmp_path / "run_report_files" / "figures"
 
     def make(names):
-        with Report("t", report, str(path)) as document:
+        with Report("t", report, str(path), **options) as document:
             for name in names:
                 document.figure(_figure(), name)
         return document
@@ -164,28 +251,55 @@ def test_the_figures_of_a_report_are_files(tmp_path, report):
     document = make(["first", "second", "second"])
     assert document.figures_directory == str(figures)
     stems = ["01_first", "02_second", "03_second"]
-    files = sorted(f"{stem}.{kind}" for stem in stems for kind in ("pdf", "png"))
+    files = sorted(f"{stem}.{kind}" for stem in stems for kind in formats)
     assert sorted(file.name for file in figures.iterdir()) == files
-    assert (figures / "01_first.pdf").read_bytes().startswith(b"%PDF")
+    if "pdf" in formats:
+        assert (figures / "01_first.pdf").read_bytes().startswith(b"%PDF")
     if report == "html":
         text = path.read_text()
+        assert re.findall(r'<a href="run_report_files/figures/([^"]*)"', text) == files
+        assert ("as PNG (200 dots per inch)" in text) == ("png" in formats)
+        assert ("as PDF (text and lines as vectors)" in text) == ("pdf" in formats)
+    if report == "html" and "png" in formats:
         shown = re.findall(r'src="data:image/png;base64,([^"]*)"', text)
         assert [base64.b64decode(data) for data in shown] == [
             (figures / f"{stem}.png").read_bytes() for stem in stems
         ]
-        assert "run_report_files/figures" in text
     (figures / "notes.txt").write_text("kept")
+    earlier = path.read_bytes()
     with (
         pytest.raises(RuntimeError),
-        Report("t", report, str(path)) as document,
+        Report("t", report, str(path), **options) as document,
     ):
         document.figure(_figure(), "unfinished")
         raise RuntimeError("failed")
     assert sorted(file.name for file in figures.iterdir()) == [*files, "notes.txt"]
+    assert path.read_bytes() == earlier
+    assert sorted(os.listdir(tmp_path)) == [path.name, "run_report_files"]
+    # A report whose process was stopped.
+    left = tmp_path / "run_report_files" / "figures.new"
+    left.mkdir()
+    (left / "07_left.png").write_bytes(b"")
     make(["other"])
-    names = ["01_other.pdf", "01_other.png", "notes.txt"]
+    names = [*(f"01_other.{kind}" for kind in formats), "notes.txt"]
     assert sorted(file.name for file in figures.iterdir()) == names
     assert os.listdir(tmp_path / "run_report_files") == ["figures"]
+
+
+def test_a_figure_that_cannot_be_drawn_is_not_counted(tmp_path):
+    """The report is written without it, and the next figure takes its number."""
+    path = tmp_path / "run_report.html"
+    for figures in ([], [_figure()]):
+        broken = _figure()
+        broken.suptitle(r"$\frac{$")  # no formula that can be drawn
+        with Report("t", "html", str(path)) as document:
+            with pytest.raises(ValueError, match="frac"):
+                document.figure(broken, "broken")
+            for figure in figures:
+                document.figure(figure, "drawn")
+        assert path.read_text().count("<figure>") == len(figures)
+    names = sorted(os.listdir(document.figures_directory))
+    assert names == ["01_drawn.png"]
 
 
 def test_the_name_of_a_figure_is_the_name_of_a_file(tmp_path):
@@ -217,57 +331,12 @@ def test_pdf_report_flows_over_pages(tmp_path):
     assert content.count(b"/Type /Page\n") + content.count(b"/Type /Page ") > 2
 
 
-def test_wide_tables_of_a_pdf_keep_all_their_cells():
-    """The lines of a table in a PDF are as short as the page: a long text goes over several
-    lines, and columns without room follow in another block, with the index again."""
-    text = "one two three four five six seven eight nine ten eleven twelve thirteen"
-    frame = pd.DataFrame(
-        {"why": [text, "short"], **{f"column {i}": [1.5 * i, 2.0] for i in range(9)}},
-        index=pd.Index(["first", "second"], name="row"),
-    )
-    lines = _text_table(_table_columns(frame, "{:.4g}".format), 60).split("\n")
-    assert max(len(line) for line in lines) <= 60
-    blocks = "\n".join(lines).split("\n\n")
-    assert len(blocks) > 1
-    assert all(block.startswith("row") for block in blocks)
-    words = " ".join(lines).split()
-    assert set(text.split()) <= set(words)
-    assert {f"{1.5 * i:.4g}" for i in range(9)} <= set(words)
-
-
-def test_long_lines_of_a_pdf_stay_on_the_page(tmp_path, monkeypatch):
-    """The letters get smaller, but never too small to read: then a line is broken."""
-    from matplotlib.backends.backend_pdf import PdfPages
-    from matplotlib.textpath import text_to_path
-
-    pages = []
-    monkeypatch.setattr(
-        PdfPages, "savefig", lambda _, page, **options: pages.append(page)
-    )
-    lines = ["short  line", "a line of 140 letters ".ljust(140, "x"), "words " * 60]
-    with Report("PDF", "pdf", str(tmp_path / "run_report.pdf")) as document:
-        for line in lines:
-            document.preformatted(line)
-    (page,) = pages
-    _, *texts = page.texts  # without the title
-    for text in texts:
-        width, _, _ = text_to_path.get_text_width_height_descent(
-            text.get_text(), text.get_fontproperties(), ismath=False
-        )
-        left = text.get_position()[0] * page.get_figwidth()
-        assert left + width / 72 < page.get_figwidth() - 0.5
-    assert [text.get_text() for text in texts[:2]] == lines[:2]
-    assert " ".join(text.get_text() for text in texts[2:]).split() == ["words"] * 60
-    sizes = [text.get_fontsize() for text in texts]
-    assert sizes[0] == 7 > sizes[1] > sizes[2] >= 5.5
-
-
 def test_unfinished_pdf_is_removed(tmp_path):
     path = tmp_path / "run_report.pdf"
     with pytest.raises(RuntimeError), Report("PDF", "pdf", str(path)) as document:
         document.text("text")
         raise RuntimeError("failed")
-    assert not path.exists()
+    assert os.listdir(tmp_path) == []
 
 
 def test_notebook_report_is_displayed(monkeypatch):
@@ -322,22 +391,32 @@ def test_captured_returns_the_logged_note():
 def test_processing_section_of_a_monitored_run(tmp_path):
     """Without I/O counters (macOS): the task stream, the two task-time figures
     and the CPU and memory figures of the cluster, the worker slots and the
-    tasks."""
+    tasks. The tables are in folds."""
     path = str(tmp_path / "r.html")
     with Report("t", "html", path) as document:
-        add_processing_section(document, _return_dict(), PHASES, task_name="chunk")
+        add_processing_section(
+            document, _return_dict(n_tasks=12), PHASES, task_name="chunk"
+        )
     text = (tmp_path / "r.html").read_text()
     names = [file.stem for file in (tmp_path / "r_files/figures").glob("*.png")]
-    assert "<h2>Processing</h2>" in text
-    for heading in ("Performance", "Timing", "Task stream", "Task times", "Resources"):
-        assert f"<h3>{heading}</h3>" in text, heading
-    assert "parallelism p" in text and "efficiency E_mr" in text
-    assert "The run recorded no compute resources" in text
-    assert "Distributed application steps (seconds)" in text
-    assert "over the 3 tasks, one per chunk" in text
-    assert '<th class="number">median</th>' in text
+    assert re.search(r"<h2[^>]*>Processing</h2>", text)
+    for heading in ("Task stream", "Task times", "Resources", "The numbers"):
+        assert re.search(rf"<h3[^>]*>{heading}</h3>", text), heading
+    # 12 tasks of 2 s, each 0.1 s after the last one.
+    assert "The run took 4 s; it recorded no compute resources." in text
+    assert "Its 12 node tasks, one per chunk, worked 24 s in all, the median" in text
+    folds = dict(
+        re.findall(r"<summary>(.*?)</summary>(.*?)</details>", text, flags=re.DOTALL)
+    )
+    assert "parallelism p" in folds["The numbers of the task stream"]
+    assert "efficiency E_mr" in folds["Performance measures"]
+    of_steps = folds["The times of the steps of the application"]
+    assert "Distributed application steps (seconds)" in of_steps
+    of_tasks = folds["The times of the steps of the node tasks"]
+    assert "over the 12 tasks, one per chunk" in of_tasks
+    assert '<th class="number">median</th>' in of_tasks
+    assert "The times of every task, and the name of its machine" in folds
     assert "I/O was not recorded" in text
-    assert "The numbers of the task stream</summary><pre>parallelism p" in text
     assert text.count("data:image/png;base64,") == 9
     assert sorted(names) == [
         "01_task_stream",
@@ -361,10 +440,12 @@ def test_processing_section_without_monitoring_or_anchor(tmp_path):
     with Report("t", "html", path) as document:
         add_processing_section(document, return_dict, PHASES)
     text = (tmp_path / "r.html").read_text()
-    assert "Performance measures: the node tasks have no start_unixtime" in text
+    assert "did not record when its node tasks started" in text
     assert "Task stream: plot_task_stream: no start_unixtime column" in text
     assert "CPU, memory and I/O were not recorded" in text
-    assert text.count("data:image/png;base64,") == 2  # the task-time figures
+    # The times of the phases: three tasks have no distribution.
+    names = sorted(os.listdir(tmp_path / "r_files" / "figures"))
+    assert names == ["01_task_steps.png"]
 
 
 def test_processing_section_of_a_monitored_run_without_anchor(tmp_path):
@@ -379,17 +460,17 @@ def test_processing_section_of_a_monitored_run_without_anchor(tmp_path):
         add_processing_section(document, return_dict, PHASES)
     text = (tmp_path / "r.html").read_text()
     names = sorted(os.listdir(tmp_path / "r_files" / "figures"))
-    assert "03_single_tasks_cpu.png" in names and "04_single_tasks_memory.png" in names
+    assert "02_single_tasks_cpu.png" in names and "03_single_tasks_memory.png" in names
     assert "Cluster CPU, memory and I/O: plot_cluster_resource_usage: no " in text
     assert "CPU, memory and I/O per worker slot: plot_core_resource_usage: no " in (
         text
     )
     assert "CPU, memory and I/O were not recorded" not in text
-    assert text.count("data:image/png;base64,") == 2 + 2
+    assert text.count("data:image/png;base64,") == 1 + 2
 
 
 def test_processing_section_with_other_task_columns(tmp_path):
-    return_dict = _return_dict(task_column="T_simulate_task")
+    return_dict = _return_dict(n_tasks=10, task_column="T_simulate_task")
     path = str(tmp_path / "r.html")
     with Report("t", "html", path) as document:
         add_processing_section(
@@ -429,7 +510,7 @@ def test_processing_section_groups_the_node_task_table(tmp_path):
         PHASES,
         node_task_timing_phases=node_task_timing_phases,
     )
-    phase_times, name, _ = document.arguments("figure")[2]
+    phase_times, name, _ = document.arguments("figure")[1]
     assert name == "task_steps"
     (ax,) = phase_times.axes
     assert [label.get_text() for label in ax.get_yticklabels()] == ["Node I/O"]
@@ -490,9 +571,11 @@ def test_processing_section_shows_the_compute_resources(tmp_path):
     assert resources.loc["memory_total_bytes", "value"] == 16 * 2**30
     measures = next(t for t in tables if t.index.name == "performance measure")
     assert measures.loc["parallelism p", "value"] == 3
-    assert not any(
-        "no compute resources" in args[0] for args in document.arguments("note")
-    )
+    (sentences,) = document.arguments("text")
+    assert "The run took 4 s on 1 host with 3 worker slots." in sentences[0]
+    # Three tasks of 2 s for three worker slots; the last one ends 3 s after the start of
+    # the first one.
+    assert "they filled 67 % of the time of the worker slots" in sentences[0]
     plt.close("all")
 
 
@@ -524,7 +607,8 @@ def test_performance_measures_table_keeps_the_finite_rows():
 def test_parameters_section_parts_the_call_from_the_defaults():
     """The parameters the call set, the derived values and those at their defaults, each
     value a short text (arrays and data sets summarised). A dict has a row for each key,
-    one with many keys and few values a row for each value."""
+    one with many keys and few values a row for each value. Only a fold tells the
+    directories of the files."""
     import astropy.units as u
     import xarray as xr
 
@@ -542,12 +626,25 @@ def test_parameters_section_parts_the_call_from_the_defaults():
             "c": {"threshold": [1e-3, 1.0], "gain": 0.1},
             "d": "x",
             "models": {f"ea{number:02d}": number % 2 for number in range(1, 17)},
+            "images": ["/data/run/a.zarr", "/data/run/b.zarr/", "relative/c.zarr"],
+            "groups": {"base": "/data/run/a.zarr"},
         },
         defaults={"b": 2, "c": None, "d": "x", "kernels": None},
         derived={"cell (arcsec)": 0.25},
     )
     tables = [args[0] for args in document.arguments("table")]
-    given, derived, at_default = tables
+    given, derived, at_default, paths = tables
+    folds = [
+        (args[0], options["in_pdf"])
+        for name, args, options in document.calls
+        if name == "fold"
+    ]
+    assert folds == [
+        ("The parameters that the call set", True),
+        ("Values that follow from the parameters", True),
+        ("The parameters left at their defaults", False),
+        ("The full paths of the files", False),
+    ]
     even = ", ".join(f"ea{number:02d}" for number in range(2, 17, 2))
     odd = ", ".join(f"ea{number:02d}" for number in range(1, 17, 2))
     assert list(given.index.names) == ["parameter", "key"]
@@ -557,8 +654,13 @@ def test_parameters_section_parts_the_call_from_the_defaults():
         ["", "gain", "0.1"],
         ["models", "0", even],
         ["", "1", odd],
+        ["images", "", "['a.zarr', 'b.zarr', 'relative/c.zarr']"],
+        ["groups", "base", "'a.zarr'"],
     ]
-    assert derived.index.name == "derived from the parameters"
+    assert paths["path"].to_dict() == {
+        "a.zarr": "/data/run/a.zarr",
+        "b.zarr": "/data/run/b.zarr/",
+    }
     assert derived.loc["cell (arcsec)", "value"] == "0.25"
     assert at_default.index.name == "parameter (default)"
     assert at_default["value"].to_dict() == {"b": "2", "d": "'x'"}
@@ -579,7 +681,7 @@ def test_report_kernels_traces_a_selection_into_the_report_files(tmp_path):
     from astroviper.distributed_applications.reports.report import report_kernels
 
     store = str(tmp_path / "cube.img.zarr")
-    trace = str(tmp_path / "cube_report_files" / "kernels_trace")
+    trace = str(tmp_path / "cube.img_report_files" / "kernels_trace")
     assert report_kernels(None, store) is None
     assert report_kernels("fast", store) == {"selection": "fast", "trace": trace}
     given = {"selection": "fast", "gpu_memory_limit": "50%"}
@@ -637,6 +739,11 @@ def test_kernels_section_counts_the_paths_of_the_run(tmp_path):
         return_dict,
         {"hogbom": "fast", "fft": "ref", "dft_image": "gpu"},
     )
+    ((sentence,),) = document.arguments("text")
+    assert sentence == (
+        "The implementations that the run selected for its kernels: fast for 1, ref for 1, "
+        "gpu for 1."
+    )
     selection, calls = (args[0] for args in document.arguments("table"))
     assert selection.loc["dft_image", "selected"] == "gpu"
     assert selection.loc["hogbom", "selected"] == "fast"
@@ -652,7 +759,9 @@ def test_kernels_section_counts_the_paths_of_the_run(tmp_path):
     assert "the kernel trace was not set" in note[0]
     document = RecordedReport()
     add_kernels_section(document, None, return_dict)
-    assert "every kernel call ran the reference" in document.arguments("text")[0][0]
+    assert document.arguments("text") == [
+        ("The reference implementation of every kernel ran.",)
+    ]
 
 
 def test_processing_section_of_a_run_of_several_graphs():
@@ -686,11 +795,11 @@ def test_processing_section_of_a_run_of_several_graphs():
     )
     document = RecordedReport()
     add_processing_section(document, return_dict, PHASES)
-    ((table, caption),) = [
+    ((table, caption),) = (
         (args[0], options["caption"])
         for name, args, options in document.calls
         if name == "table" and options.get("caption", "").startswith("The graphs")
-    ]
+    )
     assert "the first and last 10 of 24" in caption
     assert list(table.index) == [
         *(f"graph {number}" for number in (*range(10), *range(14, 23))),
@@ -702,11 +811,11 @@ def test_processing_section_of_a_run_of_several_graphs():
     np.testing.assert_allclose(table["median task"].iloc[[0, -1]], [2.0, 0.5])
     np.testing.assert_allclose(table["longest task"].iloc[[0, 1, -1]], [6.0, 7.0, 0.5])
     np.testing.assert_allclose(table["model update"].iloc[[0, -1]], [0.25, np.nan])
-    (figure,) = [
+    (figure,) = (
         figure
         for figure, name, _ in document.arguments("figure")
         if name == "task_stream"
-    ]
+    )
     assert any("model updates (5.75 s)" in text for text in figure_texts(figure))
     plt.close("all")
 
@@ -724,8 +833,8 @@ def test_report_time_is_added_after_the_run():
 
 
 def test_processing_section_of_one_task(tmp_path):
-    """One task has no time distribution, and a phase no task spent time in is
-    named instead of drawn."""
+    """Few tasks have no time distribution that is drawn, and a phase in which no task
+    spent time is named below the figure of the others."""
     return_dict = _return_dict(n_tasks=1, monitored=False)
     return_dict["timing_node_tasks"]["T_auto_mask"] = 0.0
     document = RecordedReport()
@@ -738,9 +847,13 @@ def test_processing_section_of_one_task(tmp_path):
             ("AUTO MASK", "T_auto_mask", []),
         ],
     )
-    notes = [args[0] for args in document.arguments("note")]
-    assert "Task time distribution: one task, of 2 s." in notes
-    assert "Task phase times: no task spent time in AUTO MASK." in notes
+    captions = {name: caption for _, name, caption in document.arguments("figure")}
+    assert captions == {
+        "task_stream": None,
+        "task_steps": "Steps in which no task spent time: Auto mask.",
+    }
+    ((sentences,),) = document.arguments("text")
+    assert sentences.endswith("Its node task worked 2 s.")
     plt.close("all")
 
 
@@ -756,7 +869,7 @@ def test_processing_section_without_messages():
     finally:
         logging.disable(logging.NOTSET)
     assert "task_stream" in [name for _, name, _ in document.arguments("figure")]
-    assert document.arguments("details") == []
+    assert ("The numbers of the task stream",) not in document.arguments("fold")
     plt.close("all")
 
 
@@ -773,7 +886,7 @@ def test_processing_section_of_tasks_shorter_than_two_samples(tmp_path):
     text = (tmp_path / "r.html").read_text()
     assert "Cluster CPU, memory and I/O: plot_cluster_resource_usage: the tasks" in text
     assert "less than two sample intervals of the resource monitor (2 s)" in text
-    assert (tmp_path / "r_files" / "figures" / "04_single_tasks_cpu.png").exists()
+    assert (tmp_path / "r_files" / "figures" / "03_single_tasks_cpu.png").exists()
 
 
 def test_captured_takes_the_notes_of_a_quieter_logger():

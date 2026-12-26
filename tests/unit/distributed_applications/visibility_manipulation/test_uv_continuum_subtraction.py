@@ -242,7 +242,7 @@ def test_report_and_resource_monitor(store):
         monitor_resources_seconds=0.01,
         report="html",
     )
-    assert result["report"].endswith("simulated_spw_1_report.html")
+    assert result["report"].endswith("simulated.ps_spw_1_report.html")
     assert os.path.isfile(result["report"])
     assert "memory_rss_bytes" in result["timing_node_tasks"]
     ms_xdt = open_processing_set(store)["ALMA_spw_1"]

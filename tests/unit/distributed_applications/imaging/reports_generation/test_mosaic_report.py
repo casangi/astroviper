@@ -211,9 +211,9 @@ def _sections(run, channel=0):
     )
 
 
-def _marks(figure):
-    """The places (arcmin) of the phase centres that a figure shows, for each mark."""
-    ax = [ax for ax in figure.axes if ax.get_title().startswith("Primary beam")][0]
+def _marks(figure, title="Primary beam"):
+    """The places (arcmin) of the phase centres that an image shows, for each mark."""
+    ax = [ax for ax in figure.axes if ax.get_title().startswith(title)][0]
     lines = [line for line in ax.lines if line.get_linestyle() == "None"]
     return {
         line.get_marker(): np.stack([line.get_xdata(), line.get_ydata()], axis=-1)
@@ -235,8 +235,9 @@ def test_places_epochs_and_integrations():
     assert centers.epoch_gap == pytest.approx(0.1 * 100.06 * DAY)
     np.testing.assert_allclose(entries["distance"], 5.0 * ARCSEC, rtol=1e-3)
     assert centers.used(0).tolist() == [4] * 6 + [2] * 3 + [0]
-    assert centers.epochs_of_places(0) == {(1, 2): [0, 1, 2], (1,): [3, 4, 5]}
-    assert centers.epochs_of_places(1) == {(1,): [0, 1, 2, 3, 4, 5]}
+    epochs_of_places = mosaic_report._epochs_of_places
+    assert epochs_of_places(centers, 0) == {(1, 2): [0, 1, 2], (1,): [3, 4, 5]}
+    assert epochs_of_places(centers, 1) == {(1,): [0, 1, 2, 3, 4, 5]}
 
 
 def test_phase_centres_in_another_order_and_frame():
@@ -263,8 +264,8 @@ def test_map_and_table_of_the_phase_centres():
     title, _, explanation, *legend = figure_texts(figure)
     assert title == "The phase centres of the mosaic"
     assert legend == [
-        "3 phase centres observed in both epochs",
-        "3 phase centres observed in epoch 1",
+        "Both epochs: 3 phase centres",
+        "Epoch 1: 3 phase centres",
     ]
     assert (
         "0.8 (solid), 0.5 (dashed), 0.2 (dash-dotted) and 0.1 (dotted)." in explanation
@@ -303,7 +304,7 @@ def test_noise_and_area_of_the_mosaic():
     """The noise of the corrected image is that of the residual over the primary beam."""
     run = _run(_phase_centers(_two_epochs()))
     figures, _, texts = _sections(run)
-    ax_image, ax_area = [ax for ax in figures["noise_map"].axes if ax.get_title()]
+    ax_image, ax_area = (ax for ax in figures["noise_map"].axes if ax.get_title())
     level = _primary_beam(PLACES, 1.0)
     expected = np.where(level >= LIMIT, NOISE / level, np.nan)
     # In the unit of the figure, with l growing to the left.
@@ -333,6 +334,31 @@ def test_noise_and_area_of_the_mosaic():
     ((quantity, text),) = mosaic_report.area_rows(run.images, 0)
     assert quantity == "Area" and "square arcmin of the image have at most" in text
     assert float(text.split()[0]) == pytest.approx(half, rel=0.01)
+
+
+@pytest.mark.parametrize("is_kept", [True, False])
+def test_noise_map_of_a_run_with_a_restoring_beam(is_kept):
+    """The change to the restoring beam multiplies the noise of Stokes I by 1.5 and that
+    of the others by 3; without the residual the map keeps the noise and tells it."""
+    run = _run(_phase_centers(_two_epochs()))
+    run.images.restored_noise = types.SimpleNamespace(
+        beam_of_residual=lambda channel: np.ones(3),
+        why_unknown=lambda channel: "" if is_kept else "the residual (sky_residual)",
+        level=lambda channel, label: (1.5 if label == "I" else 3.0) * NOISE,
+    )
+    figures, _, texts = _sections(run)
+    level = _primary_beam(PLACES, 1.0)
+    drawn = np.asarray(
+        figures["noise_map"].axes[0].images[0].get_array().filled(np.nan)
+    ).T
+    factor = 1.5 if is_kept else 1.0
+    np.testing.assert_allclose(
+        drawn, np.where(level >= LIMIT, 1e3 * factor * NOISE / level, np.nan), rtol=1e-5
+    )
+    explanation = figure_texts(figures["noise_map"])[2]
+    assert ("times 1.5 for the change of the residual" in explanation) == is_kept
+    assert ("not at the restoring beam that the run got" in explanation) != is_kept
+    assert ("1.6 in Stokes Q" if is_kept else "0.8 in Stokes Q") in texts[-1]
 
 
 def test_rows_of_the_summary():
@@ -407,7 +433,8 @@ def test_gridder_with_the_beams_of_the_antennas():
             document, {"timing_node_tasks": frame}, {**grid, "is_of_psf": of_psf}
         )
         ((text,),) = document.arguments("note")
-        assert "10 of 1,000 samples (1.000%), 0.200% of the imaging weight" in text
+        text = text.replace("\N{NO-BREAK SPACE}", " ")
+        assert "10 of 1,000 samples (1 %), 0.2 % of the imaging weight" in text
         assert left_out in text
 
 
@@ -443,19 +470,20 @@ def test_other_mosaics(case):
         record["POINTING_RA_DEC"][:] = np.nan
         xds = xds.drop_vars(["SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"])
     figures, tables, texts = _sections(_run(record, xds, statistics))
-    marks = _marks(figures["phase_centres"])
     legend = figure_texts(figures["phase_centres"])[3:]
     explanation = figure_texts(figures["noise_map"])[2]
     assert ("residual (the calculated one" in explanation) == (case == "no noise")
     if case == "many":
-        # Marks that cannot be told apart are all the same.
-        ((marker, places),) = marks.items()
-        assert marker == "o" and len(places) == 432
-        assert legend == ["432 phase centres"]
+        # The marks of the epochs fall on each other: each epoch has an image.
+        for epoch in (1, 2, 3):
+            name = f"Epoch {epoch}: 144 phase centres"
+            (places,) = _marks(figures["phase_centres"], name).values()
+            assert len(places) == 144
+        assert legend == []
         (epochs,) = tables
         assert epochs["phase centres"].tolist() == [144] * 3
         return
-    (places,) = marks.values()
+    (places,) = _marks(figures["phase_centres"]).values()
     assert len(places) == len(rows)
     assert legend == ["1 phase centre" if case == "one" else "6 phase centres"]
     (table,) = tables
@@ -495,7 +523,7 @@ def test_what_is_not_there():
 
     xds = xds.drop_vars("SKY_RESIDUAL")
     images = RunImages(xds, primary_beam_limit=LIMIT)
-    images.phase_centers = mosaic_report.PhaseCenters(record, images)
+    images.phase_centers = mosaic_report.phase_centers_in_image(record, images)
     document = RecordedReport()
     mosaic_report.add_noise_map(document, images, 0, {})
     assert document.arguments("note") == [("The noise of the mosaic is not known.",)]
@@ -504,7 +532,7 @@ def test_what_is_not_there():
     run = _run(record.drop_vars("FIRST_TIME"))
     assert run.images.phase_centers is None
     run.add_images(document)
-    (note,) = [n for (n,) in document.arguments("note") if n.startswith("The phase ")]
+    (note,) = (n for (n,) in document.arguments("note") if n.startswith("The phase "))
     assert "could not be found in the image" in note and "FIRST_TIME" in note
 
 
@@ -659,18 +687,21 @@ def test_report_of_a_mosaic(mosaic_data, tmp_path, report_figures):
         store,
         parameters=parameters,
         application_name="image_cube_mosaic",
+        figure_formats=("png", "pdf"),
         fft_backend="scipy",
         processing_function_threads=1,
     )
-    assert path == str(tmp_path / "mosaic_report.html")
-    files = os.listdir(tmp_path / "mosaic_report_files" / "figures")
+    assert path == str(tmp_path / "mosaic.img_report.html")
+    files = os.listdir(tmp_path / "mosaic.img_report_files" / "figures")
     for name in ("phase_centres", "noise_map"):
         assert sum(file.endswith(f"{name}.png") for file in files) == 1
         assert sum(file.endswith(f"{name}.pdf") for file in files) == 1
     assert "primary_beam" not in report_figures
     with open(path, encoding="utf-8") as file:
         text = html.unescape(file.read())
-    assert "<h1>image_cube_mosaic report</h1>" in text
+    title = "Mosaic of 6 fields, field_0 to field_5: 2 channels at 2.9 and 3.1 GHz"
+    assert f"<h1>{title}</h1>" in text
+    assert "image_cube_mosaic. Image store mosaic.img.zarr, report made " in text
     # The sections of an image of one field that say something wrong about a mosaic.
     assert "The centre field" not in text
 
@@ -678,7 +709,7 @@ def test_report_of_a_mosaic(mosaic_data, tmp_path, report_figures):
     summary = dict(zip(tables[0]["quantity"], tables[0]["value"], strict=True))
     assert summary["Phase centres"] == "6, observed in 2 epochs"
     assert summary["Integrations"] == "12 used, of 2 Measurement Sets"
-    assert summary["Time"].endswith(" UTC, 200 days")
+    assert summary["Time"].endswith(" UTC, 12 minutes on the fields in 12 integrations")
     assert summary["Point spread function of each place"].endswith(
         "with one for each of 9 regions of 4 \N{MULTIPLICATION SIGN} 4 arcmin"
     )
@@ -686,7 +717,7 @@ def test_report_of_a_mosaic(mosaic_data, tmp_path, report_figures):
     derived, beams, assumed = (
         next(table for table in tables if name in [*table, *next(iter(table.values()))])
         for name in (
-            "derived from the parameters",
+            "model visibilities",
             "known out to (arcmin)",
             "Tangent point of the image",
         )

@@ -13,6 +13,7 @@ from astroviper.distributed_applications.imaging.reports_generation import (
     known_sky_report,
     method_report,
     mosaic_report,
+    summary_report,
     taylor_images,
     taylor_term_report,
 )
@@ -21,8 +22,14 @@ from astroviper.distributed_applications.imaging.reports_generation.input_report
     read_input,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
-    channel_with_the_most,
     find_sources,
+)
+from astroviper.distributed_applications.reports.report import (
+    add_kernels_section,
+    add_parameters_section,
+    add_processing_section,
+    file_name,
+    guarded,
 )
 
 
@@ -31,7 +38,8 @@ class RunReport:
 
     An application makes it with its images and calls the methods ``add_...`` in the order
     in which they stand here. A section that fails is noted in the report, which keeps its
-    other sections.
+    other sections. It is a class because the opened stores of the run and what one section
+    finds in them for the next belong together.
 
     Parameters
     ----------
@@ -80,7 +88,7 @@ class RunReport:
         if phase_centers is None:
             return
         try:
-            self.images.phase_centers = mosaic_report.PhaseCenters(
+            self.images.phase_centers = mosaic_report.phase_centers_in_image(
                 phase_centers, self.images
             )
         except Exception as error:
@@ -91,20 +99,24 @@ class RunReport:
     def _channel_with_the_most_flux(self):
         """The channel with the most flux in the model, or else with the brightest pixel;
         the first Taylor term."""
-        if self.images.axis != "frequency":
+        images = self.images
+        if images.axis != "frequency":
             return 0
-        first = {"time": 0, "polarization": self.images.first_plane}
+        first = {"time": 0, "polarization": images.first_plane}
+        brightest = "peak" if images.first_is_signed else "max"
+        values = np.zeros(images.n_channels)
         for name, statistic in (
             ("sky_model", "sum"),
-            ("sky_restored", "max"),
-            ("sky_residual", "max"),
+            ("sky_restored", brightest),
+            ("sky_residual", brightest),
         ):
             found = self.statistics.get(name)
-            if found is not None and statistic in found:
-                values = np.atleast_1d(found[statistic].isel(first).values)
-                if np.isfinite(values).any() and np.nanmax(values) > 0:
-                    return channel_with_the_most(values)
-        return self.images.n_channels // 2
+            if found is None or statistic not in found:
+                continue
+            values = np.atleast_1d(found[statistic].isel(first).values)
+            if np.nanmax(np.abs(values), initial=0.0) > 0:
+                break
+        return images.channel_with_the_most(values)
 
     def compare_with(
         self,
@@ -116,12 +128,24 @@ class RunReport:
         """Compare the images with a known sky
         (:class:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.KnownSkyComparison`),
         Taylor terms with those of the sky at the ``continuum_channels``
-        (:class:`~astroviper.distributed_applications.imaging.reports_generation.taylor_images.KnownTaylorTerms`)."""
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.taylor_images.KnownTaylorTerms`).
+
+        Parameters
+        ----------
+        known_sky_image : str
+            Path of the image of the known sky.
+        fft_backend : {"numpy", "scipy", "pyfftw"}
+        processing_function_threads : int
+            Threads of the FFTs.
+        continuum_channels : ContinuumChannels, optional
+        """
         images = self.images
         options = {
             "primary_beam_limit": images.primary_beam_limit,
             "noise": images.noise,
+            "restored_noise": images.restored_noise,
             "noise_model": images.noise_model,
+            "noise_of_weights": images.noise_of_weights,
             "turned_to_north": self.return_dict.get("measurement_equation") is not None,
             "fft_backend": fft_backend,
             "processing_function_threads": processing_function_threads,
@@ -147,17 +171,28 @@ class RunReport:
         """Read what the report tells of the input."""
         ps_store = (self.parameters or {}).get("ps_store")
         if ps_store is not None and not os.path.isdir(ps_store):
-            self._problems["input"] = f"The input {ps_store} is not there any more."
+            self._problems["input"] = (
+                f"The input {file_name(ps_store)} is not there any more."
+            )
             return
         try:
             self.run_input = read_input(self.parameters)
         except Exception as error:
             self._problems["input"] = f"The input could not be read: {error!r}"
 
-    def add_summary(self, document):
-        """The summary: a picture, and a table in words."""
-        from astroviper.distributed_applications.reports.report import guarded
+    @property
+    def title(self):
+        """The title of the report: what was imaged."""
+        return summary_report.title_of_report(self.images, self.run_input)
 
+    def add_summary(self, document):
+        """The summary: the problems and the result in a few sentences, a picture, and a
+        table in words.
+
+        Parameters
+        ----------
+        document : Report
+        """
         self.sources = guarded(
             document,
             "The search for sources",
@@ -165,9 +200,55 @@ class RunReport:
         )
         guarded(document, "The summary", self._add_summary)
 
+    def _problems_and_sentences(self, _):
+        """The problems of the run, the gravest ones first, and its result in a few
+        sentences."""
+        images, return_dict = self.images, self.return_dict
+        peaks = (self.statistics.get("sky_residual") or {}).get("peak")
+        largest = images.largest_residual(peaks)
+
+        def mask(channel, label):
+            plane, _ = convergence_report.clean_mask(
+                self.parameters, images, channel, label
+            )
+            return plane
+
+        problems = [
+            convergence_report.open_planes_problem(return_dict, images),
+            *summary_report.residual_problems(images, self.sources, largest, mask),
+            images.text_on_much_noise(),
+        ]
+        sentences = [
+            summary_report.noise_sentence(images, self.channel, largest),
+            convergence_report.deconvolution_sentence(
+                return_dict, self.parameters, images
+            ),
+        ]
+        if self.comparison is not None:
+            problems.insert(1, known_sky_report.invented_flux_problem(self.comparison))
+            sentences.insert(1, known_sky_report.known_sky_sentence(self.comparison))
+        return list(filter(None, problems)), sentences
+
     def _add_summary(self, document):
         images, parameters = self.images, self.parameters or {}
-        rows = {"What": imaging_report.imaged_rows(images, self.run_input)}
+        problems, sentences = guarded(
+            document, "The first sentences", self._problems_and_sentences
+        ) or ([], [])
+        n_samples_used = method_report.n_samples_used(self.return_dict)
+        rows = {
+            "What": summary_report.imaged_rows(images, self.run_input, n_samples_used),
+            "Result": summary_report.result_rows(
+                images,
+                self.channel,
+                self.statistics,
+                self.sources,
+                self.given_beam is not None,
+            )
+            + taylor_term_report.spectral_index_rows(images, self.sources),
+        }
+        if self.comparison is not None:
+            rows["True sky"] = known_sky_report.known_sky_rows(self.comparison)
+        rows["Work"] = convergence_report.work_rows(self.return_dict, images)
         if self.parameters is not None:
             rows["How"] = method_report.method_rows(images, parameters)
             rows["Corrections"] = method_report.correction_rows(
@@ -176,28 +257,27 @@ class RunReport:
                 self.grid,
                 self.return_dict.get("measurement_equation"),
             )
-        rows["Result"] = imaging_report.result_rows(
-            images, self.channel, self.statistics, self.given_beam is not None
-        ) + taylor_term_report.spectral_index_rows(images, self.sources)
-        if self.comparison is not None:
-            rows["True sky"] = known_sky_report.known_sky_rows(self.comparison)
-        rows["Work"] = convergence_report.work_rows(self.return_dict, images)
         fields = [] if self.run_input is None else self.run_input.fields
-        imaging_report.add_summary(
+        summary_report.add_summary(
             document,
             images,
             self.channel,
             self.sources,
             rows,
             fields[0] if len(fields) == 1 else None,
+            problems,
+            sentences,
         )
         if "Corrections" in rows:
             document.text(method_report.NOT_CORRECTED)
 
     def add_comparison(self, document):
-        """The comparison with the known sky, if there is one."""
-        from astroviper.distributed_applications.reports.report import guarded
+        """The comparison with the known sky, if there is one.
 
+        Parameters
+        ----------
+        document : Report
+        """
         if "comparison" in self._problems:
             document.section("Comparison with the true sky")
             document.note(self._problems["comparison"])
@@ -212,6 +292,7 @@ class RunReport:
             known_sky_report.add_known_sky_comparison,
             self.comparison,
             shortest if np.isfinite(shortest) else None,
+            self.sources,
         )
 
     def add_images(self, document, extremes=None):
@@ -220,9 +301,13 @@ class RunReport:
         ``extremes`` is a function without arguments that makes the values farthest from 0
         over the channels
         (:func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_images`)
-        with a sentence on them; it is called for an image with many channels."""
-        from astroviper.distributed_applications.reports.report import guarded
+        with a sentence on them; it is called for an image with many channels.
 
+        Parameters
+        ----------
+        document : Report
+        extremes : callable, optional
+        """
         images = self.images
         many = images.n_channels > imaging_report.MAX_CHANNELS_WITH_IMAGES
         found = None
@@ -249,9 +334,12 @@ class RunReport:
 
     def add_quality(self, document):
         """The noise, the point spread function, the beams, the coverage of the uv plane
-        and the statistics of the images."""
-        from astroviper.distributed_applications.reports.report import guarded
+        and the statistics of the images.
 
+        Parameters
+        ----------
+        document : Report
+        """
         document.section("Quality of the images")
         images, channel = self.images, self.channel
         of_mosaic = []
@@ -310,7 +398,12 @@ class RunReport:
             guarded(document, title, function, *arguments)
 
     def add_convergence(self, document):
-        """The deconvolution."""
+        """The deconvolution.
+
+        Parameters
+        ----------
+        document : Report
+        """
         convergence_report.add_convergence(
             document, self.return_dict, self.parameters, self.images, self.channel
         )
@@ -329,20 +422,18 @@ class RunReport:
         parameter_defaults : dict, optional
             ``{name: default}`` of the application.
         """
-        from astroviper.distributed_applications.reports.report import (
-            add_kernels_section,
-            add_parameters_section,
-            guarded,
-        )
-
         document.section("How it was run")
         measurement_equation = self.return_dict.get("measurement_equation")
-        add_parameters_section(
+        guarded(
             document,
-            self.parameters,
-            defaults=parameter_defaults,
-            derived=method_report.derived_parameters(
-                self.parameters, self.grid, measurement_equation
+            "The section on the parameters",
+            lambda document: add_parameters_section(
+                document,
+                self.parameters,
+                defaults=parameter_defaults,
+                derived=method_report.derived_parameters(
+                    self.parameters, self.grid, measurement_equation
+                ),
             ),
         )
         if measurement_equation is not None:
@@ -355,7 +446,14 @@ class RunReport:
             )
         if kernels is None and self.parameters is not None:
             kernels = self.parameters.get("kernels")
-        add_kernels_section(document, kernels, self.return_dict, kernel_selection)
+        guarded(
+            document,
+            "The section on the kernels",
+            add_kernels_section,
+            kernels,
+            self.return_dict,
+            kernel_selection,
+        )
         if self.run_input is not None:
             guarded(
                 document,
@@ -389,12 +487,10 @@ class RunReport:
         node_task_timing_phases : list, optional
             Those of its node tasks; the ones of a cube by default.
         """
-        from astroviper.distributed_applications.reports.report import (
-            add_processing_section,
-        )
-
-        add_processing_section(
+        guarded(
             document,
+            "The section on the processing",
+            add_processing_section,
             self.return_dict,
             timing_phases,
             task_name=task_name,

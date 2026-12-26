@@ -1,5 +1,6 @@
 """Helpers of the tests of the distributed applications' reports."""
 
+import contextlib
 import re
 import xml.etree.ElementTree as ElementTree
 
@@ -27,6 +28,12 @@ class RecordedReport:
         assert text_problems(figure) == [], name
         self.calls.append(("figure", (figure, name, caption), {}))
 
+    @contextlib.contextmanager
+    def fold(self, title, in_pdf=False):
+        """Keep the title of a fold, and after it the calls for what is in it."""
+        self.calls.append(("fold", (title,), {"in_pdf": in_pdf}))
+        yield
+
     def arguments(self, name):
         """The positional arguments of the calls of a method."""
         return [args for kind, args, _ in self.calls if kind == name]
@@ -46,7 +53,7 @@ def html_tables(path):
         The texts of the cells of each column by its name.
     """
     with open(path, encoding="utf-8") as file:
-        tables = re.findall(r"<table>.*?</table>", file.read(), flags=re.DOTALL)
+        tables = re.findall(r"<table[^>]*>.*?</table>", file.read(), flags=re.DOTALL)
     texts = [
         [[cell.text or "" for cell in row] for row in table.iter("tr")]
         for table in map(ElementTree.fromstring, tables)
@@ -69,7 +76,7 @@ def report_without_times(path):
     Returns
     -------
     str
-        Its text, with the time it was made (in its subtitle) replaced by
+        Its text, with the time it was made (in the line under its title) replaced by
         ``<time>`` and the paragraph of the time it took removed.
     """
     with open(path, encoding="utf-8") as file:

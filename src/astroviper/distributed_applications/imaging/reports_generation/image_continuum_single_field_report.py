@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import re
+
+# The files of the images: "SKY_RESIDUAL.tt0.fits", "PRIMARY_BEAM.fits".
+_FITS_FILE = re.compile(r"(?P<name>\w+?)(\.tt(?P<term>\d+))?\.fits")
+
 
 def image_continuum_single_field_report(
     return_dict,
@@ -18,6 +24,7 @@ def image_continuum_single_field_report(
     *,
     fft_backend,
     processing_function_threads,
+    figure_formats=("png",),
 ):
     """Make the report of an ``image_continuum_single_field`` run.
 
@@ -81,6 +88,10 @@ def image_continuum_single_field_report(
     processing_function_threads : int
         The run's ``processing_function_threads`` as it resolved it: the threads of those
         FFTs.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that ``"html"`` and ``"pdf"`` write of each figure
+        (:class:`~astroviper.distributed_applications.reports.report.Report`). Default
+        ``("png",)``.
 
     Returns
     -------
@@ -105,6 +116,7 @@ def image_continuum_single_field_report(
     from astroviper.distributed_applications.reports.report import (
         Report,
         add_report_time,
+        file_name,
         guarded,
         report_path,
     )
@@ -115,14 +127,20 @@ def image_continuum_single_field_report(
     path = report_path(image_store, report)
     image = return_dict.get("image")
     if image is None:
-        import xarray as xr
-
-        image = xr.open_zarr(image_store)
+        image = _open_images(
+            image_store, output_image_format, image_data_variables_keep
+        )
     available = {str(name).lower() for name in image.data_vars}
     if image_data_variables_keep is not None:
         available = {str(key).lower() for key in image_data_variables_keep}
     channels = continuum_channels(return_dict, parameters, image_params, image)
-    images, statistics = _images_of_run(image, parameters, channels)
+    images, statistics = _images_of_run(
+        image,
+        parameters,
+        channels,
+        fft_backend=fft_backend,
+        processing_function_threads=processing_function_threads,
+    )
     run = RunReport(
         _of_all_graphs(return_dict, image, parameters),
         parameters,
@@ -138,10 +156,12 @@ def image_continuum_single_field_report(
 
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     with Report(
-        "image_continuum_single_field report",
+        run.title,
         report,
         path,
-        subtitle=f"Image store {image_store}, report made {stamp}.",
+        subtitle="image_continuum_single_field. Image store "
+        f"{file_name(image_store)}, report made {stamp}.",
+        figure_formats=figure_formats,
     ) as document:
         run.add_summary(document)
         run.add_comparison(document)
@@ -167,7 +187,64 @@ def image_continuum_single_field_report(
     return path
 
 
-def _images_of_run(image, parameters, channels):
+def _open_images(image_store, output_image_format, image_data_variables_keep):
+    """The images of the output of a run, lazily opened, as ``return_dict["image"]`` has
+    them.
+
+    A FITS file holds one Taylor term of an image (``SKY_RESIDUAL.tt0.fits``), at the
+    reference frequency."""
+    import xarray as xr
+
+    from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+        open_fits_image,
+    )
+
+    found = os.listdir(image_store) if os.path.isdir(image_store) else []
+    files = {}
+    if output_image_format == "fits":
+        for parts in filter(None, map(_FITS_FILE.fullmatch, found)):
+            term = -1 if parts["term"] is None else int(parts["term"])
+            path = os.path.join(image_store, parts[0])
+            files.setdefault(parts["name"], {})[term] = path
+        found = files
+    if not found:
+        raise ValueError(
+            f"The report needs the images of the run. There are none in {image_store}, and "
+            'return_dict["image"] is missing.'
+        )
+    if output_image_format != "fits":
+        return xr.open_zarr(image_store)
+    kept_beams = [
+        str(key).lower()
+        for key in image_data_variables_keep or ()
+        if str(key).lower().startswith("beam_fit_params")
+    ]
+    images, beams, frequency = [], {}, None
+    for name, terms in sorted(files.items()):
+        planes = []
+        for term in sorted(terms):
+            plane, of_file = open_fits_image(terms[term], name.lower(), kept_beams)
+            frequency = plane["frequency"]
+            if name != "PRIMARY_BEAM":
+                plane = plane.isel(frequency=0, drop=True)
+            planes.append(plane)
+            if of_file is not None:
+                beams.setdefault(of_file.name, of_file.isel(frequency=0, drop=True))
+        if -1 not in terms:
+            is_psf = name == "POINT_SPREAD_FUNCTION"
+            axis = "psf_taylor_order" if is_psf else "taylor_term"
+            axis = xr.DataArray(sorted(terms), dims=axis, name=axis)
+            planes = [xr.concat(planes, axis, combine_attrs="override")]
+        images += planes
+    return xr.merge(
+        [*images, xr.Dataset(beams)],
+        join="override",
+        compat="override",
+        combine_attrs="override",
+    ).assign_coords(frequency=frequency)
+
+
+def _images_of_run(image, parameters, channels, **fft_options):
     """The images of the run with their noise, and their statistics.
 
     Returns
@@ -180,12 +257,15 @@ def _images_of_run(image, parameters, channels):
     from astroviper.distributed_applications.imaging.reports_generation.method_report import (
         primary_beam_limit,
     )
+    from astroviper.distributed_applications.imaging.reports_generation.restored_noise import (
+        RestoredNoise,
+    )
     from astroviper.distributed_applications.imaging.reports_generation.run_images import (
         RunImages,
     )
     from astroviper.distributed_applications.imaging.reports_generation.taylor_images import (
-        SpectralIndex,
         TaylorNoise,
+        spectral_index,
         statistics_of_taylor_images,
         taylor_images,
     )
@@ -194,14 +274,20 @@ def _images_of_run(image, parameters, channels):
     img_xds = taylor_images(
         image, parameters["deconvolver"], limit, channels.continuum_mode
     )
-    noise = None
+    restored_noise = noise = None
+    if parameters.get("restoring_beam") is not None:
+        restored_noise = RestoredNoise(
+            img_xds, parameters["restoring_beam"], **fft_options
+        )
     if "SKY_RESIDUAL" in img_xds:
-        noise = TaylorNoise(img_xds, channels, limit)
+        noise = TaylorNoise(img_xds, channels, limit, restored_noise)
     images = RunImages(
         img_xds,
         primary_beam_limit=limit,
         noise=None if noise is None else noise.levels,
+        restored_noise=restored_noise,
         noise_model=noise,
+        noise_of_weights=None if noise is None else noise.calculated_levels,
     )
     if "SKY_RESIDUAL" in image and noise is None:
         images.no_residual_text = (
@@ -209,6 +295,7 @@ def _images_of_run(image, parameters, channels):
             "function, which was not kept (point_spread_function)."
         )
     images.data_frequency = channels.frequency
+    images.data_has_weight = channels.has_weight
     is_mvc = channels.continuum_mode == "mvc"
     images.primary_beam_text = (
         "The mean of the channels, weighted as their visibilities"
@@ -217,7 +304,7 @@ def _images_of_run(image, parameters, channels):
     )
     if noise is not None and images.restored in img_xds and images.n_channels > 1:
         label = images.stokes[images.first_plane]
-        images.spectral_index = SpectralIndex(
+        images.spectral_index = spectral_index(
             [images.planes(images.restored, term, label).values for term in (0, 1)],
             noise,
             label,

@@ -556,7 +556,11 @@ def find_continuum_ultra(
 
 @shares_param_docs
 @toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
-def make_report(return_dict: dict, report: str = "html") -> str | None:
+def make_report(
+    return_dict: dict,
+    report: str = "html",
+    figure_formats: tuple[str, ...] = ("png",),
+) -> str | None:
     """Make the report of a ``find_continuum_ultra`` run from its return dict.
 
     A run given ``report`` makes its report with this function at its end,
@@ -582,6 +586,11 @@ def make_report(return_dict: dict, report: str = "html") -> str | None:
         ``"pdf"``, written where a run of the application with this
         ``report`` writes it, or ``"notebook"``, displayed in the calling
         Jupyter notebook.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that the report writes of each figure into
+        ``<name>_report_files/figures``. Default ``("png",)``. For memos
+        ``("png", "pdf")``: the text and the lines of a PDF file are vectors.
+        With the PDF files the report takes up to one and a half times as long.
 
     Returns
     -------
@@ -594,7 +603,8 @@ def make_report(return_dict: dict, report: str = "html") -> str | None:
     ------
     toolviper.utils.parameter.ParameterError
         A ``ValueError``, from the ``"make_report"`` block of the module's
-        schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``, or
+        schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``,
+        ``figure_formats`` holds something else than ``"png"`` and ``"pdf"``, or
         ``return_dict`` is not a dict holding ``"report_arguments"`` (not a
         return dict of the application, or one of an AstroVIPER without this
         function).
@@ -627,7 +637,10 @@ def make_report(return_dict: dict, report: str = "html") -> str | None:
     )
 
     return find_continuum_ultra_report(
-        return_dict, report=report, **return_dict["report_arguments"]
+        return_dict,
+        report=report,
+        figure_formats=figure_formats,
+        **return_dict["report_arguments"],
     )
 
 

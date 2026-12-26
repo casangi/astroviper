@@ -89,7 +89,12 @@ class SkyTaylorTerms(NamedTuple):
     remainder: np.ndarray
 
     def planes(self, taylor_term):
-        """The image ``[n_stokes, n_l, n_m]`` of a term, NaN where the sky is not known."""
+        """The image ``[n_stokes, n_l, n_m]`` of a term, NaN where the sky is not known.
+
+        Parameters
+        ----------
+        taylor_term : int
+        """
         planes = np.zeros((self.values.shape[1], *self.is_known.shape))
         planes[:, ~self.is_known] = np.nan
         planes[(slice(None), *self.pixels)] = self.values[taylor_term]

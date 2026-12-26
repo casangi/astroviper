@@ -2,6 +2,7 @@
 
 import contextlib
 import functools
+import re
 import sys
 
 import numpy as np
@@ -1015,9 +1016,9 @@ def test_sky_image_store_is_the_store_written(tmp_path):
         str(tmp_path / "sky.img.zarr"),
     )
     img = load_image(result["sky_image_store"])
-    assert list(img.polarization.values) == ["I"]
-    # RR = LL = 1 Jy: Stokes I = 1 Jy in every channel
-    np.testing.assert_allclose(img.SKY.values.sum(axis=(2, 3, 4)), [[1.0] * 3])
+    assert list(img.polarization.values) == ["I", "V"]
+    # RR = LL = 1 Jy: Stokes I = 1 Jy and V = 0 in every channel
+    np.testing.assert_allclose(img.SKY.values.sum(axis=(3, 4)), [[[1.0, 0.0]] * 3])
 
 
 def test_sky_model_image_through_the_driver(tmp_path):
@@ -1238,15 +1239,14 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path, report_figures):
         <= driver["compute_end_unixtime"]
         <= driver["application_end_unixtime"]
     )
-    assert result["report"] == str(tmp_path / "vla_sim_report.html")
+    assert result["report"] == str(tmp_path / "vla_sim.ps_report.html")
     text = _report_text(result["report"])
     for heading in (
         "Processing",
-        "Performance",
-        "Timing",
         "Task stream",
         "Task times",
         "Resources",
+        "The numbers",
         "Observation",
         "Antennas",
         "uv coverage",
@@ -1259,28 +1259,31 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path, report_figures):
         "This report",
     ):
         assert f">{heading}</h" in text, heading
-    assert "<th>noise_params</th>" in text and "w term</th>" in text
+    assert "<h1>Simulated observation with VLA, " in text
+    assert (
+        "simulate_processing_set. Processing set vla_sim.ps.zarr, report made " in text
+    )
+    assert re.search("<th[^>]*>noise_params</th>", text) and "w term</th>" in text
     assert "in the simulated phases (uvw_params w_term True)" in text
-    assert "kernels=None: every kernel call ran the reference" in text
+    assert "The reference implementation of every kernel ran." in text
     for row in (
         "w, centre frequency",
         "elevation of the phase centre",
         "hour angle of the phase centre",
         "shortest projected baseline",
     ):
-        assert f"<th>{row}</th>" in text, row
+        assert re.search(f"<th[^>]*>{row}</th>", text), row
     assert "(icrs)" in text and "wavelengths, RMS" in text
     assert "The beam spans" in text
     assert "The sky components at channel 1" in text and "<td>gaussian</td>" in text
     # what the run returned and wrote
-    for heading in ("Output", "Processing set", "MSv4 VLA_SBand"):
+    for heading in ("Output", "Processing set"):
         assert f">{heading}</h" in text, heading
-    assert "ps_xdt.xr_ps.summary(), 1 MSv4s" in text
-    assert "The MSv4 VLA_SBand conforms to its XRADIO schema" in text
+    assert "has 1 Measurement Set; this run wrote VLA_SBand." in text
+    assert "The Measurement Set conforms to its XRADIO schema" in text
     assert "The node task timing frame" in text
-    assert "observation_info" in text and "The dimensions of the antenna_xds." in text
+    assert "observation_info" in text and "ANTENNA_POSITION" in text
     assert "The output section could not be made" not in text
-    assert "Task time distribution: one task, of " in text
     assert "shortest baseline" in text and "longest baseline" in text
     # One task has no distribution of its time; the counters of the I/O exist on Linux
     # only.
@@ -1309,7 +1312,7 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path, report_figures):
     assert title == "The sky that was simulated: the region with the sources"
     assert explanation == "A point source fills one pixel."
     assert (
-        tmp_path / "vla_sim_report_files" / "point_spread_function.img.zarr"
+        tmp_path / "vla_sim.ps_report_files" / "point_spread_function.img.zarr"
     ).exists()
 
 
@@ -1325,7 +1328,7 @@ def test_pdf_and_notebook_reports(tmp_path, monkeypatch):
         "cell_size": [-10 * arcsec, 10 * arcsec],
     }
     result, _ = run(tmp_path, sky_image_params=sky_image_params, report="pdf")
-    assert result["report"] == str(tmp_path / "vla_sim_report.pdf")
+    assert result["report"] == str(tmp_path / "vla_sim.ps_report.pdf")
     with open(result["report"], "rb") as file:
         assert file.read(4) == b"%PDF"
 
@@ -1345,10 +1348,10 @@ def test_report_of_a_spectral_window_added_to_a_processing_set(tmp_path):
     run(tmp_path, frequency_params=c_band)
     result, _ = run(tmp_path, report="html")
     text = _report_text(result["report"])
-    observation = text.split("<h3>Observation</h3>")[1].split("<h3>")[0]
+    observation = re.split("<h3[^>]*>Observation</h3>", text)[1].split("<h3")[0]
     assert "VLA_SBand" in observation and "VLA_CBand" not in observation
     # the summary of the processing set lists both
-    assert "ps_xdt.xr_ps.summary(), 2 MSv4s (this run wrote VLA_SBand)" in text
+    assert "has 2 Measurement Sets; this run wrote VLA_SBand." in text
 
 
 def test_report_of_an_array_with_two_dish_diameters(tmp_path):

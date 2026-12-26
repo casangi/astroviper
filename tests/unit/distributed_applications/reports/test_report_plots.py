@@ -23,6 +23,7 @@ from astroviper.distributed_applications.reports.figure_style import (
 from astroviper.distributed_applications.reports.report_plots import (
     _asinh_ticks,
     _spectral_windows,
+    end_of_scale,
     ordinal,
     plane_maximum_detections,
     plot_antenna_positions,
@@ -130,8 +131,6 @@ def _planes(values, stokes, cell=ARCSEC):
 
 
 def test_cross_sections_of_a_gaussian_are_the_gaussian():
-    # A well sampled beam: the linear interpolation between pixels errs by
-    # about cell**2 / (8 sigma**2), 0.4 percent here.
     beam = (4.0 * ARCSEC, 2.0 * ARCSEC, np.radians(30.0))
     cuts = point_spread_function_cross_sections(
         _gaussian_plane(beam, shape=(257, 257)), beam, CELL
@@ -140,7 +139,7 @@ def test_cross_sections_of_a_gaussian_are_the_gaussian():
     for cut in cuts.values():
         valid = np.isfinite(cut["psf"])
         assert valid.mean() > 0.95
-        np.testing.assert_allclose(cut["psf"][valid], cut["gaussian"][valid], atol=5e-3)
+        np.testing.assert_allclose(cut["psf"][valid], cut["gaussian"][valid], atol=1e-5)
         assert cut["offset"][0] == pytest.approx(-cut["offset"][-1])
     assert cuts["major"]["fwhm"] == pytest.approx(beam[0])
     assert cuts["minor"]["fwhm"] == pytest.approx(beam[1])
@@ -153,7 +152,7 @@ def test_cross_sections_follow_the_fitted_beam():
     """The cuts of a PSF along its fitted beam match the fitted Gaussian: the
     cut directions and the fit share one position angle convention (a cut
     along a wrong direction of this 2:1 beam would miss by far more than the
-    tolerance, which covers the linear interpolation between pixels)."""
+    tolerance, which covers the fit)."""
     plane = _gaussian_plane((3.0 * ARCSEC, 1.5 * ARCSEC, np.radians(-50.0)))
     n_l, n_m = plane.shape
     img_xds = xr.Dataset(
@@ -179,9 +178,33 @@ def test_cross_sections_follow_the_fitted_beam():
     cuts = point_spread_function_cross_sections(plane, beam, CELL)
     for cut in cuts.values():
         valid = np.isfinite(cut["psf"])
-        np.testing.assert_allclose(
-            cut["psf"][valid], cut["gaussian"][valid], atol=0.015
-        )
+        np.testing.assert_allclose(cut["psf"][valid], cut["gaussian"][valid], atol=5e-3)
+
+
+def test_cross_sections_are_smooth_between_the_pixels():
+    """A function that is known at all places, with a beam only 2.5 pixels wide: straight
+    lines between the pixels would be wrong by 0.09."""
+    cell = np.array([-1.0, 1.0]) * ARCSEC
+    n = np.arange(65) - 32
+    # The transform of a taper that ends at a frequency of 0.4 per pixel.
+    frequency = np.linspace(-0.4, 0.4, 81)
+    weight = np.cos(np.pi * frequency / 0.8) ** 2
+    weight /= weight.sum()
+
+    def along(x):
+        return np.cos(2 * np.pi * np.multiply.outer(x, frequency)) @ weight
+
+    plane = np.outer(along(n), along(n))
+    beam = (2.5 * ARCSEC, 2.5 * ARCSEC, 0.0)
+    cuts = point_spread_function_cross_sections(plane, beam, cell)
+    for name in ("major", "minor"):
+        offset = cuts[name]["offset"] / ARCSEC
+        np.testing.assert_allclose(cuts[name]["psf"], along(offset), atol=4e-3)
+    # No value beside a pixel without a value.
+    plane[32, 36] = np.nan
+    values = point_spread_function_cross_sections(plane, beam, cell)["major"]["psf"]
+    missing = ~np.isfinite(values)
+    assert missing.any() and (np.abs(offset[missing]) - 4 < 1).all()
 
 
 def test_cross_sections_stay_inside_the_image():
@@ -224,6 +247,26 @@ def test_point_spread_function_figure(given_beam):
         assert np.interp(1.25, x, y) == pytest.approx(0.5, abs=1e-3)
 
 
+@pytest.mark.parametrize("shape", [(257, 41), (257, 9), (21, 257)])
+def test_point_spread_function_of_a_long_image(shape):
+    """The color bar is as long as the image, or below it, and all can be read."""
+    beam = (4.0 * ARCSEC, 3.0 * ARCSEC, 0.3)
+    plane = _gaussian_plane(beam, shape, (-ARCSEC, ARCSEC))
+    axes = _axis(shape[0], -ARCSEC), _axis(shape[1], ARCSEC)
+    figure = plot_point_spread_function(plane, *axes, beam, subtitle="Stokes I")
+    _check(figure, 7)
+    image = _panels(figure)["The centre and the sidelobes"].get_position()
+    bars = (ax for ax in figure.axes if ax.get_label() == "<colorbar>")
+    bar = next(bars).get_position()
+    if shape[1] == 9:
+        assert bar.width == pytest.approx(image.width, rel=0.05) and bar.y1 < image.y0
+    else:
+        assert bar.height == pytest.approx(image.height, rel=0.05)
+        assert bar.y0 == pytest.approx(image.y0, abs=0.02)
+    is_stretched = "Stretched: " in figure_texts(figure)[1]
+    assert is_stretched == (shape != (257, 41))
+
+
 @pytest.mark.parametrize("stretch", ["linear", "asinh"])
 def test_stokes_images(stretch):
     values = 1e-3 * np.random.default_rng(1).normal(size=(2, 16, 12))
@@ -264,7 +307,7 @@ def test_stokes_images_keep_a_one_pixel_source_of_a_large_image(background, bloc
     drawn = np.ma.masked_invalid(figure.axes[0].images[0].get_array())
     assert max(drawn.shape) < 1400  # dots of 7 inches at 200 per inch
     assert drawn.max() == 1.0 and drawn.min() == -2.0
-    text = "Each dot of an image is the largest value (without its sign) of "
+    text = "Each dot of an image is the value farthest from zero, with its sign, of "
     assert f"{text}{block} × {block} pixels." in figure_texts(figure)[1]
     dots = figure.axes[0].get_window_extent().width / figure.dpi * FIGURE_DPI
     assert dots / drawn.shape[0] >= (1.0 if background else 3.0)
@@ -317,13 +360,58 @@ def test_sky_images_with_everything(shape):
     assert "Grey: pixels without a value" in figure_texts(figure)[2]
     assert "White lines: direction of the electric field" in figure_texts(figure)[2]
     # The lines lie where the polarization, 0.11 times the plane, is above 0.02.
-    (lines,) = [
+    (lines,) = (
         entry
         for entry in drawn["Total intensity"].collections
         if type(entry).__name__ == "LineCollection"
-    ]
+    )
     middle = np.abs(np.array(lines.get_segments()).mean(axis=1)[:, 0])
     assert middle.max() < 0.5 * np.sqrt(np.log(0.112 / 0.02)) * abs(l[0] / ARCSEC) / 60
+
+
+def test_an_image_with_much_noise_at_its_edge():
+    """The scale ends at the largest value where the noise is at most twice the smallest
+    one, a line shows this area, and arrows tell that there is more. A model has no beam."""
+    l, m = _axis(80, -ARCSEC), _axis(80, ARCSEC)
+    distance = np.hypot(l[:, None], m) / ARCSEC
+    relative_noise = np.where(distance < 36, 1.0 + (distance / 20) ** 2, np.nan)
+    plane = 1e-3 * relative_noise * np.random.default_rng(3).choice([-1, 1], (80, 80))
+    plane[40, 40] = 5e-3
+    panel = {
+        "plane": plane,
+        "title": "Linear polarization",
+        "relative_noise": relative_noise,
+    }
+    model = {"plane": 1.0 * (distance < 5), "title": "Model", "has_beam": False}
+    beam = [4 * ARCSEC, 3 * ARCSEC, 0.5]
+    figure = plot_sky_images([panel, model], l, m, "With a rim", beam=beam)
+    _check(figure, 4)
+    drawn = _panels(figure)
+    image, others = drawn["Linear polarization"], drawn["Model"]
+    assert image.images[0].get_clim() == pytest.approx((-5.0, 5.0))  # mJy
+    (line,) = (c for c in image.collections if type(c).__name__ == "QuadContourSet")
+    vertices = np.concatenate([path.vertices for path in line.get_paths()])
+    np.testing.assert_allclose(np.hypot(*vertices.T), 20.0, atol=0.6)
+    assert [len(ax.patches) for ax in (image, others)] == [1, 0]
+    assert "Dotted line: outside of it the noise is more than 2 times" in " ".join(
+        figure_texts(figure)
+    )
+    assert end_of_scale(plane, relative_noise) == 5e-3
+    assert end_of_scale(plane) == pytest.approx(np.nanmax(np.abs(plane)))
+    # Only pixels with much noise have a value: the scale is theirs.
+    rim = np.where(relative_noise > 2, plane, np.nan)
+    assert end_of_scale(rim, relative_noise) == np.nanmax(np.abs(rim)) > 2e-3
+    # No line in an image without such pixels, and none for the beam of a model alone.
+    middle = slice(30, 51)
+    part = {
+        "plane": plane[middle, middle],
+        "title": "The middle",
+        "relative_noise": relative_noise[middle, middle],
+    }
+    figure = plot_sky_images([part], l[middle], m[middle], "The middle")
+    assert "Dotted line" not in " ".join(figure_texts(figure))
+    figure = plot_sky_images([model], l, m, "A model", beam=[1e-9, 1e-9, 0.0])
+    assert "too small to be drawn" not in " ".join(figure_texts(figure))
 
 
 @pytest.mark.parametrize("n_groups", [2, 7])
@@ -336,7 +424,7 @@ def test_phase_centres_on_images(n_groups):
         [np.linspace(-60, 40, 2 * n_groups), np.full(2 * n_groups, 9)]
     )
     groups = [
-        {"places": group, "name": f"group {i}"}
+        {"places": group, "name": f"group {i}", "numbers": [str(2 * i), str(2 * i + 1)]}
         for i, group in enumerate(np.split(places.T, n_groups))
     ]
     panels = [
@@ -351,12 +439,14 @@ def test_phase_centres_on_images(n_groups):
         "Where the antennas looked",
         "3 GHz",
         beam=[4 * ARCSEC, 4 * ARCSEC, 0.0],
-        names=[(*place, str(i)) for i, place in enumerate(places.T)],
     )
     _check(figure, 4)
     drawn = _panels(figure)
     assert drawn["Restored image"].lines[:] == []
     ax = drawn["Primary beam"]
+    assert [text.get_text() for text in ax.texts] == [
+        str(number) for number in range(2 * n_groups)
+    ]
     marks = [line.get_marker() for line in ax.lines]
     texts = figure_texts(figure)
     if n_groups == 2:
@@ -369,6 +459,30 @@ def test_phase_centres_on_images(n_groups):
     east, west = ax.get_xlim()
     assert east == pytest.approx(45.0, abs=1.0) and west < -60.0  # east is on the left
     assert "Grey: outside of the image." in texts[2]
+
+
+def test_phase_centres_of_two_epochs_that_fall_on_each_other():
+    """Each epoch has the image of the primary beam for itself."""
+    l, m = _axis(90, -ARCSEC), _axis(90, ARCSEC)
+    level = np.exp(-((l[:, None] / l[0]) ** 2) - (m / m[0]) ** 2)
+    first = np.stack(np.meshgrid(*2 * [np.linspace(-40, 40, 12)]), -1).reshape(-1, 2)
+    groups = [
+        {"places": (first + shift) * ARCSEC, "name": f"Epoch {epoch}: 144 fields"}
+        for epoch, shift in ((1, 0.0), (2, 0.8))
+    ]
+    panels = [
+        {"plane": level, "title": "Restored image"},
+        {"plane": level, "title": "Primary beam", "quantity": "Level", "unit": ""},
+    ]
+    figure = plot_phase_centers(panels, l, m, groups, "Two epochs")
+    _check(figure, 6)
+    drawn = _panels(figure)
+    assert list(drawn)[1:] == ["Epoch 1: 144 fields", "Epoch 2: 144 fields"]
+    for group in groups:
+        (marks,) = drawn[group["name"]].lines
+        np.testing.assert_allclose(marks.get_xydata() * ARCSEC, group["places"])
+        assert marks.get_markersize() >= 3.0
+    assert figure_texts(figure) == ["Two epochs"]  # The titles take the legend's place.
 
 
 @pytest.mark.parametrize("largest, scale", [(1.1, "linear"), (10.0, "log")])
@@ -445,6 +559,35 @@ def test_rows_of_images():
     assert text in figure_texts(figure)[1]
 
 
+def test_image_with_a_beam_of_its_own():
+    """As a residual that the restoration took to a larger beam."""
+    l, m = _axis(40, -ARCSEC), _axis(36, ARCSEC)
+    panels = [
+        {"plane": np.ones((40, 36)), "title": "Image"},
+        {
+            "plane": np.ones((40, 36)),
+            "title": "Residual",
+            "beam": [3 * ARCSEC, 2 * ARCSEC, 0.0],
+            "beam_name": "in the residual the fitted beam",
+        },
+    ]
+    beam = [4 * ARCSEC, 4 * ARCSEC, 0.0]
+    figure = plot_sky_images(panels, l, m, "Two images", beam=beam)
+    _check(figure, 4)
+    (image, residual) = (
+        ax.patches[0] for ax in figure.axes if ax.images and ax.patches
+    )
+    np.testing.assert_allclose([image.width, image.height], 4.0)
+    np.testing.assert_allclose([residual.width, residual.height], [2.0, 3.0])
+    assert figure_texts(figure)[1].startswith(
+        "Ellipse at the lower left: restoring beam, 4 arcsec, round; in the residual the "
+        "fitted beam, 3 × 2 arcsec, position angle 0°."
+    )
+    # A figure without a beam draws none.
+    figure = plot_sky_images(panels, l, m, "Two images")
+    assert not [ax.patches for ax in figure.axes if ax.images and len(ax.patches)]
+
+
 @pytest.mark.parametrize("n_planes", [1, 3, 4])
 def test_residual_histograms(n_planes):
     """The bars are the numbers of the pixels, and the lines the numbers that noise
@@ -475,9 +618,12 @@ def test_residual_histograms(n_planes):
     middle = np.searchsorted(edges, 0.0)
     expected = n * 0.25 / np.sqrt(2 * np.pi)  # at the middle of a Gaussian
     assert counts[middle] == pytest.approx(expected, rel=0.05)
-    (gaussian, *_) = [line for line in ax.lines if len(line.get_ydata()) > 100]
+    (gaussian, *_) = (line for line in ax.lines if len(line.get_ydata()) > 100)
     assert gaussian.get_ydata().max() == pytest.approx(expected)
-    assert "0.2 % beyond" in [text.get_text() for text in ax.texts]
+    assert "0.2 % beyond, up to 50 × the noise" in [
+        text.get_text().replace("\N{NO-BREAK SPACE}", " ").replace("\n", " ")
+        for text in ax.texts
+    ]
     legend = figure_texts(figure)[3:]
     assert ("Gaussian with the noise that the weights give" in legend) == (n_planes > 1)
     assert "Not drawn" not in figure_texts(figure)[2]
@@ -505,7 +651,10 @@ def test_residual_histograms_of_data_without_noise():
     figure = plot_residual_histograms(planes[:2], title, explanation="Bins.")
     _check(figure, 2)
     _, explanation, *legend = figure_texts(figure)
-    assert legend == ["Pixels of the residual", "Gaussian with the noise of the image"]
+    assert legend == [
+        "Pixels of the residual",
+        "Gaussian with the noise of the residual",
+    ]
     assert explanation == (
         "Bins. Not drawn, because it lies outside of the plot: the Gaussian with the "
         "noise that the weights give (pJy per beam: 360 in Stokes I, 320 in Stokes Q)."
@@ -577,7 +726,7 @@ def test_sources_and_mask():
 @pytest.mark.parametrize("corner", [(0.0, 0.0), (900 * ARCSEC, -1400 * ARCSEC)])
 def test_known_sky_comparison(shape, n_rows, corner):
     """The two images share their scale, all planes with a sign have one, and so have the
-    errors. The largest error is written and circled."""
+    errors. The error of a vector has no sign. The note is not written over its circle."""
     rng = np.random.default_rng(4)
     l = _axis(shape[0], -ARCSEC) + corner[0]  # noqa: E741
     m = _axis(shape[1], ARCSEC) + corner[1]
@@ -587,6 +736,8 @@ def test_known_sky_comparison(shape, n_rows, corner):
         error = 1e-4 * rng.normal(size=shape).clip(-3, 3)
         error[3 + index, 5] = -1e-3 * (index + 1)
         error[-1, -1] = np.nan
+        if index == 4:
+            error = np.abs(error)
         rows.append(
             {
                 "name": "Linear polarization"
@@ -599,9 +750,14 @@ def test_known_sky_comparison(shape, n_rows, corner):
                 "stretch": "asinh",
                 "noise": 2e-4,
                 "at_least": 0.5 if index == 4 else None,
+                "is_length": index == 4,
+                "note": f"error {index}",
+                "circle": (l[3 + index], m[5 if index else -5]),
             }
         )
-    marks = [(l[8], m[8], "1"), (l[-9], m[10], "2")] if n_rows == 2 else ()
+    # The third one lies outside of the image.
+    marks = [(l[8], m[8], "A"), (l[-9], m[10], "B"), (2 * l[0] - l[4], m[8], "C")]
+    marks = marks if n_rows == 2 else ()
     # To the right and to the left of the first circle: its number is written above it.
     beside = np.ptp(l) / 8
     circles = [(l[8] + side * beside, m[8]) for side in (-1, 1)] if marks else ()
@@ -623,30 +779,33 @@ def test_known_sky_comparison(shape, n_rows, corner):
     limits = [ax.images[0].get_clim() for ax in images]
     for index, row in enumerate(rows):
         true_sky, restored, error = limits[3 * index : 3 * index + 3]
-        assert true_sky == restored and error == limits[2]
-        assert error == pytest.approx((-0.1 * n_rows, 0.1 * n_rows))  # per cent
+        lowest = 0.0 if index == 4 else -0.1 * n_rows
+        assert true_sky == restored
+        assert error == pytest.approx((lowest, 0.1 * n_rows))  # per cent
         assert (true_sky[0] < 0) == row["signed"]
         if row["signed"]:
             assert true_sky == limits[3]
         if index == 4:
             assert true_sky == (0.0, 500.0)  # mJy/beam, although the peak is 200
         ax = images[3 * index + 2]
-        (note,) = [" ".join(text.get_text().split()) for text in ax.texts]
-        assert note.replace("\N{NO-BREAK SPACE}", " ") == f"largest |F| 0.{index + 1} %"
-        (circle,) = [line for line in ax.lines if line.get_marker() == "o"]
+        (note,) = ax.texts
+        assert note.get_text() == f"error {index}"
+        (circle,) = (line for line in ax.lines if line.get_marker() == "o")
         frame = sky_frame(l, m)
-        place = (np.array([l[3 + index], m[5]]) - frame.origin) * frame.factor
+        place = (np.array(row["circle"]) - frame.origin) * frame.factor
         np.testing.assert_allclose(np.ravel(circle.get_data()), place)
+        # In a corner without the circle.
+        at = ax.transAxes.inverted().transform(ax.transData.transform(place))
+        assert np.any(np.abs(note.get_position() - at) > 0.5)
         restored = images[3 * index + 1]
-        assert [text.get_text() for text in restored.texts] == [m[2] for m in marks]
+        assert [text.get_text() for text in restored.texts] == ["A", "B"][: len(marks)]
         if marks:
             first = restored.texts[0]
             assert first.get_position()[0] == 0.0 and abs(first.get_position()[1]) == 6
             n_circles = [len(line.get_xdata()) for line in restored.lines]
-            assert sorted(n_circles) == [len(circles), len(marks)]
+            assert n_circles == [2, 2]
     explanation = figure_texts(figure)[2]
     assert "Grey: outside of the primary beam." in explanation
-    assert ("Circle at F" in explanation) == bool(marks)
     away = (
         "The middle is 15 arcmin east and 23.3 arcmin south of the centre of the image"
     )
@@ -691,9 +850,34 @@ def test_known_sky_comparison_with_scales_of_each_row():
     np.testing.assert_allclose(ends, [1.0, 1.0, 6.0, 1.0, 1.0, 3.0])
 
 
+@pytest.mark.parametrize(
+    "of_others, ends", [(1e-3, [1.0, 0.1, 0.1]), (3e-3, [1.0] * 3)]
+)
+def test_scales_of_the_errors_of_the_polarization(of_others, ends):
+    """They have one of their own if they are much smaller than those of Stokes I."""
+    shape = (40, 34)
+    l, m = _axis(shape[0], -ARCSEC), _axis(shape[1], ARCSEC)
+    rows = []
+    for label, largest in zip("IQU", (1e-2, of_others, 0.5 * of_others), strict=True):
+        error = np.zeros(shape)
+        error[4, 5] = largest
+        plane = {"known_sky": np.ones(shape), "restored": np.ones(shape)}
+        rows.append({"name": label, **plane, "error": error, "signed": label != "I"})
+    figure = plot_known_sky_comparison(rows, l, m, "The errors")
+    errors = [ax for ax in figure.axes if ax.images and ax.get_label() != "<colorbar>"]
+    found = [ax.images[0].get_clim()[1] for ax in errors[2::3]]
+    factor = {"F (%)": 100.0, "F (10\N{SUPERSCRIPT MINUS}\N{SUPERSCRIPT THREE})": 1e3}
+    units = [ax.get_ylabel() for ax in figure.axes if ax.get_ylabel().startswith("F (")]
+    values = [
+        100.0 * end / factor[unit] for end, unit in zip(found, units, strict=True)
+    ]
+    np.testing.assert_allclose(values, ends)
+
+
 @pytest.mark.parametrize("n_channel, stokes", [(3, "IQUV"), (60, "I"), (400, "IQUV")])
 def test_known_sky_errors_of_the_channels(n_channel, stokes):
-    """Each plane has a column. The noise is drawn if it is known."""
+    """Each plane has a column. The noise is drawn if it is known, and that of the weights
+    if it is given."""
     rng = np.random.default_rng(5)
     shape = (n_channel, len(stokes))
     largest = 2e-6 * (1 + rng.random(shape))
@@ -703,7 +887,7 @@ def test_known_sky_errors_of_the_channels(n_channel, stokes):
     arguments = (frequency, list(stokes), largest, 0.2 * largest)
     figure = plot_known_sky_errors(*arguments, noise, "The errors", "Against the sky")
     _check(figure, 2 * len(stokes))
-    assert figure.axes[0].get_ylabel().split("\n")[0].startswith("Largest |F|")
+    assert figure.axes[0].get_ylabel().split("\n")[0].startswith("Largest error")
     assert "noise of the image" in figure_texts(figure)
     drawn = figure.axes[0].lines[0].get_ydata()
     np.testing.assert_allclose(
@@ -712,6 +896,28 @@ def test_known_sky_errors_of_the_channels(n_channel, stokes):
     figure = plot_known_sky_errors(*arguments, np.nan * noise, "The errors")
     _check(figure, 2 * len(stokes))
     assert "noise of the image" not in figure_texts(figure)
+    # Multiples of the noise, with a line from which on they are errors.
+    is_faint = np.arange(n_channel) > 0.7 * (n_channel - 1)
+    figure = plot_known_sky_errors(
+        frequency,
+        list(stokes),
+        2e6 * largest,
+        0.2 * largest,
+        noise,
+        "The errors",
+        noise_of_weights=0.5 * noise,
+        clear_from=5.0,
+        shade=is_faint,
+    )
+    _check(figure, 2 * len(stokes))
+    of_largest, of_rms = figure.axes[0], figure.axes[len(stokes)]
+    assert of_largest.get_ylabel().split() == ["Largest", "error", "/", "noise"]
+    assert set(of_largest.lines[1].get_ydata()[:1]) == {5.0}
+    factor = 0.2 * largest[0, 0] / of_rms.lines[0].get_ydata()[0]
+    np.testing.assert_allclose(factor * of_rms.lines[1].get_ydata()[0], 4e-7)
+    np.testing.assert_allclose(factor * of_rms.lines[2].get_ydata()[0], 2e-7)
+    assert "noise that the weights give" in figure_texts(figure)
+    assert all(ax.patches for ax in figure.axes)
 
 
 @pytest.mark.parametrize(
@@ -719,29 +925,41 @@ def test_known_sky_errors_of_the_channels(n_channel, stokes):
     [
         (None, ["restoring beam"], None),
         # 2 arcsec: beside the mark of the beam
-        (1 / (2 * ARCSEC), ["restoring beam", "shortest baseline"], "hold nothing"),
-        (1 / (100 * ARCSEC), ["restoring beam", "shortest baseline"], "hold nothing"),
+        (1 / (2 * ARCSEC), ["restoring beam", "shortest baseline"], "are not measured"),
+        (1 / (100 * ARCSEC), ["restoring beam", "shortest baseline"], "has guessed"),
         (1 / (1e4 * ARCSEC), ["restoring beam"], "than those shown, 167 arcmin."),
     ],
 )
 def test_error_of_angular_scales(shortest_baseline, names, sentence):
     scale = np.geomspace(300, 2, 20) * ARCSEC
-    curves = [("I", scale, 1e-3 * (scale / scale[0])), ("Q", scale, np.full(20, 0.02))]
+    ratio = 1e-3 * (scale / scale[0])
+    curves = [("I", scale, ratio, 0.5 * ratio), ("Q", scale, np.full(20, 0.02), None)]
+    beam = [2.2 * ARCSEC, 2 * ARCSEC, 0]
     figure = plot_error_of_angular_scales(
-        curves, "Error", "3 GHz", None, [2.2 * ARCSEC, 2 * ARCSEC, 0], shortest_baseline
+        curves, "Error", "3 GHz", None, beam, shortest_baseline
     )
     _check(figure, 1)
     ax = figure.axes[0]
     assert [text.get_text() for text in ax.texts] == names
     assert ax.get_xlabel() == "Angular scale (arcsec)" and "(%)" in ax.get_ylabel()
-    np.testing.assert_allclose(ax.lines[0].get_xdata(), scale / ARCSEC)
-    np.testing.assert_allclose(ax.lines[1].get_ydata(), 2.0)
+    of_i, noise_of_i, of_q, *marks = ax.lines
+    np.testing.assert_allclose(of_i.get_xdata(), scale / ARCSEC)
+    np.testing.assert_allclose(noise_of_i.get_ydata(), 0.5 * of_i.get_ydata())
+    np.testing.assert_allclose(of_q.get_ydata(), 2.0)
     explanation = " ".join(figure_texts(figure))
     assert sentence is None or sentence in explanation
-    marked = [line.get_xdata()[0] for line in ax.lines[2:]]
+    marked = [line.get_xdata()[0] for line in marks]
     assert marked[0] == pytest.approx(np.sqrt(4.4))
     if len(names) == 2:
         assert marked[1] == pytest.approx(1 / shortest_baseline / ARCSEC)
+    # An error as large as the sky has a line.
+    curves[1] = ("Q", scale, np.full(20, 2.0), None)
+    figure = plot_error_of_angular_scales(curves, "Error", beam=beam)
+    _check(figure, 1)
+    assert "Grey line: an error as large as the true sky" in " ".join(
+        figure_texts(figure)
+    )
+    np.testing.assert_allclose(figure.axes[0].lines[3].get_ydata(), 100.0)
 
 
 @pytest.mark.parametrize("n_source, known_noise", [(3, True), (50, True), (3, False)])
@@ -854,18 +1072,33 @@ def _summary_arguments(frequency, stokes, **changes):
 def test_deconvolution_summary():
     iterations = np.full((3, 2), 300.0)
     iterations[1, 0] = 0.0  # Stokes I of channel 1 was never deconvolved
+    codes = np.ones((3, 2))
+    codes[1, 0] = 7
+    text = "no pixel in the mask, and a long name of the reason"
     figure = plot_deconvolution_summary(
         **_summary_arguments(
             FREQUENCY,
             ["I", "Q"],
             iterations=iterations,
-            model_update_stop_code_counts={1: [2, 0, 2], 2: [1, 1, 4]},
+            imaging_stop_code=codes,
+            imaging_cycles=np.array([3, 1, 2]),
+            imaging_stop_descriptions={1: "limit of the iterations", 7: text},
+            model_update_stop_code_counts={1: [2, 0, 2], 2: [1, 1, 4], 4: [0, 0, 0]},
             threshold=np.full((3, 2), 2.5e-3),
         ),
         subtitle="t",
     )
     _check(figure, 4 + 3 * 2)  # one is the color bar of the model updates
     panels = _panels(figure)
+    ended = panels["Why the imaging cycles of each plane ended"]
+    names = [label.get_text().replace("\n", " ") for label in ended.get_yticklabels()]
+    assert names == ["limit of the iterations", text]
+    cycles = panels["Imaging cycles of each channel"]
+    np.testing.assert_array_equal(cycles.lines[0].get_ydata(), [3, 1, 2])
+    (bar,) = (ax for ax in figure.axes if ax.get_label() == "<colorbar>")
+    assert (
+        bar.get_ylim()[0] == 0.0
+    )  # The scale starts at 0, not at the smallest number.
     rows = _plane_panels(figure, "IQ")
     # the entropy was not calculated
     assert list(rows) == ["Iterations", "Largest residual", "Rms of the residual"]
@@ -892,6 +1125,44 @@ def test_deconvolution_summary():
     assert "5 of 6 planes were deconvolved" in texts[2]
 
 
+def test_deconvolution_summary_of_channels_that_are_alike():
+    """What is the same in all channels is a sentence, and a plane without an iteration has
+    no panels; without any iteration there is no figure."""
+    iterations = np.tile([300.0, 0.0], (3, 1))
+    arguments = _summary_arguments(
+        FREQUENCY,
+        ["I", "Q"],
+        iterations=iterations,
+        imaging_stop_code=np.tile([1, 7], (3, 1)),
+        imaging_stop_descriptions={1: "threshold reached", 7: "no pixel in the mask"},
+        model_update_stop_code_counts={1: [2, 2, 2]},
+    )
+    figure = plot_deconvolution_summary(**arguments)
+    _check(figure, 3)
+    assert list(_plane_panels(figure, "I")) == [
+        "Iterations",
+        "Largest residual",
+        "Rms of the residual",
+    ]
+    explanation = figure_texts(figure)[1]
+    for sentence in (
+        "3 of 6 planes were deconvolved.",
+        "Stokes Q had no iteration in any channel (no pixel in the mask).",
+        "The imaging cycles of all planes ended for the same reason: threshold reached.",
+        "All model updates ended for the same reason: iteration limit of the cycle.",
+        "Each channel had 2 imaging cycles.",
+    ):
+        assert sentence in explanation
+    # Two reasons, but the same ones in each channel.
+    arguments["model_update_stop_code_counts"] = {1: [2, 2, 2], 9: [1, 1, 1]}
+    figure = plot_deconvolution_summary(**arguments)
+    _check(figure, 3)
+    text = "for the same reasons: 2 × iteration limit of the cycle, 1 × code 9."
+    assert text in figure_texts(figure)[1]
+    nothing = {**arguments, "iterations": np.zeros((3, 2))}
+    assert plot_deconvolution_summary(**nothing) is None
+
+
 def test_deconvolution_summary_threshold_of_each_plane():
     frequency = np.array([1.0, 1.1, 1.2]) * 1e9
     figure = plot_deconvolution_summary(
@@ -904,7 +1175,7 @@ def test_deconvolution_summary_threshold_of_each_plane():
             threshold=np.array([[1e-3], [2e-3], [4e-3]]),
         )
     )
-    _check(figure, 2 + 4)  # no reason of a model update was recorded
+    _check(figure, 4)
     rows = _plane_panels(figure, "I")
     assert list(rows)[-1] == "Entropy of the residual"
     threshold = rows["Largest residual"]["I"].lines[-1].get_ydata()
@@ -912,25 +1183,29 @@ def test_deconvolution_summary_threshold_of_each_plane():
     assert not rows["Iterations"]["I"].patches
     for value in (None, 0.0):
         figure = plot_deconvolution_summary(
-            **_summary_arguments(frequency, ["I"], threshold=value)
+            **_summary_arguments(
+                frequency, ["I"], threshold=value, residual_rms=np.full((3, 1), np.nan)
+            )
         )
-        assert len(_plane_panels(figure, "I")["Largest residual"]["I"].lines) == 2
+        rows = _plane_panels(figure, "I")
+        assert len(rows["Largest residual"]["I"].lines) == 2
         assert "threshold" not in figure_texts(figure)
+        # The lowest panel has no value, but the frequencies of its column.
+        empty = rows["Rms of the residual"]["I"]
+        assert empty.get_xlim() == rows["Iterations"]["I"].get_xlim()
+        assert empty.get_xlim() == pytest.approx((0.99, 1.21))
 
 
 def test_deconvolution_summary_marks_a_residual_of_zero():
-    text = "the residual looks like noise after a long name of the reason"
     figure = plot_deconvolution_summary(
         **_summary_arguments(
             np.array([1e9]),
             ["I", "V"],
-            imaging_stop_code=np.full((1, 2), 2.0),
             peakres_start=np.array([[1.0, 0.0]]),
             peakres_final=np.array([[0.0, 0.0]]),
-            imaging_stop_descriptions={2: text},
         )
     )
-    _check(figure, 2 + 3 * 2)
+    _check(figure, 3 * 2)
     peak = _plane_panels(figure, "IV")["Largest residual"]["I"]
     zero = peak.lines[-1]
     assert zero.get_ydata()[0] == pytest.approx(peak.get_ylim()[0])
@@ -938,8 +1213,6 @@ def test_deconvolution_summary_marks_a_residual_of_zero():
         "A triangle at the lower end of an axis stands for 0."
         in (figure_texts(figure)[1])
     )
-    ended = _panels(figure)["Why the imaging cycles of each plane ended"]
-    assert ended.get_yticklabels()[0].get_text().replace("\n", " ") == text
 
 
 def test_deconvolution_summary_lines_break_between_spectral_windows():
@@ -950,13 +1223,14 @@ def test_deconvolution_summary_lines_break_between_spectral_windows():
             frequency,
             ["I"],
             iterations=iterations,
-            model_update_stop_code_counts={1: np.arange(1, 6)},
+            imaging_cycles=np.arange(5),
+            model_update_stop_code_counts={1: np.arange(1, 6), 2: np.arange(5)},
             entropy=np.ones((5, 1)),
             residual_rms=np.arange(5.0).reshape(5, 1),
             threshold=np.arange(1.0, 6.0).reshape(5, 1) * 1e-3,
         )
     )
-    _check(figure, 4 + 4)
+    _check(figure, 3 + 4)
     rows = _plane_panels(figure, "I")
     cycles = _panels(figure)["Imaging cycles of each channel"]
     for ax in [cycles, *(row["I"] for row in rows.values())]:
@@ -971,11 +1245,11 @@ def test_deconvolution_summary_lines_break_between_spectral_windows():
     updates = _panels(figure)[
         "Why the model updates of each channel ended (white: none)"
     ]
-    assert [mesh.get_array().size for mesh in updates.collections] == [3, 2]
+    assert [mesh.get_array().size for mesh in updates.collections] == [2 * 3, 2 * 2]
 
 
 def test_deconvolution_summary_of_many_channels():
-    """Lines with many points are thin and solid, without marks."""
+    """Lines with many points are thin and solid, with a few marks."""
     n = 200
     rng = np.random.default_rng(5)
     figure = plot_deconvolution_summary(
@@ -983,16 +1257,20 @@ def test_deconvolution_summary_of_many_channels():
             3e9 + 1e6 * np.arange(n),
             list("IQUV"),
             iterations=rng.integers(0, 10**6, size=(n, 4)),
-            model_update_stop_code_counts={1: rng.integers(0, 9, n)},
+            imaging_stop_code=rng.integers(1, 3, size=(n, 4)),
+            imaging_cycles=rng.integers(1, 9, n),
+            model_update_stop_code_counts={k: rng.integers(0, 9, n) for k in (1, 2)},
             entropy=rng.uniform(size=(n, 4)),
         )
     )
     _check(figure, 4 + 4 * 4)
     rows = _plane_panels(figure, "IQUV")
-    for name, look in (("Rms of the residual", ("-", "")), ("Iterations", ("-", ""))):
-        for ax in rows[name].values():
+    for name in ("Rms of the residual", "Iterations"):
+        for ax, mark in zip(rows[name].values(), "os^D", strict=True):
             line = ax.lines[0]
-            assert (line.get_linestyle(), line.get_marker()) == look
+            assert (line.get_linestyle(), line.get_marker()) == ("-", mark)
+            first, every = line.get_markevery()
+            assert 8 <= len(range(first, n, every)) <= 9
     start = rows["Largest residual"]["I"].lines[1]
     assert (start.get_linestyle(), start.get_marker()) == ("None", ".")
 
@@ -1112,6 +1390,19 @@ def test_plane_maximum_detections_without_pixel_counts_or_noise():
         (detections.frequency == 100.005e9) & (detections.polarization == "I")
     ]
     assert row["significance"].iloc[0] == np.inf
+
+
+def test_image_statistics_of_a_mask_that_holds_all_pixels():
+    """The second line would lie on the first one."""
+    return_dict = _statistics_return_dict()
+    statistics = return_dict["image_statistics"]["sky_residual"]
+    for name in ("max", "mean"):
+        statistics[f"{name}_masked"] = statistics[name]
+    figure = plot_image_statistics(return_dict, "sky_residual", ["max", "mean"])
+    _check(figure, 4)
+    assert all(len(ax.lines) == 1 for ax in figure.axes)
+    _, explanation = figure_texts(figure)
+    assert explanation.startswith("All pixels are inside of the mask.")
 
 
 @pytest.mark.parametrize("n_window", [1, 24])
@@ -1275,8 +1566,10 @@ def test_image_statistics_per_spectral_window():
 def test_image_statistics_consistency_of_runs():
     reference = _statistics_return_dict()
     statistics = reference["image_statistics"]["sky_residual"]
+    statistics["std"] = 0.0 * statistics["rms"]
     changed = statistics.copy(deep=True)
     changed["max"][0, 3, 0] += 0.3  # max |max| is 30
+    changed["std"][0, 3, 0] = 5.0  # not a multiple of the 0 of the first run
     shorter = statistics.isel(frequency=slice(0, 10)).copy(deep=True)
     shorter["rms"][0, 0, 1] = 1.5
     shorter = shorter.drop_vars("min")
@@ -1302,6 +1595,7 @@ def test_image_statistics_consistency_of_runs():
         "Minimum",
         "Mean",
         "Rms",
+        "Standard deviation",
         "Robust noise (MAD)",
         "Maximum inside of the mask",
         "Rms inside of the mask",
@@ -1312,7 +1606,7 @@ def test_image_statistics_consistency_of_runs():
     assert title == "Statistics of the residual image: difference from 1 node"
     assert legend == ["2 nodes", "4 nodes", "5 nodes"]
     two, four, five = (line.get_xdata() for line in ax.lines)
-    np.testing.assert_allclose(two, [0.01] + 7 * [0.0])
+    np.testing.assert_allclose(two, [0.01, 0.0, 0.0, 0.0, np.nan, 0.0, 0.0, 0.0, 0.0])
     np.testing.assert_allclose(four[names.index("Rms")], 0.5)
     assert np.isnan(four[names.index("Minimum")])  # not in that run
     assert np.all(np.isnan(five))
@@ -1337,6 +1631,20 @@ def test_image_statistics_consistency_of_runs():
         plot_image_statistics(
             source, "sky_residual", layout="consistency", labels=["a"]
         )
+
+
+def test_image_statistics_of_an_empty_plane():
+    """A model that is 0 in all channels of a Stokes plane has no panels."""
+    return_dict = _statistics_return_dict()
+    statistics = return_dict["image_statistics"].pop("sky_residual")
+    is_first = xr.DataArray([1.0, 0.0], dims="polarization")
+    return_dict["image_statistics"]["sky_model"] = statistics * is_first
+    figure = plot_image_statistics(
+        return_dict, "sky_model", ["max", "rms"], unit="Jy/pixel"
+    )
+    _check(figure, 2)
+    assert list(_plane_panels(figure, "I")) == ["Maximum", "Rms"]
+    assert "Stokes Q: 0 in all pixels of all channels." in figure_texts(figure)[1]
 
 
 def test_image_statistics_units_and_flux():
@@ -1389,6 +1697,12 @@ def test_cycle_convergence_of_one_channel():
     np.testing.assert_allclose(steps.get_ydata(), [0.18, 0.03, 0.005, 0.001, 0.001])
     assert threshold.get_ydata()[0] == pytest.approx(1e-3)
     np.testing.assert_allclose(ax_iterations.lines[0].get_xdata(), [1, 2, 3, 4])
+    assert ax_iterations.get_xlim()[0] == 0.8  # There is no model update 0.
+    first = {name: np.atleast_1d(values)[:2] for name, values in plane.items()}
+    first |= {"stokes": "I", "channel": "channel 0", "threshold": None}
+    figure = plot_cycle_convergence([first], "Two model updates")
+    ticks = [t for t in figure.axes[1].get_xticks() if 0.8 < t < 2.2]
+    assert ticks == [1.0, 2.0]
     np.testing.assert_allclose(ax_flux.lines[0].get_ydata(), plane["model_flux"])
     assert figure_texts(figure)[-1] == "Stokes I"
 
@@ -1442,9 +1756,11 @@ def test_fit_of_the_model(n_lines, n_updates):
     assert len(legend) == (1 if n_lines == 40 else n_lines + 1)
 
 
-@pytest.mark.parametrize("n_channel", [2, 9])
-def test_cycle_convergence_of_many_channels(n_channel):
-    """Each Stokes parameter has its row, each channel its line."""
+@pytest.mark.parametrize("n_channel, brightest", [(2, 0), (9, 3), (9, 8)])
+def test_cycle_convergence_of_many_channels(n_channel, brightest):
+    """Each Stokes parameter has its row, each channel its line. Of many channels that with
+    the most flux and that with the largest residual at the end, here the last one, are
+    told from the others."""
     planes = [
         {
             "stokes": stokes,
@@ -1453,7 +1769,8 @@ def test_cycle_convergence_of_many_channels(n_channel):
             "cycle_threshold": np.geomspace(0.5, 1e-3, 4),
             "threshold": None,
             "iterations": [10 + channel, 20, 30, 40],
-            "model_flux": np.linspace(0.5, 1.0, 4) / (1 + 9 * number),
+            "model_flux": np.linspace(0.5, 1.0 + (channel == brightest), 4)
+            / (1 + 9 * number),
         }
         for channel in range(n_channel)
         for number, stokes in enumerate("IQ")
@@ -1462,12 +1779,35 @@ def test_cycle_convergence_of_many_channels(n_channel):
     _check(figure, 6)
     panels = _panels(figure)
     row = panels["Stokes Q: iterations"].lines
-    assert [line.get_ydata()[0] for line in row] == [10 + c for c in range(n_channel)]
-    texts = figure_texts(figure)
+    _, explanation, *legend = figure_texts(figure)
     if n_channel == 2:
-        assert texts[-2:] == ["channel 0", "channel 100"]
+        assert [line.get_ydata()[0] for line in row] == [10, 11]
+        assert legend == ["channel 0", "channel 100"]
+        return
+    # The two lie above the others, in the order of the channels.
+    others = [channel for channel in range(9) if channel not in (brightest, 8)]
+    drawn = [*others, *sorted({brightest, 8})]
+    assert [line.get_ydata()[0] for line in row] == [10 + channel for channel in drawn]
+    numbers = ", ".join(str(100 * channel) for channel in range(9))
+    assert explanation.endswith(f"The lines are those of channels {numbers}.")
+    looks = {(line.get_linewidth(), line.get_marker()) for line in row[: len(others)]}
+    assert (
+        len(looks) == 1
+        and not {
+            (line.get_linewidth(), line.get_marker()) for line in row[len(others) :]
+        }
+        & looks
+    )
+    if brightest == 8:
+        names = [
+            "channel 800: the most flux in the model and the largest residual at the end"
+        ]
     else:
-        assert texts[-1].endswith("One line for each of 9 channels.")
+        names = [
+            "channel 300: the most flux in the model",
+            "channel 800: the largest residual at the end",
+        ]
+    assert legend == [*names, "the other channels"]
 
 
 def test_continuum_selection():

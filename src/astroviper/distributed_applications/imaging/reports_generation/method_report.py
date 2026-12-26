@@ -100,7 +100,13 @@ def grid_of_run(parameters):
     "support", "is_of_psf"}`` (the gridder's class; the last ones for a gridded run with an
     image grid), or None without them. ``"is_of_psf"`` tells that the uv grid is only that
     of the point spread function: a gridder with the beams of the antennas has another one
-    for the images."""
+    for the images.
+
+    Parameters
+    ----------
+    parameters : dict or None
+        The arguments of the run.
+    """
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
@@ -135,7 +141,17 @@ def grid_of_run(parameters):
 def derived_parameters(parameters, grid, measurement_equation=None):
     """The image grid, the imaging transform, the w term, the uv grid and the model
     visibilities of the run, worked out from its parameters and from the record of a run
-    with beam models."""
+    with beam models.
+
+    Parameters
+    ----------
+    parameters : dict
+        The arguments of the run.
+    grid : dict or None
+        From :func:`grid_of_run`.
+    measurement_equation : dict, optional
+        ``return_dict["measurement_equation"]``.
+    """
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
         uv_grid_limit,
     )
@@ -148,9 +164,9 @@ def derived_parameters(parameters, grid, measurement_equation=None):
         size = [int(n) for n in np.ravel(image_params["image_size"])]
         cell = np.abs(np.asarray(image_params["cell_size"], dtype=np.float64).ravel())
         derived["image"] = (
-            f'{size[0]} x {size[1]} pixels of {cell[0] * _ARCSEC:.6g}" x '
-            f"{cell[1] * _ARCSEC:.6g}\", {size[0] * cell[0] * _ARCSEC / 60:.4g}' x "
-            f"{size[1] * cell[1] * _ARCSEC / 60:.4g}'"
+            f"{size[0]} x {size[1]} pixels of {cell[0] * _ARCSEC:.6g} x "
+            f"{cell[1] * _ARCSEC:.6g} arcsec, {size[0] * cell[0] * _ARCMIN:.4g} x "
+            f"{size[1] * cell[1] * _ARCMIN:.4g} arcmin"
         )
     if grid["dft"]:
         derived["imaging transform"] = (
@@ -206,7 +222,14 @@ def derived_parameters(parameters, grid, measurement_equation=None):
 def node_task_timing_phases(grid, phases=None):
     """The phase layout of the node task timing: ``phases``, by default those of the node
     task of a cube, with the steps of a gridder that makes the images itself named as
-    such."""
+    such.
+
+    Parameters
+    ----------
+    grid : dict or None
+        From :func:`grid_of_run`.
+    phases : list, optional
+    """
     from astroviper.processing_functions.imaging.utils import IMAGING_TIMING_PHASES
 
     phases = phases or IMAGING_TIMING_PHASES
@@ -224,7 +247,13 @@ def node_task_timing_phases(grid, phases=None):
 
 
 def deconvolver_text(parameters):
-    """The deconvolver in words, as ``"Asp (Coral)"``."""
+    """The deconvolver in words, as ``"Asp (Coral)"``.
+
+    Parameters
+    ----------
+    parameters : dict
+        The arguments of the run.
+    """
     deconvolver = parameters.get("deconvolver", "hogbom")
     if deconvolver == "asp":
         controls = parameters.get("cycle_control_params") or {}
@@ -237,9 +266,24 @@ def deconvolver_text(parameters):
     return text
 
 
+def _automatic_mask_text(auto_mask_params):
+    """The thresholds of the automatic mask in words."""
+    from astroviper.processing_functions.image_analysis.make_auto_mask import (
+        AUTO_MASK_DEFAULTS,
+    )
+
+    params = {**AUTO_MASK_DEFAULTS, **auto_mask_params}
+    times = "\N{MULTIPLICATION SIGN}"
+    return (
+        f"automatic: what is above {params['noise_threshold']:g} {times} the noise and "
+        f"{params['sidelobe_threshold']:g} {times} the largest sidelobe, grown down to "
+        f"{params['low_noise_threshold']:g} {times} the noise"
+    )
+
+
 def method_rows(images, parameters):
     """How the image was made, for the table of
-    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`.
 
     Parameters
     ----------
@@ -262,9 +306,9 @@ def method_rows(images, parameters):
     if parameters.get("clean_mask") is not None:
         mask = f"given: {parameters['clean_mask']}"
     elif parameters.get("auto_mask_params") is not None:
-        mask = "automatic (auto_mask_params)"
+        mask = _automatic_mask_text(parameters["auto_mask_params"])
     else:
-        mask = f"none: where the primary beam is above {images.primary_beam_limit:g}"
+        mask = f"none: {searched_area(parameters)}"
     continuum = []
     if images.axis == "taylor_term":
         mode = parameters.get("continuum_mode", "mvc")
@@ -280,7 +324,7 @@ def method_rows(images, parameters):
 
 def correction_rows(images, parameters, grid, measurement_equation=None):
     """Which effects of the instrument the run corrected, for the table of
-    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`.
 
     The effects and their order are the same for all runs, so that the rows of two runs
     can be compared; a mosaic has two more. :data:`NOT_CORRECTED` names the effects that no
@@ -481,13 +525,12 @@ def add_measurement_equation(document, images, measurement_equation):
         caption=f"The radii are those at {highest:.6g} GHz, the highest frequency of the "
         "image, from the direction in which an antenna points.",
     )
-    document.table(
-        pd.DataFrame(
-            _assumption_rows(images, measurement_equation), columns=["", "value"]
-        ).set_index(""),
-        caption="What the imaging with the beam models assumed "
-        "(return_dict['measurement_equation']).",
-    )
+    with document.fold("What the imaging with the beam models assumed", in_pdf=True):
+        document.table(
+            pd.DataFrame(
+                _assumption_rows(images, measurement_equation), columns=["", "value"]
+            ).set_index("")
+        )
 
 
 def _row_of_beam_model(model, frequency):
@@ -585,8 +628,9 @@ def _square_text(side):
     return f"{size} \N{MULTIPLICATION SIGN} {size} {unit}"
 
 
-def primary_beam_limit(parameters):
-    """The level of the primary beam down to which the run images the sky."""
+def _limit_of_the_search(parameters):
+    """The level of the primary beam above which a run without a clean mask seeks the
+    emission; 0 for the whole image."""
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         complete_cycle_control_params,
     )
@@ -598,13 +642,82 @@ def primary_beam_limit(parameters):
         parameters.get("cycle_control_params") or {},
         wide_field=parameters.get("beam_models") is not None,
     )
-    # The imager takes 0.2 for the corrected image if there is no limit.
-    return float(controls.get("primary_beam_limit") or 0.2)
+    return float(controls.get("primary_beam_limit") or 0.0)
+
+
+def searched_area(parameters):
+    """Where a run without a clean mask seeks the emission, in words.
+
+    Parameters
+    ----------
+    parameters : dict
+        The arguments of the run.
+    """
+    limit = _limit_of_the_search(parameters)
+    if not limit:
+        return "the whole image"
+    return f"where the primary beam is at or above {limit:g}"
+
+
+def primary_beam_limit(parameters):
+    """The level of the primary beam down to which an image is corrected for it, and the
+    report compares it and seeks its sources: 0.2, as the imager takes it, for a run without
+    a limit.
+
+    Parameters
+    ----------
+    parameters : dict or None
+        The arguments of the run.
+    """
+    return _limit_of_the_search(parameters) or 0.2
+
+
+# The samples that the node tasks of a run with a report counted.
+_UV_GRID_COLUMNS = [
+    "uv_grid_samples",
+    "uv_grid_samples_outside",
+    "uv_grid_weight",
+    "uv_grid_weight_outside",
+]
+
+
+def _uv_grid_samples(return_dict):
+    """The sums of :data:`_UV_GRID_COLUMNS`, or ``None`` if they were not counted."""
+    frame = return_dict.get("timing_node_tasks")
+    if frame is None or not set(_UV_GRID_COLUMNS) <= set(frame.columns):
+        return None
+    return frame[_UV_GRID_COLUMNS].sum().to_numpy(float)
+
+
+def n_samples_used(return_dict):
+    """The visibilities that a run put on the uv grid, or ``None`` if it did not count
+    them.
+
+    Parameters
+    ----------
+    return_dict : dict
+        Of the run.
+    """
+    found = _uv_grid_samples(return_dict)
+    return None if found is None else int(found[0] - found[1])
 
 
 def add_uv_grid_coverage(document, return_dict, grid):
     """The samples beyond the uv grid, which the gridders leave out (the
-    ``uv_grid_*`` columns of the node task timing of a run with a report)."""
+    ``uv_grid_*`` columns of the node task timing of a run with a report).
+
+    Parameters
+    ----------
+    document : Report
+    return_dict : dict
+        Of the run.
+    grid : dict or None
+        From :func:`grid_of_run`.
+    """
+    from astroviper.distributed_applications.reports.figure_style import (
+        limit_text,
+        part_text,
+    )
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
         largest_cell,
         uv_grid_limit,
@@ -617,20 +730,14 @@ def add_uv_grid_coverage(document, return_dict, grid):
             "leaves samples out."
         )
         return
-    frame = return_dict.get("timing_node_tasks")
-    columns = [
-        "uv_grid_samples",
-        "uv_grid_samples_outside",
-        "uv_grid_weight",
-        "uv_grid_weight_outside",
-    ]
-    if frame is None or not set(columns) <= set(frame.columns):
+    found = _uv_grid_samples(return_dict)
+    if found is None:
         document.note(
-            "The samples beyond the uv grid were not counted (the node tasks "
-            "count them for a report)."
+            "The samples beyond the uv grid were not counted: only a run that makes a "
+            "report counts them."
         )
         return
-    samples, outside, weight, weight_outside = frame[columns].sum().to_numpy(float)
+    samples, outside, weight, weight_outside = found
     limit = ""
     if grid is not None and "n_uv" in grid:
         u_limit, v_limit = uv_grid_limit(
@@ -649,19 +756,20 @@ def add_uv_grid_coverage(document, return_dict, grid):
     if grid is not None and grid.get("is_of_psf"):
         left_out = "the point spread function"
     text = (
-        f"{int(outside):,} of {int(samples):,} samples ({outside / samples:.3%}), "
-        f"{weight_outside / weight:.3%} of the imaging weight, lie beyond the uv "
+        f"{int(outside):,} of {int(samples):,} samples ({part_text(outside / samples)}), "
+        f"{part_text(weight_outside / weight)} of the imaging weight, lie beyond the uv "
         f"grid{limit} and were left out of {left_out}: the beam is broader than the "
         "data's."
     )
+    frame = return_dict["timing_node_tasks"]
     uv_max = (
         frame["uv_grid_uv_max"].max() if "uv_grid_uv_max" in frame.columns else None
     )
     if uv_max and grid is not None and "n_uv" in grid:
-        # The cell at which the farthest sample is gridded (same grid size).
-        keep = largest_cell(uv_max, grid["n_uv"], grid["support"])
+        # At the same size of the grid.
+        cell = largest_cell(uv_max, grid["n_uv"], grid["support"])
         text += (
             f" The samples reach {uv_max / 1e3:.6g} kilo wavelengths: a cell of at "
-            f'most {keep * _ARCSEC:.4g}" keeps them all.'
+            f"most {limit_text(cell * _ARCSEC)} arcsec keeps them all."
         )
     document.note(text)

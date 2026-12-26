@@ -61,7 +61,7 @@ def test_html_report_of_a_monitored_tiled_run(tiled_image, tmp_path, report_figu
         monitor_resources_seconds=0.02,
         report="html",
     )
-    assert result["report"] == str(tmp_path / "tiled_report.html")
+    assert result["report"] == str(tmp_path / "tiled.img_report.html")
     text = _text(result["report"])
     headings = (
         "Processing",
@@ -94,7 +94,7 @@ def test_html_report_of_a_monitored_tiled_run(tiled_image, tmp_path, report_figu
 def test_no_report(tiled_image, tmp_path):
     result = _moments(tiled_image, str(tmp_path / "tiled.img.zarr"))
     assert result["report"] is None
-    assert not os.path.exists(tmp_path / "tiled_report.html")
+    assert not os.path.exists(tmp_path / "tiled.img_report.html")
 
 
 def test_notebook_report_and_a_failing_report(tiled_image, tmp_path, monkeypatch):
@@ -115,12 +115,12 @@ def test_notebook_report_and_a_failing_report(tiled_image, tmp_path, monkeypatch
     assert result["report"] is None  # logged; the moment maps are intact
     assert result["moments_image_store"] == out
     assert "SKY_MOMENT_MAXIMUM" in load_image(out).data_vars
-    assert not os.path.exists(tmp_path / "again_report.html")
+    assert not os.path.exists(tmp_path / "again.img_report.html")
 
 
 def test_pdf_report(tiled_image, tmp_path):
     result = _moments(tiled_image, str(tmp_path / "tiled.img.zarr"), report="pdf")
-    assert result["report"] == str(tmp_path / "tiled_report.pdf")
+    assert result["report"] == str(tmp_path / "tiled.img_report.pdf")
     with open(result["report"], "rb") as file:
         assert file.read(4) == b"%PDF"
 
@@ -141,7 +141,7 @@ def test_report_after_a_run_over_one_axis(tiled_image, tmp_path):
         n_mapping_parallelism={"frequency": 2},
     )
     path = module.moments_report(result, report="html")
-    assert path == str(tmp_path / "m_axis_report.html")
+    assert path == str(tmp_path / "m_axis.img_report.html")
     text = _text(path)
     assert "frequency chunk" in text
     assert (

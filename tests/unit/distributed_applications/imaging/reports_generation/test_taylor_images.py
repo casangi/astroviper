@@ -10,12 +10,16 @@ from astroviper.distributed_applications.imaging.reports_generation.taylor_image
     LARGEST_INDEX_ERROR,
     ContinuumChannels,
     KnownTaylorTerms,
-    SpectralIndex,
     TaylorNoise,
     continuum_channels,
+    spectral_index,
     statistics_of_taylor_images,
     statistics_of_the_deconvolution,
     taylor_images,
+    true_spectral_index,
+)
+from astroviper.distributed_applications.imaging.reports_generation.taylor_term_report import (
+    index_columns,
 )
 from astroviper.utils.io.image_store import write_zarr_image_store
 
@@ -229,6 +233,10 @@ def test_channels_of_a_run(noise_terms):
     assert channels.are_recorded and not channels.fits_each_pixel
     np.testing.assert_array_equal(channels.weights, np.outer(WEIGHTS, [1, 2]))
     np.testing.assert_allclose(channels.x, X)
+    assert channels.has_weight.all()
+    flagged = np.where(np.arange(5)[:, None] == 3, 0.0, channels.weights)
+    of_flagged = channels._replace(weights=flagged)
+    assert of_flagged.has_weight.tolist() == [True, True, True, False, True]
     channels = continuum_channels({}, {}, IMAGE_PARAMS, image)
     assert not channels.are_recorded and channels.fits_each_pixel
     for order in range(3):
@@ -343,7 +351,7 @@ def test_spectral_index_and_where_it_is_told(noise_terms):
 
     def index_of(brightness, alpha, terms, noise, pixels=(slice(None),) * 2):
         both = [brightness + terms[0], alpha * brightness + terms[1]]
-        return SpectralIndex(
+        return spectral_index(
             [plane[pixels] for plane in both], noise, "I", False, pixels
         )
 
@@ -361,7 +369,7 @@ def test_spectral_index_and_where_it_is_told(noise_terms):
     np.testing.assert_array_equal(part.value, index.value[pixels])
     np.testing.assert_array_equal(part.error, index.error[pixels])
     value, error = (plane[N_L // 2, N_M // 2] for plane in (index.value, index.error))
-    ((cell,),) = index.columns([[N_L // 2, N_M // 2]]).values()
+    ((cell,),) = index_columns(index, [[N_L // 2, N_M // 2]]).values()
     found = [
         float(x)
         for x in cell.replace("\N{MINUS SIGN}", "-").split(" \N{PLUS-MINUS SIGN} ")
@@ -381,4 +389,41 @@ def test_spectral_index_and_where_it_is_told(noise_terms):
     assert np.isnan(unknown.value).all()
     assert "too close together" in unknown.why_unknown
     assert "they cover 0.047\N{NO-BREAK SPACE}% of the reference" in unknown.why_unknown
-    assert unknown.columns([[3, 4]]) == {"spectral index": ["not known"]}
+    assert index_columns(unknown, [[3, 4]]) == {"spectral index": ["not known"]}
+
+
+@pytest.mark.parametrize("has_polynomial", [True, False])
+def test_spectral_index_of_an_mfs_image_away_from_the_centre(
+    noise_terms, has_polynomial
+):
+    """The primary beam falls with the frequency, which steepens the spectrum of a source
+    off the centre. In an image that is not corrected for the primary beam the index of the
+    sky comes from the terms divided by those of the beam, that of the known sky, too;
+    without these it is called what it is."""
+    alpha = -0.7
+    beams = _channels().primary_beam(np.hypot(L[:, None], M).ravel())
+    powers = X[None, :] ** np.arange(2)[:, None]
+    fit = np.linalg.solve((WEIGHTS * powers) @ powers.T, WEIGHTS * powers)
+    of_beam, of_sky = (
+        (fit @ planes).reshape(2, N_L, N_M)
+        for planes in (beams, beams * (1.0 + alpha * X)[:, None])
+    )
+    residual, primary_beam = noise_terms["flat"]
+    images = _dataset(1e-3 * residual, primary_beam)
+    if has_polynomial:
+        both = np.broadcast_to(of_beam[None, :, None], (1, 2, 2, N_L, N_M))
+        images["PRIMARY_BEAM_TAYLOR"] = (TERMS, both.copy())
+    noise = TaylorNoise(images, _channels("mfs"), LIMIT)
+    index = spectral_index(list(of_sky), noise, "I", False)
+    assert index.is_of_sky == has_polynomial
+    pixel = np.unravel_index(np.argmin(np.abs(primary_beam - 0.79)), (N_L, N_M))
+    true = true_spectral_index(of_sky[(..., *pixel)], noise, False, pixel)
+    np.testing.assert_allclose(true, index.value[pixel], rtol=1e-12)
+    if has_polynomial:
+        assert index.value[pixel] == pytest.approx(alpha, abs=0.02)
+        assert index.name == "spectral index"
+    else:
+        steeper = of_beam[(1, *pixel)] / of_beam[(0, *pixel)]
+        assert steeper < -0.4
+        assert index.value[pixel] == pytest.approx(alpha + steeper, abs=0.05)
+        assert index.name == "spectral index of the sky times the primary beam"

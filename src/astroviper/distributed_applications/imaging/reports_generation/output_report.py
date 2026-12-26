@@ -49,16 +49,18 @@ def add_output_image(document, image_store, output_image_format, available):
     from astroviper.distributed_applications.reports.report import (
         add_dataset_tables,
         add_schema_check,
-        add_tree,
+        file_name,
     )
 
     document.section("Output image dataset")
+    is_fits = output_image_format == "fits"
     document.text(
-        f"Image store {image_store} ({output_image_format}); the variables kept: "
-        + ", ".join(sorted(available))
-        + "."
+        f"The images are {'FITS files in the directory' if is_fits else 'in the Zarr store'}"
+        f" {file_name(image_store)}."
     )
-    if output_image_format == "fits":
+    with document.fold("The variables that the run kept"):
+        document.text(f"{', '.join(sorted(available))}.")
+    if is_fits:
         from astropy.io import fits
 
         rows = {}
@@ -66,10 +68,10 @@ def add_output_image(document, image_store, output_image_format, available):
             if name.endswith(".fits"):
                 header = fits.getheader(os.path.join(image_store, name))
                 rows[name] = {key: header.get(key, "") for key in FITS_HEADER_KEYS}
-        document.table(
-            pd.DataFrame.from_dict(rows, orient="index").rename_axis("file").T,
-            caption="The FITS files written, with their main header keys.",
-        )
+        with document.fold("The FITS files with their main header keys"):
+            document.table(
+                pd.DataFrame.from_dict(rows, orient="index").rename_axis("file").T
+            )
         if any(".tt" in name for name in rows):
             document.note(
                 "XRADIO opens the file of each Taylor term as an image of its own: the "
@@ -84,7 +86,18 @@ def add_output_image(document, image_store, output_image_format, available):
         img_xds = xradio.image.open_image(files)
     else:
         img_xds = xradio.image.open_image(image_store)
-    add_dataset_tables(document, img_xds, "the output image dataset")
+    add_schema_check(document, xradio.image.check_image(img_xds), "The image dataset")
+    add_dataset_tables(document, img_xds, "the image dataset")
+    with document.fold("The data groups and the attributes of the image dataset"):
+        _add_attributes(document, img_xds)
+
+
+def _add_attributes(document, img_xds):
+    """The data groups, the attributes and the schema version of an image dataset."""
+    import xradio.image
+
+    from astroviper.distributed_applications.reports.report import add_tree
+
     add_tree(
         document,
         dict(img_xds.attrs.get("data_groups", {})),
@@ -115,4 +128,3 @@ def add_output_image(document, image_store, output_image_format, available):
         f"Schema version {img_xds.attrs.get('schema_version')} (this XRADIO's "
         f"{getattr(xradio.image.schema, 'IMAGE_SCHEMA_VERSION', '?')})."
     )
-    add_schema_check(document, xradio.image.check_image(img_xds), "The image dataset")

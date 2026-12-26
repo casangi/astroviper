@@ -267,8 +267,9 @@ def simulate_processing_set(
         inside ps_store), "image_size": [n_l, n_m], "cell_size": [dl, dm] (radians, the
         ``image_params`` convention of ``image_cube_single_field``),
         "phase_direction": [ra, dec] radians (default: the phase centre),
-        "polarization_coords": Stokes labels (default all four when four
-        correlations are simulated, else ``["I"]``), "time_index": which
+        "polarization_coords": Stokes labels (default those that the
+        simulated correlations hold: all four for four correlations, I and V
+        for RR and LL, I and Q for XX and YY, I for one), "time_index": which
         time sample of time-dependent fluxes and positions to draw
         (default 0)}``.  Point sources are added to the pixel they fall in.
         For an extended component the value of a pixel is the integral of the
@@ -403,8 +404,9 @@ def simulate_processing_set(
     report : str, optional
         Make a report of the run: ``"html"`` (one self contained file) or
         ``"pdf"``, written next to the output store as
-        ``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``
-        gives ``cube_report.html``), or ``"notebook"``, displayed in the
+        ``<name>_report.html`` or ``<name>_report.pdf``, ``<name>`` being the
+        output store without ``.zarr`` (``cube.img.zarr`` gives
+        ``cube.img_report.html``), or ``"notebook"``, displayed in the
         calling Jupyter notebook. The report has a processing section common
         to all distributed applications (performance measures, timing, task
         stream, task times and, with ``monitor_resources_seconds``, the CPU,
@@ -412,10 +414,12 @@ def simulate_processing_set(
         and a results section of the application's own; the products it
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. Each figure of an
-        ``html`` or ``pdf`` report is also a PNG and a PDF file in
+        ``html`` or ``pdf`` report is also a PNG file in
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. The reports of ``image_cube_single_field``,
+        the results intact. It takes from about ten seconds to a minute, the
+        longest for images of thousands of pixels and for hundreds of
+        channels. The reports of ``image_cube_single_field``,
         ``image_cube_mosaic``, ``image_continuum_single_field`` and
         ``simulate_processing_set`` tell the parameters of the call and the
         kernels that ran: for them a ``kernels`` selection without a
@@ -1428,6 +1432,7 @@ def _resolve_sky_image_params(
         return None
     from astroviper.processing_functions.simulation.sky_components import (
         polarization_basis_of,
+        stokes_of_correlations,
     )
 
     params = dict(sky_image_params)
@@ -1464,7 +1469,7 @@ def _resolve_sky_image_params(
     phase_direction = np.asarray(phase_direction, dtype=np.float64).reshape(2)
     stokes = params.get("polarization_coords")
     if stokes is None:
-        stokes = list(_STOKES_LABELS) if len(polarization) == 4 else ["I"]
+        stokes = stokes_of_correlations(polarization) or ["I"]
     stokes = [str(label).upper() for label in stokes]
     bad = [label for label in stokes if label not in _STOKES_LABELS]
     if bad:

@@ -36,7 +36,15 @@ class RunInput(NamedTuple):
     n_antennas : int
         The largest number of antennas of a Measurement Set.
     time_range : tuple of float
-        The first and the last time in seconds since 1970, UTC.
+        The start of the first integration and the end of the last one in seconds since
+        1970, UTC.
+    n_integrations : int
+        Those at the same time in several Measurement Sets count once.
+    time_on_source : float
+        The seconds that these integrations take together.
+    n_samples : int
+        The visibilities of all pairs of different antennas, times and channels, also the
+        flagged ones.
     spectral_windows : list of tuple
         ``(first channel, last channel, number of channels, width of a channel)`` of the
         different spectral windows, the frequencies in Hz.
@@ -57,6 +65,9 @@ class RunInput(NamedTuple):
     telescope: str
     n_antennas: int
     time_range: tuple
+    n_integrations: int
+    time_on_source: float
+    n_samples: int
     spectral_windows: list
     centre: str
     centre_direction: object
@@ -94,7 +105,7 @@ def read_input(parameters):
         summary = ps_xdt.xr_ps.summary(data_group_name=group)
         sets = [ps_xdt[name] for name in ps_xdt]
         antennas = [ms_xdt["antenna_xds"] for ms_xdt in sets]
-        times = [ms_xdt["time"].values for ms_xdt in sets]
+        time_range, n_integrations, time_on_source = _integrations(sets)
         centre, direction = _centre(ps_xdt, group)
         uvw, shortest = _baselines(sets, group)
         return RunInput(
@@ -107,10 +118,10 @@ def read_input(parameters):
             },
             telescope=str(antennas[0].attrs.get("overall_telescope_name", "")),
             n_antennas=max(xds.sizes["antenna_name"] for xds in antennas),
-            time_range=(
-                float(min(time.min() for time in times)),
-                float(max(time.max() for time in times)),
-            ),
+            time_range=time_range,
+            n_integrations=n_integrations,
+            time_on_source=time_on_source,
+            n_samples=sum(_n_samples(ms_xdt) for ms_xdt in sets),
             spectral_windows=sorted({_spectral_window(ms_xdt) for ms_xdt in sets}),
             centre=centre,
             centre_direction=direction,
@@ -136,6 +147,40 @@ def _open(parameters):
             msv2_open_options=parameters.get("msv2_open_options"),
         )
     return open_processing_set(ps_store, scan_intents=scan_intents)
+
+
+def _integrations(sets):
+    """The start of the first and the end of the last integration, the number of the
+    integrations and the seconds that they take together. A set has one length for all its
+    integrations; those that are shorter, as the last one of a scan of averaged data, are
+    nearer to their neighbours than this length, and no second counts twice."""
+    times, lengths = [], []
+    for ms_xdt in sets:
+        time = np.asarray(ms_xdt["time"].values, dtype=np.float64)
+        length = ms_xdt["time"].attrs.get("integration_time")
+        length = length.get("data") if isinstance(length, dict) else length
+        if length is None or not np.ravel(length)[0] > 0:
+            length = np.median(np.diff(time)) if time.size > 1 else 0.0
+        times.append(time)
+        lengths.append(np.full(time.size, float(np.ravel(length)[0])))
+    time, length = np.concatenate(times), np.concatenate(lengths)
+    # The same time in two sets may differ by its rounding.
+    n_integrations = len(np.unique(np.round(time, 3)))
+    order = np.argsort(time - 0.5 * length)
+    start = (time - 0.5 * length)[order]
+    end = np.maximum.accumulate((time + 0.5 * length)[order])
+    counted = np.append(start[0], end[:-1])
+    seconds = float(np.sum(end - np.maximum(start, counted), where=end > counted))
+    return (float(start[0]), float(end[-1])), n_integrations, seconds
+
+
+def _n_samples(ms_xdt):
+    """The visibilities of a set without those of an antenna with itself."""
+    first, second = (
+        ms_xdt[f"baseline_antenna{number}_name"].values for number in (1, 2)
+    )
+    n_baselines = int(np.count_nonzero(first != second))
+    return ms_xdt.sizes["time"] * n_baselines * ms_xdt.sizes["frequency"]
 
 
 def _spectral_window(ms_xdt):
@@ -187,8 +232,8 @@ def _baselines(sets, group):
 
 
 def add_input(document, run_input, images):
-    """The input of the run: what its Measurement Sets have in common and a table of what
-    differs, their data groups, and for an image of one field this field against the image.
+    """The input of the run: for an image of one field this field against the image, and in
+    a fold what the Measurement Sets have in common, what differs, and their data groups.
 
     Parameters
     ----------
@@ -196,21 +241,35 @@ def add_input(document, run_input, images):
     run_input : RunInput
     images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
     """
+    from astroviper.distributed_applications.reports.figure_style import count_text
+    from astroviper.distributed_applications.reports.report import file_name
+
+    document.subsection("Input")
+    text = (
+        f"The run read {count_text(len(run_input.summary), 'Measurement Sets')} of "
+        f"{file_name(run_input.ps_store)}."
+    )
+    if images.phase_centers is None:
+        text += f" {run_input.centre}{_distance_text(run_input, images)}."
+    document.text(text)
+    with document.fold("The Measurement Sets and their data groups"):
+        _add_measurement_sets(document, run_input)
+
+
+def _add_measurement_sets(document, run_input):
+    """The table of the Measurement Sets and the tree of their data groups."""
     import pandas as pd
 
     from astroviper.distributed_applications.reports.report import add_tree
 
-    document.subsection("Input")
     summary = run_input.summary.set_index("name")
     n_sets = len(summary)
     texts = summary.map(_cell_text)
     texts = texts.loc[:, ~texts.isin(["", "---"]).all()]
     same = [column for column in texts if texts[column].nunique() == 1]
     document.text(
-        f"The run read {run_input.ps_store}: {n_sets} Measurement "
-        f"Set{'s' if n_sets > 1 else ''} of the data group {run_input.data_group!r}, "
-        f"selected with scan_intents = {run_input.scan_intents!r}. This is the table of "
-        "ps_xdt.xr_ps.summary()."
+        "The table of ps_xdt.xr_ps.summary(), for the Measurement Sets with "
+        f"scan_intents = {run_input.scan_intents!r}."
     )
     document.table(
         pd.DataFrame(
@@ -246,8 +305,6 @@ def add_input(document, run_input, images):
         groups,
         caption=f"The data groups (the run imaged {run_input.data_group!r}).",
     )
-    if images.phase_centers is None:
-        document.text(f"{run_input.centre}{_distance_text(run_input, images)}.")
 
 
 def _cell_text(value):
@@ -269,13 +326,17 @@ def _distance_text(run_input, images):
     """How far the centre of the image is from the field in the middle."""
     from astropy.coordinates import SkyCoord
 
+    from astroviper.distributed_applications.reports.figure_style import number_text
+
     if images.centre is None:
         return ""
     direction, frame = images.centre
     image = SkyCoord(*direction, unit="rad", frame=frame)
+    distance = run_input.centre_direction.separation(image)
     # Two directions that are the same differ by their rounding.
-    distance = round(run_input.centre_direction.separation(image).arcsec, 6)
+    if distance.rad < 1e-3 * images.cell_size:
+        return ", the centre of the image"
     return (
         f"; the centre of the image is at {image.to_string('hmsdms', precision=3)} "
-        f'({frame}), {distance:.4g}" from it'
+        f"({frame}), {number_text(distance.arcsec)} arcsec from it"
     )

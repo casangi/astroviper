@@ -24,7 +24,9 @@ _ROUND_COLUMNS = (
 )
 
 
-def find_continuum_ultra_report(return_dict, report_store, report="html"):
+def find_continuum_ultra_report(
+    return_dict, report_store, report="html", figure_formats=("png",)
+):
     """Make the report of a ``find_continuum_ultra`` run.
 
     The processing section is the one of every distributed application
@@ -44,6 +46,10 @@ def find_continuum_ultra_report(return_dict, report_store, report="html"):
         The report is ``<report_store>_report.html`` (or ``.pdf``).
     report : str, optional
         ``"html"`` (default), ``"pdf"`` or ``"notebook"``.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that ``"html"`` and ``"pdf"`` write of each figure
+        (:class:`~astroviper.distributed_applications.reports.report.Report`). Default
+        ``("png",)``.
 
     Returns
     -------
@@ -87,6 +93,7 @@ def find_continuum_ultra_report(return_dict, report_store, report="html"):
         report,
         path,
         subtitle=f"Run directory {report_store}, report made {stamp}.",
+        figure_formats=figure_formats,
     ) as document:
         add_processing_section(
             document,

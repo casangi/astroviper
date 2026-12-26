@@ -14,13 +14,15 @@ from astroviper.processing_functions.image_analysis.known_sky_comparison import 
     compare_with_known_sky,
     comparison_of_region,
     convolve_with_restoring_beam,
-    error_of_angular_scales,
+    invented_flux,
     known_sky_error_statistics,
     known_sky_on_image,
     linear_polarization,
     polarization_angle_error,
     region_of_emission,
+    rms_at_angular_scales,
     shared_pixels,
+    without_compact_sources,
 )
 
 CELL = np.radians(0.5 / 3600)
@@ -233,6 +235,98 @@ def test_source_near_an_edge_and_the_pole(turned_to_north):
     assert errors(not turned_to_north)[1:3].min() > 0.02
 
 
+def test_largest_error_as_a_multiple_of_the_noise():
+    """At the edge of the primary beam a larger difference is only a peak of the noise,
+    which is 0.001 Jy/beam in the centre."""
+    img_xds, noise = images(True), 0.001
+    edge = (5, 60)
+    at_edge = primary_beam()[edge]
+    img_xds["SKY_RESTORED"][(0, slice(None), slice(None), *edge)] += 0.03
+    comparison = compare_with_known_sky(
+        img_xds,
+        known_sky_on_image(known_sky()["SKY"], img_xds),
+        primary_beam_corrected=True,
+        primary_beam_limit=0.15,
+        **FFT,
+    )
+    pixels = {"l": img_xds["l"].values, "m": img_xds["m"].values}
+    level = xr.DataArray(primary_beam(), dims=("l", "m"), coords=pixels)
+
+    def noise_of(stokes):
+        # Two planes have the rms of their noise.
+        return (3.0 if stokes == ["V"] else 1.0) * noise / level
+
+    peak = comparison["PEAK"].values[0]
+    alone = known_sky_error_statistics(comparison).isel(time=0)
+    np.testing.assert_allclose(
+        alone["LARGEST_ERROR"].sel(polarization="I").values, 0.03 / peak, rtol=1e-10
+    )
+    assert alone["LARGEST_ERROR_TIMES_NOISE"].isnull().all()
+    assert alone["KNOWN_SKY_TIMES_NOISE"].isnull().all()
+    numbers = known_sky_error_statistics(comparison, noise_of).isel(time=0)
+    numbers = numbers.transpose("frequency", "polarization", "axis")
+    here = primary_beam()[IMAGE_ERROR[0]]
+    assert 0.03 * at_edge < 0.02 * here
+    for stokes, size, factor, place in (
+        ("I", 0.02, here / noise, IMAGE_ERROR[0]),
+        ("V", 0.03, at_edge / (3.0 * noise), edge),
+        (LINEAR_POLARIZATION, 0.03 * np.sqrt(2.0), at_edge / noise, edge),
+    ):
+        plane = numbers.sel(polarization=stokes)
+        np.testing.assert_allclose(plane["LARGEST_ERROR"], size / peak, rtol=1e-10)
+        np.testing.assert_allclose(
+            plane["LARGEST_ERROR_TIMES_NOISE"], [size * factor] * 2, rtol=1e-10
+        )
+        expected = [[pixels[axis][k] for axis, k in zip("lm", place, strict=True)]] * 2
+        np.testing.assert_array_equal(plane["LARGEST_ERROR_PLACE"].values, expected)
+    # What the noise adds to the rms: with the same pixels as the rms of the errors.
+    compared = comparison["COMPARED"].values[0, 0]
+    of_noise = noise * np.sqrt((primary_beam()[compared] ** -2.0).mean())
+    np.testing.assert_allclose(
+        numbers["NOISE"].isel(frequency=1).values,
+        of_noise * np.array([1.0, 1.0, 1.0, 3.0, np.sqrt(2.0)]),
+        rtol=1e-12,
+    )
+    brightest = expected_sky(True)[0, :, 0] * primary_beam() / noise
+    brightest = np.where(comparison["COMPARED"].values[0], brightest, 0.0)
+    np.testing.assert_allclose(
+        numbers["KNOWN_SKY_TIMES_NOISE"].sel(polarization="I").values,
+        brightest.max(axis=(1, 2)),
+        rtol=1e-10,
+    )
+    # A region has the places of its own pixels, with the noise of the whole image.
+    region = {"l": slice(0, 20), "m": slice(50, 70)}
+    part = known_sky_error_statistics(comparison.isel(region), noise_of)
+    np.testing.assert_allclose(
+        part["LARGEST_ERROR_TIMES_NOISE"].sel(polarization="I").values,
+        [[0.03 * at_edge / noise] * 2],
+        rtol=1e-10,
+    )
+
+
+def test_flux_that_only_the_model_has():
+    """What the model holds where the known sky with the beam is fainter than the noise,
+    but not a component that is less than 5 times the noise."""
+    img_xds, noise = images(False), 0.001
+    faint = (80, 12)
+    img_xds["SKY_MODEL"][(0, slice(None), 0, *faint)] += 4 * noise
+    comparison = compare_with_known_sky(
+        img_xds,
+        known_sky_on_image(known_sky()["SKY"], img_xds),
+        primary_beam_corrected=False,
+        primary_beam_limit=0.15,
+        **FFT,
+    )
+    channel = {"time": 0, "frequency": 1}
+    found = invented_flux(
+        comparison.isel(channel), img_xds["SKY_MODEL"].isel(channel), lambda _: noise
+    )
+    np.testing.assert_allclose(found["INVENTED_FLUX"], MODEL_ERROR, atol=1e-12)
+    places = found["INVENTED_FLUX_PLACE"].values
+    np.testing.assert_allclose(places[0], np.array(MODEL_OFFSET) * CELL)
+    np.testing.assert_array_equal(np.isfinite(places[:, 0]), MODEL_ERROR > 0)
+
+
 def test_region_with_its_own_peak():
     """The errors in the region of the second source are parts of its brightness. A region
     without a source keeps the peak of the image."""
@@ -338,6 +432,29 @@ def test_planes_that_only_the_image_has():
     np.testing.assert_array_equal(on_image.values, expected)
 
 
+def test_pixels_of_the_known_sky_that_are_not_finite():
+    """They are counted, in the channel that has the most of them, and the pixels up to a
+    distance are left out with them in all planes; the edge of a known sky that is smaller
+    than the image is no such pixel."""
+    sky = known_sky((60, 58))["SKY"]
+    sky[0, 0, 1, 20, 30] = np.nan
+    sky[0, 1, 0, 40:42, 10] = [np.inf, np.nan]
+    alone = known_sky_on_image(sky, empty_sky())
+    assert alone.attrs == {"n_shared_pixels": 60 * 58, "n_unknown_pixels": 2}
+    outside = np.ones(SIZE, dtype=bool)
+    outside[18:78, 11:69] = False
+    assert np.isfinite(alone.values[0, 0, 0][~outside]).all()
+    wide = known_sky_on_image(sky, empty_sky(), margin=4.0)
+    assert wide.attrs == alone.attrs
+    l_pixel, m_pixel = np.indices(SIZE)
+    for channel, places in enumerate(([(38, 41)], [(58, 21), (59, 21)])):
+        distance = np.min(
+            [np.hypot(l_pixel - at[0], m_pixel - at[1]) for at in places], axis=0
+        )
+        for plane in wide.values[0, channel]:
+            np.testing.assert_array_equal(np.isnan(plane), outside | (distance <= 4.0))
+
+
 def test_grids_that_do_not_match():
     img_xds = empty_sky()
     l = img_xds["l"].values  # noqa: E741
@@ -397,30 +514,29 @@ def test_angle_of_the_linear_polarization():
     assert linear_polarization(planes) is planes
 
 
-def test_error_of_each_angular_scale():
-    """A wave has one angular scale, and a constant factor has all."""
+def test_rms_at_each_angular_scale():
+    """A wave has one angular scale, noise has all."""
     n_l, n_m = 96, 80
-    rng = np.random.default_rng(3)
-    sky = rng.normal(size=(n_l, n_m))
-    scale, ratio = error_of_angular_scales(0.1 * sky, sky, CELL, 4 * CELL, **FFT)
-    np.testing.assert_allclose(ratio, 0.1, rtol=1e-12)
+    noise = np.random.default_rng(3).normal(size=(n_l, n_m))
+    scale, sizes = rms_at_angular_scales(noise, CELL, 4 * CELL, **FFT)
     assert np.all(np.diff(scale) < 0)
     assert 4 * CELL < scale[-1] < 5 * CELL and scale[0] == pytest.approx(96 * CELL)
-    # The wave has 8 periods along l: 12 pixels each.
+    # The same with the sums over the rings written out, over the whole uv plane.
+    distance = np.hypot(np.fft.fftfreq(n_l)[:, None], np.fft.fftfreq(n_m))
+    power = np.abs(np.fft.fft2(noise)) ** 2 / (n_l * n_m) ** 2
+    edges = 2.0 ** ((np.arange(len(scale) + 1) - 0.5) / 3) / 96
+    expected = [
+        np.sqrt(power[(distance >= low) & (distance < high)].sum())
+        for low, high in zip(edges[:-1], edges[1:], strict=True)
+    ]
+    np.testing.assert_allclose(sizes, expected, rtol=1e-10)
+    # The wave has 8 periods along l, 12 pixels each, and the rms sqrt(0.5).
     wave = np.cos(2 * np.pi * 8 * np.arange(n_l) / n_l)[:, None] * np.ones(n_m)
-    scale, ratio = error_of_angular_scales(wave, sky, CELL, 4 * CELL, **FFT)
-    ring = ratio > 1e-6
+    scale, sizes = rms_at_angular_scales(wave, CELL, 4 * CELL, **FFT)
+    ring = sizes > 1e-6
     assert ring.sum() == 1
     assert scale[ring][0] == pytest.approx(12 * CELL, rel=0.13)
-    # The sum over the ring, term by term.
-    u, v = np.fft.fftfreq(n_l), np.fft.fftfreq(n_m)
-    distance = np.hypot(u[:, None], v)
-    edges = 2.0 ** ((np.arange(16) - 0.5) / 3) / 96
-    low = edges[edges <= 1 / 12][-1]
-    inside = (distance >= low) & (distance < low * 2 ** (1 / 3))
-    power = (np.abs(np.fft.fft2(sky)) ** 2)[inside].sum()
-    expected = np.sqrt(2 * (0.5 * n_l * n_m) ** 2 / power)
-    assert ratio[ring][0] == pytest.approx(expected, rel=1e-10)
+    assert sizes[ring][0] == pytest.approx(np.sqrt(0.5), rel=1e-12)
 
 
 def test_region_of_the_emission():
@@ -455,10 +571,14 @@ def test_brightest_compact_sources():
         offset = (SIZE[0] // 2 - i, j - SIZE[1] // 2)
         with_beam += sky[i, j] * level[i, j] * beam_at(offset, BEAMS[0])
     compared = np.ones(SIZE, bool)
-    arguments = (sky, with_beam, compared, 5.0)
+    arguments = (sky, with_beam, compared, 5.0, 1e-3)
     places = brightest_compact_sources(*arguments, primary_beam=level)
     expected = [(SIZE[0] // 2 - e, SIZE[1] // 2 + n) for (e, n), _ in SOURCES]
     assert sorted(map(tuple, places.tolist())) == sorted(expected)
+    # The faintest brightness of each pixel: none counts in the half with the first source.
+    limit = np.where(east >= 0, 10.0, 1e-3)
+    chosen = brightest_compact_sources(*arguments[:4], limit, level)
+    assert chosen.tolist() == [[SIZE[0] // 2 + 14, SIZE[1] // 2 + 22]]
     values = with_beam[tuple(places.T)]
     assert np.all(np.diff(values) <= 0)
     first = brightest_compact_sources(*arguments, primary_beam=level, n_sources=1)
@@ -471,7 +591,7 @@ def test_brightest_compact_sources():
 def test_brightest_extended_source():
     """A cloud with more flux than a smaller one is found, not a brighter point source, not
     a group of point sources, and nothing below the faintest level."""
-    size, width = (700, 600), 5.0
+    size, width, faintest = (700, 600), 5.0, 5e-3
     east = np.arange(size[0], dtype=float)[:, None]
     north = np.arange(size[1], dtype=float)[None, :]
 
@@ -479,37 +599,57 @@ def test_brightest_extended_source():
         shape = np.exp(-((east - i) ** 2 + (north - j) ** 2) / (2 * sigma**2))
         return shape / (2 * np.pi * sigma**2)
 
-    beam = np.array([width, width, 0.0])
-    sky = np.zeros(size)
+    def with_beam(sky):
+        beam = np.array([width, width, 0.0])
+        return convolve_with_restoring_beam(sky[None].astype(float), beam, 1.0, **FFT)[
+            0
+        ]
+
+    def found_in(sky, compared=np.True_, primary_beam=None):
+        level = 1.0 if primary_beam is None else primary_beam
+        extended = without_compact_sources(
+            sky, with_beam(level * sky), faintest, primary_beam
+        )
+        return brightest_extended_source(
+            with_beam(level * sky if extended is None else extended),
+            np.broadcast_to(compared, size),
+            width,
+            faintest,
+        )
+
+    points = np.zeros(size)
     for i, j, flux in ((100, 500, 5.0), (650, 60, 0.3), (656, 62, 0.4), (662, 60, 0.3)):
-        sky[i, j] = flux
-    with_beam = sky.copy()[None]
-    convolve_with_restoring_beam(with_beam, beam, 1.0, **FFT)
-    compared = np.ones(size, bool)
-    arguments = {"compared": compared, "beam_width": width, "faintest": 5e-3}
-    assert brightest_extended_source(sky, with_beam[0], **arguments) is None
+        points[i, j] = flux
+    assert found_in(points) is None
 
     # 2 Jy and 0.5 Jy, 21 and 11 mJy per beam.
-    sky += 2.0 * cloud(400, 300, 20.0) + 0.5 * cloud(200, 100, 14.0)
-    with_beam = sky.copy()[None]
-    convolve_with_restoring_beam(with_beam, beam, 1.0, **FFT)
-    l_pixels, m_pixels = brightest_extended_source(sky, with_beam[0], **arguments)
+    clouds = 2.0 * cloud(400, 300, 20.0) + 0.5 * cloud(200, 100, 14.0)
+    l_pixels, m_pixels, peak = found_in(points + clouds)
+    assert peak == pytest.approx(with_beam(clouds)[400, 300], rel=1e-6)
     # The pixels above 1 % of the peak are those within 3.03 sigma of the middle.
     for pixels, middle in ((l_pixels, 400), (m_pixels, 300)):
         assert pixels.start < middle - 61 and pixels.stop > middle + 61
         assert abs(0.5 * (pixels.start + pixels.stop) - middle - 0.5) <= 1
         assert pixels.stop - pixels.start < 180
-    # Without its pixels the other cloud is the one.
-    compared[300:500, 200:400] = False
-    l_pixels, m_pixels = brightest_extended_source(sky, with_beam[0], **arguments)
-    assert l_pixels.start < 200 < l_pixels.stop and m_pixels.start < 100 < m_pixels.stop
-    arguments["faintest"] = 0.03
-    assert brightest_extended_source(sky, with_beam[0], **arguments) is None
-    assert brightest_extended_source(sky, with_beam[0], ~compared, width, 9.0) is None
+    # A point source that is a thousand times as bright, beside it or as its core, does
+    # not change it.
+    for m_pixel in (355, 300):
+        core = np.zeros(size)
+        core[400, m_pixel] = 20.0
+        *region, its_peak = found_in(clouds + core)
+        assert region == [l_pixels, m_pixels]
+        # 9 pixels under the core have the brightness of those 3 pixels away, 1 % less.
+        assert its_peak == pytest.approx(peak, rel=5e-3)
     # An apparent image: the primary beam is a factor of the known sky.
-    level = np.full(size, 0.5)
-    arguments |= {"faintest": 2.5e-3, "compared": np.ones(size, bool)}
-    l_pixels, _ = brightest_extended_source(
-        sky, 0.5 * with_beam[0], primary_beam=level, **arguments
+    *region, its_peak = found_in(
+        2.0 * (clouds + points), primary_beam=np.full(size, 0.5)
     )
-    assert l_pixels.start < 400 < l_pixels.stop
+    assert region == [l_pixels, m_pixels]
+    assert its_peak == pytest.approx(peak, rel=1e-6)
+    # Without its pixels the other cloud is the one.
+    compared = np.ones(size, bool)
+    compared[300:500, 200:400] = False
+    l_pixels, m_pixels, _ = found_in(clouds, compared)
+    assert l_pixels.start < 200 < l_pixels.stop and m_pixels.start < 100 < m_pixels.stop
+    # Nothing is brighter than the faintest level.
+    assert found_in(0.2 * clouds) is None

@@ -52,7 +52,7 @@ _MOMENT_TEXTS = {
 }
 
 
-def moments_report(return_dict, report="html"):
+def moments_report(return_dict, report="html", figure_formats=("png",)):
     """Make the report of a ``moments`` run.
 
     The processing section is the one of every distributed application
@@ -78,6 +78,10 @@ def moments_report(return_dict, report="html"):
         The return dict of ``moments``.
     report : str, optional
         ``"html"`` (default), ``"pdf"`` or ``"notebook"``.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that ``"html"`` and ``"pdf"`` write of each figure
+        (:class:`~astroviper.distributed_applications.reports.report.Report`). Default
+        ``("png",)``.
 
     Returns
     -------
@@ -105,6 +109,7 @@ def moments_report(return_dict, report="html"):
         report,
         path,
         subtitle=f"Moment maps {store}, report made {stamp}.",
+        figure_formats=figure_formats,
     ) as document:
         add_processing_section(
             document,

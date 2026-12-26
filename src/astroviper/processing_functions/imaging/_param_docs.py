@@ -944,8 +944,9 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
 _REPORT_DOC = (
     'Make a report of the run: ``"html"`` (one self contained file) or\n'
     '``"pdf"``, written next to the output store as\n'
-    "``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``\n"
-    'gives ``cube_report.html``), or ``"notebook"``, displayed in the\n'
+    "``<name>_report.html`` or ``<name>_report.pdf``, ``<name>`` being the\n"
+    "output store without ``.zarr`` (``cube.img.zarr`` gives\n"
+    '``cube.img_report.html``), or ``"notebook"``, displayed in the\n'
     "calling Jupyter notebook. The report has a processing section common\n"
     "to all distributed applications (performance measures, timing, task\n"
     "stream, task times and, with ``monitor_resources_seconds``, the CPU,\n"
@@ -953,10 +954,12 @@ _REPORT_DOC = (
     "and a results section of the application's own; the products it\n"
     "makes with other distributed applications are kept in\n"
     "``<name>_report_files`` next to the output store. Each figure of an\n"
-    "``html`` or ``pdf`` report is also a PNG and a PDF file in\n"
+    "``html`` or ``pdf`` report is also a PNG file in\n"
     "``<name>_report_files/figures``. The report is made after\n"
     "the output is written: a failure while making it is logged and leaves\n"
-    "the results intact. The reports of ``image_cube_single_field``,\n"
+    "the results intact. It takes from about ten seconds to a minute, the\n"
+    "longest for images of thousands of pixels and for hundreds of\n"
+    "channels. The reports of ``image_cube_single_field``,\n"
     "``image_cube_mosaic``, ``image_continuum_single_field`` and\n"
     "``simulate_processing_set`` tell the parameters of the call and the\n"
     "kernels that ran: for them a ``kernels`` selection without a\n"
@@ -970,7 +973,8 @@ _KNOWN_SKY_IMAGE_DOC = (
     "takes it (``sky_model_image``) or writes it (``sky_image_params``). The report\n"
     "then compares the restored image with this sky, convolved with the restoring\n"
     "beam. Its cells must have the size and the places of those of the image, their\n"
-    "number may differ."
+    "number may differ; a run checks this before the imaging. Each frequency of the\n"
+    "image takes the plane of the sky that is nearest to it."
 )
 
 IMAGING_PARAM_DOCS = {
@@ -2095,7 +2099,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             + "\nThe report of a finished run can also be made later, from the dict\n"
             "it returns, with\n"
             f":func:`~astroviper.distributed_applications.imaging.{application}.make_report`\n"
-            "(a run without ``report`` records less for it; see its Notes).\n"
+            "(a run without ``report`` records less for it; see its Notes). For\n"
+            'memos its ``figure_formats=("png", "pdf")`` also writes each figure as\n'
+            "a PDF file.\n"
             "``None`` (default): no report."
         )
         for application in (
@@ -2108,10 +2114,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         _KNOWN_SKY_IMAGE_DOC + " ``None`` (default): no comparison."
     ),
     "image_continuum_single_field.report_known_sky_image": (
-        _KNOWN_SKY_IMAGE_DOC + " It has a plane for each frequency, or one for\n"
-        "all: the Taylor terms of the image are compared with those of the polynomial\n"
-        "that is nearest to its spectrum at the frequencies of the image channels, with\n"
-        "the weights of the imaging. ``None`` (default): no comparison."
+        _KNOWN_SKY_IMAGE_DOC + " The Taylor terms of the image are compared with\n"
+        "those of the polynomial that is nearest to the spectrum of the sky at the\n"
+        "frequencies of the image channels, with the weights of the imaging. ``None``\n"
+        "(default): no comparison."
     ),
     "image_cube_mosaic.find_continuum_first_round": (
         "Must be ``False``: the first round is not implemented for a mosaic."
@@ -2138,6 +2144,12 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``"pdf"``, written where a run of the application with this\n'
         '``report`` writes it, or ``"notebook"``, displayed in the calling\n'
         "Jupyter notebook."
+    ),
+    "make_report.figure_formats": (
+        "The files that the report writes of each figure into\n"
+        '``<name>_report_files/figures``. Default ``("png",)``. For memos\n'
+        '``("png", "pdf")``: the text and the lines of a PDF file are vectors.\n'
+        "With the PDF files the report takes up to one and a half times as long."
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
     "log_warnings": (

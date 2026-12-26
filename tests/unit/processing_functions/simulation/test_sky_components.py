@@ -24,6 +24,7 @@ from astroviper.processing_functions.simulation.sky_components import (
     describe_sky_components,
     normalize_sky_component,
     slice_sky_components,
+    stokes_of_correlations,
     stokes_sky_model_images,
     total_stokes_flux,
 )
@@ -33,6 +34,22 @@ from astroviper.processing_functions.simulation.telescope_layout import (
 
 ARCSEC = np.pi / (180 * 3600)
 PC = np.array([[5.2337, 0.7109]])
+
+
+@pytest.mark.parametrize(
+    "correlations, stokes",
+    [
+        ("XX XY YX YY", "IQUV"),
+        ("RR LL RL LR", "IQUV"),
+        ("XX YY", "IQ"),
+        ("RR LL", "IV"),
+        ("XX", None),
+        ("RL LR", None),
+    ],
+)
+def test_stokes_of_correlations(correlations, stokes):
+    found = stokes_of_correlations(correlations.split())
+    assert found == (None if stokes is None else list(stokes))
 
 
 def pf_kwargs(n_time=1, n_frequency=2):

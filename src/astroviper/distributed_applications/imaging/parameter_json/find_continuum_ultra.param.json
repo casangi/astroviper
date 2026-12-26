@@ -26,6 +26,7 @@
       "allow_unknown": true,
       "schema": {"report_arguments": {"required": true, "type": ["dict"]}}
     },
-    "report": {"type": ["str"], "allowed": ["html", "pdf", "notebook"]}
+    "report": {"type": ["str"], "allowed": ["html", "pdf", "notebook"]},
+    "figure_formats": {"type": ["list"], "allowed": ["png", "pdf"]}
   }
 }

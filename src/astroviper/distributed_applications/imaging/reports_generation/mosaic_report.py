@@ -16,14 +16,20 @@ of each Measurement Set, whose name is the coordinate ``measurement_set``:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, NamedTuple
+
 import numpy as np
 
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+    all_text,
     and_text,
     plane_name,
     sentence,
     span_text,
 )
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 # The contours of the primary beam: their levels, dashes, and the names of the dashes.
 CONTOURS = (
@@ -51,18 +57,8 @@ _AREA_UNITS = (
 )
 
 
-class PhaseCenters:
-    """The phase centres of a mosaic on its image.
-
-    Two phase centres that are less than a pixel apart are one: another Measurement Set or
-    another epoch of the same field.
-
-    Parameters
-    ----------
-    phase_centers : xarray.Dataset
-        ``return_dict["phase_centers"]``; see the text of the module.
-    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
-        With a reference direction.
+class PhaseCenters(NamedTuple):
+    """The phase centres of a mosaic on its image (:func:`phase_centers_in_image`).
 
     Attributes
     ----------
@@ -74,39 +70,19 @@ class PhaseCenters:
         a row of ``places``; ``epoch``, from 1 on; ``first`` and ``last``, the times of its
         integrations (s); ``outside``, the number of integrations that do not reach the
         image; and ``distance``, that of the mean pointing from the phase centre (rad).
-    n_time_used : xarray.DataArray, [phase_center, frequency]
-        The number of integrations of each entry that a channel uses.
     epoch_gap : float
         The gap that starts a new epoch, in seconds.
+    n_time_used : numpy.ndarray, [n_entry, n_frequency]
+        The number of integrations of each entry that a channel of the data uses.
+    has_channels : bool
+        Whether the image has these channels too, not Taylor terms.
     """
 
-    def __init__(self, phase_centers, images):
-        import pandas as pd
-
-        self.n_time_used = phase_centers["N_TIME_USED"].transpose(
-            "phase_center", "frequency"
-        )
-        self.has_channels = images.axis == "frequency"
-        first, last = (
-            np.asarray(phase_centers[name].values, dtype=np.float64)
-            for name in ("FIRST_TIME", "LAST_TIME")
-        )
-        lm = _places_in_image(phase_centers["PHASE_CENTER_RA_DEC"], images)
-        place, self.places = _different_places(lm, first, images.cell_size)
-        self.epoch_gap = max(_EPOCH_GAP, _EPOCH_PART * (last.max() - first.min()))
-        self.entries = pd.DataFrame(
-            {
-                "measurement_set": phase_centers["measurement_set"].values.astype(str),
-                "place": place,
-                "epoch": _epochs(first, last, self.epoch_gap),
-                "first": first,
-                "last": last,
-                "outside": phase_centers["N_TIME_OUTSIDE_IMAGE"].values,
-                "distance": np.hypot(
-                    *(_places_in_image(phase_centers["POINTING_RA_DEC"], images) - lm).T
-                ),
-            }
-        )
+    places: np.ndarray
+    entries: pd.DataFrame
+    epoch_gap: float
+    n_time_used: np.ndarray
+    has_channels: bool
 
     @property
     def n_epochs(self):
@@ -115,19 +91,68 @@ class PhaseCenters:
 
     def used(self, channel):
         """The number of integrations of each entry that a channel uses, ``[n_entry]``; for
-        Taylor terms the largest number of a channel."""
-        if self.has_channels:
-            return self.n_time_used.values[:, channel]
-        return self.n_time_used.max("frequency").values
+        Taylor terms the largest number of a channel.
 
-    def epochs_of_places(self, channel):
-        """The epochs in which a channel uses each phase centre: ``{epochs: [places]}``, with
-        the epochs as a tuple, those with the most phase centres first."""
-        entries = self.entries[self.used(channel) > 0]
-        groups = {}
-        for place, epochs in entries.groupby("place")["epoch"]:
-            groups.setdefault(tuple(sorted(set(epochs))), []).append(int(place))
-        return dict(sorted(groups.items(), key=lambda item: -len(item[1])))
+        Parameters
+        ----------
+        channel : int
+        """
+        n_time = self.n_time_used
+        return n_time[:, channel] if self.has_channels else n_time.max(axis=1)
+
+
+def phase_centers_in_image(phase_centers, images):
+    """Find the phase centres of a mosaic on its image, and their epochs.
+
+    Two phase centres that are less than a pixel apart are one: another Measurement Set or
+    another epoch of the same field.
+
+    Parameters
+    ----------
+    phase_centers : xarray.Dataset
+        ``return_dict["phase_centers"]``; see the text of the module.
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+        With a reference direction.
+
+    Returns
+    -------
+    PhaseCenters
+    """
+    import pandas as pd
+
+    first, last = (
+        np.asarray(phase_centers[name].values, dtype=np.float64)
+        for name in ("FIRST_TIME", "LAST_TIME")
+    )
+    lm = _places_in_image(phase_centers["PHASE_CENTER_RA_DEC"], images)
+    pointing = _places_in_image(phase_centers["POINTING_RA_DEC"], images)
+    place, places = _different_places(lm, first, images.cell_size)
+    epoch_gap = max(_EPOCH_GAP, _EPOCH_PART * (last.max() - first.min()))
+    entries = pd.DataFrame(
+        {
+            "measurement_set": phase_centers["measurement_set"].values.astype(str),
+            "place": place,
+            "epoch": _epochs(first, last, epoch_gap),
+            "first": first,
+            "last": last,
+            "outside": phase_centers["N_TIME_OUTSIDE_IMAGE"].values,
+            "distance": np.hypot(*(pointing - lm).T),
+        }
+    )
+    n_time_used = phase_centers["N_TIME_USED"].transpose("phase_center", "frequency")
+    return PhaseCenters(
+        places, entries, epoch_gap, n_time_used.values, images.axis == "frequency"
+    )
+
+
+def _epochs_of_places(centers, channel):
+    """The epochs in which a channel uses each phase centre: ``{epochs: [places]}``, with
+    the epochs as a tuple, those with the most phase centres first."""
+    entries = centers.entries[centers.used(channel) > 0]
+    groups = {}
+    for place, epochs in entries.groupby("place")["epoch"]:
+        groups.setdefault(tuple(sorted(set(epochs))), []).append(int(place))
+    return dict(sorted(groups.items(), key=lambda item: -len(item[1])))
 
 
 def _places_in_image(directions, images):
@@ -181,8 +206,13 @@ def _epochs(first, last, gap):
 
 def phase_center_rows(images):
     """The rows on the phase centres of a mosaic for the table of
-    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`;
-    ``[]`` for another image."""
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`;
+    ``[]`` for another image.
+
+    Parameters
+    ----------
+    images : RunImages
+    """
     from astroviper.distributed_applications.reports.figure_style import count_text
 
     centers = images.phase_centers
@@ -191,7 +221,7 @@ def phase_center_rows(images):
     text = f"{len(centers.places):,}"
     if centers.n_epochs > 1:
         text += f", observed in {centers.n_epochs} epochs"
-    n_used = centers.n_time_used.sum("phase_center").values
+    n_used = centers.n_time_used.sum(axis=0)
     fewest, most = (f"{int(number):,}" for number in (n_used.min(), n_used.max()))
     integrations = f"{span_text(fewest, most)} used"
     if fewest != most:
@@ -206,8 +236,14 @@ def phase_center_rows(images):
 
 def area_rows(images, channel):
     """The row on the area of a mosaic for the table of
-    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`;
-    ``[]`` for another image, or without the primary beam."""
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`;
+    ``[]`` for another image, or without the primary beam.
+
+    Parameters
+    ----------
+    images : RunImages
+    channel : int
+    """
     from astroviper.distributed_applications.reports.figure_style import number_text
 
     if images.phase_centers is None or not _has_primary_beam(images, channel):
@@ -271,7 +307,7 @@ def add_phase_centers(document, images, channel):
     channel : int
         The channel of the picture and of the numbers of integrations.
     """
-    from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
+    from astroviper.distributed_applications.imaging.reports_generation.summary_report import (
         duration_text,
     )
     from astroviper.distributed_applications.reports.report import guarded
@@ -319,6 +355,7 @@ def _add_map_of_phase_centers(document, images, channel):
     )
     from astroviper.distributed_applications.reports.figure_style import number_text
     from astroviper.distributed_applications.reports.report_plots import (
+        end_of_scale,
         plot_phase_centers,
     )
 
@@ -342,25 +379,24 @@ def _add_map_of_phase_centers(document, images, channel):
     ]
     if images.restored in images.images:
         label = images.stokes[images.first_plane]
-        noise = images.noise_of_residual(channel, [label])
+        noise = images.noise_of_restored(channel, [label])
+        plane = images.planes(images.restored, channel, label)
         panels.insert(
             0,
             {
-                "plane": images.planes(images.restored, channel, label),
+                "plane": plane,
                 "title": f"Restored image, {plane_name(label)}",
                 "stretch": "asinh",
                 "noise": noise if np.isfinite(noise) else None,
+                # The contour at 0.5 of the primary beam is where the noise is twice the
+                # smallest one.
+                "limit": end_of_scale(plane, images.relative_noise(channel)) or None,
                 "contours": contours,
             },
         )
-    epochs = centers.epochs_of_places(channel)
+    epochs = _epochs_of_places(centers, channel)
     n_drawn = sum(len(places) for places in epochs.values())
-    names = []
-    if len(centers.places) <= MAX_NUMBERED_PHASE_CENTERS:
-        names = [
-            (*centers.places[place], str(place + 1))
-            for place in sorted(sum(epochs.values(), []))
-        ]
+    has_numbers = len(centers.places) <= MAX_NUMBERED_PHASE_CENTERS
     explanation = [
         "The primary beam of the mosaic is its smallest noise divided by the noise at the "
         "place."
@@ -374,7 +410,7 @@ def _add_map_of_phase_centers(document, images, channel):
         explanation.append(
             f"The run images the sky down to {images.primary_beam_limit:g}."
         )
-    if names:
+    if has_numbers:
         explanation.append("Numbers: the order in which they were observed.")
     if n_drawn < len(centers.places):
         n_left = len(centers.places) - n_drawn
@@ -397,31 +433,33 @@ def _add_map_of_phase_centers(document, images, channel):
                 {
                     "places": centers.places[places],
                     "name": _name_of_group(of_epochs, len(places), centers.n_epochs),
+                    "numbers": [str(place + 1) for place in places]
+                    if has_numbers
+                    else [],
                 }
                 for of_epochs, places in epochs.items()
             ],
             "The phase centres of the mosaic",
             subtitle_of(images, sentence(images.channel_text(channel))),
             " ".join(explanation),
-            names=names,
         ),
         "phase_centres",
     )
 
 
 def _name_of_group(epochs, n_places, n_epochs):
-    """The text of the legend for the phase centres that were observed in ``epochs``."""
+    """What tells the phase centres that were observed in ``epochs`` from the others, for
+    the legend or the title of an image."""
     from astroviper.distributed_applications.reports.figure_style import count_text
 
     centres = count_text(n_places, "phase centres")
     if n_epochs == 1:
         return centres
     if len(epochs) == n_epochs:
-        every = "both" if n_epochs == 2 else f"all {n_epochs}"
-        return f"{centres} observed in {every} epochs"
+        return f"{sentence(all_text(n_epochs, 'epochs'))}: {centres}"
     if len(epochs) == 1:
-        return f"{centres} observed in epoch {epochs[0]}"
-    return f"{centres} observed in epochs {and_text([str(n) for n in epochs])}"
+        return f"Epoch {epochs[0]}: {centres}"
+    return f"Epochs {and_text([str(n) for n in epochs])}: {centres}"
 
 
 def _day(time):
@@ -435,7 +473,7 @@ def _table_of_epochs(centers, channel):
     """A row for each epoch: when it was observed, and how much of it a channel uses."""
     import pandas as pd
 
-    from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
+    from astroviper.distributed_applications.imaging.reports_generation.summary_report import (
         time_range_text,
     )
 
@@ -544,7 +582,9 @@ def _pointing_text(centers):
 
 def add_noise_map(document, images, channel, statistics):
     """The noise at each place of a mosaic: the noise that the weights give, divided by the
-    primary beam; and the area with at most this noise.
+    primary beam; and the area with at most this noise. For a run that got a
+    ``restoring_beam`` the noise is multiplied by the factor by which the change to this
+    beam changes the noise of the residual.
 
     Parameters
     ----------
@@ -568,13 +608,25 @@ def add_noise_map(document, images, channel, statistics):
         return  # The section on the phase centres has a note.
     first = images.first_plane
     label = plane_name(images.stokes[first])
+    of_residual = np.array(
+        [images.noise_of_residual(channel, [name]) for name in images.stokes]
+    )
     noise = statistic_of(statistics, "sky_residual", "sensitivity", channel)
     source = "The noise that the weights of the visibilities give"
     if noise is None or not noise[first] > 0:
-        noise = np.array(
-            [images.noise_of_residual(channel, [name]) for name in images.stokes]
-        )
+        noise = of_residual
         source = "The noise of the residual (the calculated one was not recorded)"
+    if images.has_own_noise(channel):
+        of_restored = [
+            images.noise_of_restored(channel, [name]) for name in images.stokes
+        ]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            change = of_restored / of_residual
+        noise = noise * change
+        source += (
+            f", times {number_text(change[first], 3)} for the change of the residual to "
+            "the restoring beam that the run got"
+        )
     if not noise[first] > 0:
         document.note("The noise of the mosaic is not known.")
         return
@@ -588,6 +640,11 @@ def add_noise_map(document, images, channel, statistics):
             lines.append((noise[first] / value, dash))
             words.append(f"{number_text(1.0 / value)} ({name})")
     explanation = f"{source}, divided by the primary beam of the mosaic."
+    if images.why_noise_is_unknown(channel):
+        explanation += (
+            " It is the noise at the beam of the point spread function, not at the "
+            "restoring beam that the run got."
+        )
     if words:
         explanation += (
             f" Contours and vertical lines: {and_text(words)} times the smallest noise."

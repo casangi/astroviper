@@ -149,6 +149,7 @@ CONTINUUM_IMAGING_TIMING_PHASES = [
         [
             ("make empty image", "T_make_empty_image"),
             ("load visibilities", "T_load"),
+            ("statistics for the report", "T_report_statistics"),
             ("write/cache products", "T_write"),
         ],
     ),

@@ -341,8 +341,9 @@ def moments(
     report : str, optional
         Make a report of the run: ``"html"`` (one self contained file) or
         ``"pdf"``, written next to the output store as
-        ``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``
-        gives ``cube_report.html``), or ``"notebook"``, displayed in the
+        ``<name>_report.html`` or ``<name>_report.pdf``, ``<name>`` being the
+        output store without ``.zarr`` (``cube.img.zarr`` gives
+        ``cube.img_report.html``), or ``"notebook"``, displayed in the
         calling Jupyter notebook. The report has a processing section common
         to all distributed applications (performance measures, timing, task
         stream, task times and, with ``monitor_resources_seconds``, the CPU,
@@ -350,10 +351,12 @@ def moments(
         and a results section of the application's own; the products it
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. Each figure of an
-        ``html`` or ``pdf`` report is also a PNG and a PDF file in
+        ``html`` or ``pdf`` report is also a PNG file in
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. The reports of ``image_cube_single_field``,
+        the results intact. It takes from about ten seconds to a minute, the
+        longest for images of thousands of pixels and for hundreds of
+        channels. The reports of ``image_cube_single_field``,
         ``image_cube_mosaic``, ``image_continuum_single_field`` and
         ``simulate_processing_set`` tell the parameters of the call and the
         kernels that ran: for them a ``kernels`` selection without a

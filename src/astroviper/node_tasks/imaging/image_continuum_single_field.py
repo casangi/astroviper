@@ -1698,8 +1698,9 @@ def residual_update_continuum_single_field(
             ps_xdt, processing_set_data_group_name
         )
 
-    weight_statistics = None
+    weight_statistics, T_report_statistics = None, 0.0
     if is_first_cycle and report_statistics:
+        start = time.time()
         weight_statistics = _statistics_for_the_report(
             ps_xdt,
             img_xds,
@@ -1709,6 +1710,7 @@ def residual_update_continuum_single_field(
             gridder,
             timing_df,
         )
+        T_report_statistics = time.time() - start
 
     # Retain the task-local frequency-dependent PB for MVC
     pb_xds = None
@@ -1811,6 +1813,7 @@ def residual_update_continuum_single_field(
     timing_df["T_load"] = T_load
     timing_df["T_write_imaging_weights"] = T_write_imaging_weights
     timing_df["T_write"] = T_write_imaging_weights
+    timing_df["T_report_statistics"] = T_report_statistics
 
     # Keep this column for compatibility with the existing timing schema while
     # making it explicit that no writing occurred.

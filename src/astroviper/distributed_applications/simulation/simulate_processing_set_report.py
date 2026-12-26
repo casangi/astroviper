@@ -7,6 +7,8 @@ import os
 import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.distributed_applications.reports.report import file_name
+
 # The node task timing columns of the task stream.
 SIMULATION_TASK_STREAM_COLUMNS = {
     "task": "T_simulate_task",
@@ -67,6 +69,7 @@ def simulate_processing_set_report(
     uvw_params=None,
     parameter_defaults=None,
     kernel_selection=None,
+    figure_formats=("png",),
 ):
     """Make the report of a ``simulate_processing_set`` run.
 
@@ -154,6 +157,10 @@ def simulate_processing_set_report(
         ``{kernel: implementation}`` that ``kernels`` selects
         (``astroviper._kernels.parse_kernels``); ``None`` leaves the selection
         table out.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that ``"html"`` and ``"pdf"`` write of each figure
+        (:class:`~astroviper.distributed_applications.reports.report.Report`). Default
+        ``("png",)``.
 
     Returns
     -------
@@ -179,6 +186,9 @@ def simulate_processing_set_report(
     from astroviper.distributed_applications.simulation.simulate_processing_set import (
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
     )
+    from astroviper.processing_functions.simulation.sky_components import (
+        stokes_of_correlations,
+    )
     from astroviper.utils.data_tree import release_data_tree
 
     path = report_path(ps_store, report)
@@ -195,11 +205,15 @@ def simulate_processing_set_report(
             **(parameters.get("uvw_params") or {}),
         }
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
+    frequency = [f"{x(observation['frequency']) / 1e9:.6g}" for x in (np.min, np.max)]
     with Report(
-        "simulate_processing_set report",
+        f"Simulated observation with {observation['telescope_name']}, "
+        f"{' to '.join(dict.fromkeys(frequency))} GHz",
         report,
         path,
-        subtitle=f"Processing set {ps_store}, report made {stamp}.",
+        subtitle=f"simulate_processing_set. Processing set {file_name(ps_store)}, report "
+        f"made {stamp}.",
+        figure_formats=figure_formats,
     ) as document:
         document.section("Run")
         add_parameters_section(
@@ -218,7 +232,8 @@ def simulate_processing_set_report(
         )
         document.section("Results")
         grid = _grid(observation, sky_image_params)
-        stokes = _stokes(observation["polarization"])
+        # None without Stokes I
+        stokes = stokes_of_correlations(observation["polarization"])
         _add_summary(document, observation, noise_params, uvw_params)
         _add_antenna_positions(document, observation)
         _add_uv_coverage(document, observation)
@@ -260,7 +275,6 @@ def simulate_processing_set_report(
                     document,
                     sky_model_image,
                     observation,
-                    (parameters or {}).get("sky_model_image_predict"),
                 )
             except Exception as error:  # the rest of the report stands
                 document.note(f"The sky model image could not be shown: {error!r}")
@@ -400,18 +414,6 @@ def _observation(ps_xdt, ms_name):
         "uvw": uvw[~flagged & np.any(uvw != 0.0, axis=-1)],
         "weight": samples["WEIGHT"].values[~flagged],
     }
-
-
-def _stokes(polarization):
-    """The Stokes planes the correlations form, ``None`` without Stokes I."""
-    labels = set(polarization)
-    if labels >= {"XX", "XY", "YX", "YY"} or labels >= {"RR", "RL", "LR", "LL"}:
-        return ["I", "Q", "U", "V"]
-    if labels >= {"XX", "YY"}:
-        return ["I", "Q"]
-    if labels >= {"RR", "LL"}:
-        return ["I", "V"]
-    return None
 
 
 def _baselines(observation):
@@ -588,7 +590,7 @@ def _add_summary(document, observation, noise_params, uvw_params=None):
         if diameter and projected.min() < diameter:
             shadowed = (int(np.sum(projected < diameter)), projected.size, diameter)
     if noise_params is None:
-        rows.append(("noise", "none (noise_params=None, unit weights)"))
+        rows.append(("noise", "none, and all weights are 1"))
     else:
         weight = observation["weight"]
         weight = weight[np.isfinite(weight) & (weight > 0)]
@@ -786,12 +788,12 @@ def _add_point_spread_function(
             subtitle=f"Stokes I, natural weights, {frequency[centre] / 1e9:.6g} GHz",
         ),
         "point_spread_function",
-        caption=f"The image is kept in {image_store}.",
+        caption=f"The image is kept in {file_name(image_store)}.",
     )
     cell = np.sqrt(abs(cell_size[0] * cell_size[1]))
     document.text(
         f"The beam spans {beam[0] / cell:.3g} x {beam[1] / cell:.3g} pixels (the "
-        f'FWHM of its axes over the cell of {cell * _ARCSEC:.4g}"). The point spread '
+        f"FWHM of its axes over the cell of {cell * _ARCSEC:.4g} arcsec). The point spread "
         "function is gridded with the default gridding kernel and fft_padding 1.2."
     )
     if beam[1] / cell < 4.0:
@@ -808,6 +810,7 @@ def _add_point_spread_function(
 def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
     """The samples (of those read) beyond the uv grid of the point spread
     function at the centre frequency, which the gridder leaves out."""
+    from astroviper.distributed_applications.reports.figure_style import limit_text
     from astroviper.distributed_applications.reports.report_plots import ordinal
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         resolve_gridding_kernel_params,
@@ -816,6 +819,7 @@ def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
         padded_grid_size,
     )
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        largest_cell,
         uv_grid_coverage,
         uv_grid_limit,
     )
@@ -839,7 +843,7 @@ def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
         return
     u_limit, v_limit = uv_grid_limit(cell_size, n_uv, support)
     farthest = np.max(np.abs(uvw[:, :2])) * frequency / SPEED_OF_LIGHT
-    keep = min((int(n) // 2 - support // 2 - 0.5) / (int(n) * farthest) for n in n_uv)
+    cell = limit_text(largest_cell(farthest, n_uv, support) * _ARCSEC)
     document.note(
         f"This point spread function is truncated: {counts['n_outside']} of "
         f"{counts['n_samples']} samples ({counts['n_outside'] / counts['n_samples']:.3%}"
@@ -851,8 +855,7 @@ def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
         + f") lie beyond its uv grid (|u| < {u_limit / 1e3:.6g}, |v| < "
         f"{v_limit / 1e3:.6g} kilo wavelengths at this cell) and are left out, so "
         "its beam is broader than the data's. The samples reach "
-        f'{farthest / 1e3:.6g} kilo wavelengths: a cell of at most {keep * _ARCSEC:.4g}" '
-        "keeps them all."
+        f'{farthest / 1e3:.6g} kilo wavelengths: a cell of at most {cell}" keeps them all.'
     )
 
 
@@ -922,7 +925,7 @@ def _add_sky_components(
         sky = image["SKY"].isel(time=0, frequency=centre)
         system = image.attrs["coordinate_system_info"]
         image_centre = np.asarray(system["reference_direction"]["data"])
-        source = f"the sky image of the simulation ({sky_image_store})"
+        source = f"the sky image of the simulation ({file_name(sky_image_store)})"
     else:
         image_size, cell_size, image_centre = _model_grid(observation, grid, components)
         img_xds = make_empty_sky_image(
@@ -1089,8 +1092,8 @@ def _add_component_table(
                 "position": SkyCoord(*ra_dec, unit="rad").to_string(
                     "hmsdms", precision=3
                 ),
-                "l offset (arcsec)": offset[0] * _ARCSEC,
-                "m offset (arcsec)": offset[1] * _ARCSEC,
+                "to the east (arcsec)": offset[0] * _ARCSEC,
+                "to the north (arcsec)": offset[1] * _ARCSEC,
                 "pixel (l, m)": f"({np.argmin(np.abs(l_axis - on_image[0]))}, {np.argmin(np.abs(m_axis - on_image[1]))})",
             }
         )
@@ -1121,10 +1124,10 @@ def _add_output(document, return_dict, ps_store):
     groups, dimensions, coordinates and data variables, schema version) with
     the check of its schema, and the sky image of ``sky_image_params``."""
     import pandas as pd
-    from astropy.coordinates import SkyCoord
     from xradio.measurement_set import open_processing_set
     from xradio.schema.check import check_datatree
 
+    from astroviper.distributed_applications.reports.figure_style import count_text
     from astroviper.distributed_applications.reports.report import (
         add_dataset_tables,
         add_schema_check,
@@ -1133,77 +1136,34 @@ def _add_output(document, return_dict, ps_store):
     from astroviper.utils.data_tree import release_data_tree
 
     document.section("Output")
-    document.table(
-        pd.DataFrame(
-            {"value": [str(return_dict.get(key)) for key in _RETURN_DICT_PATHS]},
-            index=pd.Index(_RETURN_DICT_PATHS, name="return dict key"),
-        ),
-        caption="The paths and names of the return dict (its timing and compute "
-        "resources are in the processing section; the report's own path is None "
-        "until it is written).",
-    )
+    with document.fold("The full paths of what the run wrote"):
+        document.table(
+            pd.DataFrame(
+                {"value": [str(return_dict.get(key)) for key in _RETURN_DICT_PATHS]},
+                index=pd.Index(_RETURN_DICT_PATHS, name="return dict key"),
+            ),
+            caption="The return dict without the timing and the compute resources, which "
+            "the section on the processing has. The path of the report is None until it "
+            "is written.",
+        )
     ms_name = return_dict["ms_name"]
     ps_xdt = open_processing_set(ps_store)
     try:
         document.subsection("Processing set")
         summary = ps_xdt.xr_ps.summary()
-        document.table(
-            summary.set_index("name"),
-            caption=f"The processing set {ps_store}: ps_xdt.xr_ps.summary(), "
-            f"{len(summary)} MSv4s (this run wrote {ms_name}).",
-        )
         ms_xdt = ps_xdt[ms_name]
-        ms_xds = ms_xdt.dataset
-        document.subsection(f"MSv4 {ms_name}")
-        add_tree(
-            document,
-            dict(ms_xds.attrs.get("observation_info", {})),
-            caption="observation_info: the telescope, the observer and the project.",
+        document.text(
+            f"The processing set {file_name(ps_store)} has "
+            f"{count_text(len(summary), 'Measurement Sets')}; this run wrote {ms_name}."
         )
-        field_and_source = ms_xdt.xr_ms.get_field_and_source_xds()
-        direction = field_and_source["FIELD_PHASE_CENTER_DIRECTION"]
-        frame = str(direction.attrs.get("frame", "icrs")).lower()
-        values = np.asarray(direction.values, dtype=np.float64).reshape(-1, 2)
-        fields = np.atleast_1d(field_and_source["field_name"].values)
-        sources = np.atleast_1d(
-            field_and_source["source_name"].values
-            if "source_name" in field_and_source.coords
-            else [""] * len(fields)
-        )
-        document.table(
-            pd.DataFrame(
-                {
-                    "source": [str(source) for source in sources[: len(values)]],
-                    "phase centre": [
-                        SkyCoord(*value, unit="rad").to_string("hmsdms", precision=3)
-                        for value in values
-                    ],
-                    "frame": frame,
-                },
-                index=pd.Index(
-                    [str(field) for field in fields[: len(values)]], name="field"
-                ),
-            ),
-            caption="The fields and sources of the MSv4 and their phase centres.",
-        )
-        add_tree(
-            document,
-            {
-                "frequency": dict(ms_xds["frequency"].attrs),
-                "polarization": [str(label) for label in ms_xds["polarization"].values],
-                "data_groups": dict(ms_xds.attrs.get("data_groups", {})),
-                "schema_version": ms_xds.attrs.get("schema_version"),
-                "type": ms_xds.attrs.get("type"),
-            },
-            caption="The spectral window (the frequency coordinate's attributes: its "
-            "name, frame, reference frequency and channel width), the correlations, "
-            "the data groups (role -> data variable) and the schema version.",
-        )
-        add_dataset_tables(document, ms_xds, f"the MSv4 {ms_name}")
+        add_schema_check(document, check_datatree(ms_xdt), "The Measurement Set")
+        with document.fold("The Measurement Sets of the processing set"):
+            document.table(summary.set_index("name"), caption="ps_xdt.xr_ps.summary()")
+        with document.fold("The attributes of the Measurement Set"):
+            _add_attributes(document, ms_xdt)
+        add_dataset_tables(document, ms_xdt.dataset, "the Measurement Set")
         antenna_xds = ms_xdt["antenna_xds"].dataset
-        document.text(f"{antenna_xds.sizes['antenna_name']} antennas (antenna_xds):")
-        add_dataset_tables(document, antenna_xds, "the antenna_xds")
-        add_schema_check(document, check_datatree(ms_xdt), f"The MSv4 {ms_name}")
+        add_dataset_tables(document, antenna_xds, "the table of the antennas")
     finally:
         release_data_tree(ps_xdt)
     sky_image_store = return_dict.get("sky_image_store")
@@ -1212,17 +1172,73 @@ def _add_output(document, return_dict, ps_store):
 
         document.subsection("Sky image")
         img_xds = xradio.image.open_image(sky_image_store)
-        add_dataset_tables(document, img_xds, f"the sky image {sky_image_store}")
-        add_tree(
-            document,
-            {
-                key: value
-                for key, value in img_xds.attrs.items()
-                if key != "data_groups"
-            },
-            caption="The attributes of the sky image dataset.",
-        )
+        document.text(f"The sky image is in the store {file_name(sky_image_store)}.")
         add_schema_check(document, xradio.image.check_image(img_xds), "The sky image")
+        add_dataset_tables(document, img_xds, "the sky image")
+        with document.fold("The attributes of the sky image"):
+            add_tree(
+                document,
+                {
+                    key: value
+                    for key, value in img_xds.attrs.items()
+                    if key != "data_groups"
+                },
+            )
+
+
+def _add_attributes(document, ms_xdt):
+    """The observation, the fields and sources, the spectral window, the correlations, the
+    data groups and the schema version of a Measurement Set."""
+    import pandas as pd
+    from astropy.coordinates import SkyCoord
+
+    from astroviper.distributed_applications.reports.report import add_tree
+
+    ms_xds = ms_xdt.dataset
+    add_tree(
+        document,
+        dict(ms_xds.attrs.get("observation_info", {})),
+        caption="observation_info: the telescope, the observer and the project.",
+    )
+    field_and_source = ms_xdt.xr_ms.get_field_and_source_xds()
+    direction = field_and_source["FIELD_PHASE_CENTER_DIRECTION"]
+    frame = str(direction.attrs.get("frame", "icrs")).lower()
+    values = np.asarray(direction.values, dtype=np.float64).reshape(-1, 2)
+    fields = np.atleast_1d(field_and_source["field_name"].values)
+    sources = np.atleast_1d(
+        field_and_source["source_name"].values
+        if "source_name" in field_and_source.coords
+        else [""] * len(fields)
+    )
+    document.table(
+        pd.DataFrame(
+            {
+                "source": [str(source) for source in sources[: len(values)]],
+                "phase centre": [
+                    SkyCoord(*value, unit="rad").to_string("hmsdms", precision=3)
+                    for value in values
+                ],
+                "frame": frame,
+            },
+            index=pd.Index(
+                [str(field) for field in fields[: len(values)]], name="field"
+            ),
+        ),
+        caption="The fields and sources of the MSv4 and their phase centres.",
+    )
+    add_tree(
+        document,
+        {
+            "frequency": dict(ms_xds["frequency"].attrs),
+            "polarization": [str(label) for label in ms_xds["polarization"].values],
+            "data_groups": dict(ms_xds.attrs.get("data_groups", {})),
+            "schema_version": ms_xds.attrs.get("schema_version"),
+            "type": ms_xds.attrs.get("type"),
+        },
+        caption="The spectral window (the frequency coordinate's attributes: its "
+        "name, frame, reference frequency and channel width), the correlations, "
+        "the data groups (role -> data variable) and the schema version.",
+    )
 
 
 # The sky model image: at most this many of its regions are zoomed on (its
@@ -1231,7 +1247,7 @@ MAX_SKY_REGIONS = 4
 ZOOM_JOIN_PIXELS = 8
 
 
-def _add_sky_model_image(document, sky_model_image, observation, predict):
+def _add_sky_model_image(document, sky_model_image, observation):
     """The sky model image the visibilities were predicted from: where it
     came from, its grid, its nonzero pixels and total flux (Stokes I, the
     centre channel or its only one), the image drawn whole and zooms on its
@@ -1254,7 +1270,8 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
     if isinstance(sky_model_image, xr.Dataset):
         img_xds, source = sky_model_image, "a dataset given to the call"
     else:
-        img_xds, source = xradio.image.open_image(sky_model_image), str(sky_model_image)
+        img_xds = xradio.image.open_image(sky_model_image)
+        source = file_name(sky_model_image)
     name = (img_xds.attrs.get("data_groups", {}).get("base", {}) or {}).get("sky")
     if name not in img_xds:
         name = next(key for key in img_xds.data_vars if str(key).startswith("SKY"))
@@ -1287,9 +1304,8 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
         f"({units}, summed)" if units else "(the image has no units attribute)"
     )
     document.text(
-        f"The sky model image ({source}, variable {name}, predicted with "
-        f"{predict or {'predict': 'dft'}}): {plane.sizes['l']} x {plane.sizes['m']} "
-        f'pixels of {float(cell[0]):.4g}", '
+        f"The visibilities were predicted from {source}: {plane.sizes['l']} x "
+        f"{plane.sizes['m']} pixels of {float(cell[0]):.4g} arcsec, "
         f"{count_text(int(nonzero.sum()), 'nonzero pixels')}; "
         f"Stokes {stokes} at channel {channel} totals {np.nansum(values):.6g} "
         + f"{unit_text}."

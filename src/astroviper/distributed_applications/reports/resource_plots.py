@@ -75,6 +75,7 @@ from astroviper.distributed_applications.reports.figure_style import (
     color_scale,
     count_text,
     finish_figure,
+    in_report_style,
     line_style,
     number_text,
     page_figure,
@@ -85,6 +86,7 @@ from astroviper.distributed_applications.reports.figure_style import (
 
 __all__ = [
     "performance_measures",
+    "phase_name",
     "plot_task_resource_usage",
     "plot_cluster_resource_usage",
     "plot_core_resource_usage",
@@ -1014,6 +1016,7 @@ def _legend_handles(*axes, color=None):
     return list(handles.values())
 
 
+@in_report_style
 def plot_task_resource_usage(
     source,
     max_task_lines=200,
@@ -1186,6 +1189,7 @@ def _io_summary(rate, edges, n_running, n_per):
     )
 
 
+@in_report_style
 def plot_cluster_resource_usage(
     source,
     compute_resources=None,
@@ -1494,6 +1498,7 @@ def _memory_per_slot(resources, key):
     return resources[key] / resources["n_worker_slots"] / 2**30
 
 
+@in_report_style
 def plot_core_resource_usage(
     source,
     labels=None,
@@ -2364,6 +2369,7 @@ def _source_styles(n_sources):
     ]
 
 
+@in_report_style
 def plot_task_time_distribution(
     source,
     labels=None,
@@ -2564,6 +2570,7 @@ def plot_task_time_distribution(
     return figure
 
 
+@in_report_style
 def plot_task_phase_times(
     source,
     labels=None,
@@ -2671,7 +2678,7 @@ def plot_task_phase_times(
     if layout == "grouped":
         # One source has room for its numbers and its shares in one panel.
         one = len(frames) == 1
-        rows = [wrap_text(_phase_name(name), 3.0 if one else 2.0) for name in names]
+        rows = [wrap_text(phase_name(name), 3.0 if one else 2.0) for name in names]
         n_lines = max(row.count("\n") + 1 for row in rows)
         row_height = max(0.15 * n_lines + 0.05, 0.12 * len(frames) + 0.08)
         figure, axes = page_figure(
@@ -2732,7 +2739,7 @@ def plot_task_phase_times(
                 color=color,
                 edgecolor="white",
                 linewidth=0.6,
-                label=_phase_name(name),
+                label=phase_name(name),
             )
             left += widths
         _write_bar_values(
@@ -2764,7 +2771,7 @@ def plot_task_phase_times(
                 width=1.0,
                 bottom=bottom,
                 color=color,
-                label=_phase_name(name),
+                label=phase_name(name),
             )
             bottom += heights
         axes[0].stairs(
@@ -2803,9 +2810,18 @@ def plot_task_phase_times(
     return figure
 
 
-def _phase_name(name):
-    """A phase for a figure: the headings of the phase layouts, written in capitals, as
-    ordinary words."""
+def phase_name(name):
+    """A phase for a figure or a text: the headings of the phase layouts, written in
+    capitals, as ordinary words.
+
+    Parameters
+    ----------
+    name : str
+
+    Returns
+    -------
+    str
+    """
     if name in _SEGMENTS:
         return _SEGMENTS[name][0]
     heading, bracket, rest = str(name).partition("(")
@@ -3042,6 +3058,7 @@ _TASK_MAP_PANELS = {
 }
 
 
+@in_report_style
 def plot_task_maps(
     source,
     n_mapping_parallelism=None,
@@ -4131,20 +4148,10 @@ def _seconds_text(seconds):
     return f"{seconds:.0f} s" if seconds >= 100 else f"{number_text(seconds, 3)} s"
 
 
-def _short_name(name, width):
-    """``name``, or for a longer one than ``width`` inches its end after an ellipsis: the
-    hosts of a cluster differ in their last characters."""
-    if text_width(name) <= width:
-        return name
-    n = next(
-        n for n in range(len(name) - 1, 0, -1) if text_width(name[-n:]) <= width - 0.12
-    )
-    return "\N{HORIZONTAL ELLIPSIS}" + name[-n:]
-
-
-def _draw_task_lanes(ax, tasks, hosts, n_lanes, height):
+def _draw_task_lanes(ax, tasks, n_lanes, height):
     """Draw the tasks of a task stream (from :func:`assign_task_stream_lanes`) in their
-    lanes, named by host. ``height`` inches is the room for the names."""
+    lanes, with the number of the host in the order of the names. ``height`` inches is the
+    room for the numbers."""
     mapped = tasks[tasks["kind"] == "map"]
     load_end = mapped["start"] + mapped["T_make_empty_image"] + mapped["T_load"]
     write_start = mapped["end"] - mapped["T_write"]
@@ -4158,11 +4165,11 @@ def _draw_task_lanes(ax, tasks, hosts, n_lanes, height):
     last_rows = tasks.groupby("host_idx")["row"].max().sort_index()
     for row in last_rows.values[:-1]:
         ax.axhline(row + 0.5, color=GRID["color"], lw=0.4)
-    step = int(np.ceil(len(hosts) / max(1, height // 0.17)))
-    shown = range(0, len(hosts), step)
+    step = int(np.ceil(len(last_rows) / max(1, height // 0.17)))
+    shown = range(0, len(last_rows), step)
     ax.set_yticks(
         [tasks.loc[tasks["host_idx"] == index, "row"].mean() for index in shown],
-        [_short_name(str(hosts[index]).split(".")[0], 1.1) for index in shown],
+        [f"host {index + 1}" for index in shown],
     )
     ax.tick_params(axis="y", length=0)
     ax.set_ylim(-0.6, n_lanes - 0.4)
@@ -4238,6 +4245,7 @@ def _model_updates_of_graphs(source, t0_abs):
     return model_updates
 
 
+@in_report_style
 def plot_task_stream(
     source,
     compute_resources=None,
@@ -4599,7 +4607,7 @@ def plot_task_stream(
     ax_u.grid(True, **GRID)
     ax_u.set_axisbelow(True)
 
-    _draw_task_lanes(ax, t, hosts, n_lanes, lanes_height)
+    _draw_task_lanes(ax, t, n_lanes, lanes_height)
     ax.set_xlabel(_WALL_CLOCK_LABEL)
     ax.set_ylabel(f"{count_text(n_lanes, 'lanes')} by host")
     handles = [

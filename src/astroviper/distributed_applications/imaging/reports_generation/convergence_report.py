@@ -11,13 +11,19 @@ from astroviper.distributed_applications.imaging.reports_generation.imaging_repo
     SOURCES_PER_FIGURE,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+    CLEAR_TIMES_NOISE,
     MAX_SOURCES,
+    all_text,
+    and_text,
     plane_name,
+    planes_text,
     sentence,
+    span_text,
+    times_noise_text,
 )
 
 # The planes of the figures of the imaging cycles and of the fit, and of the table of the
-# first residual: at most this many, of channels spread over the image.
+# first residual: about this many, of channels spread over the band.
 MAX_CONVERGENCE_PLANES = 24
 MAX_FIRST_RESIDUAL_PLANES = 8
 MAX_FIT_LINES = 24
@@ -90,9 +96,9 @@ def _threshold_text(parameters, threshold):
 
 
 def _record(return_dict, images):
-    """The deconvolution record of time 0, one row for each plane, or None. Its index holds
-    the channel and the Stokes plane, of Taylor terms, which have one record, the Stokes
-    plane only."""
+    """The deconvolution record of time 0, one row for each plane of the channels with
+    data, or None. Its index holds the channel and the Stokes plane, of Taylor terms, which
+    have one record, the Stokes plane only."""
     import pandas as pd
 
     from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
@@ -102,6 +108,7 @@ def _record(return_dict, images):
         return None
     record = imaging_dict_to_dataframe(deconvolution)
     record = record[record["time_index"] == 0]
+    record = record[~record["chan"].isin(images.channels_without_data)]
     if record.empty:
         return None
     # The record of a plane without a model update has no label.
@@ -131,17 +138,32 @@ def _magnitude(value):
     return np.nan if value is None else abs(float(value))
 
 
-def _spread(record, limit):
+def _spread(record, limit, kept=()):
     """At most ``limit`` rows of ``record``, every Stokes plane of the
-    channels taken evenly from first to last."""
+    channels taken evenly from first to last, and those of the channels ``kept``."""
     channels = np.unique(record["chan"])
     n_stokes = max(1, record["pol"].nunique())
-    keep = max(1, limit // n_stokes)
-    if len(channels) > keep:
+    n_channels = max(1, limit // n_stokes)
+    if len(channels) > n_channels:
         channels = channels[
-            np.unique(np.linspace(0, len(channels) - 1, keep).round().astype(int))
+            np.linspace(0, len(channels) - 1, n_channels).round().astype(int)
         ]
+        channels = np.append(channels, np.asarray(kept, dtype=int))
     return record[record["chan"].isin(channels)]
+
+
+def _telling_channels(record):
+    """The channel whose model has the most flux and that with the largest residual at the
+    end, of the first Stokes plane."""
+    planes = record[record["pol"] == record["pol"].min()]
+    channels = []
+    for name, magnitude in (("model_flux", _last_abs), ("peakres_final", _magnitude)):
+        if name not in planes:  # The record of a dirty image has no model.
+            continue
+        values = planes[name].map(magnitude).to_numpy(dtype=np.float64)
+        if np.isfinite(values).any():
+            channels.append(int(planes["chan"].iloc[int(np.nanargmax(values))]))
+    return channels
 
 
 def _of_plane(values, row, stokes):
@@ -152,10 +174,113 @@ def _of_plane(values, row, stokes):
         return None
 
 
-def _place(images, channel):
-    """``", channel 3"``, to follow the name of a plane; ``""`` for a Taylor term, whose
-    planes have one record."""
-    return f", channel {int(channel)}" if images.axis == "frequency" else ""
+def _idle_text(record, images):
+    """The planes without an iteration in words, ``""`` if there are none."""
+    idle = record[~(record["iter_total"] > 0)]
+    return ", ".join(
+        plane_name(label)
+        # The planes of all Taylor terms have one record.
+        + (
+            images.in_channels(sorted(of_label["chan"]))
+            if images.frequency.size > 1
+            else ""
+        )
+        for label, of_label in idle.groupby("stokes", sort=False)
+    )
+
+
+# The stop codes of a plane that is not finished, and what stopped it.
+_STOPPED_BY = {
+    0: "were not finished",
+    1: "stopped at the limit of the iterations",
+    5: "diverged",
+    9: "stopped at the limit of the cycles",
+}
+
+
+def open_planes_problem(return_dict, images):
+    """A sentence on the planes whose deconvolution stopped at a limit or diverged, and on
+    what the mask still holds there; ``""`` without one.
+
+    Parameters
+    ----------
+    return_dict : dict
+        Of the run.
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    """
+    record = _record(return_dict, images)
+    if record is None or images.noise is None or "stop_code_imaging" not in record:
+        return ""
+    largest = np.array([_magnitude(value) for value in record["peakres_final"]])
+    noise = np.array(
+        [
+            images.noise_of_residual(
+                int(row["chan"]) if images.axis == "frequency" else 0,
+                [str(row["stokes"])],
+            )
+            for _, row in record.iterrows()
+        ]
+    )
+    # A plane of zeros has no noise.
+    times_noise = np.full(largest.shape, np.nan)
+    np.divide(largest, noise, out=times_noise, where=noise > 0)
+    texts = []
+    n_channels = record["chan"].nunique()
+    for code, what in _STOPPED_BY.items():
+        is_open = (record["stop_code_imaging"] == code).to_numpy()
+        if not np.isfinite(times_noise[is_open]).any():
+            continue
+        n_open = record["stokes"][is_open].value_counts()
+        planes = []
+        for count in sorted(set(n_open), reverse=True):
+            text = planes_text([x for x in images.stokes if n_open.get(x) == count])
+            if n_channels > 1:
+                text += " of " + (
+                    all_text(n_channels, "channels")
+                    if count == n_channels
+                    else f"{count} of the {n_channels} channels"
+                )
+            planes.append(text)
+        largest = np.nanmax(times_noise[is_open])
+        still = "still " if largest > CLEAR_TIMES_NOISE else ""
+        texts.append(
+            f"{and_text(planes)} {what}; the largest residual in the mask is {still}"
+            f"{times_noise_text(largest)}."
+        )
+    return " ".join(texts)
+
+
+def deconvolution_sentence(return_dict, parameters, images):
+    """How the image was deconvolved and why this ended, a sentence.
+
+    Parameters
+    ----------
+    return_dict : dict
+        Of the run.
+    parameters : dict or None
+        The arguments of the run.
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    """
+    from astroviper.distributed_applications.imaging.reports_generation.method_report import (
+        deconvolver_text,
+    )
+    from astroviper.distributed_applications.reports.figure_style import count_text
+
+    record = _record(return_dict, images)
+    if record is None:
+        return "The image is that of the data as they are, without a deconvolution."
+    text = "Deconvolved"
+    if parameters is not None:
+        mask = "an automatic mask"
+        if parameters.get("clean_mask") is not None:
+            mask = "a given mask"
+        elif parameters.get("auto_mask_params") is None:
+            mask = "no mask"
+        text += f" with {deconvolver_text(parameters)} and {mask}"
+    cycles = record["n_cycles"].astype(int)
+    span = span_text(cycles.min(), cycles.max())
+    cycles = count_text(int(span), "cycles") if span.isdigit() else f"{span} cycles"
+    return f"{text} in {cycles}; it ended because: {_reasons_text(record)}."
 
 
 def _add_cycles(document, record, threshold, stokes, images):
@@ -167,13 +292,12 @@ def _add_cycles(document, record, threshold, stokes, images):
     )
 
     n_channels = record["chan"].nunique()
-    chosen = _spread(record, MAX_CONVERGENCE_PLANES)
-    planes, idle = [], []
+    chosen = _spread(record, MAX_CONVERGENCE_PLANES, _telling_channels(record))
+    planes = []
     for _, row in chosen.iterrows():
         start = _list(row.get("start_peakres"))
         channel = f"channel {int(row['chan'])}"
         if not start.size or not row.get("iter_total"):
-            idle.append(f"{plane_name(row['stokes'])}{_place(images, row['chan'])}")
             continue
         n_updates = start.size
         planes.append(
@@ -191,7 +315,10 @@ def _add_cycles(document, record, threshold, stokes, images):
     mask_changes = any(len(set(plane["mask_pixels"])) > 1 for plane in planes)
     title = "The imaging cycles"
     spread = (
-        " Channels that are spread over the image." if len(chosen) < len(record) else ""
+        " Channels that are spread over the band, that with the most flux in the model, "
+        "and that with the largest residual at the end."
+        if len(chosen) < len(record)
+        else ""
     )
     # {ending of the name of the figure: (what it shows, its planes)}
     figures = {}
@@ -216,13 +343,9 @@ def _add_cycles(document, record, threshold, stokes, images):
             plot_cycle_convergence(shown, title, subtitle or None),
             f"imaging_cycles{ending}",
         )
+    idle = _idle_text(record, images)
     if idle:
-        document.note(
-            "Not deconvolved (no iteration): "
-            + ", ".join(idle[:8])
-            + (" and others" if len(idle) > 8 else "")
-            + "."
-        )
+        document.note(f"Not deconvolved (no iteration): {idle}.")
 
 
 # The statistics of the first residual (the dirty image) and of the last one:
@@ -244,6 +367,10 @@ def _add_first_residual(document, record):
     of the last residual, plane by plane."""
     import pandas as pd
 
+    from astroviper.distributed_applications.reports.figure_style import (
+        columns_in_one_unit,
+    )
+
     record = _spread(record, MAX_FIRST_RESIDUAL_PLANES)
     rows = []
     for _, row in record.iterrows():
@@ -256,21 +383,20 @@ def _add_first_residual(document, record):
                 )
             ]
         )
-    values, unit = _scaled(rows)
+    names = [column for column, _, _ in _FIRST_RESIDUAL_COLUMNS]
+    values = np.asarray(rows, dtype=np.float64).T
     frame = pd.DataFrame(
-        values,
-        columns=[column for column, _, _ in _FIRST_RESIDUAL_COLUMNS],
-        index=record.index,
+        columns_in_one_unit(dict(zip(names, values, strict=True))), index=record.index
     )
     document.table(
         frame.dropna(axis="columns", how="all"),
-        caption=f"The first residual, which is the dirty image, against the last one, in "
-        f"{unit}. The imager keeps no dirty image; a run with max_iter=0 writes it as its "
-        "residual. The mask is the clean mask, without one the primary beam above its "
-        "limit."
+        caption="The first residual, which is the dirty image, against the last one. The "
+        "imager keeps no dirty image; a run without iterations writes it as its "
+        "residual. The mask is the clean mask; without one it is the area in which the "
+        "deconvolver sought the emission."
         + (
             f" At most {MAX_FIRST_RESIDUAL_PLANES} planes, of channels spread over the "
-            "cube."
+            "band."
             if record["chan"].nunique() > 1
             else ""
         ),
@@ -311,45 +437,35 @@ def _worst_and_median(record):
     return record.loc[list(dict.fromkeys(picks))]
 
 
-def _scaled(values, unit="Jy/beam"):
-    """Values in a unit in which they are short, and the name of this unit."""
-    from astroviper.distributed_applications.reports.figure_style import (
-        brightness_unit,
-    )
-
-    values = np.asarray(values, dtype=np.float64)
-    factor, name = brightness_unit(np.nanmax(np.abs(values), initial=0.0), unit)
-    return values * factor, name.replace(" per ", "/")
-
-
 def _deconvolution_table(record, threshold, noise, stokes):
     """Why and where the deconvolution of each plane ended, a table with a row for each
     plane."""
     import pandas as pd
 
-    start, unit = _scaled(
-        [_magnitude(row.get("peakres_start")) for _, row in record.iterrows()]
+    from astroviper.distributed_applications.reports.figure_style import (
+        columns_in_one_unit,
     )
-    residuals, end_unit = _scaled(
-        [
-            [
-                _magnitude(row.get("peakres_final")),
-                _last_abs(row.get("peakres_nomask")),
-                _number(_of_plane(threshold, row, stokes)),
-                _number(_of_plane(noise, row, stokes)),
-            ]
-            for _, row in record.iterrows()
-        ]
-    )
+
+    rows = [row for _, row in record.iterrows()]
+    residuals = {
+        "largest residual, start": [
+            _magnitude(row.get("peakres_start")) for row in rows
+        ],
+        "at the end": [_magnitude(row.get("peakres_final")) for row in rows],
+        "at the end, whole image": [
+            _last_abs(row.get("peakres_nomask")) for row in rows
+        ],
+        # No column for a run without a threshold.
+        "threshold": [
+            _number(_of_plane(threshold, row, stokes)) or np.nan for row in rows
+        ],
+        "noise": [_number(_of_plane(noise, row, stokes)) for row in rows],
+    }
     columns = {
-        "why it ended": [_why(row) for _, row in record.iterrows()],
+        "why it ended": [_why(row) for row in rows],
         "imaging cycles": pd.array(record["n_cycles"], dtype="Int64"),
         "iterations": pd.array(record["iter_total"], dtype="Int64"),
-        f"largest residual, start ({unit})": start,
-        f"at the end ({end_unit})": residuals[:, 0],
-        f"at the end, whole image ({end_unit})": residuals[:, 1],
-        f"threshold ({end_unit})": residuals[:, 2],
-        f"noise ({end_unit})": residuals[:, 3],
+        **columns_in_one_unit(residuals),
     }
     frame = pd.DataFrame(columns).set_index(record.index)
     return frame.dropna(axis="columns", how="all")
@@ -360,17 +476,21 @@ def _model_table(record, parts):
     part of the model that lies in sources for some of the planes ``(channel, Stokes)``."""
     import pandas as pd
 
-    masks = [_list(row.get("masksum")) for _, row in record.iterrows()]
-    flux, unit = _scaled(
-        [
-            [
-                _last(row.get(name))
-                for name in ("model_flux", "model_flux_positive", "model_flux_negative")
-            ]
-            for _, row in record.iterrows()
-        ],
-        "Jy",
+    from astroviper.distributed_applications.reports.figure_style import (
+        columns_in_one_unit,
+        part_text,
     )
+
+    rows = [row for _, row in record.iterrows()]
+    masks = [_list(row.get("masksum")) for row in rows]
+    fluxes = {
+        "flux of the model": "model_flux",
+        "positive": "model_flux_positive",
+        "negative": "model_flux_negative",
+    }
+    fluxes = {
+        title: [_last(row.get(name)) for row in rows] for title, name in fluxes.items()
+    }
     columns = {
         "pixels of the mask, first cycle": pd.array(
             [int(mask[0]) if mask.size else pd.NA for mask in masks], dtype="Int64"
@@ -378,13 +498,9 @@ def _model_table(record, parts):
         "last cycle": pd.array(
             [int(mask[-1]) if mask.size else pd.NA for mask in masks], dtype="Int64"
         ),
-        f"flux of the model ({unit})": flux[:, 0],
-        f"positive ({unit})": flux[:, 1],
-        f"negative ({unit})": flux[:, 2],
+        **columns_in_one_unit(fluxes, "Jy"),
         "part of the flux in sources": [
-            ""
-            if not np.isfinite(parts.get(key, np.nan))
-            else f"{100 * parts[key]:.3g} %"
+            "" if not np.isfinite(parts.get(key, np.nan)) else part_text(parts[key], 3)
             for key in zip(record["chan"].astype(int), record["stokes"], strict=True)
         ],
     }
@@ -437,18 +553,19 @@ def _add_record(document, record, parameters, threshold, noise, stokes, parts):
         "the model (the sky times the primary beam) with its positive and its negative part"
         + (
             ". The part in sources is that of the absolute values of the model that lies "
-            "at most one beam away from pixels above 5 times the noise."
+            "at most one beam away from pixels above 5 times the noise, for the channels "
+            "whose images are shown."
             if parts
             else "."
         ),
     )
     if len(shown) < len(record) <= MAX_LISTED_PLANES:
-        document.details(
-            "The same for all planes",
-            _deconvolution_table(record, threshold, noise, stokes).to_string()
-            + "\n\n"
-            + _model_table(record, parts).to_string(),
-        )
+        with document.fold("Why and where the deconvolution of every plane ended"):
+            document.table(_deconvolution_table(record, threshold, noise, stokes))
+        with document.fold(
+            "The pixels of the mask and the flux of the model of every plane"
+        ):
+            document.table(_model_table(record, parts))
 
 
 def _add_printed_record(document, return_dict, record):
@@ -464,16 +581,14 @@ def _add_printed_record(document, return_dict, record):
         if getattr(key, "time", 0) == 0
         and (int(getattr(key, "pol", -1)), int(getattr(key, "chan", -1))) in keys
     }
-    document.details(
-        "The record of "
-        + (
-            "every plane"
-            if len(shown) == len(record)
-            else "the worst and the median plane of every Stokes plane"
-        )
-        + " (return_dict['deconvolution']), as print_imaging_dict prints it",
-        format_imaging_dict(planes),
+    which = (
+        "every plane"
+        if len(shown) == len(record)
+        else "the worst and the median plane of every Stokes plane"
     )
+    with document.fold(f"The record of {which}"):
+        document.text("return_dict['deconvolution'], as print_imaging_dict prints it.")
+        document.preformatted(format_imaging_dict(planes))
 
 
 # The fields of the record on the components of Asp: {field: column}. The first ones are
@@ -508,17 +623,15 @@ def _add_asp(document, parameters, record):
     if options:
         from astroviper.distributed_applications.reports.report import parameter_text
 
-        document.table(
-            pd.DataFrame(
-                {"value": [parameter_text(value) for value in options.values()]},
-                index=pd.Index(list(options), name="Asp option"),
-            ),
-            caption="The Asp options the call set (cycle_control_params); the others "
-            "take the deconvolver's defaults (asp_largest_scale -1: Asp's own "
-            "largest scale).",
-        )
-    else:
-        document.note("The call set no Asp option: every one takes its default.")
+        with document.fold("The options of Asp that the call set"):
+            document.table(
+                pd.DataFrame(
+                    {"value": [parameter_text(value) for value in options.values()]},
+                    index=pd.Index(list(options), name="Asp option"),
+                ),
+                caption="Of the parameter cycle_control_params; the others take the "
+                "deconvolver's defaults (asp_largest_scale -1: Asp's own largest scale).",
+            )
     record = _worst_and_median(record)
     updates = _asp_updates(record)
     if updates is None:
@@ -531,10 +644,10 @@ def _add_asp(document, parameters, record):
         caption="The components that Asp subtracted, of every kind, its switches and its "
         "iterations, summed over the model updates.",
     )
-    document.details(
-        "The same for each model update, with the flux of the model after it",
-        updates.to_string(float_format="{:.6g}".format, na_rep=""),
-    )
+    with document.fold(
+        "The same for each model update, with the flux of the model after it"
+    ):
+        document.table(updates, float_format="{:.6g}")
     scales = [
         np.asarray(entry, dtype=np.float64).ravel()
         for value in record.get("iteration_component_scale", [])
@@ -554,8 +667,8 @@ def _add_asp(document, parameters, record):
         )
     else:
         document.note(
-            "The record keeps the counts of the scales, not their sizes: "
-            "record_iteration_history records the scale of every component."
+            "The run recorded the numbers of the components, not their scales. (With its "
+            "parameter record_iteration_history it records the scale of each one.)"
         )
 
 
@@ -625,13 +738,17 @@ def _add_model_fit(document, record):
 
 def _tell_models_without_sources(document, images, parts):
     """A note on the planes whose model holds much flux that lies in no source."""
+    from astroviper.distributed_applications.reports.figure_style import (
+        brightness_text,
+        part_text,
+    )
+
     texts = []
     for (channel, label), found in parts.items():
         if found.is_elsewhere:
-            (flux,), unit = _scaled([found.flux], "Jy")
             place = f" in channel {channel}" if images.axis == "frequency" else ""
             texts.append(
-                f"{100 * found.part:.2g} % of the {flux:.3g} {unit} of "
+                f"{part_text(found.part)} of the {brightness_text(found.flux, 'Jy')} of "
                 f"{plane_name(label)}{place}"
             )
     if texts:
@@ -644,7 +761,7 @@ def _tell_models_without_sources(document, images, parts):
 
 def work_rows(return_dict, images):
     """What the run did, for the table of
-    :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`.
 
     Parameters
     ----------
@@ -673,6 +790,8 @@ def work_rows(return_dict, images):
         text = ", ".join(f"{label} {count}" for label, count in iterations.items())
         if len(iterations) > 1:
             text += f"; together {iterations.sum()}"
+        if n_channels > 1:
+            text += ", of all channels"
         rows.append(("Iterations", text))
         rows.append(("Why it ended", _reasons_text(record)))
     timing = return_dict.get("timing_distributed_application") or {}
@@ -771,8 +890,7 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
     per_channel = deconvolution_per_channel(return_dict)
     if per_channel is None:
         document.note(
-            "No deconvolution (max_iter=0 or max_cycles=0): the residual is the image of "
-            "the data as they are."
+            "No deconvolution: the residual is the image of the data as they are."
         )
         return
     stokes = list(per_channel["stokes"])
@@ -783,13 +901,16 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         per_channel = {**per_channel, "threshold": threshold}
     if return_dict.get("measurement_equation") is not None and "Q" in stokes:
         document.text(_AXES_OF_THE_RECORD)
+    summary = None
     if n_channels > MAX_CHANNELS_IN_TABLES:
+        summary = plot_deconvolution_summary(
+            **_without_empty_channels(per_channel, images),
+            imaging_stop_descriptions=_IMAGING_STOP_TEXTS,
+            model_update_stop_descriptions=_MODEL_UPDATE_STOP_TEXTS,
+        )
+    if summary is not None:
         document.figure(
-            plot_deconvolution_summary(
-                **per_channel,
-                imaging_stop_descriptions=_IMAGING_STOP_TEXTS,
-                model_update_stop_descriptions=_MODEL_UPDATE_STOP_TEXTS,
-            ),
+            summary,
             "deconvolution_of_the_channels",
             caption="A model update that did not run is not counted.",
         )
@@ -806,7 +927,8 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         document.text(
             "The deconvolution works on the residual of Taylor term 0, the weighted mean "
             "of the residuals of the channels, and all numbers here are those of this "
-            "image."
+            "image. The summary gives those of the residual of the fitted Taylor terms, "
+            "which the restored image holds."
             if images.n_channels > 1
             else "The deconvolution works on the weighted mean of the residuals of the "
             "channels."
@@ -846,9 +968,9 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
     )
     if images.axis == "frequency" and not np.any(np.isfinite(per_channel["entropy"])):
         document.note(
-            "The entropy of the final residual is not a number for every plane, and is "
-            "left out: it is worked out only for a residual whose peak is at most "
-            "entropy_max_snr times its rms (and only for a run made with a report)."
+            "The entropy of the final residual is left out: only a run that makes a "
+            "report works it out, and only for a residual whose peak is not far above "
+            "its rms."
         )
     guarded(document, "The figure of chi squared", _add_model_fit, record)
     guarded(
@@ -865,24 +987,48 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         guarded(document, "The Asp section", _add_asp, parameters, record)
 
 
-def _clean_mask(parameters, images, channel):
-    """The clean mask of a channel as a bool plane ``[n_l, n_m]`` and where it is from:
-    the file that the run got, else the mask that it kept (of the first Stokes plane);
-    ``(None, None)`` without one."""
+def _without_empty_channels(per_channel, images):
+    """The numbers of each channel of ``deconvolution_per_channel`` with NaN for the
+    channels without data: a gap in every curve."""
+    counts = per_channel["model_update_stop_code_counts"].items()
+    gaps = {
+        name: images.without_empty_channels(values)
+        for name, values in per_channel.items()
+        if name not in ("frequency", "stokes", "model_update_stop_code_counts")
+    }
+    gaps["model_update_stop_code_counts"] = {
+        code: images.without_empty_channels(values) for code, values in counts
+    }
+    return {**per_channel, **gaps}
+
+
+def clean_mask(parameters, images, channel, label=None):
+    """The clean mask of a plane as bool ``[n_l, n_m]`` and where it is from: the file that
+    the run got, else the mask that it kept; ``(None, None)`` without one.
+
+    Parameters
+    ----------
+    parameters : dict or None
+        The arguments of the run.
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    channel : int
+    label : str, optional
+        The Stokes plane, the first one by default.
+    """
     from astroviper.distributed_applications.imaging.driver_steps import (
         load_clean_mask,
     )
+    from astroviper.distributed_applications.reports.report import file_name
 
-    clean_mask = (parameters or {}).get("clean_mask")
-    if clean_mask is not None:
+    given = (parameters or {}).get("clean_mask")
+    if given is not None:
         shape = (len(images.l), len(images.m))
-        return load_clean_mask(clean_mask, shape), f"clean_mask {clean_mask}"
+        return load_clean_mask(given, shape), f"that of the file {file_name(given)}"
     if "MASK" in images.images:
-        label = images.stokes[images.first_plane]
+        label = images.stokes[images.first_plane] if label is None else label
         plane = images.planes("MASK", channel, label)
-        return np.asarray(
-            plane.values
-        ) > 0.5, f"the MASK of {plane_name(label)} that was kept"
+        origin = f"that of {plane_name(label)} in the last cycle"
+        return np.asarray(plane.values) > 0.5, origin
     return None, None
 
 
@@ -891,19 +1037,36 @@ def _add_mask(document, parameters, images, channel):
     cut-outs of its largest regions."""
     from scipy.ndimage import label as label_regions
 
-    from astroviper.distributed_applications.reports.figure_style import count_text
+    from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
+        noise_and_beam,
+    )
+    from astroviper.distributed_applications.imaging.reports_generation.method_report import (
+        searched_area,
+    )
+    from astroviper.distributed_applications.reports.figure_style import (
+        brightness_text,
+        count_text,
+    )
     from astroviper.distributed_applications.reports.report_plots import plot_mask
 
     document.subsection("Clean mask")
-    mask, origin = _clean_mask(parameters, images, channel)
+    mask, origin = clean_mask(parameters, images, channel)
     if mask is None:
         automatic = (parameters or {}).get("auto_mask_params") is not None
         document.note(
-            "The automatic mask was not kept: image_data_variables_keep with 'mask' "
-            "writes that of the last cycle. The number of its pixels is given above."
+            "The automatic mask was not kept. (A run keeps that of the last cycle if its "
+            "parameter image_data_variables_keep has 'mask'.) The number of its pixels "
+            "is given above."
             if automatic
-            else "No clean mask: the deconvolver sought the emission where the primary "
-            "beam is at or above primary_beam_limit."
+            else "No clean mask. The area in which the deconvolver sought the emission: "
+            f"{searched_area(parameters)}."
+        )
+        return
+    stokes = images.stokes[images.first_plane]
+    if not mask.any():
+        document.note(
+            f"The mask, {origin}, holds no pixel{images.in_channel(channel)}: there "
+            "the deconvolution had nothing to do."
         )
         return
     shown = next(
@@ -913,8 +1076,10 @@ def _add_mask(document, parameters, images, channel):
     if shown is None:
         document.note("No restored image or residual was kept to draw the mask on.")
         return
-    stokes = images.stokes[images.first_plane]
     regions, n_regions = label_regions(mask)
+    look = noise_and_beam(images, shown, channel, [stokes])
+    if shown == images.restored:
+        look["relative_noise"] = images.relative_noise(channel)
     document.figure(
         plot_mask(
             images.planes(shown, channel, stokes).values,
@@ -927,22 +1092,22 @@ def _add_mask(document, parameters, images, channel):
             f"{count_text(int(mask.sum()), 'pixels')} in "
             f"{count_text(n_regions, 'regions')}.",
             beam=images.beam(channel) if images.beams is not None else None,
+            blank=images.text_on_blank_pixels,
+            **look,
         ),
         "clean_mask",
         caption=f"The mask is {origin}.",
     )
     if "SKY_RESIDUAL" in images.images:
         residual = np.abs(images.planes("SKY_RESIDUAL", channel, stokes).values)
-        (inside, outside), unit = _scaled(
-            [
-                np.nanmax(residual[chosen], initial=0.0) if chosen.any() else np.nan
-                for chosen in (mask, ~mask)
-            ]
-        )
+        largest = [
+            f"{brightness_text(np.nanmax(residual[chosen], initial=0.0))} {place} of it"
+            for chosen, place in ((mask, "inside"), (~mask, "outside"))
+            if chosen.any()
+        ]
         document.text(
-            f"The largest residual of {plane_name(stokes)}{images.in_channel(channel)} "
-            f"is {inside:.4g} {unit} inside of the mask and {outside:.4g} {unit} outside "
-            "of it."
+            f"The largest residual of {plane_name(stokes)}{images.in_channel(channel)}, "
+            f"seen from the mask, is {' and '.join(largest)}."
         )
     _add_regions_of_mask(document, images, channel, shown, mask, regions)
 
@@ -953,6 +1118,7 @@ def _add_regions_of_mask(document, images, channel, shown, mask, regions):
 
     from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
         image_panel,
+        noise_and_beam,
     )
     from astroviper.distributed_applications.reports.figure_style import (
         place_text,
@@ -992,14 +1158,14 @@ def _add_regions_of_mask(document, images, channel, shown, mask, regions):
         if name not in images.images:
             continue
         plane = images.planes(name, channel, stokes).values
-        noise = images.noise_of_residual(channel, [stokes])
+        own = noise_and_beam(images, name, channel, [stokes])
         for cut_out in cut_outs:
             pixels = cut_out["pixels"]
             panel = image_panel(
                 name,
                 plane[pixels].copy(),
                 True if name == "SKY_RESIDUAL" else None,
-                noise=None if name == "SKY_MODEL" or not noise > 0 else noise,
+                **own,
             )
             panel["contours"] = [(mask[pixels].astype(float), (0.5,), "-")]
             cut_out["panels"].append(panel)
@@ -1010,6 +1176,8 @@ def _add_regions_of_mask(document, images, channel, shown, mask, regions):
                 "The largest regions of the clean mask",
                 f"{plane_name(stokes)}, {images.channel_text(channel)}",
                 "Line: edge of the mask.",
+                beam=images.beam(channel) if images.beams is not None else None,
+                blank=images.text_on_blank_pixels,
             ),
             f"mask_regions_from_{start + 1}",
         )

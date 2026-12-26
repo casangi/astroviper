@@ -58,9 +58,9 @@ There are two levels: the tasks of the graph, and the threads of one task.
   is written. `reports.report.make_report` logs a failure of the report; the
   results of the run stay available.
 - `reports/` has the common part: `report.py` (the `Report` class and the
-  processing section), `figure_style.py` (the size, texts, colors, units and axes
-  of the figures), `report_plots.py` (images, spectra, convergence),
-  `resource_plots.py` (tasks and resources) and `plotting.py`.
+  processing section), `pdf_flow.py` (the pages of a PDF), `figure_style.py` (the
+  size, texts, colors, units and axes of the figures), `report_plots.py` (images,
+  spectra, convergence), `resource_plots.py` (tasks and resources) and `plotting.py`.
   The report of an application is in `<application>_report.py`, for
   `imaging/` in `reports_generation/`.
 - The imaging applications share the sections of their reports. They do not know the
@@ -71,6 +71,12 @@ There are two levels: the tasks of the graph, and the threads of one task.
   `convergence_report.py`, `method_report.py`, `input_report.py`, `output_report.py`
   and, for Taylor terms, `taylor_term_report.py`; `run_images.py` reads the images. The
   file of an application opens its files, and adds only what no other application has.
+- Every number of a report has the noise of the image that it is read from.
+  `RunImages.noise_of_residual` is that of the residual, on which the deconvolution
+  works; `noise_of_restored`, `noise_of` and `noise_on_the_sky` are for the restored
+  image. Both noises differ for a run with a `restoring_beam`: the restoration takes the
+  residual to this beam. `restored_noise.py` measures it with the function that restores
+  the image; do not write a formula for it.
 - `taylor_images.py` gives the images of a continuum run the names of a cube's images,
   and calculates the noise of the Taylor terms and of the spectral index. A known sky is
   compared with the terms that the deconvolution fits, with the same weights and primary
@@ -84,8 +90,15 @@ There are two levels: the tasks of the graph, and the threads of one task.
 - A run records what only its report needs (the weights and the noise of the channels,
   the samples beyond the uv grid) if it has `report`. Without `report` it keeps its
   results and its time. A report made later leaves out what was not recorded.
-- The results come first and the technique last. Leave out what a run did not record,
-  with a note.
+- In the report of an imaging application the results come first and the technique
+  last. Leave out what a run did not record, with a note.
+- The page shows what every reader needs. Raw records, data sets, parameters at their
+  defaults and tables of times go into folds (`Report.fold`); a PDF names the folds that
+  it leaves out. Outside of the folds a text has no names of variables or of keys of a
+  dict; only a note that tells how to get what is missing names a parameter.
+  `Report.problem` is for what makes a result doubtful, before the results.
+- The numbers of a column of a table have one unit, in the name of the column
+  (`figure_style.py::columns_in_one_unit`).
 - The summary tells for each effect of the instrument if the run corrected it, and how
   (`method_report.py::correction_rows`). An effect that was not corrected has its row,
   too, so that two runs can be compared.
@@ -106,8 +119,9 @@ There are two levels: the tasks of the graph, and the threads of one task.
   - Lines must differ in marker or dash, not only in color. Use the colors of
     `figure_style.py`.
 - `Report.figure(figure, name)` also writes the figure to
-  `<report>_files/figures/` as `<number>_<name>.png` and `.pdf`. The report shows
-  this PNG file.
+  `<report>_files/figures/` as `<number>_<name>.png`. The report shows this PNG
+  file. With `figure_formats=("png", "pdf")`, which each function that makes a
+  report has, there is also a PDF file. It costs as much time as the PNG file.
 - `tests/unit/distributed_applications/conftest.py` examines each figure of each
   report that a test makes (`tests/utils/figures.py`). The test fails if a text is
   cut, if two texts overlap, or if an axis has fewer than three numbers. Look at a

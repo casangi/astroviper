@@ -32,7 +32,6 @@ from astroviper.distributed_applications.reports.resource_plots import (
     _parallelism_ticks,
     _per_task_totals,
     _performance_figure,
-    _phase_name,
     _running_task_count,
     _save_figures,
     _shared_cumulative,
@@ -42,6 +41,7 @@ from astroviper.distributed_applications.reports.resource_plots import (
     _with_imaging_task_columns,
     _worker_share_divisors,
     performance_measures,
+    phase_name,
     plot_application_task_stream,
     plot_cluster_resource_usage,
     plot_core_resource_usage,
@@ -374,8 +374,15 @@ def test_task_stream_of_other_task_columns():
     no_write = _with_imaging_task_columns(df, {**columns, "load": (), "write": None})
     np.testing.assert_allclose(no_write[["T_load", "T_write"]], 0.0)
 
+    # The hosts have numbers in the figure: their names are those of the user's computers.
+    df["hostname"] = ["node-b.lab", "node-a.lab"]
     figure = plot_task_stream(df, task_columns=columns)
-    assert figure is not None
+    (lanes,) = (ax for ax in figure.axes if ax.get_ylabel() == "2 lanes by host")
+    assert [label.get_text() for label in lanes.get_yticklabels()] == [
+        "host 1",
+        "host 2",
+    ]
+    assert not any("lab" in text for text in figure_texts(figure))
     plt.close(figure)
     with pytest.raises(KeyError):  # the imager's columns by default
         plot_task_stream(df)
@@ -1310,7 +1317,7 @@ def test_performance_and_wall_clock_figures():
     ],
 )
 def test_names_of_the_phases_in_a_figure(name, expected):
-    assert _phase_name(name) == expected
+    assert phase_name(name) == expected
 
 
 def test_save_figures(tmp_path, logged):

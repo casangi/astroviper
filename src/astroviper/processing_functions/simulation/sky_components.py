@@ -593,6 +593,30 @@ def polarization_basis_of(polarization):
     )
 
 
+def stokes_of_correlations(polarization):
+    """The Stokes parameters that a set of correlations holds.
+
+    Parameters
+    ----------
+    polarization : iterable of str
+        ``XX``, ``XY``, ... or ``RR``, ``RL``, ...
+
+    Returns
+    -------
+    list of str or None
+        All four for the four correlations, ``["I", "Q"]`` for ``XX`` and ``YY``, ``["I",
+        "V"]`` for ``RR`` and ``LL``; ``None`` where Stokes I cannot be formed.
+    """
+    labels = {str(label).upper() for label in polarization}
+    if labels >= {"XX", "XY", "YX", "YY"} or labels >= {"RR", "RL", "LR", "LL"}:
+        return ["I", "Q", "U", "V"]
+    if labels >= {"XX", "YY"}:
+        return ["I", "Q"]
+    if labels >= {"RR", "LL"}:
+        return ["I", "V"]
+    return None
+
+
 def stokes_sky_model_images(
     components,
     l_axis,

@@ -100,6 +100,7 @@
         },
         "report": { "type": ["str"], "allowed": ["html", "pdf", "notebook"] },
         "thread_info": { "type": ["dict"], "nullable": true },
-        "known_sky_image": { "type": ["str"], "nullable": true }
+        "known_sky_image": { "type": ["str"], "nullable": true },
+        "figure_formats": { "type": ["list"], "allowed": ["png", "pdf"] }
     }
 }

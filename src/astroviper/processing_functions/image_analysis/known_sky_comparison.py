@@ -21,6 +21,7 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.bright_sources import pixels_near
 from astroviper.utils.param_docs import shares_param_docs
 
 #: The name of the linear polarization beside those of the Stokes planes.
@@ -140,7 +141,7 @@ def check_known_sky_grid(known_sky_xds, img_xds, tolerance=1e-3):
     )
 
 
-def known_sky_on_image(known_sky, img_xds, tolerance=1e-3):
+def known_sky_on_image(known_sky, img_xds, tolerance=1e-3, margin=None):
     """A known sky at the pixels and in the Stokes planes of an image.
 
     Parameters
@@ -152,6 +153,10 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3):
         With the coordinates ``polarization``, ``l`` and ``m``.
     tolerance : float, optional
         As for :func:`shared_pixels`.
+    margin : float, optional
+        Pixels, for example the width of the restoring beam. What is at most so far away
+        from a pixel of the known sky that is not finite is NaN, too: with the beam it
+        would hold a part of a flux that is not known. ``None`` (default): only the pixel.
 
     Returns
     -------
@@ -159,6 +164,9 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3):
         Dims ``(..., polarization, l, m)`` with the coordinates of ``img_xds``. A pixel
         that the known sky does not have is NaN, a Stokes plane that it does not have is
         0, as in :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`.
+        Its attributes are ``n_shared_pixels``, the number of the pixels that the two
+        have in common, and ``n_unknown_pixels``, how many of these are not finite in a
+        plane of the known sky, before the ``margin``.
     """
     known_sky = known_sky.transpose(..., *_PLANE)
     pixels = {
@@ -176,6 +184,7 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3):
     on_image = (..., pixels["l"][0], pixels["m"][0])
     planes[on_image] = 0
     shared = [label for label in stokes if label in known_stokes]
+    n_unknown = 0
     if shared:
         values = known_sky.isel(
             polarization=[known_stokes.index(label) for label in shared],
@@ -184,10 +193,18 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3):
         ).values
         for index, label in enumerate(shared):
             planes[(..., stokes.index(label), *on_image[1:])] = values[..., index, :, :]
+        unknown = ~np.isfinite(values).all(axis=-3)
+        n_unknown = int(unknown.sum(axis=(-2, -1)).max())
+        if n_unknown and margin is not None:
+            for index in np.ndindex(unknown.shape[:-2]):
+                near = pixels_near(unknown[index], margin)
+                planes[(*index, slice(None), *on_image[1:])][:, near] = np.nan
+    n_shared = np.prod([axis[0].stop - axis[0].start for axis in pixels.values()])
     return xr.DataArray(
         planes,
         dims=known_sky.dims,
         coords={axis: img_xds[axis].values for axis in _PLANE},
+        attrs={"n_shared_pixels": int(n_shared), "n_unknown_pixels": n_unknown},
     )
 
 
@@ -534,55 +551,149 @@ def linear_polarization(planes):
     return xr.concat([planes, length], "polarization").transpose(*planes.dims)
 
 
-def known_sky_error_statistics(comparison_xds):
+def known_sky_error_statistics(comparison_xds, noise=None):
     """The numbers of a comparison with the known sky for each plane.
+
+    The largest error of a plane is the one that is the largest multiple of the noise at
+    its place. The largest ``|F|`` of an image that is corrected for the primary beam is
+    nearly always a peak of the noise at the edge of this beam, and hides the errors.
 
     Parameters
     ----------
     comparison_xds : xarray.Dataset
         From :func:`compare_with_known_sky`.
+    noise : callable, optional
+        ``noise(stokes)`` gives the noise of the image in Jy/beam, the rms over the planes
+        in the list ``stokes``: a number, or an image with the dimensions ``l`` and ``m``.
+        NaN if it is not known. Without a noise the largest error is the largest ``|F|``.
 
     Returns
     -------
     xarray.Dataset
         With the dimensions before ``l`` and ``m``, and beside the Stokes planes the
-        linear polarization (:func:`linear_polarization`): ``PEAK_KNOWN_SKY`` and
-        ``PEAK_RESTORED``, the largest absolute values in Jy/beam, and the largest absolute
-        value and the rms of the errors, ``LARGEST_ERROR``, ``RMS_ERROR`` and, with a
-        model, ``LARGEST_MODEL_ERROR`` and ``RMS_MODEL_ERROR``, as parts of the peak. All
-        are taken over the compared pixels.
+        linear polarization (:func:`linear_polarization`). All numbers are taken over the
+        compared pixels, those without a noise are NaN:
+
+        - ``PEAK_KNOWN_SKY`` and ``PEAK_RESTORED``, the largest absolute values in Jy/beam;
+        - ``KNOWN_SKY_TIMES_NOISE``, the largest multiple of the noise at its place that
+          the known sky with the beam reaches;
+        - ``LARGEST_ERROR``, the absolute value of the largest error as a part of the peak,
+          ``LARGEST_ERROR_TIMES_NOISE``, the same as a multiple of the noise at its place,
+          and ``LARGEST_ERROR_PLACE``, this place, with the dimension ``axis`` for ``l`` and
+          ``m`` in radians;
+        - ``RMS_ERROR``, a part of the peak;
+        - ``NOISE``, the rms error in Jy/beam that the noise alone gives: the rms of the
+          noise, for the linear polarization, a vector of two, times the root of 2;
+        - with a model, ``LARGEST_MODEL_ERROR`` and ``RMS_MODEL_ERROR``, the largest
+          absolute value and the rms of its error, parts of the peak.
     """
     stokes = [str(label) for label in comparison_xds["polarization"].values]
-
-    def planes(name):
-        """One plane after the other: copies of all of them would take several times the
-        memory of the comparison."""
-        images = comparison_xds[name]
-        for label in stokes:
-            yield images.sel(polarization=[label]).where(comparison_xds["COMPARED"])
-        if {"Q", "U"} <= set(stokes):
-            vectors = images.sel(polarization=["Q", "U"])
-            length = linear_polarization(vectors).isel(polarization=[-1])
-            yield length.where(comparison_xds["COMPARED"])
-
-    def of_each_plane(name, number):
-        return xr.concat([number(plane) for plane in planes(name)], "polarization")
-
-    def largest(plane):
-        return np.abs(plane).max(("l", "m"))
+    planes = [[label] for label in stokes]
+    if {"Q", "U"} <= set(stokes):
+        planes.append(["Q", "U"])
 
     def rms(plane):
         return np.sqrt((plane.astype(np.float64) ** 2).mean(("l", "m")))
 
-    numbers = {
-        "PEAK_KNOWN_SKY": of_each_plane("KNOWN_SKY", largest),
-        "PEAK_RESTORED": of_each_plane("RESTORED", largest),
-    }
-    for name in ("ERROR", "MODEL_ERROR"):
-        if name in comparison_xds:
-            numbers[f"LARGEST_{name}"] = of_each_plane(name, largest)
-            numbers[f"RMS_{name}"] = of_each_plane(name, rms)
-    return xr.Dataset(numbers)
+    def of_plane(labels):
+        """The numbers of one plane, or of the length of the vector of two."""
+
+        def size_of(name):
+            plane = comparison_xds[name].sel(polarization=labels)
+            if len(labels) > 1:
+                plane = linear_polarization(plane).isel(polarization=[-1])
+            return np.abs(plane).where(comparison_xds["COMPARED"])
+
+        level = xr.DataArray(np.nan if noise is None else noise(labels))
+        level = level.where(level > 0).reset_coords(drop=True)
+        known_sky, error = size_of("KNOWN_SKY"), size_of("ERROR")
+        in_noise = error * (comparison_xds["PEAK"] / level).astype(error.dtype)
+        # Without a noise the error itself tells where it is the largest.
+        measure = in_noise if in_noise.notnull().any() else error
+        pixel = measure.fillna(-1.0).argmax(("l", "m"))
+        largest = error.isel(pixel)
+        numbers = {
+            "PEAK_KNOWN_SKY": known_sky.max(("l", "m")),
+            "PEAK_RESTORED": size_of("RESTORED").max(("l", "m")),
+            "KNOWN_SKY_TIMES_NOISE": (known_sky / level).max(("l", "m")),
+            "LARGEST_ERROR": largest.drop_vars(["l", "m"]),
+            "LARGEST_ERROR_TIMES_NOISE": in_noise.isel(pixel).drop_vars(["l", "m"]),
+            "LARGEST_ERROR_PLACE": xr.concat(
+                [largest[axis].drop_vars(["l", "m"]) for axis in ("l", "m")],
+                xr.DataArray(["l", "m"], dims="axis", name="axis"),
+            ),
+            "RMS_ERROR": rms(error),
+        }
+        if level.dims:
+            level = rms(level.where(comparison_xds["COMPARED"]))
+        numbers["NOISE"] = np.sqrt(len(labels)) * level
+        if "MODEL_ERROR" in comparison_xds:
+            error = size_of("MODEL_ERROR")
+            numbers["LARGEST_MODEL_ERROR"] = error.max(("l", "m"))
+            numbers["RMS_MODEL_ERROR"] = rms(error)
+        return xr.Dataset(numbers)
+
+    # One plane after the other: copies of all of them would take several times the memory
+    # of the comparison.
+    return xr.concat(map(of_plane, planes), "polarization", data_vars="all")
+
+
+def invented_flux(comparison_xds, model, noise, *, times_noise=5.0):
+    """The flux that a model holds in sources that the known sky does not have.
+
+    Such a source is where the model with the beam is above ``times_noise`` times the noise
+    of the image although the known sky with the beam is fainter than this noise. The peaks
+    of the noise that a deep deconvolution takes are fainter.
+
+    Parameters
+    ----------
+    comparison_xds : xarray.Dataset
+        From :func:`compare_with_known_sky`, with the ``MODEL_ERROR``.
+    model : xarray.DataArray
+        ``(polarization, l, m)`` in Jy/pixel.
+    noise : callable
+        As for :func:`known_sky_error_statistics`.
+    times_noise : float, optional
+
+    Returns
+    -------
+    xarray.Dataset
+        With the dimension ``polarization``: ``INVENTED_FLUX`` in Jy, the sum of the
+        absolute values of the model in these sources, and ``INVENTED_FLUX_PLACE``, the
+        place of the largest one, with the dimension ``axis`` for ``l`` and ``m`` in
+        radians, NaN without one.
+    """
+    fluxes, places = [], []
+    labels = [str(label) for label in comparison_xds["polarization"].values]
+    peak = float(comparison_xds["PEAK"])
+    images = (comparison_xds["KNOWN_SKY"], comparison_xds["MODEL_ERROR"], model)
+    for label in labels:
+        known_sky, error, plane = (
+            np.abs(image.sel(polarization=label).transpose("l", "m").values)
+            for image in images
+        )
+        level = np.broadcast_to(noise([label]), plane.shape)
+        # A comparison with NaN, a noise that is not known, is false.
+        is_false = (known_sky < level) & (error * peak > times_noise * level)
+        is_false &= comparison_xds["COMPARED"].transpose("l", "m").values
+        plane = np.where(is_false, np.nan_to_num(plane), 0.0)
+        fluxes.append(float(plane.sum(dtype=np.float64)))
+        l_pixel, m_pixel = np.unravel_index(int(plane.argmax()), plane.shape)
+        places.append(
+            [
+                float(comparison_xds["l"].values[l_pixel]),
+                float(comparison_xds["m"].values[m_pixel]),
+            ]
+            if fluxes[-1] > 0
+            else [np.nan, np.nan]
+        )
+    return xr.Dataset(
+        {
+            "INVENTED_FLUX": ("polarization", fluxes),
+            "INVENTED_FLUX_PLACE": (("polarization", "axis"), places),
+        },
+        coords={"polarization": labels, "axis": ["l", "m"]},
+    )
 
 
 def polarization_angle_error(comparison_xds, noise, times_noise=10.0):
@@ -671,9 +782,8 @@ def region_of_emission(
 
 
 @shares_param_docs
-def error_of_angular_scales(
-    error,
-    known_sky,
+def rms_at_angular_scales(
+    plane,
     cell_size,
     smallest_scale,
     rings_per_octave=3,
@@ -681,18 +791,19 @@ def error_of_angular_scales(
     fft_backend,
     processing_function_threads,
 ):
-    """Rms of the error of an image as a part of that of the known sky, for each angular
-    scale.
+    """What the structures of each angular scale add to the rms of an image.
 
-    Both images are Fourier transformed, and their rms values are taken in rings of the uv
-    plane. A ring at the uv distance ``u`` (in wavelengths) holds the structures of the
-    angular scale ``1 / u``: missing short baselines give errors at the large scales, and
-    a wrong correction of the primary beam gives errors at the small ones, too.
+    The image is Fourier transformed, and its power is summed in rings of the uv plane. A
+    ring at the uv distance ``u`` (in wavelengths) holds the structures of the angular
+    scale ``1 / u``. The rms of the error of an image divided by that of the known sky
+    tells how large the error is at each scale: missing short baselines give errors at the
+    large scales, and a wrong correction of the primary beam gives errors at the small
+    ones, too.
 
     Parameters
     ----------
-    error, known_sky : numpy.ndarray, [n_l, n_m]
-        In the same unit. NaN counts as 0.
+    plane : numpy.ndarray, [n_l, n_m]
+        NaN counts as 0.
     cell_size : float
         Side of a pixel in radians.
     smallest_scale : float
@@ -724,9 +835,11 @@ def error_of_angular_scales(
     -------
     angular_scale : numpy.ndarray, [n_rings], rad
         One over the mean uv distance of the ring, from the largest scale on.
-    ratio : numpy.ndarray, [n_rings]
+    rms : numpy.ndarray, [n_rings]
+        In the unit of the ``plane``. The squares of all rings of an image add up to the
+        square of its rms, but for its mean value and the scales below the smallest one.
     """
-    n_l, n_m = error.shape
+    n_l, n_m = plane.shape
     u = fft.fftfreq(n_l, cell_size)[:, None]
     v = fft.rfftfreq(n_m, cell_size)[None, :]
     distance = np.hypot(u, v)
@@ -748,18 +861,16 @@ def error_of_angular_scales(
         sums = np.bincount(ring, (weight * values).ravel(), minlength=n_rings + 2)
         return sums[1:-1]
 
-    power = []
-    for plane in (error, known_sky):
-        spectrum = fft.rfft2(
-            np.nan_to_num(np.asarray(plane), nan=0.0),
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-        )
-        power.append(in_rings(np.abs(spectrum).astype(np.float64) ** 2))
+    spectrum = fft.rfft2(
+        np.nan_to_num(np.asarray(plane), nan=0.0),
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+    )
+    power = in_rings(np.abs(spectrum).astype(np.float64) ** 2)
     n_samples = in_rings(1.0)
-    drawn = (n_samples > 0) & (power[1] > 0)
-    mean_distance = in_rings(distance)[drawn] / n_samples[drawn]
-    return 1.0 / mean_distance, np.sqrt(power[0][drawn] / power[1][drawn])
+    filled = n_samples > 0
+    mean_distance = in_rings(distance)[filled] / n_samples[filled]
+    return 1.0 / mean_distance, np.sqrt(power[filled]) / (n_l * n_m)
 
 
 def _compact_flux(known_sky, primary_beam):
@@ -799,9 +910,9 @@ def brightest_compact_sources(
     known_sky_beam,
     compared,
     beam_width,
+    faintest,
     primary_beam=None,
     n_sources=50,
-    level=1e-3,
 ):
     """Pixels of the brightest compact sources of a known sky.
 
@@ -819,12 +930,13 @@ def brightest_compact_sources(
         Where a source may be.
     beam_width : float
         Full width at half maximum of the beam in pixels.
+    faintest : float or numpy.ndarray, [n_l, n_m]
+        The brightness of the faintest source in Jy/beam, for the whole image or for each
+        pixel.
     primary_beam : numpy.ndarray, [n_l, n_m], optional
         The factor of ``known_sky`` that ``known_sky_beam`` holds, for an apparent image.
     n_sources : int, optional
         At most this many.
-    level : float, optional
-        Of the faintest source, as a part of the brightest pixel of ``known_sky_beam``.
 
     Returns
     -------
@@ -833,9 +945,7 @@ def brightest_compact_sources(
     """
     _, flux = _compact_flux(known_sky, primary_beam)
     bright = np.where(compared, known_sky_beam, 0.0)
-    places = np.argwhere(
-        (flux > 0) & (flux >= 0.5 * bright) & (bright > level * bright.max(initial=0.0))
-    )
+    places = np.argwhere((flux > 0) & (flux >= 0.5 * bright) & (bright > faintest))
     order = np.argsort(-bright[tuple(places.T)], kind="stable")
     chosen = np.empty((0, 2), dtype=int)
     for place in places[order]:
@@ -846,31 +956,71 @@ def brightest_compact_sources(
     return chosen
 
 
-def brightest_extended_source(
-    known_sky, known_sky_beam, compared, beam_width, faintest, primary_beam=None
-):
+def without_compact_sources(known_sky, known_sky_beam, faintest, primary_beam=None):
+    """A known sky without its compact sources, in which an extended source can be found
+    that lies around a bright one or beside it.
+
+    A square of 3 by 3 pixels that stands out of its surroundings gets the smallest value
+    of the 5 by 5 pixels about its middle if it holds more than ``faintest`` above their
+    level, and more than a fifth of the brightness with the restoring beam. The top of a
+    bright extended source holds less, and stays.
+
+    Parameters
+    ----------
+    known_sky, known_sky_beam, primary_beam
+        As for :func:`brightest_compact_sources`.
+    faintest : float
+        In Jy.
+
+    Returns
+    -------
+    numpy.ndarray of float32, [n_l, n_m], or None
+        ``None`` if the sky has no such source.
+    """
+    from scipy.ndimage import maximum_filter, minimum_filter
+
+    sky, flux = _compact_flux(known_sky, primary_beam)
+    is_source = (flux > faintest) & (flux > 0.2 * known_sky_beam)
+    if not is_source.any():
+        return None
+    around = np.where(is_source, minimum_filter(sky, 5, mode="nearest"), 0.0)
+    return np.where(maximum_filter(is_source, 3), maximum_filter(around, 3), sky)
+
+
+def brightest_extended_source(known_sky_beam, compared, beam_width, faintest):
     """The region of the extended source of a known sky that has the most flux.
 
     The sources are the connected regions of the sky with the restoring beam above
     ``faintest``; a gap below one beam does not part them. A source is extended if it is at
-    least three beams longer than a point source with the same peak would be, and if less
-    than half of its flux comes from compact sources (:func:`brightest_compact_sources`),
-    so that a group of point sources is none.
+    least three beams longer than a point source with the same peak would be.
 
     Parameters
     ----------
-    known_sky, known_sky_beam, compared, beam_width, primary_beam
-        As for :func:`brightest_compact_sources`.
+    known_sky_beam : numpy.ndarray, [n_l, n_m]
+        The known sky without its compact sources (:func:`without_compact_sources`), so
+        that a group of these is no extended source, with the restoring beam in Jy/beam.
+    compared : numpy.ndarray of bool, [n_l, n_m]
+        Where a source may be.
+    beam_width : float
+        Full width at half maximum of the beam in pixels.
     faintest : float
-        In Jy/beam.
+        The brightness at the edge of a source in Jy/beam.
 
     Returns
     -------
-    l_pixels, m_pixels : slice, or None
-        The pixels of the source with a margin (:func:`region_of_emission`); ``None`` for a
-        sky without an extended source.
+    l_pixels, m_pixels : slice
+        The pixels of the source with a margin (:func:`region_of_emission`). A sky without
+        an extended source gives ``None`` in the place of the three values.
+    peak : float
+        The largest value of ``known_sky_beam`` in the source, without its sign.
     """
-    from scipy.ndimage import find_objects, label, maximum, sum_labels
+    from scipy.ndimage import (
+        binary_dilation,
+        find_objects,
+        label,
+        maximum,
+        sum_labels,
+    )
 
     bright = np.where(compared, np.abs(known_sky_beam), 0.0)
     shape = np.array(bright.shape)
@@ -894,16 +1044,14 @@ def brightest_extended_source(
     )
     # A Gaussian with the peak p is above f over sqrt(log2(p / f)) times its full width at
     # half maximum.
-    point = np.sqrt(np.log2(maximum(blocks, sources, numbers) / faintest))
-    sky, compact = _compact_flux(known_sky, primary_beam)
-    flux, compact = (
-        sum_labels(of_blocks(np.add, values), sources, numbers)
-        for values in (sky, compact)
-    )
-    extended = (length * block > (point + 3.0) * beam_width) & (compact < 0.5 * flux)
+    peaks = maximum(blocks, sources, numbers)
+    point = np.sqrt(np.log2(peaks / faintest))
+    flux = sum_labels(of_blocks(np.add, bright), sources, numbers)
+    extended = length * block > (point + 3.0) * beam_width
     if not extended.any():
         return None
-    place = places[np.argmax(np.where(extended, flux, -np.inf))]
+    chosen = np.argmax(np.where(extended, flux, -np.inf))
+    place = places[chosen]
     margin = int(np.ceil(8.0 * beam_width))
     around = [
         slice(
@@ -911,8 +1059,17 @@ def brightest_extended_source(
         )
         for axis, n in zip(place, shape, strict=True)
     ]
-    region = region_of_emission(bright[tuple(around)], beam_width)
-    return tuple(
+    # The other sources with their wings do not count for the region.
+    others = binary_dilation(
+        (sources > 0) & (sources != numbers[chosen]), np.ones((3, 3))
+    )
+    others &= sources != numbers[chosen]
+    is_other = others[np.ix_(*(np.arange(a.start, a.stop) // block for a in around))]
+    region = region_of_emission(
+        np.where(is_other, 0.0, bright[tuple(around)]), beam_width
+    )
+    region = (
         slice(outer.start + inner.start, outer.start + inner.stop)
         for outer, inner in zip(around, region, strict=True)
     )
+    return *region, float(peaks[chosen])

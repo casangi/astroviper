@@ -52,8 +52,8 @@ _UV_CONTINUUM_SUBTRACTION = {
         'Make a report of the run: ``"html"`` (one self contained file) or\n'
         '``"pdf"``, written next to the processing set as\n'
         "``<name>_<spectral_window_name>_report.html`` or ``.pdf``, ``<name>``\n"
-        "the processing set without its store suffix (``demo.ps.zarr`` and\n"
-        '``spw_0`` give ``demo_spw_0_report.html``), or ``"notebook"``, displayed\n'
+        "the processing set without ``.zarr`` (``demo.ps.zarr`` and ``spw_0``\n"
+        'give ``demo.ps_spw_0_report.html``), or ``"notebook"``, displayed\n'
         "in the calling Jupyter notebook. The report has a processing section\n"
         "common to all distributed applications (performance measures, timing,\n"
         "task stream, task times and, with ``monitor_resources_seconds``, the\n"

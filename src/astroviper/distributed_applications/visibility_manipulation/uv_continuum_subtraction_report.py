@@ -6,7 +6,9 @@ from __future__ import annotations
 MAX_SPECTRUM_FIGURES = 8
 
 
-def uv_continuum_subtraction_report(return_dict, report_store, report="html", fit=None):
+def uv_continuum_subtraction_report(
+    return_dict, report_store, report="html", fit=None, figure_formats=("png",)
+):
     """Make the report of a ``uv_continuum_subtraction`` run.
 
     The processing section is the one of every distributed application
@@ -22,9 +24,9 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
         The return dict of the run.
     report_store : str
         The report is ``<name>_report.html`` (or ``.pdf``) next to
-        ``report_store``, ``<name>`` being ``report_store`` without a store
-        suffix (:func:`~astroviper.distributed_applications.reports.report.report_path`); the application
-        passes the processing set without its suffix, followed by
+        ``report_store``, ``<name>`` being ``report_store`` without ``.zarr``
+        (:func:`~astroviper.distributed_applications.reports.report.report_path`); the application
+        passes the processing set without ``.zarr``, followed by
         ``_<spectral_window_name>``.
     report : str, optional
         ``"html"`` (default), ``"pdf"`` or ``"notebook"``.
@@ -32,6 +34,10 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
         The run's ``spectral_window_name``, ``continuum_frequency_ranges``,
         ``continuum_frequency_frame``, ``fit_order``,
         ``ms_data_group_in_name`` and ``ms_data_group_out_name``.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that ``"html"`` and ``"pdf"`` write of each figure
+        (:class:`~astroviper.distributed_applications.reports.report.Report`). Default
+        ``("png",)``.
 
     Returns
     -------
@@ -65,6 +71,7 @@ def uv_continuum_subtraction_report(return_dict, report_store, report="html", fi
         subtitle=f"Processing set {return_dict['ps_store']}"
         + (f", spectral window {fit['spectral_window_name']}" if fit else "")
         + f", report made {stamp}.",
+        figure_formats=figure_formats,
     ) as document:
         add_processing_section(
             document,

@@ -32,6 +32,7 @@ def image_cube_single_field_report(
     fft_backend,
     processing_function_threads,
     application_name="image_cube_single_field",
+    figure_formats=("png",),
 ):
     """Make the report of a run that made a cube, of one field or of a mosaic.
 
@@ -78,9 +79,9 @@ def image_cube_single_field_report(
     image_data_variables_keep : list of str, optional
         The image variables the run kept; ``None`` takes the variables found
         in ``image_store``. FITS output has no file of a beam-fit-params
-        variable, so the PSF beams of its restoring-beam section are found
-        only with the list; the restoring beam is the header beam of the
-        restored images.
+        variable: the restoring beams are those in the file of the restored
+        image, and the fits of the point spread function are found in its own
+        file or with the list.
     thread_info : dict, optional
         Passed to ``moments``.
     restoring_beam : list of float, optional
@@ -112,8 +113,8 @@ def image_cube_single_field_report(
         An image of the known sky in Jy/pixel, as
         :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
         takes it (``sky_model_image``) or writes it (``sky_image_params``): with the
-        cells of the image at the same places, and any number of them; one plane for all
-        channels or one for each. ``None`` (default): no comparison.
+        cells of the image at the same places, and any number of them. Each channel takes
+        its plane that is nearest in frequency. ``None`` (default): no comparison.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         The run's ``fft_backend``: the FFT library of the comparison with the
         known sky,
@@ -125,8 +126,12 @@ def image_cube_single_field_report(
         the threads of those FFTs. numpy.fft takes no count: under
         ``"numpy"`` they run one thread.
     application_name : str, optional
-        The name of the application that made the run, for the title. Default
-        ``"image_cube_single_field"``.
+        The name of the application that made the run, for the line under the title.
+        Default ``"image_cube_single_field"``.
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that ``"html"`` and ``"pdf"`` write of each figure
+        (:class:`~astroviper.distributed_applications.reports.report.Report`). Default
+        ``("png",)``.
 
     Returns
     -------
@@ -150,6 +155,7 @@ def image_cube_single_field_report(
     from astroviper.distributed_applications.reports.report import (
         Report,
         add_report_time,
+        file_name,
         guarded,
         report_files_directory,
         report_path,
@@ -163,6 +169,9 @@ def image_cube_single_field_report(
         return_dict,
         _open_images(image_store, output_image_format, available, planes_without_fit),
         parameters,
+        restoring_beam,
+        fft_backend=fft_backend,
+        processing_function_threads=processing_function_threads,
     )
     run = RunReport(return_dict, parameters, images, restoring_beam)
     if known_sky_image is not None:
@@ -180,10 +189,12 @@ def image_cube_single_field_report(
 
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     with Report(
-        f"{application_name} report",
+        run.title,
         report,
         path,
-        subtitle=f"Image store {image_store}, report made {stamp}.",
+        subtitle=f"{application_name}. Image store {file_name(image_store)}, report made "
+        f"{stamp}.",
+        figure_formats=figure_formats,
     ) as document:
         run.add_summary(document)
         run.add_comparison(document)
@@ -206,21 +217,29 @@ def image_cube_single_field_report(
     return path
 
 
-def _images_of_run(return_dict, img_xds, parameters):
+def _images_of_run(return_dict, img_xds, parameters, restoring_beam, **fft_options):
     """The images of the run with their noise
     (:class:`~astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages`)."""
     from astroviper.distributed_applications.imaging.reports_generation.method_report import (
         primary_beam_limit,
     )
+    from astroviper.distributed_applications.imaging.reports_generation.restored_noise import (
+        RestoredNoise,
+    )
     from astroviper.distributed_applications.imaging.reports_generation.run_images import (
         RunImages,
     )
 
-    residual = (return_dict.get("image_statistics") or {}).get("sky_residual")
+    residual = (return_dict.get("image_statistics") or {}).get("sky_residual", {})
+    restored_noise = None
+    if restoring_beam is not None:
+        restored_noise = RestoredNoise(img_xds, restoring_beam, **fft_options)
     return RunImages(
         img_xds,
         primary_beam_limit=primary_beam_limit(parameters),
-        noise=None if residual is None else residual.get("mad_sigma"),
+        noise=residual.get("mad_sigma"),
+        restored_noise=restored_noise,
+        noise_of_weights=residual.get("sensitivity"),
     )
 
 
@@ -237,70 +256,6 @@ def _available_variables(image_store, output_image_format, image_data_variables_
     import xarray as xr
 
     return {str(name).lower() for name in xr.open_zarr(image_store).data_vars}
-
-
-def _open_variable(image_store, output_image_format, key, planes_without_fit=None):
-    """The image dataset holding the variable ``key`` (lazily opened); the
-    beams of a FITS file NaN in its planes without a fit."""
-    import xarray as xr
-
-    if output_image_format == "fits":
-        from xradio.image import open_image
-
-        img_xds = open_image({key: os.path.join(image_store, key.upper() + ".fits")})
-        if planes_without_fit is not None and key in planes_without_fit:
-            beam_name = "BEAM_FIT_PARAMS_" + key.upper()
-            img_xds[beam_name] = img_xds[beam_name].where(
-                ~xr.DataArray(
-                    planes_without_fit[key], dims=("frequency", "polarization")
-                )
-            )
-        return img_xds
-    return xr.open_zarr(image_store)
-
-
-def _open_beam_fit_params(
-    image_store, output_image_format, available, key, planes_without_fit=None
-):
-    """The beam-fit-params variable ``key`` (lazily opened), ``None`` when it
-    was not written. FITS output holds the restoring beam in the header of the
-    restored images, and the others in the ``BEAMS`` tables of the image files
-    they label."""
-    if output_image_format != "fits":
-        if key not in available:
-            return None
-        return _open_variable(image_store, output_image_format, key)[key.upper()]
-    from astropy.io import fits
-
-    from astroviper.utils.io.chunk_io.fits_blocks import (
-        RESTORED_VARIABLES,
-        beams_table_variable,
-    )
-
-    if key == "beam_fit_params_sky_restored":
-        image_keys = [
-            image_key
-            for image_key in sorted(RESTORED_VARIABLES & available)
-            if "BMAJ"
-            in fits.getheader(os.path.join(image_store, image_key.upper() + ".fits"))
-        ]
-    elif key in available:
-        beam_variables = [
-            name for name in available if name.startswith("beam_fit_params")
-        ]
-        image_keys = [
-            image_key
-            for image_key in sorted(available)
-            if beams_table_variable(image_key, beam_variables) == key
-        ]
-    else:
-        image_keys = []
-    if not image_keys:
-        return None
-    img_xds = _open_variable(
-        image_store, output_image_format, image_keys[0], planes_without_fit
-    )
-    return img_xds["BEAM_FIT_PARAMS_" + image_keys[0].upper()]
 
 
 def _moment_input(image_store, output_image_format, key):
@@ -332,6 +287,7 @@ def _extremes_over_the_channels(
     import xarray as xr
 
     from astroviper.distributed_applications.image_analysis.moments import moments
+    from astroviper.distributed_applications.reports.report import file_name
 
     extremes, stores = {}, []
     for keys in _IMAGES_OVER_THE_CHANNELS:
@@ -357,7 +313,7 @@ def _extremes_over_the_channels(
         largest = maps["SKY_MOMENT_MAXIMUM"].load()
         smallest = maps["SKY_MOMENT_MINIMUM"].load()
         extremes[key.upper()] = xr.where(-smallest > largest, smallest, largest)
-        stores.append(store)
+        stores.append(os.path.join(file_name(files_directory), file_name(store)))
     if not extremes:
         return None
     return (
@@ -370,30 +326,35 @@ def _extremes_over_the_channels(
 
 def _open_images(image_store, output_image_format, available, planes_without_fit=None):
     """All images of the run as one lazily opened dataset, with the names of the
-    variables of a Zarr store also for FITS output."""
+    variables of a Zarr store also for FITS output.
+
+    The beams of FITS files have NaN in the planes without a fit."""
     import xarray as xr
 
     if output_image_format != "fits":
         return xr.open_zarr(image_store)
-    images = []
+    from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+        open_fits_image,
+    )
+
+    kept_beams = [key for key in available if key.startswith("beam_fit_params")]
+    images, beams = [], {}
     for key in sorted(available):
-        name = key.upper()
-        if os.path.exists(os.path.join(image_store, name + ".fits")):
-            image = _open_variable(
-                image_store, output_image_format, key, planes_without_fit
-            )
-            beams = "BEAM_FIT_PARAMS_" + name
-            of_file = [beams] if key == "point_spread_function" else []
-            images.append(image[[name, *(b for b in of_file if b in image)]])
-    for key in (
-        "beam_fit_params_sky_restored",
-        "beam_fit_params_point_spread_function",
-    ):
-        beams = _open_beam_fit_params(
-            image_store, output_image_format, available, key, planes_without_fit
-        )
-        if beams is not None:
-            images.append(beams.rename(key.upper()).to_dataset())
+        path = os.path.join(image_store, key.upper() + ".fits")
+        if not os.path.exists(path):
+            continue
+        image, of_file = open_fits_image(path, key, kept_beams)
+        images.append(image)
+        if of_file is not None and of_file.name not in beams:
+            if key in (planes_without_fit or {}):
+                without_fit = xr.DataArray(
+                    planes_without_fit[key], dims=("frequency", "polarization")
+                )
+                of_file = of_file.where(~without_fit)
+            beams[of_file.name] = of_file
     return xr.merge(
-        images, join="override", compat="override", combine_attrs="override"
+        [*images, xr.Dataset(beams)],
+        join="override",
+        compat="override",
+        combine_attrs="override",
     )

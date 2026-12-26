@@ -1,0 +1,198 @@
+"""Unit tests for the sections on the deconvolution
+(astroviper.distributed_applications.imaging.reports_generation.convergence_report)."""
+
+import numpy as np
+import pytest
+
+from astroviper.distributed_applications.imaging.reports_generation import (
+    convergence_report,
+)
+from tests.utils.figures import figure_texts
+from tests.utils.imaging_runs import (
+    NOISE,
+    SIZE,
+    SOURCES,
+    SPECTRUM,
+    WIDTH,
+    deconvolution_record,
+    figures_of,
+    images_of_a_run,
+    report_of,
+    summary_of,
+    table_with,
+)
+from tests.utils.reports import RecordedReport
+
+
+def test_fit_of_the_model():
+    """Chi squared divided by the number of the real values, a line for each set of planes
+    that have the same; nothing without these fields of the record."""
+    chi_squared = np.array([9e4, 3e4, 2.1e4, 2.04e4])
+    n_valid = np.array([10_000] * 4)
+    record = deconvolution_record(
+        chi_squared=lambda pol, channel: list(chi_squared),
+        n_valid=lambda *_: list(n_valid),
+    )
+    run = report_of(images_of_a_run(1), {"deconvolution": record})
+    document = RecordedReport()
+    run.add_convergence(document)
+    figure = figures_of(document)["fit_of_the_model"]
+    (line, *_) = figure.axes[0].lines
+    np.testing.assert_allclose(line.get_ydata(), chi_squared / (2 * n_valid))
+    texts = " ".join(figure_texts(figure))
+    assert "Stokes I, Q, U, V" in texts
+    assert "stays far above 1" in texts
+
+    run = report_of(images_of_a_run(1), {"deconvolution": deconvolution_record()})
+    document = RecordedReport()
+    run.add_convergence(document)
+    assert "fit_of_the_model" not in figures_of(document)
+    table = table_with(document, "why it ended")
+    assert list(table["why it ended"]) == ["limit of the cycles reached"] * 4
+    np.testing.assert_allclose(
+        table["at the end (mJy per beam)"], 1e3 / 4**3 / np.arange(1, 5)
+    )
+
+
+@pytest.mark.parametrize(
+    "controls, expected",
+    [
+        ({"threshold": 0.015}, "is below it or at most 2 % above it."),
+        (
+            {"threshold": [0.016, 0.02, 0.01, 0.01], "threshold_tolerance": 0.001},
+            "is below it or at most 0.1 % above it.",
+        ),
+        ({"threshold": 0.02, "threshold_tolerance": 0}, "is below it."),
+        ({"threshold": 0.0}, "The run had no threshold (0)."),
+        ({}, "The noise is the robust rms of the residual."),
+    ],
+)
+def test_threshold_of_the_run(controls, expected):
+    """The table of the planes has the threshold of each plane, and tells how far above it
+    a plane may end."""
+    run = report_of(
+        images_of_a_run(1),
+        {"deconvolution": deconvolution_record()},
+        {"cycle_control_params": controls},
+    )
+    document = RecordedReport()
+    run.add_convergence(document)
+    ((table, caption),) = (
+        (args[0], options["caption"].replace("\N{NO-BREAK SPACE}", " "))
+        for name, args, options in document.calls
+        if name == "table" and "why it ended" in args[0]
+    )
+    assert caption.endswith(expected)
+    column = [name for name in table if name.startswith("threshold")]
+    assert len(column) == bool(np.any(controls.get("threshold", 0.0)))
+    if column:
+        np.testing.assert_allclose(
+            table[column[0]], np.broadcast_to(1e3 * np.array(controls["threshold"]), 4)
+        )
+
+
+def test_model_without_sources_is_told():
+    """The flux that the model of Stokes V holds outside of all sources."""
+    xds = images_of_a_run(1)
+    rng = np.random.default_rng(3)
+    model = xds["SKY_MODEL"].values
+    model[0, 0, 3] = 0.0
+    pixels = rng.integers(4, SIZE - 4, size=(2, 200))
+    model[(0, 0, 3, *pixels)] = 1e-4 * rng.choice([-1, 1], 200)
+    restored = xds["SKY_RESTORED"].values
+    restored[0, 0, 3] = NOISE * rng.normal(size=(SIZE, SIZE))
+    run = report_of(xds)
+    parts = run.images.model_in_sources(0)
+    flux, part, noise, _ = parts["V"]
+    assert flux == pytest.approx(np.abs(model[0, 0, 3]).sum()) and part < 0.1
+    assert noise == NOISE
+    assert parts["I"].part == pytest.approx(1.0)
+    # The model holds the sky times the primary beam.
+    in_sources = sum(b[0] * (w / WIDTH) ** 2 for _, b, w in SOURCES)
+    assert parts["I"].on_the_sky == pytest.approx(SPECTRUM[0] * in_sources)
+    assert [label for label in parts if parts[label].is_elsewhere] == ["V"]
+    document = RecordedReport()
+    run.add_summary(document)
+    told = summary_of(document)["Flux of the model"].replace("\N{NO-BREAK SPACE}", " ")
+    elsewhere = 1e3 * flux * (1.0 - part)
+    assert f". {elsewhere:.3g} mJy of V were cleaned where no source is" in told
+    convergence_report._tell_models_without_sources(
+        document, run.images, {(0, label): found for label, found in parts.items()}
+    )
+    ((note,),) = document.arguments("note")
+    note = note.replace("\N{NO-BREAK SPACE}", " ")
+    assert f"only {100 * part:.2g} % of the {1e3 * flux:.3g} mJy of Stokes V" in note
+    assert "channel 0 (sums" in note  # the only plane
+
+
+def test_problems_and_the_end_of_the_deconvolution_in_words():
+    """The planes that stopped at a limit are told with what is left in them."""
+    # The largest residual at the end is 1 / 4^3 Jy/beam for I and half of it for Q.
+    record = deconvolution_record(
+        3, "IQ", stop_code_imaging=lambda pol, channel: 1 if pol or channel == 2 else 2
+    )
+    images = report_of(images_of_a_run(3, "IQ")).images
+
+    def words(text):
+        return text.replace("\N{NO-BREAK SPACE}", " ")
+
+    problem = convergence_report.open_planes_problem({"deconvolution": record}, images)
+    times_noise = round(1.0 / 4**3 / NOISE, -1)
+    assert words(problem) == (
+        "Stokes Q of all 3 channels and Stokes I of 1 of the 3 channels stopped at the "
+        "limit of the iterations; the largest residual in the mask is still "
+        f"{times_noise:.0f} × the noise."
+    )
+    text = convergence_report.deconvolution_sentence(
+        {"deconvolution": record}, {"deconvolver": "hogbom"}, images
+    )
+    assert text == (
+        "Deconvolved with Högbom CLEAN (hogbom) and no mask in 3 cycles; it ended "
+        "because: threshold reached (I in 2 of 3 channels), limit of the iterations "
+        "reached (Q; I in 1 of 3 channels)."
+    )
+    done = deconvolution_record(3, "IQ", stop_code_imaging=lambda *_: 2)
+    assert convergence_report.open_planes_problem({"deconvolution": done}, images) == ""
+    assert "without a deconvolution" in convergence_report.deconvolution_sentence(
+        {}, None, images
+    )
+
+
+def test_mask_without_a_pixel_has_no_picture():
+    xds = images_of_a_run(1)
+    mask = 1.0 * (xds["SKY_RESTORED"] > 0.5)
+    for chosen in (mask, 0.0 * mask):
+        document = RecordedReport()
+        run = report_of(
+            xds.assign(MASK=chosen), {"deconvolution": deconvolution_record()}
+        )
+        run.add_convergence(document)
+        is_told = any(
+            "holds no pixel" in note for (note,) in document.arguments("note")
+        )
+        assert is_told == (not chosen.any())
+        assert ("clean_mask" in figures_of(document)) == bool(chosen.any())
+
+
+def test_planes_without_an_iteration():
+    """They are told in one note, those of all channels together."""
+    record = deconvolution_record(
+        6,
+        "IQV",
+        iter_done=lambda pol, channel: [10 * (pol == 0 or channel in (1, 2))],
+    )
+    run = report_of(images_of_a_run(6, "IQV"), {"deconvolution": record})
+    document = RecordedReport()
+    run.add_convergence(document)
+    notes = [note for (note,) in document.arguments("note")]
+    assert (
+        "Not deconvolved (no iteration): Stokes Q in channels 0 (3 GHz), 3 to 5 (3.3 to "
+        "3.5 GHz), Stokes V in channels 0 (3 GHz), 3 to 5 (3.3 to 3.5 GHz)."
+    ) in notes
+    # One channel: the name of the plane is enough.
+    record = deconvolution_record(1, "IV", iter_done=lambda pol, _: [10 * (pol == 0)])
+    run = report_of(images_of_a_run(1, "IV"), {"deconvolution": record})
+    document = RecordedReport()
+    run.add_convergence(document)
+    notes = [note for (note,) in document.arguments("note")]
+    assert "Not deconvolved (no iteration): Stokes V." in notes

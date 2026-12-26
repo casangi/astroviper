@@ -31,6 +31,81 @@ def test_brightness_unit(largest, unit, factor, name):
 
 
 @pytest.mark.parametrize(
+    "columns, unit, expected",
+    [
+        # All columns have one unit, in which no number is below 0.1.
+        (
+            {"peak": [2.0, 0.05], "rms": [0.003, 0.0]},
+            "Jy/beam",
+            {"peak (mJy per beam)": [2000, 50], "rms (mJy per beam)": [3, 0]},
+        ),
+        ({"flux": [12.0, -0.5]}, "Jy", {"flux (Jy)": [12, -0.5]}),
+        ({"flux": [-0.5, np.nan, np.inf]}, "Jy", {"flux (mJy)": [-500, None, None]}),
+        # The unit is that of the texts, as brightness_text(0.1).
+        ({"flux": [0.1]}, "Jy", {"flux (mJy)": [100]}),
+        # With 40 Jy the numbers of 2 \N{MICRO SIGN}Jy cannot be above 0.1.
+        (
+            {"flux": [40.0, 2e-6, 0.3]},
+            "Jy",
+            {"flux (Jy)": [40, 2e-6, 0.3]},
+        ),
+        (
+            {"flux": [4.0, 2e-6, 0.3]},
+            "Jy",
+            {"flux (mJy)": [4000, 2e-3, 300]},
+        ),
+        # The columns with much smaller numbers have a unit of their own.
+        (
+            {"flux": [3.0, 0.4], "noise": [2e-5, 1e-5], "Q": [0, 0], "V": [3e-6, 0]},
+            "Jy",
+            {
+                "flux (Jy)": [3, 0.4],
+                "noise (\N{MICRO SIGN}Jy)": [20, 10],
+                "Q (Jy)": [0, 0],
+                "V (\N{MICRO SIGN}Jy)": [3, 0],
+            },
+        ),
+        ({"nothing": [0.0, np.nan]}, "Jy/pixel", {"nothing (Jy per pixel)": [0, None]}),
+        ({"T": [3e-3]}, "K", {"T (K)": [3e-3]}),
+        ({"count": [3000.0]}, "", {"count": [3000]}),
+    ],
+)
+def test_columns_in_one_unit(columns, unit, expected):
+    found = style.columns_in_one_unit(columns, unit)
+    assert list(found) == list(expected)
+    for name, numbers in expected.items():
+        is_number = [x is not None for x in numbers]
+        np.testing.assert_allclose(
+            found[name][is_number], [x for x in numbers if x is not None]
+        )
+        assert not np.isfinite(found[name][~np.array(is_number)]).any()
+
+
+@pytest.mark.parametrize(
+    "value, digits, expected",
+    [
+        (12.345, 4, "12.35"),
+        (-0.5, 4, "\N{MINUS SIGN}0.5"),
+        (1234.5, 3, "1230"),
+        (9999.6, 4, "10,000"),
+        (-54321.0, 3, "\N{MINUS SIGN}54,300"),
+        (0.0, 4, "0"),
+    ],
+)
+def test_number_text(value, digits, expected):
+    assert style.number_text(value, digits) == expected
+
+
+def test_numbers_with_a_power_of_ten():
+    times, minus = " \N{MULTIPLICATION SIGN} 10", "\N{SUPERSCRIPT MINUS}"
+    assert style.power_text(2.5e-4) == f"2.5{times}{minus}\N{SUPERSCRIPT FOUR}"
+    assert style.power_text(1.2345e6) == f"1.23{times}\N{SUPERSCRIPT SIX}"
+    assert style.power_text(1.2345e6, digits=4) == f"1.234{times}\N{SUPERSCRIPT SIX}"
+    assert style.power_text(-1e-5) == f"\N{MINUS SIGN}10{minus}\N{SUPERSCRIPT FIVE}"
+    assert style.power_text(5e-4, plain=(1e-4, 1e6)) == "0.0005"
+
+
+@pytest.mark.parametrize(
     "values, unit, expected",
     [
         ([1.0e9, 2.0e9], "Hz", (0.0, 1e-9, " (GHz)")),
@@ -84,6 +159,11 @@ def test_angles_get_the_unit_of_a_short_number():
         "2.5 \N{MULTIPLICATION SIGN} 1.25 arcsec, position angle "
         "\N{MINUS SIGN}10\N{DEGREE SIGN}"
     )
+    # A small angle to the west of north has no sign of its own.
+    along_north = np.array([2.5 * ARCSEC, 1.25 * ARCSEC, np.radians(-0.2)])
+    assert style.beam_text(along_north).endswith(
+        "angle\N{NO-BREAK SPACE}0\N{DEGREE SIGN}"
+    )
     assert style.beam_text([np.nan] * 3) == "no beam was fitted"
     round_beam = np.array([3.2004 * ARCSEC, 3.2 * ARCSEC, 0.3])
     assert style.beam_text(round_beam) == "3.2\N{NO-BREAK SPACE}arcsec, round"
@@ -99,6 +179,19 @@ def test_wrapped_text_fits_and_keeps_every_letter(weight):
     assert len(lines) > 3
     assert max(style.text_width(line, weight=weight) for line in lines) <= 1.5
     assert wrapped.replace("\n", "").replace(" ", "") == text.replace(" ", "")
+
+
+@pytest.mark.parametrize(
+    "text", ["Restored image (Stokes I)", "blocks of 9 × 9 pixels"]
+)
+def test_wrapped_text_keeps_a_name_and_a_size_in_one_line(text):
+    for width in np.linspace(0.8, 1.6, 9):
+        lines = style.wrap_text(text, width)
+        assert any(
+            part in line
+            for line in lines.split("\n")
+            for part in ("(Stokes I)", "9 × 9")
+        )
 
 
 def test_a_large_image_is_drawn_in_blocks_of_their_largest_magnitude():
@@ -157,14 +250,53 @@ def test_the_color_bar_of_a_wide_scale(noise, height, signed):
     bar = style.add_color_bar(figure, image, axes[0, 0], "Brightness", height)
     ticks = bar.get_ticks()
     assert 0.0 in ticks and ticks.max() >= 100.0
-    digits = np.abs(ticks[ticks != 0])
-    digits /= 10.0 ** np.floor(np.log10(digits) + 1e-9)
+    # The end of the scale has its number if it has room.
+    inner = np.abs(ticks[(ticks != 0) & (np.abs(ticks) != 352.0)])
+    digits = inner / 10.0 ** np.floor(np.log10(inner) + 1e-9)
     assert np.isin(digits.round(6), (1.0, 3.0)).all()
     assert np.diff(scale["norm"](ticks)).min() * height >= 0.199
     if height > 1:  # the scale from the noise to the peak
-        assert digits.size >= 4 and np.abs(ticks[ticks != 0]).min() <= 1.0
+        assert digits.size >= 3 and inner.min() <= 1.0
+    # No large part of the scale is without a number.
+    assert (1.0 - scale["norm"](ticks.max())) * height < 0.2
     style.finish_figure(figure, "A wide scale")
     assert not text_problems(figure)
+
+
+@pytest.mark.parametrize("height", [1.0, 2.5, 4.0])
+def test_the_color_bar_of_a_narrow_image_is_as_long_as_it(height):
+    figure, axes = style.page_figure(height, compress=True)
+    plane = np.linspace(0.0, 1.0, 200).reshape(20, 10)
+    ax = axes[0, 0]
+    image = ax.imshow(plane, extent=(0, 1, 0, 1), aspect=height / 0.8)
+    ax.set_xticks([])
+    bar = style.add_color_bar(figure, image, ax, "Brightness", height, 0.8)
+    style.finish_figure(figure, "A narrow image")
+    assert text_problems(figure) == []
+    assert bar.ax.get_position().height == pytest.approx(
+        ax.get_position().height, rel=0.03
+    )
+
+
+@pytest.mark.parametrize("stretch", ["linear", "asinh"])
+@pytest.mark.parametrize("height", [0.35, 0.7])
+def test_the_color_bar_of_a_low_image(height, stretch):
+    """It stands below an image that is too low for its numbers, and always has three of
+    them. An arrow tells that values lie beyond the end of the scale."""
+    figure, axes = style.page_figure(1.6, compress=True)
+    plane = np.linspace(-2.0, 1.5, 200).reshape(20, 10)
+    scale = style.color_scale(plane, True, stretch, limit=1.7)
+    aspect = height / 3.0
+    image = axes[0, 0].imshow(plane, extent=(0, 1, 0, 1), aspect=aspect, **scale)
+    axes[0, 0].set_axis_off()
+    bar = style.add_color_bar(figure, image, axes[0, 0], "Brightness", height, 3.0)
+    assert (bar.orientation == "horizontal") == style.has_bar_below(3.0, height)
+    assert style.has_bar_below(3.0, height) == (height == 0.35)
+    assert bar.extend == "min"
+    ticks = bar.get_ticks()
+    assert len(ticks) >= 3 and 0.0 in ticks
+    style.finish_figure(figure, "A low image")
+    assert text_problems(figure) == []
 
 
 def _image(n_l=40, n_m=30, cell=ARCSEC):
@@ -306,14 +438,10 @@ def test_the_offsets_of_an_image_have_short_round_numbers(width, l_edges):
     ax.set_position([0.3, 0.3, width / style.FIGURE_WIDTH, 0.65])
     figure.set_layout_engine("none")
     plane = np.zeros((n, n))
-    style.draw_image(
-        ax,
-        plane,
-        frame,
-        style.color_scale(plane),
-        (width, 1.4),
-        style.image_aspect(frame, width, 1.4),
-    )
+    # An aspect with which the image fills the axes.
+    aspect = abs(l_edges[0] - l_edges[1]) / 50.0 * 1.4 / width
+    scale = style.color_scale(plane)
+    style.draw_image(ax, plane, frame, scale, (width, 1.4), aspect)
     style.label_sky_axes(axes, frame, (width, 1.4))
     of_the_middle = "" if has_centre else " of the middle"
     assert of_the_middle in " ".join(ax.get_xlabel().split())
@@ -422,20 +550,30 @@ def test_frequencies_of_one_channel_and_of_a_narrow_band():
 @pytest.mark.parametrize(
     "shape, n_panels, expected",
     [
-        ((100, 100), 4, (2, 2, False)),
-        ((100, 100), 3, (1, 3, False)),
-        ((400, 100), 4, (4, 1, False)),
-        ((100, 2000), 2, (1, 2, True)),
-        ((2000, 100), 1, (1, 1, True)),
+        ((100, 100), 4, (2, 2, 1.0)),
+        ((100, 100), 3, (1, 3, 1.0)),
+        ((300, 100), 4, (4, 1, 1.0)),
+        ((450, 100), 4, (4, 1, 1.5)),
+        ((100, 2000), 2, (1, 2, 0.5)),
+        ((2000, 100), 1, (1, 1, 2.0)),
     ],
 )
 def test_layout_of_images(shape, n_panels, expected):
+    """An image that is more than three times longer than wide is stretched, by at most
+    two."""
     frame = style.sky_frame(-np.arange(shape[0]) * ARCSEC, np.arange(shape[1]) * ARCSEC)
     n_rows, n_columns, width, height, aspect = style.image_layout(n_panels, frame)
-    assert (n_rows, n_columns, aspect != 1.0) == expected
-    if aspect != 1.0:
-        assert aspect == pytest.approx(shape[0] / shape[1] * height / width)
-    assert n_columns * width < style.FIGURE_WIDTH and 0.3 < height < 5
+    assert (n_rows, n_columns, aspect) == pytest.approx(expected)
+    assert aspect == pytest.approx(shape[0] / shape[1] * height / width)
+    assert n_columns * width < style.FIGURE_WIDTH and 0.2 < height < 5
+    # The same in a box of another size.
+    wide, high, of_box = style.size_in_box(frame, 1.5, 1.5)
+    assert of_box == aspect and max(wide, high) == pytest.approx(1.5)
+    assert wide / high == pytest.approx(width / height)
+    # None is higher than allowed.
+    lower = style.image_layout(n_panels, frame, tallest=1.2)
+    assert lower[3] == pytest.approx(min(1.2, height)) and lower[4] == aspect
+    assert (style.stretch_text(frame) == "") == (aspect == 1.0)
     with pytest.raises(ValueError, match="two pixels"):
         style.sky_frame([0.0], [0.0, 1.0])
 
@@ -444,8 +582,14 @@ def test_numbers_and_places_in_words():
     assert style.count_text(1, "channels") == "1 channel"
     assert style.count_text(30, "channels") == "30 channels"
     minus, times = "\N{MINUS SIGN}", "\N{MULTIPLICATION SIGN}"
-    assert style.number_text(12350.0) == "12350"
+    assert style.number_text(12350.0) == "12,350"
     assert style.number_text(-2.5e-12) == f"{minus}2.5e{minus}12"
+    # A limit is never rounded up.
+    assert [style.limit_text(value) for value in (1.23456, 0.0123476, 98765.4)] == [
+        "1.234",
+        "0.01234",
+        "98,760",
+    ]
     assert [style.power_text(value) for value in (0, 300, 1e-4, 3e5, -1e6)] == [
         "0",
         "300",
@@ -462,10 +606,9 @@ def test_numbers_and_places_in_words():
     frame = style.sky_frame(-offsets, offsets)
     text = style.place_text(0.0, 30 * ARCSEC, frame)
     assert text == "0.5 arcmin north of the centre"
-    # 1000 x 100 pixels drawn 6 inches wide and 1 inch high
     frame = style.sky_frame(-np.arange(1000) * ARCSEC, np.arange(100) * ARCSEC)
-    assert style.stretch_text(frame, style.image_aspect(frame, 6.0, 1.0)) == (
-        "One arcmin to the north is drawn 1.7 times as long as one to the east."
+    assert style.stretch_text(frame) == (
+        "Stretched: one arcmin to the north is drawn 2 times as long as one to the east."
     )
 
 
@@ -488,7 +631,7 @@ def test_round_numbers_of_a_logarithmic_axis(low, high, expected):
 @pytest.mark.parametrize(
     "limits, labels",
     [
-        ((0.5, 2e4), ["1", "10", "100", "1000", "10000"]),
+        ((0.5, 2e4), ["1", "10", "100", "1000", "10,000"]),
         ((0.5, 2e6), ["1", "100", "10⁴", "10⁶"]),
         ((5e-6, 20), ["10⁻⁴", "10⁻²", "1"]),
     ],
@@ -523,17 +666,26 @@ def test_counts_are_whole_numbers_from_zero(largest):
     assert (ax.get_yscale() == "linear") == (largest <= 100)
 
 
-def test_figures_that_cannot_be_read_are_found():
-    """The check that each test of a report applies to its figures finds what it is for."""
+def _readable_figure():
     figure, axes = style.page_figure(2.0, 1, 2)
     for ax in axes[0]:
         ax.plot([0, 1], [0, 1])
+        ax.set_ylabel("Noise (mJy)")
     style.finish_figure(figure, "A figure", "that can be read")
     assert text_problems(figure) == []
-    first, second = axes[0]
-    ends = figure.text(0.95, 0.5, "a text that ends outside")
-    hidden = figure.text(0.55, 0.5, "on a panel")
-    double = [first.text(0.5, 0.5, text) for text in ("one", "two")]
+    return figure, axes[0]
+
+
+def test_figures_that_cannot_be_read_are_found():
+    """The check that each test of a report applies to its figures finds what it is for."""
+    figure, (first, second) = _readable_figure()
+    texts = [
+        figure.text(0.95, 0.5, "a text that ends outside"),
+        figure.text(0.55, 0.5, "on a panel"),
+        *(first.text(0.5, 0.5, text) for text in ("one", "two")),
+        first.text(0.2, 0.7, "for ants", fontsize=5),
+        first.text(0.97, 0.3, "half of it", clip_on=True),
+    ]
     second.set_yticks([0.0, 0.5])
     first.yaxis.set_major_formatter(lambda value, _: "7")
     problems = "\n".join(text_problems(figure))
@@ -541,14 +693,80 @@ def test_figures_that_cannot_be_read_are_found():
         "'a text that ends outside' leaves the canvas",
         "'on a panel' runs into another panel",
         "'one' overlaps 'two'",
+        "'for ants' has letters of 5.0 points",
+        "'half of it' is cut at the edge of its panel",
         "has only the numbers ['0.0', '0.5']",
         "repeats a number",
     ):
         assert text in problems, text
-    for text in (ends, hidden, *double):
+    for text in texts:
         text.remove()
     first.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter(useOffset=True))
     first.set_ylim(1e6, 1e6 + 1e-3)
     second.set_yticks([0.0, 0.5, 1.0])
     (problem,) = text_problems(figure)
     assert "beside it" in problem
+
+
+@pytest.mark.parametrize(
+    "ticks, labels, problem",
+    [
+        ([0.0, 0.5], ["0 mJy", "0.5 mJy"], "has only the numbers"),
+        ([0.2, 0.3, 0.4], ["0.3 mJy"] * 3, "repeats a number"),
+        ([0.1, 1.0], [r"$\mathdefault{10^{-1}}$", r"$10^{0}$"], "has only the numbers"),
+        ([0.2, 1.0], ["2 \N{MULTIPLICATION SIGN} 10⁻¹", "1"], "has only the numbers"),
+        ([0.0, 0.5, 1.0], [""] * 3, "has no numbers"),
+        ([0.0, 0.5, 1.0], ["0 %", "50 %", "100 %"], None),
+        ([0.0, 1.0], ["8 to 9 May", "antenna 2"], None),
+    ],
+)
+def test_numbers_of_an_axis_are_seen_with_their_unit_and_power(ticks, labels, problem):
+    figure, (_, second) = _readable_figure()
+    second.set_yticks(ticks, labels)
+    found = text_problems(figure)
+    assert len(found) == (problem is not None)
+    assert all(problem in text for text in found)
+
+
+def test_what_a_reader_does_not_miss_is_no_problem():
+    """A transparent text over another one, and numbers at the panel that shares the
+    axis."""
+    figure, (first, second) = _readable_figure()
+    first.text(0.5, 0.5, "seen")
+    first.text(0.5, 0.5, "not seen", alpha=0.0)
+    second.sharey(first)
+    second.tick_params(labelleft=False)
+    assert text_problems(figure) == []
+
+
+def test_the_settings_of_a_session_do_not_change_a_figure():
+    """With a dark style and large letters a figure has its own look, and the session gets
+    its settings back."""
+    import matplotlib.style
+    from matplotlib import rcParams
+
+    @style.in_report_style
+    def draw():
+        figure, axes = style.page_figure(1.5)
+        axes[0, 0].plot([0, 1], [0, 1], label="line")
+        axes[0, 0].legend()
+        axes[0, 0].text(0.5, 0.2, "a text")
+        return figure
+
+    def look(figure):
+        (ax,) = figure.axes
+        (line,) = ax.lines
+        return {
+            "colors": [figure.get_facecolor(), ax.get_facecolor(), line.get_color()],
+            "line": line.get_linewidth(),
+            "legend": ax.get_legend().get_texts()[0].get_fontsize(),
+            "text": (ax.texts[0].get_color(), ax.texts[0].get_fontsize()),
+            "frame": ax.spines["left"].get_linewidth(),
+        }
+
+    expected = look(draw())
+    assert expected["text"] == (style.INK, style.TEXT_SIZE)
+    settings = {"font.size": 16, "lines.linewidth": 5, "axes.linewidth": 3}
+    with matplotlib.style.context(["dark_background", settings]):
+        assert look(draw()) == expected
+        assert (rcParams["figure.facecolor"], rcParams["font.size"]) == ("black", 16)

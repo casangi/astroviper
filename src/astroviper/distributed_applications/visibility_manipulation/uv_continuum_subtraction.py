@@ -207,8 +207,8 @@ def uv_continuum_subtraction(
         Make a report of the run: ``"html"`` (one self contained file) or
         ``"pdf"``, written next to the processing set as
         ``<name>_<spectral_window_name>_report.html`` or ``.pdf``, ``<name>``
-        the processing set without its store suffix (``demo.ps.zarr`` and
-        ``spw_0`` give ``demo_spw_0_report.html``), or ``"notebook"``, displayed
+        the processing set without ``.zarr`` (``demo.ps.zarr`` and ``spw_0``
+        give ``demo.ps_spw_0_report.html``), or ``"notebook"``, displayed
         in the calling Jupyter notebook. The report has a processing section
         common to all distributed applications (performance measures, timing,
         task stream, task times and, with ``monitor_resources_seconds``, the

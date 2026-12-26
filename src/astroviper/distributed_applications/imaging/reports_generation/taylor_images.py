@@ -16,6 +16,9 @@ import numpy as np
 from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
     KnownSkyComparison,
 )
+from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+    robust_rms,
+)
 
 # The images of a continuum store under the names that the sections know.
 _NAMES = {
@@ -48,6 +51,9 @@ _N_RADII = 4096
 # say nothing about it.
 INDEX_TIMES_NOISE = 10.0
 LARGEST_INDEX_ERROR = 1.0
+# What the Taylor terms leave of the spectra of the known sky is told from this part of its
+# brightest pixel on: less is the rounding.
+_LEAST_REMAINDER = 1e-6
 
 
 class ContinuumChannels(NamedTuple):
@@ -88,7 +94,16 @@ class ContinuumChannels(NamedTuple):
 
     @property
     def n_taylor_terms(self):
+        """The number of Taylor terms."""
         return int(self.image_params["n_taylor_terms"])
+
+    @property
+    def has_weight(self):
+        """Which channels have a visibility with a weight, ``[n_frequency]`` of bool; all
+        of them if the run did not record the weights."""
+        if not self.are_recorded:
+            return np.ones(len(self.frequency), dtype=bool)
+        return (self.weights > 0).any(axis=1)
 
     @property
     def x(self):
@@ -110,7 +125,12 @@ class ContinuumChannels(NamedTuple):
 
     def primary_beam(self, distance):
         """The primary beam of the channels at some distances from its centre in radians,
-        ``[n_frequency, n_distance]``."""
+        ``[n_frequency, n_distance]``.
+
+        Parameters
+        ----------
+        distance : numpy.ndarray, [n_distance]
+        """
         from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
             continuum_primary_beam_image,
         )
@@ -210,7 +230,7 @@ def taylor_images(image, deconvolver, primary_beam_limit, continuum_mode):
         {name: _NAMES[name] for name in names if name in _NAMES}
     )
     axes = {name: image[name] for name in _AXES}
-    images = images.assign_coords({**axes, "frequency": reference_frequency_of(image)})
+    images = images.assign_coords({**axes, "frequency": _reference_frequency_of(image)})
     if "PRIMARY_BEAM" in image:
         images["PRIMARY_BEAM"] = image["PRIMARY_BEAM"].isel(frequency=0, drop=True)
     beams = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
@@ -270,10 +290,12 @@ def statistics_of_taylor_images(images, primary_beam_limit, noise=None):
     }
     if noise is not None:
         residual = statistics["sky_residual"]
-        residual["mad_sigma"] = noise.levels.drop_vars(["taylor_term", "polarization"])
-        if noise.channels.are_recorded:
-            calculated = np.sqrt(np.diagonal(noise.calculated, axis1=1, axis2=2))
-            residual["sensitivity"] = (noise.levels.dims, calculated.T[None])
+        for name, levels in (
+            ("mad_sigma", noise.levels),
+            ("sensitivity", noise.calculated_levels),
+        ):
+            if levels is not None:
+                residual[name] = levels.drop_vars(["taylor_term", "polarization"])
     return statistics
 
 
@@ -305,7 +327,7 @@ def statistics_of_the_deconvolution(image, primary_beam_limit, continuum_mode):
                 planes["PRIMARY_BEAM"] > primary_beam_limit
             )
     statistics = _plane_statistics(planes, ["SKY_RESIDUAL"], primary_beam_limit)
-    frequency = [reference_frequency_of(image)]
+    frequency = [_reference_frequency_of(image)]
     return {
         key: found.assign_coords(frequency=frequency)
         for key, found in statistics.items()
@@ -330,7 +352,7 @@ def _plane_statistics(planes, names, primary_beam_limit):
     )
 
 
-def reference_frequency_of(image):
+def _reference_frequency_of(image):
     """The reference frequency (Hz) of a continuum image."""
     if image.sizes.get("frequency") == 1:
         return float(image["frequency"].values[0])
@@ -343,10 +365,13 @@ def reference_frequency_of(image):
 class TaylorNoise:
     """The noise of the Taylor terms of an image.
 
-    The robust rms of the residual gives the noise of each term. How the noises of two
-    terms depend on each other, and how the noise of an MVC image changes with the place,
-    follows from the weights and the primary beams of the channels
+    The robust rms of the residual gives the noise of each term; that of the residual at
+    the restoring beam gives the noise of the restored terms. How the noises of two terms
+    depend on each other, and how the noise of an MVC image changes with the place, follows
+    from the weights and the primary beams of the channels
     (:func:`~astroviper.processing_functions.image_analysis.taylor_terms.taylor_noise_covariance`).
+    It is a class because the opened images and what was measured on them belong together:
+    each noise is measured once.
 
     Parameters
     ----------
@@ -354,18 +379,34 @@ class TaylorNoise:
         From :func:`taylor_images`, with ``SKY_RESIDUAL``.
     channels : ContinuumChannels
     primary_beam_limit : float
+    restored_noise : RestoredNoise, optional
+        Of a run that got a ``restoring_beam``
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.restored_noise.RestoredNoise`).
 
     Attributes
     ----------
     levels : xarray.DataArray
-        The noise of each term in Jy/beam, for an MVC image in the centre of the primary
-        beam, with the dimensions ``(time, taylor_term, polarization)``.
+        The noise of the residual of each term in Jy/beam, for an MVC image in the centre
+        of the primary beam, with the dimensions ``(time, taylor_term, polarization)``.
+    restored_levels : xarray.DataArray
+        That of the restored image; the same without a ``restored_noise``.
     calculated : numpy.ndarray, [n_stokes, n_taylor_terms, n_taylor_terms]
         The covariance that the weights give there, in (Jy/beam)**2 if the run recorded
         them.
+    calculated_levels : xarray.DataArray or None
+        The noise of the residual of each term that the weights give, as ``levels``;
+        ``None`` if the run did not record them.
+
+    Notes
+    -----
+    The correlation of two terms is that of all uv samples, also for a restored image with
+    a larger beam. There the long baselines count less, and with them the high frequencies.
+    With a beam 1.7 times the fitted one the noises of terms 0 and 1 of an MFS image had a
+    correlation of -0.2 instead of 0, which changes the error of a spectral index of -1 by
+    3 %.
     """
 
-    def __init__(self, images, channels, primary_beam_limit):
+    def __init__(self, images, channels, primary_beam_limit, restored_noise=None):
         import xarray as xr
 
         from astroviper.processing_functions.image_analysis.taylor_terms import (
@@ -388,34 +429,59 @@ class TaylorNoise:
         )
         self._profiles = {}
         terms = images["taylor_term"].values
-        self.levels = xr.DataArray(
-            [
+
+        def levels_of(plane_of):
+            """The robust rms of the planes ``plane_of(term, index)``."""
+            levels = [
                 [
-                    [
-                        _robust_rms(self.flat_residual(term, index))
-                        for index in range(len(self.stokes))
-                    ]
-                    for term in range(len(terms))
+                    robust_rms(self._flat(plane_of(term, index), term, index))
+                    for index in range(len(self.stokes))
                 ]
-            ],
-            dims=("time", "taylor_term", "polarization"),
-            coords={"taylor_term": terms, "polarization": self.stokes},
-        )
+                for term in range(len(terms))
+            ]
+            return xr.DataArray(
+                [levels],
+                dims=("time", "taylor_term", "polarization"),
+                coords={"taylor_term": terms, "polarization": self.stokes},
+            )
+
+        self.levels = self.restored_levels = levels_of(self._residual)
+        self.calculated_levels = None
+        if channels.are_recorded:
+            of_terms = np.sqrt(np.diagonal(self.calculated, axis1=1, axis2=2)).T
+            self.calculated_levels = self.levels.copy(data=of_terms[None])
+        # All terms have the same beam.
+        if (
+            restored_noise is not None
+            and restored_noise.beam_of_residual(0) is not None
+        ):
+            self.restored_levels = levels_of(restored_noise.residual)
+
+    def _residual(self, term, index):
+        plane = self.images["SKY_RESIDUAL"].isel(taylor_term=term, polarization=index)
+        return plane.transpose("l", "m").values
 
     def flat_residual(self, term, index):
         """The residual of a term and of the Stokes plane ``index``, divided by the noise
         that it has at each pixel as a part of that in the centre; NaN where the primary
-        beam is not above the limit."""
-        plane = self.images["SKY_RESIDUAL"].isel(taylor_term=term, polarization=index)
-        plane = plane.transpose("l", "m").values
+        beam is not above the limit.
+
+        Parameters
+        ----------
+        term, index : int
+        """
+        return self._flat(self._residual(term, index), term, index)
+
+    def _flat(self, plane, term, index):
+        """A plane of a term divided by its noise as a part of that in the centre."""
         if "PRIMARY_BEAM" not in self.images:
             return plane
         with np.errstate(invalid="ignore"):
             return self._inside(plane) / np.sqrt(self._shape(term, term, index))
 
     def covariance(self, term, other, stokes, corrected):
-        """The covariance of the noise of two Taylor terms in (Jy/beam)**2; that of a term
-        with itself is the square of its noise.
+        """The covariance of the noise of two Taylor terms of the restored image in
+        (Jy/beam)**2; that of a term with itself is the square of its noise.
 
         Parameters
         ----------
@@ -430,28 +496,36 @@ class TaylorNoise:
         float or numpy.ndarray, [n_l, n_m]
             NaN at the pixels where the image has no value.
         """
-        has_beam = "PRIMARY_BEAM" in self.images
-        if not corrected or not has_beam:
-            covariance = self._apparent(term, other, stokes)
-            return self._inside(covariance) if np.ndim(covariance) else covariance
-        if self.channels.continuum_mode == "mfs" and (
-            "PRIMARY_BEAM_TAYLOR" in self.images
-        ):
+        beam = self.beam_polynomial() if corrected else None
+        if beam is not None:
             from astroviper.processing_functions.image_analysis.taylor_terms import (
                 covariance_after_beam_division,
             )
 
             terms = range(self.channels.n_taylor_terms)
             apparent = [[self._apparent(i, j, stokes) for j in terms] for i in terms]
-            beam = self.images["PRIMARY_BEAM_TAYLOR"].isel(polarization=0)
-            beam = beam.transpose("taylor_term", "l", "m").values
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 covariance = covariance_after_beam_division(apparent, beam, term, other)
             # The division has a result down to the limit of its own beam, term 0.
             return np.where(beam[0] >= self.primary_beam_limit, covariance, np.nan)
+        covariance = self._apparent(term, other, stokes)
+        if not corrected or "PRIMARY_BEAM" not in self.images:
+            return self._inside(covariance) if np.ndim(covariance) else covariance
         with np.errstate(divide="ignore", invalid="ignore"):
-            covariance = self._apparent(term, other, stokes) / self._primary_beam() ** 2
+            covariance = covariance / self._primary_beam() ** 2
         return self._inside(covariance)
+
+    def beam_polynomial(self):
+        """The Taylor terms ``[n_taylor_terms, n_l, n_m]`` of the primary beam, by which
+        the terms of an MFS image are divided; ``None`` for an MVC image, whose terms have
+        one primary beam, or if the run did not keep them."""
+        if (
+            self.channels.continuum_mode != "mfs"
+            or "PRIMARY_BEAM_TAYLOR" not in self.images
+        ):
+            return None
+        beam = self.images["PRIMARY_BEAM_TAYLOR"].isel(polarization=0)
+        return beam.transpose("taylor_term", "l", "m").values
 
     def _inside(self, values):
         """Values at the pixels, NaN where the primary beam is not above its limit."""
@@ -459,7 +533,7 @@ class TaylorNoise:
 
     def _apparent(self, term, other, stokes):
         """The covariance for the image that is not corrected for the primary beam."""
-        levels = self.levels.isel(time=0).sel(polarization=stokes)
+        levels = self.restored_levels.isel(time=0).sel(polarization=stokes)
         levels = np.sqrt((levels**2).mean("polarization")).values
         index = self.stokes.index(stokes[0])
         return levels[term] * levels[other] * self._shape(term, other, index)
@@ -534,39 +608,65 @@ class KnownTaylorTerms(KnownSkyComparison):
         if self.statistics is not None and self.n_channels > 1:
             left = self.terms.remainder[self.first_plane]
             brightest = np.abs(self.terms.values[0, self.first_plane]).max(initial=0.0)
-            self.notes.append(_what_the_polynomial_leaves(left, brightest))
+            if left > _LEAST_REMAINDER * brightest:
+                self.notes.append(_what_the_polynomial_leaves(left / brightest))
 
     @property
     def frequency_of_the_channels(self):
+        """The frequencies (Hz) of the channels at which the known sky is taken."""
         return self.channels.frequency
 
     @property
+    def is_apparent(self):
+        """Whether the image is compared with the true sky times the primary beam. The
+        terms of an MFS image hold the primary beams of the channels, also if the run did
+        not keep the primary beam."""
+        is_mfs = self.channels.continuum_mode == "mfs"
+        return not self.corrected and (is_mfs or "PRIMARY_BEAM" in self.images)
+
+    @property
     def known_sky_text(self):
-        n_channels = len(self.channels.frequency)
-        times_beam = "PRIMARY_BEAM" in self.images and not self.corrected
-        if self.channels.continuum_mode == "mfs":
-            what = "true sky times the primary beam" if times_beam else "true sky"
-            weights = "with the weights of the channels"
-        else:
-            what = "true sky"
-            weights = "with the weights of the channels and of their primary beams"
+        """What the terms of the known sky are, in words."""
+        n_channels = np.count_nonzero(self.channels.has_weight)
+        is_mfs = self.channels.continuum_mode == "mfs"
+        what = "true sky"
+        weights = "with the weights of the channels"
+        if not is_mfs:
+            weights += " and of their primary beams"
+        elif self.is_apparent:
+            what += " times the primary beam"
+        # The restored terms of a corrected MFS image are not fitted to the sky itself.
+        is_divided = is_mfs and self.corrected
+        as_fitted = "" if is_divided else ", as in the deconvolution"
         if self.n_channels == 1:
             text = (
                 f"One Taylor term cannot describe a spectrum: it is compared with the "
                 f"mean of the {what} at the frequencies of the {n_channels} channels, "
-                f"{weights}, as in the deconvolution."
+                f"{weights}{as_fitted}."
             )
             they_are = "It is"
         else:
             text = (
                 f"The true Taylor terms are the polynomial of {self.n_channels} terms "
                 f"that is nearest to the spectrum of the {what} at the frequencies of the "
-                f"{n_channels} channels, {weights}, as in the deconvolution."
+                f"{n_channels} channels, {weights}{as_fitted}."
             )
             they_are = "They are"
-        if times_beam and self.channels.continuum_mode == "mvc":
+        if self.is_apparent and not is_mfs:
             text += f" {they_are} multiplied by the mean primary beam of the channels."
-        return f"{text} {they_are} convolved with the restoring beam."
+        text += f" {they_are} convolved with the restoring beam."
+        if is_divided:
+            text += (
+                (
+                    " The restored image is the mean of the channels divided by the mean of "
+                    "their primary beams: this is not exact"
+                    if self.n_channels == 1
+                    else " The restored terms are the quotient of two fitted polynomials, "
+                    "those of the image and of the primary beam: this is not exact"
+                )
+                + " away from the centre of the primary beam, and F holds this error, too."
+            )
+        return text
 
     @cached_property
     def terms(self):
@@ -585,8 +685,9 @@ class KnownTaylorTerms(KnownSkyComparison):
             distance = np.hypot(self.l[pixels[0]], self.m[pixels[1]])
             return np.interp(distance, radii, beams[channel])
 
+        margin = self.margin_of_unknown_pixels(0)
         return known_sky_taylor_terms(
-            lambda channel: self.plane_of_the_known_sky(channel).values,
+            lambda channel: self.plane_of_the_known_sky(channel, margin=margin).values,
             primary_beam_at,
             self.channels.frequency,
             self.channels.weights,
@@ -599,6 +700,15 @@ class KnownTaylorTerms(KnownSkyComparison):
         )
 
     def known_sky_plane(self, channel, stokes=None):
+        """A Taylor term of the known sky, before the convolution.
+
+        Parameters
+        ----------
+        channel : int
+            The number of the term.
+        stokes : list of str, optional
+            Only these planes.
+        """
         import xarray as xr
 
         planes = xr.DataArray(
@@ -609,18 +719,37 @@ class KnownTaylorTerms(KnownSkyComparison):
         return planes if stokes is None else planes.sel(polarization=stokes)
 
     def compare(self, channel, stokes=None, **options):
-        # The terms of an MFS image and those of the known sky hold the same power of the
-        # primary beam already.
+        """The comparison of one Taylor term.
+
+        The terms of an MFS image and those of the known sky hold the same power of the
+        primary beam already. The errors are parts of the peak of term 0, of all its
+        planes, which is compared first.
+
+        Parameters
+        ----------
+        channel : int
+            The number of the term.
+        stokes : list of str, optional
+        **options
+            As for a channel.
+        """
         is_mvc = self.channels.continuum_mode == "mvc"
         comparison = super().compare(
             channel, stokes, peak=self.peak, apply_primary_beam=is_mvc, **options
         )
         if self.peak is None:
-            # Of all planes of term 0, which are compared first.
             self.peak = float(comparison["PEAK"])
         return comparison
 
     def level_of_known_sky(self, channel):
+        """The primary beam that multiplies a term of the known sky in the comparison, or
+        ``None``: the terms for an MFS image hold it already.
+
+        Parameters
+        ----------
+        channel : int
+            The number of the term.
+        """
         if self.channels.continuum_mode == "mfs":
             return None
         return super().level_of_known_sky(channel)
@@ -639,10 +768,8 @@ class KnownTaylorTerms(KnownSkyComparison):
             divide_taylor_polynomials,
         )
 
-        if "SKY_MODEL" not in self.images:
-            return
-        self.images = self.images.drop_vars("SKY_MODEL")
-        if "PRIMARY_BEAM_TAYLOR" in self.img_xds:
+        self.images = self.images.drop_vars("SKY_MODEL", errors="ignore")
+        if {"SKY_MODEL", "PRIMARY_BEAM_TAYLOR"} <= set(self.img_xds):
             corrected = divide_taylor_polynomials(
                 self.img_xds["SKY_MODEL"],
                 self.img_xds["PRIMARY_BEAM_TAYLOR"],
@@ -651,20 +778,32 @@ class KnownTaylorTerms(KnownSkyComparison):
             )
             self.images["SKY_MODEL"] = corrected.isel(time=0)
 
+    def _keep_planes(self, stokes):
+        kept = [self.stokes.index(label) for label in stokes]
+        self.channels = self.channels._replace(
+            weights=self.channels.weights[:, kept], noise=self.channels.noise[:, kept]
+        )
+        super()._keep_planes(stokes)
+
+    def _bright_channels(self):
+        # The errors of all terms are parts of the peak of term 0.
+        return np.broadcast_to(
+            super()._bright_channels()[0], self.statistics.sizes[self.axis]
+        )
+
     def _choose_channels(self):
         self.brightest = self.worst = 0
-        self.bright = np.ones(self.statistics.sizes[self.axis], dtype=bool)
 
     def _channel_of_the_flux(self):
         distance = np.abs(self.channels.frequency - self.channels.reference_frequency)
         return int(np.argmin(distance))
 
 
-def _what_the_polynomial_leaves(left, brightest):
-    """The note on how well the Taylor terms can describe the known sky, in Jy/pixel."""
+def _what_the_polynomial_leaves(part):
+    """The note on how well the Taylor terms can describe the known sky. ``part`` is what
+    they leave of its brightest pixel."""
     from astroviper.distributed_applications.reports.figure_style import part_text
 
-    part = left / brightest if brightest else 0.0
     return (
         "The spectra of the true sky are not exactly polynomials: the true Taylor terms "
         f"leave at most {part_text(part)} of its brightest pixel (the rms over the "
@@ -672,9 +811,38 @@ def _what_the_polynomial_leaves(left, brightest):
     )
 
 
-class SpectralIndex:
-    """The spectral index of a Taylor image, Taylor term 1 divided by term 0, and its
-    error from the noise.
+class SpectralIndex(NamedTuple):
+    """The spectral index of a Taylor image and its error from the noise.
+
+    Attributes
+    ----------
+    value, error : numpy.ndarray
+        The index and one standard deviation of it; NaN where term 0 is not brighter than
+        :data:`INDEX_TIMES_NOISE` times its noise, or where the error is above
+        :data:`LARGEST_INDEX_ERROR`.
+    why_unknown : str
+        If no pixel has an index: why, a sentence. Else empty.
+    is_of_sky : bool
+        False for the index of the sky times the primary beam: that of an MFS image which
+        is not corrected for the primary beam, if the run did not keep the polynomial of
+        this beam.
+    """
+
+    value: np.ndarray
+    error: np.ndarray
+    why_unknown: str
+    is_of_sky: bool
+
+    @property
+    def name(self):
+        """What it is, in words."""
+        return "spectral index" + (
+            "" if self.is_of_sky else " of the sky times the primary beam"
+        )
+
+
+def spectral_index(terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
+    """The spectral index of a Taylor image and its error from the noise.
 
     Parameters
     ----------
@@ -690,70 +858,87 @@ class SpectralIndex:
         Which pixels ``(l, m)`` of the image these are, two slices or two arrays of
         numbers; all of them by default.
 
-    Attributes
-    ----------
-    value, error : numpy.ndarray
-        The index and one standard deviation of it, with the shape of the terms; NaN where
-        term 0 is not brighter than :data:`INDEX_TIMES_NOISE` times its noise, or where
-        the error is above :data:`LARGEST_INDEX_ERROR`.
-    why_unknown : str
-        If no pixel has an index: why, a sentence. Else empty.
+    Returns
+    -------
+    SpectralIndex
+        Its arrays have the shape of the terms.
     """
+    from astroviper.distributed_applications.reports.figure_style import (
+        number_text,
+        part_text,
+    )
+    from astroviper.processing_functions.image_analysis.taylor_terms import (
+        spectral_index_error,
+    )
 
-    def __init__(self, terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
-        from astroviper.distributed_applications.reports.figure_style import (
-            number_text,
-            part_text,
+    is_mfs = noise.channels.continuum_mode == "mfs"
+    has_polynomial = noise.beam_polynomial() is not None
+    terms = _terms_of_the_sky(terms, noise, corrected, pixels)
+
+    def covariance(term, other):
+        of_image = noise.covariance(
+            term, other, [stokes], corrected or (is_mfs and has_polynomial)
         )
-        from astroviper.processing_functions.image_analysis.taylor_terms import (
-            spectral_index_error,
+        return of_image[pixels] if np.ndim(of_image) else of_image
+
+    both = covariance(0, 1)
+    matrix = [[covariance(0, 0), both], [both, covariance(1, 1)]]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        is_bright = terms[0] > INDEX_TIMES_NOISE * np.sqrt(matrix[0][0])
+        error = np.where(is_bright, spectral_index_error(*terms, matrix), np.nan)
+        is_known = error <= LARGEST_INDEX_ERROR
+        value = np.where(is_known, terms[1] / terms[0], np.nan)
+    why_unknown = ""
+    if not is_bright.any():
+        why_unknown = "No source is bright enough for a spectral index."
+    elif not is_known.any():
+        band = np.ptp(noise.channels.x[noise.channels.has_weight])
+        why_unknown = (
+            "The channels lie too close together for a spectral index: they cover "
+            f"{part_text(band)} of the reference frequency, and the error of the "
+            f"index is at least {number_text(np.nanmin(error), 2)}."
         )
-
-        def covariance(term, other):
-            of_image = noise.covariance(term, other, [stokes], corrected)
-            return of_image[pixels] if np.ndim(of_image) else of_image
-
-        both = covariance(0, 1)
-        matrix = [[covariance(0, 0), both], [both, covariance(1, 1)]]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            is_bright = terms[0] > INDEX_TIMES_NOISE * np.sqrt(matrix[0][0])
-            error = np.where(is_bright, spectral_index_error(*terms, matrix), np.nan)
-            is_known = error <= LARGEST_INDEX_ERROR
-            self.value = np.where(is_known, terms[1] / terms[0], np.nan)
-        self.error = np.where(is_known, error, np.nan)
-        self.why_unknown = ""
-        if not is_bright.any():
-            self.why_unknown = "No source is bright enough for a spectral index."
-        elif not is_known.any():
-            band = np.ptp(noise.channels.x)
-            self.why_unknown = (
-                "The channels lie too close together for a spectral index: they cover "
-                f"{part_text(band)} of the reference frequency, and the error of the "
-                f"index is at least {number_text(np.nanmin(error), 2)}."
-            )
-
-    def columns(self, places):
-        """The index at the pixels ``places [n, 2]``, a column for the table of the
-        sources."""
-        from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
-            with_noise,
-        )
-
-        pixels = tuple(np.asarray(places).T)
-        numbers = zip(self.value[pixels], self.error[pixels], strict=True)
-        return {"spectral index": [with_noise(*number) for number in numbers]}
+    return SpectralIndex(
+        value,
+        np.where(is_known, error, np.nan),
+        why_unknown,
+        corrected or not is_mfs or has_polynomial,
+    )
 
 
-def _robust_rms(plane):
-    """The robust rms of the finite pixels of a plane."""
+def true_spectral_index(terms, noise, corrected, pixels):
+    """The spectral index of the known sky, made of its Taylor terms 0 and 1 as that of the
+    image (:func:`spectral_index`, which takes the same parameters).
+
+    Parameters
+    ----------
+    terms, noise, corrected, pixels
+        As for :func:`spectral_index`.
+    """
+    terms = _terms_of_the_sky(terms, noise, corrected, pixels)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return terms[1] / terms[0]
+
+
+def _terms_of_the_sky(terms, noise, corrected, pixels):
+    """Taylor terms without the primary beam. The terms of an MFS image that is not
+    corrected for it are divided by its polynomial, as the restore divides them; those of
+    an MVC image have one primary beam, which leaves their ratio as it is."""
+    beam = noise.beam_polynomial()
+    if corrected or beam is None:
+        return terms
     import xarray as xr
 
-    from astroviper.processing_functions.image_analysis.statistics import (
-        create_statistics_state,
-        statistics_mad_sigma,
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        divide_taylor_polynomials,
     )
 
-    state = create_statistics_state(
-        xr.DataArray(plane, dims=("l", "m")), ("l", "m"), statistics=("mad_sigma",)
+    def stack(planes):
+        planes = np.asarray(planes, dtype=np.float64)
+        return xr.DataArray(planes.reshape(1, len(planes), 1, -1, 1), dims=_AXES)
+
+    of_beam = [plane[pixels] for plane in beam[: len(terms)]]
+    divided = divide_taylor_polynomials(
+        stack(terms), stack(of_beam), noise.primary_beam_limit
     )
-    return float(statistics_mad_sigma(state))
+    return divided.values.reshape(np.shape(terms))

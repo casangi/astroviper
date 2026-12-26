@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from astroviper.distributed_applications.imaging.driver_steps import (
+    check_known_sky_image,
     check_task_inputs,
     make_empty_image_xds,
 )
@@ -50,6 +51,51 @@ def test_each_data_group_names_the_application(application_name, description):
     assert sorted(groups) == ["model", "residual"]
     assert [group["description"] for group in groups.values()] == [description] * 2
     assert list(timing) == ["T_make_empty_image_xds"]
+
+
+def _empty_image(n_pixels, cell_size):
+    from xradio.image import make_empty_sky_image
+
+    return make_empty_sky_image(
+        phase_center=np.array([5.233686, 0.71094]),
+        image_size=[n_pixels, n_pixels],
+        cell_size=np.array([-cell_size, cell_size]),
+        frequency_coords=np.array([1.0e9]),
+        pol_coords=["I"],
+        time_coords=[0],
+        do_sky_coords=False,
+    )
+
+
+def test_known_sky_is_checked_before_the_imaging(tmp_path):
+    """The path, the variable and the cells of the known sky; the number of its pixels may
+    differ from that of the image."""
+    image = _empty_image(16, 1e-4)
+    for name, cell_size, variable in (
+        ("sky", 1e-4, "SKY"),
+        ("cells", 2e-4, "SKY"),
+        ("model", 1e-4, "SKY_MODEL"),
+    ):
+        known_sky = _empty_image(32, cell_size)
+        shape = tuple(
+            known_sky.sizes[axis]
+            for axis in ("time", "frequency", "polarization", "l", "m")
+        )
+        known_sky[variable] = (
+            ("time", "frequency", "polarization", "l", "m"),
+            np.zeros(shape),
+        )
+        known_sky.attrs["data_groups"] = {"base": {"sky": variable}}
+        known_sky.to_zarr(tmp_path / f"{name}.img.zarr")
+    check_known_sky_image(str(tmp_path / "sky.img.zarr"), image)
+    for name, message in (
+        ("nowhere", r"nowhere.img.zarr'?: nowhere.img.zarr cannot be opened"),
+        ("cells", "along l its cells are 2 times as large.*'image_size': \\[16, 16\\]"),
+        ("model", "model.img.zarr has no variable SKY, the sky in Jy/pixel"),
+    ):
+        with pytest.raises(ValueError, match=message) as refused:
+            check_known_sky_image(str(tmp_path / f"{name}.img.zarr"), image)
+        assert str(refused.value).startswith("report_known_sky_image='")
 
 
 @pytest.mark.parametrize(

@@ -244,7 +244,8 @@ def check_task_inputs(
     ps_xdt : xarray.DataTree
         The input processing set.
     config : dict
-        The driver's ``locals()``, which the preflight reads.
+        The driver's ``locals()``, which the preflight reads. An entry
+        ``report_known_sky_image`` is checked against the empty image ``img_xds``.
     image_params : dict
         The image parameters the partitions are checked against.
     mode : ImagingMode
@@ -271,9 +272,40 @@ def check_task_inputs(
         mode=mode,
     )
     preflight_start = time.time()
+    if config.get("report_known_sky_image") is not None:
+        check_known_sky_image(config["report_known_sky_image"], config["img_xds"])
     spectral_diagnostics = preflight_imaging_inputs(ps_xdt, config, mode=mode)
     timing["T_input_preflight"] = time.time() - preflight_start
     return spectral_diagnostics
+
+
+def check_known_sky_image(known_sky_image, img_xds):
+    """Check that the report of a run can compare its image with this known sky, which it
+    does only after the imaging.
+
+    Parameters
+    ----------
+    known_sky_image : str
+        ``report_known_sky_image`` of the application.
+    img_xds : xarray.Dataset
+        The empty image of the run.
+
+    Raises
+    ------
+    ValueError
+        From
+        :func:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.open_known_sky`.
+    """
+    from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
+        open_known_sky,
+    )
+
+    try:
+        open_known_sky(known_sky_image, img_xds)
+    except ValueError as error:
+        raise ValueError(
+            f"report_known_sky_image={known_sky_image!r}: {error}"
+        ) from error
 
 
 def log_driver_timing(timing, phases, total_key):

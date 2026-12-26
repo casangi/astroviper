@@ -25,8 +25,12 @@ The first three functions are in
 the last in `src/astroviper/processing_functions/image_analysis/statistics/chauvenet.py`,
 which the automatic mask and the continuum finders share.
 
-For simulated data, `known_sky_comparison.py` in the same folder compares the
-restored image with the sky that was simulated. The pipeline has no counterpart.
+Three modules in the same folder have no counterpart in the pipeline.
+`known_sky_comparison.py` compares the restored image of simulated data with the sky
+that was simulated, `bright_sources.py` finds the sources of an image and what the
+model and the residual hold of them, and `taylor_terms.py` gives the noise of a
+continuum image and of its spectral index. The reports of the imaging applications
+use them.
 
 ## Definitions
 
@@ -140,32 +144,74 @@ to the axis `m` of the image and then turns them to north at each pixel; with
 `peak` is the largest `|T|` of the channel in Stokes I, or in all planes of an
 image without I: one peak for all Stokes planes, so that a false Q is a part of
 the total intensity. Only pixels where `P` is not below the limit of the run, and
-that the known sky has, are compared. The error of the model `M` alone is
+that the known sky has, are compared; not those at most one restoring beam away
+from a pixel of the known sky that is not finite, whose flux nobody knows. The error
+of the model `M` alone is
 `(M - S P) * B / peak`, and `(M / P - S) * B / peak` for a corrected image. It
 tells how well the deconvolution found the sky, without the noise of the residual.
 
-- `known_sky_error_statistics`: the peaks, the largest `|F|` and the rms of `F`
-  of each plane. For the linear polarization `|F|` is the length of the difference
-  of the two vectors `(Q, U)`, divided by the same peak.
+- `known_sky_error_statistics`: the peaks, the largest error and the rms of `F`
+  of each plane, and the rms error that the noise alone gives, over the same pixels.
+  The largest error is the one that is the largest multiple of the noise at its place,
+  not the largest `|F|`: in an image that is corrected for the primary beam the latter
+  is nearly always a peak of the noise at the edge of the beam. For the linear
+  polarization `|F|` is the length of the difference of the two vectors `(Q, U)`,
+  divided by the same peak.
 - `polarization_angle_error`: the rms error of the angle of the linear
   polarization, `arctan2(U, Q) / 2`, where the known linear polarization is above
   10 times the noise.
 - `comparison_of_region`: the same comparison for a part of the image, with the
   peak of this part. An image with many sources needs it: the error at a faint
   source is small as a part of the brightest one.
-- `error_of_angular_scales`: in rings of the uv plane, the rms of the Fourier
-  transform of `R - T` divided by that of `T`, against the angular scale (one over
-  the distance from the centre of the uv plane in wavelengths). Missing short
-  baselines give errors at the large scales only.
+- `rms_at_angular_scales`: what the structures of each angular scale add to the rms
+  of a plane, from its Fourier transform in rings of the uv plane; the scale is one
+  over the distance from the centre of this plane in wavelengths. That of `R - T`
+  divided by that of `T` is the error of each scale, and that of the residual
+  divided by that of `T` the part of it that is noise. Missing short baselines give
+  errors at the large scales only.
 - `brightest_compact_sources`: the places at which the flux of a compact source is
   compared, `R` and `T` at its brightest pixel. A source is compact if at least half
   of its brightness in `T` comes from a square of 3 by 3 pixels that stands out of
-  its surroundings.
-- `brightest_extended_source`: the part of the image with the most flux that is not
-  in compact sources.
+  its surroundings, and is compared if it is above 10 times the noise at its place.
+- `without_compact_sources` and `brightest_extended_source`: the region of the
+  extended source with the most flux, found in the sky without its compact sources,
+  so that a group of point sources is no extended source and a halo about a point
+  source is one.
+- `invented_flux`: the flux of the model in sources that the known sky does not have,
+  where `M * B` is above 5 times the noise and `T` below the noise.
 
 The two images need the same cells at the same places, to a thousandth of a cell
 (`check_known_sky_grid`); the number of pixels may differ.
+
+### Sources of an image
+
+- `brightest_sources` works on the image with the same noise everywhere, that is not
+  corrected for the primary beam. Each pixel above 5 times the noise belongs to the
+  local maximum that is reached by going to the brightest neighbour again and again.
+  Two maxima above 10 times the noise are two sources if the brightness on the best
+  way between them falls below half of the fainter one, else one. A faint source
+  beside a bright one is found, and the wings of the bright one are not part of it.
+- `place_of_maximum`: the maximum between the pixels, from the parabola through the
+  logarithms of 9 pixels. It is exact for a Gaussian.
+- `pixels_of_sources` and `flux_of_sources`: the flux of a source is the sum over its
+  pixels and those within one beam of them that are not pixels of another source. A
+  sum over the pixels above a multiple of the noise alone leaves out the faint edge.
+- `model_flux_in_sources`: the flux of the model, and the part of it that lies within
+  one beam of a pixel of the restored image above 5 times the noise. The rest is
+  cleaned noise, or emission that is fainter than the noise of one beam.
+
+### Taylor terms
+
+A continuum image describes the spectrum of a pixel by `sum_t I_t x**t` with `x = (nu -
+nu_0) / nu_0`; the spectral index is `I_1 / I_0`.
+
+- `known_sky_taylor_terms`: the terms that a perfect image has. They are the weighted
+  least-squares fit to the spectrum at the frequencies of the channels, with the
+  weights of the imager (those of MVC and MFS differ), not the derivatives at `nu_0`.
+- `taylor_noise_covariance`: the covariance of the noise of the terms, from the
+  weights and the noise of the channels. `covariance_after_beam_division` gives that of
+  terms which were divided by the polynomial of the primary beam.
+- `spectral_index_error`: the noise of `I_1 / I_0`.
 
 ## Departures from the pipeline
 

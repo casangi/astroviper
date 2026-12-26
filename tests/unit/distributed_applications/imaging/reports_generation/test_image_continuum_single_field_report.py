@@ -7,6 +7,7 @@ sources, and the noise from the weights of the visibilities."""
 
 import pickle
 import re
+import shutil
 from inspect import signature
 
 import dask
@@ -16,8 +17,14 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper.distributed_applications.imaging.continuum_timing import (
+    combine_graph_timing_frames,
+)
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     make_report,
+)
+from astroviper.distributed_applications.imaging.reports_generation.image_continuum_single_field_report import (
+    _open_images,
 )
 from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_diameters,
@@ -157,7 +164,7 @@ def _number(text):
 
 def _column(table, name):
     """The numbers of the column whose name starts so."""
-    (column,) = [cells for title, cells in table.items() if title.startswith(name)]
+    (column,) = (cells for title, cells in table.items() if title.startswith(name))
     return np.array([_number(cell) if cell else np.nan for cell in column])
 
 
@@ -244,9 +251,11 @@ def _check_against_the_known_sky(path, image, weights):
     table = _table(tables, "Taylor term", "rms of F")
     is_total = np.array(table["Stokes"]) == "I"
     unit = 0.01 if any("(%)" in name for name in table) else None
+    # The largest one against the noise, which grows as 1 / primary beam.
+    level = image["PRIMARY_BEAM"].sel(polarization="I").values[0, 0][compared]
     np.testing.assert_allclose(
-        unit * _column(table, "largest |F|")[is_total],
-        np.abs(error).max(axis=1),
+        unit * _column(table, "largest error (")[is_total],
+        [abs(plane[np.argmax(np.abs(plane) * level)]) for plane in error],
         rtol=1e-3,
     )
     np.testing.assert_allclose(
@@ -275,14 +284,22 @@ def test_report_of_an_mvc_run(field, tmp_path, report_figures):
     that do not depend on the report."""
     options = {"report_known_sky_image": str(field / "sky.img.zarr")}
     result = _image(field, tmp_path / "mvc.img.zarr", report="html", **options)
-    path = str(tmp_path / "mvc_report.html")
+    path = str(tmp_path / "mvc.img_report.html")
     assert result["report"] == path
     plain = _image(field, tmp_path / "plain.img.zarr")
     assert plain["report"] is None and "weight_statistics" not in plain
     xr.testing.assert_equal(result["image"], plain["image"])
+    times = [
+        combine_graph_timing_frames(run["timing_graphs"], "timing_node_tasks")[
+            "T_report_statistics"
+        ].sum()
+        for run in (result, plain)
+    ]
+    assert times[0] > times[1] == 0
     with open(path, encoding="utf-8") as file:
         text = file.read()
-    assert re.findall(r"<h[23]>(.*?)</h[23]>", text) == [
+    assert "<h1>Image of field_0: continuum at 3 GHz, 2 Taylor terms</h1>" in text
+    assert re.findall(r"<h[23][^>]*>(.*?)</h[23]>", text) == [
         "Summary",
         "Comparison with the true sky",
         "Taylor term 1",
@@ -303,11 +320,10 @@ def test_report_of_an_mvc_run(field, tmp_path, report_figures):
         "Kernels",
         "Input",
         "Processing",
-        "Performance",
-        "Timing",
         "Task stream",
         "Task times",
         "Resources",
+        "The numbers",
         "Output image dataset",
         "This report",
     ]
@@ -338,12 +354,16 @@ def test_report_of_an_mvc_run(field, tmp_path, report_figures):
     summary = dict(zip(summary["quantity"], summary["value"], strict=True))
     powers = X[:, None] ** np.arange(2)
     noise = np.sqrt(np.linalg.inv((weights[:, None] * powers).T @ powers)[0, 0])
-    for name, tolerance in (
-        ("Noise that the weights give", 6e-3),
-        ("Noise of the residual", 0.15),
+    for name, tolerance, of_what in (
+        ("Noise that the weights give", 6e-3, ""),
+        (
+            "Noise of the residual",
+            0.15,
+            ", of the residual of the fitted Taylor terms",
+        ),
     ):
         # "I 402, V 402 µJy per beam"
-        assert summary[name].endswith(f"{chr(0xB5)}Jy per beam")
+        assert summary[name].endswith(f"{chr(0xB5)}Jy per beam{of_what}")
         number = float(summary[name].split()[1].rstrip(","))
         assert 1e-6 * number == pytest.approx(noise, rel=tolerance)
     assert "corrected at each frequency in the fit" in summary["Primary beam"]
@@ -385,11 +405,11 @@ def test_report_of_an_mfs_run_from_its_return_dict(field, tmp_path):
     )
     assert set(result["report_arguments"]) == set(
         signature(image_continuum_single_field_report).parameters
-    ) - {"return_dict", "report"}
+    ) - {"return_dict", "report", "figure_formats"}
     copied = pickle.loads(pickle.dumps(result))
     known_sky = str(field / "sky.img.zarr")
     path = make_report(copied, known_sky_image=known_sky)
-    assert path == str(tmp_path / "mfs_report.html")
+    assert path == str(tmp_path / "mfs.img_report.html")
     assert copied.keys() == result.keys() and copied["report"] is None  # not modified
     weights = np.repeat(_sums_of_weights(field)[None], len(SOURCES), axis=0)
     tables = _check_against_the_known_sky(path, result["image"], weights)
@@ -422,15 +442,55 @@ def test_pdf_report_of_one_taylor_term_in_fits_files(field, tmp_path, report_fig
     )
     store = result["report_arguments"]["image_store"]
     assert "SKY_RESTORED_FLAT_SKY" in result["image"]
-    assert result["report"].endswith("one_report.pdf")
+    assert result["report"].endswith("one.img_report.pdf")
     with open(result["report"], "rb") as file:
         assert file.read(5) == b"%PDF-"
-    assert (tmp_path / "one_report_files" / "figures").is_dir()
+    pictures = tmp_path / "one.img_report_files" / "figures"
+    assert {file.suffix for file in pictures.iterdir()} == {".png"}
     assert store.startswith(str(tmp_path))
     assert "true_sky_comparison" in report_figures
     assert not [name for name in report_figures if "spectral" in name or "term" in name]
     subtitle = report_figures["summary"][1]
     assert subtitle.startswith("Reference frequency 3 GHz")
+
+    # Without its images the dict is small: the report then reads the files. They have no
+    # Taylor terms of the primary beam, so that report does not compare the model and has no
+    # noise at each scale.
+    figures = {name: list(texts) for name, texts in report_figures.items()}
+    report_figures.clear()
+    del result["image"]
+    again = make_report(result, report="pdf", figure_formats=("png", "pdf"))
+    assert again == result["report"]
+    assert {file.suffix for file in pictures.iterdir()} == {".png", ".pdf"}
+    for texts in (figures, report_figures):
+        assert texts.pop("true_sky_comparison_scales")
+    assert report_figures == figures
+    shutil.rmtree(store)
+    with pytest.raises(ValueError, match=r'return_dict\["image"\] is missing'):
+        make_report(result)
+
+
+def test_images_from_the_fits_files_of_a_run(field, tmp_path):
+    """The files of the Taylor terms give the images that the run returned."""
+    pytest.importorskip("astropy")
+    store = str(tmp_path / "two.img.fits")
+    result = _image(field, store, "mfs", "IQUV", output_image_format="fits")
+    image = result["image"]
+    keep = result["report_arguments"]["image_data_variables_keep"]
+    opened = _open_images(store, "fits", keep)
+    assert opened.sizes["taylor_term"] == 2 and opened.sizes["psf_taylor_order"] == 3
+    np.testing.assert_allclose(opened["frequency"], image["frequency"])
+    names = {name for name in image.data_vars if name.lower() in keep}
+    assert {"SKY_RESIDUAL", "PRIMARY_BEAM", "BEAM_FIT_PARAMS_SKY_RESTORED"} < names
+    for name in names:
+        expected = image[name].rename(
+            {"beam_params": "beam_params_label"}
+            if "beam_params" in image[name].dims
+            else {}
+        )
+        np.testing.assert_allclose(
+            opened[name].transpose(*expected.dims), expected, rtol=1e-6, atol=1e-12
+        )
 
 
 def test_report_of_a_dirty_continuum_image(field, tmp_path):
@@ -460,7 +520,7 @@ def test_report_of_a_dirty_continuum_image(field, tmp_path):
     assert "Spectral index</h3>" not in text
     assert "The primary beam was not kept" in text
     assert "The residual of the Taylor terms is left out: it needs the point" in text
-    assert "No deconvolution (max_iter=0 or max_cycles=0)" in text
+    assert "No deconvolution: the residual is the image of the data" in text
     # With the images that the run returned
     result["image"] = image
     make_report(result)

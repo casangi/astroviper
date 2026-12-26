@@ -91,6 +91,10 @@ DIRECT_STAGE_IMPORTS = {
         "distributed_applications/imaging/reports_generation/taylor_images.py",
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
     ): "the model divided by the primary beam as the restore divides the image, for a report",
+    (
+        "distributed_applications/imaging/reports_generation/restored_noise.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.restore",
+    ): "the residual at the restoring beam, as the restored image holds it, for a report",
 }
 
 #: The functions of the stage packages that the public API exports, meant for
