@@ -20,11 +20,13 @@ from astroviper.processing_functions.imaging.config_check import (
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     check_wide_field_data,
     resolve_imaging_beam_params,
+    resolve_visibility_prediction_params,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     complete_cycle_control_params,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.utils.traced_memory import traced_memory
 
 AIRY = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": None}
 IV = {"polarization_coords": ["I", "V"]}
@@ -302,6 +304,25 @@ def test_the_record_tells_how_the_sky_model_is_predicted(
     with diagnostic_warnings(match=f"predicts all pixels .* up to 3072, .*{why}"):
         record = check(beam_models=models, **predict_with(n_dft_pixels=3071))
     assert record["prediction"] == summed["prediction"]
+
+
+def test_a_model_without_a_table_leaves_no_data_of_a_caller_in_memory():
+    """The exception that refuses the table would hold them if it was kept."""
+    linear = {
+        "mueller_selection": [0, 5, 10, 15],
+        "circular_receptors": False,
+        "beam_model_map": [0],
+        "beam_models": [{}],
+    }
+
+    def caller():
+        data = np.ones(10**6)
+        params = resolve_visibility_prediction_params(None, {"ms": linear})
+        return params["predict"], data.sum()
+
+    assert caller()[0] == "dft"
+    _, held = traced_memory(caller)
+    assert held < 1e5
 
 
 def test_cells_without_a_sample_on_the_uv_grid_are_refused(check, observed):

@@ -190,7 +190,11 @@ def resolve_visibility_prediction_params(
 
 
 def _error_without_table(antenna_responses):
-    """The error that says why the degridder can have no table, or ``None``."""
+    """The message that says why the degridder can have no table, or ``None``.
+
+    Not the exception: this would hold the arrays of all callers until the next garbage
+    collection.
+    """
     from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
         elements_of_table,
     )
@@ -203,7 +207,7 @@ def _error_without_table(antenna_responses):
                 "beam_params['mueller_selection']",
             )
         except ValueError as error:
-            return error
+            return str(error)
     return None
 
 
