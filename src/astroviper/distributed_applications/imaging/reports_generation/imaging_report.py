@@ -13,6 +13,7 @@ import numpy as np
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     MAX_SOURCES,
     SOURCE_TIMES_NOISE,
+    and_text,
     channels_text,
     plane_name,
     sentence,
@@ -45,6 +46,14 @@ _MAX_UV_CHANNELS = 16
 SOURCES_PER_FIGURE = 4
 
 _ARCSEC = 180.0 / np.pi * 3600.0
+# Units of a duration: their names, seconds, and the smallest number that is written in
+# them.
+_DURATIONS = (
+    ("years", 365.25 * 86400.0, 2.0),
+    ("days", 86400.0, 2.0),
+    ("hours", 3600.0, 1.0),
+    ("minutes", 60.0, 0.0),
+)
 
 # --------------------------------------------------------------------------------------
 # Pictures of a channel
@@ -154,13 +163,13 @@ def draw_sky(images, channel, title, sources=None):
     return plot_image_rows(
         rows,
         title,
-        _subtitle(images, sentence(images.channel_text(channel))),
+        subtitle_of(images, sentence(images.channel_text(channel))),
         explanation,
         _beam_or_none(images, channel),
     )
 
 
-def _subtitle(images, text):
+def subtitle_of(images, text):
     """``text``, with a sentence on the restored image if there is one."""
     return f"{text}. {images.restored_name}." if images.restored_name else text
 
@@ -248,11 +257,7 @@ _KEPT_BY = {
 
 def _listed(names):
     """The images ``names`` in words: ``"restored image, residual and model"``."""
-    return _and_text([_IMAGES[name][0].lower() for name in names])
-
-
-def _and_text(words):
-    return " and ".join(", ".join(words).rsplit(", ", 1))
+    return and_text([_IMAGES[name][0].lower() for name in names])
 
 
 def _shown_images(images):
@@ -437,6 +442,9 @@ def imaged_rows(images, run_input):
     images : RunImages
     run_input : RunInput or None
     """
+    from astroviper.distributed_applications.imaging.reports_generation.mosaic_report import (
+        phase_center_rows,
+    )
     from astroviper.distributed_applications.reports.figure_style import (
         angle_unit,
         count_text,
@@ -452,14 +460,15 @@ def imaged_rows(images, run_input):
                 f"{count_text(run_input.n_antennas, 'antennas')}",
             ),
             ("Field", _fields_text(run_input.fields)),
-            ("Time", _time_range_text(*run_input.time_range)),
+            *phase_center_rows(images),
+            ("Time", time_range_text(*run_input.time_range)),
             ("Visibilities", _spectral_windows_text(run_input)),
         ]
     cell_unit, cell_factor = angle_unit(images.cell_size, beam=True)
     size = np.array([len(images.l), len(images.m)])
     unit, factor = angle_unit(size.max() * images.cell_size)
     width, height = (number_text(n * images.cell_size * factor, 3) for n in size)
-    centre = _direction_text(images, [(0.0, 0.0)])[0]
+    centre = direction_text(images, [(0.0, 0.0)])[0]
     rows += [
         (
             "Planes of the image",
@@ -495,21 +504,32 @@ def _fields_text(fields):
     return f"{len(fields)} fields, {fields[0]} to {fields[-1]}"
 
 
-def _time_range_text(first, last):
-    """``"2017-09-29 21:33 to 2017-09-30 03:36 UTC, 6.04 hours"``."""
+def time_range_text(first, last):
+    """``"2017-09-29 21:33 to 2017-09-30 03:36 UTC, 6.04 hours"`` for times in seconds from
+    1970 on."""
     from astropy.time import Time
 
     start, end = (
         Time(value, format="unix", scale="utc").strftime("%Y-%m-%d %H:%M")
         for value in (first, last)
     )
-    hours = (last - first) / 3600.0
     if start == end:
         return f"{start} UTC"
     if start[:10] == end[:10]:
         end = end[11:]
-    span = f"{hours:.3g} hours" if hours >= 1 else f"{60 * hours:.3g} minutes"
-    return f"{start} to {end} UTC, {span}"
+    return f"{start} to {end} UTC, {duration_text(last - first)}"
+
+
+def duration_text(seconds):
+    """``"22.3 minutes"``, ``"6.04 hours"``, ``"12.5 days"`` or ``"5.31 years"``."""
+    from astroviper.distributed_applications.reports.figure_style import number_text
+
+    unit, length = next(
+        (unit, length)
+        for unit, length, fewest in _DURATIONS
+        if seconds >= fewest * length
+    )
+    return f"{number_text(seconds / length, 3)} {unit}"
 
 
 def _spectral_windows_text(run_input):
@@ -561,7 +581,7 @@ def _frequency_range_text(frequency):
     return f"{len(frequency)} channels from {first:.6g} to {last:.6g} GHz"
 
 
-def _direction_text(images, places):
+def direction_text(images, places):
     """The directions of places ``(l, m)`` in words, ``""`` where the image has none."""
     from astropy.coordinates import SkyCoord
 
@@ -602,7 +622,7 @@ def values_text(labels, values, unit="Jy/beam", digits=3):
     return f"{', '.join(texts)} {name}"
 
 
-def _statistic(statistics, image, name, channel):
+def statistic_of(statistics, image, name, channel):
     """A statistic of an image for each Stokes plane of a channel, NaN if the run did not
     record it."""
     found = (statistics or {}).get(image)
@@ -625,13 +645,16 @@ def result_rows(images, channel, statistics, given_beam=False):
     given_beam : bool, optional
         Whether the caller of the run gave the restoring beam.
     """
+    from astroviper.distributed_applications.imaging.reports_generation.mosaic_report import (
+        area_rows,
+    )
     from astroviper.distributed_applications.reports.figure_style import (
         beam_text,
         power_text,
     )
 
     def of(image, name):
-        return _statistic(statistics, image, name, channel)
+        return statistic_of(statistics, image, name, channel)
 
     rows = []
     if images.n_channels > 1:
@@ -653,6 +676,7 @@ def result_rows(images, channel, statistics, given_beam=False):
         if values is not None:
             values = np.abs(values)
             rows.append((quantity, values_text(images.stokes, values)))
+    rows += area_rows(images, channel)
     peak = of(images.restored.lower(), "peak")
     if peak is not None:
         text = f"{'' if images.corrected else 'not '}corrected for the primary beam"
@@ -728,7 +752,7 @@ def add_images(document, images, channel, sources, extremes=None):
     if images.restored not in images.images:
         missing.insert(0, "a restored image (that needs restore=True)")
     if missing:
-        document.note(f"The run did not keep {_and_text(missing)}.")
+        document.note(f"The run did not keep {and_text(missing)}.")
     channels = [channel]
     if images.n_channels <= MAX_CHANNELS_WITH_IMAGES:
         channels = list(range(images.n_channels))
@@ -760,9 +784,26 @@ def add_images(document, images, channel, sources, extremes=None):
             channel,
             *extremes,
         )
-    guarded(
-        document, "The figure of the primary beam", _add_primary_beam, images, channel
-    )
+    if images.phase_centers is not None:
+        from astroviper.distributed_applications.imaging.reports_generation.mosaic_report import (
+            add_phase_centers,
+        )
+
+        guarded(
+            document,
+            "The section on the phase centres",
+            add_phase_centers,
+            images,
+            channel,
+        )
+    else:
+        guarded(
+            document,
+            "The figure of the primary beam",
+            _add_primary_beam,
+            images,
+            channel,
+        )
     guarded(
         document, "The section on the sources", _add_sources, images, channel, sources
     )
@@ -809,7 +850,7 @@ def _add_images_of_channel(document, images, channel, with_sky):
             )
     planes_of = {name: images.planes(name, channel) for name in names}
     beam = _beam_or_none(images, channel)
-    subtitle = _subtitle(images, sentence(images.channel_text(channel)))
+    subtitle = subtitle_of(images, sentence(images.channel_text(channel)))
     n_planes = len(images.stokes)
     title = sentence(_listed(names))
     if n_planes > 1:
@@ -844,7 +885,7 @@ def _add_extremes(document, images, channel, extremes, caption):
             images,
             channel,
             "The largest value over the channels",
-            _subtitle(
+            subtitle_of(
                 images,
                 "The value of each pixel that is farthest from 0 in "
                 f"{images.n_channels} channels, with its sign",
@@ -1009,7 +1050,7 @@ def _add_source_tables(document, images, channel, sources):
     label = images.stokes[first]
     places = pd.DataFrame(
         {
-            "right ascension, declination": _direction_text(
+            "right ascension, declination": direction_text(
                 images, np.stack([l, m], axis=1)
             ),
             f"east ({frame.unit})": [number_text(x * frame.factor, 4) for x in l],
@@ -1212,7 +1253,7 @@ def _add_cut_outs(document, images, channel, sources):
             plot_sources(
                 shown[start : start + SOURCES_PER_FIGURE],
                 "The brightest sources",
-                _subtitle(
+                subtitle_of(
                     images, f"{plane_name(label)}, {images.channel_text(channel)}"
                 ),
                 beam=_beam_or_none(images, channel),
@@ -1251,7 +1292,7 @@ def add_spectra_of_sources(document, images, sources):
             images.stokes,
             "Spectra of the brightest sources",
             *_IMAGES[sources.image][1:],
-            subtitle=_subtitle(images, "At the brightest pixel of each source"),
+            subtitle=subtitle_of(images, "At the brightest pixel of each source"),
         ),
         "spectra_of_the_sources",
     )
@@ -1299,7 +1340,7 @@ def add_residual_histograms(document, images, channel, statistics):
         if "PRIMARY_BEAM" in images.images:
             residual = residual.where(images.primary_beam(channel) > 0)
         residual = residual.values
-    calculated = _statistic(statistics, "sky_residual", "sensitivity", channel)
+    calculated = statistic_of(statistics, "sky_residual", "sensitivity", channel)
     noise = [images.noise_of_residual(channel, [label]) for label in images.stokes]
     document.figure(
         plot_residual_histograms(

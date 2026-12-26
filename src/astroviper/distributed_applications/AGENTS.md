@@ -76,6 +76,11 @@ There are two levels: the tasks of the graph, and the threads of one task.
   compared with the terms that the deconvolution fits, with the same weights and primary
   beams (`processing_functions/image_analysis/taylor_terms.py`). If you change the fit in
   the imager, change it there too.
+- A mosaic has sections of its own (`mosaic_report.py`): its phase centres with the
+  epochs and the integrations, and the noise at each place. `RunReport` finds the phase
+  centres in the image if the application records `return_dict["phase_centers"]`; the
+  text of the module tells its entries. Thus each application that images a mosaic has
+  these sections.
 - A run records what only its report needs (the weights and the noise of the channels,
   the samples beyond the uv grid) if it has `report`. Without `report` it keeps its
   results and its time. A report made later leaves out what was not recorded.

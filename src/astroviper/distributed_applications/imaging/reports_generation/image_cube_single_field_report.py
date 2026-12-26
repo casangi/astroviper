@@ -1,4 +1,4 @@
-"""Report of an :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.image_cube_single_field` run."""
+"""Report of the applications that make cubes, such as :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.image_cube_single_field`."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def image_cube_single_field_report(
     processing_function_threads,
     application_name="image_cube_single_field",
 ):
-    """Make the report of an ``image_cube_single_field`` or ``image_cube_mosaic`` run.
+    """Make the report of a run that made a cube, of one field or of a mosaic.
 
     The results come first. The sections are:
 
@@ -44,11 +44,15 @@ def image_cube_single_field_report(
     3. the images: restored image, residual and model of each Stokes plane, in each channel
        with data of a cube with at most 4 channels, else in the channel with the most flux
        with the value of each pixel that is farthest from 0 over the channels; the primary
-       beam; and the brightest sources with their places, brightness, polarization,
-       cut-outs and, for more than 3 channels, spectra;
-    4. their quality: the pixels of the residual against the noise, the point spread
-       function, the beams, the coverage of the uv plane, the samples beyond the uv grid,
-       which the gridders leave out, and the statistics of the images;
+       beam, that of a mosaic with its phase centres, epochs and integrations
+       (:func:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report.add_phase_centers`);
+       and the brightest sources with their places, brightness, polarization, cut-outs and,
+       for more than 3 channels, spectra;
+    4. their quality: the pixels of the residual against the noise, the noise at each place
+       of a mosaic
+       (:func:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report.add_noise_map`),
+       the point spread function, the beams, the coverage of the uv plane, the samples
+       beyond the uv grid, which the gridders leave out, and the statistics of the images;
     5. the convergence of the deconvolution: why each plane ended, its iterations, imaging
        cycles, mask and model, the first residual (the dirty image) against the last one,
        the clean mask and the components of Asp;
@@ -63,7 +67,7 @@ def image_cube_single_field_report(
     Parameters
     ----------
     return_dict : dict
-        The return dict of ``image_cube_single_field``.
+        The return dict of the application. That of a mosaic has ``"phase_centers"``.
     image_store : str
         The image store it wrote (a Zarr store, or the directory of FITS
         files of ``output_image_format="fits"``).
@@ -121,7 +125,7 @@ def image_cube_single_field_report(
         the threads of those FFTs. numpy.fft takes no count: under
         ``"numpy"`` they run one thread.
     application_name : str, optional
-        Name of the application that made the run, for the title. Default
+        The name of the application that made the run, for the title. Default
         ``"image_cube_single_field"``.
 
     Returns

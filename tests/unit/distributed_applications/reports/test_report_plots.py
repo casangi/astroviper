@@ -37,6 +37,8 @@ from astroviper.distributed_applications.reports.report_plots import (
     plot_known_sky_comparison,
     plot_known_sky_errors,
     plot_mask,
+    plot_noise_of_a_mosaic,
+    plot_phase_centers,
     plot_plane_deconvolution_summary,
     plot_point_spread_function,
     plot_residual_histograms,
@@ -319,6 +321,75 @@ def test_sky_images_with_everything(shape):
     ]
     middle = np.abs(np.array(lines.get_segments()).mean(axis=1)[:, 0])
     assert middle.max() < 0.5 * np.sqrt(np.log(0.112 / 0.02)) * abs(l[0] / ARCSEC) / 60
+
+
+@pytest.mark.parametrize("n_groups", [2, 7])
+def test_phase_centres_on_images(n_groups):
+    """Each group has a mark of its own while there are few, and the region shown is
+    larger than the image if phase centres are beside it."""
+    l, m = _axis(90, -ARCSEC), _axis(64, ARCSEC)
+    level = np.exp(-((l[:, None] / l[0]) ** 2) - (m / m[0]) ** 2)
+    places = ARCSEC * np.stack(
+        [np.linspace(-60, 40, 2 * n_groups), np.full(2 * n_groups, 9)]
+    )
+    groups = [
+        {"places": group, "name": f"group {i}"}
+        for i, group in enumerate(np.split(places.T, n_groups))
+    ]
+    panels = [
+        {"plane": level, "title": "Restored image"},
+        {"plane": level, "title": "Primary beam", "quantity": "Level", "unit": ""},
+    ]
+    figure = plot_phase_centers(
+        panels,
+        l,
+        m,
+        groups,
+        "Where the antennas looked",
+        "3 GHz",
+        beam=[4 * ARCSEC, 4 * ARCSEC, 0.0],
+        names=[(*place, str(i)) for i, place in enumerate(places.T)],
+    )
+    _check(figure, 4)
+    drawn = _panels(figure)
+    assert drawn["Restored image"].lines[:] == []
+    ax = drawn["Primary beam"]
+    marks = [line.get_marker() for line in ax.lines]
+    texts = figure_texts(figure)
+    if n_groups == 2:
+        assert marks == ["o", "s"] and texts[3:] == ["group 0", "group 1"]
+    else:
+        assert marks == ["o"] and texts[3:] == ["14 phase centres"]
+    np.testing.assert_allclose(
+        np.concatenate([line.get_xydata() for line in ax.lines]), places.T / ARCSEC
+    )
+    east, west = ax.get_xlim()
+    assert east == pytest.approx(45.0, abs=1.0) and west < -60.0  # east is on the left
+    assert "Grey: outside of the image." in texts[2]
+
+
+@pytest.mark.parametrize("largest, scale", [(1.1, "linear"), (10.0, "log")])
+def test_noise_of_a_mosaic(largest, scale):
+    l, m = _axis(90, -60 * ARCSEC), _axis(64, 60 * ARCSEC)
+    noise = 1e-5 * np.linspace(1.0, largest, 90)[:, None] * np.ones(64)
+    curve = 1e-5 * np.linspace(1.0, largest, 50), np.linspace(0.0, 1.6, 50)
+    level = 1e-5 * 0.5 * (1.0 + largest)
+    figure = plot_noise_of_a_mosaic(
+        {"plane": noise, "title": "Noise", "contours": [(noise, (level,), "--")]},
+        l,
+        m,
+        curve,
+        [(level, "--")],
+        "The noise of the mosaic",
+        area_unit="square degrees",
+    )
+    _check(figure, 3)
+    ax = _panels(figure)["Area with at most this noise"]
+    assert ax.get_xscale() == scale
+    assert ax.get_xlabel() == "Noise (\N{MICRO SIGN}Jy per beam)"
+    assert ax.get_ylabel() == "Area (square degrees)"
+    np.testing.assert_allclose(ax.lines[0].get_xdata(), curve[0] * 1e6)
+    np.testing.assert_allclose(ax.lines[1].get_xdata(), level * 1e6)
 
 
 def test_rows_of_images():

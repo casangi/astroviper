@@ -61,6 +61,7 @@ from astroviper.distributed_applications.reports.figure_style import (
     power_text,
     reduce_plane,
     round_numbers,
+    show_region,
     size_in_box,
     sky_frame,
     stokes_style,
@@ -85,6 +86,8 @@ __all__ = [
     "plot_known_sky_comparison",
     "plot_known_sky_errors",
     "plot_mask",
+    "plot_noise_of_a_mosaic",
+    "plot_phase_centers",
     "plot_plane_deconvolution_summary",
     "plot_point_spread_function",
     "plot_residual_histograms",
@@ -132,6 +135,11 @@ _SINGLE_POINTS = 0.02
 _LEVEL = {"color": INK, "linestyle": (0, (4, 2)), "linewidth": 1.0}
 # Points without a line.
 _POINTS = {"linestyle": "none", "marker": ".", "markersize": 2.0}
+# The marks of groups of places over an image. Their size in points is a part of the
+# distance to the next place, between two limits, and from the last size on a reader can
+# see their shape.
+_GROUP_MARKERS = ("o", "s", "^", "D", "v", "P")
+_MARK_PART, _MARK_SIZES, _LEAST_SIZE_OF_SHAPES = 0.6, (1.5, 6.0), 3.5
 # The samples of the uv plane that are drawn as points; more are counted in cells.
 _MOST_UV_POINTS = 5000
 
@@ -459,10 +467,13 @@ def _block_notes(drawn):
     ]
 
 
-def _draw_panel(figure, ax, panel, frame, size, beam=None, color_bar=True):
+def _draw_panel(
+    figure, ax, panel, frame, size, beam=None, color_bar=True, bar_height=None
+):
     """Draw an image of :func:`plot_sky_images` with the size ``(width, height, aspect)``
     of :func:`~astroviper.distributed_applications.reports.figure_style.image_layout`, and
-    its beam. Returns a :class:`_Drawn`."""
+    its beam. ``bar_height`` is the height of the color bar in inches, for axes that are
+    higher than the image. Returns a :class:`_Drawn`."""
     width, height, aspect = size
     plane = np.asarray(panel["plane"])
     finite = np.isfinite(plane)
@@ -497,7 +508,7 @@ def _draw_panel(figure, ax, panel, frame, size, beam=None, color_bar=True):
     has_beam = beam is not None and draw_beam(ax, beam, frame, width)
     if color_bar:
         label = panel.get("quantity", "Brightness") + label
-        add_color_bar(figure, image, ax, label, height)
+        add_color_bar(figure, image, ax, label, bar_height or height)
     for values, levels, dash in panel.get("contours", ()):
         _draw_contour(ax, reduce_plane(values, width, height)[0], levels, dash, signed)
     n_lines = 0
@@ -745,6 +756,234 @@ def plot_sources(sources, title, subtitle=None, explanation=None, beam=None):
     notes += _notes_on_images(drawn, frame, inches, panels, beam)
     finish_figure(figure, title, subtitle, " ".join(notes))
     keep_on_page(figure, headings)
+    return figure
+
+
+def plot_phase_centers(
+    panels,
+    l,  # noqa: E741
+    m,
+    groups,
+    title,
+    subtitle=None,
+    explanation=None,
+    beam=None,
+    names=(),
+):
+    """The images of a mosaic, the last one with its phase centres.
+
+    The images are drawn in a region that holds all phase centres, also those beside the
+    image.
+
+    Parameters
+    ----------
+    panels : list of dict
+        As for :func:`plot_sky_images`, at most two.
+    l, m : array_like
+        Coordinates of the pixels in radians.
+    groups : list of dict
+        Phase centres that have a mark of their own (at most six groups, if the marks are
+        not too small): ``"places"``, ``[n, 2]`` (l and m in radians), and ``"name"``, the
+        text of the legend.
+    title, subtitle, explanation, beam
+        As for :func:`plot_sky_images`.
+    names : list of tuple, optional
+        ``(l, m, name)``: short names beside the phase centres.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    from matplotlib.patches import Rectangle
+
+    frame = sky_frame(l, m)
+    places = [
+        (np.reshape(group["places"], (-1, 2)) - frame.origin) * frame.factor
+        for group in groups
+    ]
+    region = _region_with(frame, np.concatenate(places))
+    n_rows, n_columns, width, height, aspect = image_layout(len(panels), region, 2)
+    figure, axes = page_figure(
+        n_rows * (height + 0.2) + 0.35, n_rows, n_columns, compress=True
+    )
+    # The size of the image inside of the region.
+    parts = [
+        abs(frame.extent[i + 1] - frame.extent[i])
+        / abs(region.extent[i + 1] - region.extent[i])
+        for i in (0, 2)
+    ]
+    size = (width * parts[0], height * parts[1], aspect)
+    drawn = []
+    for ax, panel in zip(axes.flat, panels, strict=True):
+        drawn.append(
+            _draw_panel(figure, ax, panel, frame, size, beam, bar_height=height)
+        )
+        panel_title(ax, panel["title"], width + 0.6)
+        show_region(ax, region, (width, height))
+    label_sky_axes(axes, region, (width, height))
+    if region != frame:
+        first_l, last_l, first_m, last_m = frame.extent
+        for ax in axes.flat:
+            ax.add_patch(
+                Rectangle(
+                    (first_l, first_m),
+                    last_l - first_l,
+                    last_m - first_m,
+                    facecolor="none",
+                    edgecolor=INK,
+                    linewidth=0.6,
+                )
+            )
+    notes = [explanation] if explanation else []
+    has_blank = any(panel.has_blank for panel in drawn)
+    blank = "Grey: pixels without a value."
+    if region != frame:
+        blank = "Grey: outside of the image."
+        if has_blank:
+            blank = "Grey: outside of the image, and pixels without a value."
+        notes.append(blank)
+    notes += [
+        note
+        for note in _notes_on_images(drawn, frame, size, panels, beam, blank=blank)
+        if note not in notes
+    ]
+    handles = _draw_phase_centers(
+        axes.flat[-1], places, [group["name"] for group in groups], (width, height)
+    )
+    if len(names):
+        points = (np.array([name[:2] for name in names]) - frame.origin) * frame.factor
+        _name_circles(
+            axes.flat[-1], points, [name[2] for name in names], [], (width, height)
+        )
+    finish_figure(figure, title, subtitle, " ".join(notes) or None, handles)
+    return figure
+
+
+def _region_with(frame, places):
+    """The region of an image, made larger so that it holds ``places``, ``[n, 2]`` in its
+    unit, with a margin."""
+    extent = []
+    for i, along in zip((0, 2), places.T, strict=True):
+        first, last = frame.extent[i], frame.extent[i + 1]
+        low, high = sorted((first, last))
+        if along.size:
+            both = min(low, along.min()), max(high, along.max())
+            margin = 0.04 * (both[1] - both[0])
+            low = min(low, along.min() - margin)
+            high = max(high, along.max() + margin)
+        extent += [low, high] if first < last else [high, low]
+    return frame._replace(extent=tuple(extent))
+
+
+def _draw_phase_centers(ax, groups, names, size):
+    """Draw a mark at each place of the ``groups``, in the unit of the axes of an image of
+    ``size`` inches. Returns the entries of the legend."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patheffects import Normal, Stroke
+    from scipy.spatial import cKDTree
+
+    left, right = ax.get_xlim()
+    bottom, top = ax.get_ylim()
+    points_of_unit = 72.0 * np.array(size) / (abs(right - left), abs(top - bottom))
+    places = np.concatenate(groups)
+    # Those that are apart on the paper.
+    apart = np.unique(np.round(places * points_of_unit), axis=0)
+    distance = np.inf
+    if len(apart) > 1:
+        distance = np.median(cKDTree(apart).query(apart, k=2)[0][:, 1])
+    mark_size = float(np.clip(_MARK_PART * distance, *_MARK_SIZES))
+    if len(groups) > 1 and (
+        len(groups) > len(_GROUP_MARKERS)
+        or mark_size < _LEAST_SIZE_OF_SHAPES
+        or len(apart) < 0.9 * len(places)
+    ):
+        # Marks that cannot be told apart are all the same.
+        groups, names = [places], [f"{len(places):,} phase centres"]
+    is_small = mark_size < 3.0
+    look = {
+        "linestyle": "none",
+        "markersize": mark_size,
+        "markerfacecolor": "black" if is_small else "white",
+        "markeredgecolor": "black",
+        "markeredgewidth": 0.0 if is_small else 0.8,
+    }
+    # The rim is seen where the image is dark.
+    rim = [Stroke(linewidth=1.0 if is_small else 1.8, foreground="white"), Normal()]
+    for group, marker in zip(groups, _GROUP_MARKERS, strict=False):
+        ax.plot(
+            group[:, 0],
+            group[:, 1],
+            marker=marker,
+            path_effects=rim,
+            zorder=4,
+            scalex=False,
+            scaley=False,
+            **look,
+        )
+    return [
+        Line2D([], [], label=name, marker=marker, **look)
+        for name, marker in zip(names, _GROUP_MARKERS, strict=False)
+    ]
+
+
+def plot_noise_of_a_mosaic(
+    panel,
+    l,  # noqa: E741
+    m,
+    area,
+    levels,
+    title,
+    subtitle=None,
+    explanation=None,
+    area_unit="square arcmin",
+):
+    """The noise at each place of a mosaic, and the area that has at most this noise.
+
+    Parameters
+    ----------
+    panel : dict
+        The image of the noise, as for :func:`plot_sky_images`.
+    l, m : array_like
+        Coordinates of the pixels in radians.
+    area : tuple of numpy.ndarray
+        The noise in the unit of the image, in ascending order, and the area with at most
+        this noise in ``area_unit``.
+    levels : list of (float, str)
+        The noise of each contour of the image and its dash: a line in the plot.
+    title, subtitle, explanation : str, optional
+        For :func:`~astroviper.distributed_applications.reports.figure_style.finish_figure`.
+    area_unit : str, optional
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    frame = sky_frame(l, m)
+    *size, aspect = _size_of_panel(frame, 2.6, 2.7)
+    noise, square = (np.asarray(values, dtype=np.float64) for values in area)
+    unit = panel.get("unit", "Jy/beam")
+    factor, name = brightness_unit(float(noise[-1]), unit)
+    figure, axes = page_figure(
+        size[1] + 0.55, 1, 2, compress=True, width_ratios=[size[0] + 0.7, 2.8]
+    )
+    ax_image, ax_area = axes[0]
+    drawn = _draw_panel(figure, ax_image, panel, frame, (*size, aspect))
+    panel_title(ax_image, panel["title"], size[0] + 0.6)
+    label_sky_axes(axes[:, :1], frame, size)
+    ax_area.plot(noise * factor, square, color=COLORS[0], linewidth=1.4)
+    for value, dash in levels:
+        ax_area.axvline(value * factor, **{**_LEVEL, "linestyle": dash})
+    if noise[-1] > 3.0 * noise[0]:
+        ax_area.set_xlim(0.94 * noise[0] * factor, 1.06 * noise[-1] * factor)
+        logarithmic_axis(ax_area, "x")
+    ax_area.set_ylim(0.0, 1.05 * square[-1])
+    ax_area.set_xlabel(f"{panel.get('quantity', 'Noise')} ({name})")
+    ax_area.set_ylabel(f"Area ({area_unit})")
+    panel_title(ax_area, "Area with at most this noise")
+    _style_plot(ax_area)
+    notes = _notes_on_images([drawn], frame, (*size, aspect), [panel])
+    explanation = " ".join([*([explanation] if explanation else []), *notes])
+    finish_figure(figure, title, subtitle, explanation or None)
     return figure
 
 

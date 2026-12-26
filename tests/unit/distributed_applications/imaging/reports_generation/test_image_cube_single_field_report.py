@@ -832,14 +832,27 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     )
     text = html.unescape(_text(result["report"]))
     assert "the aw_projection gridder which gives the data the mean round" in text
-    assert "the direct sum over the pixels of the sky model" in text
-    assert "What the imaging with the beam models assumed" in text
-    assert result["measurement_equation"]["primary_beam"] in text
     axes = (
         "Q and U of the record of the deconvolution refer to the axis m of the image, "
         "those of the images and of their statistics to north at each pixel."
     )
     assert text.count(axes) == 1
+    assert "direct sum over the pixels of the sky model, through the beam" in text
+    tables = html_tables(result["report"])
+    beams = next(table for table in tables if "known out to (arcmin)" in table)
+    # An Airy disk has no limit; its radii are those at the highest frequency.
+    assert beams["known out to (arcmin)"] == ["without a limit"]
+    ((model,),) = [result["measurement_equation"]["beam_models"]]
+    used = np.rad2deg(model["largest_used_rad_1GHz"]) * 60 / 3.4
+    assert float(beams["used out to (arcmin)"][0]) == pytest.approx(used, rel=0.005)
+    assumed = next(
+        t for t in tables if "Largest phase of the w term" in t[next(iter(t))]
+    )
+    assumed = dict(zip(*assumed.values(), strict=True))
+    assert not any("_" in name for name in assumed)
+    assert assumed["Primary beam"] == (
+        "the smallest noise of Stokes I divided by the noise at the pixel"
+    )
     (summary, *_) = html_tables(result["report"])
     summary = dict(zip(summary["quantity"], summary["value"], strict=True))
     assert summary["w term"].endswith("for each baseline and pixel in the prediction")
@@ -1013,10 +1026,14 @@ def test_centre_of_the_image_against_the_field(processing_set):
         (None, "(icrs)."),
     ):
         document = RecordedReport()
-        input_report.add_input(
-            document, run_input, types.SimpleNamespace(centre=centre)
-        )
+        images = types.SimpleNamespace(centre=centre, phase_centers=None)
+        input_report.add_input(document, run_input, images)
         assert document.arguments("text")[-1][0].endswith(ending)
+    # A mosaic has no field in the middle.
+    document = RecordedReport()
+    images.phase_centers = object()
+    input_report.add_input(document, run_input, images)
+    assert run_input.centre not in str(document.arguments("text"))
 
 
 def test_report_without_the_input(processing_set, tmp_path):

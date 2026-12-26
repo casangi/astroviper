@@ -75,6 +75,7 @@ __all__ = [
     "power_text",
     "reduce_plane",
     "round_numbers",
+    "show_region",
     "size_in_box",
     "sky_frame",
     "stokes_style",
@@ -1102,7 +1103,6 @@ def draw_image(ax, plane, frame, scale, size, aspect=1.0):
     -------
     matplotlib.image.AxesImage
     """
-    first_l, last_l, first_m, last_m = frame.extent
     image = ax.imshow(
         np.asarray(plane, dtype=np.float64).T,
         origin="lower",
@@ -1111,10 +1111,27 @@ def draw_image(ax, plane, frame, scale, size, aspect=1.0):
         aspect=aspect,
         **scale,
     )
+    ax.set_facecolor("#c9ced4")
+    show_region(ax, frame, size)
+    return image
+
+
+def show_region(ax, frame, size):
+    """Give the axes of an image the limits of a region of the sky, and round numbers.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Changed in place.
+    frame : SkyFrame
+        Of the region: the image, or a region around it in the same unit.
+    size : tuple of float
+        Width and height of the region in inches, for the number of the ticks.
+    """
+    first_l, last_l, first_m, last_m = frame.extent
     # East is on the left also if l grows with the index of the pixel.
     ax.set_xlim(max(first_l, last_l), min(first_l, last_l))
     ax.set_ylim(min(first_m, last_m), max(first_m, last_m))
-    ax.set_facecolor("#c9ced4")
     for name, first, last, length in (
         ("x", first_l, last_l, size[0]),
         ("y", first_m, last_m, size[1]),
@@ -1123,7 +1140,6 @@ def draw_image(ax, plane, frame, scale, size, aspect=1.0):
         getattr(ax, f"set_{name}ticks")(
             ticks, labels=[number_text(tick) for tick in ticks]
         )
-    return image
 
 
 def _offset_ticks(low, high, length, is_horizontal):

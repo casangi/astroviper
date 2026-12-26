@@ -1,12 +1,13 @@
 """How an imaging run was made, for its report: the grid, the w term and the limit of the
-primary beam that follow from its parameters, the effects that it corrects, and the
-samples beyond the uv grid."""
+primary beam that follow from its parameters, the effects that it corrects, its beam
+models, and the samples beyond the uv grid."""
 
 from __future__ import annotations
 
 import numpy as np
 
 _ARCSEC = 180.0 / np.pi * 3600.0
+_ARCMIN = 180.0 / np.pi * 60.0
 # At most so many beam models are named in the summary.
 _MAX_NAMES = 4
 # The elements of the 4x4 Mueller matrix that take each correlation to itself. The others
@@ -15,8 +16,9 @@ _WITHOUT_LEAKAGE = (0, 5, 10, 15)
 # Below a table with the rows of correction_rows.
 NOT_CORRECTED = (
     "No run corrects smearing in channel and time, the motion of the beams within an "
-    "integration, Faraday rotation in the ionosphere, errors of the beam models and of "
-    "the calibration, or sources that change."
+    "integration, the aberration factor that the uv coordinates of measured data miss, "
+    "Faraday rotation in the ionosphere, errors of the beam models and of the "
+    "calibration, or sources that change."
 )
 _DECONVOLVER_NAMES = {
     "hogbom": "Högbom CLEAN (hogbom)",
@@ -31,7 +33,39 @@ _CONTINUUM_MODES = {
 _GRIDDER_NAMES = {
     "anti_alias": "gridding with an anti-aliasing kernel",
     "w_projection": "w projection",
+    "a_projection": "A projection: gridding with the beams of the antennas",
+    "aw_projection": "AW projection: gridding with the beams of the antennas and the w "
+    "term",
     "direct_fourier_transform": "direct Fourier transform, without a grid",
+}
+# The record of a run with beam models (return_dict["measurement_equation"]) in words:
+# {entry: quantity}.
+_ASSUMPTIONS = {
+    "prediction": "Model visibilities",
+    "gridder": "Transform",
+    "beam_params": "Parameters of the beams",
+    "primary_beam": "Primary beam",
+    "primary_beam_limit": "Limit of the primary beam",
+    "polarization_frame": "Direction of Stokes Q and U",
+    "polarization_threshold_fraction": "Lowest stop level of a Stokes plane",
+    "pointing": "Directions of the antennas",
+    "pointing_offset": "Pointings of the antennas",
+    "parallactic_angle_correction": "Parallactic angle taken out of the data",
+    "parallactic_angle_site": "Place of the parallactic angle",
+    "largest_w_phase": "Largest phase of the w term",
+    "sky_components": "Known sources taken out of the data",
+    "tangent_point_ra_dec": "Tangent point of the image",
+    "n_phase_center": "Different phase centres in the data",
+    "n_time_outside_image": "Integrations whose beams do not reach the image",
+    "n_psf_region": "Point spread functions",
+}
+_POINTINGS = {
+    "pointing_table": "from the pointing table",
+    "phase_center": "all at the phase centre",
+}
+_PLACES_OF_THE_ANGLE = {
+    "antenna": "the one of each antenna",
+    "array": "the middle of the array, for all antennas",
 }
 
 
@@ -63,8 +97,10 @@ _DFT_STEP_LABELS = {
 def grid_of_run(parameters):
     """What the report needs of the run's imaging transform, from its
     parameters: ``{"gridder", "kernel", "dft": bool, "cell_size", "n_uv",
-    "support"}`` (the gridder's class; the last three for a gridded run with an
-    image grid), or None without them."""
+    "support", "is_of_psf"}`` (the gridder's class; the last ones for a gridded run with an
+    image grid), or None without them. ``"is_of_psf"`` tells that the uv grid is only that
+    of the point spread function: a gridder with the beams of the antennas has another one
+    for the images."""
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
@@ -92,12 +128,14 @@ def grid_of_run(parameters):
             )
         )
         grid["support"] = int(kernel["support"])
+        grid["is_of_psf"] = gridder.applies_beam
     return grid
 
 
-def derived_parameters(parameters, grid):
+def derived_parameters(parameters, grid, measurement_equation=None):
     """The image grid, the imaging transform, the w term, the uv grid and the model
-    visibilities of the run, worked out from its parameters."""
+    visibilities of the run, worked out from its parameters and from the record of a run
+    with beam models."""
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
         uv_grid_limit,
     )
@@ -121,8 +159,7 @@ def derived_parameters(parameters, grid):
         )
         derived["w term"] = "applied (the exact transform)"
     else:
-        has_beam = grid["gridder"].applies_beam
-        if has_beam:
+        if grid["gridder"].applies_beam:
             elements = grid["kernel"]["mueller_selection"]
             transform = "which gives the data " + (
                 "the mean round power beam of the antennas"
@@ -143,12 +180,14 @@ def derived_parameters(parameters, grid):
             u_limit, v_limit = uv_grid_limit(
                 grid["cell_size"], grid["n_uv"], grid["support"]
             )
-            derived["uv grid"] = (
+            name = "uv grid"
+            if grid["is_of_psf"]:
+                name = "uv grid of the point spread function"
+            derived[name] = (
                 f"{grid['n_uv'][0]} x {grid['n_uv'][1]} cells (fft_padding "
                 f"{image_params.get('fft_padding', 1.2)}); the samples within "
                 f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} kilo "
                 "wavelengths are gridded"
-                + (" for the point spread function" if has_beam else "")
             )
     if image_params.get("n_taylor_terms") is not None:
         reference = f"{float(image_params['reference_frequency']) / 1e9:.9g} GHz"
@@ -156,11 +195,10 @@ def derived_parameters(parameters, grid):
             f"{image_params['n_taylor_terms']}, the factors of the powers of x = "
             f"(frequency - {reference}) / {reference}"
         )
-    if parameters.get("beam_models") is not None:
+    if measurement_equation is not None:
         derived["model visibilities"] = (
-            "through the beam models of the antennas, with the w term: the direct sum over "
-            "the pixels of the sky model, or for its faint pixels the degridder "
-            "(visibility_prediction_params)"
+            f"{measurement_equation['prediction']}, through the beam models of the "
+            "antennas, with the w term"
         )
     return derived
 
@@ -245,7 +283,8 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
     :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
 
     The effects and their order are the same for all runs, so that the rows of two runs
-    can be compared. :data:`NOT_CORRECTED` names the effects that no run corrects.
+    can be compared; a mosaic has two more. :data:`NOT_CORRECTED` names the effects that no
+    run corrects.
 
     Parameters
     ----------
@@ -302,8 +341,14 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
             return f"not in the {name}"
 
         each = "for each antenna and integration"
+        w_term = "corrected, exactly for each baseline and pixel in the prediction"
+        if "degridder" in measurement_equation.get("prediction", ""):
+            w_term = (
+                "corrected in the prediction, exactly for the brightest pixels of the "
+                "sky model and by the degridder for the others"
+            )
         texts = {
-            "w term": "corrected, exactly for each baseline and pixel in the prediction"
+            "w term": w_term
             + ("" if gridder_has_w_term else "; the gridder leaves it out"),
             "Primary beam": f"corrected at each frequency, with {_models_text(models)}; "
             + (
@@ -327,7 +372,26 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
         }
     if not has_polarization:
         texts["Direction of Q and U"] = "no Q and U in the image"
+    if images.phase_centers is not None:
+        texts["Tangent planes of the pointings"] = (
+            "corrected: u, v, w turned and the phases moved to the plane of the image"
+        )
+        texts["Point spread function of each place"] = _regions_text(
+            measurement_equation or {}
+        )
     return list(texts.items())
+
+
+def _regions_text(measurement_equation):
+    """The point spread functions of the model updates of a mosaic, in words."""
+    n_regions = measurement_equation.get("n_psf_region", 1)
+    if n_regions == 1:
+        return "not corrected in the model updates: one for the whole image"
+    size = _square_text(measurement_equation["psf_region_size"])
+    return (
+        f"corrected in the model updates, with one for each of {n_regions} regions of "
+        f"{size}"
+    )
 
 
 def _beam_of_taylor_terms_text(images, parameters, beam):
@@ -387,6 +451,138 @@ def _leakage_text(beam_params, stokes):
     if len(terms) < 16:
         return f"corrected in part, with {len(terms)} of the 16 Mueller terms"
     return "corrected, with all 16 Mueller terms"
+
+
+def add_measurement_equation(document, images, measurement_equation):
+    """The beam models of the antennas and what the imaging with them assumed, in words.
+
+    Parameters
+    ----------
+    document : astroviper.distributed_applications.reports.report.Report
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    measurement_equation : dict
+        ``return_dict["measurement_equation"]``
+        (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
+        An entry that this function does not know is written with its name.
+    """
+    import pandas as pd
+
+    document.subsection("Beam models of the antennas")
+    frequency = images.frequency
+    if images.data_frequency is not None:
+        frequency = images.data_frequency
+    highest = float(np.max(frequency)) / 1e9
+    rows = [
+        _row_of_beam_model(model, highest)
+        for model in measurement_equation["beam_models"]
+    ]
+    document.table(
+        pd.DataFrame(rows).set_index("beam model"),
+        caption=f"The radii are those at {highest:.6g} GHz, the highest frequency of the "
+        "image, from the direction in which an antenna points.",
+    )
+    document.table(
+        pd.DataFrame(
+            _assumption_rows(images, measurement_equation), columns=["", "value"]
+        ).set_index(""),
+        caption="What the imaging with the beam models assumed "
+        "(return_dict['measurement_equation']).",
+    )
+
+
+def _row_of_beam_model(model, frequency):
+    """What the record tells of a beam model, the radii at ``frequency`` (GHz)."""
+    from astroviper.distributed_applications.reports.figure_style import number_text
+
+    def radius(name):
+        if model[name] is None:
+            return "without a limit"
+        return number_text(model[name] / frequency * _ARCMIN, 3)
+
+    row = {"beam model": model["number"], "name": model["name"]}
+    if "n_antenna" in model:
+        row["antennas"] = model["n_antenna"]
+    if "effects" in model:
+        row["effects"] = ", ".join(model["effects"]) or "none"
+    row["known out to (arcmin)"] = radius("max_rad_1GHz")
+    row["used out to (arcmin)"] = radius("largest_used_rad_1GHz")
+    row["beyond its data"] = "extrapolated" if model["extrapolated"] else "not used"
+    return row
+
+
+def _assumption_rows(images, measurement_equation):
+    """The entries of the record but for the beam models: ``[(quantity, value)]``."""
+    from astropy.coordinates import SkyCoord
+
+    from astroviper.distributed_applications.reports.figure_style import number_text
+    from astroviper.distributed_applications.reports.report import parameter_text
+
+    record = dict(measurement_equation)
+    del record["beam_models"]
+    # Parts of the rows of other entries.
+    region_size = record.pop("psf_region_size", None)
+    frame = record.pop("tangent_point_frame", None)
+    if frame is None:
+        frame = "icrs" if images.centre is None else images.centre[1]
+
+    def direction(ra_dec):
+        """In the frame of the image."""
+        ra_dec = SkyCoord(*ra_dec, unit="rad", frame=frame)
+        return f"{ra_dec.to_string('hmsdms', precision=2)} ({frame})"
+
+    in_words = {
+        "primary_beam": lambda _: (
+            "the smallest noise of Stokes I divided by the noise at the pixel"
+        ),
+        "gridder": lambda name: _GRIDDER_NAMES.get(name, name),
+        "pointing": lambda name: _POINTINGS.get(name, name),
+        "parallactic_angle_site": lambda name: _PLACES_OF_THE_ANGLE.get(name, name),
+        "pointing_offset": lambda angle: (
+            "90 % of them are at most "
+            f"{number_text(angle * _ARCSEC, 3)} arcsec from the phase centre"
+        ),
+        "polarization_threshold_fraction": lambda part: (
+            f"{part:g} of the highest one of the planes of a channel"
+        ),
+        "largest_w_phase": lambda turns: (
+            f"{number_text(turns, 3)} turns, at the "
+            "farthest pixel that the sky model can use"
+        ),
+        "sky_components": lambda sources: (
+            "; ".join(
+                f"{source['name'] or source['kind']} at {direction(source['ra_dec'])}, "
+                f"{number_text(source['largest_flux'], 3)} Jy"
+                for source in sources
+            )
+            or "none"
+        ),
+        "tangent_point_ra_dec": direction,
+        "n_psf_region": lambda n_regions: (
+            f"{n_regions} for the model updates, each for "
+            f"a region of {_square_text(region_size)}"
+        ),
+    }
+    return [
+        (
+            _ASSUMPTIONS.get(name, name.replace("_", " ").capitalize()),
+            in_words[name](value)
+            if name in in_words
+            else (value if isinstance(value, str) else parameter_text(value)),
+        )
+        for name, value in record.items()
+    ]
+
+
+def _square_text(side):
+    """``"2 x 2 arcmin"`` for the side of a square in radians."""
+    from astroviper.distributed_applications.reports.figure_style import (
+        angle_unit,
+        number_text,
+    )
+
+    unit, factor = angle_unit(side)
+    size = number_text(side * factor, 3)
+    return f"{size} \N{MULTIPLICATION SIGN} {size} {unit}"
 
 
 def primary_beam_limit(parameters):
@@ -449,11 +645,14 @@ def add_uv_grid_coverage(document, return_dict, grid):
             f"Every one of the {int(samples):,} samples lies on the uv grid{limit}."
         )
         return
+    left_out = "the image and the point spread function"
+    if grid is not None and grid.get("is_of_psf"):
+        left_out = "the point spread function"
     text = (
         f"{int(outside):,} of {int(samples):,} samples ({outside / samples:.3%}), "
         f"{weight_outside / weight:.3%} of the imaging weight, lie beyond the uv "
-        f"grid{limit} and were left out of the image and the point spread "
-        "function: the beam is broader than the data's."
+        f"grid{limit} and were left out of {left_out}: the beam is broader than the "
+        "data's."
     )
     uv_max = (
         frame["uv_grid_uv_max"].max() if "uv_grid_uv_max" in frame.columns else None

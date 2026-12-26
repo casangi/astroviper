@@ -188,7 +188,7 @@ def _baselines(sets, group):
 
 def add_input(document, run_input, images):
     """The input of the run: what its Measurement Sets have in common and a table of what
-    differs, their data groups, and the field in the middle against the image.
+    differs, their data groups, and for an image of one field this field against the image.
 
     Parameters
     ----------
@@ -246,7 +246,8 @@ def add_input(document, run_input, images):
         groups,
         caption=f"The data groups (the run imaged {run_input.data_group!r}).",
     )
-    document.text(f"{run_input.centre}{_distance_text(run_input, images)}.")
+    if images.phase_centers is None:
+        document.text(f"{run_input.centre}{_distance_text(run_input, images)}.")
 
 
 def _cell_text(value):

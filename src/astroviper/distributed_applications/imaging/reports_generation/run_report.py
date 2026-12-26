@@ -12,6 +12,7 @@ from astroviper.distributed_applications.imaging.reports_generation import (
     imaging_report,
     known_sky_report,
     method_report,
+    mosaic_report,
     taylor_images,
     taylor_term_report,
 )
@@ -39,6 +40,8 @@ class RunReport:
     parameters : dict or None
         The arguments of the run.
     images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+        Those of a mosaic get their phase centres from ``return_dict["phase_centers"]``
+        (:mod:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report`).
     given_beam : array_like, [3], optional
         The restoring beam that the caller of the run gave, in radians.
     statistics : dict, optional
@@ -69,6 +72,21 @@ class RunReport:
         self.sources = self.comparison = self.run_input = None
         # What went wrong before the report was open: {section: note}.
         self._problems = {}
+        self._find_phase_centers()
+
+    def _find_phase_centers(self):
+        """Find the phase centres of a mosaic in its image."""
+        phase_centers = self.return_dict.get("phase_centers")
+        if phase_centers is None:
+            return
+        try:
+            self.images.phase_centers = mosaic_report.PhaseCenters(
+                phase_centers, self.images
+            )
+        except Exception as error:
+            self._problems["phase centres"] = (
+                f"The phase centres could not be found in the image: {error!r}"
+            )
 
     def _channel_with_the_most_flux(self):
         """The channel with the most flux in the model, or else with the brightest pixel;
@@ -213,6 +231,8 @@ class RunReport:
                 document, "The largest values over the channels", lambda _: extremes()
             )
         imaging_report.add_images(document, images, self.channel, self.sources, found)
+        if "phase centres" in self._problems:
+            document.note(self._problems["phase centres"])
         if (
             self.sources is not None
             and len(self.sources.places)
@@ -234,6 +254,17 @@ class RunReport:
 
         document.section("Quality of the images")
         images, channel = self.images, self.channel
+        of_mosaic = []
+        if images.phase_centers is not None:
+            of_mosaic = [
+                (
+                    "The map of the noise",
+                    mosaic_report.add_noise_map,
+                    images,
+                    channel,
+                    self.statistics,
+                )
+            ]
         for title, function, *arguments in (
             (
                 "The figure of the residual",
@@ -242,6 +273,7 @@ class RunReport:
                 channel,
                 self.statistics,
             ),
+            *of_mosaic,
             (
                 "The figure of the point spread function",
                 imaging_report.add_point_spread_function,
@@ -300,24 +332,26 @@ class RunReport:
         from astroviper.distributed_applications.reports.report import (
             add_kernels_section,
             add_parameters_section,
-            add_tree,
             guarded,
         )
 
         document.section("How it was run")
+        measurement_equation = self.return_dict.get("measurement_equation")
         add_parameters_section(
             document,
             self.parameters,
             defaults=parameter_defaults,
-            derived=method_report.derived_parameters(self.parameters, self.grid),
+            derived=method_report.derived_parameters(
+                self.parameters, self.grid, measurement_equation
+            ),
         )
-        if self.return_dict.get("measurement_equation") is not None:
-            document.subsection("Beam models of the antennas")
-            add_tree(
+        if measurement_equation is not None:
+            guarded(
                 document,
-                self.return_dict["measurement_equation"],
-                caption="What the imaging with the beam models assumed, and how far "
-                "it used them (return_dict['measurement_equation']).",
+                "The section on the beam models",
+                method_report.add_measurement_equation,
+                self.images,
+                measurement_equation,
             )
         if kernels is None and self.parameters is not None:
             kernels = self.parameters.get("kernels")

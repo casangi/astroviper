@@ -60,6 +60,12 @@ def channel_text(channel, frequency):
     return f"channel {channel} (of 0 to {len(frequency) - 1}), {place}"
 
 
+def and_text(words):
+    """``"a, b and c"`` for a list of texts."""
+    *first, last = words
+    return f"{', '.join(first)} and {last}" if first else last
+
+
 def _runs(numbers):
     """The runs of neighbours among sorted whole numbers."""
     numbers = np.asarray(numbers)
@@ -191,6 +197,10 @@ class RunImages:
     data_frequency : numpy.ndarray, [n_channels_of_the_data], or None
         Hz; the channels that the Taylor terms of a continuum image come from, which its
         report sets.
+    phase_centers : PhaseCenters or None
+        Those of a mosaic
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report.PhaseCenters`),
+        which its report sets.
     primary_beam_text : str
         What the primary beam of a continuum image is, which its report sets.
     no_residual_text : str
@@ -221,6 +231,7 @@ class RunImages:
         self.regions = {}
         self.spectral_index = None
         self.data_frequency = None
+        self.phase_centers = None
         self.primary_beam_text = ""
         self.no_residual_text = ""
         # {(name, channel): planes}, those that were asked for last at the end.

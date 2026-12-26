@@ -697,7 +697,10 @@ def _corrections(parameters, models=None, stokes="IQUV", corrected=True):
         record = {"beam_models": [dict(zip(names, m, strict=False)) for m in models]}
     rows = method_report.correction_rows(
         types.SimpleNamespace(
-            corrected=corrected, stokes=list(stokes), axis="frequency"
+            corrected=corrected,
+            stokes=list(stokes),
+            axis="frequency",
+            phase_centers=None,
         ),
         parameters,
         method_report.grid_of_run(parameters),
