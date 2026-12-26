@@ -1928,7 +1928,7 @@ def image_cube_single_field(
           frequencies and one variable per statistic (``mean``, ``median``,
           ``max``, ``min``, ``peak``, ``sum``, ``rms``, ``std``, ``mad_sigma``,
           ``n_pixels`` and their ``_masked`` twins restricted to the clean
-          mask, or to ``PRIMARY_BEAM > primary_beam_limit`` when no mask
+          mask, or to ``PRIMARY_BEAM >= primary_beam_limit`` when no mask
           exists, e.g. ``max_iter=0``); see
           :func:`~astroviper.processing_functions.image_analysis.plane_statistics.calculate_plane_statistics`.
           The reduce concatenates the chunks along ``frequency``.
@@ -2270,7 +2270,7 @@ def run_cube_imaging_task(
         img_xds.polarization.values,
     )
     # Masked statistics use the clean MASK when present; a max_iter=0 run has
-    # none, so the fallback mask PRIMARY_BEAM > primary_beam_limit (the same
+    # none, so the fallback mask PRIMARY_BEAM >= primary_beam_limit (the same
     # valid-sky cutoff the deconvolver would use) applies.
     primary_beam_limit = cycle_control_params.get("primary_beam_limit", 0.2)
     # With max_iter=0 or max_cycles=0 no model update runs: SKY_MODEL is zero.

@@ -285,8 +285,8 @@ def _assert_restored_without_model_update(img, chan):
 @pytest.mark.parametrize(
     "cycle_control_params, mask_source",
     [
-        ({"max_iter": 0}, "PRIMARY_BEAM > 0.2"),
-        ({"max_cycles": 0}, "PRIMARY_BEAM > 0.2"),
+        ({"max_iter": 0}, "PRIMARY_BEAM >= 0.2"),
+        ({"max_cycles": 0}, "PRIMARY_BEAM >= 0.2"),
         ({"threshold": NO_UPDATE_THRESHOLD}, "MASK"),
     ],
     ids=["max_iter_0", "max_cycles_0", "threshold_above_the_peak"],

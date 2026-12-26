@@ -113,7 +113,7 @@ def calculate_plane_statistics(
         computed over the valid, not-masked-out area). ``None`` (default)
         resolves the ``"mask"`` role of the ``"residual"`` data group if
         registered; when that is absent (e.g. a ``max_iter=0`` run, which never
-        makes a clean mask) the fallback mask ``PRIMARY_BEAM >
+        makes a clean mask) the fallback mask ``PRIMARY_BEAM >=
         primary_beam_limit`` is used (via the ``"primary_beam"`` role, plain
         ``PRIMARY_BEAM`` otherwise). Only when neither a mask variable nor a
         primary beam is available is every ``*_masked`` statistic NaN (and
@@ -133,7 +133,7 @@ def calculate_plane_statistics(
         :data:`PLANE_STATISTIC_NAMES` plus its ``_masked`` twin, and the attrs
         ``data_variable`` (the source name, e.g. ``"SKY_RESIDUAL"``),
         ``mask_present`` and ``mask_source`` (the mask variable name, a
-        ``"PRIMARY_BEAM > 0.2"``-style description of the fallback, or
+        ``"PRIMARY_BEAM >= 0.2"``-style description of the fallback, or
         ``None``).
 
     Examples
@@ -146,6 +146,9 @@ def calculate_plane_statistics(
 
     from astroviper.processing_functions.image_analysis.image_statistics import (
         MAD_SAMPLES,
+    )
+    from astroviper.processing_functions.image_analysis.make_mask import (
+        primary_beam_support,
     )
     from astroviper.utils.io.image_store import (
         imaging_data_variables_and_dims_double_precision,
@@ -162,10 +165,9 @@ def calculate_plane_statistics(
         mask_values = img_xds[mask_name].values
         mask_source = mask_name
     else:
-        # Fallback (e.g. a max_iter=0 run, where no MASK is ever made): mask =
-        # primary beam above ``primary_beam_limit`` -- the same valid-sky
-        # cutoff the deconvolver's make_mask would use. Evaluated per plane
-        # in the loop below, so no full boolean cube is allocated.
+        # Fallback (e.g. a max_iter=0 run, where no MASK is ever made): the
+        # pixels that the deconvolver's make_mask would take. Evaluated per
+        # plane in the loop below, so no full boolean cube is allocated.
         primary_beam_name = (
             img_xds.attrs.get("data_groups", {})
             .get("residual", {})
@@ -176,7 +178,7 @@ def calculate_plane_statistics(
                 img_xds[primary_beam_name].transpose(*plane_dims_order, "l", "m").values
             )
             mask_present = True
-            mask_source = f"{primary_beam_name} > {primary_beam_limit}"
+            mask_source = f"{primary_beam_name} >= {primary_beam_limit}"
 
     plane_dims = plane_dims_order
     coords = {dim: img_xds.coords[dim] for dim in plane_dims}
@@ -215,7 +217,9 @@ def calculate_plane_statistics(
                         mask_plane = (
                             mask_values[t, f, p]
                             if mask_values is not None
-                            else primary_beam[t, f, p] > primary_beam_limit
+                            else primary_beam_support(
+                                primary_beam[t, f, p], primary_beam_limit
+                            )
                         )
                         masked_values = plane[valid & mask_plane].astype(
                             np.float64, copy=False

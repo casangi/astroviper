@@ -614,12 +614,12 @@ def _check_image_statistics(imaging_dict, img_av_xds, expect_mask):
         residual_stats["peak"].values, expected_peak, rtol=1e-6, atol=1e-12
     )
     # Masked statistics are always available: the clean MASK when the run
-    # deconvolved, else the PRIMARY_BEAM > primary_beam_limit fallback.
+    # deconvolved, else the PRIMARY_BEAM >= primary_beam_limit fallback.
     assert bool(residual_stats.attrs["mask_present"]) is True
     if expect_mask:
         assert residual_stats.attrs["mask_source"] == "MASK"
     else:
-        assert residual_stats.attrs["mask_source"] == "PRIMARY_BEAM > 0.2"
+        assert residual_stats.attrs["mask_source"] == "PRIMARY_BEAM >= 0.2"
     assert np.isfinite(residual_stats["peak_masked"].values).all()
     assert (
         residual_stats["n_pixels_masked"].values < residual_stats["n_pixels"].values

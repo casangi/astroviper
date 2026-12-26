@@ -1596,7 +1596,7 @@ def _add_mask(
     if mask is None:
         document.note(
             "No clean mask: the deconvolver searched, and the statistics' masked "
-            "values are taken, inside the primary beam above primary_beam_limit."
+            "values are taken, where the primary beam is at or above primary_beam_limit."
         )
         return
     l_axis = np.asarray(plane["l"].values, dtype=np.float64) * _ARCSEC

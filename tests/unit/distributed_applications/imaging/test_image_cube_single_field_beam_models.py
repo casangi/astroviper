@@ -392,7 +392,7 @@ def test_a_node_task_alone(run, stored_small_field, tmp_path):
     """It writes its whole image, completes the settings as the application does, and does
     not change data that it is given. Its second image channel has no data of its own and
     is made from all data of the task, here those of the first. The statistics of a dirty
-    image, which has no mask, are those above ``primary_beam_limit``."""
+    image, which has no mask, are those at or above ``primary_beam_limit``."""
     img_xds, result, (_, arguments) = run
     limit = arguments["cycle_control_params"]["primary_beam_limit"]
     assert limit == result["find_continuum_first_round"]["primary_beam_limit"] == 0.05
@@ -421,7 +421,7 @@ def test_a_node_task_alone(run, stored_small_field, tmp_path):
     task["image_store"] = str(tmp_path / "dirty.img.zarr")
     dirty = node_tasks.image_cube_single_field(**{**arguments, **task})
     statistics = dirty["image_statistics"]["sky_residual"]
-    assert statistics.attrs["mask_source"] == "PRIMARY_BEAM > 0.05"
+    assert statistics.attrs["mask_source"] == "PRIMARY_BEAM >= 0.05"
 
 
 @pytest.fixture

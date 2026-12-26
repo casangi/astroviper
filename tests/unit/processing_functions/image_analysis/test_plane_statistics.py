@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.make_mask import make_mask
 from astroviper.processing_functions.image_analysis.plane_statistics import (
     DEFAULT_STATISTICS_VARIABLES,
     PLANE_STATISTIC_NAMES,
@@ -171,11 +172,11 @@ def test_no_mask_and_no_primary_beam_gives_nan_masked_statistics():
 
 def test_primary_beam_fallback_mask_when_no_clean_mask():
     """No MASK (a max_iter=0 run): masked stats fall back to the valid-sky area
-    PRIMARY_BEAM > primary_beam_limit."""
+    PRIMARY_BEAM >= primary_beam_limit."""
     img_xds = _make_image(with_mask=False, with_primary_beam=True)
     ds = calculate_plane_statistics(img_xds)["sky_residual"]
     assert ds.attrs["mask_present"] is True
-    assert ds.attrs["mask_source"] == "PRIMARY_BEAM > 0.2"
+    assert ds.attrs["mask_source"] == "PRIMARY_BEAM >= 0.2"
     sky = img_xds["SKY_RESIDUAL"].values.astype(np.float64)
     inside = sky[0, 1, 0, 2:14, 2:14]
     sel = ds.isel(time=0, frequency=1, polarization=0)
@@ -188,6 +189,22 @@ def test_primary_beam_fallback_mask_when_no_clean_mask():
     off = calculate_plane_statistics(img_xds, primary_beam_limit=None)["sky_residual"]
     assert off.attrs["mask_present"] is False
     assert np.isnan(off["mean_masked"].values).all()
+
+
+@pytest.mark.parametrize("limit, n_pixels", [(0.2, 11 * 12), (0.0, 12 * 12)])
+def test_the_pixels_without_a_clean_mask_are_those_of_make_mask(limit, n_pixels):
+    """A pixel at the limit counts. One with a primary beam of 0 does not, also with the limit
+    0."""
+    img_xds = _make_image(with_mask=False, with_primary_beam=True)
+    img_xds["PRIMARY_BEAM"][..., 2, 2:14] = 0.2
+    img_xds["PRIMARY_BEAM"][..., 3, 2:14] = 0.1
+    found = calculate_plane_statistics(img_xds, primary_beam_limit=limit)
+    make_mask(img_xds, limit, "residual", "residual")
+    of_mask = calculate_plane_statistics(img_xds)
+    for name, statistics in of_mask.items():
+        assert statistics.attrs["mask_source"] == "MASK"
+        assert (statistics.n_pixels_masked == n_pixels).all()
+        xr.testing.assert_equal(found[name], statistics)
 
 
 def test_clean_mask_wins_over_primary_beam_fallback():
