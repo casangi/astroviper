@@ -2112,13 +2112,16 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         )
     },
     "report_known_sky_image": (
-        _KNOWN_SKY_IMAGE_DOC + " ``None`` (default): no comparison."
+        _KNOWN_SKY_IMAGE_DOC + "\n"
+        "Of a cube with more than 64 channels 64 are compared, evenly spread over the\n"
+        "band, and among them the one with the most flux. ``None`` (default): no\n"
+        "comparison."
     ),
     "image_continuum_single_field.report_known_sky_image": (
-        _KNOWN_SKY_IMAGE_DOC + " The Taylor terms of the image are compared with\n"
-        "those of the polynomial that is nearest to the spectrum of the sky at the\n"
-        "frequencies of the image channels, with the weights of the imaging. ``None``\n"
-        "(default): no comparison."
+        _KNOWN_SKY_IMAGE_DOC + "\n"
+        "The Taylor terms of the image are compared with those of the polynomial that\n"
+        "is nearest to the spectrum of the sky at the frequencies of the image channels,\n"
+        "with the weights of the imaging. ``None`` (default): no comparison."
     ),
     "image_cube_mosaic.find_continuum_first_round": (
         "Must be ``False``: the first round is not implemented for a mosaic."

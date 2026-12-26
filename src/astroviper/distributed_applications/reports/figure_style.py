@@ -32,6 +32,7 @@ from __future__ import annotations
 import functools
 import math
 import re
+from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
@@ -48,6 +49,7 @@ __all__ = [
     "SEQUENTIAL_MAP",
     "SIGNED_MAP",
     "STOKES_STYLES",
+    "CalculatedPlane",
     "SkyFrame",
     "TEXT_SIZE",
     "TITLE_SIZE",
@@ -84,10 +86,12 @@ __all__ = [
     "part_text",
     "part_unit",
     "place_text",
+    "plane_in_memory",
     "plate",
     "power_text",
     "reduce_plane",
     "round_numbers",
+    "rows_of",
     "show_region",
     "size_in_box",
     "sky_frame",
@@ -1251,6 +1255,38 @@ def dots_per_inch(beam, frame, width):
     return FIGURE_DPI if beam_width * FIGURE_DPI > 1.5 else 0.4 * FIGURE_DPI
 
 
+class CalculatedPlane(NamedTuple):
+    """A plane of an image for a figure that is calculated when it is drawn, some rows at a
+    time: a difference of two large images needs no memory for a third one.
+
+    ``shape`` is ``(n_l, n_m)``, and ``calculate`` gives the values ``[n_rows, n_m]`` of a
+    slice of rows, NaN where the image has no value."""
+
+    shape: tuple
+    calculate: Callable
+
+
+def plane_in_memory(plane):
+    """An image ``[n_l, n_m]`` as an array, read if it is one of Dask; a
+    :class:`CalculatedPlane` stays as it is."""
+    return plane if isinstance(plane, CalculatedPlane) else np.asarray(plane)
+
+
+def rows_of(plane, rows):
+    """Some rows of an image.
+
+    Parameters
+    ----------
+    plane : numpy.ndarray, [n_l, n_m], or CalculatedPlane
+    rows : slice
+
+    Returns
+    -------
+    numpy.ndarray, [n_rows, n_m]
+    """
+    return plane.calculate(rows) if isinstance(plane, CalculatedPlane) else plane[rows]
+
+
 def reduce_plane(plane, width, height, dots=FIGURE_DPI):
     """An image with at most one pixel for each printed dot.
 
@@ -1259,7 +1295,7 @@ def reduce_plane(plane, width, height, dots=FIGURE_DPI):
 
     Parameters
     ----------
-    plane : numpy.ndarray, [n_l, n_m]
+    plane : array_like, [n_l, n_m], or CalculatedPlane
     width, height : float
         Size of the drawn image in inches.
     dots : float, optional
@@ -1271,24 +1307,24 @@ def reduce_plane(plane, width, height, dots=FIGURE_DPI):
     block : int
         Pixels of a block along each axis; 1 for an image that is drawn as it is.
     """
-    plane = np.asarray(plane)
+    plane = plane_in_memory(plane)
     most = (max(width * dots, 1.0), max(height * dots, 1.0))
     block = max(int(np.ceil(n / d)) for n, d in zip(plane.shape, most, strict=True))
-    if block <= 1:
-        return plane, 1
-    n_l, n_m = (n - n % block for n in plane.shape)
-    if n_l == 0 or n_m == 0:
-        return plane, 1
+    if block <= 1 or block > min(plane.shape):
+        return rows_of(plane, slice(None)), 1
     # The rest of less than a block at the end of an axis belongs to its last block.
-    starts = [np.arange(0, n, block) for n in (n_l, n_m)]
+    starts = [np.arange(0, n - n % block, block) for n in plane.shape]
+    ends = [*starts[0][1:], plane.shape[0]]
+    reduced = []
     with np.errstate(invalid="ignore"):
-        high, low = (
-            extreme.reduceat(
-                extreme.reduceat(plane, starts[0], axis=0), starts[1], axis=1
+        for start, end in zip(starts[0], ends, strict=True):
+            rows = rows_of(plane, slice(start, end))
+            high, low = (
+                extreme.reduceat(extreme.reduce(rows, axis=0), starts[1])
+                for extreme in (np.fmax, np.fmin)
             )
-            for extreme in (np.fmax, np.fmin)
-        )
-        return np.where(np.abs(low) > np.abs(high), low, high), block
+            reduced.append(np.where(np.abs(low) > np.abs(high), low, high))
+    return np.stack(reduced), block
 
 
 def color_scale(
@@ -1565,7 +1601,8 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, size):
     ----------
     ax : matplotlib.axes.Axes
         With an image (:func:`draw_image`), changed in place.
-    stokes_q, stokes_u : numpy.ndarray, [n_l, n_m]
+    stokes_q, stokes_u : numpy.ndarray, [n_l, n_m], or CalculatedPlane
+        Finite where ``where`` is true.
     where : numpy.ndarray of bool, [n_l, n_m]
         A line is drawn if a fifth of the pixels of its square are selected.
     frame : SkyFrame
@@ -1588,27 +1625,33 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, size):
     block = np.maximum(1, np.ceil(density * DISTANCE_OF_FIELD_LINES).astype(int))
     starts = [np.arange(0, n, b) for n, b in zip(shape, block, strict=True)]
 
-    def total(values):
-        rows = np.add.reduceat(values, starts[0], axis=0, dtype=np.float64)
-        return np.add.reduceat(rows, starts[1], axis=1)
+    def of_a_row_of_squares(start):
+        """The sums over the pixels of each square: their number, Q, U, the polarized
+        brightness, and this times the two numbers of the pixel."""
+        rows = slice(start, start + block[0])
+        selected = where[rows]
+        values = [
+            np.where(selected, rows_of(plane, rows), 0.0)
+            for plane in (stokes_q, stokes_u)
+        ]
+        brightness = np.hypot(*values)
+        of_columns = [
+            np.sum(plane, axis=0, dtype=np.float64)
+            for plane in (selected, *values, brightness)
+        ]
+        l_pixel = np.arange(rows.start, rows.start + len(selected), dtype=np.float64)
+        of_columns += [l_pixel @ brightness, np.arange(shape[1]) * of_columns[-1]]
+        return np.add.reduceat(of_columns, starts[1], axis=1)
 
-    where = where & np.isfinite(stokes_q) & np.isfinite(stokes_u)
-    n_selected = total(where)
+    # One row of squares after the other: the sums need no copies of the whole planes.
+    n_selected, *sums = np.stack([of_a_row_of_squares(k) for k in starts[0]], axis=1)
     drawn = (n_selected > 0) & (n_selected >= 0.2 * np.prod(block))
     if not drawn.any():
         return 0
-    stokes_q, stokes_u = (np.where(where, plane, 0) for plane in (stokes_q, stokes_u))
-    brightness = np.hypot(stokes_q, stokes_u)
-    weight = total(brightness)[drawn]
+    sum_q, sum_u, weight, *moments = (values[drawn] for values in sums)
     # From north through east: along l the sine of the angle, along m its cosine.
-    angle = 0.5 * np.arctan2(total(stokes_u)[drawn], total(stokes_q)[drawn])
-    pixel = np.stack(
-        [
-            total(brightness * index)[drawn] / weight + 0.5
-            for index in (np.arange(shape[0])[:, np.newaxis], np.arange(shape[1]))
-        ],
-        axis=-1,
-    )
+    angle = 0.5 * np.arctan2(sum_u, sum_q)
+    pixel = np.stack([moment / weight + 0.5 for moment in moments], axis=-1)
     # Of two lines that would lie on each other that of the fewer pixels is left out.
     places, kept = pixel / density, []
     for line in np.argsort(-n_selected[drawn], kind="stable"):

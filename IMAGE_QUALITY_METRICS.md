@@ -165,7 +165,8 @@ apparent image. A sky image without a list is compared as its pixels are.
   not the largest `|F|`: in an image that is corrected for the primary beam the latter
   is nearly always a peak of the noise at the edge of the beam. For the linear
   polarization `|F|` is the length of the difference of the two vectors `(Q, U)`,
-  divided by the same peak.
+  divided by the same peak. The numbers are taken from some rows of the planes at a
+  time, without copies of the planes.
 - `polarization_angle_error`: the rms error of the angle of the linear
   polarization, `arctan2(U, Q) / 2`, where the known linear polarization is above
   10 times the noise.
@@ -192,6 +193,11 @@ apparent image. A sky image without a list is compared as its pixels are.
 
 The two images need the same cells at the same places, to a thousandth of a cell
 (`check_known_sky_grid`); the number of pixels may differ.
+
+The report of a cube compares all its channels, or 64 of them if it has more: evenly
+spread over the band, and always with the channel of the known sky that has the most flux.
+The report tells it. Each chunk of the files is read once, and its channels are compared
+one after the other.
 
 ### Sources of an image
 

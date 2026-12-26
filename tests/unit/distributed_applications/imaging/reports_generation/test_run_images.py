@@ -6,6 +6,7 @@ import pytest
 import xarray as xr
 from scipy.stats import norm
 
+from astroviper.distributed_applications.imaging.reports_generation import run_images
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     RunImages,
     channels_text,
@@ -81,6 +82,22 @@ def test_blocks_of_channels_are_the_chunks_of_the_image():
     assert blocks == [slice(0, 2), slice(2, 4), slice(4, 5)]
     channels = images.blocks_of_channels("SKY_MODEL")
     assert channels == [slice(channel, channel + 1) for channel in range(5)]
+
+
+@pytest.mark.parametrize("n_kept, is_kept", [(3, False), (4, True)])
+def test_images_of_a_channel(monkeypatch, n_kept, is_kept):
+    """They are in memory if a quarter of what is kept holds the planes of one channel,
+    else they stay lazily opened."""
+    xds = images_of_a_run(6, "IV")
+    of_one_channel = xds["SKY_RESIDUAL"].nbytes // 6
+    monkeypatch.setattr(run_images, "_KEPT_BYTES", n_kept * of_one_channel)
+    images = _images(xds.chunk({"frequency": 3}))
+    found = images.images_of(4)
+    for name in ("SKY_RESIDUAL", "PRIMARY_BEAM"):
+        assert (found[name].chunks is None) == is_kept
+        np.testing.assert_array_equal(found[name], xds[name][0, 4])
+    level = xds["PRIMARY_BEAM"][0, 4, 0]
+    np.testing.assert_array_equal(images.primary_beam(4), level.where(level >= LIMIT))
 
 
 def test_sources_in_the_order_of_their_brightness_on_the_sky():

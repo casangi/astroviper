@@ -753,6 +753,101 @@ def test_the_flux_of_a_channel_does_not_depend_on_its_beam(tmp_path):
     assert sums.argmax() == 0 and comparison.brightest == 2
 
 
+def test_a_cube_with_many_channels(tmp_path):
+    """64 of 150 channels are compared: evenly spread over those with data, with the
+    brightest one. The texts and the figure of the channels tell it."""
+    path, n_channel, line = tmp_path / "sky.img.zarr", 150, 77
+    flux, widths = np.full(n_channel, 0.5), np.full(n_channel, 5.0)
+    flux[line], flux[110:] = 2.0, 2e-3  # the last ones are twice the noise
+    widths[[0, 60]] = 0.0
+    img_xds, noise = _point_source(path, flux, widths)
+    img_xds["SKY_RESTORED"][0, :, 0, 40, 40] += 2e-4 * np.arange(n_channel)
+    comparison = _comparison(img_xds, path, noise)
+    with_data = np.delete(np.arange(n_channel), [0, 60])
+    channels = comparison.statistics["channel"].values
+    places = np.searchsorted(with_data, channels)
+    np.testing.assert_array_equal(with_data[places], channels)
+    assert (len(places), places[0], places[-1]) == (64, 0, len(with_data) - 1)
+    # Each step is 147 / 63 channels but for the rounding; the brightest one is moved by 1.
+    assert (
+        set(np.diff(places)) <= {1, 2, 3, 4}
+        and np.abs(np.diff(places) - 2.3).mean() < 0.6
+    )
+    assert comparison.brightest == line
+    faint = channels >= 110
+    assert comparison.worst == channels[~faint][-1]
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    text = " ".join(text for (text,) in document.arguments("text"))
+    assert (
+        "64 of 150 channels are compared, evenly spread over the band, among them the one "
+        "with the most flux."
+    ) in text
+    n_faint = np.count_nonzero(faint)
+    assert (
+        f"(of the {64 - n_faint} of 64 compared channels whose true sky is brighter than"
+    ) in text.replace("\N{NO-BREAK SPACE}", " ")
+    notes = " ".join(note for (note,) in document.arguments("note"))
+    assert f"The true sky of {n_faint} of the 64 compared channels is fainter" in notes
+    figure = _figures(document)["true_sky_comparison_channels"]
+    assert "The 64 of 150 channels that are compared." in figure_texts(figure)[2]
+    assert len(figure.axes[0].lines[0].get_xdata()) == 64
+    assert _tables(document)[-1]["in channel"].tolist() == [comparison.worst]
+
+
+@pytest.mark.parametrize("n_kept", [4, 100])
+def test_each_chunk_of_the_images_is_read_once(tmp_path, monkeypatch, n_kept):
+    """The channels of a chunk of the file are compared one after the other. If no more
+    planes are kept than those of one chunk of each image, the chunk with the brightest
+    channel is read again for the flux that is not compared."""
+    from dask.array import map_blocks
+
+    from astroviper.distributed_applications.imaging.reports_generation import (
+        known_sky_report,
+        run_images,
+    )
+
+    path, reads = tmp_path / "sky.img.zarr", {}
+
+    def in_chunks(name, image):
+        """The image in chunks of 4 channels that count how often they are read."""
+        values = image.values
+
+        def read(block_info=None):
+            place = block_info[None]["array-location"]
+            key = name, place[1][0]
+            reads[key] = reads.get(key, 0) + 1
+            return values[tuple(slice(*ends) for ends in place)]
+
+        chunks = [(4, 4, 4) if size == 12 else (size,) for size in values.shape]
+        lazily = map_blocks(
+            read, chunks=chunks, dtype=values.dtype, meta=np.empty((0,) * 5)
+        )
+        return image.copy(data=lazily)
+
+    img_xds, noise = _point_source(path, np.linspace(2.0, 1.0, 12), np.full(12, 5.0))
+    img_xds["SKY_MODEL"] = 0.01 * img_xds["SKY_RESTORED"]
+    img_xds["PRIMARY_BEAM"] = xr.ones_like(img_xds["SKY_RESTORED"])
+    names = ("SKY_RESTORED", "SKY_MODEL", "PRIMARY_BEAM")
+    for name in names:
+        img_xds[name] = in_chunks(name, img_xds[name])
+    open_known_sky = known_sky_report.open_known_sky
+
+    def opened(*arguments):
+        known, frames = open_known_sky(*arguments)
+        return known.assign(SKY=in_chunks("known", known["SKY"].load())), frames
+
+    monkeypatch.setattr(known_sky_report, "open_known_sky", opened)
+    one_channel = img_xds["SKY_MODEL"].nbytes // 12
+    monkeypatch.setattr(run_images, "_KEPT_BYTES", 4 * n_kept * one_channel)
+    comparison = _comparison(img_xds, path, noise)
+    assert comparison.statistics.sizes["frequency"] == 12 and comparison.brightest == 0
+    expected = {(name, k): 1 for name in (*names, "known") for k in (0, 4, 8)}
+    if n_kept == 4:
+        expected |= {("known", 0): 2, ("PRIMARY_BEAM", 0): 2}
+    assert reads == expected
+
+
 def test_a_plane_that_can_be_negative(tmp_path):
     """Channel 0 has the most Stokes V; its source is found, and its sign stays."""
     path = tmp_path / "sky.img.zarr"

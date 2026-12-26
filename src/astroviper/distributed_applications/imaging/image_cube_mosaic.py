@@ -925,7 +925,10 @@ def image_cube_mosaic(
         beam. Its cells must have the size and the places of those of the image, their
         number may differ; a run checks this before the imaging. Each frequency of the
         image takes the plane of the sky that is nearest to it. The point sources that
-        ``sky_image_params`` lists beside the pixels are compared at their exact places. ``None`` (default): no comparison.
+        ``sky_image_params`` lists beside the pixels are compared at their exact places.
+        Of a cube with more than 64 channels 64 are compared, evenly spread over the
+        band, and among them the one with the most flux. ``None`` (default): no
+        comparison.
     find_continuum_first_round : bool, optional
         Must be ``False``: the first round is not implemented for a mosaic.
     parameters_file : str, optional

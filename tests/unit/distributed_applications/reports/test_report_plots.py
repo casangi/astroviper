@@ -13,11 +13,13 @@ matplotlib.use("Agg")
 import numpy as np
 import pytest
 import xarray as xr
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from astroviper.distributed_applications.reports.figure_style import (
     FIGURE_DPI,
     FIGURE_WIDTH,
+    CalculatedPlane,
     sky_frame,
 )
 from astroviper.distributed_applications.reports.report_plots import (
@@ -810,6 +812,45 @@ def test_known_sky_comparison(shape, n_rows, corner):
         "The middle is 15 arcmin east and 23.3 arcmin south of the centre of the image"
     )
     assert (away in explanation) == (corner[0] != 0)
+
+
+def test_known_sky_comparison_of_calculated_planes():
+    """Planes that are calculated some rows at a time give the same picture as arrays: the
+    scales with and without the noisy edge, the pixels of a large image, the lines along
+    the electric field and the pixels without a value."""
+    rng = np.random.default_rng(6)
+    shape = (900, 700)
+    distance = _axis(shape[0], 1 / 150)[:, None] ** 2 + _axis(shape[1], 1 / 150) ** 2
+    relative_noise = np.exp(0.5 * distance)
+    noises = 1e-3 * rng.normal(size=(5, *shape)) * relative_noise
+    parts = np.array([1.0, 1.0, 0.3, -0.2, 0.0])[:, None, None]
+    planes = parts * np.exp(-distance) + noises
+    planes[1:, distance > 5] = np.nan
+
+    def picture(form):
+        known, restored, q, u, error = (form(plane) for plane in planes)
+        row = {
+            "name": "Total intensity",
+            "known_sky": known,
+            "restored": restored,
+            "error": error,
+            "stretch": "asinh",
+            "noise": 1e-3,
+            "relative_noise": relative_noise,
+            "electric_field": [None, (q, u, 1e-3 * relative_noise)],
+        }
+        l, m = _axis(shape[0], -ARCSEC), _axis(shape[1], ARCSEC)
+        figure = plot_known_sky_comparison([row], l, m, "Calculated")
+        (lines,) = figure.axes[1].collections[-1:]
+        assert len(lines.get_segments()) > 20
+        canvas = FigureCanvasAgg(figure)
+        canvas.draw()
+        return np.asarray(canvas.buffer_rgba())
+
+    np.testing.assert_array_equal(
+        picture(lambda plane: CalculatedPlane(shape, lambda rows: plane[rows])),
+        picture(np.asarray),
+    )
 
 
 def test_known_sky_comparison_with_scales_of_each_row():

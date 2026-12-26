@@ -20,7 +20,6 @@ from astroviper.processing_functions.image_analysis.known_sky_comparison import 
     known_point_sources,
     known_sky_error_statistics,
     known_sky_on_image,
-    linear_polarization,
     polarization_angle_error,
     region_of_emission,
     rms_at_angular_scales,
@@ -459,6 +458,106 @@ def test_largest_error_as_a_multiple_of_the_noise():
     )
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("kind", ["none", "number", "image"])
+def test_numbers_of_an_image_of_more_rows_than_a_block(dtype, kind):
+    """They are those of the formulas for whole planes, with pixels that are not compared,
+    NaN and places without a noise."""
+    rng, shape = np.random.default_rng(3), (150, 70)
+    axes = {"l": np.linspace(1e-3, -1e-3, shape[0]), "m": np.linspace(-1e-3, 1e-3, 70)}
+    compared = rng.random((2, *shape)) > 0.3
+    compared[1, :64] = False  # nothing in a whole block
+    peak = np.array([3.0, 5.0])
+    planes = {
+        name: rng.normal(size=(4, 2, *shape)).astype(dtype)
+        for name in ("KNOWN_SKY", "RESTORED", "ERROR", "MODEL_ERROR")
+    }
+    for name in ("ERROR", "MODEL_ERROR"):
+        planes[name][:, ~compared] = np.nan
+    dims = ("polarization", "frequency", "l", "m")
+    comparison = xr.Dataset(
+        {
+            **{name: (dims, values) for name, values in planes.items()},
+            "COMPARED": (dims[1:], compared),
+            "PEAK": ("frequency", peak),
+        },
+        coords={**axes, "polarization": list("IQUV")},
+    )
+    level = rng.uniform(0.5, 2.0, shape)
+    level[100:103] = np.nan
+    if kind != "image":
+        level[:] = np.nan if kind == "none" else 0.7
+    noise = {
+        "none": None,
+        "number": lambda stokes: 0.7 * len(stokes),
+        "image": lambda stokes: xr.DataArray(
+            len(stokes) * level, dims=("l", "m"), coords=axes
+        ),
+    }[kind]
+    numbers = known_sky_error_statistics(comparison, noise)
+    assert numbers["polarization"].values.tolist() == [*"IQUV", LINEAR_POLARIZATION]
+    for row, group in enumerate(([0], [1], [2], [3], [1, 2])):
+        for channel, is_compared in enumerate(compared):
+            size = {
+                name: np.sqrt(
+                    (values[group, channel].astype(np.float64) ** 2).sum(axis=0)
+                )
+                for name, values in planes.items()
+            }
+            of_noise = np.where(is_compared, len(group) * level, np.nan)
+            times_noise = size["ERROR"] * peak[channel] / of_noise
+            has_noise = kind != "none"
+            sought = times_noise if has_noise else size["ERROR"]
+            place = np.unravel_index(np.nanargmax(sought), shape)
+            expected = {
+                "PEAK_KNOWN_SKY": size["KNOWN_SKY"][is_compared].max(),
+                "PEAK_RESTORED": size["RESTORED"][is_compared].max(),
+                "LARGEST_ERROR": size["ERROR"][place],
+                "LARGEST_ERROR_PLACE": [axes["l"][place[0]], axes["m"][place[1]]],
+                "RMS_ERROR": np.sqrt((size["ERROR"][is_compared] ** 2).mean()),
+                "LARGEST_MODEL_ERROR": np.nanmax(size["MODEL_ERROR"]),
+                "RMS_MODEL_ERROR": np.sqrt(np.nanmean(size["MODEL_ERROR"] ** 2)),
+            }
+            nothing = dict.fromkeys(
+                ("KNOWN_SKY_TIMES_NOISE", "LARGEST_ERROR_TIMES_NOISE", "NOISE"), np.nan
+            )
+            in_noise = {
+                "KNOWN_SKY_TIMES_NOISE": np.nanmax(size["KNOWN_SKY"] / of_noise)
+                if has_noise
+                else np.nan,
+                "LARGEST_ERROR_TIMES_NOISE": times_noise[place],
+                "NOISE": np.sqrt(len(group)) * np.sqrt(np.nanmean(of_noise**2))
+                if has_noise
+                else np.nan,
+            }
+            expected |= in_noise if has_noise else nothing
+            found = numbers.isel(polarization=row, frequency=channel)
+            assert set(found.data_vars) == set(expected)
+            for name, value in expected.items():
+                np.testing.assert_allclose(
+                    found[name].values,
+                    value,
+                    rtol=1e-12 if dtype is np.float64 else 3e-7,
+                    err_msg=name,
+                )
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_images_that_are_read_when_they_are_needed(corrected):
+    """Lazily opened images give the comparison of those in memory, and no image that is
+    given is changed."""
+    img_xds = images(corrected)
+    sky = known_sky_on_image(known_sky()["SKY"], img_xds)
+    given = img_xds.copy(deep=True), sky.copy(deep=True)
+    options = {"primary_beam_corrected": corrected, "primary_beam_limit": 0.3, **FFT}
+    expected = compare_with_known_sky(img_xds, sky, **options)
+    chunks = {"frequency": 1, "polarization": 3, "l": 50, "m": 80}
+    found = compare_with_known_sky(img_xds.chunk(chunks), sky, **options)
+    xr.testing.assert_identical(found, expected)
+    xr.testing.assert_identical(img_xds, given[0])
+    xr.testing.assert_identical(sky, given[1])
+
+
 def test_flux_that_only_the_model_has():
     """What the model holds where the known sky with the beam is fainter than the noise,
     but not a component that is less than 5 times the noise."""
@@ -681,8 +780,6 @@ def test_angle_of_the_linear_polarization():
     np.testing.assert_allclose(error.values, 0.01, rtol=1e-10)
     length = np.hypot(*expected_sky(True)[0, 0, 1:3])
     assert int(n_pixels.values[0, 0]) == (length > 0.04 / primary_beam()).sum()
-    planes = comparison["KNOWN_SKY"].sel(polarization=["I", "V"])
-    assert linear_polarization(planes) is planes
 
 
 def test_rms_at_each_angular_scale():

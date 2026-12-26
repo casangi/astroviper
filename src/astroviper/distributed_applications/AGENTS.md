@@ -107,6 +107,11 @@ There are two levels: the tasks of the graph, and the threads of one task.
   adds it to the report of a finished run. Its numbers come from
   `processing_functions/image_analysis/known_sky_comparison.py`. Do not write such
   a comparison in a script.
+- An image can be larger than the memory. A section takes the planes of one channel
+  through `RunImages` (`planes`, `image_of`), which reads the other channels of the same
+  chunk of the file with it and keeps them for the next section. Do not copy a plane to
+  change its unit, to leave out pixels or to take the difference of two: a figure takes a
+  `figure_style.py::CalculatedPlane`, which is calculated some rows at a time.
 - A figure of a report is also a picture for a memo. A reader who sees only this
   picture must understand it. Thus:
   - Make it with `page_figure` and `finish_figure`. It is 7 inches wide, with

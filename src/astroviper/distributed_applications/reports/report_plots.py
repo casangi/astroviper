@@ -32,6 +32,7 @@ from astroviper.distributed_applications.reports.figure_style import (
     SEQUENTIAL_MAP,
     SIGNED_MAP,
     TEXT_SIZE,
+    CalculatedPlane,
     add_color_bar,
     angle_unit,
     beam_text,
@@ -60,10 +61,12 @@ from astroviper.distributed_applications.reports.figure_style import (
     part_text,
     part_unit,
     place_text,
+    plane_in_memory,
     plate,
     power_text,
     reduce_plane,
     round_numbers,
+    rows_of,
     show_region,
     size_in_box,
     sky_frame,
@@ -137,6 +140,8 @@ _FIELD_LEVEL = 0.01
 _MUCH_NOISE = 2.0
 # The sentence on pixels without a value.
 _BLANK = "Grey: pixels without a value."
+# So many rows of an image are looked at at a time, without a copy of the image.
+_ROWS_OF_A_BLOCK = 64
 # The end of the sentence on a beam that is too small to be drawn.
 _SMALL_BEAM = "is too small to be drawn."
 # Two groups of errors that are so many times as large as each other have two scales.
@@ -268,7 +273,9 @@ def plot_sky_images(
     Parameters
     ----------
     panels : list of dict
-        One for each image: ``"plane"`` ``[n_l, n_m]`` and ``"title"``, and optionally
+        One for each image: ``"plane"`` ``[n_l, n_m]``, an array or a
+        :class:`~astroviper.distributed_applications.reports.figure_style.CalculatedPlane`,
+        and ``"title"``, and optionally
 
         - ``"quantity"``, the words at the color bar (default ``"Brightness"``), and
           ``"unit"`` (default ``"Jy/beam"``; Jy is drawn as mJy or µJy where it suits);
@@ -564,22 +571,19 @@ def _draw_panel(
         beam = None
     elif beam is not None and panel.get("beam") is not None:
         beam = panel["beam"]
-    plane = np.asarray(panel["plane"])
-    finite = np.isfinite(plane)
-    has_value = bool(np.any(plane, where=finite))
-    chosen = _pixels_of_the_scale(plane, panel.get("relative_noise"))
-    has_much_noise = np.count_nonzero(chosen) < np.count_nonzero(finite)
-    largest = float(np.max(np.abs(plane), where=chosen, initial=0.0))
+    plane = plane_in_memory(panel["plane"])
+    value_range = _range_of(plane, panel.get("relative_noise"))
+    largest = max(-value_range.lowest, value_range.highest)
     signed = panel.get("signed")
     if signed is None:
-        lowest = float(np.min(plane, where=chosen, initial=0.0))
+        lowest = value_range.lowest
         signed = lowest < 0 and -lowest >= panel.get("signed_from", 0.3) * largest
     limit = panel.get("limit")
-    if limit is None and has_much_noise:
+    if limit is None and value_range.has_much_noise:
         limit = largest or None
     unit = panel.get("unit", "Jy/beam")
     if limit is None and not signed:
-        reference, factor, label = value_unit(plane, unit)
+        reference, factor, label = value_unit(value_range.ends, unit)
     else:
         reference = 0.0
         factor, name = brightness_unit(limit or largest, unit)
@@ -607,23 +611,23 @@ def _draw_panel(
         )
         # An image with nothing but 0 has no scale. The place of the color bar stays free,
         # so that all images have the same size.
-        bar.ax.set_visible(has_value)
+        bar.ax.set_visible(value_range.has_value)
     contours = list(panel.get("contours", ()))
-    if has_much_noise:
+    if value_range.has_much_noise:
         contours.append((panel["relative_noise"], (_MUCH_NOISE,), ":"))
     for values, levels, dash in contours:
         _draw_contour(ax, reduce_plane(values, width, height)[0], levels, dash, signed)
     n_lines = 0
     if panel.get("electric_field") is not None:
-        stokes_q, stokes_u, field_noise = panel["electric_field"]
-        stokes_q, stokes_u = np.asarray(stokes_q), np.asarray(stokes_u)
-        polarized = np.hypot(stokes_q, stokes_u)
-        least = _FIELD_LEVEL * np.nanmax(polarized, initial=0.0)
-        if field_noise is not None:
-            # No line where the noise is not known.
-            least = np.maximum(least, _FIELD_TIMES_NOISE * np.asarray(field_noise))
+        *vector, field_noise = panel["electric_field"]
+        stokes_q, stokes_u = map(plane_in_memory, vector)
         n_lines = draw_electric_field(
-            ax, stokes_q, stokes_u, polarized > least, frame, (width, height)
+            ax,
+            stokes_q,
+            stokes_u,
+            _is_polarized(stokes_q, stokes_u, field_noise),
+            frame,
+            (width, height),
         )
     marks = panel.get("marks", ())
     circles, places = (
@@ -640,15 +644,16 @@ def _draw_panel(
         _draw_circles(ax, places, signed)
         _name_circles(ax, places, names, circles, (width, height))
     note = panel.get("note")
-    if not finite.any():
+    if not value_range.n_finite:
         note = "no finite value"
-    elif not has_value:
+    elif not value_range.has_value:
         note = "0 in all pixels"
     if note:
         marked = np.concatenate([circles, places])
         note = wrap_text(note, 0.9 * width)
         plate(ax, note, *_free_corner(ax, marked, has_beam, note, (width, height)))
-    return _Drawn(block, not finite.all(), n_lines, has_beam, has_much_noise)
+    has_blank = value_range.n_finite < np.prod(plane.shape)
+    return _Drawn(block, has_blank, n_lines, has_beam, value_range.has_much_noise)
 
 
 def end_of_scale(plane, relative_noise=None):
@@ -656,7 +661,7 @@ def end_of_scale(plane, relative_noise=None):
 
     Parameters
     ----------
-    plane : array_like, [n_l, n_m]
+    plane : array_like, [n_l, n_m], or CalculatedPlane
     relative_noise : array_like, [n_l, n_m], optional
         As for :func:`plot_sky_images`: pixels with much noise do not count.
 
@@ -665,20 +670,80 @@ def end_of_scale(plane, relative_noise=None):
     float
         0 without a finite value.
     """
-    plane = np.asarray(plane)
-    chosen = _pixels_of_the_scale(plane, relative_noise)
-    return float(np.nanmax(np.abs(plane), where=chosen, initial=0.0))
+    value_range = _range_of(plane_in_memory(plane), relative_noise)
+    return max(-value_range.lowest, value_range.highest)
 
 
-def _pixels_of_the_scale(plane, relative_noise):
-    """The pixels of an image whose largest value is the end of its scale: those with a
-    value whose noise is at most :data:`_MUCH_NOISE` times the smallest one; all with a
-    value if there are none, or without a ``relative_noise``."""
-    finite = np.isfinite(plane)
-    if relative_noise is None:
-        return finite
-    chosen = finite & (np.asarray(relative_noise) <= _MUCH_NOISE)
-    return chosen if chosen.any() else finite
+class _Range(NamedTuple):
+    """The finite values of an image: their number, the smallest and the largest one
+    (``ends``, empty without any), and whether one is not 0. ``lowest`` and ``highest`` are
+    the smallest value that is not above 0 and the largest one that is not below 0 among the
+    pixels whose noise is at most :data:`_MUCH_NOISE` times the smallest one, or among all if
+    there are none; ``has_much_noise`` tells whether others were left out."""
+
+    n_finite: int
+    ends: tuple
+    lowest: float
+    highest: float
+    has_much_noise: bool
+
+    @property
+    def has_value(self):
+        """Whether a value is not 0."""
+        return any(self.ends)
+
+
+def _range_of(plane, relative_noise=None):
+    """The :class:`_Range` of an image in memory or a calculated one, without a copy of
+    it."""
+    if relative_noise is not None:
+        relative_noise = np.asarray(relative_noise)
+    n_finite, n_chosen, ends, of_chosen = 0, 0, [], [0.0]
+    for start in range(0, plane.shape[0], _ROWS_OF_A_BLOCK):
+        rows = slice(start, start + _ROWS_OF_A_BLOCK)
+        values = rows_of(plane, rows)
+        finite = np.isfinite(values)
+        values = values[finite]
+        if not len(values):
+            continue
+        n_finite += len(values)
+        ends += [float(values.min()), float(values.max())]
+        if relative_noise is not None:
+            values = values[relative_noise[rows][finite] <= _MUCH_NOISE]
+            if not len(values):
+                continue
+        n_chosen += len(values)
+        of_chosen += [float(values.min()), float(values.max())]
+    if not n_chosen:
+        of_chosen += ends
+    return _Range(
+        n_finite,
+        (min(ends), max(ends)) if ends else (),
+        min(of_chosen),
+        max(of_chosen),
+        0 < n_chosen < n_finite,
+    )
+
+
+def _is_polarized(stokes_q, stokes_u, noise):
+    """The pixels ``[n_l, n_m]`` where the linear polarization is bright enough for a line
+    along the electric field: above :data:`_FIELD_LEVEL` of its largest value and, unless
+    the ``noise`` is ``None``, :data:`_FIELD_TIMES_NOISE` times this number or plane."""
+    polarized = CalculatedPlane(
+        stokes_q.shape,
+        lambda rows: np.hypot(rows_of(stokes_q, rows), rows_of(stokes_u, rows)),
+    )
+    level = _FIELD_LEVEL * _range_of(polarized).highest
+    is_bright = np.empty(polarized.shape, dtype=bool)
+    for start in range(0, len(is_bright), _ROWS_OF_A_BLOCK):
+        rows = slice(start, start + _ROWS_OF_A_BLOCK)
+        least = level
+        if noise is not None:
+            # No line where the noise is not known.
+            of_noise = np.asarray(noise[rows]) if np.ndim(noise) else noise
+            least = np.maximum(level, _FIELD_TIMES_NOISE * of_noise)
+        is_bright[rows] = rows_of(polarized, rows) > least
+    return is_bright
 
 
 def _free_corner(ax, places, has_beam, text, size):
@@ -1301,7 +1366,9 @@ def plot_known_sky_comparison(
     rows : list of dict
         ``"name"``, as ``"Total intensity"``; ``"known_sky"`` and ``"restored"``,
         ``[n_l, n_m]`` in Jy/beam, drawn on the same scale; ``"error"``, the difference of
-        the two as a part of the peak or in the ``error_unit``; and optionally
+        the two as a part of the peak or in the ``error_unit``. Each is an array or a
+        :class:`~astroviper.distributed_applications.reports.figure_style.CalculatedPlane`.
+        And optionally
 
         - ``"signed"``, ``"stretch"`` and ``"noise"`` as in a panel of
           :func:`plot_sky_images`;
@@ -1346,9 +1413,7 @@ def plot_known_sky_comparison(
     )
     _make_room_for_words(figure, width)
     error_limits = _limits_of_errors(rows, one_scale)
-    pairs = [
-        [np.asarray(row[key]) for key in ("known_sky", "restored")] for row in rows
-    ]
+    pairs = [[row[key] for key in ("known_sky", "restored")] for row in rows]
     scales = [
         (
             max(
@@ -1389,7 +1454,7 @@ def plot_known_sky_comparison(
         factor, unit = (1.0, error_unit) if error_unit else part_unit(error_limit)
         shown.append(
             {
-                "plane": np.asarray(row["error"]) * factor,
+                "plane": _times(row["error"], factor),
                 "quantity": "Difference" if error_unit else "F",
                 "unit": unit,
                 "signed": not row.get("is_length", False),
@@ -1432,6 +1497,11 @@ def plot_known_sky_comparison(
     notes += _notes_on_images(drawn, frame, panels, beam, blank=blank)
     finish_figure(figure, title, _with_stretch(subtitle, frame), " ".join(notes))
     return figure
+
+
+def _times(plane, factor):
+    """An image times a number, calculated when it is drawn."""
+    return CalculatedPlane(plane.shape, lambda rows: factor * rows_of(plane, rows))
 
 
 def _limits_of_errors(rows, one_scale):

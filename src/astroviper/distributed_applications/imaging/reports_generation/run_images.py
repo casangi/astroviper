@@ -50,8 +50,24 @@ _SAME_BEAM = 0.01
 _MAX_RANGES = 6
 # The planes that were read last are kept for the next section, up to so many bytes.
 _KEPT_BYTES = 250_000_000
+# A chunk of a file that holds several channels is read whole. Those of them that follow the
+# wanted one are kept with it, up to this part of the bytes: with three images of a run and
+# the known sky all are kept that a section takes at once.
+_PART_FOR_AN_IMAGE = 0.25
 # The two axes that an image may have, and what a place on them is called.
 _AXES = {"frequency": "channel", "taylor_term": "Taylor term"}
+
+
+def can_be_kept(planes):
+    """Whether the planes of one channel of an image are so small that
+    :class:`RunImages` keeps them for the next section.
+
+    Parameters
+    ----------
+    planes : xarray.DataArray or xarray.Dataset
+        Of one image, lazily opened.
+    """
+    return planes.nbytes <= _PART_FOR_AN_IMAGE * _KEPT_BYTES
 
 
 def open_fits_image(path, key, kept_beams):
@@ -488,8 +504,8 @@ class RunImages:
         self.no_residual_text = ""
         # {(name, channel): planes}, those that were asked for last at the end.
         self._kept = {}
-        # {channel: plane}, that of the last channel
-        self._relative_noise = {}
+        # {channel: plane}, those of the last channel
+        self._primary_beam, self._relative_noise = {}, {}
         # {channel: what model_in_sources found}
         self._models = {}
 
@@ -678,17 +694,61 @@ class RunImages:
         stokes : str or list of str, optional
             Only this plane, or these.
         """
-        planes = self._kept.pop((name, channel), None)
-        if planes is None:
-            planes = self.images[name].isel({self.axis: channel}, missing_dims="ignore")
-            planes = planes.transpose(..., "l", "m").load()
-        self._kept[name, channel] = planes
+        planes = self._kept_planes(name, self.images[name], channel, self.axis)
+        return planes if stokes is None else planes.sel(polarization=stokes)
+
+    def image_of(self, name, channel):
+        """The planes of an image in a channel, an ``xarray.DataArray``: in memory, for
+        reading only, if they are small enough to be kept, else lazily opened.
+
+        Parameters
+        ----------
+        name : str
+        channel : int
+        """
+        image = self.images[name].isel({self.axis: channel}, missing_dims="ignore")
+        is_image = {"l", "m"} <= set(image.dims)
+        return self.planes(name, channel) if is_image and can_be_kept(image) else image
+
+    def images_of(self, channel):
+        """All images of a channel, each as :meth:`image_of` gives it, an
+        ``xarray.Dataset``.
+
+        Parameters
+        ----------
+        channel : int
+        """
+        images = self.images.isel({self.axis: channel}, missing_dims="ignore")
+        return images.assign({name: self.image_of(name, channel) for name in images})
+
+    def _kept_planes(self, name, image, index, axis):
+        """The planes of a lazily opened ``image`` at an ``index`` of an ``axis`` in memory:
+        those that are kept under this ``name``, or from its file."""
+        key = (name, index)
+        if key not in self._kept:
+            self._read(name, image, index, axis)
+        self._kept[key] = planes = self._kept.pop(key)  # the last one to be deleted
         while (
             len(self._kept) > 1
             and sum(kept.nbytes for kept in self._kept.values()) > _KEPT_BYTES
         ):
             del self._kept[next(iter(self._kept))]
-        return planes if stokes is None else planes.sel(polarization=stokes)
+        return planes
+
+    def _read(self, name, image, index, axis):
+        """Read the planes of an ``image`` at an ``index`` of an ``axis`` and those after it
+        in the same chunk of the file, and keep them under a ``name``."""
+        if axis not in image.dims:
+            self._kept[name, index] = image.transpose(..., "l", "m").load()
+            return
+        size = image.sizes[axis]
+        # Of the image alone: its coordinates may have other chunks.
+        ends = np.cumsum(image.variable.chunksizes.get(axis, [1] * size))
+        most = int(_PART_FOR_AN_IMAGE * _KEPT_BYTES * size / image.nbytes)
+        end = min(int(ends[ends > index][0]), index + max(1, most))
+        planes = image.isel({axis: slice(index, end)}).transpose(..., "l", "m").load()
+        for number in range(index, end):
+            self._kept[name, number] = planes.isel({axis: number - index})
 
     def blocks_of_channels(self, name):
         """The channels of an image as slices, each with those of one chunk of its file: who
@@ -762,17 +822,6 @@ class RunImages:
         major, minor = (self.beam(channel) if beam is None else beam)[:2]
         area = np.pi / (4.0 * np.log(2.0)) * float(major * minor)
         return self.cell_size**2 / area
-
-    def flux(self, planes, channel):
-        """The sum of images in Jy/beam as a flux in Jy, for each plane.
-
-        Parameters
-        ----------
-        planes : xarray.DataArray, [polarization, l, m]
-        channel : int
-        """
-        flux = planes.sum(("l", "m"), dtype=np.float64)
-        return flux * self.beams_in_a_pixel(channel)
 
     def noise_of_residual(self, channel, stokes):
         """The noise of the residual image in Jy/beam, the rms over the planes ``stokes``;
@@ -1007,8 +1056,14 @@ class RunImages:
         ----------
         channel : int
         """
-        level = self.planes("PRIMARY_BEAM", channel).isel(polarization=0, drop=True)
-        return level.where(level >= self.primary_beam_limit)
+        if channel not in self._primary_beam:
+            # Of a large image only this plane is read.
+            level = self.image_of("PRIMARY_BEAM", channel)
+            level = level.isel(polarization=0, drop=True)
+            level = level.where(level >= self.primary_beam_limit).load()
+            # That of the last channel only.
+            self._primary_beam = {channel: level}
+        return self._primary_beam[channel]
 
     def apparent(self, channel, stokes=None):
         """The restored planes that are not corrected for the primary beam, whose noise is
