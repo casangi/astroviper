@@ -85,7 +85,8 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # fraction of 0.33 was 26 mJy with 0, 6 mJy with 0.1, 0.7 mJy with 0.2 and less than
     # 0.001 mJy with 0.3, 0.5 and 1. With a PSF fraction of 0.25 and a threshold of 0.001 mJy
     # it was 9 mJy with 0.1, 0.3 mJy with 0.3 and 0.002 mJy with 0.5 and 1. The number of
-    # updates was not higher with 0.5 than with 0.1.
+    # updates was not higher with 0.5 than with 0.1. Cycle control lowers the fraction where
+    # Stokes I does not get fainter any more.
     "polarization_threshold_fraction": 0.5,
     # Each source has its own point spread function. An update that cleans deeper than their
     # differences makes false components, and the cycles do not take all of them away.

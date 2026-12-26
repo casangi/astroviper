@@ -32,13 +32,15 @@ The one coupling is ``polarization_threshold_fraction`` (default 0, off): it
 raises the ``threshold_per_cycle`` of a plane to a fraction of the highest level
 of the polarization planes of its time and channel
 (:func:`per_plane_threshold_per_cycle`). A plane can then wait for a brighter one
-(:func:`record_model_update`), and the no progress stop ends the planes that wait
-once no plane of their time and channel can be cleaned any more
+(:func:`record_model_update`). The fraction gets smaller when the highest level
+does not fall any more (:func:`_follow_levels`), and the no progress stop ends the
+planes that wait once no plane of their time and channel can be cleaned any more
 (:func:`check_convergence`).
 
 The imaging cycle loop continues while *any* plane is still active.
 """
 
+import math
 from collections import namedtuple
 from typing import Any
 
@@ -105,6 +107,20 @@ MODEL_UPDATE_ALGORITHM = 5  # A stop test of the deconvolver itself (Asp)
 # a second identical imaging cycle would follow, and a third. After this many
 # such model updates in a row the plane is stopped with IMAGING_NO_PROGRESS.
 NO_PROGRESS_MODEL_UPDATES = 2
+
+# The highest level of the polarization planes of a channel falls when it gets below this
+# part of its lowest value so far. A model update that reaches its threshold_per_cycle
+# lowers it to the PSF fraction, which is at most 0.8 by default.
+CHANNEL_LEVEL_FALL = 0.8
+# While it does not fall, polarization_threshold_fraction is halved, but not below this. In
+# a test with very extended emission 0.1 from the first model update on gave the smallest
+# errors in Q and U, and V got no false flux.
+LOWEST_POLARIZATION_THRESHOLD_FRACTION = 0.1
+# After so many residual updates without a fall the lowest fraction is in use, whatever the
+# given one is: the first of them costs nothing, and each other one halves the fraction.
+_UPDATES_TO_LOWEST_FRACTION = 1 + math.ceil(
+    -math.log2(LOWEST_POLARIZATION_THRESHOLD_FRACTION)
+)
 
 # max_cycles="auto": the limit is predicted from the dirty image (see
 # resolve_max_cycles).
@@ -878,7 +894,9 @@ def make_cycle_control_state(
         in [0, 1], of the highest level of the polarization planes of its
         time and channel (:func:`per_plane_threshold_per_cycle`); 0 gives
         every plane its own level (default:
-        ``POLARIZATION_THRESHOLD_FRACTION``, 0)
+        ``POLARIZATION_THRESHOLD_FRACTION``, 0). A fraction above
+        ``LOWEST_POLARIZATION_THRESHOLD_FRACTION`` gets smaller while this
+        level does not fall
 
     refinement_fraction : float, optional
         The part of the peak residual down to which a model update cleans the point
@@ -924,6 +942,8 @@ def make_cycle_control_state(
         ``threshold_tolerance``                   float          Relative tolerance of the threshold stop
         ``polarization_threshold_fraction``       float          Lowest ``threshold_per_cycle``, as a fraction of the highest level
         ``refinement_fraction``                   float or None  Part of the peak down to which the known point sources are cleaned
+        ``channel_level``                         float array    Lowest value so far of the highest level of a time and channel (Jy)
+        ``updates_since_channel_level_fell``      int array      Residual updates since it fell (:func:`_follow_levels`)
         ``gain``                                  float          CLEAN loop gain
         ``psf_sidelobe_factor``                   float          Factor on the PSF sidelobe that gives the PSF fraction
         ``min_psf_fraction``                      float          Lower clamp of the PSF fraction
@@ -1032,6 +1052,9 @@ def make_cycle_control_state(
     cycle_control_state["refinement_fraction"] = (
         None if refinement_fraction is None else float(refinement_fraction)
     )
+    # Highest level of every time and channel (allocated lazily, _follow_levels).
+    cycle_control_state["channel_level"] = None
+    cycle_control_state["updates_since_channel_level_fell"] = None
 
     # CLEAN parameters
     cycle_control_state["gain"] = gain
@@ -1098,6 +1121,8 @@ _PLANE_ARRAYS = (
     ("diverged_model_updates", 0, int),
     ("divergence_stopped", False, bool),
     ("stop_code_of_channel", IMAGING_CONTINUE, int),
+    ("channel_level", np.inf, float),
+    ("updates_since_channel_level_fell", 0, int),
 )
 # The two arrays check_refreshed_residual_divergence allocates.
 _REFRESHED_ARRAYS = (
@@ -1132,29 +1157,24 @@ def _plane_level(cycle_control_state, fields, peak="peakres"):
     return psf_fraction * abs(_latest(fields, peak, 0.0))
 
 
-def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
-    """The level the polarization planes of one time and channel share (Jy).
+def _highest_levels(cycle_control_state, imaging_dict, time=None, chan=None):
+    """The highest level of the polarization planes of one time and channel (Jy).
 
-    ``polarization_threshold_fraction`` times the highest level
-    (:func:`_plane_level`) of the polarization planes in ``imaging_dict``. The
-    planes that are not cleaned any more count too: their residual still makes
-    false emission in the others. So does that of a plane with an empty clean
-    mask. With beam models it counts with its peak without the mask
-    (:func:`record_peaks_without_mask`). A level that is not finite does not
-    count: a pixel that is not a number, in the clean mask of a cube plane,
-    makes its peak NaN. The peak of a continuum plane is that of its finite
-    pixels.
+    The level of a plane is that of :func:`_plane_level`. The planes that are not
+    cleaned any more count too: their residual still makes false emission in the
+    others. So does that of a plane with an empty clean mask. With beam models it
+    counts with its peak without the mask (:func:`record_peaks_without_mask`). A
+    level that is not finite does not count: a pixel that is not a number, in the
+    clean mask of a cube plane, makes its peak NaN. The peak of a continuum plane
+    is that of its finite pixels.
 
     Returns
     -------
     dict
-        ``{(time, chan): level}`` for the selected times and channels, empty
-        when ``polarization_threshold_fraction`` is 0.
+        ``{(time, chan): level}`` for the selected times and channels of
+        ``imaging_dict`` that have a plane with a finite level.
     """
-    fraction = cycle_control_state["polarization_threshold_fraction"]
-    shared_levels = {}
-    if fraction == 0:
-        return shared_levels
+    highest_levels = {}
     for key, fields in imaging_dict.items():
         if not matches(key, time, None, chan):
             continue
@@ -1162,8 +1182,77 @@ def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
         level = _plane_level(cycle_control_state, fields, peak)
         if np.isfinite(level):
             group = (key.time, key.chan)
-            shared_levels[group] = max(shared_levels.get(group, 0.0), fraction * level)
-    return shared_levels
+            highest_levels[group] = max(highest_levels.get(group, 0.0), level)
+    return highest_levels
+
+
+def _follow_levels(cycle_control_state, imaging_dict, time=None, chan=None):
+    """Follow the highest level of every time and channel, once per residual update.
+
+    ``imaging_dict`` holds the statistics of the new residual, and
+    ``channel_level`` of the state the lowest value so far of the highest level
+    (:func:`_highest_levels`). A level below ``CHANNEL_LEVEL_FALL`` times this
+    value takes its place, and ``updates_since_channel_level_fell`` is 0 again.
+    Any other level counts as one more residual update without a fall. Without a
+    finite level nothing changes.
+    """
+    lowest = cycle_control_state["channel_level"]
+    n_update = cycle_control_state["updates_since_channel_level_fell"]
+    levels = _highest_levels(cycle_control_state, imaging_dict, time, chan)
+    for group, level in levels.items():
+        # All polarization planes of a time and channel hold the same values.
+        if level < CHANNEL_LEVEL_FALL * lowest[group][0]:
+            lowest[group], n_update[group] = level, 0
+        else:
+            n_update[group] += 1
+
+
+def _fraction_in_use(cycle_control_state, group):
+    """The fraction of their highest level that the polarization planes of the
+    ``(time, chan)`` ``group`` share.
+
+    It is ``polarization_threshold_fraction`` as long as this level falls. The
+    second residual update in a row without a fall (:func:`_follow_levels`)
+    halves it, and so does each later one, down to
+    ``LOWEST_POLARIZATION_THRESHOLD_FRACTION``. A given fraction that is smaller
+    stays as it is.
+
+    Returns
+    -------
+    fraction : float
+    can_fall : bool
+        Whether more residual updates without a fall of the level make it
+        smaller.
+    """
+    given = cycle_control_state["polarization_threshold_fraction"]
+    lowest = min(given, LOWEST_POLARIZATION_THRESHOLD_FRACTION)
+    # All polarization planes of a time and channel hold the same value.
+    n_update = int(cycle_control_state["updates_since_channel_level_fell"][group][0])
+    fraction = max(given * 0.5 ** max(0, n_update - 1), lowest)
+    return fraction, fraction > lowest
+
+
+def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
+    """The level the polarization planes of one time and channel share (Jy).
+
+    A fraction (:func:`_fraction_in_use`) of their highest level
+    (:func:`_highest_levels`).
+
+    Returns
+    -------
+    dict
+        ``{(time, chan): level}`` for the selected times and channels, empty
+        when ``polarization_threshold_fraction`` is 0.
+    """
+    if cycle_control_state["polarization_threshold_fraction"] == 0:
+        return {}
+    # A caller can ask for the limits before the first stop test.
+    _ensure_state(cycle_control_state, imaging_dict)
+    levels = _highest_levels(cycle_control_state, imaging_dict, time, chan)
+    return {
+        group: _fraction_in_use(cycle_control_state, group)[0] * level
+        for group, level in levels.items()
+    }
 
 
 def _plane_threshold_per_cycle(cycle_control_state, key, fields, shared_levels):
@@ -1260,8 +1349,10 @@ def _waiting_planes(cycle_control_state, imaging_dict, cleaned):
             plane_threshold(cycle_control_state, int(key.pol))
             * (1 + cycle_control_state["threshold_tolerance"]),
         )
+        group = (key.time, key.chan)
+        _, can_fall = _fraction_in_use(cycle_control_state, group)
         if (
-            (key.time, key.chan) in cleaned_groups
+            (group in cleaned_groups or can_fall)
             and key not in cleaned
             and (
                 _latest(fields, "masksum", 0) == 0
@@ -1438,8 +1529,8 @@ def calculate_per_cycle_limits(
     4. Calculate PSF fraction = max_psf_sidelobe * psf_sidelobe_factor
     5. Clamp PSF fraction to [min_psf_fraction, max_psf_fraction]
     6. threshold_per_cycle = max(psf_fraction * peak_residual, threshold)
-    7. With a polarization_threshold_fraction above 0, raise it to that
-       fraction of the highest level of the polarization planes of the
+    7. With a polarization_threshold_fraction above 0, raise it to the
+       fraction in use of the highest level of the polarization planes of the
        selected times and channels (:func:`per_plane_threshold_per_cycle`).
        This matters for a selected pol only: over all of them the value of
        step 6 is not below any level
@@ -1536,10 +1627,12 @@ def per_plane_threshold_per_cycle(
         level_p = psf_fraction_p * peak_residual_p
         threshold_per_cycle_p = max(
             level_p,
-            polarization_threshold_fraction * max_q level_q,
+            fraction * max_q level_q,
             threshold_p,
         )
 
+    ``fraction`` is ``polarization_threshold_fraction``, or less while
+    ``max_q level_q`` does not fall (:func:`_shared_levels`).
     With a ``polarization_threshold_fraction`` of 0 (the default) every plane
     has its own level, floored at the absolute user ``threshold``. In a wide
     field the sidelobes of a source depend on its place, so a model update
@@ -1556,8 +1649,9 @@ def per_plane_threshold_per_cycle(
     (:func:`record_peaks_without_mask`). A level that is not finite does not
     count.
 
-    A plane uses only the peaks of its own time and channel, whose
-    polarization planes are always in one task, so the result is independent
+    A plane uses only the peaks of its own time and channel, and for
+    ``fraction`` also those after the earlier residual updates. The polarization
+    planes of a channel are always in one task, so the result is independent
     of how the cube was chunked across tasks. Planes not present in
     ``imaging_dict`` fall back to the representative scalar
     threshold_per_cycle from :func:`calculate_per_cycle_limits`.
@@ -1666,6 +1760,11 @@ def resolve_max_cycles(
     million). The limit grows only with ``ln(P0 / L)``: on the same
     prediction, ``NOISY_CYCLE_SAFETY * n`` cycles bring the peak down to
     ``P0 * (L / P0)**NOISY_CYCLE_SAFETY``.
+    A ``polarization_threshold_fraction`` ``F`` above
+    ``LOWEST_POLARIZATION_THRESHOLD_FRACTION`` (0.1) raises the limits: to
+    ``n + EXTRA_CYCLES + w`` against the threshold, and to at least
+    ``n + 1 + w`` against the sensitivity, with
+    ``w = predicted_imaging_cycles(F, 0.1, f)``.
     ``max_cycles`` becomes the largest limit over the planes, at least 1,
     and from then on counts down like a number given by the caller. A
     plane nothing can be predicted for is left out: one without a pixel
@@ -1673,16 +1772,17 @@ def resolve_max_cycles(
     finite (an infinite sensitivity: no data), or with a PSF fraction
     that is not a number.
 
-    Without a ``max_iter_per_cycle``, a small
-    ``polarization_threshold_fraction`` (0.1, for example) needs no higher
-    limit: the plane with the highest level of a channel is never raised, and
-    the polarization planes of a channel have nearly one PSF fraction, so a
-    plane that waited reaches its ``L``, or the level it shares with the
-    brighter plane, at most one model update after the largest ``n``. With a
-    fraction near 1 a plane waits until the brighter one is nearly finished,
-    and with a ``max_iter_per_cycle`` a model update can end above its
-    ``threshold_per_cycle``; then the limit can end the plane that waited above
-    its ``L``.
+    These limits leave room for a plane that waits for a brighter one. The
+    plane with the highest level of a channel is never raised, and the
+    polarization planes of a channel have nearly one PSF fraction. So with a
+    fraction of up to 0.1 a plane that waited reaches its ``L``, or the level it
+    shares with the brighter plane, at most one model update after the largest
+    ``n``. With a larger one it can wait until the brighter plane is finished.
+    About ``w`` more model updates then clean it down from ``F`` to 0.1 of the
+    level of this plane: up to two more where ``f`` is below 0.5, because one
+    update only halves the fraction. With a ``max_iter_per_cycle`` a model update
+    can end above its ``threshold_per_cycle``: then the limit can end the plane
+    above its ``L``.
 
     Parameters
     ----------
@@ -1709,6 +1809,7 @@ def resolve_max_cycles(
     """
     if not _is_auto_max_cycles(cycle_control_state["max_cycles"]):
         return cycle_control_state["max_cycles"]
+    shared_fraction = cycle_control_state["polarization_threshold_fraction"]
     limits = {}
     for key, fields in imaging_dict.items():
         idx = _key_index(key)
@@ -1734,9 +1835,17 @@ def resolve_max_cycles(
         ):
             limits[idx] = None
             continue
-        cycles = 1 if fraction <= 0 else predicted_imaging_cycles(peak, level, fraction)
+        cycles, cycles_after_wait = 1, 0
+        if fraction > 0:
+            cycles = predicted_imaging_cycles(peak, level, fraction)
+            if shared_fraction > LOWEST_POLARIZATION_THRESHOLD_FRACTION:
+                cycles_after_wait = predicted_imaging_cycles(
+                    shared_fraction, LOWEST_POLARIZATION_THRESHOLD_FRACTION, fraction
+                )
         limits[idx] = (
-            cycles + EXTRA_CYCLES if threshold > 0 else NOISY_CYCLE_SAFETY * cycles
+            cycles + EXTRA_CYCLES + cycles_after_wait
+            if threshold > 0
+            else max(NOISY_CYCLE_SAFETY * cycles, cycles + 1 + cycles_after_wait)
         )
     cycle_control_state["max_cycles_auto"] = limits
     cycle_control_state["max_cycles"] = max(
@@ -1826,7 +1935,9 @@ def check_convergence(
        stop also comes before a further model update, for all planes of a time
        and channel that are left, once none of them has a peak above its
        ``threshold_per_cycle``: a brighter plane that has ended sets this
-       level, so no model update lowers it any more.
+       level, so no model update lowers it any more. The fraction first goes
+       to its lowest value (``LOWEST_POLARIZATION_THRESHOLD_FRACTION``), and
+       the planes go on if one of them is then above it.
 
     Model update Stopping Criteria:
     -------------------------------
@@ -1967,8 +2078,20 @@ def check_convergence(
 
         cycle_control_state["stop_code_imaging"][idx] = maj
 
-    # The planes that share a level end together, before a residual update that
-    # would find the same residual.
+    if (
+        cycle_control_state["polarization_threshold_fraction"] > 0
+        and not model_update_ran
+    ):
+        _follow_levels(cycle_control_state, imaging_dict, time, chan)
+    # Waiting does not help the planes that share a level if none of them is
+    # above it: their fraction is the lowest one at once.
+    for key in _planes_at_rest(cycle_control_state, imaging_dict):
+        if key in selected:
+            cycle_control_state["updates_since_channel_level_fell"][
+                key.time, key.chan
+            ] = _UPDATES_TO_LOWEST_FRACTION
+    # If they are not above this level, either, they end together, before a
+    # residual update that would find the same residual.
     for key in _planes_at_rest(cycle_control_state, imaging_dict):
         if key in selected:
             cycle_control_state["stop_code_imaging"][_key_index(key)] = (
@@ -2052,17 +2175,26 @@ def record_model_update(
     (``has_changed``), whatever the deconvolver has counted.
 
     With a fraction above 0 a plane can also wait for a brighter one. It waits
-    when nothing was subtracted from it, a component was subtracted from
-    another polarization plane of its time and channel, and its clean mask was
-    empty or its peak at the start of the model update was above 0 and at most
-    the larger of ``threshold_per_cycle`` and
-    ``threshold * (1 + threshold_tolerance)``. Cleaning the other plane can lower
-    the level they share, lift the waiting plane above its ``threshold``, or
-    uncover emission for its automatic mask, so that a later model update cleans
-    it. Its run of model updates without progress therefore starts again at 0.
-    Its own residual changes only by rounding, and a fall of its entropy by
-    rounding must not stop it before it is cleaned, so its highest entropy
-    (``max_entropy``) is forgotten.
+    when three things are true:
+
+    - nothing was subtracted from it;
+    - its clean mask was empty, or its peak at the start of the model update was
+      above 0 and at most the larger of ``threshold_per_cycle`` and
+      ``threshold * (1 + threshold_tolerance)``;
+    - a component was subtracted from another polarization plane of its time and
+      channel, or the fraction that they share can still fall
+      (:func:`_fraction_in_use`).
+
+    Cleaning the other plane can lower the level they share, lift the waiting
+    plane above its ``threshold``, or uncover emission for its automatic mask. A
+    smaller fraction lowers this level, too. So a later model update can clean
+    the plane, and its run of model updates without progress starts again at 0.
+    Where no model update changes the brighter plane, that one ends, and the
+    others go on with a smaller fraction.
+
+    The residual of a waiting plane changes only by rounding. A fall of its
+    entropy by rounding must not stop it before it is cleaned, so its highest
+    entropy (``max_entropy``) is forgotten.
 
     Parameters
     ----------

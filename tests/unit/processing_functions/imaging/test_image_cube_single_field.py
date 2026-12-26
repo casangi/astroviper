@@ -543,9 +543,34 @@ def test_no_polarization_is_cleaned_beside_a_bright_stokes_i_with_an_empty_mask(
     assert of_q["stop_code"].imaging == 4  # no progress
 
 
+def test_q_u_and_v_do_not_wait_for_a_stokes_i_that_hardly_falls():
+    """Each model update takes 1 % of the strongest source away. The part of the level of
+    Stokes I below which no other plane is cleaned falls from a half to a tenth, once the
+    residual of I has not become much smaller for two residual updates in a row."""
+    _, _, record = field.image(
+        [_observation("circular")],
+        cycle_controls={"gain": 0.01, "max_iter_per_cycle": 1, "max_cycles": 6},
+        restore=False,
+    )
+    psf_fraction = field.CYCLE_CONTROLS["max_psf_fraction"]
+    levels = [
+        psf_fraction * np.abs(record[0, polarization, 0]["start_peakres"])
+        for polarization in range(4)
+    ]
+    assert levels[0][-1] > 0.9 * levels[0][0]
+    shared = levels[0] * np.array([0.5, 0.5, 0.25, 0.125, 0.1, 0.1])
+    for polarization in (1, 2, 3):
+        np.testing.assert_allclose(
+            record[0, polarization, 0]["threshold_per_cycle"],
+            np.maximum(levels[polarization], shared),
+            rtol=1e-6,
+        )
+    assert levels[3][-1] < 0.5 * shared[-1]
+
+
 def test_the_cycles_end_where_the_model_can_not_change_any_more():
-    """In single precision, without a threshold: the components of the last model update are
-    smaller than the rounding of the pixels of the sky model."""
+    """In single precision, without a threshold: in the end the components of Stokes I are
+    smaller than the rounding of the pixels of its sky model."""
     ms_xdt = field.observe()
 
     def image(max_cycles):
@@ -558,13 +583,15 @@ def test_the_cycles_end_where_the_model_can_not_change_any_more():
         return img_xds, timing_df.n_cycles.item(), record
 
     img_xds, n_cycles, record = image(40)
-    assert 10 < n_cycles < 20
+    assert 10 < n_cycles < 30
     for fields in record.values():
         assert fields["stop_code"].imaging == 4  # no progress
         assert abs(fields["peakres"][-1]) < 1e-7
     assert record[(0, 0, 0)]["iter_done"][-2] > 0
     before_the_last, _, _ = image(n_cycles - 1)
-    assert np.array_equal(img_xds.SKY_MODEL, before_the_last.SKY_MODEL)
+    assert np.array_equal(
+        img_xds.SKY_MODEL[0, 0, 0], before_the_last.SKY_MODEL[0, 0, 0]
+    )
 
 
 def test_a_crowded_field():

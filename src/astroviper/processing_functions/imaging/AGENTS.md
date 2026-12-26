@@ -167,8 +167,12 @@ and parallactic angle.
   deconvolver gets each step as a mask and a level, so its kernels know nothing of this.
   Only for deconvolvers that clean single pixels: Asp gives a source components of another
   size in each update.
-- For the same reason a change of the model can be too long, most of all where the
-  emission is extended: then the residual grows from cycle to cycle. `imaging_cycle`
+- The beams turn a part of Stokes I into Q, U and V, so no plane is cleaned below a part of
+  the highest level of its channel (`polarization_threshold_fraction`). Where this level does
+  not fall any more, waiting does not help: the part gets smaller (`_follow_levels` in
+  `cycle_control.py`).
+- Because each source has its own PSF, a change of the model can be too long, most of all
+  where the emission is extended: then the residual grows from cycle to cycle. `imaging_cycle`
   calls `remember_model_step` before each model update and `take_model_step` after the
   residual update that follows it. The two residual images tell the best part of the
   change, for each plane alone. A shortened plane has a residual image that is mixed

@@ -154,6 +154,10 @@ def image_cube_mosaic(
           threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
           and ``NOISY_CYCLE_SAFETY`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          With a ``polarization_threshold_fraction`` ``F`` above 0.1 a plane that
+          has waited for a brighter one needs about
+          ``w = ceil(ln(F / 0.1) / ln(1 / f))`` cycles more: the limits are then
+          ``n + 3 + w`` and at least ``n + 1 + w``.
           The sensitivity is the thermal noise of the plane when the weights
           are absolute (``WEIGHT = 1 / sigma**2``). With unit weights, as a
           simulation without noise writes them, it is not a noise level but
@@ -197,16 +201,19 @@ def image_cube_mosaic(
           a part of a bright source of Stokes I there, and the polarized response
           of the beam puts some of it into Q, U and V, which get false emission if
           they are cleaned below this pattern. A plane whose peak is not above the
-          raised value waits until the brighter plane is cleaned further. If that
-          plane is finished first, the waiting plane ends above its ``threshold``,
-          with the no progress stop code (4). With ``beam_models`` a plane with an
-          empty clean mask counts, too, with its largest residual inside
-          ``primary_beam_limit``: it is never cleaned, and its pattern stays in the
-          other planes. Extended emission whose Stokes I gets smaller slowly keeps
-          Q and U waiting for many cycles. In a test with such emission 0.1 halved
-          the errors of Q and U after 25 model updates (0.29 and 0.32 in place of
-          0.55 and 0.57 of the rms of the true image), and V got no false flux.
-          Default 0, with ``beam_models`` 0.5
+          raised value waits until the brighter plane is cleaned further. It does
+          not wait for a plane that stands still, as Stokes I can with very
+          extended emission: if the highest value stays above 0.8 times its lowest
+          one so far in two residual updates in a row, the fraction is halved, and
+          again after each further one, down to 0.1 (a smaller one that is given
+          stays as it is). When the value falls, the fraction is the given one
+          again. If no plane that goes on has a peak above its
+          ``threshold_per_cycle``, the fraction is 0.1 at once, and planes that are
+          still not above it end above their ``threshold``, with the no progress
+          stop code (4). With ``beam_models`` a plane with an empty clean mask
+          counts, too, with its largest residual inside ``primary_beam_limit``: it
+          is never cleaned, and its pattern stays in the other planes. Default 0,
+          with ``beam_models`` 0.5
           (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
           No CASA equivalent.
@@ -284,7 +291,7 @@ def image_cube_mosaic(
           faint source, and a component beside it would stay in the model.
           Everything else is cleaned down to ``threshold_per_cycle`` only. In
           tests without noise on 104 fields with 20 sources at the centres of
-          pixels all but one were ready after 13 to 38 cycles. With one level 97
+          pixels all but one were ready after 13 to 30 cycles. With one level 97
           were not ready after 40. A source between the pixels needs components
           at several of them, and keeps an error. In four mosaics with such
           sources and noise the largest error was 0.4 to 1 times that with one
@@ -442,13 +449,15 @@ def image_cube_mosaic(
         is stopped with the no progress stop code at the next stop test, so
         an all-zero plane cannot keep its channel cycling. With a
         ``polarization_threshold_fraction`` above 0, model updates that subtract
-        nothing from a plane count instead, but not while it waits for a
-        brighter polarization plane. With ``beam_models`` those that leave the
-        sky model of a plane as it was count, too, for example with components
-        smaller than the rounding of its pixels. The polarization planes of a
-        time and channel that still go on are all stopped at once, before
-        another model update, when none of them has a peak above its
-        ``threshold_per_cycle``.
+        nothing from a plane count instead, but not while it waits: its peak is
+        not above its ``threshold_per_cycle``, and a brighter polarization plane
+        is still cleaned or the fraction can still get smaller. With
+        ``beam_models`` those that leave the sky model of a plane as it was
+        count, too, for example with components smaller than the rounding of its
+        pixels. The polarization planes of a time and channel that still go on
+        are all stopped at once, before another model update, when none of them
+        has a peak above its ``threshold_per_cycle`` with the lowest fraction,
+        0.1 or a smaller one that is given.
 
         Derived per plane before each model update (not set by the caller):
         ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,

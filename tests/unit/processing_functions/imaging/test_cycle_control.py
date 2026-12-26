@@ -13,6 +13,7 @@ Tests cover:
 - Full imaging cycle workflows
 """
 
+import itertools
 import re
 import unittest
 
@@ -3696,13 +3697,14 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
             )
         return rd
 
-    def _image(self, peaks, asp=False, **controls):
+    def _image(self, peaks, asp=False, stuck=False, **controls):
         """Imaging cycles on numbers, with a PSF fraction of 0.3: a model update
         brings every plane down to its ``threshold_per_cycle`` and the residual
-        update finds that peak. Asp counts components with a scale, and one
-        iteration more, the one that finds the plane there. Returns the state and
-        the peaks after every residual update, shape (residual update, time,
-        chan, pol)."""
+        update finds that peak. Nothing is subtracted from the planes that are
+        ``stuck``, shape (time, chan, pol). Asp counts components with a scale,
+        and one iteration more, the one that finds the plane there. Returns the
+        state and the peaks after every residual update, shape (residual update,
+        time, chan, pol)."""
         controller = make_cycle_control_state(
             **{
                 "max_iter": 1000,
@@ -3721,7 +3723,9 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
             limits, threshold_per_cycle = get_per_cycle_limits(
                 controller, residual_record
             )
-            components = 5 * ((limits > 0) & (start > threshold_per_cycle))
+            components = 5 * (
+                (limits > 0) & (start > threshold_per_cycle) & np.logical_not(stuck)
+            )
             residuals.append(np.where(components, threshold_per_cycle, start))
             counts = {"iter_done": components, "n_point_components": components}
             if asp:
@@ -3828,23 +3832,93 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
                     )
 
     def test_the_cycles_end_when_no_plane_is_cleaned(self):
-        """Stokes Q lies below the level it shares with I, which has reached its
-        threshold. The stop test that finds this ends Q: the I of the second
-        channel needs six model updates, and no seventh follows."""
-        for asp in (False, True):
-            with self.subTest(asp=asp):
+        """Stokes Q lies below the level it shares with I (0.06 Jy), which has
+        reached its threshold. The stop test that finds this lets Q go on with a
+        tenth of this level. It ends Q if this is not enough. The I of the second
+        channel needs six model updates."""
+        for asp, (peak_q, last_q, n_model_update) in itertools.product(
+            (False, True), ((0.005, 0.005, 6), (0.01, 0.006, 7))
+        ):
+            with self.subTest(asp=asp, peak_q=peak_q):
                 controller, residuals = self._image(
-                    [[[0.5, 0.01], [100.0, 0.01]]],
+                    [[[0.5, peak_q], [100.0, peak_q]]],
                     asp=asp,
                     threshold=[0.2, 1e-4],
                     polarization_threshold_fraction=1,
                 )
-                np.testing.assert_array_equal(residuals[-1], [[[0.2, 0.01]] * 2])
+                np.testing.assert_allclose(
+                    residuals[-1], [[[0.2, last_q]] * 2], rtol=1e-12
+                )
                 np.testing.assert_array_equal(
                     controller["stop_code_imaging"],
                     [[[IMAGING_THRESHOLD, IMAGING_NO_PROGRESS]] * 2],
                 )
-                self.assertEqual(controller["cycles_done"], 6)
+                self.assertEqual(controller["cycles_done"], n_model_update)
+
+    def test_no_plane_ends_while_its_fraction_can_fall(self):
+        """No model update changes Stokes I (1 Jy), and Q lies below the level it
+        shares with I. After two of them I ends, but Q goes on with a smaller
+        fraction: to its threshold, or to a tenth of the level of I. This is the
+        same beside a second channel that needs more model updates."""
+        for threshold_q, last_q, code_q in (
+            (0.04, [0.075, 0.04], IMAGING_THRESHOLD),
+            (1e-3, [0.075, 0.0375, 0.03], IMAGING_NO_PROGRESS),
+        ):
+            expected = np.array([0.12] * 3 + last_q)
+            for n_channel in (1, 2):
+                with self.subTest(threshold_q=threshold_q, n_channel=n_channel):
+                    controller, residuals = self._image(
+                        [[[1.0, 0.12], [100.0, 0.01]][:n_channel]],
+                        stuck=[[[True, False], [False, False]][:n_channel]],
+                        threshold=[1e-3, threshold_q],
+                        polarization_threshold_fraction=0.5,
+                    )
+                    self.assertTrue((residuals[:, 0, 0, 0] == 1.0).all())
+                    of_q = residuals[:, 0, 0, 1]
+                    np.testing.assert_allclose(of_q[: len(expected)], expected)
+                    self.assertTrue((of_q[len(expected) :] == of_q[-1]).all())
+                    self.assertEqual(len(of_q) > len(expected), n_channel == 2)
+                    self.assertEqual(
+                        controller["stop_code_imaging"][0, 0].tolist(),
+                        [IMAGING_NO_PROGRESS, code_q],
+                    )
+
+    def test_the_fraction_while_the_highest_level_does_not_fall(self):
+        """The first residual update without a fall costs nothing. Each other one
+        halves the fraction, down to 0.1 or a smaller value of the user, until the
+        level falls again. Each channel has its own fraction."""
+        peaks = {
+            # A fall is one below 0.8 times the lowest value so far.
+            0: [1, 0.7, 0.6, 0.65, 0.57, 0.69, 0.57, 0.5, 0.41, 0.41],
+            # In the third residual update no peak is a number: it does not count.
+            1: [2, 1.9, np.nan, 1.8, 1.7, 1.7, 1.7, 1.7, 9, 0.1],
+            2: [1, 0.7, 0.5, 0.3, 0.2, 0.1, 0.07, 0.05, 0.03, 0.02],
+        }
+        falls = {
+            0: [1, 1, 1, 1 / 2, 1 / 4, 1 / 8, 1 / 16, 1, 1, 1 / 2],
+            1: [1, 1, np.nan, 1 / 2, 1 / 4, 1 / 8, 1 / 16, 1 / 32, 1 / 64, 1],
+            2: [1] * 10,
+        }
+        highest = np.array(list(peaks.values()), dtype=float).T
+        halved = np.array(list(falls.values())).T
+        for fraction in (0, 0.05, 0.1, 0.3, 0.5, 1):
+            controller = make_cycle_control_state(
+                max_iter=1000,
+                psf_sidelobe_factor=1.0,
+                polarization_threshold_fraction=fraction,
+            )
+            in_use = np.maximum(fraction * halved, min(fraction, 0.1))
+            for peak_i, expected in zip(highest, in_use, strict=True):
+                record = self._record(np.stack([peak_i, 1e-3 * peak_i], -1)[None])
+                check_convergence(controller, record)
+                self.assertTrue((controller["stop_code_imaging"] == 0).all())
+                _, threshold_per_cycle = get_per_cycle_limits(controller, record)
+                np.testing.assert_allclose(
+                    threshold_per_cycle[0] / (0.3 * peak_i[:, None]),
+                    np.stack([1 + 0 * expected, np.maximum(expected, 1e-3)], -1),
+                    rtol=1e-12,
+                    err_msg=f"{fraction}",
+                )
 
     def test_planes_at_rest_end_before_a_model_update(self):
         """A stop test ends the planes that are left in a time and channel when
@@ -3953,13 +4027,15 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
         )
 
     def test_a_bright_plane_with_an_empty_mask(self):
-        """Stokes I is never cleaned. With its peak in the record Q waits for it, and
-        the cycles end at once. Without it Q is cleaned down to its own level."""
+        """Stokes I is never cleaned. With its peak in the record Q does not wait for
+        it, but is not cleaned below a tenth of its level: if Q lies below, the cycles
+        end at once. Without this peak Q is cleaned down to its own level."""
         record = self._record(np.array([[[0.0, 0.1]]]))
-        for peak_i, threshold_q, codes in (
-            (None, 0.03, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
-            (1.0, 0.15, [IMAGING_ZERO_MASK, IMAGING_NO_PROGRESS]),
-            (np.nan, 0.03, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
+        for peak_i, first, threshold_q, codes in (
+            (None, 0.03, 0.03, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
+            (2.0, 0.3, 0.06, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
+            (4.0, 0.6, 0.12, [IMAGING_ZERO_MASK, IMAGING_NO_PROGRESS]),
+            (np.nan, 0.03, 0.03, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
         ):
             controller = make_cycle_control_state(
                 max_iter=1000,
@@ -3969,9 +4045,11 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
             if peak_i is not None:
                 record[Key(0, 0, 0)]["peakres_empty_mask"] = peak_i
             _, threshold_per_cycle = get_per_cycle_limits(controller, record)
-            self.assertAlmostEqual(threshold_per_cycle[0, 0, 1], threshold_q)
+            self.assertAlmostEqual(threshold_per_cycle[0, 0, 1], first)
             check_convergence(controller, record)
             self.assertEqual(controller["stop_code_imaging"][0, 0].tolist(), codes)
+            _, threshold_per_cycle = get_per_cycle_limits(controller, record)
+            self.assertAlmostEqual(threshold_per_cycle[0, 0, 1], threshold_q)
 
     def test_the_entropy_of_a_waiting_plane_is_not_followed(self):
         """In single precision the residual of a waiting plane changes by
@@ -4025,32 +4103,42 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
 
     def test_the_automatic_limit_leaves_room_for_the_wait(self):
         """With ``max_cycles="auto"`` no plane is left above its threshold and
-        the shared level. A plane that waited needs at most one model update
-        more than the largest prediction of the planes."""
-        extra = set()
-        for fraction in (0.1, 1):
+        a tenth of the highest level. A plane that waited needs at most one model
+        update more than the largest prediction of the planes. With a fraction
+        above 0.1 it needs those that bring it from there to a tenth of the
+        highest level, too, each by the PSF fraction."""
+        for fraction, psf_fraction, largest_extra in (
+            (0.1, 0.3, 1),
+            (0.1, 0.8, 1),
+            (0.5, 0.3, 1 + 2),
+            (0.5, 0.5, 1 + 3),
+            (0.5, 0.8, 1 + 8),
+            (1, 0.8, 1 + 11),
+        ):
+            extra = set()
             for threshold in ([1e-3, 1e-3], [1e-2, 1e-4], [1e-4, 1e-2]):
                 for peak_q in np.geomspace(1e-4, 1, 9):
                     controller, residuals = self._image(
                         [[[1.0, peak_q]]],
                         max_cycles="auto",
                         threshold=threshold,
+                        psf_sidelobe_factor=psf_fraction / 0.3,
                         polarization_threshold_fraction=fraction,
                     )
                     last = residuals[-1, 0, 0]
-                    rest = np.maximum(threshold, fraction * 0.3 * last.max())
+                    rest = np.maximum(threshold, 0.1 * psf_fraction * last.max())
                     self.assertTrue((last <= rest * (1 + THRESHOLD_TOLERANCE)).all())
                     cleaned = (np.diff(residuals, axis=0) != 0).any(axis=-1).sum()
                     extra.add(
                         cleaned
                         - max(
-                            predicted_imaging_cycles(peak, level, 0.3)
+                            predicted_imaging_cycles(peak, level, psf_fraction)
                             for peak, level in zip(
                                 (1.0, peak_q), threshold, strict=True
                             )
                         )
                     )
-        self.assertEqual(max(extra), 1)
+            self.assertEqual(max(extra), largest_extra, (fraction, psf_fraction))
 
     def test_state_and_default(self):
         name = "polarization_threshold_fraction"

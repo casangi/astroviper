@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging import utils
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.residual_update import take_model_step
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
@@ -312,8 +313,11 @@ def test_the_residual_of_a_shortened_change_leaves_no_trace(
 ):
     """Each change is twice too long. The stop test then looks at a mixed residual image
     first, and at the right one if it would stop the run. Here the entropy, made by hand,
-    falls in each mixed image, but it rises from one right image to the next."""
+    falls in each mixed image, but it rises from one right image to the next. The highest
+    level of the polarization planes falls from one right image to the next, too, but not
+    from a mixed one to the right one, which is nearly the same."""
     entropies = iter([1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0])
+    states, make_state = [], utils.make_cycle_control_state_from_params
     model_update, residual_imaging_dict = (
         getattr(IMAGERS["cube_single_field"], name)
         for name in ("model_update", "residual_imaging_dict")
@@ -333,18 +337,25 @@ def test_the_residual_of_a_shortened_change_leaves_no_trace(
         return imaging_dict
 
     _replace_method(monkeypatch, "cube_single_field", "model_update", twice_too_long)
+
+    def kept_state(*args, **kwargs):
+        states.append(make_state(*args, **kwargs))
+        return states[-1]
+
     _replace_method(
         monkeypatch, "cube_single_field", "residual_imaging_dict", with_entropy
     )
+    monkeypatch.setattr(utils, "make_cycle_control_state_from_params", kept_state)
     _, timing_df, record = field.image(
         [measurement_set],
         gridder="w_projection",
         cycle_controls={
             "max_cycles": 3,
             "entropy_stop": True,
-            "polarization_threshold_fraction": 0.0,
+            "polarization_threshold_fraction": 0.05,
         },
     )
     assert list(entropies) == []
     assert timing_df.n_cycles.item() == 3
     assert {fields["stop_code"].imaging for fields in record.values()} == {9}
+    assert np.all(states[-1]["updates_since_channel_level_fell"] == 0)

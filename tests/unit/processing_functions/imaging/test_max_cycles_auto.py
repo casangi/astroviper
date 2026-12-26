@@ -7,7 +7,8 @@ that bring its peak residual ``P0`` down to a level ``L``,
 ``n = predicted_imaging_cycles(P0, L, f)`` with ``f`` its PSF fraction, and
 takes ``n + EXTRA_CYCLES`` when ``L`` is its threshold or
 ``NOISY_CYCLE_SAFETY * n`` when ``L`` is its theoretical point source
-sensitivity (threshold 0), worked out from the weights. The channel's
+sensitivity (threshold 0), worked out from the weights. A
+``polarization_threshold_fraction`` above 0.1 raises both. The channel's
 ``max_cycles`` is the largest of these limits and then counts down like a
 number. Tested on the controller with synthetic records, on an image dataset
 and a processing set (the clean mask and the sensitivity) and on small
@@ -225,6 +226,27 @@ class TestResolveMaxCycles:
         resolve_max_cycles(controller, record, sensitivity=noise)
         assert controller["max_cycles"] == limit_q
         assert controller["max_cycles_auto"] == {(0, 0, 0): limit_i, (0, 0, 1): limit_q}
+
+    @pytest.mark.parametrize(
+        "fraction, cycles_after_wait", [(0.1, 0), (0.3, 5), (0.5, 8), (1.0, 11)]
+    )
+    def test_room_for_a_plane_that_waits(self, fraction, cycles_after_wait):
+        """With a PSF fraction of 0.8 four cycles bring a peak to half its value. A
+        plane that waited comes down from ``polarization_threshold_fraction`` to 0.1
+        of the level of the brighter plane, which takes as many cycles more as
+        there are factors of 0.8 between the two."""
+        assert 0.8**cycles_after_wait * fraction <= 0.1 * (1 + 1e-12)
+        assert fraction == 0.1 or 0.8 ** (cycles_after_wait - 1) * fraction > 0.1
+        record = _dirty_record({(0, 0, 0): (1.0, 0.8, 100)})
+        noise = np.full((1, 1, 1), 0.5)
+        for threshold, expected in (
+            (0.5, 4 + EXTRA_CYCLES + cycles_after_wait),
+            (0.0, max(4 * NOISY_CYCLE_SAFETY, 4 + 1 + cycles_after_wait)),
+        ):
+            controller = _controller(
+                threshold=threshold, polarization_threshold_fraction=fraction
+            )
+            assert resolve_max_cycles(controller, record, sensitivity=noise) == expected
 
     def test_planes_without_a_prediction_are_left_out(self):
         controller = _controller(threshold=0.0)
