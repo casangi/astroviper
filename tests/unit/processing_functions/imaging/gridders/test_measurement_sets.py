@@ -122,9 +122,10 @@ def _maps_to_one_plane(ps_xdt):
 def test_a_gridder_without_layers_gets_contiguous_double_weights(
     n_taylor_terms, as_stored, method, monkeypatch
 ):
-    """Its fast kernels take no others. So it gets them for each Taylor term of an image and of a
-    point spread function, whatever the type and the order of the weights in memory. Weights
-    that are like this already, here those of the first of three sets, are not copied."""
+    """``grid=gpu`` takes no others. So the gridder gets them for each Taylor term of an image
+    and of a point spread function, whatever the type and the order of the weights in memory.
+    Weights that are like this already, here those of the first of three sets, are not
+    copied."""
     case, gridder = layered_case("w_projection"), GRIDDERS["anti_alias"]
     products = gridder.make_gcf_xds(None, 1.2)
     maps = _maps_to_one_plane(case.parts)

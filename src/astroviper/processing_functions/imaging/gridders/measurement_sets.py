@@ -86,8 +86,8 @@ def grid_measurement_sets(
                 planes = np.s_[:, plane : plane + 1]
                 grid_of_plane = grid[planes]
                 sum_of_weights = np.zeros_like(normalization[planes])
-                # A gridder takes contiguous float64 weights, and its fast kernels no others.
-                # Those of the data can have another type or another order in memory.
+                # A gridder takes contiguous float64 weights, and grid=gpu no others. Those of
+                # the data can have another type or another order in memory.
                 is_ready = of_plane.dtype == np.float64 and of_plane.flags.c_contiguous
                 if np.any(factor != 1.0) or not is_ready:
                     if weighted is None:
