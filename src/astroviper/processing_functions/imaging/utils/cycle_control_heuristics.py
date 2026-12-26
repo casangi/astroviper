@@ -97,15 +97,16 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # with 0.52, and none had more than 1e-7 Jy with 0.6.
     "min_psf_fraction": 0.5,
     # With 0.5 alone a field with many sources needs many updates, because each of them leaves
-    # half of every source. The known point sources can be cleaned deeper without false
-    # components (model_update_levels.py). Measured without noise in 52 fields with 20 sources
-    # of 1 Jy to 1 mJy at the centres of pixels, half of them at the declination 0 and half at
-    # -40 degrees: all had a residual of 1e-6 Jy after 13 to 38 updates. With one level 46 of
-    # them were not ready after 40. In half of the fields the restored image was right to 2e-6
-    # Jy (8e-6 Jy at -40 degrees) instead of 1e-3 Jy (3e-4 Jy), and in all of them to 8e-5 Jy
-    # instead of 4e-3 Jy. 0.05 gave about the same. With the sources between the pixels no
-    # field was ready after 40 updates. In the median of 26 fields the largest error was then
-    # 0.7 times that with one level, and the rms error 0.9 times.
+    # half of every source. The known point sources can be cleaned deeper, and then there are
+    # fewer false components (model_update_levels.py). Measured without noise in 104 fields
+    # with 20 sources of 1 Jy to 1 mJy at the centres of pixels, half of them at the
+    # declination 0 and half at -40 degrees: all but one had a residual of 1e-6 Jy after 13 to
+    # 38 updates. With one level 97 of them were not ready after 40. In half of the fields the
+    # restored image was right to 2e-6 Jy (5e-6 Jy at -40 degrees) instead of 8e-4 Jy (3e-4
+    # Jy), and in all of them to 3e-4 Jy instead of 4e-3 Jy. 0.05 gave about the same in 52 of
+    # them. With the sources between the pixels no field was ready after 40 updates. In the
+    # median of 26 fields the largest error was then 0.7 times that with one level, and the rms
+    # error 0.9 times.
     "refinement_fraction": 0.1,
     # Only Stokes I. Asp starts with wide components that have the shape of the residual. In
     # a plane with both signs they add false flux, on the scales that no baseline measures,

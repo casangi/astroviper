@@ -459,8 +459,8 @@ def image_cube_single_field(
           Below that level the sidelobes of the other sources move the peak of a
           faint source, and a component beside it would stay in the model.
           Everything else is cleaned down to ``threshold_per_cycle`` only. In
-          tests without noise on 52 fields with 20 sources at the centres of
-          pixels all were ready after 13 to 38 cycles. With one level 46 of them
+          tests without noise on 104 fields with 20 sources at the centres of
+          pixels all but one were ready after 13 to 38 cycles. With one level 97
           were not ready after 40. A source between the pixels needs components
           at several of them, and keeps an error. In four mosaics with such
           sources and noise the largest error was 0.4 to 1 times that with one

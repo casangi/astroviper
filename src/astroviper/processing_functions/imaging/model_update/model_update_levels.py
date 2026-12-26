@@ -34,9 +34,9 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
 )
 
 # One step of the search for new sources goes down to this part of the largest residual.
-# Measured without noise in 52 fields with 20 sources of 1 Jy to 1 mJy at the centres of
-# pixels: with one step down to half of the peak 22 of the restored images had errors of 1e-5
-# to 8e-4 Jy, and with this value 14, of 1e-5 to 8e-5 Jy.
+# Measured without noise in 104 fields with 20 sources of 1 Jy to 1 mJy at the centres of
+# pixels: with one step down to half of the peak 39 of the restored images had errors of 1e-5
+# to 8e-4 Jy, and with this value 26, of 1e-5 to 3e-4 Jy.
 _SEARCH_STEP = 0.7
 # The ring of pixels around a component, in widths of the clean beam: far enough for a point
 # source to fall off, near enough to leave out its neighbours.
