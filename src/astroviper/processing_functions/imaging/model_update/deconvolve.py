@@ -359,11 +359,28 @@ def _plane_peak_abs_signed(arr, mask=None):
     return imgstats.plane_peak_abs_signed(arr, mask=mask)
 
 
+def _peaks_and_model_flux(residual, mask, model, processing_function_threads):
+    """The residual with the largest absolute value inside the mask and in the whole plane,
+    and the sum of the model (0 for ``None``), each ``[time, frequency, polarization]``."""
+    peak, peak_nomask, model_flux = np.zeros((3, *residual.shape[:-2]))
+
+    def of_plane(plane):
+        inside = None if mask is None else mask[plane]
+        peak[plane] = _plane_peak_abs_signed(residual[plane], mask=inside)
+        peak_nomask[plane] = _plane_peak_abs_signed(residual[plane])
+        if model is not None:
+            model_flux[plane] = float(model[plane].sum())
+
+    imgstats.for_planes(of_plane, residual, processing_function_threads)
+    return peak, peak_nomask, model_flux
+
+
 def starting_statistics(
     img_xds: xr.Dataset,
     image_data_group_in_name: str,
     image_data_group_out_name: str,
     zero_model: bool,
+    processing_function_threads: int = 1,
 ):
     """
     Compute per-plane starting peak residuals and model fluxes before
@@ -385,6 +402,8 @@ def starting_statistics(
         If ``True``, the starting model is assumed to be all zeros and
         ``start_model_flux`` is filled with zeros without reading
         ``model_arr``.
+    processing_function_threads : int, optional
+        Number of planes at a time.
 
     Returns
     -------
@@ -403,25 +422,12 @@ def starting_statistics(
     mask_name = residual_data_group.get("mask", None)
     mask_arr = img_xds[mask_name].values if mask_name in img_xds else None
 
-    ntime = img_xds.sizes["time"]
-    nchan = img_xds.sizes["frequency"]
-    npol = img_xds.sizes["polarization"]
-
-    start_peakres = np.empty((ntime, nchan, npol), dtype=np.float64)
-    start_peakres_nomask = np.empty((ntime, nchan, npol), dtype=np.float64)
-    start_model_flux = np.empty((ntime, nchan, npol), dtype=np.float64)
-
-    for tt in range(ntime):
-        for nn in range(nchan):
-            for pp in range(npol):
-                rp = residual_arr[tt, nn, pp]
-                mp = mask_arr[tt, nn, pp] if mask_arr is not None else None
-                start_peakres[tt, nn, pp] = _plane_peak_abs_signed(rp, mask=mp)
-                start_peakres_nomask[tt, nn, pp] = _plane_peak_abs_signed(rp)
-                start_model_flux[tt, nn, pp] = (
-                    0.0 if zero_model else float(model_arr[tt, nn, pp].sum())
-                )
-
+    start_peakres, start_peakres_nomask, start_model_flux = _peaks_and_model_flux(
+        residual_arr,
+        mask_arr,
+        None if zero_model else model_arr,
+        processing_function_threads,
+    )
     return {
         "start_peakres": start_peakres,
         "start_peakres_nomask": start_peakres_nomask,
@@ -435,6 +441,7 @@ def create_imaging_dict(
     image_data_group_out_name: str,
     deconvolve_params: dict,
     selected_calculations: dict,
+    processing_function_threads: int = 1,
 ):
     """
     Build the per-plane ``imaging_dict`` summarizing a CLEAN run.
@@ -489,6 +496,8 @@ def create_imaging_dict(
         The component counts of the deconvolver
         (:data:`~astroviper.processing_functions.imaging.utils.imaging_dict.COMPONENT_COUNT_FIELDS`),
         ``(nt, nf, np)`` int arrays, are recorded per plane as well.
+    processing_function_threads : int, optional
+        Number of planes at a time.
 
     Returns
     -------
@@ -532,8 +541,15 @@ def create_imaging_dict(
         for field in COMPONENT_COUNT_FIELDS
         if field in selected_calculations
     }
-    residual_statistics = imgstats.cube_residual_statistics(residual_arr, mask_arr)
-    model_flux_positive, model_flux_negative = imgstats.cube_flux_by_sign(model_arr)
+    residual_statistics = imgstats.cube_residual_statistics(
+        residual_arr, mask_arr, processing_function_threads
+    )
+    model_flux_positive, model_flux_negative = imgstats.cube_flux_by_sign(
+        model_arr, processing_function_threads
+    )
+    peakres, peakres_nomask, model_flux = _peaks_and_model_flux(
+        residual_arr, mask_arr, model_arr, processing_function_threads
+    )
     if stop_code is not None:
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             IMAGING_CONTINUE,
@@ -558,11 +574,6 @@ def create_imaging_dict(
     for tt in range(ntime):
         for nn in range(nchan):
             for pp in range(npol):
-                rp = residual_arr[tt, nn, pp]
-                mp = mask_arr[tt, nn, pp] if mask_arr is not None else None
-                peakres = _plane_peak_abs_signed(rp, mask=mp)
-                peakres_nomask = _plane_peak_abs_signed(rp)
-                model_flux = float(model_arr[tt, nn, pp].sum())
                 threshold_per_cycle = (
                     float(threshold_per_cycle_used[tt, nn, pp])
                     if threshold_per_cycle_is_per_plane
@@ -589,11 +600,11 @@ def create_imaging_dict(
                     "frequency": freq_vals[nn],
                     "time": time_vals[tt],
                     "start_model_flux": start_model_flux[tt, nn, pp],
-                    "model_flux": model_flux,
+                    "model_flux": float(model_flux[tt, nn, pp]),
                     "start_peakres": start_peakres[tt, nn, pp],
                     "start_peakres_nomask": start_peakres_nomask[tt, nn, pp],
-                    "peakres": peakres,
-                    "peakres_nomask": peakres_nomask,
+                    "peakres": float(peakres[tt, nn, pp]),
+                    "peakres_nomask": float(peakres_nomask[tt, nn, pp]),
                     "masksum": int(masksum[tt, nn, pp]),
                 }
                 if refinement_threshold is not None:
@@ -904,6 +915,7 @@ def deconvolve(
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
         zero_model=zero_model,
+        processing_function_threads=processing_function_threads,
     )
 
     # Drive the CLEAN loop in C++. The helper owns the full
@@ -1017,6 +1029,7 @@ def deconvolve(
                 if field in results
             },
         },
+        processing_function_threads=processing_function_threads,
     )
     return imaging_dict
 

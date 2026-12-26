@@ -280,16 +280,31 @@ class TestResidualStatistics:
         plane, mask = self._plane()
         cube = np.stack([plane, -2 * plane])[:, None]
         masks = np.broadcast_to(mask, cube.shape)
-        result = cube_residual_statistics(cube, masks)
+        result = cube_residual_statistics(cube, masks, processing_function_threads=2)
         assert set(result) == set(RESIDUAL_STATISTICS)
         for index in np.ndindex(cube.shape[:-2]):
             expected = plane_residual_statistics(cube[index], masks[index])
             for name, value in expected.items():
                 assert result[name][index] == value
-        positive, negative = cube_flux_by_sign(np.nan_to_num(cube))
+        positive, negative = cube_flux_by_sign(
+            np.nan_to_num(cube), processing_function_threads=2
+        )
         values = np.nan_to_num(plane)
         assert positive[0, 0] == pytest.approx(values[values > 0].sum())
         assert negative[1, 0] == pytest.approx(-2 * values[values > 0].sum())
+
+    @pytest.mark.parametrize("planes", [(), (1,)])
+    def test_flux_by_sign_of_one_plane(self, planes):
+        """Without another axis, as MT-MFS has it, and as the only one of a cube."""
+        from astroviper.processing_functions.image_analysis.image_statistics import (
+            cube_flux_by_sign,
+        )
+
+        cube = np.full((*planes, 4, 5), -0.5)
+        cube[..., 1, 2:4] = 1.5, 2.0
+        positive, negative = cube_flux_by_sign(cube, processing_function_threads=2)
+        assert positive.shape == negative.shape == planes
+        assert positive == 3.5 and negative == -0.5 * 18
 
 
 @pytest.mark.parametrize("dtype", ["bool", "float32"])

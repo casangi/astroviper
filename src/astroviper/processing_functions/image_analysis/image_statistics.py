@@ -3,6 +3,8 @@ Methods and utilities for computing statistics on image data, cubes and single
 plane images.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
 
@@ -251,6 +253,24 @@ def _rows_per_block(plane):
     return max(1, SCAN_BLOCK_ELEMENTS // max(1, plane.shape[-1]))
 
 
+def for_planes(function, cube, processing_function_threads=1):
+    """
+    Call a function for every plane of a cube, several at a time in threads.
+
+    Parameters
+    ----------
+    function : callable
+        Takes the index of a plane, a tuple of int.
+    cube : numpy.ndarray
+        Array whose last two axes are the image plane.
+    processing_function_threads : int, optional
+        Number of threads. A number below 1 gives one thread.
+    """
+    with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
+        # The list raises the errors of the threads.
+        list(pool.map(function, np.ndindex(cube.shape[:-2])))
+
+
 def plane_peak_abs_signed(plane, mask=None):
     """
     Signed value of a plane at its largest absolute value, without a copy of
@@ -472,7 +492,7 @@ def plane_residual_statistics(plane, mask=None):
     }
 
 
-def cube_residual_statistics(cube, mask=None):
+def cube_residual_statistics(cube, mask=None, processing_function_threads=1):
     """
     :func:`plane_residual_statistics` of every plane of a cube.
 
@@ -482,6 +502,8 @@ def cube_residual_statistics(cube, mask=None):
         Array whose last two axes are the image plane.
     mask : numpy.ndarray, optional
         Array of the shape of ``cube``.
+    processing_function_threads : int, optional
+        Number of planes at a time.
 
     Returns
     -------
@@ -489,18 +511,20 @@ def cube_residual_statistics(cube, mask=None):
         Float64 arrays of shape ``cube.shape[:-2]`` keyed by
         :data:`RESIDUAL_STATISTICS`.
     """
-    plane_shape = cube.shape[:-2]
-    result = {name: np.empty(plane_shape) for name in RESIDUAL_STATISTICS}
-    for index in np.ndindex(plane_shape):
+    result = {name: np.empty(cube.shape[:-2]) for name in RESIDUAL_STATISTICS}
+
+    def of_plane(index):
         stats = plane_residual_statistics(
             cube[index], None if mask is None else mask[index]
         )
         for name, value in stats.items():
             result[name][index] = value
+
+    for_planes(of_plane, cube, processing_function_threads)
     return result
 
 
-def cube_flux_by_sign(cube):
+def cube_flux_by_sign(cube, processing_function_threads=1):
     """
     Sums of the positive and of the negative values of every plane of a cube,
     without a copy of the cube.
@@ -509,19 +533,23 @@ def cube_flux_by_sign(cube):
     ----------
     cube : numpy.ndarray
         Array whose last two axes are the image plane.
+    processing_function_threads : int, optional
+        Number of planes at a time.
 
     Returns
     -------
     positive, negative : numpy.ndarray
         Float64 arrays of shape ``cube.shape[:-2]``.
     """
-    plane_shape = cube.shape[:-2]
-    positive, negative = np.zeros(plane_shape), np.zeros(plane_shape)
-    for index in np.ndindex(plane_shape):
+    positive, negative = np.zeros(cube.shape[:-2]), np.zeros(cube.shape[:-2])
+
+    def of_plane(index):
         plane = cube[index]
         rows = _rows_per_block(plane)
         for start in range(0, plane.shape[0], rows):
             block = np.asarray(plane[start : start + rows], dtype=np.float64)
             positive[index] += block[block > 0].sum()
             negative[index] += block[block < 0].sum()
+
+    for_planes(of_plane, cube, processing_function_threads)
     return positive, negative
