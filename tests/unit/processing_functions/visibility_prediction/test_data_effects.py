@@ -185,6 +185,24 @@ def test_the_check_of_a_run_changes_no_baselines():
     assert np.nanmax(np.abs(ms_xdt.UVW.values / stored - 1.0)) > 5e-5
 
 
+def test_each_measurement_set_has_its_own_widths():
+    """As two spectral windows have, or data that were averaged in other ways."""
+    length = moving_antennas().time.attrs["integration_time"]["data"]
+    ps_xdt = {
+        "narrow": moving_antennas(),
+        "wide": moving_antennas(
+            channel_width={"data": 8e6}, integration_time={"data": 3.0 * length}
+        ),
+    }
+    add_data_effects(ps_xdt, "base", ["channel_width", "integration_time"])
+    narrow, wide = (
+        measurement_effects(ms_xdt["observation_geometry_xds"].dataset)
+        for ms_xdt in ps_xdt.values()
+    )
+    assert (narrow["channel_width"], wide["channel_width"]) == (2e6, 8e6)
+    np.testing.assert_allclose(wide["uvw_rotation"], 3.0 * narrow["uvw_rotation"])
+
+
 @pytest.mark.parametrize("none", [None, []])
 def test_a_geometry_without_effects_has_none(none):
     ms_xdt = measured_data()

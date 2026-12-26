@@ -971,24 +971,27 @@ def image_cube_single_field(
           at the half power point of the antennas in its residual. The ``uvw`` in data of
           the VLA and of ALMA do not have this scale. They get it in memory, for each
           integration, before anything else uses them; the stored data stay as they are.
-          Data whose baselines have it already are refused, because these are then longer or
-          shorter than the distances between the antennas. The observer of the frequencies
-          must be known: those that the array has measured (``TOPO``), or converted ones
-          (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect already. Other
-          observers are refused. The gridder has the first order only, which leaves 0.28 mas
-          at 18 arcmin in the images of the cycles, and nothing in the sky model.
+          Data whose baselines have this scale already are refused if it differs from 1 by
+          more than 1e-5: these are then longer or shorter than the distances between the
+          antennas. The observer of the frequencies must be known: those that the array has
+          measured (``TOPO``), or converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a
+          part of the effect already. Other observers are refused. The gridder has the first
+          order only, which leaves 0.28 mas at 18 arcmin in the images of the cycles, and
+          nothing in the sky model.
         - ``"channel_width"``: a visibility is the mean over its channel. Only for channels
-          that are means over their width, for example averaged channels: the channels that
-          the correlators of the VLA and of ALMA write have no such loss (without a taper) or
-          another one (Hanning). On long baselines the mean makes a source weaker, the more
-          the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes 3e-3 of a
-          source at the half power point in the B configuration of the VLA, and 1.3e-2 at 14
-          arcmin. An average of ``n`` channels without a taper loses ``1 - 1 / n^2`` of this. It
-          needs the attribute ``channel_width`` of ``frequency``.
+          that are means over their width, for example averaged ones. Channels of the VLA and
+          of ALMA that nobody averaged, also not the correlator, have no such loss (without a
+          taper) or another one (Hanning). On long baselines the mean makes a source weaker,
+          the more the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes
+          3e-3 of a source at the half power point in the B configuration of the VLA, and
+          1.3e-2 at 14 arcmin. An average of ``n`` channels without a taper loses
+          ``1 - 1 / n^2`` of this. It needs the attribute ``channel_width`` of ``frequency``.
         - ``"integration_time"``: a visibility is the mean over its integration, in which
           the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the
-          same data, and 5e-4 on their longest baseline; the loss grows with the square of
-          the time. It needs the attribute ``integration_time`` of ``time``.
+          same data, and 4e-4 on their longest baseline; the loss grows with the square of
+          the time. It needs the attribute ``integration_time`` of ``time``. If the data have
+          ``EFFECTIVE_INTEGRATION_TIME``, the length of each integration is the median of this
+          over its samples without a flag, also for ``"beam_motion"``.
         - ``"beam_motion"``: the antennas move over the sky while they observe, as in the
           scans of VLASS: 1.5 arcmin in an integration change a source at the half power
           point by 1.5e-3. The motion comes from the pointing table, at the neighbouring
@@ -996,18 +999,39 @@ def image_cube_single_field(
           pointing to the next between two integrations: with a gap in the times they do not
           move, and without one the motion would be wrong.
 
-        The widths are one number for each Measurement Set. Data that were averaged with
-        different ones (``EFFECTIVE_CHANNEL_WIDTH``, ``EFFECTIVE_INTEGRATION_TIME``) are not
-        covered. The change of the beams within a channel and an integration is that of a
-        mean antenna for each beam model, or for each size of the dishes with more than four
-        models. In a scan of 1.5 arcmin in an integration, pointing errors of 20 arcsec then
-        leave 2e-5 of a source in the residual, and two very different models 5e-5. The PSF
-        of a field and the primary beam do not have these means, because the cycles correct
-        it. Not corrected are the bending of the light by the Sun (up to 2.5e-7 of a
-        distance), refraction, a phase centre that was moved after the observation with
-        baselines without the scale (up to 1e-4 of the move), and with converted frequencies
-        the coefficients of an aperture model: they are those at the converted frequency, not
-        at the measured one (3e-5 of the power beam for the models of the VLA).
+        The width of the channels is one number for each Measurement Set: different ones
+        (``EFFECTIVE_CHANNEL_WIDTH``) are not covered. The change of the beams within a
+        channel and an integration is that of a mean antenna for each beam model, or for each
+        size of the dishes with more than four models. In a scan of 1.5 arcmin in an
+        integration, pointing errors of 20 arcsec then leave 1e-5 of a source in the residual.
+        The PSF of a field and the primary beam do not have these means, because the cycles
+        correct it.
+
+        Such errors of the prediction, about 1e-5 of the brightest source, are a limit for
+        ``threshold``: below it the model updates clean them, which takes several times as
+        long and puts false sources into the sky model. ``sky_components`` leave the same
+        errors.
+
+        Not corrected are:
+
+        - the axes of the baselines in the data. They were turned against those of the
+          prediction by up to 3 arcsec in data of ALMA, and by less than 1 arcsec in data of
+          the VLA: this moves a source by up to 1.3e-5 of its distance from the phase centre;
+        - a phase centre that was moved after the observation: the means are those about the
+          old one, and baselines without the scale leave 1e-4 of the move;
+        - with converted frequencies the coefficients of an aperture model, which are those at
+          the converted frequency, not at the measured one: up to 3e-5 of the power beam for
+          the models of the VLA, and 1.7e-4 for that of MeerKAT at 1.4 GHz;
+        - the change of these coefficients within a channel. Where a channel of 2 MHz holds a
+          frequency of the model, it leaves up to 8e-5 of a source for the VLA in the S band
+          and 2e-4 for the VLA and MeerKAT in the L band, elsewhere less than 1e-6;
+        - the turn of the antennas about their axes: in a scan 8e-6 of a source for 1.5 arcmin
+          in an integration and a beam with asymmetric terms of 5 %, and 4e-5 at 1 degree from
+          the zenith. In a field that they follow it grows with the square of the time: for
+          the VLA at 3 GHz with 3 s and 11 km 7e-7 at 23 degrees from the zenith and 2e-5 at
+          1 degree; with 100 s, 370 m and very asymmetric beams 1e-4 and 5e-3;
+        - the bending of the light by the Sun, up to 2.5e-7 of a distance farther than 23
+          degrees from the Sun and 1.3e-6 at 10 degrees, and refraction.
 
         The node task calls
         :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
