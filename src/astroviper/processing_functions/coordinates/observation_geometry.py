@@ -752,6 +752,11 @@ def calculate_pointing_motion(
     the other one, the antenna starts or stops there, and the shorter one counts. A step over
     a gap does not count, because an antenna that goes to another pointing between two
     integrations takes time for this.
+
+    The prediction moves the antennas on a great circle. In a scan along a parallel of
+    declination their mean direction in an integration is ``way**2 * tan(dec) / 24`` beside it.
+    For 1.5 arcmin in an integration at 3 GHz this changes a source at the half power point of
+    a VLA antenna by 1e-6 at the declination 12 degrees, and by 9e-6 at 60 degrees.
     """
     length = np.broadcast_to(np.asarray(integration_time, np.float64), np.shape(time))
     nominal = np.maximum(length, nominal_integration_time)

@@ -1171,6 +1171,8 @@ def test_a_refused_call_writes_nothing(tmp_path):
         ({"data_effects": ["beam_motion"]}, ValueError, "pointing_ra_dec"),
         ({"data_effects": ["beam_motion"], "pointing_ra_dec": PC[None]}, ValueError,
          "at each time"),
+        ({"data_effects": ["beam_motion"], "pointing_ra_dec": PC[None],
+          "time_params": {**TIME_PARAMS, "n_samples": 1}}, ValueError, "without a gap"),
     ]:  # fmt: skip
         with pytest.raises(error, match=match):
             run(
