@@ -21,6 +21,12 @@ NOT_CORRECTED = (
 _DECONVOLVER_NAMES = {
     "hogbom": "Högbom CLEAN (hogbom)",
     "hogbom_many_threads": "Högbom CLEAN (hogbom_many_threads)",
+    "mtmfs": "multi-term CLEAN (mtmfs)",
+}
+# How the channels of a continuum run become Taylor terms: {continuum_mode: text}.
+_CONTINUUM_MODES = {
+    "mvc": "MVC: the channels are imaged one by one, then joined to Taylor terms",
+    "mfs": "MFS: all channels are gridded together, one uv grid for each Taylor term",
 }
 _GRIDDER_NAMES = {
     "anti_alias": "gridding with an anti-aliasing kernel",
@@ -144,6 +150,12 @@ def derived_parameters(parameters, grid):
                 "wavelengths are gridded"
                 + (" for the point spread function" if has_beam else "")
             )
+    if image_params.get("n_taylor_terms") is not None:
+        reference = f"{float(image_params['reference_frequency']) / 1e9:.9g} GHz"
+        derived["Taylor terms"] = (
+            f"{image_params['n_taylor_terms']}, the factors of the powers of x = "
+            f"(frequency - {reference}) / {reference}"
+        )
     if parameters.get("beam_models") is not None:
         derived["model visibilities"] = (
             "through the beam models of the antennas, with the w term: the direct sum over "
@@ -153,13 +165,15 @@ def derived_parameters(parameters, grid):
     return derived
 
 
-def node_task_timing_phases(grid):
-    """The phase layout of the node task timing: the imaging node task's,
-    with the steps of a gridder that makes the images itself named as such."""
+def node_task_timing_phases(grid, phases=None):
+    """The phase layout of the node task timing: ``phases``, by default those of the node
+    task of a cube, with the steps of a gridder that makes the images itself named as
+    such."""
     from astroviper.processing_functions.imaging.utils import IMAGING_TIMING_PHASES
 
+    phases = phases or IMAGING_TIMING_PHASES
     if grid is None or "sky" not in grid["gridder"].grid_roles:
-        return IMAGING_TIMING_PHASES
+        return phases
     labels = _DFT_STEP_LABELS if grid["dft"] else _IMAGE_STEP_LABELS
     return [
         (
@@ -167,7 +181,7 @@ def node_task_timing_phases(grid):
             total_key,
             [(labels.get(key, label), key) for label, key in steps],
         )
-        for title, total_key, steps in IMAGING_TIMING_PHASES
+        for title, total_key, steps in phases
     ]
 
 
@@ -178,7 +192,11 @@ def deconvolver_text(parameters):
         controls = parameters.get("cycle_control_params") or {}
         # Coral takes components with the shape of the residual, too.
         return "Asp (Coral)" if controls.get("asp_residual_components", True) else "Asp"
-    return _DECONVOLVER_NAMES.get(deconvolver, str(deconvolver))
+    text = _DECONVOLVER_NAMES.get(deconvolver, str(deconvolver))
+    scales = (parameters.get("cycle_control_params") or {}).get("scales")
+    if deconvolver == "mtmfs" and scales is not None:
+        text += f", scales {', '.join(f'{scale:g}' for scale in scales)} pixels"
+    return text
 
 
 def method_rows(images, parameters):
@@ -209,7 +227,12 @@ def method_rows(images, parameters):
         mask = "automatic (auto_mask_params)"
     else:
         mask = f"none: where the primary beam is above {images.primary_beam_limit:g}"
+    continuum = []
+    if images.axis == "taylor_term":
+        mode = parameters.get("continuum_mode", "mvc")
+        continuum = [("Continuum", _CONTINUUM_MODES[mode])]
     return [
+        *continuum,
         ("Transform", _GRIDDER_NAMES.get(gridder, str(gridder))),
         ("Weights", weighting),
         ("Deconvolver", deconvolver_text(parameters)),
@@ -245,12 +268,16 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
     has_polarization = bool({"Q", "U"} & set(images.stokes))
     if measurement_equation is None:
         beam = _round_beam_text(parameters.get("primary_beam_params"))
+        primary_beam = (
+            f"not corrected in the visibilities; the restored image is divided by {beam}"
+            if images.corrected
+            else f"not corrected: the images are the sky times {beam}"
+        )
+        if images.axis == "taylor_term":
+            primary_beam = _beam_of_taylor_terms_text(images, parameters, beam)
         texts = {
             "w term": "not corrected",
-            "Primary beam": "not corrected in the visibilities; the restored image is "
-            f"divided by {beam}"
-            if images.corrected
-            else f"not corrected: the images are the sky times {beam}",
+            "Primary beam": primary_beam,
             "Squint": "not corrected",
             "Off-axis leakage": "not corrected",
             "Beam rotation": "not corrected",
@@ -303,6 +330,25 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
     return list(texts.items())
 
 
+def _beam_of_taylor_terms_text(images, parameters, beam):
+    """How a continuum run treats the primary beam ``beam`` of all antennas, in words."""
+    if parameters.get("continuum_mode", "mvc") == "mvc":
+        return (
+            f"corrected at each frequency in the fit of the Taylor terms, with {beam}; "
+            + (
+                "the restored image is divided by the mean of these beams"
+                if images.corrected
+                else "the images are the sky times the mean of these beams"
+            )
+        )
+    if images.corrected:
+        return (
+            "not corrected in the visibilities; the restored image is divided by the "
+            f"Taylor terms of {beam}"
+        )
+    return f"not corrected: the images are the sky times {beam}"
+
+
 def _round_beam_text(primary_beam_params):
     """The primary beam of a run without beam models of the antennas, in words."""
     params = primary_beam_params or {}
@@ -350,6 +396,8 @@ def primary_beam_limit(parameters):
     )
 
     parameters = parameters or {}
+    if parameters.get("primary_beam_limit") is not None:  # of a continuum run
+        return float(parameters["primary_beam_limit"])
     controls = complete_cycle_control_params(
         parameters.get("cycle_control_params") or {},
         wide_field=parameters.get("beam_models") is not None,

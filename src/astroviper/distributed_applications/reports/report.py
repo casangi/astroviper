@@ -1536,6 +1536,44 @@ def _timing_frame_table(frame):
     return table
 
 
+def _graphs_table(graphs, timing, task_column):
+    """The graphs of a run (``return_dict["timing_graphs"]``, see
+    :func:`~astroviper.distributed_applications.imaging.continuum_timing.graph_timing_record`),
+    one row for each, of many the first and the last ones."""
+    import numpy as np
+    import pandas as pd
+
+    starts = [graph.get("compute_start_unixtime") for graph in graphs]
+    origin = timing.get("application_start_unixtime")
+    if origin is None:
+        origin = min((start for start in starts if start is not None), default=np.nan)
+    rows = []
+    for graph, start in zip(graphs, starts, strict=True):
+        tasks = graph.get("timing_node_tasks")
+        if tasks is None:
+            tasks = graph.get("timing_finalization")
+        times = [] if tasks is None else tasks.get(task_column, [])
+        update = graph.get("timing_model_update")
+        rows.append(
+            {
+                "start": np.nan if start is None else start - origin,
+                "wall time": graph.get("T_compute", np.nan),
+                "node tasks": len(times),
+                "median task": np.median(times) if len(times) else np.nan,
+                "longest task": np.max(times) if len(times) else np.nan,
+                "model update": np.nan
+                if update is None
+                else update["T_model_update_node_task"].sum(),
+            }
+        )
+    index = pd.Index([graph["stage"] for graph in graphs], name="graph")
+    table = pd.DataFrame(rows, index=index)
+    if len(table) > MAX_TIMING_ROWS:
+        half = MAX_TIMING_ROWS // 2
+        table = pd.concat([table.head(half), table.tail(half)])
+    return table
+
+
 def add_processing_section(
     document,
     return_dict,
@@ -1572,7 +1610,8 @@ def add_processing_section(
     return_dict : dict
         The application's return dict (``"timing_distributed_application"``,
         ``"timing_node_tasks"`` and, when recorded, ``"timing_reduce_nodes"``
-        and ``"compute_resources"``).
+        and ``"compute_resources"``; for a run of several graphs
+        ``"timing_graphs"``, a row of a table for each).
     timing_phases : list of tuple
         The phase layout of ``"timing_distributed_application"``, the
         application's ``DISTRIBUTED_APPLICATION_TIMING_PHASES``: the timing
@@ -1660,6 +1699,20 @@ def add_processing_section(
         document.note(
             "TOTAL is the application's own time: the report is made after it "
             "(see This report at the end)."
+        )
+    graphs = return_dict.get("timing_graphs")
+    if graphs:
+        document.table(
+            _graphs_table(graphs, timing, columns["task"]),
+            caption="The graphs of the run, which ran one after the other: the start "
+            "since that of the application, the wall time, and the times of the node "
+            "tasks and of the model update, in seconds"
+            + (
+                f" (the first and last {MAX_TIMING_ROWS // 2} of {len(graphs)})"
+                if len(graphs) > MAX_TIMING_ROWS
+                else ""
+            )
+            + ".",
         )
     if len(frame):
         document.table(

@@ -12,6 +12,8 @@ from astroviper.distributed_applications.imaging.reports_generation import (
     imaging_report,
     known_sky_report,
     method_report,
+    taylor_images,
+    taylor_term_report,
 )
 from astroviper.distributed_applications.imaging.reports_generation.input_report import (
     add_input,
@@ -39,6 +41,8 @@ class RunReport:
     images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
     given_beam : array_like, [3], optional
         The restoring beam that the caller of the run gave, in radians.
+    statistics : dict, optional
+        The statistics of the images; those of the ``return_dict`` by default.
 
     Attributes
     ----------
@@ -50,12 +54,16 @@ class RunReport:
     run_input : astroviper.distributed_applications.imaging.reports_generation.input_report.RunInput or None
     """
 
-    def __init__(self, return_dict, parameters, images, given_beam=None):
+    def __init__(
+        self, return_dict, parameters, images, given_beam=None, statistics=None
+    ):
         self.return_dict = return_dict
         self.parameters = parameters
         self.images = images
         self.given_beam = given_beam
-        self.statistics = return_dict.get("image_statistics") or {}
+        if statistics is None:
+            statistics = return_dict.get("image_statistics") or {}
+        self.statistics = statistics
         self.grid = method_report.grid_of_run(parameters)
         self.channel = self._channel_with_the_most_flux()
         self.sources = self.comparison = self.run_input = None
@@ -80,20 +88,35 @@ class RunReport:
                     return channel_with_the_most(values)
         return self.images.n_channels // 2
 
-    def compare_with(self, known_sky_image, fft_backend, processing_function_threads):
+    def compare_with(
+        self,
+        known_sky_image,
+        fft_backend,
+        processing_function_threads,
+        continuum_channels=None,
+    ):
         """Compare the images with a known sky
-        (:class:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.KnownSkyComparison`)."""
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.KnownSkyComparison`),
+        Taylor terms with those of the sky at the ``continuum_channels``
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.taylor_images.KnownTaylorTerms`)."""
+        images = self.images
+        options = {
+            "primary_beam_limit": images.primary_beam_limit,
+            "noise": images.noise,
+            "noise_model": images.noise_model,
+            "turned_to_north": self.return_dict.get("measurement_equation") is not None,
+            "fft_backend": fft_backend,
+            "processing_function_threads": processing_function_threads,
+        }
         try:
-            self.comparison = known_sky_report.KnownSkyComparison(
-                self.images.img_xds,
-                known_sky_image,
-                primary_beam_limit=self.images.primary_beam_limit,
-                noise=self.images.noise,
-                turned_to_north=self.return_dict.get("measurement_equation")
-                is not None,
-                fft_backend=fft_backend,
-                processing_function_threads=processing_function_threads,
-            )
+            if continuum_channels is None:
+                self.comparison = known_sky_report.KnownSkyComparison(
+                    images.img_xds, known_sky_image, **options
+                )
+            else:
+                self.comparison = taylor_images.KnownTaylorTerms(
+                    images.img_xds, known_sky_image, continuum_channels, **options
+                )
         except Exception as error:
             self._problems["comparison"] = (
                 f"The comparison with the true sky could not be made: {error!r}"
@@ -137,10 +160,10 @@ class RunReport:
             )
         rows["Result"] = imaging_report.result_rows(
             images, self.channel, self.statistics, self.given_beam is not None
-        )
+        ) + taylor_term_report.spectral_index_rows(images, self.sources)
         if self.comparison is not None:
             rows["True sky"] = known_sky_report.known_sky_rows(self.comparison)
-        rows["Work"] = convergence_report.work_rows(self.return_dict, images.stokes)
+        rows["Work"] = convergence_report.work_rows(self.return_dict, images)
         fields = [] if self.run_input is None else self.run_input.fields
         imaging_report.add_summary(
             document,
@@ -315,7 +338,9 @@ class RunReport:
             )
         )
 
-    def add_processing(self, document, timing_phases, task_name):
+    def add_processing(
+        self, document, timing_phases, task_name, node_task_timing_phases=None
+    ):
         """The processing section
         (:func:`~astroviper.distributed_applications.reports.report.add_processing_section`)
         with the steps of the gridder of the run.
@@ -327,6 +352,8 @@ class RunReport:
             Those of the application.
         task_name : str
             What a node task is.
+        node_task_timing_phases : list, optional
+            Those of its node tasks; the ones of a cube by default.
         """
         from astroviper.distributed_applications.reports.report import (
             add_processing_section,
@@ -337,5 +364,7 @@ class RunReport:
             self.return_dict,
             timing_phases,
             task_name=task_name,
-            node_task_timing_phases=method_report.node_task_timing_phases(self.grid),
+            node_task_timing_phases=method_report.node_task_timing_phases(
+                self.grid, node_task_timing_phases
+            ),
         )

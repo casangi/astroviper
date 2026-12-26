@@ -1,6 +1,28 @@
 """Steps that the cube and continuum imaging drivers share."""
 
 
+def read_only_mappings_as_dicts(value):
+    """``value`` with every ``types.MappingProxyType`` in it, through dicts,
+    lists and tuples, as a dict. A container that holds none is returned itself."""
+    import types
+
+    if isinstance(value, (dict, types.MappingProxyType)):
+        converted = {
+            key: read_only_mappings_as_dicts(item) for key, item in value.items()
+        }
+        unchanged = isinstance(value, dict) and all(
+            converted[key] is item for key, item in value.items()
+        )
+    elif isinstance(value, (list, tuple)):
+        converted = [read_only_mappings_as_dicts(item) for item in value]
+        unchanged = all(new is item for new, item in zip(converted, value, strict=True))
+        if isinstance(value, tuple):
+            converted = tuple(converted)
+    else:
+        return value
+    return value if unchanged else converted
+
+
 def make_empty_image_xds(
     image_params,
     image_data_variables_keep,

@@ -32,6 +32,7 @@ from astroviper.distributed_applications.reports.resource_plots import (
     _parallelism_ticks,
     _per_task_totals,
     _performance_figure,
+    _phase_name,
     _running_task_count,
     _save_figures,
     _shared_cumulative,
@@ -49,7 +50,7 @@ from astroviper.distributed_applications.reports.resource_plots import (
     plot_task_resource_usage,
     plot_task_stream,
 )
-from tests.utils.figures import figure_texts
+from tests.utils.figures import figure_texts, text_problems
 
 
 def _monitored_frame(n_tasks=6, with_io=True, with_start=True, interval=0.5):
@@ -378,6 +379,37 @@ def test_task_stream_of_other_task_columns():
     plt.close(figure)
     with pytest.raises(KeyError):  # the imager's columns by default
         plot_task_stream(df)
+
+
+def test_task_stream_shows_the_model_updates_of_the_graphs():
+    """Hatched from the start to the end of each model update, the last task of its graph,
+    in the tasks and in the number of running tasks."""
+    frame = _monitored_frame(n_tasks=3)
+    frame[["hostname", "T_make_empty_image", "T_load", "T_write"]] = ["node", 0, 0, 0]
+    start = frame["start_unixtime"].min()
+    update = pd.DataFrame({"T_model_update_node_task": [1.5]})
+    graphs = [
+        {"timing_model_update": update, "compute_end_unixtime": start + 30.0},
+        {"timing_model_update": None, "compute_end_unixtime": start + 33.0},
+        {"timing_model_update": update, "compute_end_unixtime": start + 40.0},
+    ]
+    figure = plot_task_stream({"timing_node_tasks": frame, "timing_graphs": graphs})
+    for axes in figure.axes[-2:]:
+        hatched = [patch for patch in axes.patches if patch.get_hatch() == "////"]
+        spans = [
+            (patch.get_x(), patch.get_x() + patch.get_width()) for patch in hatched
+        ]
+        np.testing.assert_allclose(spans, [(28.5, 30.0), (38.5, 40.0)], atol=1e-6)
+    texts = figure_texts(figure)
+    assert "model updates (3 s)" in texts
+    assert any(
+        "A model update is one task" in text.replace("\n", " ") for text in texts
+    )
+    assert text_problems(figure) == []
+    plt.close(figure)
+    figure = plot_task_stream({"timing_node_tasks": frame})
+    assert not any("model update" in text for text in figure_texts(figure))
+    plt.close(figure)
 
 
 def test_application_task_stream_plots_every_graph(tmp_path):
@@ -1263,6 +1295,22 @@ def test_performance_and_wall_clock_figures():
     assert strip.get_xlabel() == "Time since the start of the first task (s)"
     assert main[0].get_shared_x_axes().joined(main[0], strip)
     assert plt.get_fignums() == open_figures
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("NODE I/O", "Node I/O"),
+        ("MVC LOCAL IMAGE FORMATION", "MVC local image formation"),
+        (
+            "RESIDUAL UPDATE (summed over cycles)",
+            "Residual update (summed over cycles)",
+        ),
+        ("inverse FFT", "inverse FFT"),
+    ],
+)
+def test_names_of_the_phases_in_a_figure(name, expected):
+    assert _phase_name(name) == expected
 
 
 def test_save_figures(tmp_path, logged):

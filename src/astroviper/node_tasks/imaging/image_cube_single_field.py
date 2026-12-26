@@ -701,96 +701,6 @@ def _add_sensitivity(statistics, sensitivities):
     )
 
 
-# The columns of the timing row that count the samples beyond the uv grid
-# (report_statistics): {key of uv_grid_coverage: column}.
-UV_GRID_COLUMNS = {
-    "n_samples": "uv_grid_samples",
-    "n_outside": "uv_grid_samples_outside",
-    "weight": "uv_grid_weight",
-    "weight_outside": "uv_grid_weight_outside",
-    "uv_max": "uv_grid_uv_max",
-}
-
-
-def _uv_grid(image_params, gridding_kernel_params, gridder, totals):
-    """The uv grid of the task's gridding and its counts of the samples beyond
-    it (see :func:`_add_uv_grid_coverage`); None for a gridder without a
-    gridding kernel, which has no grid."""
-    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
-        uv_grid_of_image,
-    )
-
-    uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
-    if uv_grid is None:
-        return None
-    return {
-        **uv_grid,
-        "totals": totals,
-        "extremes": {},
-        "n_samples": 0,
-        "weight": 0.0,
-        "n_outside": 0,
-        "weight_outside": 0.0,
-        "uv_max": 0.0,
-    }
-
-
-def _add_uv_grid_coverage(uv_grid, ps_chan, data_group_name, weight_of_data):
-    """Add the samples of one image channel beyond the uv grid
-    (:func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.uv_grid_coverage`
-    of the imaging weights the science function left in ``ps_chan``) to the
-    counts of ``uv_grid``. With ``uv_grid["totals"]`` every sample is counted
-    (a report shows the share); otherwise a channel whose samples all lie on
-    the grid is passed on the extremes of its uvw alone.
-
-    ``weight_of_data`` is None without beam models. With them the science
-    function has taken the weight of these samples away, and
-    ``weight_of_data[ms_name]`` are the weights before that."""
-    import numpy as np
-
-    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
-        SPEED_OF_LIGHT,
-        uv_extremes,
-        uv_grid_coverage,
-    )
-
-    for ms_name, ms_chan in ps_chan.items():
-        group = ms_chan.attrs["data_groups"][data_group_name]
-        uvw = ms_chan[group["uvw"]].values
-        if weight_of_data is None:
-            weight = ms_chan[group.get("weight_imaging") or group["weight"]].values
-        else:
-            # A sample with a flag in one correlation has no weight in all of them.
-            weight = weight_of_data[ms_name]
-            is_used = (weight > 0) & (ms_chan[group["flag"]] == 0)
-            weight = weight.where(is_used.all("polarization")).values
-        # The channels of a task share the loaded uvw: its extremes once.
-        key = (ms_name, uvw.__array_interface__["data"][0], uvw.shape)
-        if key not in uv_grid["extremes"]:
-            uv_grid["extremes"][key] = uv_extremes(uvw)
-        frequency = ms_chan["frequency"].values
-        counts = uv_grid_coverage(
-            uvw,
-            frequency,
-            weight,
-            uv_grid["cell_size"],
-            uv_grid["n_uv"],
-            uv_grid["support"],
-            extremes=uv_grid["extremes"][key],
-            totals=uv_grid["totals"],
-        )
-        for name, value in counts.items():
-            if value is not None:
-                uv_grid[name] += value
-        # The farthest sample, wavelengths.
-        farthest = np.nanmax(np.abs(uv_grid["extremes"][key]))
-        if np.isfinite(farthest):
-            uv_grid["uv_max"] = max(
-                uv_grid["uv_max"],
-                float(farthest * np.max(frequency) / SPEED_OF_LIGHT),
-            )
-
-
 def _log_uv_grid_coverage(uv_grid, task_id):
     """Warn when samples of the task lie beyond the uv grid."""
     import toolviper.utils.logger as logger
@@ -2374,6 +2284,11 @@ def run_cube_imaging_task(
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         without_frequency_mapping_metadata,
     )
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        UV_GRID_COLUMNS,
+        count_uv_grid_coverage,
+        uv_grid_of_task,
+    )
     from astroviper.utils.data_tree import clear_cached_accessors, release_data_tree
 
     T_load = time.time() - start
@@ -2499,7 +2414,7 @@ def run_cube_imaging_task(
     # The samples beyond the uv grid are counted (and, for a report, shared
     # out over all the samples) as each channel is imaged; nothing changes.
     try:
-        uv_grid = _uv_grid(
+        uv_grid = uv_grid_of_task(
             image_params, gridding_kernel_params, gridder, report_statistics
         )
     except Exception as exc:  # a count never costs the run its images
@@ -2628,7 +2543,7 @@ def run_cube_imaging_task(
         start = time.time()
         if uv_grid is not None and not use_whole_chunk:
             try:
-                _add_uv_grid_coverage(
+                count_uv_grid_coverage(
                     uv_grid, ps_chan, gridded_group_name, weight_of_data
                 )
             except Exception as exc:  # a count never costs the run its images

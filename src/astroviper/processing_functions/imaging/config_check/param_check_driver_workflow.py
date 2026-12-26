@@ -178,6 +178,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     for name in (
         "input_checked",
         "calculate_auto_sensitivity",
+        "report_statistics",
         "prepared_continuum_image",
         "single_precision_image",
         "restore",

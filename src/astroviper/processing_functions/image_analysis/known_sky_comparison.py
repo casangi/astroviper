@@ -275,6 +275,7 @@ def compare_with_known_sky(
     primary_beam_limit=0.0,
     peak=None,
     turned_to_north=False,
+    apply_primary_beam=True,
     *,
     fft_backend,
     processing_function_threads,
@@ -311,6 +312,10 @@ def compare_with_known_sky(
         Q and U of the known sky, which refer to north, then get the restoring beam in the
         same way. This needs the ``coordinate_system_info`` of ``img_xds``. Without U the
         known sky stays as it is: that turn is an error of such an image.
+    apply_primary_beam : bool, optional
+        Multiply the known sky by the primary beam, or divide the model by it for a
+        corrected image. False if the known sky and the model already are those of the
+        restored image: the primary beam then only tells which pixels are compared.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -390,7 +395,9 @@ def compare_with_known_sky(
         level = planes(primary_beam)
         beam_reaches = np.isfinite(level) & (level > 0) & (level >= primary_beam_limit)
         compared &= beam_reaches.all(axis=-3)
-        if not primary_beam_corrected:
+        if not apply_primary_beam:
+            pass
+        elif not primary_beam_corrected:
             sky *= np.where(np.isfinite(level), level, 0)
         elif sky_model is not None:
             # As the restore corrects it: 0 where the primary beam is below its limit.
@@ -465,7 +472,7 @@ def _peak(known_sky, compared, stokes):
     )
 
 
-def comparison_of_region(comparison_xds, region):
+def comparison_of_region(comparison_xds, region, peak=None):
     """A part of a comparison, with its errors as parts of the peak in this part.
 
     In an image with many sources the error at one of them says more as a part of its own
@@ -477,6 +484,9 @@ def comparison_of_region(comparison_xds, region):
         From :func:`compare_with_known_sky`.
     region : dict of slice
         The pixels of the part along ``l`` and ``m``.
+    peak : float, optional
+        In Jy/beam. By default that of the known sky in the part, as for
+        :func:`compare_with_known_sky`.
 
     Returns
     -------
@@ -486,9 +496,9 @@ def comparison_of_region(comparison_xds, region):
     """
     part = comparison_xds.isel(region)
     stokes = [str(label) for label in part["polarization"].values]
-    peak = part["PEAK"].copy(
-        data=_peak(part["KNOWN_SKY"].values, part["COMPARED"].values, stokes)
-    )
+    if peak is None:
+        peak = _peak(part["KNOWN_SKY"].values, part["COMPARED"].values, stokes)
+    peak = xr.full_like(part["PEAK"], 0.0) + peak
     peak = peak.where(peak > 0, part["PEAK"])
     ratio = part["PEAK"] / peak
     errors = {

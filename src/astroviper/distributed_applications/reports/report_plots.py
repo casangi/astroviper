@@ -23,6 +23,7 @@ import numpy as np
 
 from astroviper.distributed_applications.reports.figure_style import (
     COLORS,
+    FIGURE_DPI,
     FIGURE_WIDTH,
     GRID,
     INK,
@@ -91,6 +92,7 @@ __all__ = [
     "plot_signed_images",
     "plot_sky_images",
     "plot_source_fluxes",
+    "plot_source_spectral_indices",
     "plot_sources",
     "plot_spectra",
     "plot_spectra_of_sources",
@@ -123,7 +125,9 @@ _MANY_POINTS = 60
 _FIELD_TIMES_NOISE = 5.0
 _FIELD_LEVEL = 0.01
 # The end of the sentence on a beam that is too small to be drawn.
-_SMALL_BEAM = "is smaller than a dot of the image."
+_SMALL_BEAM = "is too small to be drawn."
+# An image where less than this part of the dots is not 0 has only single points.
+_SINGLE_POINTS = 0.02
 # A threshold.
 _LEVEL = {"color": INK, "linestyle": (0, (4, 2)), "linewidth": 1.0}
 # Points without a line.
@@ -444,12 +448,14 @@ def _notes_on_images(
 
 def _block_notes(drawn):
     """The sentence on images that are drawn in blocks of pixels, if there are any."""
-    block = max(panel.block for panel in drawn)
+    blocks = {panel.block for panel in drawn}
+    block = max(blocks)
     if block == 1:
         return []
     return [
-        f"Each dot of an image is the largest value (without its sign) of {block} "
-        f"\N{MULTIPLICATION SIGN} {block} pixels."
+        "Each dot of an image is the largest value (without its sign) of "
+        f"{'up to ' if len(blocks) > 1 else ''}{block} \N{MULTIPLICATION SIGN} {block} "
+        "pixels."
     ]
 
 
@@ -474,6 +480,9 @@ def _draw_panel(figure, ax, panel, frame, size, beam=None, color_bar=True):
         factor, name = brightness_unit(limit or largest, unit)
         label = f" ({name})" if name else ""
     drawn, block = reduce_plane(plane, width, height, dots_per_inch(beam, frame, width))
+    if block > 1 and 0 < np.count_nonzero(drawn) < _SINGLE_POINTS * drawn.size:
+        # The points of a model get dots that can be seen.
+        drawn, block = reduce_plane(plane, width, height, FIGURE_DPI / 3)
     drawn = (drawn - reference) * factor
     noise = panel.get("noise")
     scale = color_scale(
@@ -498,7 +507,8 @@ def _draw_panel(figure, ax, panel, frame, size, beam=None, color_bar=True):
         polarized = np.hypot(stokes_q, stokes_u)
         least = _FIELD_LEVEL * np.nanmax(polarized, initial=0.0)
         if field_noise is not None:
-            least = np.fmax(least, _FIELD_TIMES_NOISE * np.asarray(field_noise))
+            # No line where the noise is not known.
+            least = np.maximum(least, _FIELD_TIMES_NOISE * np.asarray(field_noise))
         n_lines = draw_electric_field(
             ax, stokes_q, stokes_u, polarized > least, frame, (width, height)
         )
@@ -1121,6 +1131,68 @@ def plot_source_fluxes(
     ax.set_ylabel(f"Difference / true flux ({part_name})")
     for ax in axes[0]:
         ax.set_xlabel(f"True flux ({unit})")
+        _style_plot(ax)
+    finish_figure(figure, title, subtitle, explanation)
+    return figure
+
+
+def plot_source_spectral_indices(
+    flux, known, measured, error, title, subtitle=None, explanation=None
+):
+    """The spectral indices of sources in an image against those of the known sky.
+
+    Parameters
+    ----------
+    flux : array_like, [n_sources]
+        The known fluxes in Jy, above 0.
+    known, measured : array_like, [n_sources]
+        The spectral indices.
+    error : array_like, [n_sources]
+        Standard deviation of ``measured``.
+    title, subtitle, explanation : str, optional
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    flux, known, measured, error = (
+        np.asarray(values, dtype=np.float64)
+        for values in (flux, known, measured, error)
+    )
+    factor, unit = brightness_unit(flux.max(), "Jy")
+    figure, axes = page_figure(2.7, 1, 2)
+    look = {
+        "linestyle": "none",
+        "marker": "o",
+        "markersize": 3.5,
+        "color": COLORS[0],
+        "ecolor": MUTED,
+        "elinewidth": 0.8,
+    }
+    ax = axes[0, 0]
+    ax.errorbar(known, measured, error, **look)
+    low = min(known.min(), (measured - error).min())
+    high = max(known.max(), (measured + error).max())
+    margin = 0.08 * (high - low) or 0.1
+    ends = [low - margin, high + margin]
+    ax.plot(ends, ends, **_LEVEL)
+    ax.set_xlim(ends)
+    ax.set_ylim(ends)
+    linear_axis(ax, "x")
+    linear_axis(ax)
+    ax.set_xlabel("True spectral index")
+    ax.set_ylabel("Spectral index of the image")
+    ax = axes[0, 1]
+    ax.errorbar(flux * factor, measured - known, error, **look)
+    ax.axhline(0.0, **_LEVEL)
+    ax.set_xlim(flux.min() * factor / 1.3, flux.max() * factor * 1.3)
+    logarithmic_axis(ax, "x")
+    reach = 1.15 * float(np.max(np.abs(measured - known) + error))
+    ax.set_ylim(-reach, reach)
+    linear_axis(ax)
+    ax.set_xlabel(f"True flux ({unit})")
+    ax.set_ylabel("Difference of the index (image \N{MINUS SIGN} true)")
+    for ax in axes[0]:
         _style_plot(ax)
     finish_figure(figure, title, subtitle, explanation)
     return figure

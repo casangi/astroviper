@@ -2810,8 +2810,14 @@ def _phase_name(name):
         return _SEGMENTS[name][0]
     heading, bracket, rest = str(name).partition("(")
     if heading.isupper() and len(heading.strip()) > 3:
-        heading = heading.capitalize().replace("i/o", "I/O")
+        words = heading.split(" ")
+        heading = " ".join(w if w in _ABBREVIATIONS else w.lower() for w in words)
+        heading = heading[0].upper() + heading[1:]
     return heading + bracket + rest
+
+
+# They stay in capitals in the name of a phase.
+_ABBREVIATIONS = ("I/O", "FFT", "PSF", "MFS", "MVC")
 
 
 def _write_bar_values(ax, y, widths, texts):
@@ -4216,6 +4222,22 @@ def _add_duration_labels(ax, tasks, span):
         )
 
 
+def _model_updates_of_graphs(source, t0_abs):
+    """The start and the end of the model update of each graph in ``timing_graphs`` of a
+    return dict, in seconds after ``t0_abs``. It is the last task of its graph."""
+    if not isinstance(source, dict):
+        return []
+    model_updates = []
+    for graph in source.get("timing_graphs") or []:
+        frame = graph.get("timing_model_update")
+        end = graph.get("compute_end_unixtime")
+        if frame is not None and end is not None:
+            end = end - t0_abs
+            duration = float(frame["T_model_update_node_task"].sum())
+            model_updates.append((end - duration, end))
+    return model_updates
+
+
 def plot_task_stream(
     source,
     compute_resources=None,
@@ -4258,8 +4280,9 @@ def plot_task_stream(
         return dict the reduce-node rows (``timing_reduce_nodes``, drawn on
         the worker lane they ran on), the compute-window anchors and the
         driver steps (``timing_distributed_application``) and the worker
-        slots (``compute_resources``) are taken. A bare frame has no reduce
-        rows and no anchors.
+        slots (``compute_resources``) are taken, and of a run of several
+        graphs the model update that ends each of them (``timing_graphs``). A
+        bare frame has no reduce rows and no anchors.
     compute_resources : dict, optional
         Replaces the recorded ``return_dict["compute_resources"]``, e.g.
         ``{"n_worker_slots": 112}`` for a run that recorded none. p is its
@@ -4604,6 +4627,14 @@ def plot_task_stream(
                 color=color, alpha=0.3, label=f"{label} ({_seconds_text(end - start)})"
             )
         )
+    model_updates = _model_updates_of_graphs(source, t0_abs)
+    if model_updates:
+        style = {"facecolor": "none", "edgecolor": MUTED, "hatch": "////", "lw": 0}
+        for start, end in model_updates:
+            for panel in (ax_u, ax):
+                panel.axvspan(start, end, **style)
+        total = sum(end - start for start, end in model_updates)
+        handles.append(Patch(**style, label=f"model updates ({_seconds_text(total)})"))
     handles += _legend_handles(ax_u)
     if driver is not None:
         handles += _draw_application_strip(
@@ -4628,6 +4659,8 @@ def plot_task_stream(
         times.append(f"computation {_seconds_text(T_compute)}")
     if driver is not None:
         times.append(f"application {_seconds_text(app_total)}")
+    # A number stays on one line with its unit.
+    times = ["\N{NO-BREAK SPACE}".join(text.rsplit(" ", 1)) for text in times]
     counts = count_text(len(tm), "tasks")
     if len(tr):
         counts += f" and {count_text(len(tr), 'reductions')}"
@@ -4637,8 +4670,15 @@ def plot_task_stream(
         f"{counts} on {count_text(n_worker_slots, 'worker slots')} of "
         f"{_hosts_text(len(hosts))}: {', '.join(times)}",
         "Each bar is a task in the lane of the worker slot that ran it; a slot without a "
-        "task is white. The ideal time is the summed time of the tasks divided by the "
-        "number of worker slots.",
+        "task is white. "
+        + (
+            "A model update is one task, which runs when those of its imaging cycle have "
+            "ended. "
+            if model_updates
+            else ""
+        )
+        + "The ideal time is the summed time of the tasks divided by the number of worker "
+        "slots.",
         handles,
     )
     _save_figures({"figure": figure}, save_path)

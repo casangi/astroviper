@@ -416,10 +416,11 @@ def simulate_processing_set(
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. The reports of ``image_cube_single_field``,
-        ``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters
-        of the call and the kernels that ran: for them a ``kernels`` selection
-        without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``
-        (the results do not change).
+        ``image_cube_mosaic``, ``image_continuum_single_field`` and
+        ``simulate_processing_set`` tell the parameters of the call and the
+        kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change).
         ``None`` (default): no report.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or

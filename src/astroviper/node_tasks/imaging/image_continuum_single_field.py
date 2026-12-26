@@ -951,6 +951,57 @@ def _unregister_imaging_weights_continuum(
 ###############################################################################
 
 
+def _statistics_for_the_report(
+    ps_xdt,
+    img_xds,
+    image_params,
+    processing_set_data_group_name,
+    gridding_kernel_params,
+    gridder,
+    timing_df,
+):
+    """The statistics of the imaging weights of the channels of a task, or ``None`` if they
+    cannot be calculated; the counts of the samples beyond the uv grid become columns of
+    ``timing_df``. Neither costs the run its image."""
+    import toolviper.utils.logger as logger
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        UV_GRID_COLUMNS,
+        count_uv_grid_coverage,
+        uv_grid_of_task,
+    )
+    from astroviper.processing_functions.imaging.weight_statistics import (
+        calculate_weight_statistics_single_field,
+    )
+
+    try:
+        uv_grid = uv_grid_of_task(
+            image_params, gridding_kernel_params, gridder, totals=True
+        )
+        if uv_grid is not None:
+            count_uv_grid_coverage(uv_grid, ps_xdt, processing_set_data_group_name)
+            for key, column in UV_GRID_COLUMNS.items():
+                timing_df[column] = uv_grid[key]
+    except Exception as exc:
+        logger.debug(f"The samples beyond the uv grid are not counted: {exc!r}")
+    # The image of a task has the correlations of the data, the final image the Stokes
+    # planes.
+    planes = xr.Dataset(
+        coords={
+            "frequency": img_xds["frequency"],
+            "polarization": image_params["polarization_coords"],
+        }
+    )
+    try:
+        return calculate_weight_statistics_single_field(
+            ps_xdt, planes, processing_set_data_group_name
+        )
+    except Exception as exc:
+        logger.debug(f"The noise is not calculated from the weights: {exc!r}")
+        return None
+
+
 @shares_param_docs
 def residual_update_continuum_single_field(
     image_params,
@@ -990,6 +1041,7 @@ def residual_update_continuum_single_field(
     kernels: str | dict | None = None,
     input_checked: bool = False,
     calculate_auto_sensitivity: bool = False,
+    report_statistics: bool = False,
     gridder="anti_alias",
 ):
     """Compute one frequency chunk's continuum products in memory.
@@ -1338,6 +1390,12 @@ def residual_update_continuum_single_field(
         On the first cycle, return additive weight statistics for automatic
         cycle limits with zero threshold. Uses loaded weights, not visibility
         or UVW data; no driver preflight scan is performed.
+    report_statistics : bool, optional
+        On the first cycle, work out what the report of the run needs of the
+        visibilities: ``"weight_statistics"`` and, for a gridder with a uv grid, the
+        columns
+        :data:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.UV_GRID_COLUMNS`
+        of the timing row, the samples beyond this grid. Default False.
     gridder : str, optional
         Registry name of the gridder (a key of
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
@@ -1391,7 +1449,14 @@ def residual_update_continuum_single_field(
             MFS Taylor UV products or additive MVC Taylor contributions.
 
         ``"timing_node_tasks"``
-            One-row dataframe summarizing task timing information."""
+            One-row dataframe summarizing task timing information.
+
+        ``"weight_statistics"``
+            With ``report_statistics``, on the first cycle: the sums of the imaging
+            weights and the noise that they give for each channel and Stokes plane of
+            the image, from
+            :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`.
+    """
 
     if not input_checked:
         # The node checks its workflow and I/O settings; the imaging settings
@@ -1633,6 +1698,18 @@ def residual_update_continuum_single_field(
             ps_xdt, processing_set_data_group_name
         )
 
+    weight_statistics = None
+    if is_first_cycle and report_statistics:
+        weight_statistics = _statistics_for_the_report(
+            ps_xdt,
+            img_xds,
+            image_params,
+            processing_set_data_group_name,
+            gridding_kernel_params,
+            gridder,
+            timing_df,
+        )
+
     # Retain the task-local frequency-dependent PB for MVC
     pb_xds = None
     mvc_observed_visibility_grid_xds = None
@@ -1779,6 +1856,8 @@ def residual_update_continuum_single_field(
 
     if auto_weight_sums is not None:
         return_dict["auto_weight_sums"] = auto_weight_sums
+    if weight_statistics is not None:
+        return_dict["weight_statistics"] = weight_statistics
 
     # Return weights computed locally in the first imaging cycle to the driver.
     if return_weight_datasets:
@@ -3370,6 +3449,10 @@ def continuum_cycle_append_node(
     # append node to the distributed driver.
     if weight_cache_mapping is not None:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
+
+    # and the statistics of the weights for the report of the run
+    if input_data.get("weight_statistics") is not None:
+        return_dict["weight_statistics"] = input_data["weight_statistics"]
 
     # do the same with the channelized primary beams, if present
     if pb_cache_mapping is not None:

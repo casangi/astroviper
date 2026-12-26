@@ -10,6 +10,7 @@ import types
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.constants import speed_of_light
 
 from astroviper.distributed_applications.imaging.reports_generation import (
     convergence_report,
@@ -101,13 +102,18 @@ def _dataset(n_channels=2, stokes="IQUV", axis="frequency", seed=1):
         BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION=((*DIMS[:3], "beam_params_label"), beams),
     )
     if axis != "frequency":
+        # As taylor_images.taylor_images gives them: one primary beam, point spread function
+        # and restoring beam for all terms, and the reference frequency.
         xds = xds.drop_vars("frequency").rename({"frequency": axis})
+        for name in xds.data_vars:
+            if name == "PRIMARY_BEAM" or "SPREAD" in name or "BEAM_FIT" in name:
+                xds[name] = xds[name].isel({axis: 0})
+        xds = xds.assign_coords({axis: np.arange(n_channels), "frequency": 3e9})
     return xds
 
 
 def _statistics(xds):
     """The statistics of the images of a run that its report takes."""
-    axis = "frequency" if "frequency" in xds.dims else "taylor_term"
     found = {}
     corrected = "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
     for name in ("SKY_RESIDUAL", "SKY_RESTORED", corrected, "SKY_MODEL"):
@@ -125,7 +131,7 @@ def _statistics(xds):
                 "median": image.median(("l", "m")),
                 "mad_sigma": xr.where(largest > smallest, NOISE, 0.0),
             }
-        ).rename({axis: "frequency"})
+        )
     if "sky_residual" in found:
         residual = found["sky_residual"]
         residual["sensitivity"] = xr.full_like(residual["max"], 0.8 * NOISE)
@@ -138,8 +144,6 @@ def _run(xds, return_dict=None, parameters=None, **options):
     noise = None
     if "sky_residual" in statistics:
         noise = statistics["sky_residual"]["mad_sigma"]
-        if "taylor_term" in xds.dims:
-            noise = noise.rename({"frequency": "taylor_term"})
     images = RunImages(xds, primary_beam_limit=LIMIT, noise=noise)
     return RunReport(
         {"image_statistics": statistics, **(return_dict or {})},
@@ -368,7 +372,6 @@ RESTORED = {"SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"}
             [
                 "summary",
                 "images_taylor_term_0",
-                "polarization_taylor_term_1",
                 "images_taylor_term_1",
                 "primary_beam",
                 "sources_from_1",
@@ -396,8 +399,12 @@ def test_images_that_a_run_may_leave_out(options, without, figures):
     assert ("The primary beam was not kept" in told) == ("PRIMARY_BEAM" in without)
     summary = _summary(document)
     if options.get("axis") == "taylor_term":
-        assert summary["Planes of the image"] == "2 Taylor terms; Stokes I, Q, U, V"
-        assert summary["Taylor term of these numbers"] == "Taylor term 0 (of 0 to 1)"
+        assert summary["Planes of the image"] == (
+            "2 Taylor terms about the reference frequency 3 GHz; Stokes I, Q, U, V"
+        )
+        assert summary["Taylor term of these numbers"] == (
+            "Taylor term 0 (of 0 to 1), reference frequency 3 GHz"
+        )
     if options.get("stokes") == ("XX", "YY"):
         assert summary["Planes of the image"].endswith("GHz; XX, YY")
         titles = {
@@ -405,6 +412,44 @@ def test_images_that_a_run_may_leave_out(options, without, figures):
         }
         assert titles["images_channel_2"] == "The images of each polarization"
     assert summary["Deconvolution"].startswith("none")
+
+
+def test_summary_of_a_run_without_a_restored_image():
+    """The residual and the model; the residual alone if there is no model."""
+    xds = _dataset(1, "IV").drop_vars(list(RESTORED))
+    for factor, expected in ((1.0, ["Residual", "Model"]), (0.0, ["Residual"])):
+        xds["SKY_MODEL"] = factor * xds["SKY_MODEL"]
+        document, _ = _sections(_run(xds))
+        axes = _figures(document)["summary"].axes
+        titles = [ax.get_title() for ax in axes if ax.get_title()]
+        assert titles == [f"{name} (Stokes I)" for name in expected]
+
+
+@pytest.mark.parametrize("n_channels, n_drawn", [(1, 1), (40, 16)])
+def test_channels_of_the_taylor_terms(n_channels, n_drawn):
+    """The summary tells them, and the baselines are drawn at their frequencies."""
+    run = _run(_dataset(2, axis="taylor_term"))
+    run.images.data_frequency = 1e9 * np.linspace(2.0, 4.0, n_channels)
+    channels = (
+        "40 channels from 2 to 4 GHz" if n_drawn == 16 else "one channel at 2 GHz"
+    )
+    document = RecordedReport()
+    run.add_summary(document)
+    assert _summary(document)["Planes of the image"] == (
+        f"2 Taylor terms about the reference frequency 3 GHz, of {channels}; "
+        "Stokes I, Q, U, V"
+    )
+    baselines = types.SimpleNamespace(uvw=np.array([[300.0, 0, 0], [0, 900.0, 10.0]]))
+    imaging_report.add_uv_coverage(document, run.images, 0, baselines)
+    figure = _figures(document)["uv_coverage"]
+    told = figure_texts(figure)[1].replace("\n", " ")
+    assert f"All channels of the image: {channels}" in told
+    assert ("16 of them are drawn" in told) == (n_drawn == 16)
+    # Each baseline of each channel, and its conjugate.
+    u, _ = np.hstack([line.get_data() for line in figure.axes[0].lines])
+    assert len(u) == 2 * 2 * n_drawn
+    longest = 300.0 * run.images.data_frequency[-1] / speed_of_light
+    assert u.max() == pytest.approx(longest / 1e3)
 
 
 def test_position_angles_of_the_beams(monkeypatch):
@@ -487,7 +532,7 @@ def test_model_without_sources_is_told():
     told = _summary(document)["Flux of the model"]
     assert told.endswith(f"; in sources lie only {100 * part:.2g} % of V")
     convergence_report._tell_models_without_sources(
-        document, {(0, label): found for label, found in parts.items()}
+        document, run.images, {(0, label): found for label, found in parts.items()}
     )
     ((note,),) = document.arguments("note")
     assert f"only {100 * part:.2g} % of the {1e3 * flux:.3g} mJy of Stokes V" in note
@@ -628,7 +673,7 @@ def test_threshold_of_the_run(controls, expected):
     ],
 )
 def test_method_in_words(parameters, expected):
-    images = types.SimpleNamespace(primary_beam_limit=LIMIT)
+    images = types.SimpleNamespace(primary_beam_limit=LIMIT, axis="frequency")
     assert dict(method_report.method_rows(images, parameters)) == expected
 
 
@@ -651,7 +696,9 @@ def _corrections(parameters, models=None, stokes="IQUV", corrected=True):
         names = ("name", "effects")
         record = {"beam_models": [dict(zip(names, m, strict=False)) for m in models]}
     rows = method_report.correction_rows(
-        types.SimpleNamespace(corrected=corrected, stokes=list(stokes)),
+        types.SimpleNamespace(
+            corrected=corrected, stokes=list(stokes), axis="frequency"
+        ),
         parameters,
         method_report.grid_of_run(parameters),
         record,

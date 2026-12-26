@@ -89,10 +89,12 @@ def _threshold_text(parameters, threshold):
     )
 
 
-def _record(return_dict, stokes):
-    """The deconvolution record of time 0, one row for each plane, or None. ``stokes``
-    holds the labels of the image's planes: the record of a plane without a model update
-    has none."""
+def _record(return_dict, images):
+    """The deconvolution record of time 0, one row for each plane, or None. Its index holds
+    the channel and the Stokes plane, of Taylor terms, which have one record, the Stokes
+    plane only."""
+    import pandas as pd
+
     from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
 
     deconvolution = return_dict.get("deconvolution")
@@ -102,8 +104,17 @@ def _record(return_dict, stokes):
     record = record[record["time_index"] == 0]
     if record.empty:
         return None
-    record = record.assign(stokes=[stokes[int(pol)] for pol in record["pol"]])
-    return record.sort_values(["chan", "pol"])
+    # The record of a plane without a model update has no label.
+    record = record.assign(stokes=[images.stokes[int(pol)] for pol in record["pol"]])
+    record = record.sort_values(["chan", "pol"])
+    if images.axis == "taylor_term":
+        record.index = pd.Index(record["stokes"].astype(str), name="Stokes")
+    else:
+        record.index = pd.MultiIndex.from_arrays(
+            [record["chan"].astype(int), record["stokes"].astype(str)],
+            names=["channel", "Stokes"],
+        )
+    return record
 
 
 def _list(value):
@@ -141,6 +152,12 @@ def _of_plane(values, row, stokes):
         return None
 
 
+def _place(images, channel):
+    """``", channel 3"``, to follow the name of a plane; ``""`` for a Taylor term, whose
+    planes have one record."""
+    return f", channel {int(channel)}" if images.axis == "frequency" else ""
+
+
 def _add_cycles(document, record, threshold, stokes, images):
     """The figures of the imaging cycles: one for each channel of an image with few
     channels, else one with a row for each Stokes plane, or one for each Stokes plane if
@@ -156,7 +173,7 @@ def _add_cycles(document, record, threshold, stokes, images):
         start = _list(row.get("start_peakres"))
         channel = f"channel {int(row['chan'])}"
         if not start.size or not row.get("iter_total"):
-            idle.append(f"{plane_name(row['stokes'])}, {channel}")
+            idle.append(f"{plane_name(row['stokes'])}{_place(images, row['chan'])}")
             continue
         n_updates = start.size
         planes.append(
@@ -181,11 +198,8 @@ def _add_cycles(document, record, threshold, stokes, images):
     if n_channels <= MAX_CHANNELS_WITH_IMAGES:
         for number in record["chan"].unique():
             of_channel = [p for p in planes if p["channel"] == f"channel {number}"]
-            text = ""
-            if images.axis == "frequency":
-                text = sentence(images.channel_text(int(number)))
             ending = f"_channel_{number}" if n_channels > 1 else ""
-            figures[ending] = (text, of_channel)
+            figures[ending] = (sentence(images.channel_text(int(number))), of_channel)
     elif mask_changes:
         for label in dict.fromkeys(plane["stokes"] for plane in planes):
             of_label = [plane for plane in planes if plane["stokes"] == label]
@@ -246,7 +260,7 @@ def _add_first_residual(document, record):
     frame = pd.DataFrame(
         values,
         columns=[column for column, _, _ in _FIRST_RESIDUAL_COLUMNS],
-        index=_index_of_planes(record),
+        index=record.index,
     )
     document.table(
         frame.dropna(axis="columns", how="all"),
@@ -337,8 +351,7 @@ def _deconvolution_table(record, threshold, noise, stokes):
         f"threshold ({end_unit})": residuals[:, 2],
         f"noise ({end_unit})": residuals[:, 3],
     }
-    frame = pd.DataFrame(columns)
-    frame.index = _index_of_planes(record)
+    frame = pd.DataFrame(columns).set_index(record.index)
     return frame.dropna(axis="columns", how="all")
 
 
@@ -375,20 +388,10 @@ def _model_table(record, parts):
             for key in zip(record["chan"].astype(int), record["stokes"], strict=True)
         ],
     }
-    frame = pd.DataFrame(columns)
-    frame.index = _index_of_planes(record)
+    frame = pd.DataFrame(columns).set_index(record.index)
     if not any(frame["part of the flux in sources"]):
         frame = frame.drop(columns="part of the flux in sources")
     return frame
-
-
-def _index_of_planes(record):
-    import pandas as pd
-
-    return pd.MultiIndex.from_arrays(
-        [record["chan"].astype(int), record["stokes"].astype(str)],
-        names=["channel", "Stokes"],
-    )
 
 
 def _number(value):
@@ -522,7 +525,7 @@ def _add_asp(document, parameters, record):
         document.note("No plane was deconvolved: no Asp components.")
         return
     counts = [column for column in _ASP_COUNTS.values() if column in updates]
-    sums = updates[counts].groupby(level=["channel", "Stokes"], sort=False)
+    sums = updates[counts].groupby(level=record.index.names, sort=False)
     document.table(
         sums.sum().astype("Int64"),
         caption="The components that Asp subtracted, of every kind, its switches and its "
@@ -562,18 +565,19 @@ def _asp_updates(record):
     import pandas as pd
 
     rows = {}
-    for _, row in record.iterrows():
+    for plane, row in record.iterrows():
+        plane = plane if isinstance(plane, tuple) else (plane,)
         for update in range(_list(row.get("start_peakres")).size):
             values = {}
             for field, column in {**_ASP_COUNTS, **_ASP_FLUXES}.items():
                 series = _list(row.get(field))
                 values[column] = series[update] if update < series.size else np.nan
-            rows[(int(row["chan"]), str(row["stokes"]), update + 1)] = values
+            rows[(*plane, update + 1)] = values
     if not rows:
         return None
     frame = pd.DataFrame.from_dict(rows, orient="index")
     frame.index = pd.MultiIndex.from_tuples(
-        frame.index, names=["channel", "Stokes", "model update"]
+        frame.index, names=[*record.index.names, "model update"]
     )
     return frame
 
@@ -582,16 +586,18 @@ def _add_model_fit(document, record):
     """The figure of chi squared after each residual update, if the record has it: its
     fields ``chi_squared``, the sum over the samples of the weight times the square of the
     absolute value of the residual visibility, and ``n_valid``, the number of the samples
-    that are not flagged."""
+    that are not flagged. A run that can take a model update back records in
+    ``chi_squared_kept`` what the kept model has."""
     from astroviper.distributed_applications.reports.report_plots import (
         plot_fit_of_the_model,
     )
 
     if not {"chi_squared", "n_valid"} <= set(record):
         return
+    kept = "chi_squared_kept" if "chi_squared_kept" in record else "chi_squared"
     lines = {}
     for _, row in _spread(record, MAX_FIT_LINES).iterrows():
-        chi_squared, n_valid = _list(row["chi_squared"]), _list(row["n_valid"])
+        chi_squared, n_valid = _list(row[kept]), _list(row["n_valid"])
         # A sample has a real and an imaginary part.
         values = np.divide(
             chi_squared,
@@ -617,15 +623,16 @@ def _add_model_fit(document, record):
     )
 
 
-def _tell_models_without_sources(document, parts):
+def _tell_models_without_sources(document, images, parts):
     """A note on the planes whose model holds much flux that lies in no source."""
     texts = []
     for (channel, label), found in parts.items():
         if found.is_elsewhere:
             (flux,), unit = _scaled([found.flux], "Jy")
+            place = f" in channel {channel}" if images.axis == "frequency" else ""
             texts.append(
                 f"{100 * found.part:.2g} % of the {flux:.3g} {unit} of "
-                f"{plane_name(label)} in channel {channel}"
+                f"{plane_name(label)}{place}"
             )
     if texts:
         document.note(
@@ -635,7 +642,7 @@ def _tell_models_without_sources(document, parts):
         )
 
 
-def work_rows(return_dict, stokes):
+def work_rows(return_dict, images):
     """What the run did, for the table of
     :func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_summary`.
 
@@ -643,11 +650,10 @@ def work_rows(return_dict, stokes):
     ----------
     return_dict : dict
         Of the run.
-    stokes : list of str
-        The labels of the planes of the image.
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
     """
     rows = []
-    record = _record(return_dict, stokes)
+    record = _record(return_dict, images)
     if record is None:
         rows.append(
             ("Deconvolution", "none: the images are those of the data as they are")
@@ -791,15 +797,22 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         "model_update_stop_code" in fields
         for fields in return_dict["deconvolution"].values()
     ):
-        document.note("The deconvolver recorded no model update stop codes.")
-    record = _record(return_dict, stokes)
+        document.note("The deconvolver does not record why each model update ended.")
+    record = _record(return_dict, images)
     if record is None:
         return
-    channels = (
-        range(images.n_channels)
-        if images.n_channels <= MAX_CHANNELS_WITH_IMAGES
-        else [channel]
-    )
+    channels = [channel]
+    if images.axis == "taylor_term":
+        document.text(
+            "The deconvolution works on the residual of Taylor term 0, the weighted mean "
+            "of the residuals of the channels, and all numbers here are those of this "
+            "image."
+            if images.n_channels > 1
+            else "The deconvolution works on the weighted mean of the residuals of the "
+            "channels."
+        )
+    elif images.n_channels <= MAX_CHANNELS_WITH_IMAGES:
+        channels = range(images.n_channels)
     parts = guarded(
         document,
         "The check of the model against the sources",
@@ -823,7 +836,7 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         stokes,
         parts or {},
     )
-    _tell_models_without_sources(document, parts or {})
+    _tell_models_without_sources(document, images, parts or {})
     guarded(
         document,
         "The printed record of the deconvolution",
@@ -831,7 +844,7 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         return_dict,
         record,
     )
-    if not np.any(np.isfinite(per_channel["entropy"])):
+    if images.axis == "frequency" and not np.any(np.isfinite(per_channel["entropy"])):
         document.note(
             "The entropy of the final residual is not a number for every plane, and is "
             "left out: it is worked out only for a residual whose peak is at most "

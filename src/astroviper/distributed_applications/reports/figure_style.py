@@ -28,6 +28,7 @@ process.
 
 from __future__ import annotations
 
+import re
 from typing import NamedTuple
 
 import numpy as np
@@ -1374,7 +1375,8 @@ def add_color_bar(figure, image, axes, label, height):
     bar = figure.colorbar(
         image, ax=axes, pad=0.02, aspect=22, extend="min" if below else "neither"
     )
-    if text_width(label) > height:
+    # The longest name of the unit decides, for the same form in all rows of a figure.
+    if text_width(re.sub(r"\([a-z\N{MICRO SIGN}]?Jy", "(mJy", label)) > height:
         label = label.replace(" per ", "/")
     bar.set_label(wrap_text(label, max(1.05 * height, 0.8)), size=TEXT_SIZE, color=INK)
     bar.outline.set_linewidth(0.6)

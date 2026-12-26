@@ -3,9 +3,9 @@
 The sections of the imaging reports take the images as one dataset with the dimensions
 ``(time, frequency, polarization, l, m)``, or with ``taylor_term`` in the place of
 ``frequency``, and the names of the variables of a cube's image store (``SKY_RESTORED``,
-``PRIMARY_BEAM``, ``BEAM_FIT_PARAMS_SKY_RESTORED``, ...). It may be opened lazily: the
-planes of one channel are in memory at a time. They do not know the application, which
-opens its images.
+``PRIMARY_BEAM``, ``BEAM_FIT_PARAMS_SKY_RESTORED``, ...). A variable without this axis is
+the same for all channels. The dataset may be opened lazily: the planes of one channel are
+in memory at a time. The sections do not know the application, which opens its images.
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ _PART_IN_SOURCES = 0.5
 _MAX_RANGES = 6
 # The planes that were read last are kept for the next section, up to so many bytes.
 _KEPT_BYTES = 250_000_000
-# The two axes that an image may have, for the names of its figures.
-_AXES = {"frequency": "channel", "taylor_term": "taylor_term"}
+# The two axes that an image may have, and what a place on them is called.
+_AXES = {"frequency": "channel", "taylor_term": "Taylor term"}
 
 
 def sentence(text):
@@ -152,6 +152,9 @@ class RunImages:
     noise : xarray.DataArray, optional
         Noise of the residual in Jy/beam with the dimensions ``(time, frequency,
         polarization)``.
+    noise_model : TaylorNoise, optional
+        For an image whose noise is not that of the residual divided by the primary beam
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.taylor_images.TaylorNoise`).
 
     Attributes
     ----------
@@ -159,8 +162,13 @@ class RunImages:
     images : xarray.Dataset
         The images at the first time.
     stokes : list of str
+    axis : str
+        ``"frequency"`` or ``"taylor_term"``. What the sections call a channel is a place
+        on this axis.
+    axis_name : str
+        ``"channel"`` or ``"Taylor term"``.
     frequency : numpy.ndarray, [n_frequency]
-        Hz.
+        Hz; the reference frequency for Taylor terms.
     l, m : numpy.ndarray
         Coordinates of the pixels in radians.
     cell_size : float
@@ -176,15 +184,28 @@ class RunImages:
     regions : dict
         ``{channel: region}``, the regions with the brightest emission that were sought
         (:func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.emission_region`).
+    spectral_index : SpectralIndex or None
+        That of a continuum image
+        (:class:`~astroviper.distributed_applications.imaging.reports_generation.taylor_images.SpectralIndex`),
+        which its report sets.
+    data_frequency : numpy.ndarray, [n_channels_of_the_data], or None
+        Hz; the channels that the Taylor terms of a continuum image come from, which its
+        report sets.
+    primary_beam_text : str
+        What the primary beam of a continuum image is, which its report sets.
+    no_residual_text : str
+        Why the residual that a run kept is left out, a sentence.
     """
 
-    def __init__(self, img_xds, *, primary_beam_limit, noise=None):
+    def __init__(self, img_xds, *, primary_beam_limit, noise=None, noise_model=None):
         self.img_xds = img_xds
         self.images = img_xds.isel(time=0)
         self.primary_beam_limit = primary_beam_limit
         self.noise = noise
+        self.noise_model = noise_model
         self.stokes = [str(label) for label in img_xds["polarization"].values]
         self.axis = "frequency" if "frequency" in img_xds.dims else "taylor_term"
+        self.axis_name = _AXES[self.axis]
         self.n_channels = img_xds.sizes[self.axis]
         if "frequency" in img_xds.coords:
             self.frequency = np.atleast_1d(
@@ -198,6 +219,10 @@ class RunImages:
         self.corrected = self.restored.endswith("CORRECTED")
         self.beams = next((name for name in BEAMS if name in img_xds), None)
         self.regions = {}
+        self.spectral_index = None
+        self.data_frequency = None
+        self.primary_beam_text = ""
+        self.no_residual_text = ""
         # {(name, channel): planes}, those that were asked for last at the end.
         self._kept = {}
         # {channel: what model_in_sources found}
@@ -248,25 +273,38 @@ class RunImages:
         """The place of a channel in words (:func:`channel_text`), or of a Taylor term."""
         if self.axis == "frequency":
             return channel_text(channel, self.frequency)
-        return f"Taylor term {channel} (of 0 to {self.n_channels - 1})"
+        place = f"reference frequency {self.frequency[0] / 1e9:.6g} GHz"
+        if self.n_channels == 1:
+            return place
+        return f"Taylor term {channel} (of 0 to {self.n_channels - 1}), {place}"
 
     def ending(self, channel):
         """``"_channel_3"``, the end of the name of a figure of one channel, or
         ``"_taylor_term_1"``; ``""`` for the only channel."""
-        return f"_{_AXES[self.axis]}_{channel}" if self.n_channels > 1 else ""
+        name = self.axis_name.lower().replace(" ", "_")
+        return f"_{name}_{channel}" if self.n_channels > 1 else ""
 
     def in_channel(self, channel):
         """``" in channel 3 (of 0 to 11), 3.05 GHz"`` or ``" at 3.05 GHz"``, to follow what
         is told."""
-        is_only = self.axis == "frequency" and self.n_channels == 1
-        return f" {'at' if is_only else 'in'} {self.channel_text(channel)}"
+        if self.n_channels > 1:
+            return f" in {self.channel_text(channel)}"
+        article = "the " if self.axis == "taylor_term" else ""
+        return f" at {article}{self.channel_text(channel)}"
+
+    def is_signed(self, channel, stokes):
+        """Whether an image can hold sources below 0: all but the total intensity, and all
+        Taylor terms but the first one."""
+        if self.axis == "taylor_term" and channel > 0:
+            return True
+        return stokes not in ("I", "XX", "YY", "RR", "LL")
 
     def planes(self, name, channel, stokes=None):
         """The planes ``(polarization, l, m)`` of an image in one channel, in memory, for
         reading only: the last ones are kept for the next section that takes them."""
         planes = self._kept.pop((name, channel), None)
         if planes is None:
-            planes = self.images[name].isel({self.axis: channel})
+            planes = self.images[name].isel({self.axis: channel}, missing_dims="ignore")
             planes = planes.transpose(..., "l", "m").load()
         self._kept[name, channel] = planes
         while (
@@ -278,7 +316,8 @@ class RunImages:
 
     def beam(self, channel):
         """The restoring beam of a channel, ``[major, minor, position angle]`` in rad."""
-        beams = self.images[self.beams].isel({self.axis: channel, "polarization": 0})
+        beams = self.images[self.beams].isel(polarization=0)
+        beams = beams.isel({self.axis: channel}, missing_dims="ignore")
         return np.asarray(beams.values, dtype=np.float64)
 
     def beam_width(self, channel):
@@ -318,9 +357,33 @@ class RunImages:
             A number, or a plane for an image corrected for the primary beam; NaN if the
             noise is not known.
         """
+        import xarray as xr
+
+        if self.noise_model is not None:
+            variance = self.noise_model.covariance(
+                channel, channel, stokes, self.corrected
+            )
+            noise = np.sqrt(variance)
+            if np.ndim(noise) == 0:
+                return float(noise)
+            pixels = {"l": self.l, "m": self.m}
+            return xr.DataArray(noise, dims=("l", "m"), coords=pixels)
         noise = self.noise_of_residual(channel, stokes)
         if np.isfinite(noise) and self.corrected and "PRIMARY_BEAM" in self.images:
             return noise / self.primary_beam(channel)
+        return noise
+
+    def noise_on_the_sky(self, channel, stokes, places):
+        """The noise in Jy/beam of the brightness that is corrected for the primary beam,
+        for one Stokes plane at the pixels ``places [n, 2]``."""
+        pixels = tuple(np.asarray(places).T)
+        if self.noise_model is not None:
+            variance = self.noise_model.covariance(channel, channel, [stokes], True)
+            shape = (len(self.l), len(self.m))
+            return np.sqrt(np.broadcast_to(variance, shape)[pixels])
+        noise = np.full(len(places), self.noise_of_residual(channel, [stokes]))
+        if "PRIMARY_BEAM" in self.images:
+            noise = noise / self.primary_beam(channel).values[pixels]
         return noise
 
     def primary_beam(self, channel):

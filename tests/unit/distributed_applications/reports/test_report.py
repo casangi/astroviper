@@ -26,6 +26,7 @@ from astroviper.distributed_applications.reports.report import (
     report_files_directory,
     report_path,
 )
+from tests.utils.figures import figure_texts
 from tests.utils.reports import RecordedReport
 
 PHASES = [("DRIVER", None, [("compute", "T_compute_dask_graph")])]
@@ -635,6 +636,62 @@ def test_kernels_section_counts_the_paths_of_the_run(tmp_path):
     document = RecordedReport()
     add_kernels_section(document, None, return_dict)
     assert "every kernel call ran the reference" in document.arguments("text")[0][0]
+
+
+def test_processing_section_of_a_run_of_several_graphs():
+    """A run of many graphs has a table of them, the first and the last ones; the task
+    stream shows the model updates, one task at the end of a graph."""
+    start = 1.75e9
+    graphs = [
+        {
+            "stage": f"graph {number}",
+            "timing_node_tasks": pd.DataFrame(
+                {"T_image_cube_task": [1.0, 2.0, 6.0 + number]}
+            ),
+            "timing_model_update": pd.DataFrame({"T_model_update_node_task": [0.25]}),
+            "compute_start_unixtime": start + 0.1 * number,
+            "compute_end_unixtime": start + 0.1 * number + 0.09,
+            "T_compute": 0.09,
+        }
+        for number in range(24)
+    ]
+    graphs[-1] = {
+        "stage": "restoration",
+        "timing_finalization": pd.DataFrame({"T_image_cube_task": [0.5]}),
+        "compute_start_unixtime": start + 2.4,
+        "compute_end_unixtime": start + 3.0,
+        "T_compute": 0.6,
+    }
+    return_dict = _return_dict(monitored=False)
+    return_dict["timing_graphs"] = graphs
+    return_dict["timing_distributed_application"]["application_start_unixtime"] = (
+        start - 2.0
+    )
+    document = RecordedReport()
+    add_processing_section(document, return_dict, PHASES)
+    ((table, caption),) = [
+        (args[0], options["caption"])
+        for name, args, options in document.calls
+        if name == "table" and options.get("caption", "").startswith("The graphs")
+    ]
+    assert "the first and last 10 of 24" in caption
+    assert list(table.index) == [
+        *(f"graph {number}" for number in (*range(10), *range(14, 23))),
+        "restoration",
+    ]
+    np.testing.assert_allclose(table["start"].iloc[[0, 1, -1]], [2.0, 2.1, 4.4])
+    np.testing.assert_allclose(table["wall time"].iloc[[0, -1]], [0.09, 0.6])
+    assert list(table["node tasks"].iloc[[0, -1]]) == [3, 1]
+    np.testing.assert_allclose(table["median task"].iloc[[0, -1]], [2.0, 0.5])
+    np.testing.assert_allclose(table["longest task"].iloc[[0, 1, -1]], [6.0, 7.0, 0.5])
+    np.testing.assert_allclose(table["model update"].iloc[[0, -1]], [0.25, np.nan])
+    (figure,) = [
+        figure
+        for figure, name, _ in document.arguments("figure")
+        if name == "task_stream"
+    ]
+    assert any("model updates (5.75 s)" in text for text in figure_texts(figure))
+    plt.close("all")
 
 
 def test_report_time_is_added_after_the_run():

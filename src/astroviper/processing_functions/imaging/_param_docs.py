@@ -957,10 +957,20 @@ _REPORT_DOC = (
     "``<name>_report_files/figures``. The report is made after\n"
     "the output is written: a failure while making it is logged and leaves\n"
     "the results intact. The reports of ``image_cube_single_field``,\n"
-    "``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters\n"
-    "of the call and the kernels that ran: for them a ``kernels`` selection\n"
-    'without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``\n'
-    "(the results do not change)."
+    "``image_cube_mosaic``, ``image_continuum_single_field`` and\n"
+    "``simulate_processing_set`` tell the parameters of the call and the\n"
+    "kernels that ran: for them a ``kernels`` selection without a\n"
+    '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
+    "results do not change)."
+)
+_KNOWN_SKY_IMAGE_DOC = (
+    "For the report (made with ``report``, or later by :func:`make_report`, which\n"
+    "takes another one, too): an image of the known sky in Jy/pixel, as\n"
+    ":func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`\n"
+    "takes it (``sky_model_image``) or writes it (``sky_image_params``). The report\n"
+    "then compares the restored image with this sky, convolved with the restoring\n"
+    "beam. Its cells must have the size and the places of those of the image, their\n"
+    "number may differ."
 )
 
 IMAGING_PARAM_DOCS = {
@@ -2088,8 +2098,21 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             "(a run without ``report`` records less for it; see its Notes).\n"
             "``None`` (default): no report."
         )
-        for application in ("image_cube_single_field", "image_cube_mosaic")
+        for application in (
+            "image_cube_single_field",
+            "image_cube_mosaic",
+            "image_continuum_single_field",
+        )
     },
+    "report_known_sky_image": (
+        _KNOWN_SKY_IMAGE_DOC + " ``None`` (default): no comparison."
+    ),
+    "image_continuum_single_field.report_known_sky_image": (
+        _KNOWN_SKY_IMAGE_DOC + " It has a plane for each frequency, or one for\n"
+        "all: the Taylor terms of the image are compared with those of the polynomial\n"
+        "that is nearest to its spectrum at the frequencies of the image channels, with\n"
+        "the weights of the imaging. ``None`` (default): no comparison."
+    ),
     "image_cube_mosaic.find_continuum_first_round": (
         "Must be ``False``: the first round is not implemented for a mosaic."
     ),
@@ -2102,7 +2125,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "(an ``image_params`` given replaces the file's ``image_params``).\n"
         "``None`` (default): every argument comes from the call."
     ),
-    # The make_report functions of the cube applications and of
+    # The make_report functions of the imaging applications and of
     # find_continuum_ultra.
     "make_report.return_dict": (
         "The dict the distributed application returned, with or without\n"

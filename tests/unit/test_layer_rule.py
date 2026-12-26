@@ -83,6 +83,14 @@ DIRECT_STAGE_IMPORTS = {
         "node_tasks/imaging/image_continuum_single_field.py",
         "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry",
     ): "the constants that the deconvolver classes declare",
+    (
+        "distributed_applications/imaging/reports_generation/taylor_images.py",
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry",
+    ): "the residual that the restored image of a finished run holds, for its report",
+    (
+        "distributed_applications/imaging/reports_generation/taylor_images.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.restore",
+    ): "the model divided by the primary beam as the restore divides the image, for a report",
 }
 
 #: The functions of the stage packages that the public API exports, meant for

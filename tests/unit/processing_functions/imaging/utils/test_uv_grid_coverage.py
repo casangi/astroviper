@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
@@ -11,12 +12,14 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
 from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid_size
 from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     SPEED_OF_LIGHT,
+    count_uv_grid_coverage,
     largest_cell,
     samples_on_uv_grid,
     uv_extremes,
     uv_grid_coverage,
     uv_grid_limit,
     uv_grid_of_image,
+    uv_grid_of_task,
     wavelengths_on_uv_grid,
 )
 
@@ -172,3 +175,47 @@ def test_the_wavelengths_tell_when_an_integration_is_on_the_grid():
         on_grid, [[[1, 0, 1], [0, 0, 0]], [[1, 1, 1], [0, 0, 1]]]
     )
     assert uv_grid_of_image({}, "direct_fourier_transform", None) is None
+
+
+@pytest.mark.parametrize("totals", [True, False])
+def test_counts_of_a_node_task(totals):
+    """The counts of two Measurement Sets add up: one has three samples of six beyond the
+    grid at the higher frequency and none at the lower one, the other has all its samples
+    on the grid. The weight is that of the imaging where there is one."""
+    params = {"image_size": [24, 26], "cell_size": CELL, "fft_padding": 1.2}
+    uv_grid = uv_grid_of_task(params, None, "anti_alias", totals)
+    assert uv_grid["n_uv"] == tuple(padded_grid_size([24, 26], 1.2))
+    assert uv_grid["support"] == DEFAULT_GRIDDING_KERNEL_PARAMS["support"]
+    limit = uv_grid_limit(CELL, uv_grid["n_uv"], uv_grid["support"])[1]
+    wavelength = SPEED_OF_LIGHT / FREQUENCY
+    uvw = np.zeros((2, 3, 3))
+    uvw[0, :, 1] = 0.5 * limit * wavelength[1]
+    uvw[1, :, 1] = -0.5 * (limit * wavelength[1] + limit * wavelength[0])
+
+    def measurement_set(uvw, weight, group):
+        dims = ("time", "baseline_id", "frequency", "polarization")
+        return xr.Dataset(
+            {
+                "UVW": (("time", "baseline_id", "uvw_label"), uvw),
+                "WEIGHT": (dims, np.ones((2, 3, 2, 2))),
+                "WEIGHT_IMAGING": (dims, np.full((2, 3, 2, 2), weight)),
+            },
+            coords={"frequency": FREQUENCY},
+            attrs={
+                "data_groups": {"base": {"uvw": "UVW", "weight": "WEIGHT", **group}}
+            },
+        )
+
+    processing_set = {
+        "far": measurement_set(uvw, 3.0, {"weight_imaging": "WEIGHT_IMAGING"}),
+        "near": measurement_set(0.1 * uvw, 3.0, {}),
+    }
+    count_uv_grid_coverage(uv_grid, processing_set, "base")
+    assert uv_grid["n_outside"] == 3
+    assert uv_grid["weight_outside"] == 3 * 2 * 3.0
+    assert uv_grid["n_samples"] == (2 * 12 if totals else 12)
+    assert uv_grid["weight"] == (12 * 2 * (3.0 + 1.0) if totals else 12 * 2 * 3.0)
+    np.testing.assert_allclose(
+        uv_grid["uv_max"], np.abs(uvw).max() * FREQUENCY[1] / SPEED_OF_LIGHT, rtol=1e-12
+    )
+    assert uv_grid_of_task(params, None, "direct_fourier_transform", totals) is None

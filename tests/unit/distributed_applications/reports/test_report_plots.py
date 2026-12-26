@@ -16,6 +16,7 @@ import xarray as xr
 from matplotlib.figure import Figure
 
 from astroviper.distributed_applications.reports.figure_style import (
+    FIGURE_DPI,
     FIGURE_WIDTH,
     sky_frame,
 )
@@ -43,6 +44,7 @@ from astroviper.distributed_applications.reports.report_plots import (
     plot_signed_images,
     plot_sky_images,
     plot_source_fluxes,
+    plot_source_spectral_indices,
     plot_sources,
     plot_spectra,
     plot_spectra_of_sources,
@@ -245,11 +247,13 @@ def test_stokes_images(stretch):
     assert "6.19 × 4.13 arcsec, position angle 23" in figure_texts(figure)[1]
 
 
-def test_stokes_images_keep_a_one_pixel_source_of_a_large_image():
+@pytest.mark.parametrize("background, block", [(1e-3, 4), (0.0, 10)])
+def test_stokes_images_keep_a_one_pixel_source_of_a_large_image(background, block):
     """An image with more pixels than the figure has dots is drawn in blocks, each with its
-    value of largest magnitude: a source of one pixel stays at its value."""
+    value of largest magnitude: a source of one pixel stays at its value. The points of a
+    model, with nothing around them, are three printed dots wide."""
     n = 2563
-    values = np.zeros((1, n, n))
+    values = np.full((1, n, n), background)
     values[0, 777, 401] = 1.0
     values[0, 10, 20] = -2.0
     values[0, :, :5] = np.nan
@@ -258,10 +262,10 @@ def test_stokes_images_keep_a_one_pixel_source_of_a_large_image():
     drawn = np.ma.masked_invalid(figure.axes[0].images[0].get_array())
     assert max(drawn.shape) < 1400  # dots of 7 inches at 200 per inch
     assert drawn.max() == 1.0 and drawn.min() == -2.0
-    text = (
-        "Each dot of an image is the largest value (without its sign) of 4 × 4 pixels."
-    )
-    assert text in figure_texts(figure)[1]
+    text = "Each dot of an image is the largest value (without its sign) of "
+    assert f"{text}{block} × {block} pixels." in figure_texts(figure)[1]
+    dots = figure.axes[0].get_window_extent().width / figure.dpi * FIGURE_DPI
+    assert dots / drawn.shape[0] >= (1.0 if background else 3.0)
 
 
 @pytest.mark.parametrize("shape", [(40, 40), (300, 24), (16, 200)])
@@ -358,11 +362,12 @@ def test_rows_of_images():
         "Each dot of an image",
     ):
         assert explanation.count(sentence) == 1, sentence
-    assert "smaller than a dot" not in explanation
+    assert "of up to " in explanation  # the rows have different blocks
+    assert "too small" not in explanation
     # Without the second row the reader is told why there is no beam.
     figure = plot_image_rows(rows[:1], "One row", beam=beam)
     _check(figure, 4)
-    text = "The restoring beam (3 × 2 arcsec, position angle 23°) is smaller than a dot"
+    text = "The restoring beam (3 × 2 arcsec, position angle 23°) is too small to be drawn."
     assert text in figure_texts(figure)[1]
 
 
@@ -604,6 +609,31 @@ def test_source_fluxes(n_source, known_noise):
     np.testing.assert_allclose(np.abs(right.lines[0].get_ydata()), 0.1, rtol=1e-6)
     low, high = right.get_ylim()
     assert low == -high and high > 0.1
+
+
+@pytest.mark.parametrize("n_source", [1, 60])
+def test_spectral_indices_of_sources(n_source):
+    """The measured index with its error against the known one, and the difference against
+    the flux; every bar is inside of the panel."""
+    rng = np.random.default_rng(5)
+    flux = np.geomspace(2e-3, 0.4, n_source)
+    known = rng.uniform(-1.4, 0.6, n_source)
+    error = 1e-3 / flux
+    measured = known + error * rng.normal(size=n_source)
+    figure = plot_source_spectral_indices(
+        flux, known, measured, error, "Spectral indices", "Stokes I", "Bars: one error."
+    )
+    _check(figure, 2)
+    left, right = figure.axes
+    np.testing.assert_allclose(left.lines[0].get_xydata().T, [known, measured])
+    np.testing.assert_allclose(
+        right.lines[0].get_xydata().T, [1e3 * flux, measured - known]
+    )
+    assert right.get_xlabel() == "True flux (mJy)"
+    for ax, middle in ((left, measured), (right, measured - known)):
+        low, high = ax.get_ylim()
+        assert low < (middle - error).min() and (middle + error).max() < high
+        assert 3 <= len([tick for tick in ax.get_yticks() if low <= tick <= high]) <= 7
 
 
 def test_asinh_ticks_avoid_the_linear_part():

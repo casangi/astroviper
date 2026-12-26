@@ -259,11 +259,35 @@ def test_region_with_its_own_peak():
         * (whole / peak)[:, None, None, None],
         rtol=1e-14,
     )
+    given = comparison_of_region(comparison, region, peak=2.0)
+    np.testing.assert_array_equal(given["PEAK"].values, [[2.0, 2.0]])
+    np.testing.assert_allclose(
+        2.0 * given["ERROR"].values,
+        part["ERROR"].values * peak[:, None, None, None],
+        rtol=1e-13,
+    )
     empty = comparison.isel(l=slice(0, 4), m=slice(0, 4)).copy(deep=True)
     empty["KNOWN_SKY"][:] = 0.0
     kept = comparison_of_region(empty, {"l": slice(0, 4), "m": slice(0, 4)})
     np.testing.assert_array_equal(kept["PEAK"].values[0], whole)
     np.testing.assert_array_equal(kept["ERROR"].values, empty["ERROR"].values)
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_sky_and_model_that_are_those_of_the_image(corrected):
+    """A caller that applied the primary beam itself gets the same comparison."""
+    img_xds = images(corrected)
+    sky = known_sky_on_image(known_sky()["SKY"], img_xds)
+    options = {"primary_beam_corrected": corrected, "primary_beam_limit": 0.3, **FFT}
+    expected = compare_with_known_sky(img_xds, sky, **options)
+    level = img_xds["PRIMARY_BEAM"]
+    if corrected:
+        model = img_xds["SKY_MODEL"].where(level >= 0.3, 0.0) / level
+        applied = img_xds.assign(SKY_MODEL=model)
+    else:
+        applied, sky = img_xds, sky * level.values
+    found = compare_with_known_sky(applied, sky, apply_primary_beam=False, **options)
+    xr.testing.assert_allclose(found, expected, rtol=1e-13, atol=1e-15)
 
 
 def test_image_that_was_not_restored():

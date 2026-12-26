@@ -68,9 +68,17 @@ There are two levels: the tasks of the graph, and the threads of one task.
   cube's image store (`frequency` or `taylor_term`), and the return dict.
   `run_report.py` (`RunReport`) puts the sections in their order. The sections are in
   `imaging_report.py` (summary, images, sources, quality), `known_sky_report.py`,
-  `convergence_report.py`, `method_report.py` and `input_report.py`; `run_images.py`
-  reads the images. The file of an application opens its files, and adds only what no
-  other application has.
+  `convergence_report.py`, `method_report.py`, `input_report.py`, `output_report.py`
+  and, for Taylor terms, `taylor_term_report.py`; `run_images.py` reads the images. The
+  file of an application opens its files, and adds only what no other application has.
+- `taylor_images.py` gives the images of a continuum run the names of a cube's images,
+  and calculates the noise of the Taylor terms and of the spectral index. A known sky is
+  compared with the terms that the deconvolution fits, with the same weights and primary
+  beams (`processing_functions/image_analysis/taylor_terms.py`). If you change the fit in
+  the imager, change it there too.
+- A run records what only its report needs (the weights and the noise of the channels,
+  the samples beyond the uv grid) if it has `report`. Without `report` it keeps its
+  results and its time. A report made later leaves out what was not recorded.
 - The results come first and the technique last. Leave out what a run did not record,
   with a note.
 - The summary tells for each effect of the instrument if the run corrected it, and how

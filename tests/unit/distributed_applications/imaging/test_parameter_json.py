@@ -24,7 +24,7 @@ PARAMETER_JSON = IMAGING / "parameter_json"
 #: {module: the functions its schema describes (toolviper's keys)}.
 SCHEMAS = {
     "find_continuum_ultra": ["find_continuum_ultra", "make_report"],
-    "image_continuum_single_field": ["image_continuum_single_field"],
+    "image_continuum_single_field": ["image_continuum_single_field", "make_report"],
     "image_cube_mosaic": ["image_cube_mosaic", "make_report"],
     "image_cube_single_field": ["image_cube_single_field", "make_report"],
     "image_cube_single_field_delphi": ["image_cube_single_field_delphi"],
@@ -104,8 +104,7 @@ def test_a_mosaic_has_the_parameters_of_one_field():
 
 
 @pytest.mark.parametrize(
-    "module_name",
-    ["find_continuum_ultra", "image_cube_mosaic", "image_cube_single_field"],
+    "module_name", [name for name, keys in SCHEMAS.items() if "make_report" in keys]
 )
 @pytest.mark.parametrize(
     "return_dict, report",

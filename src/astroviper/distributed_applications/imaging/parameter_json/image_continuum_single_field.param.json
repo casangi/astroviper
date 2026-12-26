@@ -95,6 +95,20 @@
             "type": ["str"],
             "allowed": ["none", "conjugate_gradient", "nesterov_momentum"]
         },
-        "momentum_coefficient": { "type": ["int", "float"] }
+        "momentum_coefficient": { "type": ["int", "float"] },
+        "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
+        "report_known_sky_image": { "type": ["str"], "nullable": true }
+    },
+    "make_report": {
+        "return_dict": {
+            "required": true,
+            "type": ["dict"],
+            "allow_unknown": true,
+            "schema": {
+                "report_arguments": { "required": true, "type": ["dict"] }
+            }
+        },
+        "report": { "type": ["str"], "allowed": ["html", "pdf", "notebook"] },
+        "known_sky_image": { "type": ["str"], "nullable": true }
     }
 }

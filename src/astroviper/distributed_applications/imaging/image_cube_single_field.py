@@ -4,7 +4,6 @@ import functools
 import inspect
 import json
 import os
-import types
 from typing import Any
 
 import toolviper.utils.parameter
@@ -12,6 +11,9 @@ import zarr
 from numcodecs import Blosc
 
 import astroviper.node_tasks as node_tasks
+from astroviper.distributed_applications.imaging.driver_steps import (
+    read_only_mappings_as_dicts,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # toolviper reads the parameter-check schemas of this module's functions from
@@ -101,26 +103,6 @@ def read_parameters_file(parameters_file, application_name="image_cube_single_fi
     return arguments
 
 
-def _read_only_mappings_as_dicts(value):
-    """``value`` with every ``types.MappingProxyType`` in it, through dicts,
-    lists and tuples, as a dict. A container that holds none is returned itself."""
-    if isinstance(value, (dict, types.MappingProxyType)):
-        converted = {
-            key: _read_only_mappings_as_dicts(item) for key, item in value.items()
-        }
-        unchanged = isinstance(value, dict) and all(
-            converted[key] is item for key, item in value.items()
-        )
-    elif isinstance(value, (list, tuple)):
-        converted = [_read_only_mappings_as_dicts(item) for item in value]
-        unchanged = all(new is item for new, item in zip(converted, value, strict=True))
-        if isinstance(value, tuple):
-            converted = tuple(converted)
-    else:
-        return value
-    return value if unchanged else converted
-
-
 def _apply_parameters_file(function):
     """Fill the arguments of ``function`` that the caller leaves out from its ``parameters_file``.
 
@@ -129,15 +111,15 @@ def _apply_parameters_file(function):
     The arguments the caller passes (by position or keyword) are found by
     binding the call to the signature and win over the file; without a
     ``parameters_file`` the call is forwarded as it is. Read-only mappings in
-    the caller's arguments become dicts (:func:`_read_only_mappings_as_dicts`).
+    the caller's arguments become dicts (:func:`read_only_mappings_as_dicts`).
     """
     signature = inspect.signature(function)
 
     @functools.wraps(function)
     def wrapper(*args, **kwargs):
-        args = [_read_only_mappings_as_dicts(value) for value in args]
+        args = [read_only_mappings_as_dicts(value) for value in args]
         kwargs = {
-            name: _read_only_mappings_as_dicts(value) for name, value in kwargs.items()
+            name: read_only_mappings_as_dicts(value) for name, value in kwargs.items()
         }
         arguments = signature.bind_partial(*args, **kwargs).arguments
         if arguments.get("parameters_file") is None:
@@ -1126,23 +1108,24 @@ def image_cube_single_field(
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. The reports of ``image_cube_single_field``,
-        ``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters
-        of the call and the kernels that ran: for them a ``kernels`` selection
-        without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``
-        (the results do not change).
+        ``image_cube_mosaic``, ``image_continuum_single_field`` and
+        ``simulate_processing_set`` tell the parameters of the call and the
+        kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change).
         The report of a finished run can also be made later, from the dict
         it returns, with
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
         (a run without ``report`` records less for it; see its Notes).
         ``None`` (default): no report.
     report_known_sky_image : str, optional
-        For the report (made with ``report``, or later by :func:`make_report`, which takes
-        another one, too): an image of the known sky in Jy/pixel, as
+        For the report (made with ``report``, or later by :func:`make_report`, which
+        takes another one, too): an image of the known sky in Jy/pixel, as
         :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
-        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report then
-        compares the restored image with this sky, convolved with the restoring beam. Its
-        cells must have the size and the places of those of the image, their number may
-        differ. ``None`` (default): no comparison.
+        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
+        then compares the restored image with this sky, convolved with the restoring
+        beam. Its cells must have the size and the places of those of the image, their
+        number may differ. ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Also make findContinuum's first round of the Stokes I cube as each
         chunk is written, into a store next to the image store

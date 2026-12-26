@@ -39,6 +39,8 @@ POLARIZED_TIMES_NOISE = 5.0
 _ZOOM_BEAMS = 3.0
 _ZOOM_PIXELS = 8
 _MAX_ZOOM_BEAMS = 40.0
+# The coverage of the uv plane of Taylor terms is drawn at most at so many frequencies.
+_MAX_UV_CHANNELS = 16
 # The sources of one figure of cut-outs.
 SOURCES_PER_FIGURE = 4
 
@@ -56,7 +58,10 @@ def _noise_or_none(noise):
 
 def emission_region(images, channel):
     """The part of a channel that holds the brightest emission, as ``{"l": slice, "m":
-    slice}``, or ``None`` if it is not much smaller than the image."""
+    slice}``, or ``None`` if it is not much smaller than the image. All Taylor terms have
+    that of term 0."""
+    if images.axis == "taylor_term":
+        channel = 0
     if channel not in images.regions:
         images.regions[channel] = _find_emission_region(images, channel)
     return images.regions[channel]
@@ -160,6 +165,20 @@ def _subtitle(images, text):
     return f"{text}. {images.restored_name}." if images.restored_name else text
 
 
+def _explanation(images, channel):
+    """What a Taylor term is, for the figure of its images; ``None`` for a channel."""
+    if images.axis == "frequency":
+        return None
+    if images.n_channels == 1:
+        return "The brightness is the mean of the channels, weighted as their visibilities."
+    return (
+        "Taylor term 0 is the brightness at the reference frequency.",
+        "Taylor term 1 is the brightness at the reference frequency times the spectral "
+        "index.",
+        "The Taylor terms from 2 on describe the curvature of the spectrum.",
+    )[min(channel, 2)]
+
+
 def _beam_or_none(images, channel):
     """The beam of a channel for a figure."""
     if images.beams is None:
@@ -259,19 +278,27 @@ def image_panel(name, plane, signed, limit=None, noise=None):
 
 def _first_plane_panels(images, channel):
     """The restored image and the residual of the first Stokes plane, or what the run
-    kept of these images and the model."""
+    kept of these images and the model; not the empty model of a run without
+    deconvolution."""
     label = images.stokes[images.first_plane]
     names = _shown_images(images)
+    if images.restored in names:
+        names = names[:2]
+    elif "SKY_RESIDUAL" in names and "SKY_MODEL" in names:
+        if not np.any(images.planes("SKY_MODEL", channel, label)):
+            names.remove("SKY_MODEL")
     panels = [
         image_panel(
             name,
             images.planes(name, channel, label),
-            True if name == "SKY_RESIDUAL" else None,
+            True
+            if name == "SKY_RESIDUAL" or images.is_signed(channel, label)
+            else None,
             noise=None
             if name == "SKY_MODEL"
             else _noise_or_none(images.noise_of_residual(channel, [label])),
         )
-        for name in (names[:2] if images.restored in names else names)
+        for name in names
     ]
     for panel in panels:
         panel["title"] += f" ({plane_name(label)})"
@@ -307,7 +334,7 @@ def draw_planes(planes_of, images, channel, title, subtitle, beam, region=None):
 
     region = region or {}
     planes_of = {name: planes.isel(region) for name, planes in planes_of.items()}
-    signed = [label not in ("I", "XX", "YY", "RR", "LL") for label in images.stokes]
+    signed = [images.is_signed(channel, label) for label in images.stokes]
     noise = [images.noise_of_residual(channel, [label]) for label in images.stokes]
     first = images.first_plane
 
@@ -315,7 +342,10 @@ def draw_planes(planes_of, images, channel, title, subtitle, beam, region=None):
         values = (np.nanmax(np.abs(planes.values[k]), initial=0.0) for k in chosen)
         return float(max(values, default=0.0)) or None
 
-    of_signed = np.flatnonzero(signed)
+    # Those of the polarization, also where the total intensity of a Taylor term is signed.
+    polarized = [
+        k for k, label in enumerate(images.stokes) if images.is_signed(0, label)
+    ]
     rows = []
     for index, label in enumerate(images.stokes):
         panels = []
@@ -329,8 +359,8 @@ def draw_planes(planes_of, images, channel, title, subtitle, beam, region=None):
                 )
             elif name != "SKY_MODEL":
                 panel["noise"] = noise[index]
-                if signed[index]:
-                    panel["limit"] = largest(planes, of_signed)
+                if index in polarized:
+                    panel["limit"] = largest(planes, polarized)
             panel["noise"] = _noise_or_none(
                 np.nan if panel["noise"] is None else panel["noise"]
             )
@@ -347,7 +377,7 @@ def draw_planes(planes_of, images, channel, title, subtitle, beam, region=None):
         rows,
         title,
         subtitle,
-        None,
+        _explanation(images, channel),
         beam,
         [_IMAGES[name][0] for name in planes_of],
     )
@@ -510,17 +540,25 @@ def _channels_text(images):
     """The channels of the image in words."""
     from astroviper.distributed_applications.reports.figure_style import count_text
 
-    if images.axis != "frequency":
-        return count_text(images.n_channels, "Taylor terms")
     frequency = images.frequency / 1e9
-    if len(frequency) == 1:
-        return f"one channel at {frequency[0]:.6g} GHz"
-    if len(frequency) <= MAX_CHANNELS_WITH_IMAGES:
+    if images.axis != "frequency":
+        terms = count_text(images.n_channels, "Taylor terms")
+        text = f"{terms} about the reference frequency {frequency[0]:.6g} GHz"
+        if images.data_frequency is not None:
+            text += f", of {_frequency_range_text(images.data_frequency)}"
+        return text
+    if 1 < len(frequency) <= MAX_CHANNELS_WITH_IMAGES:
         *first, last = (f"{value:.6g}" for value in frequency)
         return f"{len(frequency)} channels at {', '.join(first)} and {last} GHz"
-    return (
-        f"{len(frequency)} channels from {frequency[0]:.6g} to {frequency[-1]:.6g} GHz"
-    )
+    return _frequency_range_text(images.frequency)
+
+
+def _frequency_range_text(frequency):
+    """``"8 channels from 1 to 2 GHz"`` for frequencies in Hz."""
+    if len(frequency) == 1:
+        return f"one channel at {frequency[0] / 1e9:.6g} GHz"
+    first, last = frequency[0] / 1e9, frequency[-1] / 1e9
+    return f"{len(frequency)} channels from {first:.6g} to {last:.6g} GHz"
 
 
 def _direction_text(images, places):
@@ -570,9 +608,8 @@ def _statistic(statistics, image, name, channel):
     found = (statistics or {}).get(image)
     if found is None or name not in found:
         return None
-    return np.asarray(
-        found[name].isel(time=0, frequency=channel).values, dtype=np.float64
-    )
+    values = found[name].isel(time=0).transpose(..., "polarization")
+    return np.asarray(values.values[channel], dtype=np.float64)
 
 
 def result_rows(images, channel, statistics, given_beam=False):
@@ -598,8 +635,8 @@ def result_rows(images, channel, statistics, given_beam=False):
 
     rows = []
     if images.n_channels > 1:
-        kind = "Channel" if images.axis == "frequency" else "Taylor term"
-        rows.append((f"{kind} of these numbers", images.channel_text(channel)))
+        kind = f"{sentence(images.axis_name)} of these numbers"
+        rows.append((kind, images.channel_text(channel)))
     beam = _beam_or_none(images, channel)
     if beam is not None:
         source = (
@@ -650,9 +687,7 @@ def result_rows(images, channel, statistics, given_beam=False):
 def _flux_of_model(images, channel):
     """The flux of the model on the sky in Jy for each Stokes plane: the model divided by
     the primary beam where this is not below the limit. ``None`` without these images."""
-    if images.axis != "frequency" or not {"SKY_MODEL", "PRIMARY_BEAM"} <= set(
-        images.images
-    ):
+    if not {"SKY_MODEL", "PRIMARY_BEAM"} <= set(images.images):
         return None
     level = images.primary_beam(channel)
     model = images.planes("SKY_MODEL", channel)
@@ -687,6 +722,9 @@ def add_images(document, images, channel, sources, extremes=None):
     missing = [
         text for name, text in _KEPT_BY.items() if name not in _shown_images(images)
     ]
+    if images.no_residual_text:
+        missing.remove(_KEPT_BY["SKY_RESIDUAL"])
+        document.note(images.no_residual_text)
     if images.restored not in images.images:
         missing.insert(0, "a restored image (that needs restore=True)")
     if missing:
@@ -707,7 +745,7 @@ def add_images(document, images, channel, sources, extremes=None):
             continue
         guarded(
             document,
-            f"The figures of channel {shown}",
+            f"The figures of {images.axis_name} {shown}",
             _add_images_of_channel,
             images,
             shown,
@@ -728,6 +766,18 @@ def add_images(document, images, channel, sources, extremes=None):
     guarded(
         document, "The section on the sources", _add_sources, images, channel, sources
     )
+    if images.spectral_index is not None:
+        from astroviper.distributed_applications.imaging.reports_generation.taylor_term_report import (
+            add_spectral_index,
+        )
+
+        guarded(
+            document,
+            "The section on the spectral index",
+            add_spectral_index,
+            images,
+            sources,
+        )
 
 
 def _add_images_of_channel(document, images, channel, with_sky):
@@ -744,7 +794,9 @@ def _add_images_of_channel(document, images, channel, with_sky):
             "summary."
         )
         return
-    if {"Q", "U"} <= set(images.stokes) and images.restored in images.images:
+    has_field = {"Q", "U"} <= set(images.stokes) and images.restored in images.images
+    # A Taylor term but the first one has no polarization of its own.
+    if has_field and not (with_sky and images.axis == "taylor_term"):
         if with_sky:
             document.figure(
                 draw_sky(images, channel, "Total intensity and linear polarization"),
@@ -762,6 +814,8 @@ def _add_images_of_channel(document, images, channel, with_sky):
     title = sentence(_listed(names))
     if n_planes > 1:
         title = f"The images of each {images.kind_of_plane}"
+    if images.axis == "taylor_term" and images.n_channels > 1:
+        title = f"{title} of Taylor term {channel}"
     document.figure(
         draw_planes(planes_of, images, channel, title, subtitle, beam),
         f"images{ending}",
@@ -855,7 +909,7 @@ def _add_primary_beam(document, images, channel):
             images.l,
             images.m,
             "The primary beam",
-            sentence(images.channel_text(channel)),
+            images.primary_beam_text or sentence(images.channel_text(channel)),
             explanation,
         ),
         "primary_beam",
@@ -931,10 +985,13 @@ def _add_source_tables(document, images, channel, sources):
     # primary beam.
     to_sky = np.ones_like(level) if images.corrected else 1.0 / level
     brightness = planes.values[(slice(None), *pixels)].T * to_sky[:, None]
-    noise = np.array(
-        [images.noise_of_residual(channel, [label]) for label in images.stokes]
+    noise = np.stack(
+        [
+            images.noise_on_the_sky(channel, label, sources.places)
+            for label in images.stokes
+        ],
+        axis=1,
     )
-    noise = noise / level[:, None]
     width = images.beam_width(channel) / images.cell_size
     is_model = sources.image == "SKY_MODEL"
     first = images.first_plane
@@ -959,7 +1016,7 @@ def _add_source_tables(document, images, channel, sources):
             f"north ({frame.unit})": [number_text(x * frame.factor, 4) for x in m],
             "primary beam": [number_text(value, 3) for value in level],
             f"{label} ({name})": [
-                _with_noise(value * scale, error * scale)
+                with_noise(value * scale, error * scale)
                 for value, error in zip(
                     brightness[:, first], noise[:, first], strict=True
                 )
@@ -970,6 +1027,8 @@ def _add_source_tables(document, images, channel, sources):
         },
         index=index,
     )
+    if images.spectral_index is not None:
+        places = places.assign(**images.spectral_index.columns(sources.places))
     if not any(places["right ascension, declination"]):
         places = places.drop(columns="right ascension, declination")
     found_in = "model" if is_model else "restored image"
@@ -992,7 +1051,7 @@ def _add_source_tables(document, images, channel, sources):
         return
     columns = {
         f"{images.stokes[k]} ({name})": [
-            _with_noise(value * scale, error * scale)
+            with_noise(value * scale, error * scale)
             for value, error in zip(brightness[:, k], noise[:, k], strict=True)
         ]
         for k in others
@@ -1011,7 +1070,7 @@ def _add_source_tables(document, images, channel, sources):
     document.table(pd.DataFrame(columns, index=index), caption=caption)
 
 
-def _with_noise(value, noise):
+def with_noise(value, noise):
     """``"1.29 ± 0.07"``: a value with the digits that its noise allows."""
     from astroviper.distributed_applications.reports.figure_style import (
         number_text,
@@ -1064,12 +1123,24 @@ def _polarization_columns(images, brightness, noise):
     return {"linear polarization": fractions, "angle": angles}
 
 
-def _add_cut_outs(document, images, channel, sources):
-    """Cut-outs around the sources: the restored image with the direction of the electric
-    field, the residual and the model."""
-    from scipy.ndimage import find_objects
+def cut_outs(images, channel, sources):
+    """The parts of the image around the sources of a channel.
 
-    from astroviper.distributed_applications.reports.report_plots import plot_sources
+    Parameters
+    ----------
+    images : RunImages
+    channel : int
+    sources : Sources
+
+    Returns
+    -------
+    cut_outs : list of dict
+        As :func:`~astroviper.distributed_applications.reports.report_plots.plot_sources`
+        takes them, with an empty list of ``"panels"``.
+    regions : list of dict
+        Their pixels along ``l`` and ``m`` as slices.
+    """
+    from scipy.ndimage import find_objects
 
     width = images.beam_width(channel) / images.cell_size
     shape = (len(images.l), len(images.m))
@@ -1087,9 +1158,7 @@ def _add_cut_outs(document, images, channel, sources):
                 for name, pixel, n in zip(("l", "m"), place, shape, strict=True)
             }
         )
-    label = images.stokes[images.first_plane]
-    has_field = {"Q", "U"} <= set(images.stokes) and images.restored in images.images
-    cut_outs = [
+    return [
         {
             "title": name,
             "l": images.l[region["l"]],
@@ -1100,7 +1169,17 @@ def _add_cut_outs(document, images, channel, sources):
         for name, place, region in zip(
             _names_of_sources(images, sources), sources.places, regions, strict=True
         )
-    ]
+    ], regions
+
+
+def _add_cut_outs(document, images, channel, sources):
+    """Cut-outs around the sources: the restored image with the direction of the electric
+    field, the residual and the model."""
+    from astroviper.distributed_applications.reports.report_plots import plot_sources
+
+    label = images.stokes[images.first_plane]
+    has_field = {"Q", "U"} <= set(images.stokes) and images.restored in images.images
+    shown, regions = cut_outs(images, channel, sources)
     # One image in memory at a time.
     for name in _shown_images(images):
         wanted = [label, "Q", "U"] if has_field and name == images.restored else [label]
@@ -1109,7 +1188,7 @@ def _add_cut_outs(document, images, channel, sources):
         if name != "SKY_MODEL":
             noise = images.noise_of(channel, [label])
             field_noise = images.noise_of(channel, ["Q", "U"]) if has_field else np.nan
-        for cut_out, region in zip(cut_outs, regions, strict=True):
+        for cut_out, region in zip(shown, regions, strict=True):
             part = planes.isel(region).copy()
             at_source = noise
             if np.ndim(noise):
@@ -1128,10 +1207,10 @@ def _add_cut_outs(document, images, channel, sources):
                 panel["electric_field"] = (part[1], part[2], level if known else None)
             cut_out["panels"].append(panel)
         planes = None
-    for start in range(0, len(cut_outs), SOURCES_PER_FIGURE):
+    for start in range(0, len(shown), SOURCES_PER_FIGURE):
         document.figure(
             plot_sources(
-                cut_outs[start : start + SOURCES_PER_FIGURE],
+                shown[start : start + SOURCES_PER_FIGURE],
                 "The brightest sources",
                 _subtitle(
                     images, f"{plane_name(label)}, {images.channel_text(channel)}"
@@ -1200,11 +1279,26 @@ def add_residual_histograms(document, images, channel, statistics):
 
     document.subsection("Noise")
     if "SKY_RESIDUAL" not in images.images:
-        document.note("The residual was not kept (sky_residual).")
+        document.note(
+            images.no_residual_text or "The residual was not kept (sky_residual)."
+        )
         return
-    residual = images.planes("SKY_RESIDUAL", channel)
-    if "PRIMARY_BEAM" in images.images:
-        residual = residual.where(images.primary_beam(channel) > 0)
+    changes = ""
+    if images.noise_model is not None:
+        residual = [
+            images.noise_model.flat_residual(channel, index)
+            for index in range(len(images.stokes))
+        ]
+        if images.noise_model.channels.fits_each_pixel:
+            changes = (
+                " The pixels are divided by the noise that the primary beams give them, "
+                "as a part of that in the centre."
+            )
+    else:
+        residual = images.planes("SKY_RESIDUAL", channel)
+        if "PRIMARY_BEAM" in images.images:
+            residual = residual.where(images.primary_beam(channel) > 0)
+        residual = residual.values
     calculated = _statistic(statistics, "sky_residual", "sensitivity", channel)
     noise = [images.noise_of_residual(channel, [label]) for label in images.stokes]
     document.figure(
@@ -1212,7 +1306,7 @@ def add_residual_histograms(document, images, channel, statistics):
             [
                 {
                     "title": plane_name(label),
-                    "residual": residual.values[index],
+                    "residual": residual[index],
                     "noise": noise[index],
                     "calculated": None if calculated is None else calculated[index],
                 }
@@ -1223,7 +1317,7 @@ def add_residual_histograms(document, images, channel, statistics):
             "The noise of the image is the robust rms of the residual (from the median "
             "of the absolute deviations). A bin is a quarter of it wide. Pixels outside "
             "of the Gaussian are emission or errors that are left in the residual. Where "
-            "the histogram ends inside of it, the deconvolver put noise into the model.",
+            f"the histogram ends inside of it, the deconvolver put noise into the model.{changes}",
         ),
         "residual_against_noise",
     )
@@ -1247,22 +1341,32 @@ def add_residual_histograms(document, images, channel, statistics):
 
 
 def add_uv_coverage(document, images, channel, run_input):
-    """The coverage of the uv plane at the frequency of a channel."""
+    """The coverage of the uv plane at the frequency of a channel, for Taylor terms at those
+    of the channels that they come from."""
     from scipy.constants import speed_of_light
 
     from astroviper.distributed_applications.reports.report_plots import (
         plot_uv_coverage,
     )
 
-    if run_input is None or images.axis != "frequency":
+    if run_input is None:
         return
-    wavelength = speed_of_light / images.frequency[channel]
+    if images.axis == "frequency":
+        frequency = images.frequency[[channel]]
+        place = sentence(images.channel_text(channel))
+    else:
+        frequency = images.data_frequency
+        place = f"All channels of the image: {_frequency_range_text(frequency)}"
+        if len(frequency) > _MAX_UV_CHANNELS:
+            drawn = np.linspace(0, len(frequency) - 1, _MAX_UV_CHANNELS)
+            frequency = frequency[np.round(drawn).astype(int)]
+            place += f"; {len(frequency)} of them are drawn"
+    u, v = run_input.uvw.T[:2, None, :] * frequency[:, None] / speed_of_light
     document.figure(
         plot_uv_coverage(
-            run_input.uvw[:, 0] / wavelength,
-            run_input.uvw[:, 1] / wavelength,
-            subtitle=f"{sentence(images.channel_text(channel))}. The visibilities of the input, "
-            "also the flagged ones",
+            u,
+            v,
+            subtitle=f"{place}. The visibilities of the input, also the flagged ones",
         ),
         "uv_coverage",
     )
@@ -1296,7 +1400,8 @@ def add_point_spread_function(document, images, channel, given_beam=None):
         )
         return
     index = {images.axis: channel, "polarization": images.first_plane}
-    beam = np.asarray(beams.isel(index).values, dtype=np.float64).ravel()
+    beam = beams.isel(index, missing_dims="ignore").values
+    beam = np.asarray(beam, dtype=np.float64).ravel()
     if not np.isfinite(beam).all() or np.any(beam[:2] <= 0):
         document.note(
             "No Gaussian was fitted to the point spread function"
@@ -1349,6 +1454,8 @@ def add_beams(document, images, given_beam=None):
             "(beam_fit_params_point_spread_function), or no FITS file holds them."
         )
     else:
+        if images.axis not in fits.dims:  # the same for all
+            fits = fits.expand_dims(images.axis)
         fits = np.asarray(
             fits.transpose(images.axis, "polarization", "beam_params_label").values,
             dtype=np.float64,
@@ -1369,9 +1476,11 @@ def add_beams(document, images, given_beam=None):
             "No plane was restored: no task wrote it, or no plane has a beam fit."
         )
     elif given_beam is None:
+        each = "Each channel was" if images.axis == "frequency" else "All terms were"
         document.text(
-            "Each channel was restored with the Gaussian that was fitted to its point "
-            f"spread function ({plane_name(images.stokes[0])})."
+            f"{each} restored with the Gaussian that was fitted to "
+            f"{'its' if images.axis == 'frequency' else 'the'} point spread function "
+            f"({plane_name(images.stokes[0])})."
         )
     else:
         _add_given_beam(document, images, fits, planes[0])
@@ -1395,13 +1504,12 @@ def _add_beam_table(document, images, fits):
     angle = values[:, 2]
     middle = angle[np.isfinite(angle)][0] if is_long and np.isfinite(angle).any() else 0
     values[:, 2] = middle + (angle - middle + 90.0) % 180.0 - 90.0
-    frame = pd.DataFrame(
-        values,
-        columns=columns,
-        index=pd.MultiIndex.from_product(
-            [range(images.n_channels), stokes], names=["channel", "Stokes"]
-        ),
+    index = pd.MultiIndex.from_product(
+        [range(len(fits)), stokes], names=["channel", "Stokes"]
     )
+    if images.axis != "frequency":
+        index = index.droplevel("channel")
+    frame = pd.DataFrame(values, columns=columns, index=index)
     caption = (
         "The beam: the Gaussian fitted to the point spread function "
         f"({_FITTED_BEAMS}). Its axes are full widths at half maximum, the position angle "
@@ -1537,11 +1645,11 @@ def add_image_statistics(document, images, statistics):
         of_image = statistics[name]
         area = _pixels_of_a_beam(images, name)
         described = _IMAGES_OF_STATISTICS.get(name, name)
-        n_channels = of_image.sizes.get("frequency", 1)
+        n_channels = images.n_channels
         flux = _flux_text(name, area)
         mask = of_image.attrs.get("mask_source")
         if n_channels <= MAX_CHANNELS_IN_TABLES:
-            table = _statistics_table(of_image, area, name == "sky_model")
+            table = _statistics_table(images, of_image, area, name == "sky_model")
             words = [f"The {described} over all pixels."]
             if any(column.startswith("robust") for column in table):
                 words.append(
@@ -1554,7 +1662,7 @@ def add_image_statistics(document, images, statistics):
                     "The entropy is large for a residual that looks like noise."
                 )
             document.table(table, caption=" ".join(words))
-            _add_all_statistics(document, of_image, described, mask)
+            _add_all_statistics(document, images, of_image, described, mask)
             continue
         figure = plot_image_statistics(
             {"image_statistics": statistics},
@@ -1595,7 +1703,7 @@ def _pixels_of_a_beam(images, name):
     if beams is None or name == "sky_model":
         return None
     beams = np.asarray(beams.isel(polarization=0).values, dtype=np.float64)
-    beams = beams.reshape(images.n_channels, 3)
+    beams = np.broadcast_to(beams.reshape(-1, 3), (images.n_channels, 3))
     cell_area = abs(float(images.l[1] - images.l[0]) * float(images.m[1] - images.m[0]))
     area = np.pi / (4.0 * np.log(2.0)) * beams[:, 0] * beams[:, 1] / cell_area
     return np.where(area > 0, area, np.nan)
@@ -1608,7 +1716,7 @@ def _statistics_of(name):
     return [statistic for statistic in _STATISTICS if statistic not in of_noise]
 
 
-def _statistics_table(statistics, area, is_model):
+def _statistics_table(images, statistics, area, is_model):
     """The statistics :data:`_STATISTICS`, a row for each plane."""
     import pandas as pd
 
@@ -1616,7 +1724,7 @@ def _statistics_table(statistics, area, is_model):
         brightness_unit,
     )
 
-    planes = statistics.isel(time=0).transpose("frequency", "polarization")
+    planes = statistics.isel(time=0).transpose(images.axis, "polarization")
     stokes = [str(label) for label in planes["polarization"].values]
     columns = {}
     for name in _statistics_of("sky_model" if is_model else ""):
@@ -1630,7 +1738,9 @@ def _statistics_table(statistics, area, is_model):
                 values = values / np.asarray(area)[:, None]
             elif not is_model:
                 unit = "Jy/beam"
-        factor, unit = brightness_unit(np.nanmax(np.abs(values), initial=0.0), unit)
+        # The unit suits Taylor term 0: other terms can be larger by any factor.
+        largest = values if images.axis == "frequency" else values[:1]
+        factor, unit = brightness_unit(np.nanmax(np.abs(largest), initial=0.0), unit)
         unit = unit.replace(" per ", "/")
         columns[f"{_STATISTICS[name]} ({unit})"] = values.ravel() * factor
     if "entropy" in planes and np.isfinite(planes["entropy"]).any():
@@ -1638,19 +1748,19 @@ def _statistics_table(statistics, area, is_model):
     return pd.DataFrame(
         columns,
         index=pd.MultiIndex.from_product(
-            [range(planes.sizes["frequency"]), stokes], names=["channel", "Stokes"]
+            [range(images.n_channels), stokes], names=[images.axis_name, "Stokes"]
         ),
     )
 
 
-def _add_all_statistics(document, statistics, described, mask):
+def _add_all_statistics(document, images, statistics, described, mask):
     """Every statistic that the run recorded of an image, for few readers."""
     import pandas as pd
 
-    planes = statistics.isel(time=0).transpose("frequency", "polarization")
+    planes = statistics.isel(time=0).transpose(images.axis, "polarization")
     columns = [
         f"{channel}, {label}"
-        for channel in range(planes.sizes["frequency"])
+        for channel in range(images.n_channels)
         for label in planes["polarization"].values
     ]
     frame = pd.DataFrame(
@@ -1658,7 +1768,7 @@ def _add_all_statistics(document, statistics, described, mask):
             str(name): np.asarray(planes[name].values, dtype=np.float64).ravel()
             for name in planes.data_vars
         },
-        index=pd.Index(columns, name="channel, Stokes"),
+        index=pd.Index(columns, name=f"{images.axis_name}, Stokes"),
     )
     document.details(
         f"All statistics of the {described}",

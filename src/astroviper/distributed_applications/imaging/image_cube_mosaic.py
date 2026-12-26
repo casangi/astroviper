@@ -901,23 +901,24 @@ def image_cube_mosaic(
         ``<name>_report_files/figures``. The report is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. The reports of ``image_cube_single_field``,
-        ``image_cube_mosaic`` and ``simulate_processing_set`` tell the parameters
-        of the call and the kernels that ran: for them a ``kernels`` selection
-        without a ``"trace"`` is traced into ``<name>_report_files/kernels_trace``
-        (the results do not change).
+        ``image_cube_mosaic``, ``image_continuum_single_field`` and
+        ``simulate_processing_set`` tell the parameters of the call and the
+        kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change).
         The report of a finished run can also be made later, from the dict
         it returns, with
         :func:`~astroviper.distributed_applications.imaging.image_cube_mosaic.make_report`
         (a run without ``report`` records less for it; see its Notes).
         ``None`` (default): no report.
     report_known_sky_image : str, optional
-        For the report (made with ``report``, or later by :func:`make_report`, which takes
-        another one, too): an image of the known sky in Jy/pixel, as
+        For the report (made with ``report``, or later by :func:`make_report`, which
+        takes another one, too): an image of the known sky in Jy/pixel, as
         :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
-        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report then
-        compares the restored image with this sky, convolved with the restoring beam. Its
-        cells must have the size and the places of those of the image, their number may
-        differ. ``None`` (default): no comparison.
+        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
+        then compares the restored image with this sky, convolved with the restoring
+        beam. Its cells must have the size and the places of those of the image, their
+        number may differ. ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Must be ``False``: the first round is not implemented for a mosaic.
     parameters_file : str, optional

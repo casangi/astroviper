@@ -24,18 +24,30 @@ import numpy as np
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 __all__ = [
+    "UV_GRID_COLUMNS",
+    "count_uv_grid_coverage",
     "largest_cell",
     "samples_on_uv_grid",
     "uv_extremes",
     "uv_grid_coverage",
     "uv_grid_limit",
     "uv_grid_of_image",
+    "uv_grid_of_task",
     "wavelengths_on_uv_grid",
 ]
 
 
 # Elements (times x baselines x channels) of the blocks of uv_grid_coverage.
 _BLOCK_ELEMENTS = 2**18
+# The columns of the timing row of a node task with the counts of uv_grid_of_task, for the
+# report of the run: {key: column}.
+UV_GRID_COLUMNS = {
+    "n_samples": "uv_grid_samples",
+    "n_outside": "uv_grid_samples_outside",
+    "weight": "uv_grid_weight",
+    "weight_outside": "uv_grid_weight_outside",
+    "uv_max": "uv_grid_uv_max",
+}
 
 
 def uv_grid_of_image(image_params, gridder, gridding_kernel_params):
@@ -261,3 +273,97 @@ def uv_grid_coverage(
         counts["n_outside"] += int(outside.sum())
         counts["weight_outside"] += float(sample_weight[outside].sum())
     return counts
+
+
+def uv_grid_of_task(image_params, gridding_kernel_params, gridder, totals):
+    """The uv grid of the gridding of a node task, with counts that
+    :func:`count_uv_grid_coverage` adds to.
+
+    Parameters
+    ----------
+    image_params : dict
+        Its ``image_size``, ``cell_size`` and ``fft_padding`` give the grid.
+    gridding_kernel_params : dict or None
+    gridder : str
+        Its registry name.
+    totals : bool
+        Count every sample (a report tells the share of those beyond the grid), or
+        only those beyond the grid.
+
+    Returns
+    -------
+    dict or None
+        What :func:`uv_grid_of_image` gives, ``totals``, the counts ``n_samples``,
+        ``weight``, ``n_outside`` and ``weight_outside`` of :func:`uv_grid_coverage`,
+        and ``uv_max``, the farthest sample in wavelengths. ``None`` for a gridder
+        without a gridding kernel, which has no grid.
+    """
+    uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
+    if uv_grid is None:
+        return None
+    return {
+        **uv_grid,
+        "totals": totals,
+        "extremes": {},
+        "n_samples": 0,
+        "weight": 0.0,
+        "n_outside": 0,
+        "weight_outside": 0.0,
+        "uv_max": 0.0,
+    }
+
+
+def count_uv_grid_coverage(uv_grid, ps_xdt, data_group_name, weight_of_data=None):
+    """Add the samples of some visibilities beyond the uv grid to the counts of
+    :func:`uv_grid_of_task`.
+
+    Without ``uv_grid["totals"]`` visibilities whose samples all lie on the grid are
+    passed on the extremes of their uvw alone.
+
+    Parameters
+    ----------
+    uv_grid : dict
+        From :func:`uv_grid_of_task`. Changed in place.
+    ps_xdt : dict or xarray.DataTree
+        ``{ms_name: node}``, with imaging weights in the data group.
+    data_group_name : str
+    weight_of_data : dict, optional
+        ``{ms_name: xarray.DataArray}``, the weights before the imager took away those of
+        the samples beyond the grid, as it does with beam models. By default the imaging
+        weights of the data group.
+    """
+    for ms_name, ms_xdt in ps_xdt.items():
+        group = ms_xdt.attrs["data_groups"][data_group_name]
+        uvw = ms_xdt[group["uvw"]].values
+        if weight_of_data is None:
+            weight = ms_xdt[group.get("weight_imaging") or group["weight"]].values
+        else:
+            # A sample with a flag in one correlation has no weight in all of them.
+            weight = weight_of_data[ms_name]
+            is_used = (weight > 0) & (ms_xdt[group["flag"]] == 0)
+            weight = weight.where(is_used.all("polarization")).values
+        # The channels of a task share the loaded uvw: its extremes once.
+        key = (ms_name, uvw.__array_interface__["data"][0], uvw.shape)
+        if key not in uv_grid["extremes"]:
+            uv_grid["extremes"][key] = uv_extremes(uvw)
+        frequency = ms_xdt["frequency"].values
+        counts = uv_grid_coverage(
+            uvw,
+            frequency,
+            weight,
+            uv_grid["cell_size"],
+            uv_grid["n_uv"],
+            uv_grid["support"],
+            extremes=uv_grid["extremes"][key],
+            totals=uv_grid["totals"],
+        )
+        for name, value in counts.items():
+            if value is not None:
+                uv_grid[name] += value
+        # The farthest sample, wavelengths.
+        farthest = np.nanmax(np.abs(uv_grid["extremes"][key]))
+        if np.isfinite(farthest):
+            uv_grid["uv_max"] = max(
+                uv_grid["uv_max"],
+                float(farthest * np.max(frequency) / SPEED_OF_LIGHT),
+            )

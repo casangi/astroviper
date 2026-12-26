@@ -5,6 +5,7 @@ live in :func:`image_continuum_single_field`.
 """
 
 import copy
+import inspect
 import os
 from typing import Any
 
@@ -17,6 +18,9 @@ from astroviper.distributed_applications.imaging.continuum_timing import (
     accumulate_graph_timings,
     combine_graph_timing_frames,
     graph_timing_record,
+)
+from astroviper.distributed_applications.imaging.driver_steps import (
+    read_only_mappings_as_dicts,
 )
 from astroviper.node_tasks.imaging.image_continuum_single_field import (
     prepare_continuum_result_for_transfer,
@@ -1695,6 +1699,14 @@ def combine_continuum_chunks(input_data, input_params):
             combined = first + second
         return_dict["auto_weight_sums"] = combined
 
+    weight_statistics = [
+        result["weight_statistics"]
+        for result in input_data
+        if result.get("weight_statistics") is not None
+    ]
+    if weight_statistics:
+        return_dict["weight_statistics"] = xr.concat(weight_statistics, "frequency")
+
     if weight_cache_mapping:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
 
@@ -2261,6 +2273,8 @@ def image_continuum_single_field(
     monitor_resources_seconds: float | None = None,
     cycle_acceleration: str = "none",
     momentum_coefficient: float = 0.5,
+    report: str | None = None,
+    report_known_sky_image: str | None = None,
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
@@ -3270,6 +3284,43 @@ def image_continuum_single_field(
         updates, caps of 0.7 and 0.9 needed 18 imaging cycles, 0.5 needed 22
         and ``"none"`` 33; the paper found models oscillating with constant
         coefficients of 0.7 to 0.9.
+    report : str, optional
+        Make a report of the run: ``"html"`` (one self contained file) or
+        ``"pdf"``, written next to the output store as
+        ``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``
+        gives ``cube_report.html``), or ``"notebook"``, displayed in the
+        calling Jupyter notebook. The report has a processing section common
+        to all distributed applications (performance measures, timing, task
+        stream, task times and, with ``monitor_resources_seconds``, the CPU,
+        memory and I/O of the cluster, of every worker slot and of the tasks)
+        and a results section of the application's own; the products it
+        makes with other distributed applications are kept in
+        ``<name>_report_files`` next to the output store. Each figure of an
+        ``html`` or ``pdf`` report is also a PNG and a PDF file in
+        ``<name>_report_files/figures``. The report is made after
+        the output is written: a failure while making it is logged and leaves
+        the results intact. The reports of ``image_cube_single_field``,
+        ``image_cube_mosaic``, ``image_continuum_single_field`` and
+        ``simulate_processing_set`` tell the parameters of the call and the
+        kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change).
+        The report of a finished run can also be made later, from the dict
+        it returns, with
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.make_report`
+        (a run without ``report`` records less for it; see its Notes).
+        ``None`` (default): no report.
+    report_known_sky_image : str, optional
+        For the report (made with ``report``, or later by :func:`make_report`, which
+        takes another one, too): an image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
+        then compares the restored image with this sky, convolved with the restoring
+        beam. Its cells must have the size and the places of those of the image, their
+        number may differ. It has a plane for each frequency, or one for
+        all: the Taylor terms of the image are compared with those of the polynomial
+        that is nearest to its spectrum at the frequencies of the image channels, with
+        the weights of the imaging. ``None`` (default): no comparison.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -3364,7 +3415,29 @@ def image_continuum_single_field(
         ``compute_resources``
             What the graphs ran on, see
             :func:`astroviper.utils.data_partitioning.get_compute_resources`.
+        ``report_arguments``, with or without ``report``
+            What the report of the run reads besides this dict, the keyword arguments that
+            :func:`make_report` passes to the report function: ``image_store`` (the store
+            or the directory of the FITS files written), ``output_image_format``,
+            ``image_data_variables_keep`` (the variables written), ``parameters`` (a copy
+            of the call's arguments), ``image_params`` (those of the call with the primary
+            beam that the run took from the antennas), ``kernels`` (the value the node
+            tasks were given), ``parameter_defaults`` (the defaults of this function's
+            signature), ``kernel_selection`` (``{kernel: implementation}`` of ``kernels``;
+            ``None`` without), ``known_sky_image`` (``report_known_sky_image``),
+            ``fft_backend`` and ``processing_function_threads`` (as resolved).
+        ``report``
+            The path of the report file written (``None`` without one, for
+            ``report="notebook"`` and when the report failed; :func:`make_report` makes it
+            later from this dict).
+        ``weight_statistics``, with ``report``
+            The sum of the imaging weights and the noise that they give for each channel
+            and Stokes plane, from
+            :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`.
     """
+    # The call as made, for the report: a copy, which the caller's later changes do not
+    # reach and which shares no default list of this function.
+    call_parameters = copy.deepcopy(read_only_mappings_as_dicts(dict(locals())))
     from astroviper.utils.data_partitioning import resolve_processing_function_threads
 
     processing_function_threads = resolve_processing_function_threads(
@@ -3568,6 +3641,7 @@ def image_continuum_single_field(
     start = time.time()
     image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
     timing_distributed_application["T_write_empty_image"] = time.time() - start
+    output_store = fits_store if output_image_format == "fits" else image_store
 
     # Every continuum graph is computed with Dask.
     start = time.time()
@@ -3612,6 +3686,12 @@ def image_continuum_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
+    if report is not None:
+        from astroviper.distributed_applications.reports.report import report_kernels
+
+        # The report says which implementation ran each kernel call: a selection is
+        # traced (see report_kernels; results unchanged).
+        kernels = report_kernels(kernels, output_store)
     input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["make_primary_beam_taylor"] = bool(restore)
@@ -3619,6 +3699,7 @@ def image_continuum_single_field(
     input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
     input_params["spectral_diagnostics"] = spectral_diagnostics
 
+    input_params["report_statistics"] = report is not None
     input_params["calculate_auto_sensitivity"] = cycle_control_params.get(
         "max_cycles"
     ) == "auto" and np.any(np.asarray(cycle_control_params.get("threshold", 0.0)) <= 0)
@@ -3627,8 +3708,6 @@ def image_continuum_single_field(
 
     image_params = resolved_image_params
     input_params["image_params"] = image_params
-
-    import copy
 
     from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
         check_configuration_consistency,
@@ -3997,6 +4076,7 @@ def image_continuum_single_field(
                 # PSF, PB and PSF sidelobe level are computed only in cycle one.
                 static_xds = cycle_return_dict.pop("static_xds")
                 restoration_xds = cycle_return_dict.pop("restoration_xds", None)
+                weight_statistics = cycle_return_dict.pop("weight_statistics", None)
 
                 if kept.get("mfs_visibility_grid") == "in_memory":
                     observed_visibility_grid_xds = cycle_return_dict.get(
@@ -4134,6 +4214,8 @@ def image_continuum_single_field(
         # stop code from the refreshed residual, without a fictitious model update.
 
         return_dict["static_xds"] = static_xds
+        if weight_statistics is not None:
+            return_dict["weight_statistics"] = weight_statistics.sortby("frequency")
         return_dict["n_cycles"] = n_cycles
         return_dict["compute_resources"] = compute_resources
 
@@ -4201,7 +4283,11 @@ def image_continuum_single_field(
                 time.time() - start
             )
 
-    timing_distributed_application["T_total"] = time.time() - application_start
+    application_end = time.time()
+    timing_distributed_application["T_total"] = application_end - application_start
+    # The run on the wall clock, for the task stream and the kernels of its report.
+    timing_distributed_application["application_start_unixtime"] = application_start
+    timing_distributed_application["application_end_unixtime"] = application_end
 
     # The reduce already produced ``{"timing_node_tasks", "deconvolution"}``; add
     # the driver-level timing so the full return dict carries timing for both the
@@ -4218,7 +4304,138 @@ def image_continuum_single_field(
 
     _log_continuum_task_timing(timing_graphs, return_dict)
 
+    # What a report of the run reads besides this dict, with or without report: the
+    # keyword arguments of the report function but return_dict and report. The defaults
+    # are read here, as only CHAIN functions may read this function's signature
+    # (test_kernels_threading).
+    kernel_selection = None
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        kernel_selection = dict(parse_kernels(kernels).selection)
+    return_dict["report_arguments"] = {
+        "image_store": output_store,
+        "output_image_format": output_image_format,
+        "image_data_variables_keep": list(image_data_variables_keep),
+        "parameters": call_parameters,
+        "image_params": copy.deepcopy(resolved_image_params),
+        "kernels": copy.deepcopy(kernels),
+        "parameter_defaults": copy.deepcopy(
+            {
+                name: parameter.default
+                for name, parameter in inspect.signature(
+                    image_continuum_single_field
+                ).parameters.items()
+                if parameter.default is not inspect.Parameter.empty
+            }
+        ),
+        "kernel_selection": kernel_selection,
+        "known_sky_image": report_known_sky_image,
+        "fft_backend": fft_backend,
+        "processing_function_threads": processing_function_threads,
+    }
+    return_dict["report"] = None
+    if report is not None:
+        # The module, not its make_report: that name would be local to this whole
+        # function.
+        import astroviper.distributed_applications.reports.report
+
+        return_dict["report"] = (
+            astroviper.distributed_applications.reports.report.make_report(
+                make_report, return_dict, report=report
+            )
+        )
     return return_dict
+
+
+@shares_param_docs
+@toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
+def make_report(
+    return_dict: dict,
+    report: str = "html",
+    known_sky_image: str | None = None,
+) -> str | None:
+    """Make the report of an ``image_continuum_single_field`` run from its return dict.
+
+    A run given ``report`` makes its report with this function once its output is written,
+    through :func:`astroviper.distributed_applications.reports.report.make_report`, which
+    logs a failure and keeps the results. Called after the run, it makes the report of a run
+    made without ``report``, again in another format, or after a report failed, also in
+    another session from a return dict saved with ``pickle``. It passes ``return_dict`` and
+    its ``"report_arguments"`` to
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.image_continuum_single_field_report.image_continuum_single_field_report`.
+
+    Parameters
+    ----------
+    return_dict : dict
+        The dict the distributed application returned, with or without
+        ``report`` (also a copy saved with ``pickle``, when everything in its
+        ``"report_arguments"`` pickles): its results and ``"report_arguments"``,
+        what the report reads besides them. It is not modified.
+    report : str, optional
+        The report to make: ``"html"`` (default; one self contained file) or
+        ``"pdf"``, written where a run of the application with this
+        ``report`` writes it, or ``"notebook"``, displayed in the calling
+        Jupyter notebook.
+    known_sky_image : str, optional
+        An image of the known sky in Jy/pixel, as for ``report_known_sky_image`` of the
+        application. ``None`` (default): the ``report_known_sky_image`` of the run.
+
+    Returns
+    -------
+    str or None
+        The path of the report written, ``<name>_report.html`` or ``<name>_report.pdf``
+        next to the image store (``field.img.zarr`` gives ``field_report.html``), replacing
+        a report there; its figures as files are in ``<name>_report_files``. ``None`` for
+        ``"notebook"``.
+
+    Raises
+    ------
+    toolviper.utils.parameter.ParameterError
+        A ``ValueError``, from the ``"make_report"`` block of the module's schema:
+        ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``, ``known_sky_image`` is
+        not a str or ``None``, or ``return_dict`` is not a dict holding
+        ``"report_arguments"``.
+
+    See Also
+    --------
+    image_continuum_single_field : The run, which makes this report with ``report``.
+    astroviper.distributed_applications.imaging.reports_generation.image_continuum_single_field_report.image_continuum_single_field_report
+
+    Notes
+    -----
+    A run without ``report`` records less, and its report leaves out, each with a note, the
+    noise that the weights give and the counts of the samples beyond the uv grid. The
+    Taylor terms of a known sky and the error of the spectral index depend on the weights of
+    the channels. The report of such a run takes the most equal weights that have the
+    moments of its point spread functions.
+
+    The images are those of ``return_dict["image"]``. A copy of the dict without this entry
+    takes them from the Zarr store.
+
+    Import this function with ``from ... import make_report``, as in the Examples: the
+    package ``astroviper.distributed_applications.imaging`` binds the function
+    ``image_continuum_single_field`` over the module's name.
+
+    Examples
+    --------
+    >>> from astroviper.distributed_applications.imaging.image_continuum_single_field import (
+    ...     make_report,
+    ... )
+    >>> path = make_report(return_dict, report="pdf")  # doctest: +SKIP
+    >>> path = make_report(
+    ...     return_dict, known_sky_image="sky.img.zarr"
+    ... )  # doctest: +SKIP
+    """
+    # Imported here: only a report needs it.
+    from astroviper.distributed_applications.imaging.reports_generation.image_continuum_single_field_report import (
+        image_continuum_single_field_report,
+    )
+
+    arguments = dict(return_dict["report_arguments"])
+    if known_sky_image is not None:
+        arguments["known_sky_image"] = known_sky_image
+    return image_continuum_single_field_report(return_dict, report=report, **arguments)
 
 
 def _kept_continuum_image_variables(
