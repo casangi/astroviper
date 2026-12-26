@@ -11,9 +11,10 @@ from astroviper.utils.param_docs import _load_registry, _parameter_texts
 
 
 def test_the_texts_of_a_function_in_a_file(tmp_path):
+    """The texts go into another docstring, so an escape sequence stays as it is written."""
     path = tmp_path / "make_something.py"
     path.write_text(
-        '''
+        r'''
 def helper(size):
     """Another function.
 
@@ -30,7 +31,7 @@ def make_something(size, name: str = "a"):
     Parameters
     ----------
     size : int
-        Its size, pixels.
+        Its size, in ``pixel``\\ s.
     name : str, optional
         One of
 
@@ -44,7 +45,7 @@ def make_something(size, name: str = "a"):
 '''
     )
     assert _parameter_texts(path) == {
-        "size": "Its size, pixels.",
+        "size": r"Its size, in ``pixel``\\ s.",
         "name": 'One of\n\n- ``"a"``, and\n- ``"b"`` : both.',
     }
 

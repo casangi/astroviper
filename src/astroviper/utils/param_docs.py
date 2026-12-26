@@ -199,18 +199,21 @@ _TEXTS_FROM = {
 def _parameter_texts(path):
     """The descriptions of the parameters of the function with the name of the file, by
     name, as they stand in its docstring."""
+    import ast
     import inspect
     import re
     import textwrap
 
-    import libcst as cst
-
+    source = path.read_text()
     (function,) = (
         node
-        for node in cst.parse_module(path.read_text()).body
-        if isinstance(node, cst.FunctionDef) and node.name.value == path.stem
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == path.stem
     )
-    docstring = inspect.cleandoc(function.body.body[0].body[0].value.raw_value)
+    # The text between the quotes, not its value: the escape sequences stay as they are
+    # written, because the descriptions go into another docstring.
+    docstring = ast.get_source_segment(source, function.body[0].value)[3:-3]
+    docstring = inspect.cleandoc(docstring)
     section = docstring.split("Parameters\n----------\n")[1].split("\n\nReturns\n")[0]
     # What stands before the first name, and then in turn a name and its description.
     _, *entries = re.split(r"^(\w+) *:.*\n", section, flags=re.MULTILINE)
