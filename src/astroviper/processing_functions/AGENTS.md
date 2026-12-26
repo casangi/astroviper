@@ -53,14 +53,17 @@ Use these. Do not write a second version.
   predicted visibilities have: `"aberration"` (the array moves with the Earth and sees
   the distances on the sky up to 1e-4 shorter or longer), `"channel_width"` and
   `"integration_time"` (a visibility is the mean over both) and `"beam_motion"` (the
-  antennas move over the sky within an integration). `add_data_effects`
-  (`visibility_prediction/data_effects.py`) puts what the kernels need for them into
+  antennas move over the sky within an integration). The text of the parameter says which of
+  them measured data need.
+  `add_data_effects` (`visibility_prediction/data_effects.py`) puts what the kernels need into
   `observation_geometry_xds`: a variable there marks data that have the effect. Call it
   once, after `add_observation_geometry` and before any time is left out or any function
   reads `uvw`. For `"aberration"` it gives the baselines in the memory the scale of the
   apparent sky (`scale_uvw_by_aberration`), with one factor for each integration:
   weights, gridders and tables then need nothing else. The factor depends on the observer
   of the frequencies, because converted ones have a part of the effect already.
+  `check_data_effects` is for the check before a run: it refuses data without the metadata
+  that an effect needs, and leaves the baselines as they are.
   `make_antenna_response` takes `measurement_effects(geometry)`, and the prediction has the
   effects. It makes the apparent directions of the sources and the beams itself, and takes
   the scale out of the baselines again: give it the scaled ones, not those of the data.

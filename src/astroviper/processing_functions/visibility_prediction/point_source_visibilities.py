@@ -48,9 +48,9 @@ antenna response can have more of a real measurement
   :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`,
   which is taken out again, because these directions have it. ``frequency_factor`` times
   the frequency of a channel is the one that the antennas receive: it is that of the beams.
-* ``channel_width`` ``B`` and ``uvw_rotation`` ``r``: the correlator adds up over the channel
-  and over the integration, while it stops the fringes at the phase centre. This makes the
-  visibility of a source weaker by ``sinc(B p / c) sinc(nu q / c)``, with
+* ``channel_width`` ``B`` and ``uvw_rotation`` ``r``: a visibility is the mean over the channel
+  and over the integration, with the fringes stopped at the phase centre. This makes that of a
+  source weaker by ``sinc(B p / c) sinc(nu q / c)``, with
   ``sinc(x) = sin(pi x) / (pi x)``, the path ``p = k_s . uvw`` (m) and its change in the
   integration ``q = k_s . (r x uvw)``. Left out are the curvature of the phase within the
   integration, ``pi W^2 T^2 p nu / (12 c)`` rad with the turn ``W T`` of the Earth, and the

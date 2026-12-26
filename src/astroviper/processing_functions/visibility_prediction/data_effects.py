@@ -4,7 +4,7 @@ The parameter ``data_effects`` of the imagers and of the simulator names them:
 
 * ``"aberration"``: the array moves with the Earth and sees the distances of the sources from
   the phase centre up to 1e-4 longer or shorter;
-* ``"channel_width"``: a visibility is the mean over its channel;
+* ``"channel_width"``: a visibility is the mean over its channel, as in averaged channels;
 * ``"integration_time"``: it is the mean over its integration, in which the Earth turns;
 * ``"beam_motion"``: the antennas move over the sky within an integration.
 

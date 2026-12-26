@@ -1,9 +1,10 @@
 """Visibilities as an array measures them, for the simulator.
 
 :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`
-gives the visibility at one frequency and at one moment. A correlator adds up over a channel and
-over an integration, in which the Earth turns and the antennas may move, while it stops the
-fringes at the phase centre. Here this mean is a weighted sum of exact visibilities at the points
+gives the visibility at one frequency and at one moment. A measured one is the mean over an
+integration, in which the Earth turns and the antennas may move while the correlator stops the
+fringes at the phase centre, and in averaged channels also the mean over the channel. Here this
+mean is a weighted sum of exact visibilities at the points
 of Gauss and Legendre in the channel and in the integration (:func:`make_samples`). There are so
 many of them that the sum is right to 1e-10 of the flux of each source
 (:func:`resolve_data_effects_params`), as long as the beams change smoothly. They do not where a
@@ -30,6 +31,7 @@ from astroviper.processing_functions.antenna_beams.jones_beams import (
     aperture_diameters,
 )
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    EARTH_ROTATION_RATE,
     calculate_zenith_directions,
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
@@ -55,9 +57,6 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 _LARGEST_ERROR = 1e-10
 # The beams change on the way, too.
 _FEWEST_POINTS = 3
-
-# Turn of the Earth, rad/s.
-_EARTH_RATE = 7.292115e-5
 
 
 def resolve_data_effects_params(
@@ -184,7 +183,7 @@ def resolve_data_effects_params(
             time, azimuth_axis_position, direction_frame
         )
         sine = np.linalg.norm(np.cross(zenith, pointing), axis=-1).min()
-        turn = _EARTH_RATE * integration_time
+        turn = EARTH_ROTATION_RATE * integration_time
         turn_of_beam = turn / max(sine, turn / np.pi)
         in_time += offset * (baseline * turn + dish * turn_of_beam)
     if motion is not None:

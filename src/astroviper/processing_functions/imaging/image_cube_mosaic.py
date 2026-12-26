@@ -796,8 +796,10 @@ def image_cube_mosaic(
     data_effects : list of str or None, optional
         Effects of measured data that the prediction of the visibilities has with
         ``beam_models``. ``None`` (default): none, which is right for the data of
-        ``simulate_processing_set`` without its ``data_effects``. For measured data give all
-        of them. A list of these names:
+        ``simulate_processing_set`` without its ``data_effects``. Measured data need
+        ``"aberration"`` and ``"integration_time"``, those of antennas that move while they
+        observe also ``"beam_motion"``, and averaged channels ``"channel_width"``. A list of
+        these names:
 
         - ``"aberration"``: the array moves with the Earth and sees the sources in other
           directions. This changes their distances from the phase centre, and from the axis
@@ -813,11 +815,14 @@ def image_cube_mosaic(
           (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect already. Other
           observers are refused. The gridder has the first order only, which leaves 0.28 mas
           at 18 arcmin in the images of the cycles, and nothing in the sky model.
-        - ``"channel_width"``: a visibility is the mean over its channel. On long baselines
-          this makes a source weaker, the more the farther it is from the phase centre:
-          channels of 2 MHz at 3 GHz take 3e-3 of a source at the half power point in the B
-          configuration of the VLA, and 1.3e-2 at 14 arcmin. It needs the attribute
-          ``channel_width`` of ``frequency``.
+        - ``"channel_width"``: a visibility is the mean over its channel. Only for channels
+          that are means over their width, for example averaged channels: the channels that
+          the correlators of the VLA and of ALMA write have no such loss (without a taper) or
+          another one (Hanning). On long baselines the mean makes a source weaker, the more
+          the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes 3e-3 of a
+          source at the half power point in the B configuration of the VLA, and 1.3e-2 at 14
+          arcmin. An average of ``n`` channels without a taper loses ``1 - 1 / n^2`` of this. It
+          needs the attribute ``channel_width`` of ``frequency``.
         - ``"integration_time"``: a visibility is the mean over its integration, in which
           the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the
           same data, and 5e-4 on their longest baseline; the loss grows with the square of

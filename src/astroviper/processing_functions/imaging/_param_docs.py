@@ -321,8 +321,10 @@ _IMAGER_POINTING_DOC = (
 _IMAGER_DATA_EFFECTS_DOC = (
     "Effects of measured data that the prediction of the visibilities has with\n"
     "``beam_models``. ``None`` (default): none, which is right for the data of\n"
-    "``simulate_processing_set`` without its ``data_effects``. For measured data give all\n"
-    "of them. A list of these names:\n"
+    "``simulate_processing_set`` without its ``data_effects``. Measured data need\n"
+    '``"aberration"`` and ``"integration_time"``, those of antennas that move while they\n'
+    'observe also ``"beam_motion"``, and averaged channels ``"channel_width"``. A list of\n'
+    "these names:\n"
     "\n"
     '- ``"aberration"``: the array moves with the Earth and sees the sources in other\n'
     "  directions. This changes their distances from the phase centre, and from the axis\n"
@@ -338,11 +340,14 @@ _IMAGER_DATA_EFFECTS_DOC = (
     "  (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect already. Other\n"
     "  observers are refused. The gridder has the first order only, which leaves 0.28 mas\n"
     "  at 18 arcmin in the images of the cycles, and nothing in the sky model.\n"
-    '- ``"channel_width"``: a visibility is the mean over its channel. On long baselines\n'
-    "  this makes a source weaker, the more the farther it is from the phase centre:\n"
-    "  channels of 2 MHz at 3 GHz take 3e-3 of a source at the half power point in the B\n"
-    "  configuration of the VLA, and 1.3e-2 at 14 arcmin. It needs the attribute\n"
-    "  ``channel_width`` of ``frequency``.\n"
+    '- ``"channel_width"``: a visibility is the mean over its channel. Only for channels\n'
+    "  that are means over their width, for example averaged channels: the channels that\n"
+    "  the correlators of the VLA and of ALMA write have no such loss (without a taper) or\n"
+    "  another one (Hanning). On long baselines the mean makes a source weaker, the more\n"
+    "  the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes 3e-3 of a\n"
+    "  source at the half power point in the B configuration of the VLA, and 1.3e-2 at 14\n"
+    "  arcmin. An average of ``n`` channels without a taper loses ``1 - 1 / n^2`` of this. It\n"
+    "  needs the attribute ``channel_width`` of ``frequency``.\n"
     '- ``"integration_time"``: a visibility is the mean over its integration, in which\n'
     "  the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the\n"
     "  same data, and 5e-4 on their longest baseline; the loss grows with the square of\n"
