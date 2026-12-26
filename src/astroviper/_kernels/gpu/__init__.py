@@ -6,7 +6,8 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
 
     gpu/_runtime.py     CuPy, the device, its free memory, the NVRTC modules
     gpu/hogbom.py       hogbom=gpu: clean_cube, clean_cube_many_threads
-    gpu/fft.py          fft=gpu: ifft_uv_to_lm, fft_lm_to_uv (CuPy's cuFFT)
+    gpu/fft.py          fft=gpu: ifft_uv_to_lm, fft_lm_to_uv, subtract_convolution
+                        (CuPy's cuFFT)
     gpu/aspclean.py     asp=gpu: clean, clean_cube (Hogbom runs on the device,
                         driven by _aspclean_dev_ext through the CUDA driver)
     gpu/grid.py         grid=gpu: anti_alias_grid, anti_alias_grid_uv_sampling,
@@ -28,7 +29,7 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
     gpu/w_image.py      w_image=gpu: w_projection_image, w_projection_predict (the
                         same for the gridder with a kernel along w)
     gpu/_layers.py      what aw_image=gpu and w_image=gpu share (cuda/layers.cu;
-                        private)
+                        private); fft=gpu runs subtract_convolution with it, too
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
     gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact

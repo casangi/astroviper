@@ -177,6 +177,7 @@ def model_update_by_regions(
             float(threshold_per_cycle[plane]),
             not has_double_size_psf,
             processing_function_threads,
+            kernels=kernels,
         )
         for name, value in found.items():
             results.setdefault(name, np.zeros(planes, np.int64))[plane] = value
@@ -228,9 +229,18 @@ def _clean_plane(
     threshold,
     with_border,
     processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Clean the squares of a plane with ``clean``. Returns the sums of what it returns, and
-    ``n_diverged_windows``."""
+    ``n_diverged_windows``.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
     total = {"iterations_performed": 0, "n_diverged_windows": 0}
     if max_iter <= 0:
         return {**total, "stop_code": MODEL_UPDATE_CONTINUE}
@@ -293,6 +303,7 @@ def _clean_plane(
             here,
             psf[None],
             processing_function_threads,
+            kernels=kernels,
         )
         codes[square] = _stop_code(found)
         for name, value in found.items():

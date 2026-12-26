@@ -4,6 +4,7 @@ components."""
 import numpy as np
 import pytest
 
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.model_update import (
     subtract_response as module,
 )
@@ -67,9 +68,9 @@ def test_every_plane_gets_its_response(
 def test_one_psf_is_transformed_once_for_all_planes(n_psf, n_transforms, monkeypatch):
     """Two planes have so many components that their response comes from FFTs."""
     monkeypatch.setattr(module, "_N_DIRECT_PER_PIXEL", 0.5)
-    rfft2, calls = module.fft.rfft2, []
+    rfft2, calls = fft.rfft2, []
     monkeypatch.setattr(
-        module.fft, "rfft2", lambda *args, **kw: calls.append(1) or rfft2(*args, **kw)
+        fft, "rfft2", lambda *args, **kw: calls.append(1) or rfft2(*args, **kw)
     )
     residual, components, psfs = _planes()
     subtract_response(residual, components, FIRST, psfs[:n_psf])

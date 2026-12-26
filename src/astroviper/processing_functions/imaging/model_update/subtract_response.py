@@ -2,7 +2,6 @@
 
 import numpy as np
 
-from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 
 # Up to this many components for each pixel of the width of a PSF it is faster to subtract the
@@ -51,6 +50,8 @@ def subtract_response(
     psfs,
     processing_function_threads=1,
     fft_backend="scipy",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Subtract the PSF at each component of some planes.
 
@@ -67,37 +68,45 @@ def subtract_response(
         than its end a PSF is taken as 0.
     processing_function_threads : int, optional
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
-    n_response = np.array(components.shape[1:]) + psfs.shape[1:] - 1
-    options = {
-        "s": [fft.next_fast_len(int(n)) for n in n_response],
-        "processing_function_threads": max(1, processing_function_threads),
-    }
+    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+        subtract_convolution,
+    )
+
+    subtract_by_fft = subtract_convolution
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        subtract_by_fft = resolve(kernels, "fft", "subtract_convolution")
     first_of_psf = first - np.array(psfs.shape[1:]) // 2
-    # One PSF for all planes is transformed once.
-    psf_ft, transformed = None, None
+    n_direct = _N_DIRECT_PER_PIXEL * max(psfs.shape[1:])
+    by_fft = {number: [] for number in range(len(psfs))}
     for plane, (image, of_plane) in enumerate(zip(residual, components, strict=True)):
         number = plane % len(psfs)
         pixels = np.argwhere(of_plane)
-        if len(pixels) <= _N_DIRECT_PER_PIXEL * max(psfs.shape[1:]):
-            _subtract_psfs(
-                image,
-                of_plane[tuple(pixels.T)],
-                first_of_psf + pixels,
-                psfs[number],
-                processing_function_threads,
-            )
+        if len(pixels) > n_direct:
+            by_fft[number].append(plane)
             continue
-        if transformed != number:
-            psf = psfs[number].astype(image.dtype, copy=False)
-            psf_ft = fft.rfft2(psf, fft_backend=fft_backend, **options)
-            transformed = number
-        transform = fft.rfft2(of_plane, fft_backend=fft_backend, **options)
-        transform *= psf_ft
-        response = fft.irfft2(
-            transform, overwrite_x=True, fft_backend=fft_backend, **options
+        _subtract_psfs(
+            image,
+            of_plane[tuple(pixels.T)],
+            first_of_psf + pixels,
+            psfs[number],
+            processing_function_threads,
         )
-        _subtract(image, response[slices((0, 0), n_response)], first_of_psf)
+    for number, planes in by_fft.items():
+        if planes:
+            subtract_by_fft(
+                [residual[plane] for plane in planes],
+                [components[plane] for plane in planes],
+                psfs[number],
+                first_of_psf,
+                processing_function_threads,
+                fft_backend,
+            )
 
 
 def _subtract_psfs(image, flux, first, psf, processing_function_threads):
@@ -123,12 +132,3 @@ def _subtract_psfs(image, flux, first, psf, processing_function_threads):
                 )
 
     for_row_blocks(subtract, (n_row, n_m), processing_function_threads, _BLOCK_PIXELS)
-
-
-def _subtract(image, part, first):
-    """Subtract ``part`` where it lies in ``image``. ``first`` is the pixel of ``image`` with
-    ``part[0, 0]``."""
-    here = np.maximum(first, 0)
-    stop = np.minimum(first + part.shape, image.shape)
-    if np.all(stop > here):
-        image[slices(here, stop)] -= part[slices(here - first, stop - first)]

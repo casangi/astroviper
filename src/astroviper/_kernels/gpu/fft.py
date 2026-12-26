@@ -1,5 +1,5 @@
 """
-GPU uv <-> lm transforms, selected by ``kernels="fft=gpu"``.
+GPU uv <-> lm transforms and convolutions, selected by ``kernels="fft=gpu"``.
 
 ``ifft_uv_to_lm`` and ``fft_lm_to_uv`` take the arguments of the reference
 functions (``processing_functions/imaging/normalization/fourier_transform.py``)
@@ -19,6 +19,14 @@ result, which the call returns, when the input is already of the result's
 dtype; without it the input is left as it is. ``processing_function_threads``
 and ``fft_backend`` change nothing on the GPU; they keep their meaning for the
 calls that run on the CPU.
+
+``subtract_convolution`` takes the arguments of its reference, too, and changes the
+images in place. The transforms of the PSF and of one plane are on the device, both
+complex and of the size that the reference takes, and only the part of a convolution
+that lies in the image comes back. The threads of the call subtract it. The device
+memory is taken before the first image changes, and nothing stays there after the call.
+The tests find each pixel of a convolution within ``eps * ||plane||_2 * ||psf||_2`` of the
+exact sum.
 
 The results are not the reference's bit for bit: cuFFT, FFTW (pyfftw) and
 pocketfft (scipy.fft) order and round their butterflies differently. With eps
@@ -78,7 +86,8 @@ Each call takes one path, reported to the kernel switch for its trace line:
     or cannot import, an ``overwrite_input`` or a ``centred_image`` that is not
     a bool, a read-only input with ``overwrite_input``, planes with an odd size
     without ``centred_image``, and ``image_rows`` and ``uv_columns`` that are not
-    slices.
+    slices; for ``subtract_convolution`` arrays that are not of float32 or float64, and
+    images of different dtypes.
 
 The kernels plugin (``tests/kernels_plugin.py``) sets the pixel floor to 0 for
 an ``fft=gpu`` session, so that the GPU runs the tests' planes. Errors are not
@@ -92,6 +101,7 @@ import collections
 import functools
 import inspect
 import logging
+import math
 import operator
 import time
 from typing import NamedTuple
@@ -99,7 +109,7 @@ from typing import NamedTuple
 import numpy as np
 
 from astroviper._kernels._switch import impl, report_path
-from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import _layers, _runtime
 
 __all__ = [
     "ACCURACY",
@@ -112,6 +122,7 @@ __all__ = [
     "check_environment",
     "fft_lm_to_uv",
     "ifft_uv_to_lm",
+    "subtract_convolution",
 ]
 
 #: The paths of a call (see the module docstring).
@@ -182,17 +193,30 @@ def fft_lm_to_uv(*args, **kwargs):
     return _call("fft_lm_to_uv", None, None, args, kwargs)
 
 
+def subtract_convolution(*args, **kwargs):
+    """``subtract_convolution`` of the reference, with the same arguments, to an
+    FFT's rounding; see the module docstring."""
+    _call("subtract_convolution", None, None, args, kwargs)
+
+
+_ENTRIES = {
+    "ifft_uv_to_lm": ifft_uv_to_lm,
+    "fft_lm_to_uv": fft_lm_to_uv,
+    "subtract_convolution": subtract_convolution,
+}
+
+
 def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     """Entry ``entry`` of this module with its options.
 
     Parameters
     ----------
     entry : str
-        ``"ifft_uv_to_lm"`` or ``"fft_lm_to_uv"``.
+        ``"ifft_uv_to_lm"``, ``"fft_lm_to_uv"`` or ``"subtract_convolution"``.
     gpu_min_size : int or None
-        The calls whose planes have fewer pixels run on the CPU (the
-        reference); 0 runs on the GPU every call it can hold. None:
-        ``DEFAULT_MIN_SIZE``.
+        The calls whose planes have fewer pixels (those of a convolution with
+        its zeros) run on the CPU (the reference); 0 runs on the GPU every call
+        it can hold. None: ``DEFAULT_MIN_SIZE``.
     gpu_memory_limit : int, str or None
         The most device memory a call may use, as
         ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
@@ -211,10 +235,10 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     TypeError, ValueError
         For another entry (``ValueError``) or an invalid option.
     """
-    function = {"ifft_uv_to_lm": ifft_uv_to_lm, "fft_lm_to_uv": fft_lm_to_uv}.get(entry)
+    function = _ENTRIES.get(entry)
     if function is None:
         raise ValueError(
-            f"{entry!r} is not an entry of {__name__}: ifft_uv_to_lm, fft_lm_to_uv"
+            f"{entry!r} is not an entry of {__name__}: {', '.join(_ENTRIES)}"
         )
     floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
     if floor is None and limit is None:
@@ -254,6 +278,8 @@ def _call(entry, floor, limit, args, kwargs):
     """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
     device memory limit of :func:`bind`."""
     floor = DEFAULT_MIN_SIZE if floor is None else floor
+    if entry == "subtract_convolution":
+        return _layers.run(_Convolution, "fft", entry, floor, limit, args, kwargs)
     reference = impl("fft", entry, "ref")
     call = _bind(entry, reference, args, kwargs)
     if call is None:
@@ -542,3 +568,65 @@ class _Transform:
             plan.fft(rolled, rolled, direction)
             self._launch(self.roll, (rolled, work), scale, (n0 - n0 // 2, n1 - n1 // 2))
         work.get(out=result)
+
+
+# ------------------------------------------------------------------------------------------ convolutions
+class _Convolution:
+    """A call of ``subtract_convolution``, which ``_layers.run`` runs."""
+
+    def __init__(
+        self, images, planes, psf, first, processing_function_threads, fft_backend
+    ):
+        self.images, self.planes, self.psf = list(images), list(planes), psf
+        arrays = [*self.images, *self.planes, psf]
+        kinds = {array.dtype for array in self.images}
+        if len(kinds) != 1 or any(
+            a.dtype not in (np.float32, np.float64) for a in arrays
+        ):
+            raise _layers.Declined
+        self.kind = kinds.pop()
+        from astroviper.processing_functions import fft
+        from astroviper.processing_functions.imaging.normalization import (
+            fourier_transform,
+        )
+
+        shape = np.add(self.planes[0].shape, psf.shape) - 1
+        self.n_uv = tuple(fft.next_fast_len(int(n)) for n in shape)
+        self.here, self.part = fourier_transform.part_in_image(
+            first, shape, self.images[0].shape
+        )
+        self.shape_of_part = tuple(part.stop - part.start for part in self.part)
+        self.threads = processing_function_threads
+        #: The unit of ``gpu_min_size``. Nothing is left to do for a part outside the image.
+        self.size = math.prod(self.n_uv) if math.prod(self.shape_of_part) else 0
+        #: Whether images may have changed.
+        self.writes = False
+
+    def run(self, device, limit, stats):
+        """Runs the call, under the device lock."""
+        cp, start, dtype = device.cp, time.perf_counter(), _COMPLEX[self.kind]
+        n_pixel = [math.prod(self.n_uv), self.psf.size, self.planes[0].size]
+        needed = 2 * [n_pixel[0] * dtype.itemsize]
+        needed += [device.fft_work_size(*self.n_uv, dtype)]
+        needed += [n * 8 for n in (*n_pixel[1:], math.prod(self.shape_of_part))]
+        _layers.check_fit("fft", device, limit, sum(map(_runtime.pool_bytes, needed)))
+        uv, psf_uv = (cp.empty(self.n_uv, dtype) for _ in range(2))
+        response = cp.empty(self.shape_of_part, self.kind)
+        plan = device.fft_plan(uv)
+        adder = _layers.Adder(cp, response.shape, response.dtype, self.threads)
+
+        def transform(plane, uv):
+            uv.fill(0)
+            uv.real[tuple(map(slice, plane.shape))] = _layers.upload(cp, plane)
+            plan.fft(uv, uv, _FORWARD)
+
+        transform(self.psf, psf_uv)
+        psf_uv *= -1.0 / n_pixel[0]
+        for image, plane in zip(self.images, self.planes, strict=True):
+            transform(plane, uv)
+            uv *= psf_uv
+            plan.fft(uv, uv, _INVERSE)
+            response[...] = uv.real[self.part]
+            self.writes = True
+            adder.add(response, image[self.here])
+        stats["device_s"] = time.perf_counter() - start

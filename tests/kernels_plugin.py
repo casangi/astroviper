@@ -94,6 +94,7 @@ _ASP_CUBE = {"asp": ("clean_cube",)}
 _HOGBOM_CUBE = {"hogbom": ("clean_cube",)}
 _HOGBOM_BOTH = {"hogbom": ("clean_cube", "clean_cube_many_threads")}
 _FFT = {"fft": ("ifft_uv_to_lm", "fft_lm_to_uv")}
+_RESPONSE = {"fft": ("subtract_convolution",)}
 _GRID = {
     "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid")
 }
@@ -116,7 +117,8 @@ _W_IMAGE = {"w_image": ("w_projection_image", "w_projection_predict")}
 #: Dask workers) execute these hooked entries, measured on the sharded
 #: ``tests/unit`` run with every kernel switched to ``ref`` (and the component
 #: file that the DFT's verification switches; for ``fft``, the files that test
-#: the uv <-> lm transforms and feather, measured under ``fft=gpu``; for ``grid`` and
+#: the uv <-> lm transforms, feather and the response of a residual, measured under
+#: ``fft=gpu``; for ``grid`` and
 #: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
 #: 3c2b3ec0; for ``dft_image``, the sharded run with ``dft_image=fast`` and a run
 #: of the two component files that image by the DFT; for ``vis``, the files of the
@@ -192,6 +194,7 @@ MANIFEST = {
     f"{_PF}/imaging/test_feather.py": _FFT,
     f"{_PF}/imaging/test_image_cube_mosaic.py": _BEAM_IMAGE,
     f"{_PF}/imaging/test_image_cube_single_field.py": _AW | _AW_IMAGE,
+    f"{_PF}/imaging/model_update/test_subtract_response.py": _RESPONSE,
     f"{_PF}/imaging/normalization/test_fft_ifft.py": _FFT,
     f"{_PF}/imaging/normalization/test_fft_plane_dimensions.py": _FFT,
     f"{_PF}/imaging/normalization/test_weight_matrix.py": _VIS,
@@ -277,7 +280,7 @@ SHIMS = {
         ("asp", ("clean", "clean_cube")),
     ),
     f"{_IMAGING}.normalization.fourier_transform": (
-        ("fft", ("ifft_uv_to_lm", "fft_lm_to_uv")),
+        ("fft", ("ifft_uv_to_lm", "fft_lm_to_uv", "subtract_convolution")),
     ),
     f"{_IMAGING}.gridders.anti_alias.anti_alias_grid_cpp": (
         (

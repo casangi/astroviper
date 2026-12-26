@@ -38,7 +38,7 @@ _ENTRIES = {
     "dft": ("dft_predict",),
     "hogbom": ("clean_cube", "clean_cube_many_threads"),
     "asp": ("clean", "clean_cube"),
-    "fft": ("ifft_uv_to_lm", "fft_lm_to_uv"),
+    "fft": ("ifft_uv_to_lm", "fft_lm_to_uv", "subtract_convolution"),
     "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
     "weights": ("grid_imaging_weights", "degrid_imaging_weights"),
     "dft_image": ("dft_image", "dft_image_uv_sampling"),

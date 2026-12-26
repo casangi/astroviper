@@ -36,6 +36,9 @@ divided by the pixel count), skipped where long double is double.
 * The test plugin's rebinding: the reference is the module's own function
   even when a test replaced the module's attribute before the first call.
 * The generated code: no fused or flushed operation in the PTX.
+* subtract_convolution against direct sums, with a part of the convolution
+  beside the image; the calls that the reference runs, bit for bit, also when
+  the device has no memory for a plan; the response of a residual with it.
 """
 
 import collections
@@ -53,7 +56,8 @@ import pytest
 
 from astroviper._kernels import impl, resolve
 from astroviper._kernels.__main__ import main as check_main
-from astroviper._kernels.gpu import _runtime, fft, prewarm
+from astroviper._kernels.gpu import _layers, _runtime, fft, prewarm
+from astroviper.processing_functions.imaging.model_update import subtract_response
 from tests.unit.kernels.conftest import SELF_HOOKED
 from tests.unit.kernels.oracles import AVAILABLE, TWO_PI
 
@@ -916,9 +920,8 @@ def test_the_modules_callers_run_the_gpu_entries_and_feather_holds_its_own(
     ]
     assert {r["shapes"]["0"] == [40, 40] for r in records} == {True}
     module, entries, callers = SELF_HOOKED["fft"]
-    assert entries == ENTRIES and callers == (
-        "astroviper.processing_functions.imaging.feather",
-    )
+    assert entries == (*ENTRIES, "subtract_convolution")
+    assert callers == ("astroviper.processing_functions.imaging.feather",)
 
 
 def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device):
@@ -1112,3 +1115,118 @@ def test_the_kernels_compile_without_fused_or_flushed_operations(arch):
     assert not [".".join(op) for op in floats if op[0] in exact]
     products = [op for op in floats if op[0] in ("add", "sub", "mul")]
     assert products and all(op == ["mul", "rn", "f64"] for op in products)
+
+
+# ---------------------------------------------------------------- convolutions
+def _convolution_inputs(dtype, first=(-3, 40)):
+    """Two images, their planes and one PSF, of odd and even sizes."""
+    rng = np.random.default_rng(20)
+    images, planes = (
+        rng.normal(size=s).astype(dtype) for s in ((2, 47, 60), (2, 6, 9))
+    )
+    psf = rng.normal(size=(23, 30)).astype(dtype)
+    return {
+        "images": list(images),
+        "planes": list(planes),
+        "psf": psf,
+        "first": np.array(first),
+        "processing_function_threads": 2,
+    }
+
+
+def _subtract_directly(images, planes, psf, first, **_):
+    """The convolution as a sum over the pixels of the planes, in double precision."""
+    beside = 60
+    results = []
+    for image, plane in zip(images, planes, strict=True):
+        padded = np.pad(np.float64(image), beside)
+        for pixel in np.ndindex(plane.shape):
+            l, m = np.add(first, pixel) + beside
+            padded[l : l + psf.shape[0], m : m + psf.shape[1]] -= (
+                np.float64(psf) * plane[pixel]
+            )
+        results.append(padded[beside:-beside, beside:-beside])
+    return results
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "first", [(5, 7), (-3, 40), (-20, -31), (30, -4), (40, 50), (20, 65)], ids=str
+)
+def test_a_convolution_is_subtracted_on_the_gpu(device, monkeypatch, dtype, first):
+    """Inside the image, over its edges and corners, and beside it, which leaves
+    nothing to do: the reference runs this call."""
+    paths = []
+    monkeypatch.setattr(_layers, "report_path", lambda _, path, **f: paths.append(path))
+    inputs = _convolution_inputs(dtype, first)
+    expected, used = _subtract_directly(**inputs), device.pool.used_bytes()
+    impl("fft", "subtract_convolution", "gpu", gpu_min_size=0)(**inputs)
+    norms = np.linalg.norm(inputs["planes"], axis=(1, 2)) * np.linalg.norm(
+        inputs["psf"]
+    )
+    for image, exact, norm in zip(inputs["images"], expected, norms, strict=True):
+        assert np.abs(image - exact).max() <= np.finfo(dtype).eps * norm
+        assert image.dtype == dtype
+    assert paths == ["routed" if first == (20, 65) else "gpu"]
+    assert device.pool.used_bytes() == used  # nothing stays on the device
+
+
+@pytest.mark.parametrize("case", ["floor", "limit", "no memory for a plan", "integers"])
+def test_a_convolution_that_the_reference_subtracts(device, monkeypatch, case):
+    options = {"gpu_min_size": 0}
+    if case == "floor":
+        options = {}
+    elif case == "limit":
+        options["gpu_memory_limit"] = 4096
+    elif case == "no memory for a plan":
+
+        def failing(self, array):
+            raise self.cp.cuda.memory.OutOfMemoryError(1, 1)
+
+        monkeypatch.setattr(_runtime.Device, "fft_plan", failing)
+    paths = []
+    monkeypatch.setattr(
+        _layers, "report_path", lambda _, path, **f: paths.append((path, *f.values()))
+    )
+    inputs, expected = _convolution_inputs(np.float32), _convolution_inputs(np.float32)
+    if case == "integers":
+        inputs["psf"] = expected["psf"] = np.int32(100 * inputs["psf"])
+    impl("fft", "subtract_convolution", "gpu", **options)(**inputs)
+    impl("fft", "subtract_convolution", "ref")(**expected)
+    np.testing.assert_array_equal(inputs["images"], expected["images"])
+    reason = {"floor": "floor", "integers": None}.get(case, "does not fit")
+    assert paths[-1] == (("declined",) if reason is None else ("routed", reason))
+
+
+@pytest.mark.parametrize("first", [(-2, -3), (-2, 50), (41, -3), (41, 50)], ids=str)
+def test_the_response_of_a_residual_is_that_of_the_cpu(
+    device, tmp_path, monkeypatch, first
+):
+    """A window at each corner of the image: a plane with many components, whose response
+    the GPU subtracts, and one with two in a row of pixels."""
+    inputs = _convolution_inputs(np.float32, first)
+    components, psfs = np.array(inputs["planes"]), inputs["psf"][None]
+    components[1] = 0
+    components[1, 3, [2, 7]] = 2, -1
+    kernels = {
+        "selection": "fft=gpu",
+        "gpu_min_size": {"fft": 0},
+        "trace": str(tmp_path),
+    }
+    results = []
+    for n_direct_per_pixel, value in ((0.1, kernels), (0.1, None), (100, None)):
+        monkeypatch.setattr(
+            subtract_response, "_N_DIRECT_PER_PIXEL", n_direct_per_pixel
+        )
+        residual = np.array(inputs["images"])
+        subtract_response.subtract_response(
+            residual, components, np.array(first), psfs, 2, kernels=value
+        )
+        results.append(residual)
+    (path,) = tmp_path.iterdir()
+    (record,) = (json.loads(line) for line in path.read_text().splitlines())
+    assert (record["entry"], record["path"]) == ("subtract_convolution", "gpu")
+    on_gpu, by_fft, direct = results
+    assert not np.array_equal(on_gpu[0], by_fft[0])
+    np.testing.assert_allclose(on_gpu, direct, rtol=0, atol=3e-5)
+    np.testing.assert_allclose(by_fft, direct, rtol=0, atol=3e-5)

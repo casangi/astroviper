@@ -253,6 +253,64 @@ def fft_lm_to_uv(
     )
 
 
+def subtract_convolution(
+    images,
+    planes,
+    psf,
+    first,
+    processing_function_threads=1,
+    fft_backend="scipy",
+):
+    """Subtract the convolution of some planes with one PSF from images, by FFTs.
+
+    Parameters
+    ----------
+    images : sequence of numpy.ndarray, [l, m]
+        Real, all of one shape. Changed in place.
+    planes : sequence of numpy.ndarray, [n_l, n_m]
+        One for each image, all of one shape.
+    psf : numpy.ndarray, [n_psf_l, n_psf_m]
+    first : numpy.ndarray of int, [2]
+        The pixel of the images with the first pixel of the convolution, which has
+        ``n_l + n_psf_l - 1`` by ``n_m + n_psf_m - 1`` pixels. It can lie outside: only the
+        part in the image counts.
+    processing_function_threads : int, optional
+    fft_backend : {"numpy", "scipy", "pyfftw"}, optional
+    """
+    shape = np.add(planes[0].shape, psf.shape) - 1
+    here, part = part_in_image(first, shape, images[0].shape)
+    options = {
+        "s": [fft.next_fast_len(int(n)) for n in shape],
+        "processing_function_threads": max(1, processing_function_threads),
+    }
+    psf = psf.astype(images[0].dtype, copy=False)
+    psf_ft = fft.rfft2(psf, fft_backend=fft_backend, **options)
+    for image, plane in zip(images, planes, strict=True):
+        transform = fft.rfft2(plane, fft_backend=fft_backend, **options)
+        transform *= psf_ft
+        response = fft.irfft2(
+            transform, overwrite_x=True, fft_backend=fft_backend, **options
+        )
+        image[here] -= response[part]
+
+
+def part_in_image(first, shape, image_shape):
+    """Where a part of an image lies that begins at the pixel ``first`` and has ``shape``.
+
+    Returns
+    -------
+    tuple of slice, tuple of slice
+        The pixels of the image, and the same pixels in the part. A part that lies outside
+        has none.
+    """
+    start = np.clip(first, 0, image_shape)
+    stop = np.clip(np.add(first, shape), start, image_shape)
+    return (
+        tuple(map(slice, start, stop)),
+        tuple(map(slice, start - first, stop - first)),
+    )
+
+
 def remove_padding(image, image_size):
     """Crop a zero-padded image to the requested unpadded size.
 

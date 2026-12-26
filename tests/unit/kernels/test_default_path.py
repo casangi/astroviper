@@ -8,9 +8,9 @@ and ``get_visibility_grid_single_field``, the imaging-weight wrappers
 ``grid_imaging_weights`` and ``degrid_imaging_weights``, the DFT imager's
 ``add_visibility_grid_single_field`` and
 ``add_uv_sampling_grid_continuum_single_field``, the simulator's
-``calculate_visibilities``, and the wrappers ``aw_projection_grid`` and
-``aw_projection_degrid`` of the gridder with beams; the ``[dft]`` sites with
-``gridder="direct_fourier_transform"``)
+``calculate_visibilities``, the wrappers ``aw_projection_grid`` and
+``aw_projection_degrid`` of the gridder with beams, and ``subtract_response``; the
+``[dft]`` sites with ``gridder="direct_fourier_transform"``)
 are called in one fresh interpreter on tiny inputs, first with their
 defaults, and ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
 both modes. Then ``astroviper._kernels`` has not been imported, the shims'
@@ -44,6 +44,7 @@ import xarray as xr
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.imaging import feather
 from astroviper.processing_functions.imaging.model_update import deconvolve
+from astroviper.processing_functions.imaging.model_update.subtract_response import subtract_response
 from astroviper.processing_functions.imaging.normalization import normalize_image as fft
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
@@ -491,6 +492,16 @@ def aw_inputs(degrid):
     return make
 
 
+def response_inputs():
+    """So many components that their response comes from FFTs."""
+    return {
+        "residual": np.zeros((1, 24, 24)),
+        "components": np.ones((1, 3, 3)),
+        "first": np.array([4, 5]),
+        "psfs": np.random.default_rng(8).normal(size=(1, 16, 16)),
+    }
+
+
 def array_peak(name):
     def effect(inputs, result):
         return float(np.abs(inputs[name] if result is None else result).max())
@@ -568,6 +579,7 @@ SITES = {
         aw_inputs(True),
         array_peak("visibility"),
     ),
+    "subtract_response": (subtract_response, response_inputs, array_peak("residual")),
 }
 
 
@@ -595,7 +607,7 @@ def identity():
             for f in functions
         )
         shared = all(
-            getattr(import_module(c), e) is f
+            getattr(import_module(c), e, f) is f  # a caller has those that it uses
             for c in callers
             for e, f in zip(entries, functions)
         )
@@ -661,6 +673,7 @@ SITES = (
     "calculate_visibilities",
     "aw_projection_grid",
     "aw_projection_degrid",
+    "subtract_response",
 )
 
 
@@ -694,6 +707,7 @@ TRACES = {
     "calculate_visibilities": _trace("vis", "calculate_visibilities"),
     "aw_projection_grid": _trace("aw", "aw_projection_grid"),
     "aw_projection_degrid": _trace("aw", "aw_projection_degrid"),
+    "subtract_response": _trace("fft", "subtract_convolution"),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"

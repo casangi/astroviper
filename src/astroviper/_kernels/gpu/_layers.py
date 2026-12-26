@@ -180,6 +180,21 @@ def prewarm(calls, kernel, limit):
             raise RuntimeError(message) from None
 
 
+def check_fit(kernel, device, limit, needed):
+    """:class:`Routed` unless ``needed`` bytes of device memory are available for a call, if
+    necessary without what the kernels keep there between their calls."""
+    while True:
+        free, cap = device.available(limit)
+        if needed <= free:
+            return
+        if not device.reclaim():
+            raise _does_not_fit(
+                kernel,
+                f"a call needs {needed} bytes of device memory, {free} are available "
+                f"({_runtime.limit_text(cap)})",
+            )
+
+
 def _does_not_fit(kernel, why):
     """The :class:`Routed` of a call for which the device memory does not suffice."""
     if kernel not in _warned:
@@ -387,20 +402,6 @@ class LayeredCall:
         arrays += [*self.shared_bytes, self.batch_bytes]
         return sum(map(_runtime.pool_bytes, arrays))
 
-    def _check_fit(self, kernel, device, limit):
-        while True:
-            free, cap = device.available(limit)
-            work = device.fft_work_size(*self.n_uv, self.dtype)
-            needed = self.device_bytes(work)
-            if needed <= free:
-                return
-            if not device.reclaim():
-                raise _does_not_fit(
-                    kernel,
-                    f"a call needs {needed} bytes of device memory, {free} are available "
-                    f"({_runtime.limit_text(cap)})",
-                )
-
     # ---------------------------------------------------------------------------- the run
     def run(self, device, limit, stats):
         """Runs the call, under the device lock. ``stats`` receives the times for the trace
@@ -409,7 +410,8 @@ class LayeredCall:
         there = SimpleNamespace(cp=device.cp, kernels=self._kernels(device))
         begin = time.perf_counter()
         stats["init_s"] += begin - start
-        self._check_fit(f"{self.suffix}_image", device, limit)
+        work = device.fft_work_size(*self.n_uv, self.dtype)
+        check_fit(f"{self.suffix}_image", device, limit, self.device_bytes(work))
         self._allocate(there, device)
         if self.is_image:
             self._make_images(there)
@@ -442,7 +444,7 @@ class LayeredCall:
             (*self.shape, *self.n_uv, *(a.data.ptr for a in there.squares)), _PIXELS
         )
         if self.is_image:
-            there.adder = _Adder(cp, self.shape, self.image_dtype, self.threads)
+            there.adder = Adder(cp, self.shape, self.image_dtype, self.threads)
         there.samples = cp.empty((self.n_batch, self.sample_bytes), np.uint8)
         there.receptors = cp.empty((self.n_batch, self.receptor_bytes), np.uint8)
         there.count = cp.empty(self.n_batch, np.int32)
@@ -587,7 +589,7 @@ def upload(cp, array):
     return on_device
 
 
-class _Adder:
+class Adder:
     """Adds images on the device to those in main memory, by way of two page-locked buffers: the
     device writes the rows for one of them while the threads of the processor add the other
     one."""
