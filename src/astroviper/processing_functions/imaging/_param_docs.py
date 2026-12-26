@@ -425,13 +425,15 @@ _MOSAIC_GRIDDING_KERNEL_PARAMS_DOC = (
     "only a weight. With the Jones matrices the noise is the lowest that is possible, also\n"
     "where the beams are not round or have leakage, but an image of the VLASS takes 5 to 7\n"
     "times as long, their table needs up to 0.07 GB for each channel and ordered pair of\n"
-    "beam models, and the gridder holds up to four uv grids in place of one. All 16\n"
-    "elements always work. A part of them needs circular receptors, the elements 0, 5, 10\n"
-    "and 15, and with an element ``(ab, cd)`` also ``(ba, dc)``. ``n_w_layers``, only for\n"
-    '``"aw_projection"``, is the number of w layers: it changes the time and the memory,\n'
-    "not the images. ``None`` (default) chooses it from the data. ``type``, ``support``,\n"
-    "``oversampling`` and ``interpolation`` belong to the kernel that grids the point\n"
-    "spread function, as in\n"
+    "beam models, and the gridder holds up to four uv grids in place of one. Dishes of two\n"
+    "sizes need them if a ``primary_beam_limit`` below 0.05 lets in sources near the first\n"
+    "null of the large dishes: with the round beam the cycles stop there, with a few 1e-3\n"
+    "of the brightest source left. All 16 elements always work. A part of them needs\n"
+    "circular receptors, the elements 0, 5, 10 and 15, and with an element ``(ab, cd)``\n"
+    'also ``(ba, dc)``. ``n_w_layers``, only for ``"aw_projection"``, is the number of w\n'
+    "layers: it changes the time and the memory, not the images. ``None`` (default)\n"
+    "chooses it from the data. ``type``, ``support``, ``oversampling`` and\n"
+    "``interpolation`` belong to the kernel that grids the point spread function, as in\n"
     ":func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`."
 )
 _IMAGERS_WITH_BEAM_MODELS = {
@@ -1124,7 +1126,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "takes 5 to 7 times as long, and their table needs up to 0.07 GB for each\n"
         "channel and pair of beam models. Where the image reaches the end of beams that\n"
         "turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default\n"
-        "with beam models is 0.5). All 16 elements always work. A part of them needs\n"
+        "with beam models is 0.5). Dishes of two sizes need them if a\n"
+        "``primary_beam_limit`` below 0.05 lets in sources near the first null of the\n"
+        "large dishes: with the round beam the cycles stop there, with a few 1e-3 of the\n"
+        "brightest source left. All 16 elements always work. A part of them needs\n"
         "circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two\n"
         "correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.\n"
         '``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It\n'

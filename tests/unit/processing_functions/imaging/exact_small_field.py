@@ -118,7 +118,7 @@ SIMPLER_BEAMS = {
 }
 
 
-def beam_dataset(model, basis, valid_radius=5 * ARCMIN):
+def beam_dataset(model, basis, valid_radius=5 * ARCMIN, dish_diameter=25.0):
     """The dataset of a model of :func:`beam_model`, as the imager takes it.
 
     ``valid_radius`` (rad) is that at :data:`FREQUENCY`.
@@ -133,7 +133,7 @@ def beam_dataset(model, basis, valid_radius=5 * ARCMIN):
         CORRELATIONS[basis],
         model["index"],
         model["radius"][rows],
-        dish_diameter=25.0,
+        dish_diameter=dish_diameter,
         max_radius_1ghz=valid_radius * FREQUENCY / 1e9,
         telescope_name="synthetic",
         zernike_axis_ratio=model["axis_ratio"][rows],

@@ -1285,7 +1285,10 @@ def residual_update_continuum_single_field(
         takes 5 to 7 times as long, and their table needs up to 0.07 GB for each
         channel and pair of beam models. Where the image reaches the end of beams that
         turn on the sky, they need a ``min_psf_fraction`` of 0.33 or more (the default
-        with beam models is 0.5). All 16 elements always work. A part of them needs
+        with beam models is 0.5). Dishes of two sizes need them if a
+        ``primary_beam_limit`` below 0.05 lets in sources near the first null of the
+        large dishes: with the round beam the cycles stop there, with a few 1e-3 of the
+        brightest source left. All 16 elements always work. A part of them needs
         circular receptors, the elements 0, 5, 10 and 15 (0 and 15 for two
         correlations), and with an element ``(ab, cd)`` also ``(ba, dc)``.
         ``n_w_layers``, for ``"aw_projection"`` only, is the number of w layers. It

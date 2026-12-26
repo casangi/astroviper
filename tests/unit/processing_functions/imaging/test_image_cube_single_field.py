@@ -818,6 +818,56 @@ def test_dishes_of_two_sizes():
     )
 
 
+def test_a_source_beyond_the_null_of_the_large_dishes():
+    """The last source is 12.7 arcmin from the centre. The beams of the 42 m dishes go through
+    zero at 10 arcmin and have no end. With one round beam for all antennas the cycles cannot
+    reach this source, and stop with the sky model that fits the data best. With the Jones
+    matrices of each antenna in the gridder they converge."""
+    large, small = field.FIXED_BEAM_MODELS
+    models = [{**large, "radius": large["radius"] * 42.0 / 25.0}, small]
+    sources = [
+        ((21, 46), (1.0, 0.1, -0.06, 0.02)),
+        ((31, 28), (0.5, -0.04, 0.1, -0.03)),
+        ((24, 2), (0.6, 0.05, 0.02, 0.01)),
+    ]
+    size = [48, 80]
+    observation = field.observe(
+        sources=sources,
+        n_time=16,
+        beam_model_map=(1, 0, 1, 0, 1, 0, 1, 0, 1),
+        models=models,
+        image_size=size,
+    )
+
+    def image(**options):
+        img_xds, _, record = field.image(
+            [observation],
+            gridder="aw_projection",
+            beam_models=[
+                field.beam_dataset(model, "circular", dish_diameter=diameter)
+                for model, diameter in zip(models, (42.0, 25.0), strict=True)
+            ],
+            cycle_controls={
+                "max_cycles": 40,
+                "min_psf_fraction": 0.5,
+                "max_psf_fraction": 0.8,
+                "primary_beam_limit": 0.01,
+            },
+            image_size=size,
+            **options,
+        )
+        return _largest(field.errors(img_xds, sources)), record
+
+    error, record = image()
+    assert 1e-4 < error["residual"] < 5e-3, error
+    for fields in record.values():
+        assert fields["stop_description"] == "Imaging cycles diverged"
+        assert fields["chi_squared"][-1] == pytest.approx(min(fields["chi_squared"]))
+
+    error, _ = image(gridding_kernel_params={"mueller_selection": list(range(16))})
+    assert error["residual"] < 1e-6 and error["restored"] < 1e-4, error
+
+
 def test_measurement_sets_whose_beams_end_at_different_places():
     """The antennas of the first set do not see the last source. Those of the second set do,
     but have fewer data and none for the second channel."""

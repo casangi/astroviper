@@ -530,13 +530,15 @@ def image_cube_mosaic(
         only a weight. With the Jones matrices the noise is the lowest that is possible, also
         where the beams are not round or have leakage, but an image of the VLASS takes 5 to 7
         times as long, their table needs up to 0.07 GB for each channel and ordered pair of
-        beam models, and the gridder holds up to four uv grids in place of one. All 16
-        elements always work. A part of them needs circular receptors, the elements 0, 5, 10
-        and 15, and with an element ``(ab, cd)`` also ``(ba, dc)``. ``n_w_layers``, only for
-        ``"aw_projection"``, is the number of w layers: it changes the time and the memory,
-        not the images. ``None`` (default) chooses it from the data. ``type``, ``support``,
-        ``oversampling`` and ``interpolation`` belong to the kernel that grids the point
-        spread function, as in
+        beam models, and the gridder holds up to four uv grids in place of one. Dishes of two
+        sizes need them if a ``primary_beam_limit`` below 0.05 lets in sources near the first
+        null of the large dishes: with the round beam the cycles stop there, with a few 1e-3
+        of the brightest source left. All 16 elements always work. A part of them needs
+        circular receptors, the elements 0, 5, 10 and 15, and with an element ``(ab, cd)``
+        also ``(ba, dc)``. ``n_w_layers``, only for ``"aw_projection"``, is the number of w
+        layers: it changes the time and the memory, not the images. ``None`` (default)
+        chooses it from the data. ``type``, ``support``, ``oversampling`` and
+        ``interpolation`` belong to the kernel that grids the point spread function, as in
         :func:`~astroviper.processing_functions.imaging.image_cube_single_field.image_cube_single_field`.
     primary_beam_params : dict, optional
         Must be ``None``: the primary beam is that of ``beam_models``.
