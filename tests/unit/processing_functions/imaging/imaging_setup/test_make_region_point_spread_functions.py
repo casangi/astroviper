@@ -37,10 +37,11 @@ def gridder_with_a_beam(monkeypatch):
     monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
 
 
-def _measurement_sets(pixel):
+def _measurement_sets(pixel, basis="circular"):
     """The visibilities of a source of 1 Jy in Stokes I in the pixel, in two Measurement
     Sets. The second one has no data for the second channel of the image."""
     ms_xdt = field.observe(
+        basis,
         center=CENTER,
         n_time=4,
         phase_center=PHASE_CENTER,
@@ -54,11 +55,12 @@ def _measurement_sets(pixel):
     ]
 
 
-def _setup(measurement_sets, image_size=IMAGE_SIZE, **controls):
+def _setup(measurement_sets, image_size=IMAGE_SIZE, basis="circular", **controls):
     """The Measurement Sets, image and products of the setup of the mosaic, and a function
     that makes the residual image in Stokes I, ``[frequency, l, m]``."""
     arguments, options = field.image_arguments(
         measurement_sets,
+        basis,
         center=CENTER,
         frequency=FREQUENCY,
         image_size=image_size,
@@ -85,7 +87,7 @@ def _setup(measurement_sets, image_size=IMAGE_SIZE, **controls):
             img_xds,
             image_params,
             model_exists=False,
-            instrument_polarization_basis="circular",
+            instrument_polarization_basis=basis,
             setup_products=products,
             **OPTIONS,
         )
@@ -94,12 +96,15 @@ def _setup(measurement_sets, image_size=IMAGE_SIZE, **controls):
     return img_xds, products, timing_df, residual_image
 
 
-def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
+@pytest.mark.parametrize("basis, atol", [("circular", 1e-6), ("linear", 1e-5)])
+def test_the_psf_of_a_region_is_the_image_of_a_source(basis, atol, monkeypatch):
     # Less than the window, and more than the main lobe.
     monkeypatch.setattr(region_psfs, "_MAIN_LOBE_PIXELS", 64)
     # Three regions reach 6.4 major axes of the clean beam.
     monkeypatch.setattr(region_psfs, "_WINDOW_MAJOR_AXES", 6)
-    img_xds, products, timing_df, residual_image = _setup(_measurement_sets((0, 0)))
+    img_xds, products, timing_df, residual_image = _setup(
+        _measurement_sets((0, 0), basis), basis=basis
+    )
     psf_xds = products["deconvolve_params"]["region_psf_xds"]
     assert timing_df.T_region_psf.item() > 0.0
     assert "normalization_with_margin_xds" not in products
@@ -139,12 +144,15 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
     n_beside = 28
     image_size = np.array(IMAGE_SIZE) + 2 * n_beside
     of_larger_image = _setup(
-        _measurement_sets((0, 0)), image_size=image_size.tolist(), psf_region_size=None
+        _measurement_sets((0, 0), basis),
+        image_size=image_size.tolist(),
+        basis=basis,
+        psf_region_size=None,
     )[-1]
     half = np.array([psf_xds.sizes["l_window"], psf_xds.sizes["m_window"]]) // 2
     for channel, region in ((0, 0), (1, 3)):
         place = psf_xds.REGION_CENTER_PIXEL.values[channel, region]
-        data = _measurement_sets(place)
+        data = _measurement_sets(place, basis)
         whole = residual_image(data)[channel]
         whole /= whole[tuple(place)]
         # The PSF has no part of the cross-hands: here they are the leakage of the beams.
@@ -161,8 +169,9 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
         first = place + n_beside - half
         pixels = np.argwhere(psf != 0.0)
         assert len(pixels) > 4000
+        # Without XY and YX the gridder does not turn XX and YY to the axes of the image.
         np.testing.assert_allclose(
-            psf[tuple(pixels.T)], image[tuple((pixels + first).T)], rtol=0, atol=1e-6
+            psf[tuple(pixels.T)], image[tuple((pixels + first).T)], rtol=0, atol=atol
         )
         # No source in the region needs the other pixels for a pixel of the image.
         first_in_region, after_region = (
@@ -179,7 +188,7 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
 
 def test_the_places_of_the_sources_and_the_squares_without_a_beam(monkeypatch):
     """With a primary beam made by hand for squares of 16 x 14 pixels. Its best place, where
-    it is 1, is not in the image."""
+    it is 1, is not in the image. The second channel has no clean beam: its fit failed."""
     primary_beam = np.zeros((2, *IMAGE_SIZE), np.float32)
     primary_beam[0, 2:7, 3:10] = 0.6
     # The mean place, with the primary beam as the weight, is in row 27.
@@ -194,6 +203,8 @@ def test_the_places_of_the_sources_and_the_squares_without_a_beam(monkeypatch):
         shape = img_xds.PRIMARY_BEAM.shape
         values = np.broadcast_to(primary_beam[None, :, None], shape)
         img_xds["PRIMARY_BEAM"] = img_xds.PRIMARY_BEAM.copy(data=values)
+        name = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+        img_xds[name] = img_xds[name].where(img_xds.frequency == FREQUENCY[0])
         return make_psfs(ps_xdt, img_xds, *args, **kwargs)
 
     monkeypatch.setattr(
@@ -202,11 +213,15 @@ def test_the_places_of_the_sources_and_the_squares_without_a_beam(monkeypatch):
     ms_xdt = _measurement_sets((0, 0))
     img_xds, products, _, _ = _setup(ms_xdt, psf_region_size=5.4 * field.ARCMIN)
     psf_xds = products["deconvolve_params"]["region_psf_xds"]
-    # Three regions reach 24 x 21 pixels, and the PSF 8 major axes of the wider clean beam.
-    major = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0, :, 0, 0].max()
+    # Three regions reach 24 x 21 pixels, and the PSF 8 major axes of the clean beam.
+    major = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0, 0, 0, 0]
     for axis in ("l_window", "m_window"):
         reach = abs(psf_xds[axis].values[0])
         assert 24 * field.CELL < 8 * major <= reach < 8 * major + field.CELL
+    # Without a clean beam it reaches as far as the three regions.
+    pixels = np.argwhere(psf_xds.POINT_SPREAD_FUNCTION.values[0, 1, 0])
+    half = np.array([psf_xds.sizes["l_window"], psf_xds.sizes["m_window"]]) // 2
+    np.testing.assert_array_equal(pixels.max(axis=0) - half, (24 - 1, 21 - 1))
     np.testing.assert_array_equal(
         psf_xds.REGION_CENTER_PIXEL, [[(4, 6), (30, 16)], [(10, 6), (-1, -1)]]
     )

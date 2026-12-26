@@ -281,7 +281,7 @@ def make_region_point_spread_functions(
     n_pixel = np.array([axis.size for axis in axes])
     cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
     clean_beam = img_xds[data_group["beam_fit_params_point_spread_function"]].values
-    # Without data it is not a number.
+    # A fit that failed gives no number.
     major = np.nan_to_num(clean_beam[0, :, :, 0]).max(axis=1)
     n_half = np.array(
         [_half_window(squares, of_channel / cell) for of_channel in major]

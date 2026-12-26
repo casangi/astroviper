@@ -606,12 +606,12 @@ def identity():
             and not hasattr(f, "__wrapped__")
             for f in functions
         )
-        shared = all(
-            getattr(import_module(c), e, f) is f  # a caller has those that it uses
-            for c in callers
-            for e, f in zip(entries, functions)
-        )
-        out[kernel] = own and shared
+        # A caller has those that it uses, at least one.
+        of_callers = [
+            [getattr(c, e) is f for e, f in zip(entries, functions) if hasattr(c, e)]
+            for c in map(import_module, callers)
+        ]
+        out[kernel] = own and all(same and all(same) for same in of_callers)
     return out
 
 

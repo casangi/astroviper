@@ -177,42 +177,49 @@ def test_every_call_of_a_kernel_gets_the_limit_of_the_planes(
     assert len(limits) >= 2 and set(limits) == {3}
 
 
-def test_the_window_of_hogbom_ends_with_the_mask(monkeypatch):
+@pytest.mark.parametrize(
+    "deconvolver, of_mask, whole",
+    [("hogbom", {(12, 13), (10, 13)}, (18, 23)), ("asp", set(), (36, 45))],
+)
+def test_only_the_window_of_hogbom_ends_with_the_mask(
+    deconvolver, of_mask, whole, monkeypatch
+):
     """It has fewer pixels then, and the model update has the same bits: without FFTs, which
-    would have another size. The mask has a part of each of the four squares."""
+    would have another size. The mask of the first plane has a part of each of the four
+    squares, and the other one is empty. Asp measures the noise outside the mask."""
     monkeypatch.setattr(subtract_response, "_N_DIRECT_PER_PIXEL", 1000)
-    shapes, hogbom = [], DECONVOLVERS["hogbom"].deconvolve
+    shapes, in_registry = [], DECONVOLVERS[deconvolver]
 
     class WithShapes:
-        subtracts_double_size_psf = True
+        subtracts_double_size_psf = in_registry.subtracts_double_size_psf
 
         @staticmethod
         def deconvolve(**arguments):
             shapes.append(arguments["residual_cube"].shape[-2:])
-            return hogbom(**arguments)
+            return in_registry.deconvolve(**arguments)
 
-    monkeypatch.setitem(DECONVOLVERS, "hogbom", WithShapes)
+    monkeypatch.setitem(DECONVOLVERS, deconvolver, WithShapes)
     images, psf = [_image()[0] for _ in range(2)], _image()[1]
     squares = [(0, 12, 0, 15), (0, 12, 15, 30), (12, 24, 0, 15), (12, 24, 15, 30)]
     results = []
     for img_xds in images:
         img_xds.MASK[:] = False
-        img_xds.MASK[..., 4:16, 9:22] = True
-        img_xds.MASK[..., 7, 12] = False
+        img_xds.MASK[0, 0, 0, 4:16, 9:22] = True
+        img_xds.MASK[0, 0, 0, 7, 12] = False
         params = {
             "gain": 0.2,
             "threshold_per_cycle": 0.02,
             "region_psf_xds": _region_psfs(4 * [psf], squares),
         }
-        results.append(deconvolve(img_xds, "hogbom", params, input_checked=True))
+        results.append(deconvolve(img_xds, deconvolver, params, input_checked=True))
         monkeypatch.setattr(by_regions, "_box_of_mask", lambda _, *limits: limits)
-    assert results[0] == results[1]
+    np.testing.assert_equal(*results)
     for name in ("SKY_MODEL", "SKY_RESIDUAL"):
         assert np.array_equal(images[0][name], images[1][name]), name
     n_call = len(shapes) // 2
     # The windows of the last two squares begin with the seventh row.
-    assert set(shapes[:n_call]) == {(12, 13), (10, 13)}
-    assert set(shapes[n_call:]) == {(18, 23)}
+    assert set(shapes[:n_call]) == {*of_mask, whole}
+    assert set(shapes[n_call:]) == {whole}
 
 
 @pytest.mark.parametrize(
