@@ -8,7 +8,7 @@ import astropy.units as u
 import numpy as np
 import pytest
 import xarray as xr
-from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.coordinates import GCRS, AltAz, EarthLocation, SkyCoord, SpectralCoord
 from astropy.time import Time
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
@@ -18,6 +18,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     calculate_observation_geometry,
     drop_times_outside_image,
     phase_center_frame,
+    scale_uvw_by_aberration,
 )
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     make_empty_visibility_xds,
@@ -36,7 +37,9 @@ from astroviper.processing_functions.visibility_prediction.point_source_visibili
     add_point_source_visibilities,
 )
 from tests.unit.processing_functions.simulation.exact_interferometer import (
+    carried,
     mueller_terms,
+    north_and_east,
     unit_vector,
 )
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
@@ -640,3 +643,159 @@ def test_times_whose_beams_do_not_reach_the_image_are_dropped():
     ).sum(axis=-1)[kept]
     assert np.abs(expected).max() > 0.1
     np.testing.assert_allclose(visibility, expected, rtol=0, atol=1e-10)
+
+
+# ----------------------------------------------------------------------------
+# the scale of the baselines for an array that moves
+# ----------------------------------------------------------------------------
+DAY = 86400.0
+VLA = EarthLocation.from_geocentric(-1601185.4, -5041977.5, 3554875.9, unit=u.m)
+
+
+def measured_data(observer="TOPO"):
+    """An MSv4 of the VLA with its geometry. Its times are from July to October, up to 100
+    days apart, when the Sun is on the other side of the sky."""
+    ms_xdt = measurement_set(frame="icrs")
+    del ms_xdt["pointing_xds"]
+    time = TIME["data"][0] + np.array([140.0, 140.25, 140.5, 190.0, 240.0]) * DAY
+    ms_xds = ms_xdt.to_dataset()
+    ms_xdt.dataset = ms_xds.assign_coords(time=ms_xds.time.copy(data=time))
+    ms_xdt.frequency.attrs["observer"] = observer
+    uvw = np.random.default_rng(8).uniform(-1e4, 1e4, (N_TIME, 2, 3))
+    uvw[1, 0] = np.nan
+    ms_xdt["UVW"] = xr.DataArray(uvw, dims=("time", "baseline_id", "uvw_label"))
+    ms_xdt.attrs["data_groups"]["base"]["uvw"] = "UVW"
+    add_observation_geometry(
+        {"vla": ms_xdt}, "base", "icrs", 3, np.zeros(N_ANTENNA, int), "phase_center"
+    )
+    return ms_xdt
+
+
+def factors_of_uvw(ms_xdt):
+    """``[n_time, 3]`` what :func:`scale_uvw_by_aberration` does to the baselines."""
+    before = ms_xdt.UVW.values
+    scale_uvw_by_aberration({"vla": ms_xdt}, "base")
+    factors = ms_xdt.UVW.values / before
+    assert np.nanmax(np.ptp(factors, axis=1)) < 1e-15  # the same for all baselines
+    return factors[:, 1]
+
+
+def test_the_baselines_get_the_scale_of_the_apparent_sky_of_astropy():
+    """The offsets of two sources opposite each other, along the axes that are carried to the
+    apparent phase centre: the terms of second order cancel in their difference. Astropy also
+    has the bending of the light by the Sun, up to 2e-8 of an offset here."""
+    ms_xdt = measured_data()
+    offset = 4e-3
+    expected = np.zeros((N_TIME, 3))
+    for t, time in enumerate(Time(ms_xdt.time.values, format="unix", scale="utc")):
+        position, velocity = VLA.get_gcrs_posvel(time)
+        frame = GCRS(obstime=time, obsgeoloc=position, obsgeovel=velocity)
+        center = unit_vector(FIELD_RA_DEC[FIELD_OF_TIME[t]])
+        along = np.sqrt(1.0 - offset**2)
+        axes = north_and_east(center)[::-1]
+        directions = [center]
+        for axis in axes:
+            directions += [along * center + sign * offset * axis for sign in (1, -1)]
+        at_rest = SkyCoord(*np.transpose(directions), representation_type="cartesian")
+        seen = at_rest.transform_to(frame).cartesian.xyz.value.T
+        axes = [carried(axis, center, seen[0]) for axis in axes]
+        expected[t, 0] = (seen[1] - seen[2]) @ axes[0] / (2.0 * offset)
+        expected[t, 1] = (seen[3] - seen[4]) @ axes[1] / (2.0 * offset)
+        toward = np.sum((seen[1:] - seen[0]) ** 2, axis=1) / 2.0  # 1 - n
+        expected[t, 2] = np.mean(toward) / (1.0 - along)
+    factors = factors_of_uvw(ms_xdt)
+    assert np.ptp(factors[:, 0]) > 1e-4  # of the epochs
+    assert np.ptp(factors[:2, 0]) > 3e-7  # of six hours, for the same field
+    np.testing.assert_allclose(factors, expected, rtol=0, atol=3e-8)
+
+
+@pytest.mark.filterwarnings("ignore:No velocity defined on frame")
+@pytest.mark.parametrize("observer, frame", [("BARY", "icrs"), ("lsrk", "lsrk"), ("lsrd", "lsrd")])  # fmt: skip
+def test_converted_frequencies_have_a_part_of_the_scale(observer, frame):
+    """The number of wavelengths of a baseline is that with the frequencies of the array.
+    Astropy converts them with the velocities along the line of sight: 5e-9 are missing."""
+    ms_xdt = measured_data()
+    factors = factors_of_uvw(ms_xdt)
+    center = SkyCoord(
+        *FIELD_RA_DEC[FIELD_OF_TIME].T * u.rad,
+        distance=np.ones(N_TIME) * u.Mpc,
+        radial_velocity=np.zeros(N_TIME) * u.km / u.s,
+    )
+    times = Time(ms_xdt.time.values, format="unix", scale="utc")
+    ratio = [
+        SpectralCoord(1.0 * u.GHz, observer=VLA.get_itrs(time), target=source)
+        .with_observer_stationary_relative_to(frame)
+        .to_value(u.GHz)
+        for time, source in zip(times, center, strict=True)
+    ]
+    converted = factors_of_uvw(measured_data(observer))
+    assert np.ptp(ratio) > 1e-4
+    np.testing.assert_allclose(
+        converted * np.array(ratio)[:, None], factors, rtol=0, atol=1e-8
+    )
+
+
+def test_the_baselines_are_scaled_once_and_in_a_new_array():
+    ms_xdt = measured_data()
+    ms_xdt.UVW.attrs["frame"] = "icrs"
+    stored = ms_xdt.UVW.values
+    kept = stored.copy()
+    ps_xdt = {"vla": ms_xdt}
+    scale_uvw_by_aberration(ps_xdt, "base")
+    np.testing.assert_array_equal(stored, kept)
+    scaled = ms_xdt.UVW
+    assert scaled.attrs["frame"] == "icrs" and scaled.dtype == np.float64
+    np.testing.assert_array_equal(np.isnan(scaled), np.isnan(kept))
+    velocity = ms_xdt["observation_geometry_xds"].ARRAY_VELOCITY
+    assert velocity.dims == ("time", "cartesian_pos_label")
+    scale_uvw_by_aberration(ps_xdt, "base")
+    assert ms_xdt.UVW.values is scaled.values
+    # The scale stays with the times that are left.
+    drop_times_outside_image(
+        ps_xdt,
+        {
+            "vla": xr.DataArray(
+                np.arange(N_TIME)[:, None] > 2,
+                dims=("time", "image_frequency"),
+                coords={"image_frequency": [1e9]},
+            )
+        },
+    )
+    left = ps_xdt["vla"]["observation_geometry_xds"].ARRAY_VELOCITY
+    np.testing.assert_array_equal(left, velocity[3:])
+
+
+def without_geometry(ms_xdt):
+    del ms_xdt["observation_geometry_xds"]
+
+
+def without_observer(ms_xdt):
+    del ms_xdt.frequency.attrs["observer"]
+
+
+def of_another_observer(ms_xdt):
+    ms_xdt.frequency.attrs["observer"] = "CMB"
+
+
+def times_in_tai(ms_xdt):
+    ms_xdt.time.attrs["scale"] = "tai"
+
+
+@pytest.mark.parametrize(
+    "change, error, message",
+    [
+        (without_geometry, KeyError, "call add_observation_geometry first"),
+        (without_observer, ValueError, "observer of frequency must be .*got None"),
+        (of_another_observer, ValueError, "'TOPO', 'BARY', 'lsrk', 'lsrd'.*got 'CMB'"),
+        (times_in_tai, ValueError, "time"),
+    ],
+)
+def test_no_baselines_are_scaled_if_a_velocity_is_unknown(change, error, message):
+    good, bad = measured_data(), measured_data()
+    stored = good.UVW.values
+    change(bad)
+    with pytest.raises(error, match=message) as caught:
+        scale_uvw_by_aberration({"good": good, "bad": bad}, "base")
+    assert caught.value.__notes__ == ["This is about the Measurement Set 'bad'."]
+    assert good.UVW.values is stored
+    assert "ARRAY_VELOCITY" not in good["observation_geometry_xds"]

@@ -35,9 +35,11 @@ with all its elements ``M @ S`` is ``K_a1 S K_a2^H``. ``k_s`` is
 (:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.direction_offset`).
 ``S`` is a flux density, the integral of the brightness over the solid angle, so
 its visibility has no factor ``1 / n``: that factor belongs to a brightness per
-``dl dm``. All directions are directions at rest: the aberration of light, which
-scales the offsets from the phase centre that an antenna sees by up to 1e-4, is
-left out, as it is in imaging.
+``dl dm``. All directions are directions at rest. An antenna moves with the Earth
+and sees the offsets from the phase centre up to 1e-4 longer or shorter. In the
+fringe this scale can be a part of the baselines
+(:func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`);
+the beams do not have it.
 
 The multithreaded C++ kernel
 (:mod:`~astroviper.processing_functions.visibility_prediction.calculate_visibilities_cpp`)

@@ -12,8 +12,10 @@ from astroviper.processing_functions.antenna_beams.beam_checks import (
 )
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
     DIRECTION_FRAMES,
+    aberration_scale,
     antenna_receptor_angles,
     azimuth_axis_positions,
+    calculate_antenna_velocities,
     calculate_zenith_directions,
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
@@ -31,6 +33,8 @@ from astroviper.utils.param_docs import shares_param_docs
 _POINTING_FRAMES = (*DIRECTION_FRAMES, "altaz")
 _POINTINGS = ("pointing_table", "phase_center")
 _MOUNTS = ("ALT-AZ", "EQUATORIAL")
+# Observers of the frequencies, as XRADIO names them: the array, and those at rest in a frame.
+_FREQUENCY_OBSERVERS = ("TOPO", "BARY", "lsrk", "lsrd")
 
 # XRADIO's converter calls the components of the pointing "az" and "alt" in every
 # frame: the attribute "frame" tells what they are.
@@ -382,7 +386,8 @@ def add_observation_geometry(
     - ``ANTENNA_RECEPTOR_ANGLE[antenna_name]``, rad,
 
     and ``BEAM_MODEL_MAP[antenna_name]``. In a mosaic :func:`drop_times_outside_image`
-    adds ``REACHES_IMAGE[time, image_frequency]``. The attributes are the settings:
+    adds ``REACHES_IMAGE[time, image_frequency]``, and :func:`scale_uvw_by_aberration` adds
+    ``ARRAY_VELOCITY[time, cartesian_pos_label]``. The attributes are the settings:
     ``frame``, ``field_and_source`` (the dataset of the phase centres), ``pointing``
     and ``parallactic_angle_site``, for ``None`` the one of the telescope.
     """
@@ -459,6 +464,176 @@ def drop_times_outside_image(
         if times.size < reaches.sizes["time"]:
             ps_xdt[ms_name] = ps_xdt[ms_name].isel(time=times)
     return n_dropped
+
+
+def scale_uvw_by_aberration(
+    ps_xdt: xr.DataTree | dict[str, xr.DataTree], ms_data_group_in_name: str
+) -> None:
+    """Give the baselines the scale of the sky that the moving array sees.
+
+    The motion of the Earth displaces the sources (aberration of light) and changes the
+    distances between them by up to 1e-4. The baselines of measured data are the vectors
+    between the antennas, turned to the axes of the phase centre, without this scale. With
+    it they give the phases of sources at the places of a catalogue. Call this function
+    before any other one reads the baselines.
+
+    Parameters
+    ----------
+    ps_xdt : xr.DataTree or dict of xr.DataTree
+        Measurement Sets v4 by name, with ``antenna_xds`` and the
+        ``observation_geometry_xds`` of :func:`add_observation_geometry`. Changed in place:
+        the baselines are a new array, with a factor for each time, and the geometry gets
+        ``ARRAY_VELOCITY[time, cartesian_pos_label]``, the velocity of the array against the
+        barycentre of the solar system, in units of the speed of light, along the axes of
+        ICRS. A Measurement Set that has this variable already stays as it is.
+    ms_data_group_in_name : str
+        Data group of the baselines (its role ``uvw``).
+
+    Raises
+    ------
+    KeyError
+        If a Measurement Set has no ``observation_geometry_xds``. Then nothing is changed.
+    ValueError
+        If the times are not in unix seconds, UTC, or if the attribute ``observer`` of
+        ``frequency`` is not ``"TOPO"``, ``"BARY"``, ``"lsrk"`` or ``"lsrd"``. Then nothing
+        is changed.
+
+    Notes
+    -----
+    An observer with the velocity ``b``, in units of the speed of light, sees a source of the
+    direction ``s`` at ``(s / gamma + (1 + gamma b . s / (1 + gamma)) b) / (1 + b . s)``. The
+    correlator follows the phase centre ``s0`` at its apparent place. Let ``(l, m, n)`` be
+    the direction cosines of the source about ``s0``, and ``(l', m', n')`` those of the
+    apparent directions, along the same axes after they were carried to the apparent phase
+    centre on the great circle. With ``b = (b1, b2, b3)`` along the axes of ``s0`` they are::
+
+        l' = D(s) (l + b1 (1 - n) / (1 + b3))      D(s) = 1 / (gamma (1 + b . s))
+        m' = D(s) (m + b2 (1 - n) / (1 + b3))      D0 = D(s0)
+        1 - n' = D(s) D0 (1 - n)
+
+    and the phase is ``2 pi (u l' + v m' + w (n' - 1)) frequency / c``. Near the phase centre
+    ``l' = D0 l``, ``m' = D0 m`` and ``1 - n' = D0^2 (1 - n)``. So the factors are ``D0`` for
+    ``u`` and ``v``, and ``D0^2`` for ``w``. They leave out a shift of the source by
+    ``D0 ((l^2 + m^2) / 2 (b1, b2) - (b1 l + b2 m) (l, m))``. For a velocity of 1e-4 this is
+    at most 0.09 mas at 10 arcmin from the phase centre, and 0.28 mas at 18 arcmin. The
+    baselines in data of the VLA and of ALMA have no scale, and follow these axes within a
+    few arcsec.
+
+    This holds for the frequencies that the array has measured (TOPO). Frequencies that were
+    converted to those of an observer at rest are ``D0 / Dr`` times as large, with ``Dr`` the
+    ``D0`` of the velocity of this observer: 0 for the barycentre (BARY), and 20 or 17 km/s
+    for the local standards of rest (lsrk, lsrd). For them the factors are ``Dr`` and
+    ``D0 Dr``.
+
+    The beams of the antennas need the factor of ``u`` and ``v`` as well, because they also
+    depend on the distance times the frequency. The prediction does not have it. This changes
+    the power at the half power point by up to 1.5e-4 of its value.
+    """
+    scales = {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        try:
+            scales[ms_name] = _scale_of_uvw(ms_xdt)
+        except (KeyError, ValueError) as error:
+            error.add_note(f"This is about the Measurement Set {ms_name!r}.")
+            raise
+    for ms_name, (velocity, scale) in scales.items():
+        if scale is None:
+            continue
+        ms_xdt = ps_xdt[ms_name]
+        name = ms_xdt.attrs["data_groups"][ms_data_group_in_name]["uvw"]
+        uvw = ms_xdt[name]
+        scaled = uvw.variable * scale
+        ms_xdt[name] = uvw.copy(data=scaled.transpose(*uvw.dims).values)
+        ms_xdt["observation_geometry_xds"]["ARRAY_VELOCITY"] = velocity
+
+
+def check_frequency_observer(ms_xdt: xr.DataTree) -> str:
+    """The observer of the frequencies of an MSv4, whose velocity must be known for the
+    aberration (:func:`scale_uvw_by_aberration`).
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        One Measurement Set v4.
+
+    Returns
+    -------
+    {"TOPO", "BARY", "lsrk", "lsrd"}
+        The attribute ``observer`` of ``frequency``.
+
+    Raises
+    ------
+    ValueError
+        For another one, or if there is none.
+    """
+    observer = ms_xdt.frequency.attrs.get("observer")
+    if observer not in _FREQUENCY_OBSERVERS:
+        raise ValueError(
+            "The aberration needs the observer of the frequencies: the attribute observer "
+            f"of frequency must be one of {_FREQUENCY_OBSERVERS}, got {observer!r}."
+        )
+    return observer
+
+
+def _scale_of_uvw(ms_xdt):
+    """The velocity of the array and the factors of ``u``, ``v`` and ``w`` for
+    :func:`scale_uvw_by_aberration`, as variables with the axis ``time``; ``None`` for both
+    if the MSv4 has this scale already."""
+    if "observation_geometry_xds" not in ms_xdt.children:
+        raise KeyError(
+            "The Measurement Set has no observation_geometry_xds: call "
+            "add_observation_geometry first."
+        )
+    geometry_xds = ms_xdt["observation_geometry_xds"].dataset
+    if "ARRAY_VELOCITY" in geometry_xds:
+        return None, None
+    observer = check_frequency_observer(ms_xdt)
+    _check_time(ms_xdt.time, "time")
+    antenna_xds = ms_xdt["antenna_xds"].dataset
+    position = antenna_xds.ANTENNA_POSITION.transpose("antenna_name", ...).values
+    site_position = observatory_position(_telescope_name(antenna_xds), position)
+    velocity = calculate_antenna_velocities(ms_xdt.time.values, site_position[None])
+    velocity = velocity[:, 0]
+    # The axes of FK5 are those of ICRS to 1e-7 rad.
+    phase_center = geometry_xds.PHASE_CENTER_RA_DEC.values
+    of_array = aberration_scale(velocity, phase_center)
+    of_observer = (
+        of_array
+        if observer == "TOPO"
+        else aberration_scale(_velocity_at_rest(observer), phase_center)
+    )
+    scale = np.stack([of_observer, of_observer, of_observer * of_array], axis=-1)
+    return (
+        xr.Variable(
+            ("time", "cartesian_pos_label"),
+            velocity,
+            {"units": "speed of light", "frame": "icrs"},
+        ),
+        xr.Variable(("time", "uvw_label"), scale),
+    )
+
+
+def _velocity_at_rest(observer):
+    """``[3]`` velocity against the barycentre, in units of the speed of light, along the
+    axes of ICRS, of an observer at rest in the frame ``observer`` of frequencies."""
+    import astropy.units as u
+    from astropy.constants import c
+    from astropy.coordinates import (
+        ICRS,
+        CartesianDifferential,
+        CartesianRepresentation,
+    )
+
+    from astroviper.processing_functions.visibility_manipulation.ms_spectral_frame_conversion import (
+        frame_from_str,
+    )
+
+    at_rest = CartesianRepresentation(
+        np.zeros(3) * u.m,
+        differentials=CartesianDifferential(np.zeros(3) * u.m / u.s),
+    )
+    in_icrs = frame_from_str(observer)(at_rest).transform_to(ICRS()).cartesian
+    return (in_icrs.differentials["s"].d_xyz / c).to_value(u.dimensionless_unscaled)
 
 
 def _make_geometry_xds(

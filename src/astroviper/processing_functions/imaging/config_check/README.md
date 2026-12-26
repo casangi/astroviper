@@ -164,7 +164,8 @@ itself.
 
 - `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
   only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
-  `sky_components` and `visibility_prediction_params` need `beam_models`.
+  `data_effects`, `sky_components` and `visibility_prediction_params` need
+  `beam_models`. An unknown name in `data_effects` is refused.
   `primary_beam_params` cannot stand beside them, `primary_beam_limit` must be at
   least 0.005 (0.006 with a gridder that applies a beam), and `mueller_selection`
   must have the elements that take each correlation of the image to itself. A node
@@ -178,8 +179,10 @@ itself.
   mistake: a beam model that is used beyond its valid radius, that ends before a
   known source, that is for another dish than that of its antennas, or that has
   leakage from Stokes parameters that the image does not have, and antennas that do
-  not point at the field. It returns the attribute `measurement_equation` of the
-  image, which tells how the image was made.
+  not point at the field. An effect in `data_effects` is refused if the data do not
+  tell what it needs, `"aberration"` also if the baselines in the memory do not have
+  its scale yet. It returns the attribute `measurement_equation` of the image, which
+  tells how the image was made.
 
 Both call `resolve_visibility_prediction_params`, which has the defaults of the
 prediction of the sky model. The degridder needs a table of the Jones matrices, as a

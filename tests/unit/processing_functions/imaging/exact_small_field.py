@@ -10,9 +10,12 @@ from __future__ import annotations
 
 from functools import cache
 
+import astropy.units as u
 import numpy as np
 import xarray as xr
 import zarr
+from astropy.coordinates import EarthLocation, get_body_barycentric_posvel
+from astropy.time import Time
 from xradio.image import make_empty_sky_image
 
 from astroviper.processing_functions.antenna_beams.aperture_models import (
@@ -72,6 +75,7 @@ DIMS = ("time", "baseline_id", "frequency", "polarization")
 VLA_CENTER = (4.9, 0.3)  # rad
 STORED_FREQUENCY = np.array([3.0e9, 3.1e9])
 SPECTRUM = np.array([1.0, 1.5])
+VLA_POSITION = [-1601185.4, -5041977.5, 3554875.9]  # ITRF, m
 
 
 def beam_model(seed, end=np.inf, elevation=(0.4, 0.9, 1.5)):
@@ -92,6 +96,10 @@ BEAM_MODELS = [beam_model(1), beam_model(2)]
 # A gridder with the Jones matrices of the antennas needs beams that do not change with the
 # elevation.
 FIXED_BEAM_MODELS = [beam_model(seed, elevation=(np.pi / 2,)) for seed in (1, 2)]
+# Beams that are ten times as wide.
+MODELS_OF_SMALL_DISHES = [
+    {**model, "radius": 0.1 * model["radius"]} for model in BEAM_MODELS
+]
 
 
 def at_one_frequency_without_leakage(model):
@@ -152,6 +160,17 @@ def beam_dataset(model, basis, valid_radius=5 * ARCMIN, dish_diameter=25.0):
     )
 
 
+def velocity_of_the_vla(time):
+    """``[n_time, 3]`` velocity of the VLA against the barycentre of the solar system from
+    astropy, in units of the speed of light along the axes of ICRS. ``time`` in unix seconds,
+    UTC."""
+    obstime = Time(time, format="unix", scale="utc")
+    _, earth = get_body_barycentric_posvel("earth", obstime)
+    vla = EarthLocation.from_geocentric(*VLA_POSITION, unit=u.m)
+    _, rotation = vla.get_gcrs_posvel(obstime)
+    return (earth.xyz + rotation.xyz).to_value(u.m / u.s).T / exact.SPEED_OF_LIGHT
+
+
 def observe(
     basis="circular",
     beam_model_map=(0, 1, 0, 0, 1, 0, 1, 1, 0),
@@ -167,6 +186,8 @@ def observe(
     phase_center=None,
     image_size=IMAGE_SIZE,
     longest_hour_angle=1.1,
+    time=None,
+    **effects,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
 
@@ -178,6 +199,11 @@ def observe(
     pixels have the sources, and ``phase_center`` ``[n_time, 2]`` (rad) that of each time, by
     default the same. ``longest_hour_angle`` (rad) is that of the first and of the last time,
     at the latitude 0.6.
+
+    By default the array is at rest. With ``time`` ``[n_time]`` (unix seconds, UTC) it has the
+    velocity of the VLA at these times, and the frequencies are those that it measures.
+    ``effects`` are the options of :func:`exact_interferometer.mueller_terms` for the width of
+    a channel and the length of an integration.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
@@ -216,6 +242,8 @@ def observe(
         "receptor_angle": np.array([0.7, -1.2])[list(beam_model_map)],
         "beam_model_map": np.array(beam_model_map),
     }
+    if time is not None:
+        effects["velocity"] = velocity_of_the_vla(time)
     mueller = exact.mueller_terms(
         uvw,
         antenna1,
@@ -226,6 +254,7 @@ def observe(
         np.array([source_ra_dec(center, pixel, image_size) for pixel, _ in sources]),
         models=models,
         **geometry,
+        **effects,
     )
     visibility = np.ascontiguousarray(mueller.sum(axis=-1)[..., list(order)])
     roles = {
@@ -244,7 +273,7 @@ def observe(
                 "UVW": (("time", "baseline_id", "uvw_label"), uvw),
             },
             coords={
-                "time": np.arange(n_time, dtype=np.float64),
+                "time": np.arange(n_time, dtype=np.float64) if time is None else time,
                 "baseline_id": np.arange(antenna1.size),
                 "baseline_antenna1_name": ("baseline_id", names[antenna1]),
                 "baseline_antenna2_name": ("baseline_id", names[antenna2]),
@@ -255,7 +284,15 @@ def observe(
             attrs={"data_groups": {"base": roles}},
         )
     )
-    ms_xdt["antenna_xds"] = xr.DataTree(xr.Dataset(coords={"antenna_name": names}))
+    antenna_xds = xr.Dataset(coords={"antenna_name": names})
+    if time is not None:
+        ms_xdt.time.attrs.update(units="s", scale="utc", format="unix")
+        ms_xdt.frequency.attrs["observer"] = "TOPO"
+        antenna_xds["ANTENNA_POSITION"] = (
+            ("antenna_name", "cartesian_pos_label"),
+            np.tile(VLA_POSITION, (n_antenna, 1)),
+        )
+    ms_xdt["antenna_xds"] = xr.DataTree(antenna_xds)
     ms_xdt["observation_geometry_xds"] = xr.DataTree(
         xr.Dataset(
             {
@@ -312,6 +349,16 @@ def write_small_field(folder, models=BEAM_MODELS):
             models=models,
         )
     return application_arguments(folder, ps_store, beam_model_map, models=models)
+
+
+def mask_of(sources, image_size=IMAGE_SIZE):
+    """The parameter ``clean_mask`` with the pixels of the sources only. With it an error of
+    the predicted visibilities stays in the residual image; without it the model gets false
+    pixels, which hide it."""
+    mask = np.zeros(image_size, dtype=bool)
+    for pixel, _ in sources:
+        mask[pixel] = True
+    return mask
 
 
 def image_params(

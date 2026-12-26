@@ -182,11 +182,11 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         The image of the whole run. Its coordinates and its reference direction are read.
     config : mapping
         The parameters of the run: ``beam_models`` (also paths), ``beam_model_map``,
-        ``beam_params``, ``pointing``, ``parallactic_angle_site``, ``gridder``,
-        ``gridding_kernel_params``, ``visibility_prediction_params``, ``image_params``,
-        ``processing_function_threads``, ``processing_set_data_group_name``,
-        ``deconvolver``, ``clean_mask`` as an array, and ``cycle_control_params`` with the
-        defaults of
+        ``beam_params``, ``pointing``, ``parallactic_angle_site``, ``data_effects``,
+        ``gridder``, ``gridding_kernel_params``, ``visibility_prediction_params``,
+        ``image_params``, ``processing_function_threads``,
+        ``processing_set_data_group_name``, ``deconvolver``, ``clean_mask`` as an array,
+        and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     mode : ImagingMode
         One field or a mosaic.

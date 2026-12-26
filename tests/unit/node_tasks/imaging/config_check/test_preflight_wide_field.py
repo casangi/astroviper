@@ -117,8 +117,12 @@ def test_the_record_comes_from_the_metadata_and_uvw(monkeypatch, tmp_path):
     path = tmp_path / "synthetic.arm.zarr"
     model = field.beam_dataset(field.BEAM_MODELS[0], "circular")
     model.to_zarr(path, group="a_dish", consolidated=False)
-    record, phase_centers = preflight(ps_xdt, beam_models=[f"{path}/a_dish", AIRY])
+    record, phase_centers = preflight(
+        ps_xdt, beam_models=[f"{path}/a_dish", AIRY], data_effects=["aberration"]
+    )
     assert phase_centers is None
+    # The node tasks give the baselines this scale, not the preflight.
+    assert record["data_effects"] == ["aberration"]
     one_minus_n = 1.0 - np.sqrt(1.0 - (40 * field.CELL) ** 2)
     assert record["largest_w_phase"] == pytest.approx(
         400.0 * 3.1e9 / 299792458.0 * one_minus_n, rel=5e-3
@@ -144,10 +148,15 @@ def on_an_equatorial_mount(ms_xdt):
     ms_xdt["antenna_xds"].dataset = antenna_xds.assign_coords(mount=mount)
 
 
+def with_frequencies_of_nobody(ms_xdt):
+    ms_xdt.frequency.attrs["observer"] = "REST"
+
+
 @pytest.mark.parametrize(
     "change, options, message",
     [
         (without_pointing_table, {}, "pointing='phase_center'"),
+        (with_frequencies_of_nobody, {"data_effects": ["aberration"]}, "'ms_0' does not fit data_effects .*observer .*'REST'"),
         (on_an_equatorial_mount, {}, "aperture model needs antennas with the mount ALT-AZ"),
         (None, {"beam_model_map": {"W06": 0}}, "beam_model_map has no beam model for"),
         (None, {"beam_models": [field.beam_dataset(field.BEAM_MODELS[0], "linear"), AIRY]}, "receptors"),

@@ -1,4 +1,5 @@
-"""Orientation of the antennas: zenith, parallactic angle, elevation and receptors."""
+"""Orientation of the antennas: zenith, parallactic angle, elevation and receptors, and
+their velocity."""
 
 from __future__ import annotations
 
@@ -102,6 +103,76 @@ def calculate_zenith_directions(
     """
     import astropy.coordinates as coord
     import astropy.units as u
+
+    antenna_position = np.asarray(antenna_position, dtype=np.float64)
+    location = coord.EarthLocation.from_geocentric(*(antenna_position.T * u.m))
+    vertical = _unit_vector(location.lon.rad, location.lat.rad)  # ITRF
+    obstime, rotation = _rotation_of_the_earth(time)
+    apparent = np.einsum("tij,aj->tai", rotation, vertical)
+    velocity = _velocities(obstime, rotation, antenna_position)
+    zenith = _remove_aberration(apparent, velocity)
+
+    if direction_frame != "icrs":
+        zenith = coord.SkyCoord(
+            coord.CartesianRepresentation(np.moveaxis(zenith, -1, 0)), frame="icrs"
+        ).transform_to(direction_frame)
+        zenith = np.moveaxis(zenith.cartesian.xyz.value, 0, -1)
+    return zenith
+
+
+def calculate_antenna_velocities(
+    time: np.ndarray, antenna_position: np.ndarray
+) -> np.ndarray:
+    """Velocity of every antenna against the barycentre of the solar system.
+
+    It is that of the Earth, up to 1.01e-4 of the speed of light, and that of its rotation,
+    up to 1.6e-6.
+
+    Parameters
+    ----------
+    time, antenna_position : np.ndarray
+        As for :func:`calculate_zenith_directions`.
+
+    Returns
+    -------
+    np.ndarray, [n_time, n_antenna, 3]
+        In units of the speed of light, along the axes of ICRS: x to right ascension 0 and
+        declination 0, z to the pole.
+    """
+    return _velocities(
+        *_rotation_of_the_earth(time), np.asarray(antenna_position, dtype=np.float64)
+    )
+
+
+def aberration_scale(velocity: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
+    """Scale of the sky around a direction for an observer who moves.
+
+    Parameters
+    ----------
+    velocity : np.ndarray, [..., 3]
+        In units of the speed of light, along the axes of the frame of ``ra_dec``.
+    ra_dec : np.ndarray, [..., 2], rad
+        Right ascension and declination of the direction.
+
+    Returns
+    -------
+    np.ndarray, [...]
+        Small distances on the sky that the observer sees, over those that an observer at
+        rest sees: ``1 / (gamma (1 + velocity . s))``, with ``s`` the unit vector of the
+        direction and ``gamma = 1 / sqrt(1 - velocity^2)``. It is also the ratio of the
+        frequencies that an observer at rest and this one measure, below 1 if this one
+        moves towards the source.
+    """
+    velocity = np.asarray(velocity, dtype=np.float64)
+    ra, dec = np.moveaxis(np.asarray(ra_dec, dtype=np.float64), -1, 0)
+    inverse_gamma = np.sqrt(1.0 - np.sum(velocity**2, axis=-1))
+    return inverse_gamma / (1.0 + np.sum(velocity * _unit_vector(ra, dec), axis=-1))
+
+
+def _rotation_of_the_earth(time):
+    """The astropy times of ``time`` ([n_time], ISO strings or unix seconds, UTC) and
+    ``[n_time, 3, 3]`` the rotation from ITRF to GCRS at each of them."""
+    import astropy.coordinates as coord
     from astropy.time import Time
 
     time = np.asarray(time)
@@ -109,19 +180,20 @@ def calculate_zenith_directions(
         obstime = Time(time.astype(np.float64), format="unix", scale="utc")
     else:
         obstime = Time(time.astype(str), scale="utc")
-    antenna_position = np.asarray(antenna_position, dtype=np.float64)
-    location = coord.EarthLocation.from_geocentric(*(antenna_position.T * u.m))
-    vertical = _unit_vector(location.lon.rad, location.lat.rad)  # ITRF
-
-    # The rotation from ITRF to GCRS at each time, from the images of the axes.
+    # From the images of the axes.
     axes = coord.ITRS(
         coord.CartesianRepresentation(np.eye(3)[:, None, :]), obstime=obstime[:, None]
     )
     rotation = axes.transform_to(coord.GCRS(obstime=obstime[:, None])).cartesian.xyz
-    rotation = np.moveaxis(rotation.value, 0, 1)  # [n_time, 3 GCRS, 3 ITRF]
-    apparent = np.einsum("tij,aj->tai", rotation, vertical)
+    return obstime, np.moveaxis(rotation.value, 0, 1)
 
-    # The velocity of each antenna: of the Earth, and of its rotation.
+
+def _velocities(obstime, rotation, antenna_position):
+    """The velocities of :func:`calculate_antenna_velocities` at the times and with the
+    rotation from :func:`_rotation_of_the_earth`."""
+    import astropy.coordinates as coord
+    import astropy.units as u
+
     _, earth = coord.get_body_barycentric_posvel("earth", obstime)
     earth = np.moveaxis(earth.xyz.to_value(u.m / u.s), 0, -1)
     rotational = EARTH_ROTATION_RATE * np.stack(
@@ -132,17 +204,9 @@ def calculate_zenith_directions(
         ],
         axis=-1,
     )
-    velocity = (
+    return (
         earth[:, None] + np.einsum("tij,aj->tai", rotation, rotational)
     ) / SPEED_OF_LIGHT
-    zenith = _remove_aberration(apparent, velocity)
-
-    if direction_frame != "icrs":
-        zenith = coord.SkyCoord(
-            coord.CartesianRepresentation(np.moveaxis(zenith, -1, 0)), frame="icrs"
-        ).transform_to(direction_frame)
-        zenith = np.moveaxis(zenith.cartesian.xyz.value, 0, -1)
-    return zenith
 
 
 def _unit_vector(longitude, latitude):

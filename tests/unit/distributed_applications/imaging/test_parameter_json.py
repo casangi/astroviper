@@ -15,6 +15,9 @@ import pytest
 
 import astroviper.distributed_applications.imaging as imaging
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+)
 
 IMAGING = Path(imaging.__file__).resolve().parent
 PARAMETER_JSON = IMAGING / "parameter_json"
@@ -92,6 +95,7 @@ def test_a_mosaic_has_the_parameters_of_one_field():
     assert {
         name for name, rule in parameters.items() if rule != of_one_field[name]
     } == {"gridder", "beam_models"}
+    assert parameters["data_effects"]["allowed"] == list(DATA_EFFECTS)
     assert parameters["beam_models"]["required"]
     assert not parameters["beam_models"].get("nullable")
     gridders = {name for name, gridder in GRIDDERS.items() if gridder.applies_beam}

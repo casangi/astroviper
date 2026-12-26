@@ -52,6 +52,7 @@ def image_cube_mosaic(
     visibility_prediction_params=None,
     pointing="pointing_table",
     parallactic_angle_site=None,
+    data_effects=None,
     sky_components=None,
 ):
     """Image one frequency chunk of a mosaic and write it to disk.
@@ -66,8 +67,11 @@ def image_cube_mosaic(
     2. leaves out the integrations in which no antenna points so close to the image that its
        beam reaches it in one of the channels
        (:func:`~astroviper.processing_functions.coordinates.observation_geometry.drop_times_outside_image`),
-    3. subtracts ``sky_components``, and
-    4. joins the Measurement Sets that differ only in their times, so that all fields of a
+    3. gives the baselines the scale of the apparent sky, if ``data_effects`` has
+       ``"aberration"``
+       (:func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`),
+    4. subtracts ``sky_components``, and
+    5. joins the Measurement Sets that differ only in their times, so that all fields of a
        mosaic share the FFTs of the gridder
        (:func:`~astroviper.processing_functions.visibility_manipulation.join_measurement_sets.join_measurement_sets`).
 
@@ -942,6 +946,28 @@ def image_cube_mosaic(
         parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
         ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
         axis of an equatorial mount is that of the Earth.
+    data_effects : list of str or None, optional
+        Effects of measured data that the prediction of the visibilities has with
+        ``beam_models``. ``None`` (default): none, which is right for the data of
+        ``simulate_processing_set``. For measured data give all of them. A list of these
+        names:
+
+        - ``"aberration"``: the array moves with the Earth, which changes the distances of
+          the sources from the phase centre by up to 1e-4 of the distance, with another
+          factor at each time and in each direction. The ``uvw`` in data of the VLA and of
+          ALMA do not have this scale (data that have it must not get it again). Here they
+          get it in memory, for each integration, before anything else uses them; the stored
+          data stay as they are. Without it a source 18 arcmin from the phase centre is up to
+          0.1 arcsec from its place. An image of two epochs with a beam of 2.5 arcsec then
+          keeps 4e-3 of a source at the half power point of the antennas in its residual. The
+          frequencies of the data can be those that the array has measured (``TOPO``) or
+          converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect
+          already. The beams of the antennas do not get the scale: this is an error of up to
+          1.5e-4 of the flux density of a source at the half power point. The node task calls
+          :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`
+          for this; a processing function needs data after this call.
+
+        The attribute ``measurement_equation`` of the image names them.
     sky_components : list of dict or None, optional
         Known sources that are subtracted from the data once, before the imaging; the
         images do not hold them. It is for strong sources outside of the image: the sky
@@ -1014,5 +1040,6 @@ def image_cube_mosaic(
         visibility_prediction_params=visibility_prediction_params,
         pointing=pointing,
         parallactic_angle_site=parallactic_angle_site,
+        data_effects=data_effects,
         sky_components=sky_components,
     )

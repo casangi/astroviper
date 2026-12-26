@@ -84,7 +84,9 @@ There are two levels: the tasks of the graph, and the threads of one task.
   the node tasks). The result is the attribute `measurement_equation` of the
   image and a key of the returned dictionary. The image has the frame of the phase
   centre of the data. The tasks open the models by their paths; the report keeps
-  only the name of a model that is given as a dataset.
+  only the name of a model that is given as a dataset. `data_effects` is `None` by
+  default, which is right for simulated data only: measured data need the effects that
+  it names, and nothing tells the application where the data come from.
 - `image_cube_mosaic` images all that the processing set holds in one image. It does
   not choose fields or epochs: a user selects them before. An error tells the user to
   give `pointing="phase_center"` if the data have no pointing table; it is never

@@ -33,6 +33,7 @@ def imaging_cycle(
     beam_models=None,
     beam_params=None,
     visibility_prediction_params=None,
+    data_effects=None,
     log_warnings=True,
 ):
     """Run the imaging cycle loop of one chunk of a cube image.
@@ -970,6 +971,28 @@ def imaging_cycle(
         deconvolution has the error in units of the visibilities of the faint pixels
         as ``gridded_prediction_error`` (NaN: not measured), and as
         ``gridded_model_flux`` the flux that went through the degridder.
+    data_effects : list of str or None, optional
+        Effects of measured data that the prediction of the visibilities has with
+        ``beam_models``. ``None`` (default): none, which is right for the data of
+        ``simulate_processing_set``. For measured data give all of them. A list of these
+        names:
+
+        - ``"aberration"``: the array moves with the Earth, which changes the distances of
+          the sources from the phase centre by up to 1e-4 of the distance, with another
+          factor at each time and in each direction. The ``uvw`` in data of the VLA and of
+          ALMA do not have this scale (data that have it must not get it again). Here they
+          get it in memory, for each integration, before anything else uses them; the stored
+          data stay as they are. Without it a source 18 arcmin from the phase centre is up to
+          0.1 arcsec from its place. An image of two epochs with a beam of 2.5 arcsec then
+          keeps 4e-3 of a source at the half power point of the antennas in its residual. The
+          frequencies of the data can be those that the array has measured (``TOPO``) or
+          converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect
+          already. The beams of the antennas do not get the scale: this is an error of up to
+          1.5e-4 of the flux density of a source at the half power point. The node task calls
+          :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`
+          for this; a processing function needs data after this call.
+
+        The attribute ``measurement_equation`` of the image names them.
     log_warnings : bool, optional
         Whether a cube with ``beam_models`` logs its warnings on the data and on the
         images. Default ``True``. ``False`` is for a caller with a part of the

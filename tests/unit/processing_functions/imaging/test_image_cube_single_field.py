@@ -12,6 +12,7 @@ import xarray as xr
 
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
+    scale_uvw_by_aberration,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imaging_conclude import (
@@ -1116,3 +1117,30 @@ def test_options_lead_to_the_same_sky(options):
     assert {fields["clean_mask_pixels_left_out"] for fields in record.values()} == {
         np.count_nonzero(no_beam[0, 0, 0] & options["clean_mask"])
     }
+
+
+def test_two_epochs_of_an_array_that_moves_with_the_earth():
+    """In March and in August the velocities along the line of sight are -0.97e-4 and 0.96e-4
+    of that of light. The scale of the baselines corrects the phases. The beams are so wide
+    that their scale, which the prediction does not have, changes nothing."""
+    models = field.MODELS_OF_SMALL_DISHES
+    hours = np.repeat([0.0, 182.0 * 24], 6) + np.tile(np.arange(6), 2)
+    ms_xdt = field.observe(models=models, time=1772323200.0 + 3600.0 * hours)
+
+    def image_errors(**options):
+        img_xds, _, _ = field.image(
+            [ms_xdt],
+            beam_models=[
+                field.beam_dataset(model, "circular", 1.0, 2.5) for model in models
+            ],
+            clean_mask=field.mask_of(field.SOURCES),
+            **options,
+        )
+        return _largest(field.errors(img_xds)), img_xds.attrs["measurement_equation"]
+
+    error, record = image_errors()
+    assert error["residual"] > 1e-4 and record["data_effects"] == []
+    scale_uvw_by_aberration({"ms_0": ms_xdt}, "base")
+    error, record = image_errors(data_effects=["aberration"])
+    assert max(error.values()) < 1e-6, error
+    assert record["data_effects"] == ["aberration"]

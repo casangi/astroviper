@@ -56,6 +56,12 @@
             "allowed": ["antenna", "array"],
             "nullable": true
         },
+        "data_effects": {
+            "type": ["list"],
+            "struct type": ["str"],
+            "allowed": ["aberration"],
+            "nullable": true
+        },
         "sky_components": { "type": ["list"], "nullable": true },
         "clean_mask": { "type": ["str"], "nullable": true },
         "auto_mask_params": { "type": ["dict"], "nullable": true },

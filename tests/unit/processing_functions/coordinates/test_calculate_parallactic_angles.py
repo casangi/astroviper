@@ -1,16 +1,23 @@
-"""Zenith, parallactic angle and elevation of the antennas, against astropy, and
+"""Zenith, parallactic angle, elevation and velocity of the antennas, against astropy, and
 the angles of their receptors."""
 
 import astropy.units as u
 import erfa
 import numpy as np
 import pytest
-from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.coordinates import (
+    AltAz,
+    EarthLocation,
+    SkyCoord,
+    get_body_barycentric_posvel,
+)
 from astropy.time import Time
 
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    aberration_scale,
     antenna_receptor_angles,
     azimuth_axis_positions,
+    calculate_antenna_velocities,
     calculate_elevations,
     calculate_parallactic_angles,
     calculate_zenith_directions,
@@ -55,6 +62,29 @@ def test_zenith_directions_are_those_of_astropy(frame):
         calculate_zenith_directions(TIME.isot, ANTENNA_POSITION, frame),
         ours,
         atol=1e-10,
+    )
+
+
+def test_the_velocities_are_those_of_the_earth_and_of_its_rotation():
+    velocity = calculate_antenna_velocities(TIME.unix, ANTENNA_POSITION)
+    _, earth = get_body_barycentric_posvel("earth", TIME)
+    location = EarthLocation.from_geocentric(*(ANTENNA_POSITION.T * u.m))
+    _, rotation = location[None].get_gcrs_posvel(TIME[:, None])
+    expected = earth.xyz[..., None] + rotation.xyz
+    expected = np.moveaxis(expected.to_value("m/s"), 0, -1) / exact.SPEED_OF_LIGHT
+    assert np.abs(rotation.xyz.to_value("m/s")).max() > 300
+    np.testing.assert_allclose(velocity, expected, rtol=0, atol=1e-11)
+
+
+def test_the_sky_is_smaller_where_the_observer_goes():
+    """With 0.6 times the speed of light: towards the source, across, and away from it."""
+    there = np.array([0.7, -0.4])
+    north, _ = exact.north_and_east(exact.unit_vector(there))
+    velocity = 0.6 * np.stack(
+        [exact.unit_vector(there), north, -exact.unit_vector(there)]
+    )
+    np.testing.assert_allclose(
+        aberration_scale(velocity, there), [0.5, 0.8, 2.0], rtol=1e-14
     )
 
 

@@ -12,6 +12,7 @@ import pytest
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
     drop_times_outside_image,
+    scale_uvw_by_aberration,
 )
 from astroviper.processing_functions.imaging.config_check.mosaic import (
     find_times_that_reach_image,
@@ -278,6 +279,34 @@ def test_the_functions_that_prepare_the_data():
     assert np.abs(expected.SKY_RESIDUAL).max() > 0.05
     for name in ("SKY_RESIDUAL", "PRIMARY_BEAM"):
         np.testing.assert_allclose(found[name], expected[name], rtol=0, atol=1e-10)
+
+
+def test_three_epochs_of_an_array_that_moves_with_the_earth():
+    """The velocities along the line of sight are -0.7e-4, 0.2e-4 and 0.7e-4 of that of light.
+    The scale of the baselines corrects the phases for each phase centre. The beams are so
+    wide that their scale, which the prediction does not have, changes nothing."""
+    models, center = field.MODELS_OF_SMALL_DISHES, CENTERS["circular"]
+    minutes = np.repeat([0.0, 90.0, 180.0], 9) * 24 * 60 + np.tile(np.arange(9), 3)
+    ms_xdt = mosaic.observe(
+        center=center, models=models, time=1772323200.0 + 60.0 * minutes
+    )
+
+    def image_errors(**options):
+        img_xds, _, _ = mosaic.image(
+            [ms_xdt],
+            center=center,
+            beam_models=[
+                field.beam_dataset(model, "circular", 1.0, 2.5) for model in models
+            ],
+            clean_mask=field.mask_of(mosaic.SOURCES, mosaic.IMAGE_SIZE),
+            **options,
+        )
+        return _largest(field.errors(img_xds, mosaic.SOURCES))
+
+    assert image_errors()["residual"] > 1e-4
+    scale_uvw_by_aberration({"ms_0": ms_xdt}, "base")
+    error = image_errors(data_effects=["aberration"])
+    assert max(error.values()) < 1e-6, error
 
 
 def test_flags_a_dead_antenna_and_a_channel_without_data():

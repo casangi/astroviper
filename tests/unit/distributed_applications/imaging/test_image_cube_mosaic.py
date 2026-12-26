@@ -408,7 +408,8 @@ def test_the_order_of_the_correlations(small_mosaic, four_centers, tmp_path):
 def test_two_epochs_and_a_third_with_an_antenna_less(
     small_mosaic, four_centers, tmp_path
 ):
-    """The first two are joined, the third stays alone."""
+    """The first two are joined, the third stays alone. The baselines get the scale of the
+    aberration before; the imager refuses them without it."""
 
     def epoch(number, part):
         part = part.isel(time=slice(4 * number, 4 * number + 4))
@@ -423,8 +424,10 @@ def test_two_epochs_and_a_third_with_an_antenna_less(
         tmp_path / "epochs.img.zarr",
         ps_store=write_parts(four_centers, parts, tmp_path / "epochs.ps.zarr"),
         cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 1},
+        data_effects=["aberration"],
         restore=False,
     )
+    assert result["measurement_equation"]["data_effects"] == ["aberration"]
     assert (result["phase_centers"].N_TIME_USED.sum("phase_center") == 12).all()
     assert img_xds.SKY_MODEL.any()
 

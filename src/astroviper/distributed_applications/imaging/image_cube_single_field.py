@@ -216,6 +216,7 @@ def image_cube_single_field(
     visibility_prediction_params: dict | None = None,
     pointing: str = "pointing_table",
     parallactic_angle_site: str | None = None,
+    data_effects: list[str] | None = None,
     sky_components: list | None = None,
 ):  # -> Tuple[xr.Dataset, dict]:
     """
@@ -1361,6 +1362,28 @@ def image_cube_single_field(
         parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
         ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
         axis of an equatorial mount is that of the Earth.
+    data_effects : list of str or None, optional
+        Effects of measured data that the prediction of the visibilities has with
+        ``beam_models``. ``None`` (default): none, which is right for the data of
+        ``simulate_processing_set``. For measured data give all of them. A list of these
+        names:
+
+        - ``"aberration"``: the array moves with the Earth, which changes the distances of
+          the sources from the phase centre by up to 1e-4 of the distance, with another
+          factor at each time and in each direction. The ``uvw`` in data of the VLA and of
+          ALMA do not have this scale (data that have it must not get it again). Here they
+          get it in memory, for each integration, before anything else uses them; the stored
+          data stay as they are. Without it a source 18 arcmin from the phase centre is up to
+          0.1 arcsec from its place. An image of two epochs with a beam of 2.5 arcsec then
+          keeps 4e-3 of a source at the half power point of the antennas in its residual. The
+          frequencies of the data can be those that the array has measured (``TOPO``) or
+          converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect
+          already. The beams of the antennas do not get the scale: this is an error of up to
+          1.5e-4 of the flux density of a source at the half power point. The node task calls
+          :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`
+          for this; a processing function needs data after this call.
+
+        The attribute ``measurement_equation`` of the image names them.
     sky_components : list of dict or None, optional
         Known sources that are subtracted from the data once, before the imaging; the
         images do not hold them. It is for strong sources outside of the image: the sky
@@ -1560,6 +1583,7 @@ def image_cube_single_field(
         visibility_prediction_params=visibility_prediction_params,
         pointing=pointing,
         parallactic_angle_site=parallactic_angle_site,
+        data_effects=data_effects,
         sky_components=sky_components,
     )
 
@@ -1623,6 +1647,7 @@ def run_cube_imaging(
     visibility_prediction_params,
     pointing,
     parallactic_angle_site,
+    data_effects,
     sky_components,
 ):
     """Run an application that makes a cube, with one imager.
@@ -1933,6 +1958,7 @@ def run_cube_imaging(
     input_params["visibility_prediction_params"] = visibility_prediction_params
     input_params["pointing"] = pointing
     input_params["parallactic_angle_site"] = parallactic_angle_site
+    input_params["data_effects"] = data_effects
     input_params["sky_components"] = None
 
     node_task_data_mapping = map_tasks_to_input(

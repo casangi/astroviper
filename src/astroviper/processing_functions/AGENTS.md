@@ -20,8 +20,8 @@ Use these. Do not write a second version.
 | --- | --- |
 | `fft.py` | All FFTs in Python: transforms, shifts, frequencies, `next_fast_len` |
 | `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, the round beam of an array, aperture fits, checks of the models against the data |
-| `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles, positions of observatories, geometry of an observation |
-| `visibility_prediction/` | Exact visibilities of point sources and pixels through the beams of the antennas (`make_antenna_response`, `mean_antenna_response`, `add_point_source_visibilities`, `image_point_sources`) |
+| `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles, positions of observatories, geometry of an observation, velocity of the antennas and the scale of the baselines that follows from it |
+| `visibility_prediction/` | Exact visibilities of point sources and pixels through the beams of the antennas (`make_antenna_response`, `mean_antenna_response`, `add_point_source_visibilities`, `image_point_sources`); the names of the effects of measured data (`data_effects.py`) |
 | `image_analysis/gaussian_math.py` | Values of a Gaussian, conversions of its parameters |
 | `include/` | C++ headers that all kernels use |
 
@@ -49,6 +49,16 @@ Use these. Do not write a second version.
   leaves out the times whose beams do not reach the image in any channel.
   `join_measurement_sets` makes one Measurement Set of those that differ only in
   their times, and joins their sub-datasets as well.
+- **Effects of measured data.** The parameter `data_effects` of the imagers names
+  those that the predicted visibilities have. Simulated data have none of them.
+  `"aberration"`: the array moves with the Earth and sees the distances on the sky up
+  to 1e-4 shorter or longer. `scale_uvw_by_aberration` gives the baselines in the
+  memory this scale, with one factor for each integration. Call it once, after
+  `add_observation_geometry` and before any other function reads `uvw`: weights,
+  gridders, tables and predictions then need nothing else. `ARRAY_VELOCITY` in
+  `observation_geometry_xds` marks data that have the scale. The imager refuses them
+  if `data_effects` does not say so, and the reverse. The factor depends on the
+  observer of the frequencies: converted ones have a part of the effect already.
 
 ## C++ kernels
 

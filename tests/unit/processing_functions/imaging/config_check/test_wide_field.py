@@ -9,6 +9,7 @@ from functools import partial
 
 import numpy as np
 import pytest
+import xarray as xr
 from scipy.constants import speed_of_light
 from scipy.optimize import brentq
 from scipy.special import j1
@@ -70,6 +71,7 @@ def image_of(cell):
                 "beam_model_map": [0],
                 "pointing": "phase_center",
                 "parallactic_angle_site": "array",
+                "data_effects": ["aberration"],
                 "sky_components": [],
                 "visibility_prediction_params": {},
             }.items()
@@ -82,6 +84,8 @@ def image_of(cell):
         ({"cycle_control_params": {"primary_beam_limit": 0}}, ValueError, "at least 0.005"),
         ({"cycle_control_params": {"primary_beam_limit": 4e-3}}, ValueError, "at least 0.005"),
         ({"task_coords": {}}, KeyError, "a node task needs .*direction_reference"),
+        ({"data_effects": "aberration"}, TypeError, "data_effects must be a list"),
+        ({"data_effects": ["aberration", "speed"]}, ValueError, r"unknown names \['speed'\]"),
         ({"beam_params": {"beyond_radius": "zero"}}, ValueError, "unknown keys"),
         ({"beam_params": {"beyond_valid_radius": "cut"}}, ValueError, "beyond_valid_radius"),
         ({"beam_params": ["zero"]}, TypeError, "beam_params must be a mapping"),
@@ -122,6 +126,7 @@ def test_parameters_that_are_refused(changed, error, message):
         {"beam_params": {"mueller_selection": [0, 3, 12, 15]}, "image_params": IV},
         {"cycle_control_params": {"primary_beam_limit": 5e-3}},
         {"beam_models": None, "beam_params": None, "pointing": "pointing_table"},
+        {"data_effects": ["aberration"]},
         {"image_params": image_of(0.0199)},
         {"beam_models": None, "image_params": image_of(0.025)},
         {
@@ -211,10 +216,28 @@ def give_an_unknown_model(ms_xdt):
     ms_xdt["observation_geometry_xds"].BEAM_MODEL_MAP[3] = 2
 
 
+def with_frequencies_of_the_array(ms_xdt):
+    ms_xdt.frequency.attrs["observer"] = "TOPO"
+
+
+def with_scaled_baselines(ms_xdt):
+    with_frequencies_of_the_array(ms_xdt)
+    velocity = np.zeros((ms_xdt.sizes["time"], 3))
+    ms_xdt["observation_geometry_xds"]["ARRAY_VELOCITY"] = xr.DataArray(
+        velocity, dims=("time", "cartesian_pos_label")
+    )
+
+
+ABERRATION = {"data_effects": ["aberration"]}
+
+
 @pytest.mark.parametrize(
     "options, error, message",
     [
         ({"change": without_geometry}, KeyError, "'ms_0'.*add_observation_geometry"),
+        (ABERRATION, ValueError, "'ms_0' does not fit data_effects .*'aberration'.*observer"),
+        ({"change": with_frequencies_of_the_array, **ABERRATION}, ValueError, "'ms_0' do not have its scale: call scale_uvw_by_aberration"),
+        ({"change": with_scaled_baselines}, ValueError, r"'ms_0' have the scale .*must have 'aberration', got \[\]"),
         ({"image": {"direction_reference": "fk5"}}, ValueError, "must be in the frame.*'fk5'"),
         ({"change": lambda ms: move_phase_center(ms, time=1)}, ValueError, "one phase centre, got 2.*image_cube_mosaic"),
         ({"change": lambda ms: move_phase_center(ms, 0.02)}, ValueError, "is 0.02 cells away.*image_cube_mosaic"),

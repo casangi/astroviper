@@ -9,7 +9,8 @@ For the simulator and the imagers. This package imports neither of them.
 * :mod:`.calculate_visibilities_cpp` calls the C++ kernel of
   :mod:`.visibility_kernel_cpp`, or a faster one of :mod:`astroviper._kernels`;
 * :mod:`.image_point_sources` gives the pixels of an image as point sources;
-* :mod:`.component_flux` checks the flux and the direction of sources.
+* :mod:`.component_flux` checks the flux and the direction of sources;
+* :mod:`.data_effects` names the effects of measured data that a prediction can have.
 """
 
 from astroviper.processing_functions.visibility_prediction.antenna_response import (

@@ -318,6 +318,29 @@ _IMAGER_POINTING_DOC = (
     "names the antennas and the part of the weight, and more than half of it is an\n"
     'error. ``"phase_center"``: every antenna points at the phase centre.'
 )
+_IMAGER_DATA_EFFECTS_DOC = (
+    "Effects of measured data that the prediction of the visibilities has with\n"
+    "``beam_models``. ``None`` (default): none, which is right for the data of\n"
+    "``simulate_processing_set``. For measured data give all of them. A list of these\n"
+    "names:\n"
+    "\n"
+    '- ``"aberration"``: the array moves with the Earth, which changes the distances of\n'
+    "  the sources from the phase centre by up to 1e-4 of the distance, with another\n"
+    "  factor at each time and in each direction. The ``uvw`` in data of the VLA and of\n"
+    "  ALMA do not have this scale (data that have it must not get it again). Here they\n"
+    "  get it in memory, for each integration, before anything else uses them; the stored\n"
+    "  data stay as they are. Without it a source 18 arcmin from the phase centre is up to\n"
+    "  0.1 arcsec from its place. An image of two epochs with a beam of 2.5 arcsec then\n"
+    "  keeps 4e-3 of a source at the half power point of the antennas in its residual. The\n"
+    "  frequencies of the data can be those that the array has measured (``TOPO``) or\n"
+    "  converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect\n"
+    "  already. The beams of the antennas do not get the scale: this is an error of up to\n"
+    "  1.5e-4 of the flux density of a source at the half power point. The node task calls\n"
+    "  :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`\n"
+    "  for this; a processing function needs data after this call.\n"
+    "\n"
+    "The attribute ``measurement_equation`` of the image names them."
+)
 _IMAGER_SKY_COMPONENTS_DOC = (
     "Known sources that are subtracted from the data once, before the imaging; the\n"
     "images do not hold them. It is for strong sources outside of the image: the sky\n"
@@ -1016,6 +1039,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_cube_single_field.beam_model_map": _IMAGER_BEAM_MODEL_MAP_DOC,
     "image_cube_single_field.pointing": _IMAGER_POINTING_DOC,
     "image_cube_single_field.sky_components": _IMAGER_SKY_COMPONENTS_DOC,
+    **{
+        f"{function}.data_effects": _IMAGER_DATA_EFFECTS_DOC
+        for function in (
+            "image_cube_single_field",
+            "image_cube_mosaic",
+            "imaging_cycle",
+        )
+    },
     "visibility_prediction_params": _VISIBILITY_PREDICTION_PARAMS_DOC,
     "gridder": (
         "Registry name of the gridder (a key of\n"

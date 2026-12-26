@@ -167,19 +167,28 @@ def test_the_settings_reach_the_processing_functions(
     stored_small_field, tmp_path, monkeypatch
 ):
     """The settings that the other tests leave at their defaults, through the application
-    and the node task."""
+    and the node task. The baselines get the scale of the aberration before the known source
+    is subtracted; the stored ones have none."""
     settings = {"pointing": "phase_center", "parallactic_angle_site": "antenna"}
     beam_params = {"beyond_valid_radius": "zero"}
     prediction = {"predict": "dft"}
+    data_effects = ["aberration"]
     given = []
 
     def subtract(
         ps_xdt, img_xds, sky_components, beam_models, *arguments, kernels=None
     ):
         given.append(arguments[0])
+        for ms_name, ms_xdt in ps_xdt.items():
+            assert "ARRAY_VELOCITY" in ms_xdt["observation_geometry_xds"]
+            stored = xr.open_zarr(
+                f"{stored_small_field['ps_store']}/{ms_name}", consolidated=False
+            )
+            assert np.nanmean(ms_xdt.UVW.values / stored.UVW.values) - 1.0 > 1e-5
 
     def image_channel(ps_xdt, *arguments, **options):
         given.extend([options["beam_params"], options["visibility_prediction_params"]])
+        given.append(options["data_effects"])
         for ms_xdt in ps_xdt.values():
             attrs = ms_xdt["observation_geometry_xds"].attrs
             given.append({name: attrs[name] for name in settings})
@@ -198,9 +207,17 @@ def test_the_settings_reach_the_processing_functions(
             n_mapping_parallelism={"frequency": 1},
             beam_params=beam_params,
             visibility_prediction_params=prediction,
+            data_effects=data_effects,
             **settings,
         )
-    assert given == [beam_params, beam_params, prediction, settings, settings]
+    assert given == [
+        beam_params,
+        beam_params,
+        prediction,
+        data_effects,
+        settings,
+        settings,
+    ]
 
 
 @pytest.mark.parametrize(

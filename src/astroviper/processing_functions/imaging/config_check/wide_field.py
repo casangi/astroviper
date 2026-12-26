@@ -41,6 +41,10 @@ from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     uv_grid_of_image,
     wavelengths_on_uv_grid,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    check_data_for_effects,
+    resolve_data_effects,
+)
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
 )
@@ -244,6 +248,7 @@ def check_wide_field_params(config):
                 "beam_params",
                 "beam_model_map",
                 "parallactic_angle_site",
+                "data_effects",
                 "sky_components",
             )
             if config.get(name) is not None
@@ -269,6 +274,7 @@ def check_wide_field_params(config):
         # Applications and node tasks take paths, too.
         if not isinstance(model, str):
             beam_model_kind(model)
+    resolve_data_effects(config.get("data_effects"))
 
     # --- Primary beam ---
     if config.get("primary_beam_params") is not None:
@@ -598,16 +604,18 @@ def check_wide_field_data(
         The image. Its coordinates and its reference direction are read.
     config : mapping
         The parameters of the caller: ``beam_models`` in memory, ``beam_params``,
-        ``visibility_prediction_params``, ``gridder``, ``gridding_kernel_params``,
-        ``image_params``, ``instrument_polarization_basis``, ``deconvolver``, ``clean_mask``
-        (an array or ``None``), ``sky_components``, ``processing_set_data_group_name``,
-        ``processing_function_threads``, and ``cycle_control_params`` with the defaults of
+        ``visibility_prediction_params``, ``data_effects``, ``gridder``,
+        ``gridding_kernel_params``, ``image_params``, ``instrument_polarization_basis``,
+        ``deconvolver``, ``clean_mask`` (an array or ``None``), ``sky_components``,
+        ``processing_set_data_group_name``, ``processing_function_threads``, and
+        ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     largest_w : dict of float, optional
         The largest ``|w|`` (m) of each Measurement Set (:func:`largest_abs_w`), in a
         mosaic that of the baselines from
         :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.tangent_plane_uvw`.
-        ``None`` (default): from ``uvw``, which is then in memory.
+        ``None`` (default): from ``uvw``, which is then in memory, with the scale that
+        ``data_effects`` ask for.
     uv_wavelengths : dict of numpy.ndarray, [n_time, 2], optional
         With ``largest_w``: at which wavelengths the samples of the same baselines are on
         the uv grid, for the integrations that count, from
@@ -635,6 +643,8 @@ def check_wide_field_data(
         - ``gridder``, ``beam_params``, ``primary_beam_limit`` and
           ``polarization_threshold_fraction``: the parameters with their defaults,
         - ``pointing`` and ``parallactic_angle_site``: those that were used,
+        - ``data_effects``: the names of the effects of measured data that the prediction
+          has (:mod:`~astroviper.processing_functions.visibility_prediction.data_effects`),
         - ``pointing_offset``: 90 % of the pointings, each antenna at each time, are at
           most so far (rad) from the phase centre,
         - ``beam_models``: for each one that an antenna has, its ``number`` and ``name``,
@@ -664,6 +674,8 @@ def check_wide_field_data(
         the uv grid, if a beam model or ``instrument_polarization_basis`` has other
         receptors than the data, for a known source that is not valid, and if the gridder
         leaves out a w term that is too large.
+        For ``data_effects`` if the data do not tell what an effect needs, and if ``uvw`` in
+        memory has the scale of the aberration but not the list, or the reverse.
         Also if there can be no beam for a gridder that applies one, or no table of the
         Jones matrices for it or for the degridder that ``visibility_prediction_params``
         ask for: for a beam model that depends on the elevation, for one that ends with an
@@ -696,6 +708,8 @@ def check_wide_field_data(
         }
         # The other Measurement Sets are not imaged.
         ps_xdt = {ms_name: ps_xdt[ms_name] for ms_name in geometry}
+    data_effects = resolve_data_effects(config.get("data_effects"))
+    check_data_for_effects(ps_xdt, data_effects)
     phase_center_ra_dec = np.concatenate(
         [xds.PHASE_CENTER_RA_DEC.values for xds in geometry.values()]
     )
@@ -721,6 +735,7 @@ def check_wide_field_data(
         group = config.get("processing_set_data_group_name", "corrected")
         largest_w, uv_wavelengths = {}, {}
         for ms_name, xds in geometry.items():
+            _check_scale_of_uvw(ms_name, xds, data_effects)
             ms_xdt = ps_xdt[ms_name]
             data_group = ms_xdt.attrs["data_groups"][group]
             uvw = ms_xdt[data_group.get("uvw_phase_center", data_group["uvw"])]
@@ -854,6 +869,7 @@ def check_wide_field_data(
             name: ", ".join(sorted({xds.attrs[name] for xds in geometry.values()}))
             for name in ("pointing", "parallactic_angle_site")
         },
+        "data_effects": data_effects,
         "pointing_offset": float(f"{pointing_offset:.3g}"),
         "polarization_frame": "north at the pixel; in the imaging cycles the axis m of "
         "the image",
@@ -890,6 +906,24 @@ def largest_abs_w(uvw):
     """Largest ``|w|`` (m) of ``uvw`` ([..., 3], m); 0 if no value is finite."""
     w = np.abs(uvw[..., 2])
     return float(np.max(w, initial=0.0, where=np.isfinite(w)))
+
+
+def _check_scale_of_uvw(ms_name, geometry_xds, data_effects):
+    """Refuse baselines without the scale of the aberration if ``data_effects`` have it, and
+    baselines with it if they do not."""
+    is_scaled = "ARRAY_VELOCITY" in geometry_xds
+    if is_scaled == ("aberration" in data_effects):
+        return
+    if is_scaled:
+        raise ValueError(
+            f"The baselines of the Measurement Set {ms_name!r} have the scale of the "
+            f"aberration: data_effects must have 'aberration', got {data_effects}."
+        )
+    raise ValueError(
+        f"data_effects has 'aberration', but the baselines of the Measurement Set "
+        f"{ms_name!r} do not have its scale: call scale_uvw_by_aberration "
+        "(astroviper.processing_functions.coordinates.observation_geometry) first."
+    )
 
 
 def _check_phase_center(geometries, img_xds, reference):
