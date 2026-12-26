@@ -282,9 +282,10 @@ def image_cube_single_field(
           level, and the rms error away from the sources 0.3 to 1.2 times.
           ``None`` cleans everything down to ``threshold_per_cycle``. It can be
           better for sources in neighbouring pixels, for sources wider than the
-          clean beam, for a mask as narrow as a source, and for a ``threshold``
-          below three times the noise, because two levels clean noise about 8
-          times faster. A small ``max_iter_per_cycle`` takes the gain away.
+          clean beam, for a mask as narrow as a source, for thin uv coverage
+          (few antennas in a short observation), and for a ``threshold`` below
+          three times the noise, because two levels clean noise about 8 times
+          faster. A small ``max_iter_per_cycle`` takes the gain away.
           Hogbom deconvolvers of cube imaging only. Default ``None``. With
           ``beam_models`` it is 0.1, if every ``threshold`` is above 0. No CASA
           equivalent.
