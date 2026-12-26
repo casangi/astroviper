@@ -2,16 +2,22 @@
 
 A source between the pixels needs hundreds of components of both signs in an image. In the
 list it is one source at its exact place. The sky model of an image can have such a list for
-each channel, beside its pixels:
+each channel, beside its pixels, which do not hold these sources:
 
 - ``POINT_SOURCE_FLUX`` ``[time, frequency, polarization, point_source]``, Jy: the flux
-  densities of the sky itself, not times the primary beam, in Stokes parameters with Q and U
-  relative to north at the source;
+  densities of the sky itself, not times the primary beam as in the pixels, in Stokes
+  parameters with Q and U relative to north at the source;
 - ``POINT_SOURCE_RA_DEC`` ``[time, frequency, point_source, sky_dir_label]``, rad: right
   ascension and declination in the frame of the image.
 
 Both are float64. An unused place of the list is NaN in both. Their roles in the data group
 of the sky model are ``point_source_flux`` and ``point_source_ra_dec``.
+
+A listed flux density is what was subtracted from the data. It is 0 in Q, U or V if nothing
+above the level of this plane was there. The measured one is the listed one plus the residual
+image at the place, divided by the primary beam. The restored image has both together:
+:func:`~astroviper.processing_functions.image_analysis.image_values_at.image_values_at` reads
+it between the pixels.
 
 The image of a simulated sky has a list, too, but its pixels hold the sources as well, each
 in the nearest pixel (:func:`nearest_pixels`): a program that does not know the list finds
@@ -27,12 +33,19 @@ from typing import NamedTuple
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    meridian_convergence,
+)
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
     image_reference_direction,
     stokes_labels,
 )
-from astroviper.utils.data_group_tools import set_data_group_roles_xds
+from astroviper.utils.data_group_tools import (
+    create_data_groups_in_and_out,
+    modify_data_groups_xds,
+    set_data_group_roles_xds,
+)
 from astroviper.utils.io.image_store import (
     imaging_data_variables_and_dims_double_precision,
 )
@@ -51,6 +64,78 @@ class PointSources(NamedTuple):
     flux: np.ndarray
     #: ``[n_source, 2]``, rad.
     ra_dec: np.ndarray
+
+
+def make_point_source_list(
+    img_xds: xr.Dataset,
+    max_point_sources: int,
+    image_data_group_in_name: str = "residual",
+    image_data_group_out_name: str = "model",
+) -> None:
+    """Give the sky model of an image an empty list of point sources.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Flat noise image of the imager with beam models. Changed in place: it gets both
+        variables of the list, for each of its channels, and a sky model of zeros if it has
+        none. A list that is there already is replaced.
+    max_point_sources : int
+        Length of the list.
+    image_data_group_in_name, image_data_group_out_name : str, optional
+        Data groups of the residual image and of the sky model.
+
+    Raises
+    ------
+    ValueError
+        If ``max_point_sources`` is below 1, or if the residual image is not the sky times
+        the primary beam: without beam models nothing would predict the listed sources. Also
+        without Stokes I, where the sources are found, or if another sky model of the image
+        has a list: an image holds one.
+    """
+    if max_point_sources < 1:
+        raise ValueError(
+            f"max_point_sources must be at least 1 for a list, got {max_point_sources}."
+        )
+    data_groups = img_xds.attrs["data_groups"]
+    residual_name = data_groups[image_data_group_in_name]["sky"]
+    convention = img_xds[residual_name].attrs.get("sky_convention")
+    if convention != "flat_noise":
+        raise ValueError(
+            "A list of point sources needs beam_models: the attribute sky_convention of "
+            f"{residual_name} must be 'flat_noise', got {convention!r}."
+        )
+    labels = stokes_labels(img_xds.polarization.values)
+    if "I" not in labels:
+        raise ValueError(f"A list of point sources needs Stokes I, got {labels}.")
+    for name in data_groups:
+        if name != image_data_group_out_name and has_point_source_list(img_xds, name):
+            raise ValueError(
+                f"The sky model {image_data_group_out_name!r} can have no list of point "
+                f"sources, because that of {name!r} is in the image."
+            )
+    if "sky" not in data_groups.get(image_data_group_out_name, {}):
+        _, model_group = create_data_groups_in_and_out(
+            img_xds,
+            data_group_in_name=image_data_group_in_name,
+            data_group_out_name=image_data_group_out_name,
+            data_group_out_modified={"sky": "SKY_MODEL"},
+            overwrite=True,
+        )
+        img_xds[model_group["sky"]] = xr.zeros_like(img_xds[residual_name])
+        modify_data_groups_xds(
+            img_xds,
+            image_data_group_out_name,
+            model_group,
+            description="Created model.",
+        )
+    n_time, n_frequency = (img_xds.sizes[dim] for dim in ("time", "frequency"))
+    _put_list_into_image(
+        img_xds,
+        image_data_group_out_name,
+        np.full((n_time, n_frequency, len(labels), max_point_sources), np.nan),
+        np.full((n_time, n_frequency, max_point_sources, 2), np.nan),
+    )
 
 
 def add_simulated_point_sources(
@@ -72,26 +157,14 @@ def add_simulated_point_sources(
     image_data_group_name : str, optional
         Data group of the sky.
     """
-    _, frame = image_reference_direction(img_xds)
-    values = {
-        "point_source_flux": flux,
-        "point_source_ra_dec": np.broadcast_to(ra_dec, (len(flux), *ra_dec.shape)),
-    }
-    more = {
-        "point_source_flux": {"pixels_hold_sources": True},
-        "point_source_ra_dec": {"frame": frame},
-    }
-    names = {}
-    for role in _ROLES:
-        definition = imaging_data_variables_and_dims_double_precision[role]
-        names[role] = definition["name"]
-        img_xds[names[role]] = xr.DataArray(
-            np.array(values[role][None], dtype=np.float64),
-            dims=definition["dims"],
-            attrs={**definition["attrs"], **more[role]},
-        )
-    img_xds.coords["sky_dir_label"] = ["ra", "dec"]
-    set_data_group_roles_xds(img_xds, image_data_group_name, names)
+    ra_dec = np.broadcast_to(ra_dec, (len(flux), *ra_dec.shape))
+    _put_list_into_image(
+        img_xds,
+        image_data_group_name,
+        np.array(flux[None], dtype=np.float64),
+        np.array(ra_dec[None], dtype=np.float64),
+        pixels_hold_sources=True,
+    )
 
 
 def has_point_source_list(
@@ -171,6 +244,73 @@ def point_sources_of_channel(
     return PointSources(flux, ra_dec[is_used])
 
 
+def set_point_sources_of_channel(
+    img_xds: xr.Dataset,
+    channel: tuple[int, int],
+    point_sources: PointSources,
+    image_data_group_name: str = "model",
+) -> None:
+    """Write the point sources of a channel into the list of an image.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image in Stokes parameters with a list (:func:`make_point_source_list`). Changed in
+        place: the list of the channel holds these sources, in their order, and no others.
+        A Stokes parameter that the image does not have is not kept.
+    channel : tuple of int
+        The numbers of its time and of its frequency.
+    point_sources : PointSources
+    image_data_group_name : str, optional
+        Data group of the sky model.
+
+    Raises
+    ------
+    ValueError
+        For more sources than the list has places.
+    """
+    n_source, length = len(point_sources.flux), img_xds.sizes["point_source"]
+    if n_source > length:
+        raise ValueError(
+            f"The list has places for {length} point sources, got {n_source}."
+        )
+    of_planes, ra_dec = _views_of_channel(img_xds, channel, image_data_group_name)
+    of_planes[:n_source] = point_sources.flux[:, _planes_of_image(img_xds)]
+    ra_dec[:n_source] = point_sources.ra_dec
+    of_planes[n_source:], ra_dec[n_source:] = np.nan, np.nan
+
+
+def turn_point_source_flux(
+    point_sources: PointSources, reference_direction: np.ndarray, to_north: bool
+) -> np.ndarray:
+    """Turn Q and U of point sources between north and the axis ``m`` of an image.
+
+    During the imaging cycles Q and U of an image refer to its axis ``m``, carried from the
+    tangent point along the great circle to the source
+    (:mod:`~astroviper.processing_functions.visibility_prediction.image_point_sources`).
+
+    Parameters
+    ----------
+    point_sources : PointSources
+        Q and U of ``flux`` refer to the axis ``m`` with ``to_north``, else to north.
+    reference_direction : numpy.ndarray, [2], rad
+        Right ascension and declination of the tangent point.
+    to_north : bool
+
+    Returns
+    -------
+    numpy.ndarray, [n_source, 4], Jy
+        A new array, with Q and U relative to north with ``to_north``, else to the axis.
+    """
+    flux = point_sources.flux.copy()
+    turn = 2.0 * meridian_convergence(reference_direction, point_sources.ra_dec)
+    linear = (flux[:, 1] + 1j * flux[:, 2]) * np.exp(
+        1j * turn if to_north else -1j * turn
+    )
+    flux[:, 1], flux[:, 2] = linear.real, linear.imag
+    return flux
+
+
 def nearest_pixels(
     l: np.ndarray,  # noqa: E741
     m: np.ndarray,
@@ -209,6 +349,29 @@ def nearest_pixels(
         half = 0.5 * abs(step)
         is_inside &= (place >= first - half) & (place <= last + half)
     return pixels, is_inside
+
+
+def _put_list_into_image(img_xds, image_data_group_name, flux, ra_dec, **of_flux):
+    """Put both variables of a list into an image, in the place of an older list, and their
+    roles into a data group. ``of_flux`` are more attributes of the flux densities."""
+    _, frame = image_reference_direction(img_xds)
+    names = {}
+    of_list = {}
+    for role, values, more in zip(
+        _ROLES, (flux, ra_dec), (of_flux, {"frame": frame}), strict=True
+    ):
+        definition = imaging_data_variables_and_dims_double_precision[role]
+        names[role] = definition["name"]
+        of_list[names[role]] = xr.DataArray(
+            values, dims=definition["dims"], attrs={**definition["attrs"], **more}
+        )
+    # A list of another length cannot take its place while one of the two is there.
+    for name in set(of_list) & set(img_xds.data_vars):
+        del img_xds[name]
+    for name, values in of_list.items():
+        img_xds[name] = values
+    img_xds.coords["sky_dir_label"] = ["ra", "dec"]
+    set_data_group_roles_xds(img_xds, image_data_group_name, names)
 
 
 def _planes_of_image(img_xds):

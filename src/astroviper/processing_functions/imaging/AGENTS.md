@@ -140,6 +140,16 @@ and parallactic angle.
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.
+- A source between two pixels needs many components of both signs, and the cycles
+  repair their errors slowly. So the sky model can have a list of point sources beside
+  its pixels, at any places and for each channel
+  (`visibility_prediction/point_source_list.py`). Its flux densities are those of the
+  sky itself, not times `PRIMARY_BEAM`, with Q and U relative to north, also during the
+  cycles. The exact sum predicts all listed sources, at any distance from the centre of
+  the image. A shortened change of the model shortens the change of the list, and the
+  best model has the list of its cycle. `imaging_conclude/add_point_sources.py` puts the
+  sources into the restored images, with `PRIMARY_BEAM` at their exact places. No model
+  update of an imager makes a list, so the checks refuse to keep one.
 - The residual, the model and the apparent restored image are the sky times
   `PRIMARY_BEAM`, with flat noise. The attribute `sky_convention` of an image of
   the sky is `flat_noise`, or `flat_sky` after the primary beam correction.

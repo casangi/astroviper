@@ -449,6 +449,8 @@ _IMAGER_SKY_COMPONENTS_DOC = (
     "``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place\n"
     "with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that\n"
     "of the image channels, or has length 1; an axis of the time must have length 1.\n"
+    ":func:`~astroviper.processing_functions.simulation.sky_components.sky_components_from_point_source_list`\n"
+    "makes them of the listed point sources of an image with the same channels.\n"
     "``None`` (default): nothing is subtracted."
 )
 _VISIBILITY_PREDICTION_PARAMS_DOC = (

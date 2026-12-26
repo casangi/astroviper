@@ -154,6 +154,30 @@ def test_the_pole_inside_of_the_image(basis):
     assert max(error.values()) < 1e-6, error
 
 
+@pytest.mark.parametrize("basis", CENTERS)
+def test_listed_point_sources_between_the_pixels(basis, monkeypatch):
+    """Beside sources on pixels, with the pole inside of the image. In the first model update
+    Stokes I of the list is a fifth too large, and then it is right."""
+    center = _below_the_pole(1.6)
+    listed = [
+        ((25.4, 36.3), (2.0, 0.3, -0.2, -0.05)),
+        ((12.7, 45.5), (0.5, -0.1, 0.1, 0.06)),
+    ]
+    sources = [*field.SOURCES, *listed]
+    field.list_in_model_updates(monkeypatch, "cube_single_field", listed, center=center)
+    img_xds, timing_df, record = field.image(
+        [field.observe(basis, center=center, sources=sources)],
+        basis,
+        center,
+        gridder="w_projection",
+        cycle_controls={"min_psf_fraction": 0.5, "max_psf_fraction": 0.5},
+    )
+    error = _largest(field.errors(img_xds, sources))
+    assert max(error.values()) < 1e-6, error
+    assert timing_df["T_point_sources"].item() > 0.0
+    assert {fields["model_step"] for fields in record.values()} == {1.0}
+
+
 @pytest.mark.parametrize("restore", [False, True])
 def test_images_without_a_cycle_are_relative_to_north_too(restore):
     """A source alone in the data has its flux density times the primary beam at its pixel,

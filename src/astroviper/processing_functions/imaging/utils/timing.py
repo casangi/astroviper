@@ -88,6 +88,7 @@ IMAGING_TIMING_PHASES = [
     ),
     ("RESTORE", "T_restore", []),
     ("PRIMARY-BEAM CORRECTION", "T_correct_sky_by_primary_beam", []),
+    ("LISTED POINT SOURCES", "T_point_sources", []),
     ("Q AND U TO NORTH", "T_polarization_to_north", []),
     (
         "NODE I/O",

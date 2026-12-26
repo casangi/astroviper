@@ -510,9 +510,11 @@ class ImagerCube(Imager):
         """Make the products of the image after the last imaging cycle.
 
         Without a model update, a zero model (and the mask a model update
-        would have made); with ``restore``, the restored image. With ``beam_models``
-        Q and U of all images of the sky, which refer to the axis ``m`` of the image
-        during the cycles, are turned to north at each pixel
+        would have made); with ``restore``, the restored image, in which the listed
+        point sources of the sky model are at their exact places
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.add_point_sources.add_point_sources`).
+        With ``beam_models`` Q and U of all images of the sky, which refer to the axis
+        ``m`` of the image during the cycles, are turned to north at each pixel
         (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_polarization_to_north`).
 
         Parameters

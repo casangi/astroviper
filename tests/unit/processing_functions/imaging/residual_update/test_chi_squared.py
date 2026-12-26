@@ -1,13 +1,13 @@
 """Chi squared of the residual visibilities, and the end of a channel in which it grows: on
-samples and numbers made by hand, and at the zenith with the exact interferometer."""
+samples and numbers made by hand, and in imaging cycles with the exact interferometer."""
 
 import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.residual_update import chi_squared
-from astroviper.processing_functions.imaging.residual_update.take_model_step import (
-    remember_model_step,
+from astroviper.processing_functions.imaging.residual_update import (
+    chi_squared,
+    take_model_step,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     check_convergence,
@@ -20,6 +20,15 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from tests.unit.processing_functions.imaging import exact_small_field as field
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
+# The arrays of a sky model with listed point sources, their roles and dimensions.
+SKY_MODEL = {
+    "SKY_MODEL": ("sky", DIMS),
+    "POINT_SOURCE_FLUX": ("point_source_flux", (*DIMS[:3], "point_source")),
+    "POINT_SOURCE_RA_DEC": (
+        "point_source_ra_dec",
+        (*DIMS[:2], "point_source", "sky_dir_label"),
+    ),
+}
 
 
 def test_the_sum_over_the_samples_that_enter_the_image(monkeypatch):
@@ -97,20 +106,42 @@ CHANNELS = (
 )
 
 
+def _add_sky_model(img_xds, sky_models):
+    """Give an image the first one of ``sky_models``, whose arrays are ``[model, time, ...]``."""
+    img_xds.attrs["data_groups"]["model"] = {}
+    for name, (role, dims) in SKY_MODEL.items():
+        img_xds[name] = dims, sky_models[name][0].copy()
+        img_xds.attrs["data_groups"]["model"][role] = name
+
+
 def test_a_channel_gets_its_best_sky_model_back():
+    """Its pixels and its listed point sources, 1 to 3 of them."""
     rng = np.random.default_rng(8)
     n_channel = len(CHANNELS)
     models = rng.normal(size=(7, 1, n_channel, 2, 5, 4)).astype(np.float32)
     models *= rng.random(models.shape) < 0.3
-    # In one channel only the values change, and in another one only the second polarization.
+    flux, ra_dec = rng.normal(size=(2, 7, 1, n_channel, 2, 3))
+    is_used = np.arange(3) < rng.integers(1, 4, (7, 1, n_channel, 1, 1))
+    flux[~np.broadcast_to(is_used, flux.shape)] = np.nan
+    ra_dec[~np.broadcast_to(is_used, flux.shape)] = np.nan
+    # In one channel only the values change, in another one only the second polarization, and
+    # in the third one only the listed sources.
     models[1:, 0, 0] = rng.random((6, 1, 1, 1)) * models[1, 0, 0]
     models[1:, 0, 1, 0] = models[1, 0, 1, 0]
-    models[0] = 0.0
+    models[2:, 0, 2] = models[1, 0, 2]
+    for channel in (0, 1):
+        flux[1:, 0, channel], ra_dec[1:, 0, channel] = (
+            of_list[1, 0, channel] for of_list in (flux, ra_dec)
+        )
+    models[0], flux[0], ra_dec[0] = 0.0, np.nan, np.nan
+    of_arrays = models, flux, np.swapaxes(ra_dec, -1, -2)
+    sky_models = dict(zip(SKY_MODEL, of_arrays, strict=True))
     img_xds = xr.Dataset(
         {
             "CHI_SQUARED": (("time", "frequency"), np.zeros((1, n_channel))),
             "SKY_RESIDUAL": (DIMS, np.zeros_like(models[0])),
-        }
+        },
+        coords={"polarization": ["I", "V"]},
     )
     residual = {"sky": "SKY_RESIDUAL", "chi_squared": "CHI_SQUARED"}
     img_xds.attrs["data_groups"] = {"residual": residual}
@@ -119,11 +150,12 @@ def test_a_channel_gets_its_best_sky_model_back():
 
     def check(n, has_returned, returns):
         """``returns`` are the channels that have to get their best sky model back now."""
-        expected = models[n, 0].copy()
-        for channel in returns:
-            expected[channel] = models[CHANNELS[channel][2][0], 0, channel]
-        found = img_xds.SKY_MODEL.values[0]
-        np.testing.assert_array_equal(found[going_on], expected[going_on])
+        for name, values in sky_models.items():
+            expected = values[n, 0].copy()
+            for channel in returns:
+                expected[channel] = values[CHANNELS[channel][2][0], 0, channel]
+            found = img_xds[name].values[0]
+            np.testing.assert_array_equal(found[going_on], expected[going_on], name)
         assert has_returned == (len(returns) > 0)
         going_on[returns] = False
 
@@ -132,18 +164,19 @@ def test_a_channel_gets_its_best_sky_model_back():
         for channel, (values, *_) in enumerate(CHANNELS):
             value = values.split()[n]
             if value.startswith("="):
-                models[n, 0, channel] = models[n - 1, 0, channel]
+                for of_updates in sky_models.values():
+                    of_updates[n, 0, channel] = of_updates[n - 1, 0, channel]
             whole, _, left = value.strip("=").partition(">")
             img_xds.CHI_SQUARED.values[0, channel] = float(whole)
             excess[0, channel] = float(whole) - float(left or whole)
         if n == 1:
-            img_xds["SKY_MODEL"] = xr.zeros_like(img_xds.SKY_RESIDUAL)
-            img_xds.attrs["data_groups"]["model"] = {"sky": "SKY_MODEL"}
+            _add_sky_model(img_xds, sky_models)
         if n > 0:
-            img_xds.SKY_MODEL.values[0, going_on] = models[n, 0, going_on]
+            for name, of_updates in sky_models.items():
+                img_xds[name].values[0, going_on] = of_updates[n, 0, going_on]
         chi_squared.remember_best_model(img_xds, history, min(n, 5), excess, previous)
         has_returned = chi_squared.return_to_best_model(img_xds, history)
-        previous = remember_model_step(img_xds) if n < 5 else None
+        previous = take_model_step.remember_model_step(img_xds) if n < 5 else None
         if n > 0:
             grown = [c for c, (*_, r) in enumerate(CHANNELS) if r and r[1:] == (n, 5)]
             check(n, has_returned, grown)
@@ -178,7 +211,7 @@ def test_a_channel_gets_its_best_sky_model_back():
 
 def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
     """Chi squared of the first channel grows twice, and then twice again. That of the second
-    one falls all the time."""
+    one falls all the time. The sky models have pixels and listed point sources."""
     # The number of model updates and chi squared of both channels after a residual update. If
     # the number is the same as before, the first channel has got its best sky model back.
     updates = (
@@ -192,17 +225,24 @@ def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
         (6, 5, 0.9),
         (6, 4, 0.9),
     )
-    models = np.random.default_rng(3).random((7, 1, 2, 1, 5, 4)).astype(np.float32)
-    models[0] = 0.0
+    rng = np.random.default_rng(3)
+    sky_models = {
+        "SKY_MODEL": rng.random((7, 1, 2, 1, 5, 4)).astype(np.float32),
+        "POINT_SOURCE_FLUX": rng.random((7, 1, 2, 1, 3)),
+        "POINT_SOURCE_RA_DEC": rng.random((7, 1, 2, 3, 2)),
+    }
+    for name, of_updates in sky_models.items():
+        of_updates[0] = 0.0 if name == "SKY_MODEL" else np.nan
     img_xds = xr.Dataset(
         {
             "CHI_SQUARED": (("time", "frequency"), np.zeros((1, 2))),
-            "SKY_RESIDUAL": (DIMS, np.zeros_like(models[0])),
-            "SKY_MODEL": (DIMS, models[0].copy()),
-        }
+            "SKY_RESIDUAL": (DIMS, np.zeros((1, 2, 1, 5, 4))),
+        },
+        coords={"polarization": ["I"]},
     )
     residual = {"sky": "SKY_RESIDUAL", "chi_squared": "CHI_SQUARED"}
-    img_xds.attrs["data_groups"] = {"residual": residual, "model": {"sky": "SKY_MODEL"}}
+    img_xds.attrs["data_groups"] = {"residual": residual}
+    _add_sky_model(img_xds, sky_models)
     state = make_cycle_control_state(threshold=1e-3, refinement_fraction=0.1)
     ensure_planes(state, 1, 2, 1)
     record = {
@@ -217,19 +257,23 @@ def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
     n_before = -1
     for n, *values in updates:
         if n > n_before:
-            img_xds.SKY_MODEL.values[...] = models[n]
+            for name, of_updates in sky_models.items():
+                img_xds[name].values[...] = of_updates[n]
         img_xds.CHI_SQUARED.values[0] = values
         chi_squared.remember_best_model(img_xds, history, n, np.zeros((1, 2)), previous)
         has_returned = chi_squared.return_to_best_model(
             img_xds, history, has_two_levels=True
         )
         assert has_returned == (n in (3, 6) and n > n_before), n
-        previous, n_before = None if has_returned else remember_model_step(img_xds), n
+        previous, n_before = None, n
         if has_returned:
-            found = img_xds.SKY_MODEL.values[0]
-            np.testing.assert_array_equal(found[0], models[next(best), 0, 0])
-            np.testing.assert_array_equal(found[1], models[n, 0, 1])
+            n_best = next(best)
+            for name, of_updates in sky_models.items():
+                found = img_xds[name].values[0]
+                np.testing.assert_array_equal(found[0], of_updates[n_best, 0, 0], name)
+                np.testing.assert_array_equal(found[1], of_updates[n, 0, 1], name)
             continue
+        previous = take_model_step.remember_model_step(img_xds)
         chi_squared.record_best_model(state, record, history)
         upper = get_per_cycle_limits(state, record)[1][0, :, 0]
         lower = refinement_threshold_per_cycle(state, record, upper[None, :, None])
@@ -386,3 +430,40 @@ def test_a_run_whose_shortened_changes_explode_ends_with_its_best_model():
         assert of_plane["n_model_updates_kept"] == np.argmin(values[:n_two]) == 1
         assert values[n_two] == values[-1] == min(values) < 0.5 * values[1]
         assert of_plane["stop_code"].imaging == 5, key
+
+
+def test_the_best_model_has_the_list_of_its_cycle(monkeypatch):
+    """The listed source is too bright in the first model update, nearly right in the second
+    one, and then worse and worse, also when the run goes on with one level after the fourth
+    one. All changes are taken as a whole."""
+    listed = [((25.4, 30.3), (2.0, -0.15, 0.1, -0.05))]
+    ms_xdt = field.observe(n_time=6, sources=[*field.SOURCES, *listed])
+    monkeypatch.setattr(
+        take_model_step,
+        "take_model_step",
+        lambda img_xds, previous: (np.ones((1, 1, 4)), np.zeros((1, 1, 4))),
+    )
+
+    def image(max_cycles):
+        with monkeypatch.context() as patch:
+            factors = (1.2, 1.01, 1.1, 1.3, 1.4, 1.5)
+            field.list_in_model_updates(patch, "cube_single_field", listed, factors)
+            return field.image(
+                [ms_xdt],
+                gridder="w_projection",
+                cycle_controls={"max_cycles": max_cycles},
+            )
+
+    img_xds, timing_df, record = image(8)
+    assert timing_df.n_cycles.item() == 6
+    for fields in record.values():
+        assert fields["one_level_after"] == 4
+        assert fields["n_model_updates_kept"] == 2
+        assert fields["stop_code"].imaging == 5
+    expected = np.multiply(listed[0][1], [1.01, 1.0, 1.0, 1.0])
+    np.testing.assert_array_equal(img_xds.POINT_SOURCE_FLUX[0, 0, :, 0], expected)
+    best_xds, _, best_record = image(2)
+    assert "n_model_updates_kept" not in best_record[0, 0, 0]
+    assert set(img_xds.data_vars) == set(best_xds.data_vars)
+    for name in best_xds.data_vars:
+        np.testing.assert_array_equal(img_xds[name], best_xds[name], name)

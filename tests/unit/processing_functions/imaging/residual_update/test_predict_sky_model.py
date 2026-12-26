@@ -24,10 +24,19 @@ from astroviper.processing_functions.imaging.residual_update.predict_sky_model i
     add_direct_sum,
     predict_sky_model_visibilities,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    add_data_effects,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    PointSources,
+    make_point_source_list,
+    set_point_sources_of_channel,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import mosaic_test_data as data
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
+ARCMIN = np.pi / 180 / 60
 
 
 @pytest.fixture(scope="module")
@@ -142,6 +151,140 @@ def test_the_phases_of_a_mosaic_are_those_about_the_phase_centre_of_each_time():
     assert group["uvw"] == "UVW_TANGENT_PLANE" and group["uvw_phase_center"] == "UVW"
 
 
+def image_with_lists(ps_xdt, basis, center, lists, on_pixels):
+    """An image with two channels, which have ``lists`` of point sources and the same sources
+    ``on_pixels``, behind a primary beam of 0.5, and the products of the setup."""
+    for ms_xdt in ps_xdt.values():
+        ms_xdt["WEIGHT_IMAGING"] = ms_xdt.WEIGHT.copy()
+        ms_xdt.attrs["data_groups"]["base"]["weight_imaging"] = "WEIGHT_IMAGING"
+    img_xds = field.empty_image(["I", "Q", "U", "V"], center, (3.0e9, 3.1e9))
+    sky = np.zeros((1, 2, 4, *field.IMAGE_SIZE))
+    img_xds["SKY_RESIDUAL"] = (DIMS, sky, {"sky_convention": "flat_noise"})
+    img_xds.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
+    add_tangent_plane_data_group(ps_xdt, img_xds, "base")
+    products = make_wide_field_products(
+        ps_xdt,
+        img_xds.copy().assign_coords(polarization=field.CORRELATIONS[basis]),
+        [field.beam_dataset(model, basis) for model in field.BEAM_MODELS],
+        None,
+        "tangent_plane",
+    )
+    img_xds["PRIMARY_BEAM"] = (DIMS, np.full(sky.shape, 0.5))
+    img_xds.attrs["data_groups"]["residual"]["primary_beam"] = "PRIMARY_BEAM"
+    make_point_source_list(img_xds, 3)
+    for pixel, (i, q, u, v) in on_pixels:
+        linear = (q + 1j * u) * np.exp(-2j * field.angle_of_axis_m_at(center, pixel))
+        img_xds.SKY_MODEL.values[(0, slice(None), slice(None), *pixel)] = np.multiply(
+            0.5, (i, linear.real, linear.imag, v)
+        )
+    for channel, listed in enumerate(lists):
+        places, flux = zip(*listed, strict=True)
+        ra_dec = [field.source_ra_dec(center, place) for place in places]
+        set_point_sources_of_channel(
+            img_xds, (0, channel), PointSources(np.array(flux), np.array(ra_dec))
+        )
+    return img_xds, products
+
+
+def predict_from_tangent_plane(ps_xdt, img_xds, products, basis):
+    predict_sky_model_visibilities(
+        ps_xdt,
+        img_xds,
+        products,
+        "tangent_plane",
+        instrument_polarization_basis=basis,
+        complex_dtype=np.complex128,
+    )
+    return ps_xdt["ms_0"].VISIBILITY_MODEL.values
+
+
+@pytest.mark.parametrize("basis", ["circular", "linear"])
+def test_listed_point_sources_are_those_of_the_exact_interferometer(basis):
+    """Beside a source on a pixel. The pole is inside of the image, each time has its own
+    phase centre, and each channel of the image its own list, two channels of the data the
+    first one. One source is a degree away from the image."""
+    center = (1.0, np.pi / 2 - 1.6 * ARCMIN)
+    lists = [
+        [
+            ((25.4, 37.3), (2.0, -0.15, 0.1, -0.05)),
+            ((204.3, 31.6), (90.0, 5.0, -8.0, 2.0)),
+        ],
+        [((25.6, 36.9), (1.7, 0.2, 0.1, -0.04))],
+    ]
+    geometry = {
+        "basis": basis,
+        "center": center,
+        "frequency": (2.97e9, 3.02e9, 3.1e9),
+        "n_time": 3,
+        "phase_center": [
+            field.source_ra_dec(center, place)
+            for place in ((24, 32), (40, 20), (9, 50))
+        ],
+    }
+    exact = [
+        field.observe(sources=[field.SOURCES[0], *listed], **geometry).VISIBILITY.values
+        for listed in lists
+    ]
+    exact = np.concatenate([exact[0][:, :, :2], exact[1][:, :, 2:]], axis=2)
+
+    ps_xdt = {"ms_0": field.observe(**geometry)}
+    img_xds, products = image_with_lists(
+        ps_xdt, basis, center, lists, field.SOURCES[:1]
+    )
+    not_finite = img_xds.copy(deep=True)
+    not_finite.POINT_SOURCE_RA_DEC.values[0, 1, 0, 1] = np.nan
+    before = not_finite.copy(deep=True)
+    with pytest.raises(ValueError, match="listed point source is not finite"):
+        predict_from_tangent_plane(ps_xdt, not_finite, products, basis)
+    assert not_finite.identical(before) and "VISIBILITY_MODEL" not in ps_xdt["ms_0"]
+
+    list_before = img_xds[["POINT_SOURCE_FLUX", "POINT_SOURCE_RA_DEC"]].copy(deep=True)
+    found = predict_from_tangent_plane(ps_xdt, img_xds, products, basis)
+    # The distant source alone is brighter than this in all channels of its list.
+    assert np.abs(exact[:, :, :2] - exact[:, :, 2:]).max() > 0.1
+    np.testing.assert_allclose(found, exact, rtol=0.0, atol=1e-10)
+    assert img_xds.polarization.values.tolist() == field.CORRELATIONS[basis]
+    for name, of_list in list_before.data_vars.items():
+        np.testing.assert_array_equal(img_xds[name], of_list)
+
+
+@pytest.mark.parametrize("basis", ["circular", "linear"])
+def test_a_listed_source_and_its_pixel_have_the_same_effects_of_measured_data(basis):
+    """In March, with channels of 10 MHz and integrations of 10 s, in each of which the equal
+    antennas move by 1 arcmin. Two channels of the data belong to the first one of the
+    image. The beam models have a frequency at 3.1 GHz, where their slope makes a step: no
+    channel of the data has it inside."""
+    source = field.SOURCES[0]
+    observed = field.observe(
+        basis,
+        beam_model_map=(1,) * 9,
+        frequency=(2.97e9, 3.02e9, 3.08e9),
+        n_time=3,
+        time=1772323200.0 + 10.0 * np.arange(3),
+        sources=[source],
+        pointing_error=0.0,
+        vertical_spread=0.0,
+        channel_width=1e7,
+        integration_time=10.0,
+        scan_rate=[0.08 * ARCMIN, 0.06 * ARCMIN],
+    )
+
+    def largest_error(data_effects):
+        """The error of the listed source, after a comparison with that on the pixel."""
+        found = []
+        for lists, on_pixels in (([[source]] * 2, []), ([], [source])):
+            ps_xdt = {"ms_0": observed.copy(deep=True)}
+            add_data_effects(ps_xdt, "base", data_effects)
+            image = image_with_lists(ps_xdt, basis, field.CENTER, lists, on_pixels)
+            found.append(predict_from_tangent_plane(ps_xdt, *image, basis))
+        np.testing.assert_allclose(*found, rtol=0.0, atol=1e-12)
+        return np.abs(found[0] - observed.VISIBILITY.values).max()
+
+    effects = ["aberration", "channel_width", "integration_time", "beam_motion"]
+    with_effects, without = largest_error(effects), largest_error(None)
+    assert with_effects < 1e-5 and without > 1e-3, (with_effects, without)
+
+
 def test_many_phase_centres_and_pixels_do_not_take_much_memory(monkeypatch):
     """The direct sum holds the direction of each pixel from each phase centre, three
     numbers of 8 bytes. With 600 phase centres and 5000 pixels that would be 72 MB."""
@@ -215,9 +358,6 @@ def test_flux_where_no_antenna_sees_the_sky(observation, monkeypatch):
         assert np.count_nonzero(model[0, 0, 0]) == n_image - 1
         np.testing.assert_allclose(predicted, exact, rtol=0.0, atol=2e-8 * flux)
     assert n_pixels == [3, 3, 3, n_image - 1]
-
-
-ARCMIN = np.pi / 180 / 60
 
 
 @pytest.fixture(scope="module", params=["circular", "linear"])
@@ -311,6 +451,39 @@ def test_the_degridder_predicts_polarized_emission_far_from_the_tangent_point(
             model[: model.size - n_dft_pixels].sum(),
             rtol=1e-9,
         )
+
+
+def test_listed_point_sources_do_not_go_through_the_degridder(
+    mosaic_of_extended_emission,
+):
+    basis, ps_xdt, img_xds, antenna_responses = mosaic_of_extended_emission
+    with_list = img_xds.copy()
+    with_list["SKY_MODEL"] = img_xds.SKY_MODEL.copy(deep=True)
+    with_list.attrs["data_groups"]["residual"] = {"sky": "SKY_MODEL"}
+    with_list.SKY_MODEL.attrs["sky_convention"] = "flat_noise"
+    make_point_source_list(with_list, 4)
+    sources = PointSources(
+        np.array([(3.0, 0.2, -0.3, 0.1), (0.5, -0.1, 0.0, -0.1)]),
+        np.array([[0.4, 1.241], [0.42, 1.236]])
+        * [1, 1 if basis == "circular" else -0.9],
+    )
+    set_point_sources_of_channel(with_list, (0, 0), sources)
+    only_the_list = with_list.copy()
+    only_the_list["SKY_MODEL"] = 0.0 * img_xds.SKY_MODEL
+    visibilities, records = [], []
+    with_degridder = {"n_dft_pixels": 0, "convolution_function_tolerance": 1e-2}
+    for image, params in (
+        (img_xds, with_degridder),
+        (with_list, with_degridder),
+        (only_the_list, {"predict": "dft"}),
+    ):
+        products = dict(antenna_responses)
+        visibilities += predict((basis, ps_xdt, image, None), products, **params)
+        records.append(products.get("gridded_model_flux"))
+    without, both, listed = visibilities
+    assert np.nanmax(np.abs(listed)) > 1.0
+    np.testing.assert_allclose(both - without, listed, rtol=0.0, atol=1e-10)
+    np.testing.assert_array_equal(records[0], records[1])
 
 
 def test_an_error_of_the_table_is_measured_and_gives_one_warning(

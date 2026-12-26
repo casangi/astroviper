@@ -11,11 +11,19 @@ from astroviper.processing_functions.imaging.residual_update import take_model_s
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     remember_model_step,
 )
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    PointSources,
+    make_point_source_list,
+    point_sources_of_channel,
+    set_point_sources_of_channel,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
+from tests.unit.processing_functions.simulation import exact_interferometer as exact
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
 MOSAIC_CENTER = (1.0, np.radians(-20.0))
+POLE_IN_THE_IMAGE = (1.0, np.pi / 2 - 1.6 * field.ARCMIN)
 
 
 @pytest.fixture(scope="module")
@@ -123,10 +131,11 @@ def test_the_best_part_of_a_change_stays(is_first_update):
     )
 
 
-def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
-    """Of one source Q is missing, and of another one a tenth of I, which stays missing."""
+def _with_residual_updates(measurement_set, **options):
+    """An image before its first cycle, the products of the setup, and a function that makes
+    the residual image and returns a copy of its planes."""
     imager = IMAGERS["cube_single_field"]
-    arguments, options = field.image_arguments([measurement_set])
+    arguments, options = field.image_arguments([measurement_set], **options)
     ps_xdt, img_xds, image_params, weighting, _ = arguments
     shared = {
         "processing_set_data_group_name": "base",
@@ -156,6 +165,12 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
         )
         return img_xds.SKY_RESIDUAL.values[0, 0].copy()
 
+    return img_xds, products, residual_image
+
+
+def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
+    """Of one source Q is missing, and of another one a tenth of I, which stays missing."""
+    img_xds, products, residual_image = _with_residual_updates(measurement_set)
     residual_image(model_exists=False)
     model = np.zeros((1, 1, 4, *field.IMAGE_SIZE))
     for (i_l, i_m), flux in field.SOURCES:
@@ -188,6 +203,207 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
         excess[0, 0] / products["normalization_xds"].SENSITIVITY.values[0] ** 2
     )
     assert chi_squared - img_xds.CHI_SQUARED.item() == pytest.approx(decrease, rel=0.1)
+
+
+def test_a_list_of_point_sources_that_is_three_times_too_bright():
+    """In Stokes I, with the pole inside of the image. The brightest source is where the
+    primary beam is 0.6."""
+    pixels = [(9.7, 43.2), (25.4, 30.3), (33.5, 12.1)]
+    flux = np.array(
+        [(2.0, -0.15, 0.1, -0.05), (0.5, 0.05, 0.02, 0.04), (0.3, 0.0, 0.0, 0.0)]
+    )
+    measurement_set = field.observe(
+        center=POLE_IN_THE_IMAGE, n_time=6, sources=list(zip(pixels, flux, strict=True))
+    )
+    img_xds, products, residual_image = _with_residual_updates(
+        measurement_set, center=POLE_IN_THE_IMAGE
+    )
+    residual_image(model_exists=False)
+    ra_dec = np.array([field.source_ra_dec(POLE_IN_THE_IMAGE, p) for p in pixels])
+    make_point_source_list(img_xds, 4)
+
+    def set_list(factor):
+        sources = PointSources(flux * [factor, 1.0, 1.0, 1.0], ra_dec)
+        set_point_sources_of_channel(img_xds, (0, 0), sources)
+
+    set_list(0.0)
+    residual_image()
+    previous = remember_model_step(img_xds)
+    set_list(3.0)
+    residual_image()
+    chi_squared = img_xds.CHI_SQUARED.item()
+    part, excess = take_model_step.take_model_step(img_xds, previous)
+    of_the_part = img_xds.SKY_RESIDUAL.values[0, 0].copy()
+
+    np.testing.assert_allclose(part[0, 0, 0], 1.0 / 3.0, rtol=1e-3)
+    assert np.all(part[0, 0, 1:] == 1.0)
+    found = point_sources_of_channel(img_xds, (0, 0))
+    np.testing.assert_array_equal(found.ra_dec, ra_dec)
+    np.testing.assert_allclose(
+        found.flux, flux * [3.0 * part[0, 0, 0], 1.0, 1.0, 1.0], rtol=1e-12
+    )
+    assert not img_xds.SKY_MODEL.any()
+    np.testing.assert_allclose(of_the_part[0], residual_image()[0], rtol=0, atol=1e-10)
+    # The visibilities also hold the leakage of what is missing in I.
+    decrease = excess[0, 0, 0] / products["normalization_xds"].SENSITIVITY[0, 0] ** 2
+    assert chi_squared - img_xds.CHI_SQUARED.item() == pytest.approx(decrease, rel=0.03)
+    # Nothing is missing in the list of the whole sky.
+    set_list(1.0)
+    assert np.abs(residual_image()).max() < 1e-9
+
+
+BEAM_PIXELS = 6.0  # width (FWHM) of the point spread function below
+
+
+def _beam_of_place(x, y):
+    """The primary beam of :func:`_image_of_sources` at a place in pixels."""
+    return 0.9 - 5e-4 * ((x - 24) ** 2 + (y - 32) ** 2)
+
+
+def _on_axis(place, flux):
+    """The Stokes parameters of a source with Q and U relative to the axis m of the image."""
+    i, q, u, v = flux
+    angle = field.angle_of_axis_m_at(POLE_IN_THE_IMAGE, place)
+    linear = (q + 1j * u) * np.exp(-2j * angle)
+    return np.array([i, linear.real, linear.imag, v])
+
+
+def _image_of_sources(sources, at=None):
+    """The four planes of sources times the primary beam, with a Gaussian as the point
+    spread function, at all pixels or ``at`` a place in pixels."""
+    i_l, i_m = np.indices(field.IMAGE_SIZE) if at is None else at
+    planes = np.zeros((4, *np.shape(i_l)))
+    for (x, y), flux in sources:
+        distance = ((i_l - x) ** 2 + (i_m - y) ** 2) / BEAM_PIXELS**2
+        planes += np.multiply.outer(
+            _beam_of_place(x, y) * _on_axis((x, y), flux),
+            np.exp(-4.0 * np.log(2.0) * distance),
+        )
+    return planes
+
+
+def _point_sources(sources):
+    places, flux = zip(*sources, strict=True)
+    ra_dec = [field.source_ra_dec(POLE_IN_THE_IMAGE, place) for place in places]
+    return PointSources(np.array(flux), np.array(ra_dec))
+
+
+def test_the_part_of_a_change_of_the_list_that_stays():
+    """The pole is inside of the image. In the first channel each plane needs another part of
+    the change, and there are other sources, which the change does not hold. In the second
+    channel the change is right, and in the third one it goes the wrong way. One source stays
+    at its place, one moves, one is new, and one is not in the new list. A pixel changes,
+    too."""
+    parts = np.array([[0.5, 0.3, 0.6, 1.0], [1.0] * 4, [-0.1] * 4])
+    a, b, c, d = np.array([(30.3, 32.2), (23.4, 38.3), (38.2, 47.7), (12.6, 20.1)])
+    moved = b + [0.24, 0.32]
+    old = [
+        (a, (1.0, 0.2, 0.1, 0.0)),
+        (b, (3.0, -0.2, 0.2, -0.3)),
+        (d, (0.4, 0.1, -0.1, 0.1)),
+    ]
+    new = [
+        (c, (0.6, -0.1, 0.2, 0.2)),
+        (a, (2.0, 0.1, 0.4, 0.1)),
+        (moved, (2.0, 0.3, -0.1, 0.1)),
+    ]
+    pixel, of_pixel = (7, 40), (0.2, 0.1, -0.1, 0.1)
+    change = _image_of_sources([*new, (pixel, of_pixel)]) - _image_of_sources(old)
+    residual = parts[..., None, None] * change
+    others = [(c + [2.0, -1.0], (0.4, 0.1, 0.1, 0.0)), (d, (-0.3, 0.1, 0.1, 0.0))]
+    residual[0] += _image_of_sources(others)
+
+    def along_the_change(sources):
+        """The change times the image of ``sources``, both behind the primary beam and at the
+        exact places, by hand."""
+        return sum(
+            sign
+            * _beam_of_place(*place)
+            * _on_axis(place, flux)
+            * _image_of_sources(sources, at=place)
+            for sign, changed in ((1.0, [*new, (pixel, of_pixel)]), (-1.0, old))
+            for place, flux in changed
+        )
+
+    through_others = along_the_change(others) / (
+        along_the_change([*new, (pixel, of_pixel)]) - along_the_change(old)
+    )
+    best_parts = np.array([parts[0] + through_others, parts[1], np.zeros(4)])
+    assert np.all(np.abs(through_others[:3]) > 0.02)
+    assert np.all(np.abs(best_parts[0, :3] - 0.4) < 0.3)
+
+    img_xds = field.empty_image(
+        list("IQUV"), POLE_IN_THE_IMAGE, frequency=(2.9e9, 3.0e9, 3.1e9)
+    )
+    beam = np.broadcast_to(
+        _beam_of_place(*np.indices(field.IMAGE_SIZE)), residual.shape
+    )
+    img_xds["PRIMARY_BEAM"] = (DIMS, beam[None].copy())
+    img_xds.attrs["data_groups"] = {
+        "residual": {"sky": "SKY_RESIDUAL", "primary_beam": "PRIMARY_BEAM"}
+    }
+
+    def set_model(sources, value_of_pixel):
+        for channel in range(3):
+            listed = _point_sources(sources)
+            set_point_sources_of_channel(img_xds, (0, channel), listed)
+        img_xds.SKY_MODEL.values[(0, slice(None), slice(None), *pixel)] = value_of_pixel
+
+    def take_step(length):
+        """The part of the first channel that stays, and its list."""
+        img_xds["SKY_RESIDUAL"] = (
+            DIMS,
+            residual[None].copy(),
+            {"sky_convention": "flat_noise"},
+        )
+        make_point_source_list(img_xds, length)
+        set_model(old, 0.0)
+        previous = remember_model_step(img_xds)
+        set_model(new, _beam_of_place(*pixel) * _on_axis(pixel, of_pixel))
+        img_xds.SKY_RESIDUAL.values[0] -= change
+        part, _ = take_model_step.take_model_step(img_xds, previous)
+        np.testing.assert_allclose(part[0], best_parts, rtol=0, atol=1e-6)
+        return part[0, 0], point_sources_of_channel(img_xds, (0, 0))
+
+    part, found = take_step(length=5)
+    for channel, expected in ((1, new), (2, old)):
+        kept = point_sources_of_channel(img_xds, (0, channel))
+        for of_list, given in zip(kept, _point_sources(expected), strict=True):
+            np.testing.assert_array_equal(of_list, given)
+
+    # The brightest first. That which has moved is at the centre of its flux in Stokes I.
+    weight = 2.0 * part[0] / (2.0 * part[0] + 3.0 * (1.0 - part[0]))
+    places = [weight * moved + (1.0 - weight) * b, a, c, d]
+    before = np.array(
+        [_on_axis(*old[1]), _on_axis(*old[0]), [0] * 4, _on_axis(*old[2])]
+    )
+    after = np.array([_on_axis(*new[2]), _on_axis(*new[1]), _on_axis(*new[0]), [0] * 4])
+    expected = [field.source_ra_dec(POLE_IN_THE_IMAGE, place) for place in places]
+    np.testing.assert_allclose(
+        exact.unit_vector(found.ra_dec), exact.unit_vector(expected), rtol=0, atol=1e-14
+    )
+    mixed = list(zip(places, found.flux, strict=True))
+    np.testing.assert_allclose(
+        [_on_axis(*source) for source in mixed],
+        before + part * (after - before),
+        rtol=0,
+        atol=1e-10,
+    )
+
+    # The residual image is that of a source at each of the two places.
+    sky = _image_of_sources(old) + residual[0]
+    of_the_pixel = part[:, None, None] * _image_of_sources([(pixel, of_pixel)])
+    error = img_xds.SKY_RESIDUAL.values[0, 0] - (
+        sky - _image_of_sources(mixed) - of_the_pixel
+    )
+    in_beams = 0.4 / BEAM_PIXELS
+    largest = np.abs(error).max(axis=(1, 2)) / in_beams
+    assert 0.1 * in_beams < largest[0] / found.flux[0, 0] < in_beams
+    assert np.all(largest[1:3] < 1.5 * 0.3)
+
+    _, shorter = take_step(length=3)
+    for of_list, given in zip(shorter, found, strict=True):
+        np.testing.assert_array_equal(of_list, given[:3])
 
 
 def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):

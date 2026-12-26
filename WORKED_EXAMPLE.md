@@ -303,11 +303,14 @@ The layers, the stages and the cycles are the same. What is different:
   primary beam, in the place of `make_primary_beam_single_field`. The residual
   updates get them in `setup_products`.
 - **Residual update** — `residual_update/predict_sky_model.py::predict_sky_model_visibilities`
-  sums over the pixels of the model, in the place of
-  `predict_model_visibilities_single_field`: there is no FFT and no degridding.
-  After the turn back to Stokes
+  sums over the pixels of the model and over its listed point sources, which are
+  between the pixels, in the place of `predict_model_visibilities_single_field`:
+  there is no FFT and no degridding. After the turn back to Stokes
   `normalization/weight_matrix.py::apply_flat_noise_matrix` takes the beams out
   of the residual image and leaves it with flat noise.
+- **Conclude** — after the restore `imaging_conclude/add_point_sources.py` puts the
+  listed point sources into the restored images. Then
+  `imaging_conclude/polarization_to_north.py` turns Q and U of all images to north.
 - **After the loop** — `utils/wide_field_record.py::add_wide_field_record` adds
   to the convergence record what the cycles could not clean.
 
@@ -347,6 +350,8 @@ The layers, the stages and the cycles are the same. What is different:
   - Prediction with `beam_models`: `residual_update/predict_sky_model.py`
     (`predict_sky_model_visibilities`: the exact sum over the brightest pixels of the
     model) and `residual_update/degrid_sky_model.py` (`Degridder`: the others).
+    The list of its point sources between the pixels:
+    `visibility_prediction/point_source_list.py`.
   - Residual visibilities: `residual_update/calculate_residual_visibilities.py`
     (`calculate_residual_visibilities`).
   - Gridding (vis → uv grid): `residual_update/make_visibility_grid.py`
@@ -422,6 +427,7 @@ precision only:
 | Gridded UV / UV-sampling grid | `complex64` | `complex128` |
 | Grid **normalization** accumulator | `float64` (always) | `float64` |
 | Sky / PSF / model **images** | `float32` | `float64` |
+| Fluxes and places of the listed **point sources** | `float64` (always) | `float64` |
 | Model→vis **uv grid** (`fft_norm_img_xds`) | `complex64` | `complex128` |
 | Model update **deconvolution** | `float32` | `float64` |
 

@@ -405,7 +405,7 @@ class ImagerCubeSingleField(ImagerCube):
         *,
         input_checked: bool = False,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_conclude`: the zero model, the restore and the turn of Q and U to north."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_conclude`: the zero model, the restore, with the listed point sources, and the turn of Q and U to north."""
         if not model_exists:
             # No model update ran. Make what one without components would have
             # left, so that every channel of a node task holds the same
@@ -482,13 +482,24 @@ class ImagerCubeSingleField(ImagerCube):
 
         import pandas as pd
 
+        from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources import (
+            add_point_sources,
+        )
         from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
             turn_polarization_to_north,
         )
+        from astroviper.processing_functions.visibility_prediction.point_source_list import (
+            has_point_source_list,
+        )
 
+        timing = {}
+        if restore and has_point_source_list(img_xds):
+            start = time.time()
+            add_point_sources(img_xds, restoring_beam)
+            timing["T_point_sources"] = [time.time() - start]
         start = time.time()
         turn_polarization_to_north(
             img_xds, processing_function_threads=processing_function_threads
         )
-        north_df = pd.DataFrame({"T_polarization_to_north": [time.time() - start]})
-        return pd.concat([restore_return_df, north_df], axis=1)
+        timing["T_polarization_to_north"] = [time.time() - start]
+        return pd.concat([restore_return_df, pd.DataFrame(timing)], axis=1)

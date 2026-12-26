@@ -376,6 +376,68 @@ def normalize_sky_components(
     ]
 
 
+def sky_components_from_point_source_list(img_xds, image_data_group_name="model"):
+    """The listed point sources of a sky model as sky components.
+
+    They can be the ``sky_components`` of another run of the imager with ``beam_models``,
+    which subtracts them from the data, or sources of the simulator.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image with a list of point sources
+        (:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`),
+        with one time.
+    image_data_group_name : str, optional
+        Data group of the sky model.
+
+    Returns
+    -------
+    list of dict
+        One component of the kind ``"point"`` for each place, by right ascension and
+        declination: ``stokes``, ``[n_frequency, 4]`` in Jy with Q and U relative to north,
+        for the channels of the image (0 where the source is not in the list of the
+        channel), and ``ra_dec`` in the frame of the image. Empty without a list.
+
+    Raises
+    ------
+    ValueError
+        For an image with more than one time, or a source that is not finite.
+    """
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        point_sources_of_channel,
+    )
+
+    if img_xds.sizes["time"] != 1:
+        raise ValueError(
+            "Known sources are the same at all times: the image must have one time, got "
+            f"{img_xds.sizes['time']}."
+        )
+    n_frequency = img_xds.sizes["frequency"]
+    of_channels = [
+        point_sources_of_channel(img_xds, (0, channel), image_data_group_name)
+        for channel in range(n_frequency)
+    ]
+    places, place_of_source = np.unique(
+        np.concatenate([sources.ra_dec for sources in of_channels]),
+        axis=0,
+        return_inverse=True,
+    )
+    channel_of_source = np.repeat(
+        np.arange(n_frequency), [len(sources.flux) for sources in of_channels]
+    )
+    stokes = np.zeros((len(places), n_frequency, 4))
+    np.add.at(
+        stokes,
+        (np.ravel(place_of_source), channel_of_source),
+        np.concatenate([sources.flux for sources in of_channels]),
+    )
+    return [
+        {"kind": "point", "stokes": of_place, "ra_dec": place}
+        for of_place, place in zip(stokes, places, strict=True)
+    ]
+
+
 def _shape_parameters(component):
     kind = COMPONENT_KINDS[component["kind"]]
     return {p: component[p] for p in kind.parameters}

@@ -16,6 +16,7 @@ import xarray as xr
 import zarr
 from astropy.coordinates import EarthLocation, get_body_barycentric_posvel
 from astropy.time import Time
+from scipy.interpolate import RectBivariateSpline
 from xradio.image import make_empty_sky_image
 
 from astroviper.processing_functions.antenna_beams.aperture_models import (
@@ -28,6 +29,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
 )
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.simulation.calculate_uvw import (
     calculate_antenna_uvw,
 )
@@ -40,6 +42,12 @@ from astroviper.processing_functions.simulation.measurement_set_layout import (
 )
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    PointSources,
+    has_point_source_list,
+    make_point_source_list,
+    set_point_sources_of_channel,
 )
 from astroviper.utils.io.measurement_set_v4 import (
     create_empty_measurement_set_v4_on_disk,
@@ -567,29 +575,36 @@ def write_measurement_set(
 
 
 def source_ra_dec(center, pixel, image_size=IMAGE_SIZE):
-    """Right ascension and declination (rad) of the centre of a pixel of the image."""
+    """Right ascension and declination (rad) of a place in the image. The number of a pixel
+    is its centre, and other numbers are places between the pixels."""
     direction = exact.unit_vector(center)
     north, east = exact.north_and_east(direction)
     l = -(pixel[0] - image_size[0] // 2) * CELL  # noqa: E741
     m = (pixel[1] - image_size[1] // 2) * CELL
     x, y, z = l * east + m * north + np.sqrt(1.0 - l**2 - m**2) * direction
-    return np.array([np.arctan2(y, x), np.arcsin(z)])
+    return np.array([np.arctan2(y, x), np.arctan2(z, np.hypot(x, y))])
+
+
+def angle_of_axis_m_at(center, pixel, image_size=IMAGE_SIZE):
+    """Position angle (rad, through east) of the axis ``m`` at a place as in
+    :func:`source_ra_dec`.
+
+    The axis is north at the tangent point, carried along the great circle to the place.
+    """
+    direction = exact.unit_vector(center)
+    north, _ = exact.north_and_east(direction)
+    there = exact.unit_vector(source_ra_dec(center, pixel, image_size))
+    axis = exact.carried(north, direction, there)
+    north_there, east_there = exact.north_and_east(there)
+    return np.arctan2(axis @ east_there, axis @ north_there)
 
 
 @cache
 def angle_of_axis_m(center, image_size=tuple(IMAGE_SIZE)):
-    """Position angle (rad, through east) of the axis ``m`` at each pixel of the image.
-
-    The axis is north at the tangent point, carried along the great circle to the pixel.
-    """
-    direction = exact.unit_vector(center)
-    north, _ = exact.north_and_east(direction)
+    """:func:`angle_of_axis_m_at` for each pixel of the image."""
     angle = np.empty(image_size)
     for pixel in np.ndindex(*image_size):
-        there = exact.unit_vector(source_ra_dec(center, pixel, image_size))
-        axis = exact.carried(north, direction, there)
-        north_there, east_there = exact.north_and_east(there)
-        angle[pixel] = np.arctan2(axis @ east_there, axis @ north_there)
+        angle[pixel] = angle_of_axis_m_at(center, pixel, image_size)
     return angle
 
 
@@ -686,44 +701,139 @@ def image(measurement_sets, *args, **kwargs):
     return arguments[1], timing_df, record
 
 
+def list_in_model_updates(
+    monkeypatch,
+    imager,
+    sources,
+    factors=(1.2, 1.0),
+    center=CENTER,
+    image_size=IMAGE_SIZE,
+):
+    """Let each model update of a registered imager put sources between the pixels into the
+    list of point sources, in place of a fit, and take what the deconvolver has found within
+    three pixels of them out of the pixels.
+
+    Stokes I is too large by the factor of the first, the second ... update; the last factor
+    is that of all later ones, too. In Q, U and V, where such an error can be smaller than
+    the sidelobes of the other sources, its repair would not lower the residual at once.
+    """
+    registered, factors_left = IMAGERS[imager], list(factors)
+    ra_dec = np.array(
+        [source_ra_dec(center, pixel, image_size) for pixel, _ in sources]
+    )
+    flux = np.array([flux for _, flux in sources], dtype=np.float64)
+
+    def model_update(img_xds, *args, **kwargs):
+        result = registered.model_update(img_xds, *args, **kwargs)
+        if not has_point_source_list(img_xds):
+            make_point_source_list(img_xds, len(sources) + 2)
+        for pixel, _ in sources:
+            near = tuple(slice(round(i) - 3, round(i) + 4) for i in pixel)
+            img_xds.SKY_MODEL.values[(..., *near)] = 0.0
+        factor = factors_left.pop(0) if len(factors_left) > 1 else factors_left[0]
+        for channel in range(img_xds.sizes["frequency"]):
+            listed = PointSources(flux * [factor, 1.0, 1.0, 1.0], ra_dec)
+            set_point_sources_of_channel(img_xds, (0, channel), listed)
+        return result
+
+    changed = type(registered)(
+        "Listed", (registered,), {"model_update": staticmethod(model_update)}
+    )
+    monkeypatch.setitem(IMAGERS, imager, changed)
+
+
 def errors(img_xds, sources=SOURCES):
     """Errors of an image where the primary beam is above 0.1, over the brightest source.
 
     Three arrays with the largest error for each channel and Stokes parameter: of the
-    residual, of the flux densities of the model in all pixels, and of the restored image
-    with the primary beam correction. The clean beam keeps the angle of a source from the
-    axis ``m`` of the image, so that from north changes across it.
+    residual, of the flux densities of the model, in all pixels and in its list of point
+    sources, and of the restored images, with the primary beam correction and without it.
+    A source at a place between the pixels (:func:`source_ra_dec`) must be in the list, if
+    there is one, and not in the pixels. The clean beam keeps the angle of a source from
+    the axis ``m`` of the image, so that from north changes across it.
     """
     planes = img_xds.isel(time=0).transpose("frequency", "polarization", "l", "m", ...)
     stokes = ["IQUV".index(label) for label in planes.polarization.values]
     model = np.zeros(planes.SKY_MODEL.shape)
-    restored = np.zeros(planes.SKY_MODEL.shape)
+    restored, times_beam = np.zeros((2, *planes.SKY_MODEL.shape))
     beam = planes.BEAM_FIT_PARAMS_SKY_RESTORED.values[..., None, None]
     major, minor, angle = np.moveaxis(beam, 2, 0)
-    axis_m = angle_of_axis_m(
-        tuple(planes.coordinate_system_info["reference_direction"]["data"]),
-        planes.SKY_MODEL.shape[2:],
-    )
-    for (i_l, i_m), flux in sources:
-        model[:, :, i_l, i_m] = np.array(flux)[stokes]
-        turned = (flux[1] + 1j * flux[2]) * np.exp(2j * (axis_m - axis_m[i_l, i_m]))
+    center = tuple(planes.coordinate_system_info["reference_direction"]["data"])
+    image_size = planes.SKY_MODEL.shape[2:]
+    axis_m = angle_of_axis_m(center, image_size)
+    places_between, flux_between = [], []
+    for pixel, flux in sources:
+        if any(number % 1 for number in pixel):
+            places_between.append(source_ra_dec(center, pixel, image_size))
+            flux_between.append(np.array(flux)[stokes])
+        else:
+            model[(..., *pixel)] = np.array(flux)[stokes]
+        turn = axis_m - angle_of_axis_m_at(center, pixel, image_size)
+        turned = (flux[1] + 1j * flux[2]) * np.exp(2j * turn)
         flux = np.stack(
             np.broadcast_arrays(flux[0], turned.real, turned.imag, flux[3])
         )[stokes]
-        l = (planes.l.values - planes.l.values[i_l])[:, None]  # noqa: E741
-        m = planes.m.values - planes.m.values[i_m]
-        along = (l * np.sin(angle) + m * np.cos(angle)) / major
-        across = (l * np.cos(angle) - m * np.sin(angle)) / minor
-        restored += flux * np.exp(-4.0 * np.log(2.0) * (along**2 + across**2))
+        l, m = (  # noqa: E741
+            axis - np.interp(number, np.arange(axis.size), axis)
+            for axis, number in zip(
+                (planes.l.values, planes.m.values), pixel, strict=True
+            )
+        )
+        along = (l[:, None] * np.sin(angle) + m * np.cos(angle)) / major
+        across = (l[:, None] * np.cos(angle) - m * np.sin(angle)) / minor
+        source = flux * np.exp(-4.0 * np.log(2.0) * (along**2 + across**2))
+        restored += source
+        times_beam += _primary_beam_at(planes, pixel) * source
     strong = planes.PRIMARY_BEAM.values > 0.1
     primary_beam = np.where(strong, planes.PRIMARY_BEAM.values, 1.0)
     found = {
-        "residual": (planes.SKY_RESIDUAL.values, 0.0),
-        "model": (planes.SKY_MODEL.values / primary_beam, model),
-        "restored": (planes.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values, restored),
+        "residual": [(planes.SKY_RESIDUAL.values, 0.0)],
+        "model": [(planes.SKY_MODEL.values / primary_beam, model)],
+        "restored": [(planes.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values, restored)],
     }
-    return {
-        name: np.max(np.where(strong, np.abs(image - truth), 0.0), axis=(2, 3))
-        / model.max()
-        for name, (image, truth) in found.items()
+    if "SKY_RESTORED" in planes:
+        found["restored"].append((planes.SKY_RESTORED.values, times_beam))
+    largest = {
+        name: np.max(
+            [np.where(strong, np.abs(image - truth), 0.0) for image, truth in images],
+            axis=(0, 3, 4),
+        )
+        for name, images in found.items()
     }
+    if places_between and "POINT_SOURCE_FLUX" in planes:
+        of_list = _errors_of_list(planes, places_between, flux_between)
+        largest["model"] = np.maximum(largest["model"], of_list)
+    brightest = np.max([np.array(flux)[stokes] for _, flux in sources])
+    return {name: error / brightest for name, error in largest.items()}
+
+
+def _primary_beam_at(planes, pixel):
+    """The primary beam of each channel at a place, ``[n_frequency, 1, 1, 1]``, from one
+    spline through all pixels."""
+    values = []
+    for beam in np.nan_to_num(planes.PRIMARY_BEAM.values[:, 0]):
+        spline = RectBivariateSpline(*map(np.arange, beam.shape), beam, kx=5, ky=5)
+        values.append(spline.ev(*pixel))
+    return np.reshape(values, (-1, 1, 1, 1))
+
+
+def _errors_of_list(planes, ra_dec, flux):
+    """The largest error of the listed flux densities for each channel and Stokes parameter.
+
+    All that is listed less than a pixel from a source is its flux. Another listed source is
+    an error."""
+    found = np.nan_to_num(planes.POINT_SOURCE_FLUX.values)
+    largest = np.zeros(found.shape[:2])
+    for channel, places in enumerate(planes.POINT_SOURCE_RA_DEC.values):
+        distance = exact.unit_vector(places)[:, None] - exact.unit_vector(ra_dec)
+        # NaN for an unused place of the list, which is near no source.
+        is_near = np.linalg.norm(distance, axis=2) < CELL
+        error = np.concatenate(
+            [
+                found[channel] @ is_near - np.transpose(flux),
+                found[channel][:, ~is_near.any(axis=1)],
+            ],
+            axis=1,
+        )
+        largest[channel] = np.abs(error).max(axis=1)
+    return largest

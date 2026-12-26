@@ -15,6 +15,7 @@ import inspect
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.imaging import utils
 from astroviper.processing_functions.imaging.imager_continuum_base import (
@@ -25,7 +26,10 @@ from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
 )
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-from astroviper.processing_functions.imaging.imaging_cycle import imaging_cycle
+from astroviper.processing_functions.imaging.imaging_cycle import (
+    _planes_without_model,
+    imaging_cycle,
+)
 from tests.unit.processing_functions.imaging import exact_small_field
 from tests.unit.processing_functions.imaging.test_exact_psf_subtraction import (
     CONTROLS,
@@ -152,3 +156,34 @@ def test_an_imager_of_another_mode_or_unknown_is_refused(monkeypatch, imager):
 def test_the_checks_are_those_of_the_mode_of_the_imager():
     with pytest.raises(ValueError, match="beam_models must be given for a mosaic"):
         imaging_cycle("cube_mosaic", None, None, IMAGE_PARAMS, {}, dict(CONTROLS))
+
+
+def test_a_plane_has_a_model_in_its_pixels_or_in_its_list():
+    """Of the four planes the first one has flux on a pixel, the second one in the list, the
+    third one is not in the list, and the fourth one has a listed source without flux."""
+    model = np.zeros((1, 1, 4, 5, 6))
+    model[0, 0, 0, 2, 3] = -0.1
+    flux = np.full((1, 1, 4, 3), np.nan)
+    flux[0, 0, [1, 3], 0] = 0.2, 0.0
+    planes = ("time", "frequency", "polarization")
+    img_xds = xr.Dataset(
+        {
+            "SKY_RESIDUAL": ((*planes, "l", "m"), np.ones(model.shape)),
+            "SKY_MODEL": ((*planes, "l", "m"), model),
+            "POINT_SOURCE_FLUX": ((*planes, "point_source"), flux),
+        },
+        attrs={
+            "data_groups": {
+                "residual": {"sky": "SKY_RESIDUAL"},
+                "model": {"sky": "SKY_MODEL", "point_source_flux": "POINT_SOURCE_FLUX"},
+            }
+        },
+    )
+    assert _planes_without_model(img_xds, False).tolist() == [[[True] * 4]]
+    assert _planes_without_model(img_xds, True).tolist() == [
+        [[False, False, True, True]]
+    ]
+    del img_xds.attrs["data_groups"]["model"]["point_source_flux"]
+    assert _planes_without_model(img_xds, True).tolist() == [
+        [[False, True, True, True]]
+    ]

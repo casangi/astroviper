@@ -210,6 +210,21 @@ def test_a_primary_beam_is_the_same_in_every_plane(method):
     np.testing.assert_array_equal(img_xds["PRIMARY_BEAM_TAYLOR"].values, beam)
 
 
+def test_the_flux_of_listed_point_sources_stays_in_stokes_parameters():
+    """Also while the image is in correlations, for the gridder."""
+    img_xds = _make_linear_image()
+    transform_polarization_basis(img_xds, "stokes")
+    flux = np.random.default_rng(4).normal(size=(img_xds.sizes["polarization"], 3))
+    img_xds["POINT_SOURCE_FLUX"] = (
+        ("polarization", "point_source"),
+        flux.copy(),
+        {"type": "point_source_flux"},
+    )
+    transform_polarization_basis(img_xds, "linear")
+    assert not set(img_xds.polarization.values) & {"I", "Q", "U", "V"}
+    np.testing.assert_array_equal(img_xds["POINT_SOURCE_FLUX"].values, flux)
+
+
 def test_two_hands_take_no_image_sized_memory():
     """The planes are combined line by line in the array of the image."""
     import tracemalloc

@@ -26,6 +26,11 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
 from astroviper.processing_functions.imaging.weight_statistics import valid_sample_mask
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    has_point_source_list,
+    point_sources_of_channel,
+    set_point_sources_of_channel,
+)
 from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
 # Samples for which the sum is made at once: 30 MB of temporary arrays.
@@ -123,7 +128,7 @@ def remember_best_model(
     history : dict
         Empty before the first residual update. Changed in place: what this module keeps
         of each channel ``(time, frequency)``. This has the best sky model, as the pixels
-        that are not zero and their values.
+        that are not zero and their values, and its listed point sources.
     n_model_updates : int
         The number of model updates until now.
     chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
@@ -160,14 +165,24 @@ def remember_best_model(
             continue
         planes = [] if models is None else models[channel]
         model = [_pixels_and_values(plane) for plane in planes]
-        if previous is not None and _has_changed(model, previous["model"], channel):
+        point_sources = point_sources_of_channel(
+            img_xds, channel, image_data_group_model_name
+        )
+        if previous is not None and _has_changed(
+            model, point_sources, previous, channel
+        ):
             has_grown = _is_larger(value, kept["last"], kept["start"])
             kept["n_grown"] = kept["n_grown"] + 1 if has_grown else 0
             kept["n_last"] = n_model_updates
         kept["last"] = value
         # The value of the best sky model can become exact.
         if value < kept["smallest"] or kept["n_best"] == kept["n_last"]:
-            kept.update(smallest=value, n_best=kept["n_last"], model=model)
+            kept.update(
+                smallest=value,
+                n_best=kept["n_last"],
+                model=model,
+                point_sources=point_sources,
+            )
 
 
 def return_to_best_model(
@@ -192,7 +207,8 @@ def return_to_best_model(
     ----------
     img_xds : xarray.Dataset
         Image with a sky model if there was a model update. Changed in place: the sky model
-        of a channel that gets its best one back.
+        of a channel that gets its best one back, with the point sources that its list had
+        then.
     history : dict
         From :func:`remember_best_model`. Changed in place: why a channel got its best sky
         model back.
@@ -227,6 +243,13 @@ def return_to_best_model(
             planes[...] = 0.0
             for plane, (pixels, values) in zip(planes, kept["model"], strict=False):
                 plane.flat[pixels] = values
+            if has_point_source_list(img_xds, image_data_group_model_name):
+                set_point_sources_of_channel(
+                    img_xds,
+                    channel,
+                    kept["point_sources"],
+                    image_data_group_model_name,
+                )
             if (
                 has_two_levels
                 and stop_codes is None
@@ -252,12 +275,15 @@ def _pixels_and_values(plane):
     return pixels, plane.flat[pixels]
 
 
-def _has_changed(model, previous, channel):
-    """Whether the pixels or the values of the sky model of a channel are other ones."""
+def _has_changed(model, point_sources, previous, channel):
+    """Whether the sky model of a channel has other pixels, values or listed point sources
+    than before."""
+    before = [previous["point_sources"][channel]]
+    before += [previous["model"][*channel, plane] for plane in range(len(model))]
     return any(
-        not np.array_equal(now, before)
-        for polarization, plane in enumerate(model)
-        for now, before in zip(plane, previous[*channel, polarization], strict=True)
+        not np.array_equal(new, old)
+        for part, part_before in zip([point_sources, *model], before, strict=True)
+        for new, old in zip(part, part_before, strict=True)
     )
 
 

@@ -1493,6 +1493,8 @@ def image_cube_single_field(
         ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
         with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
         of the image channels, or has length 1; an axis of the time must have length 1.
+        :func:`~astroviper.processing_functions.simulation.sky_components.sky_components_from_point_source_list`
+        makes them of the listed point sources of an image with the same channels.
         ``None`` (default): nothing is subtracted.
 
     Returns

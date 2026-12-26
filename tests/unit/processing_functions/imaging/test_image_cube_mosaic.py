@@ -132,6 +132,30 @@ def test_the_model_and_the_images_are_the_true_sky(
         assert record["psf_region_size"] == pytest.approx(size, rel=0.1)
 
 
+def test_listed_point_sources_between_the_pixels(region_psfs_made_once, monkeypatch):
+    """Beside sources on pixels. In the first model update Stokes I of the list is a fifth too
+    large, and then it is right."""
+    listed = [
+        ((25.4, 30.3), (2.0, -0.15, 0.1, -0.05)),
+        ((56.7, 47.5), (0.5, -0.1, 0.1, 0.06)),
+    ]
+    sources = [*mosaic.SOURCES, *listed]
+    field.list_in_model_updates(
+        monkeypatch,
+        "cube_mosaic",
+        listed,
+        center=CENTERS["circular"],
+        image_size=mosaic.IMAGE_SIZE,
+    )
+    img_xds, timing_df, _ = mosaic.image(
+        [mosaic.observe(center=CENTERS["circular"], sources=sources)],
+        center=CENTERS["circular"],
+    )
+    error = _largest(field.errors(img_xds, sources))
+    assert max(error.values()) < 1e-6, error
+    assert timing_df.n_cycles.item() <= 14
+
+
 def test_extended_emission_at_the_corner_of_four_regions(region_psfs_made_once):
     """The errors are parts of the peak of the restored image. The restored image has a
     larger one than the residual: the 36 baselines hardly see some patterns of the blob. In

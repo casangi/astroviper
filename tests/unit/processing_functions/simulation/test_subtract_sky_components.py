@@ -4,13 +4,22 @@ from functools import cache
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.simulation import subtract_sky_components as module
+from astroviper.processing_functions.simulation.sky_components import (
+    sky_components_from_point_source_list,
+)
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
 from astroviper.processing_functions.visibility_prediction.data_effects import (
     add_data_effects,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    PointSources,
+    make_point_source_list,
+    set_point_sources_of_channel,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
@@ -208,6 +217,64 @@ def test_a_known_source_in_an_integration_with_missing_data():
         left.append(np.abs(ms_xdt.VISIBILITY.values).max(axis=(1, 2, 3)))
     assert left[0][1] < 1e-5 and left[1][1] > 1e-3, left
     np.testing.assert_array_equal(left[1][[0, 2]], left[0][[0, 2]])
+
+
+@pytest.mark.parametrize("basis", CENTERS)
+def test_the_listed_point_sources_of_a_stored_image_are_known_sources(basis, tmp_path):
+    """One source with a spectrum, and one that only the first channel has."""
+    center, frequency = CENTERS[basis], (2.93e9, 3.07e9)
+    places = [(25.4, 30.3), (66.3, 12.8)]
+    stokes = np.array([[2.0, -0.15, 0.1, -0.05], [4.0, 0.5, -0.3, 0.2]])
+    channels = [stokes, 1.5 * stokes[:1]]
+    ps_xdt = {}
+    for channel, flux in enumerate(channels):
+        ps_xdt[f"ms_{channel}"] = field.observe(
+            basis,
+            center=center,
+            frequency=frequency[channel : channel + 1],
+            n_time=3,
+            sources=list(zip(places, flux, strict=False)),
+        )
+    img_xds = field.empty_image(list("IQUV"), center, frequency)
+    img_xds["SKY_RESIDUAL"] = (
+        ("time", "frequency", "polarization", "l", "m"),
+        np.zeros((1, 2, 4, *field.IMAGE_SIZE)),
+        {"sky_convention": "flat_noise"},
+    )
+    img_xds.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
+    assert sky_components_from_point_source_list(img_xds) == []
+    make_point_source_list(img_xds, 3)
+    ra_dec = np.array([field.source_ra_dec(center, place) for place in places])
+    for channel, flux in enumerate(channels):
+        listed = PointSources(flux, ra_dec[: len(flux)])
+        set_point_sources_of_channel(img_xds, (0, channel), listed)
+    img_xds.to_zarr(tmp_path / "field.img.zarr")
+
+    components = sky_components_from_point_source_list(
+        xr.open_zarr(tmp_path / "field.img.zarr")
+    )
+    components.sort(key=lambda component: component["stokes"][0, 0])
+    assert [component["kind"] for component in components] == ["point"] * 2
+    for component, place in zip(components, ra_dec, strict=True):
+        np.testing.assert_array_equal(component["ra_dec"], place)
+    np.testing.assert_array_equal(
+        [component["stokes"] for component in components],
+        [[stokes[0], 1.5 * stokes[0]], [stokes[1], np.zeros(4)]],
+    )
+    subtract_sky_components(
+        ps_xdt,
+        field.empty_image(field.CORRELATIONS[basis], center, frequency),
+        components,
+        _beam_models(basis),
+        None,
+        "base",
+    )
+    for ms_xdt in ps_xdt.values():
+        np.testing.assert_allclose(ms_xdt.VISIBILITY, 0.0, rtol=0, atol=1e-10)
+
+    two_times = xr.concat([img_xds, img_xds.assign_coords(time=[1])], "time")
+    with pytest.raises(ValueError, match="must have one time, got 2"):
+        sky_components_from_point_source_list(two_times)
 
 
 def test_the_parameters_of_the_beams_act():

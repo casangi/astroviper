@@ -40,7 +40,9 @@ fills its part of `time` and `frequency`.
 - **Known sources:** the imager takes strong sources outside of the image out of
   the data before it starts (`subtract_sky_components.py`). Their visibilities are
   those of `calculate_visibilities`; the geometry, the beams and their defaults
-  are those of the imager.
+  are those of the imager. The listed point sources of an image
+  (`visibility_prediction/point_source_list.py`) can be known sources of the next
+  run: `sky_components_from_point_source_list`.
 - **Beams** come from `processing_functions/antenna_beams/`. The kernel compiles
   `beam_model_cpp`, the C++ version of `sample_jones`, which the images of
   `make_jones_beam` use too; tests compare it with the Python function.

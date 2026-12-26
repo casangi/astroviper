@@ -312,7 +312,9 @@ def transform_polarization_basis(
         complex ones.  Masks are left untouched by these conversions, and so
         are the uv grids and the variables of the ``visibility_normalization``
         and ``uv_sampling_normalization`` roles of the data groups, the
-        gridders' sums of the weights of each correlation.
+        gridders' sums of the weights of each correlation. The fluxes of a list
+        of point sources, a variable of the type ``point_source_flux``, stay
+        Stokes parameters.
     new_polarization_basis : str
         Target basis.  One of ``'stokes'``, ``'linear'``, or ``'circular'``
         for built-in conversions; any string is accepted when
@@ -368,10 +370,12 @@ def transform_polarization_basis(
             "point_spread_function",
             "point_spread_function_metadata",
             "primary_beam",
+            "point_source_flux",
         }:
             # A PSF, the metadata of its fit and a primary beam are the same in
             # every polarization plane; they are not sky signals to be linearly
-            # mixed into Stokes parameters.
+            # mixed into Stokes parameters. The fluxes of the listed point sources
+            # are Stokes parameters at all times.
             continue
 
         # The uv grids stay in the correlation basis: the residual update grids

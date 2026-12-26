@@ -1112,7 +1112,8 @@ def imaging_cycle(
         ``T_degridder_table``, ``T_degridder`` and ``T_degridder_error``, the
         measurement of its error), which ``T_residual_update`` includes;
         ``T_model_step``; and ``T_polarization_to_north``, the turn of Q and U after
-        the last cycle.
+        the last cycle. A sky model with a list of point sources has
+        ``T_point_sources``, their part of the restored images.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
         update and a closing entry from the stop test that ended the loop
@@ -1613,10 +1614,16 @@ def imaging_cycle(
 
 
 def _planes_without_model(img_xds, model_exists):
-    """The planes ``(time, frequency, polarization)`` whose sky model is still zero."""
+    """The planes ``(time, frequency, polarization)`` whose sky model is still zero, in its
+    pixels and in its listed point sources."""
     import numpy as np
 
     data_groups = img_xds.attrs["data_groups"]
     if not model_exists:
         return np.ones(img_xds[data_groups["residual"]["sky"]].shape[:3], dtype=bool)
-    return ~img_xds[data_groups["model"]["sky"]].values.any(axis=(-2, -1))
+    with_flux = img_xds[data_groups["model"]["sky"]].values.any(axis=(-2, -1))
+    if "point_source_flux" in data_groups["model"]:
+        # An unused place of the list is NaN.
+        flux = np.nan_to_num(img_xds[data_groups["model"]["point_source_flux"]].values)
+        with_flux |= flux.any(axis=-1)
+    return ~with_flux

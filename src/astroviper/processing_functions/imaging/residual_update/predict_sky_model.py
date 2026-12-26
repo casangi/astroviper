@@ -14,7 +14,9 @@ There are two ways to make them:
 
 So the direct sum gets the brightest pixels, and the degridder the others, whose
 visibilities are small. Each time the degridder is used, its error is measured with the
-direct sum for a part of the data.
+direct sum for a part of the data. The listed point sources of the sky model
+(:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`), which are
+bright and between the pixels, always go through the direct sum.
 """
 
 import time
@@ -28,6 +30,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+    select_transform_matrix,
     transform_polarization_basis,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
@@ -37,11 +40,18 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
 from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    select_antenna_response,
+)
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+    STOKES,
     brightest_pixels,
     image_point_sources,
     image_reference_direction,
     pixels_with_flux,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    point_sources_of_channel,
 )
 from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
     add_point_source_visibilities,
@@ -51,6 +61,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from astroviper.utils.polarization_labels import polarization_basis
 
 VISIBILITY_DIMS = ("time", "baseline_id", "frequency", "polarization")
 # The parts of ``T_degrid``.
@@ -120,6 +131,10 @@ def predict_sky_model_visibilities(
     component of a deconvolver has faint tails over the whole image: the faintest pixels,
     which have together at most 1e-9 of the flux, are left out.
 
+    The listed point sources of the model are added by the direct sum, all of them and at
+    any distance from the centre of the image. Their fluxes are those of the sky, so nothing
+    is divided by ``P``.
+
     As
     :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_model.predict_model_visibilities_single_field`
     it turns the dataset to the correlations for the gridding that follows, and returns
@@ -156,7 +171,10 @@ def predict_sky_model_visibilities(
         of a mosaic has, else ``uvw``. The degridder takes ``uvw``, as the gridders.
     image_data_group_in_name : str, optional
         Data group whose ``sky`` is the model, in Jy/pixel with Q and U relative to the
-        axis ``m`` of the image, and whose ``primary_beam`` is ``P``.
+        axis ``m`` of the image, and whose ``primary_beam`` is ``P``. If it has a list of
+        point sources
+        (:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`),
+        they are a part of the model. The list stays in ``img_xds``.
     instrument_polarization_basis : str, optional
         Correlation basis of the visibilities: ``"linear"`` or ``"circular"``.
     processing_function_threads : int, optional
@@ -193,7 +211,8 @@ def predict_sky_model_visibilities(
     TypeError, ValueError
         For ``visibility_prediction_params`` that are wrong or, with ``"gridded"``, not
         possible with these beam models, and if the model or the primary beam is not
-        finite at a pixel with flux. Then nothing is changed.
+        finite at a pixel with flux, or a listed point source is not finite. Then nothing is
+        changed.
     """
     start = time.time()
     antenna_responses = {
@@ -221,6 +240,12 @@ def predict_sky_model_visibilities(
         *image_reference_direction(img_xds),
         np.unique(np.concatenate([of_ms.image_channel for of_ms in data.values()])),
     )
+    point_sources = {
+        channel: point_sources_of_channel(
+            img_xds, (0, channel), image_data_group_in_name
+        )
+        for channel in sky_model.image_channels
+    }
     summed, gridded = _pixels_to_predict(sky_model, processing_function_threads), None
     degridder = None
     if (
@@ -283,6 +308,13 @@ def predict_sky_model_visibilities(
             of_ms,
             sky_model,
             summed,
+            processing_function_threads,
+            kernels=kernels,
+        )
+        add_listed_point_sources(
+            visibilities[ms_name],
+            of_ms,
+            point_sources,
             processing_function_threads,
             kernels=kernels,
         )
@@ -369,6 +401,63 @@ def add_direct_sum(
             processing_function_threads,
             kernels=kernels,
         )
+
+
+def add_listed_point_sources(
+    visibility,
+    data,
+    point_sources,
+    processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Add the exact visibilities of the listed point sources of a sky model.
+
+    Parameters
+    ----------
+    visibility : numpy.ndarray, [n_time, n_baseline, n_frequency, n_correlation]
+        ``complex64`` or ``complex128``. Changed in place.
+    data : Data
+    point_sources : dict
+        For each channel of the image that ``data`` has its
+        :class:`~astroviper.processing_functions.visibility_prediction.point_source_list.PointSources`.
+    processing_function_threads : int
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    is_circular = polarization_basis(data.polarization) == ("R", "L")
+    matrix, _, _ = select_transform_matrix(
+        frozenset(STOKES), "circular" if is_circular else "linear"
+    )
+    for image_channel in np.unique(data.image_channel):
+        flux, ra_dec = point_sources[image_channel]
+        if not len(flux):
+            continue
+        channels = np.flatnonzero(data.image_channel == image_channel)
+        of_channel, antenna_response = visibility, data.antenna_response
+        if channels.size < data.frequency.size:
+            # A source can have another place in each channel of the image, and the kernels
+            # do not take a part of an array.
+            shape = (*visibility.shape[:2], channels.size, visibility.shape[3])
+            of_channel = np.zeros(shape, visibility.dtype)
+            antenna_response = select_antenna_response(
+                antenna_response, channels=channels
+            )
+        add_point_source_visibilities(
+            of_channel,
+            data.uvw,
+            data.antenna1,
+            data.antenna2,
+            data.frequency[channels],
+            np.einsum("cp,sp->sc", matrix, flux)[:, None, None],
+            ra_dec[None],
+            antenna_response,
+            processing_function_threads,
+            kernels=kernels,
+        )
+        if of_channel is not visibility:
+            visibility[:, :, channels] += of_channel
 
 
 def _data_of_ms(ms_xdt, img_xds, antenna_response, ms_data_group_in_name):
