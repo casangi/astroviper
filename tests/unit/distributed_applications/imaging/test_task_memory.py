@@ -224,6 +224,14 @@ def test_the_regions_of_a_mosaic(deconvolver, n_pixels, of_model):
         assert needs["deconvolver_bytes"] == cleaning + kept
         residual = needs["bytes_beside_images"]["residual before a model update"]
         assert residual == (0, 4 * 100 * 120 * 4)
+    # With two levels of a model update one byte for each pixel, and two with a clean box.
+    two_levels = {**CLEANED, "psf_region_size": None, "refinement_fraction": 0.1}
+    for box, n_bytes in ((None, 1), ((10, 60, 20, 70), 2)):
+        arguments = config(
+            cycle_control_params=two_levels | {"clean_box": box}, **options
+        )
+        needs = memory_beside_images(ps_xdt, image(), arguments, CUBE_MOSAIC)
+        assert needs["deconvolver_bytes"] == cleaning + kept + n_bytes * 4 * 100 * 120
     # A mask of 10 pixels.
     mask = np.arange(100 * 120).reshape(100, 120) < 10
     of_mask = needed(None, clean_mask=mask)["deconvolver_bytes"]

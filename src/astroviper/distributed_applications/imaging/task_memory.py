@@ -58,8 +58,10 @@ def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.calculate_mapping_parallelism_for_cube_imaging`.
     """
     beside_images, of_degridder, of_deconvolver = None, 0, 0
-    # What the deconvolver cleans at a time, in pixels and planes.
-    window = img_xds.sizes["l"] * img_xds.sizes["m"], img_xds.sizes["polarization"]
+    n_pixels = img_xds.sizes["l"] * img_xds.sizes["m"]
+    n_planes = img_xds.sizes["polarization"]
+    # What the deconvolver cleans at a time.
+    window = n_pixels, n_planes
     if config["beam_models"] is not None:
         beside_images, of_degridder, window_of_region = wide_field_bytes(
             ps_xdt, img_xds, config, mode
@@ -73,6 +75,11 @@ def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
             config["processing_function_threads"],
             asp_on_card,
         )
+        if config["cycle_control_params"].get("refinement_fraction") is not None:
+            # One byte for each pixel: where a step of a model update may place a component.
+            # One more for the mask inside a clean box.
+            has_box = config["cycle_control_params"].get("clean_box") is not None
+            of_deconvolver += (1 + has_box) * n_pixels * n_planes
         if config["beam_models"] is not None:
             of_models = _kept_models_bytes(img_xds, config)
             of_deconvolver += of_models

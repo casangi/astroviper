@@ -896,23 +896,28 @@ class TestDeconvolve:
         with pytest.raises(ValueError, match="not recognized"):
             deconvolve(img_xds=xds, deconvolver="clark")
 
-    def test_hogbom_rejects_non_boolean_registered_mask(self):
-        """The shared entry point preserves the binding's strict mask dtype."""
+    @pytest.mark.parametrize("lower_level", [None, 0.1])
+    def test_hogbom_rejects_non_boolean_registered_mask(self, lower_level):
+        """The shared entry point preserves the binding's strict mask dtype, also with a
+        second level, where the binding gets other masks."""
         xds = _make_img_xds(with_mask=True)
         xds["MASK_RESIDUAL"] = xds.MASK_RESIDUAL.astype(np.float32)
 
+        params = {"refinement_threshold_per_cycle": lower_level}
         with pytest.raises(RuntimeError, match="mask.*wrong dtype"):
-            deconvolve(img_xds=xds, deconvolver="hogbom")
+            deconvolve(xds, "hogbom", params)
 
-    def test_hogbom_rejects_non_contiguous_registered_mask(self):
-        """The shared entry point leaves mask layout validation to the binding."""
+    @pytest.mark.parametrize("lower_level", [None, 0.1])
+    def test_hogbom_rejects_non_contiguous_registered_mask(self, lower_level):
+        """The shared entry point has the mask layout validation of the binding."""
         xds = _make_img_xds(with_mask=True)
         mask = np.asfortranarray(xds.MASK_RESIDUAL.values)
         assert not mask.flags.c_contiguous
         xds["MASK_RESIDUAL"] = (xds.MASK_RESIDUAL.dims, mask)
 
+        params = {"refinement_threshold_per_cycle": lower_level}
         with pytest.raises(RuntimeError, match="mask.*contiguous"):
-            deconvolve(img_xds=xds, deconvolver="hogbom")
+            deconvolve(xds, "hogbom", params)
 
     def test_processing_function_threads_parameter_passes_through(self):
         """processing_function_threads > 1 must not change the result for a deterministic

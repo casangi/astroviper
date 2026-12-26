@@ -54,6 +54,20 @@ def test_a_deconvolver_refuses_the_controls_of_the_others(name):
                 )
 
 
+@pytest.mark.parametrize("continuum_mode", ["mvc", "mfs"])
+def test_two_levels_are_refused_where_a_model_update_has_one(continuum_mode):
+    config = {
+        "deconvolver": "hogbom",
+        "continuum_mode": continuum_mode,
+        "cycle_control_params": {"refinement_fraction": 0.1},
+    }
+    check_model_update(config, mode=CUBE_SINGLE_FIELD)
+    with pytest.raises(ValueError, match="refinement_fraction=0.1 is not used by"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+    config["cycle_control_params"]["refinement_fraction"] = None
+    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
 @pytest.mark.parametrize("deconvolver", ["ASP"])
 def test_deconvolve_rejects_invalid_algorithm_before_accessing_image(deconvolver):
     module = importlib.import_module(

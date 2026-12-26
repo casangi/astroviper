@@ -40,8 +40,8 @@ AUTO_MASK_DEFAULTS = {
 # and Q, U and V have sources of both signs.
 WIDE_FIELD_AUTO_MASK = {"sidelobe_threshold": None, "negative_threshold": None}
 # In place of a ``sidelobe_threshold`` of None: the default of ``psf_sidelobe_factor``. A
-# model update cleans down to this times the largest sidelobe times the peak, or less deep. A
-# higher level of the mask would hide sources from it.
+# model update looks for new sources down to this times the largest sidelobe times the peak, or
+# less deep. A higher level of the mask would hide sources from it.
 _SIDELOBE_THRESHOLD = 2.0
 # Without pruning a pixel must be above the level, too.
 _SMALLEST_BEAM_FRACTION = 0.1

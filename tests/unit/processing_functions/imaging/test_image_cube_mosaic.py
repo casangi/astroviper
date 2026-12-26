@@ -544,7 +544,8 @@ def test_chi_squared_tells_of_a_source_outside_of_the_image():
             [ms_xdt],
             cycle_controls={
                 "max_cycles": 5,
-                "threshold": 0.0,
+                # Above the noise, which has a chi squared of its own.
+                "threshold": 2e-3,
                 "psf_region_size": None,
             },
         )

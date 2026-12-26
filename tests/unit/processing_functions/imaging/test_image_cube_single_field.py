@@ -527,6 +527,35 @@ def test_the_cycles_end_where_the_model_can_not_change_any_more():
     assert np.array_equal(img_xds.SKY_MODEL, before_the_last.SKY_MODEL)
 
 
+def test_a_crowded_field():
+    """Twelve sources of 1 Jy to 1 mJy, one to two beams apart. The sidelobes of the strong ones
+    move the peaks of the faint ones. If a model update has one level, 37 of them are needed,
+    1653 pixels have a component at the end, and the errors of the restored image are
+    1.6e-4 Jy."""
+    rng = np.random.default_rng(1)
+    places = [(8 * i, 8 * j) for i in range(1, 6) for j in range(1, 8)]
+    pixels = rng.permutation(places)[:12] + rng.integers(-2, 3, (12, 2))
+    polarized = np.insert(0.05 * rng.normal(size=(12, 3)), 0, 1.0, axis=1)
+    stokes = np.geomspace(1.0, 1e-3, 12)[:, None] * polarized
+    sources = [(tuple(p), s) for p, s in zip(pixels.tolist(), stokes, strict=True)]
+    center = (2.0, -0.7)
+    img_xds, timing_df, _ = field.image(
+        [field.observe(sources=sources, center=center)],
+        center=center,
+        cycle_controls={
+            "max_cycles": 40,
+            "threshold": 1e-6,
+            "min_psf_fraction": 0.5,
+            "max_psf_fraction": 0.5,
+        },
+    )
+    assert timing_df.n_cycles.item() < 18
+    has_component = np.any(img_xds.SKY_MODEL.values[0, 0] != 0, axis=0)
+    assert has_component[tuple(pixels.T)].all() and has_component.sum() < 20
+    error = _largest(field.errors(img_xds, sources))
+    assert error["model"] < 1e-5 and error["restored"] < 1e-5, error
+
+
 @pytest.mark.parametrize("noise_threshold, flux", [(5.0, 0.004), (8.0, -0.004)])
 def test_the_automatic_mask_of_a_faint_polarization_plane(noise_threshold, flux):
     """In the first residual the beams bring five times the flux of the source in Stokes V

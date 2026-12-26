@@ -173,7 +173,7 @@ def test_a_channel_gets_its_best_sky_model_back():
             assert fields.get("n_model_updates_kept") == best
 
 
-@pytest.mark.parametrize("threshold, stop_code", [(0.0, 9), (6e-3, 2)])
+@pytest.mark.parametrize("threshold, stop_code", [(0.0, 9), (1e-3, 2)])
 def test_a_run_whose_last_model_update_is_worse(threshold, stop_code, monkeypatch):
     """Chi squared is made larger by hand after the last model update. The sky model of the
     one before comes back, but not if all planes have reached the threshold."""
@@ -206,10 +206,16 @@ def test_a_run_whose_last_model_update_is_worse(threshold, stop_code, monkeypatc
         np.testing.assert_array_equal(img_xds[name], expected[name])
 
 
-def test_a_run_that_gets_worse_ends_with_its_best_model():
+@pytest.mark.parametrize(
+    "refinement_fraction, largest_part", [(None, 0.02), (0.1, 0.03)]
+)
+def test_a_run_that_gets_worse_ends_with_its_best_model(
+    refinement_fraction, largest_part
+):
     """Nine equal antennas follow a field through the zenith for 14 minutes. Their beams make
     half a turn there, and the uv coverage is thin. The images do not tell that the sky model
-    gets worse: every change of it is taken as a whole."""
+    gets worse. With one level of the cleaning every change of it is taken as a whole, and
+    with two levels the last one of Stokes I is shortened."""
     center = (1.0, 0.6)
     ms_xdt = field.observe(
         beam_model_map=(0,) * 9,
@@ -224,7 +230,10 @@ def test_a_run_that_gets_worse_ends_with_its_best_model():
             [ms_xdt],
             center=center,
             gridder="w_projection",
-            cycle_controls={"max_cycles": max_cycles},
+            cycle_controls={
+                "max_cycles": max_cycles,
+                "refinement_fraction": refinement_fraction,
+            },
         )
 
     img_xds, timing_df, record = image(40)
@@ -235,9 +244,10 @@ def test_a_run_that_gets_worse_ends_with_its_best_model():
     values = fields["chi_squared"]
     assert fields["n_valid"] == [ms_xdt.VISIBILITY.size] * (n_best + 3)
     assert np.argmin(values[:-1]) == n_best and values[-1] == values[n_best]
-    assert values[n_best] < 0.02 * values[0]
+    assert values[n_best] < largest_part * values[0]
+    steps = [of_plane["model_step"] for of_plane in record.values()]
+    assert (steps[0] == 1.0) == (refinement_fraction is None) and steps[1:] == [1.0] * 3
     for key, of_plane in record.items():
-        assert of_plane["model_step"] == 1.0
         assert of_plane["stop_code"].imaging == 5, key
         assert of_plane["chi_squared"] == values
 

@@ -3,7 +3,6 @@
 import functools
 
 import numpy as np
-import toolviper.utils.logger as logger
 
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.image_analysis.image_statistics import (
@@ -166,20 +165,31 @@ def model_update_by_regions(
         )
         for name, value in found.items():
             results.setdefault(name, np.zeros(planes, np.int64))[plane] = value
-    n_diverged = results["n_diverged_windows"]
-    if n_diverged.any():
-        # The caller sees one part of the image, and only this model update. A warning for
-        # the whole run comes from its record (wide_field_warnings).
-        logger.debug(
-            f"The deconvolver {deconvolver!r} diverged in windows of a mosaic: "
-            + ", ".join(
-                f"{n_diverged[plane]} in the plane {plane}"
-                for plane in map(tuple, np.argwhere(n_diverged).tolist())
-            )
-            + " (time, channel, polarization)."
-        )
     results["diverged"] = results["stop_code"] == MODEL_UPDATE_DIVERGENCE
     return results
+
+
+def diverged_windows_message(deconvolver, n_diverged_windows):
+    """What a model update tells of the windows of a mosaic in which it diverged.
+
+    Parameters
+    ----------
+    deconvolver : str
+    n_diverged_windows : numpy.ndarray of int, [time, frequency, polarization]
+        At least one is above 0.
+
+    Returns
+    -------
+    str
+    """
+    return (
+        f"The deconvolver {deconvolver!r} diverged in windows of a mosaic: "
+        + ", ".join(
+            f"{n_diverged_windows[plane]} in the plane {plane}"
+            for plane in map(tuple, np.argwhere(n_diverged_windows).tolist())
+        )
+        + " (time, channel, polarization)."
+    )
 
 
 def largest_window(deconvolver, squares, shape):
@@ -235,6 +245,9 @@ def _clean_plane(
 ):
     """Clean the squares of a plane with ``clean``. Returns the sums of what it returns, and
     ``n_diverged_windows``."""
+    total = {"iterations_performed": 0, "n_diverged_windows": 0}
+    if max_iter <= 0:
+        return {**total, "stop_code": MODEL_UPDATE_CONTINUE}
     first, last = squares[:, ::2], squares[:, 1::2]
 
     def largest_residual(square):
@@ -242,7 +255,7 @@ def _clean_plane(
         return plane_abs_max(residual[pixels], None if mask is None else mask[pixels])
 
     largest = np.array([largest_residual(square) for square in range(len(squares))])
-    total, codes = {"iterations_performed": 0, "n_diverged_windows": 0}, []
+    codes = []
     while max_iter > total["iterations_performed"]:
         # One that is not a number is the first. The deconvolver then does nothing.
         square = np.argmax(largest)

@@ -660,9 +660,13 @@ def complete_cycle_control_params(cycle_control_params, wide_field, deconvolver=
     dict
         A new dict. With ``wide_field`` the keys of
         :data:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics.WIDE_FIELD_CYCLE_CONTROL`
-        that are missing have the values from there.
+        that are missing have the values from there. But a missing ``refinement_fraction``
+        is ``None`` without a ``threshold`` above 0 for every plane: the cycles do not end at
+        the noise then, and two levels clean more of it than one.
     """
     defaults = dict(WIDE_FIELD_CYCLE_CONTROL) if wide_field else {}
+    if wide_field and not np.all(cycle_control_params.get("threshold", 0)):
+        defaults["refinement_fraction"] = None
     if deconvolver in DECONVOLVERS:
         own_controls = DECONVOLVERS[deconvolver].own_controls
         for other in DECONVOLVERS.values():
@@ -699,6 +703,7 @@ def make_cycle_control_state_from_params(cycle_control_params):
             "polarization_threshold_fraction",
             POLARIZATION_THRESHOLD_FRACTION,
         ),
+        refinement_fraction=cycle_control_params.get("refinement_fraction"),
     )
 
 
@@ -798,6 +803,7 @@ def make_cycle_control_state(
     max_cycles_divergence: int = -1,
     threshold_tolerance: float = THRESHOLD_TOLERANCE,
     polarization_threshold_fraction: float = POLARIZATION_THRESHOLD_FRACTION,
+    refinement_fraction: float | None = None,
 ):
     """
     Make the cycle control state from deconvolution parameters.
@@ -874,6 +880,12 @@ def make_cycle_control_state(
         every plane its own level (default:
         ``POLARIZATION_THRESHOLD_FRACTION``, 0)
 
+    refinement_fraction : float, optional
+        The part of the peak residual down to which a model update cleans the point
+        sources that the sky model has already
+        (:func:`refinement_threshold_per_cycle`), above 0 and at most 1 (default:
+        None, no such level)
+
     Returns:
     --------
     cycle_control_state : dict
@@ -911,6 +923,7 @@ def make_cycle_control_state(
         ``threshold_sigma``                       float          N-sigma threshold for stopping
         ``threshold_tolerance``                   float          Relative tolerance of the threshold stop
         ``polarization_threshold_fraction``       float          Lowest ``threshold_per_cycle``, as a fraction of the highest level
+        ``refinement_fraction``                   float or None  Part of the peak down to which the known point sources are cleaned
         ``gain``                                  float          CLEAN loop gain
         ``psf_sidelobe_factor``                   float          Factor on the PSF sidelobe that gives the PSF fraction
         ``min_psf_fraction``                      float          Lower clamp of the PSF fraction
@@ -932,6 +945,7 @@ def make_cycle_control_state(
         If ``max_cycles_divergence`` is not -1 or a positive integer, if
         ``threshold_tolerance`` is not a finite number >= 0, if
         ``polarization_threshold_fraction`` is not a finite number in [0, 1], if
+        ``refinement_fraction`` is out of its range, if
         one of the entropy parameters has a wrong type or value, if
         ``max_cycles`` is neither an integer >= -1 nor ``"auto"``, or if
         it is ``"auto"`` with a ``max_psf_fraction`` of 1 or more (the
@@ -973,6 +987,7 @@ def make_cycle_control_state(
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_fraction,
         check_nonnegative,
+        check_refinement_fraction,
     )
 
     try:
@@ -986,6 +1001,7 @@ def make_cycle_control_state(
         check_fraction(
             "polarization_threshold_fraction", polarization_threshold_fraction
         )
+        check_refinement_fraction(refinement_fraction)
     except TypeError as error:
         raise ValueError(str(error)) from error
     cycle_control_state["max_cycles_divergence"] = int(max_cycles_divergence)
@@ -1012,6 +1028,9 @@ def make_cycle_control_state(
     )
     cycle_control_state["polarization_threshold_fraction"] = float(
         polarization_threshold_fraction
+    )
+    cycle_control_state["refinement_fraction"] = (
+        None if refinement_fraction is None else float(refinement_fraction)
     )
 
     # CLEAN parameters
@@ -1161,17 +1180,18 @@ def _plane_threshold_per_cycle(cycle_control_state, key, fields, shared_levels):
 
 
 def _planes_at_rest(cycle_control_state, imaging_dict):
-    """The planes without a stop code for which a model update has nothing to do.
+    """The planes without a stop code that no further model update brings to an end.
 
     ``imaging_dict`` holds the statistics of a residual, and
     ``stop_code_imaging`` of the state the stop codes of its planes. A time and
     channel is at rest when none of its planes without a stop code has a peak
-    above its ``threshold_per_cycle``: a model update would subtract nothing,
-    and another imaging cycle would find the same residual and the same
-    thresholds. Asp can still subtract a smooth component there by its
-    significance (``asp_scale_significance``); like the ``threshold`` stop, this
-    test does not look at it. Empty with a ``polarization_threshold_fraction``
-    of 0.
+    above its ``threshold_per_cycle``. The level that they share is then that of
+    a brighter plane, which has ended: no model update lowers it any more, so
+    none looks for new sources in the planes that are left. It could still
+    subtract something from sources that the sky model has already
+    (``refinement_fraction``), and Asp a smooth component by its significance
+    (``asp_scale_significance``); like the ``threshold`` stop, this test does not
+    look at that. Empty with a ``polarization_threshold_fraction`` of 0.
 
     Returns
     -------
@@ -1578,6 +1598,41 @@ def per_plane_threshold_per_cycle(
     return threshold_per_cycle
 
 
+def refinement_threshold_per_cycle(
+    cycle_control_state, imaging_dict, threshold_per_cycle
+):
+    """The level of a model update for the point sources that the sky model has already.
+
+    It is ``threshold_per_cycle`` (:func:`per_plane_threshold_per_cycle`) with
+    ``refinement_fraction`` as the PSF fraction, if this is lower. So ``threshold`` and
+    ``polarization_threshold_fraction`` limit it, too.
+
+    Parameters
+    ----------
+    cycle_control_state : dict
+        Cycle control state (:func:`make_cycle_control_state`).
+    imaging_dict : dict
+        Statistics of the residual that the model update starts from.
+    threshold_per_cycle : numpy.ndarray
+        ``(ntime, nchan, npol)`` in Jy: the level for the other sources
+        (:func:`get_per_cycle_limits`).
+
+    Returns
+    -------
+    numpy.ndarray or None
+        ``(ntime, nchan, npol)`` in Jy, never above ``threshold_per_cycle``;
+        ``None`` if ``refinement_fraction`` is ``None``.
+    """
+    fraction = cycle_control_state["refinement_fraction"]
+    if fraction is None:
+        return None
+    controls = {"min_psf_fraction": fraction, "max_psf_fraction": fraction}
+    return np.minimum(
+        threshold_per_cycle,
+        per_plane_threshold_per_cycle(cycle_control_state | controls, imaging_dict),
+    )
+
+
 def resolve_max_cycles(
     cycle_control_state, imaging_dict, sensitivity=None, mask_pixels=None
 ):
@@ -1770,7 +1825,8 @@ def check_convergence(
        Stokes plane). With a ``polarization_threshold_fraction`` above 0 the
        stop also comes before a further model update, for all planes of a time
        and channel that are left, once none of them has a peak above its
-       ``threshold_per_cycle``: the model update would subtract nothing.
+       ``threshold_per_cycle``: a brighter plane that has ended sets this
+       level, so no model update lowers it any more.
 
     Model update Stopping Criteria:
     -------------------------------
@@ -1983,9 +2039,10 @@ def record_model_update(
     the residual the next residual update recomputes.
 
     A plane of a mosaic that is cleaned in windows has the code of divergence if
-    one of them diverged (``n_diverged_windows``). If its peak got smaller all the
-    same, from ``start_peakres`` to ``peakres``, its run of diverged model updates
-    ends.
+    one of them diverged (``n_diverged_windows``). A window counts only if it
+    diverged in a search for new sources, not in a step at the known point sources
+    (``refinement_fraction``). If the peak of the plane got smaller all the same,
+    from ``start_peakres`` to ``peakres``, its run of diverged model updates ends.
 
     A model update without an iteration makes no progress in a plane. With a
     ``polarization_threshold_fraction`` above 0 this is a model update that
@@ -2360,6 +2417,7 @@ def get_state(cycle_control_state) -> dict[str, Any]:
         "polarization_threshold_fraction": cycle_control_state[
             "polarization_threshold_fraction"
         ],
+        "refinement_fraction": cycle_control_state["refinement_fraction"],
         "gain": cycle_control_state["gain"],
         "psf_sidelobe_factor": cycle_control_state["psf_sidelobe_factor"],
         "min_psf_fraction": cycle_control_state["min_psf_fraction"],

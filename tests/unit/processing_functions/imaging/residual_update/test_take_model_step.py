@@ -215,6 +215,7 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
                 "max_psf_fraction": 0.05,
                 "psf_region_size": None,
                 "max_cycles": max_cycles,
+                "refinement_fraction": None,
             },
         )
         errors = field.errors(img_xds, sources)
@@ -288,7 +289,11 @@ def test_a_plane_whose_change_has_no_useful_part_stops(measurement_set, monkeypa
     img_xds, _, record = field.image(
         [measurement_set],
         gridder="w_projection",
-        cycle_controls={"max_cycles": 6, "polarization_threshold_fraction": 0.0},
+        cycle_controls={
+            "max_cycles": 6,
+            "polarization_threshold_fraction": 0.0,
+            "refinement_fraction": None,
+        },
     )
     after_first, _, after_wrong_second = models[:3]
     assert np.any(after_wrong_second != after_first)

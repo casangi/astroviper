@@ -153,6 +153,11 @@ merges them without changing the caller's dictionary. With `beam_models`, those 
 sidelobes, and Q, U and V have sources of both signs. A `sidelobe_threshold` of `None` is
 refused without `beam_models`.
 
+A deconvolver without the control `refinement_fraction` (Asp) refuses it, also `None`. An
+imager whose model updates have one level (`uses_refinement_fraction = False`) refuses a
+number. It may be above `min_psf_fraction`: the lower level is then `threshold_per_cycle`
+itself.
+
 ## Beam models of the antennas
 
 `wide_field.py` has the checks for `beam_models`, in two parts:

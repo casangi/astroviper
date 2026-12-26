@@ -11,6 +11,7 @@ class DeconvolverHogbomManyThreads(DeconvolverPixels):
     name = "hogbom_many_threads"
     imaging_kinds = ("cube",)
     label = "Högbom (many threads)"
+    own_controls = ("refinement_fraction", "refinement_threshold_per_cycle")
     records_iteration_history = True
     subtracts_double_size_psf = True
     changes_one_pixel_per_iteration = True

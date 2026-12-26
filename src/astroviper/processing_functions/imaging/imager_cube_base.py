@@ -17,6 +17,7 @@ class ImagerCube(Imager):
     """
 
     imaging_kind = "cube"
+    uses_refinement_fraction = True
     images_channels = True
 
     @staticmethod

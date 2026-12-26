@@ -58,6 +58,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (  # Sto
     plot_convergence_history,
     record_model_update,
     record_peaks_without_mask,
+    refinement_threshold_per_cycle,
     reset,
     reset_stopcode,
     resolve_max_cycles,
@@ -405,6 +406,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "residual_snr",
             "model_update_stop_code",
             "threshold_per_cycle",
+            "refinement_threshold_per_cycle",
             *RESIDUAL_STATISTICS,
             *(f"start_{field}" for field in RESIDUAL_STATISTICS),
             *ITERATION_HISTORY_FIELDS,
@@ -4080,25 +4082,103 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
                 make_cycle_control_state(**{name: value})
 
 
+class TestRefinementFraction(unittest.TestCase):
+    """``refinement_fraction``: the second level of a model update."""
+
+    def test_the_level_of_every_plane(self):
+        """max(fraction * peak, fraction * highest peak * polarization_threshold_fraction,
+        threshold), never above the first level."""
+        peaks = np.array([[[1.0, -0.04, 0.3, 0.0], [0.02, 0.5, -0.06, 1e-3]]])
+        highest = np.array([[[1.0], [0.5]]])
+        record = TestPolarizationThresholdFraction._record(peaks)
+        for threshold in (0.0, [2e-1, 1e-3, 4e-2, 3e-2]):
+            controller = make_cycle_control_state(
+                threshold=threshold,
+                min_psf_fraction=0.5,
+                polarization_threshold_fraction=0.5,
+                refinement_fraction=0.1,
+            )
+            first = get_per_cycle_limits(controller, record)[1]
+            level = refinement_threshold_per_cycle(controller, record, first)
+            expected = np.maximum(0.1 * np.abs(peaks), 0.05 * highest)
+            np.testing.assert_allclose(
+                level, np.maximum(expected, threshold), rtol=1e-14
+            )
+            self.assertTrue((level <= first).all() and (level < first).any())
+
+    def test_state_and_default(self):
+        name = "refinement_fraction"
+        self.assertIsNone(get_state(make_cycle_control_state())[name])
+        record = TestPolarizationThresholdFraction._record(np.ones((1, 1, 1)))
+        controller = make_cycle_control_state(min_psf_fraction=0.05)
+        first = get_per_cycle_limits(controller, record)[1]
+        self.assertIsNone(refinement_threshold_per_cycle(controller, record, first))
+        controller = make_cycle_control_state(
+            min_psf_fraction=0.05, refinement_fraction=np.float32(0.5)
+        )
+        self.assertEqual(get_state(controller)[name], 0.5)
+        self.assertIs(type(controller[name]), float)
+        # Above the first level it is this level.
+        np.testing.assert_array_equal(
+            refinement_threshold_per_cycle(controller, record, first), first
+        )
+
+    def test_invalid_values_are_refused(self):
+        for value in (0, -0.1, 1.01, np.nan, True, "0.1", [0.1]):
+            with self.assertRaisesRegex(
+                ValueError, "refinement_fraction.*" + re.escape(repr(value))
+            ):
+                make_cycle_control_state(
+                    min_psf_fraction=0.5, refinement_fraction=value
+                )
+
+
 def test_defaults_with_beam_models():
     """They fill what the user did not give, in a new dict."""
-    given = {"gain": 0.1, "primary_beam_limit": 0.2}
+    given = {"gain": 0.1, "primary_beam_limit": 0.2, "threshold": 1e-3}
     others = {
         "polarization_threshold_fraction": 0.5,
         "min_psf_fraction": 0.5,
+        "refinement_fraction": 0.1,
         "asp_residual_component_positive_only": None,
     }
     assert complete_cycle_control_params(given, wide_field=False) == given
     assert complete_cycle_control_params(given, wide_field=True) == given | others
-    assert complete_cycle_control_params({}, wide_field=True) == {
+    assert complete_cycle_control_params({"threshold": 1e-3}, wide_field=True) == {
+        "threshold": 1e-3,
         "primary_beam_limit": 0.05,
         **others,
     }
-    assert given == {"gain": 0.1, "primary_beam_limit": 0.2}
+    assert given == {"gain": 0.1, "primary_beam_limit": 0.2, "threshold": 1e-3}
     # The check refuses a control that only another deconvolver has.
-    for deconvolver, n_of_others in (("asp", 0), ("hogbom", 1)):
-        completed = complete_cycle_control_params(given, True, deconvolver)
-        assert len(completed) == len(given | others) - n_of_others
+    for deconvolver, name in (
+        ("asp", "refinement_fraction"),
+        ("hogbom", "asp_residual_component_positive_only"),
+        ("hogbom_many_threads", "asp_residual_component_positive_only"),
+    ):
+        for threshold in (1e-3, 0):
+            params = given | {"threshold": threshold}
+            completed = complete_cycle_control_params(params, True, deconvolver)
+            assert completed.keys() == (given | others).keys() - {name}
+
+
+def test_the_second_level_needs_a_threshold():
+    """Without one for every plane the default is one level. A given value stays."""
+    for given, expected in (
+        ({"threshold": 1e-3}, 0.1),
+        ({"threshold": [1e-3, 1e-4]}, 0.1),
+        ({"threshold": [1e-3, 0]}, None),
+        ({"threshold": np.array([[1e-3, 1e-4], [1e-3, 0.0]])}, None),
+        ({"threshold": 0.0}, None),
+        ({}, None),
+    ):
+        assert complete_cycle_control_params(given, wide_field=False) == given
+        completed = complete_cycle_control_params(given, wide_field=True)
+        assert completed["refinement_fraction"] == expected
+        given = given | {"refinement_fraction": 0.2}
+        assert (
+            complete_cycle_control_params(given, wide_field=True) == completed | given
+        )
 
 
 def test_the_peak_of_a_plane_with_an_empty_mask():

@@ -154,10 +154,19 @@ and parallactic angle.
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
   (`WIDE_FIELD_CYCLE_CONTROL`). So has the automatic mask (`WIDE_FIELD_AUTO_MASK`):
-  it starts at 2 times the largest sidelobe, because a model update does not clean deeper,
-  and always takes the strongest unresolved source. It also takes the negative sources of
-  Q, U and V. With the levels of `tclean` it is empty where the largest sidelobe is above
-  0.25, as in a snapshot.
+  it starts at 2 times the largest sidelobe, because a model update does not look for new
+  sources deeper, and always takes the strongest unresolved source. It also takes the
+  negative sources of Q, U and V. With the levels of `tclean` it is empty where the largest
+  sidelobe is above 0.25, as in a snapshot.
+- So each model update leaves half of every source, and a field with many sources would
+  need many updates. `model_update/model_update_levels.py` cleans the point sources that
+  the sky model has already deeper (`refinement_fraction`), and looks for new ones in
+  small steps. A component in extended emission is no point source: cleaned deeper, it
+  would get the flux of the pixels beside it. So would one beside a source that lies
+  between the pixels. The slope of the residual shows how far away the source is. The
+  deconvolver gets each step as a mask and a level, so its kernels know nothing of this.
+  Only for deconvolvers that clean single pixels: Asp gives a source components of another
+  size in each update.
 - For the same reason a change of the model can be too long, most of all where the
   emission is extended: then the residual grows from cycle to cycle. `imaging_cycle`
   calls `remember_model_step` before each model update and `take_model_step` after the
@@ -254,8 +263,9 @@ FFTs and the factor of the layer.
 - A window that diverges is cleaned again up to its smallest residual. If its components
   were all dropped, the next model update would do the same. If they were all kept, the
   whole image could diverge. The record has the number of these windows
-  (`n_diverged_windows`). `max_cycles_divergence` counts such a model update only if the
-  residual of the plane did not get smaller.
+  (`n_diverged_windows`), without those of a step at the known point sources: its few
+  pixels tell nothing about the depth of the model update. `max_cycles_divergence` counts
+  such a model update only if the residual of the plane did not get smaller.
 - The PSF of a region is moved to each source of the region, so it is made for places
   beside the image, too. The weight sums get a `margin` for them. The image itself keeps
   the normalization without the margin: `PRIMARY_BEAM` does not depend on the regions.

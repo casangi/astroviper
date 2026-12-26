@@ -3,6 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check.common import (
+    configured_imager,
     require_boolean,
     require_integer,
     require_mapping,
@@ -191,6 +192,10 @@ def check_model_update(config, *, mode, require_complete=False):
     for name in ("threshold", "threshold_per_cycle"):
         if name in controls:
             check_nonnegative(name, controls[name])
+    if controls.get("refinement_threshold_per_cycle") is not None:
+        check_nonnegative(
+            "refinement_threshold_per_cycle", controls["refinement_threshold_per_cycle"]
+        )
 
     # --- Per-plane control geometry ---
     # Valid values with the wrong number of planes cannot drive the controller.
@@ -323,6 +328,15 @@ def check_model_update(config, *, mode, require_complete=False):
         check_primary_beam_limit(controls["primary_beam_limit"])
     if controls.get("min_psf_fraction", 0.05) > controls.get("max_psf_fraction", 0.8):
         raise ValueError("min_psf_fraction must not exceed max_psf_fraction.")
+    if controls.get("refinement_fraction") is not None:
+        check_refinement_fraction(controls["refinement_fraction"])
+        imager = configured_imager(config, mode=mode)
+        if imager is not None and not imager.uses_refinement_fraction:
+            raise ValueError(
+                f"refinement_fraction={controls['refinement_fraction']!r} is not used by "
+                f"the imager {imager.name!r}, whose model updates have one level. Leave "
+                "it out."
+            )
     for name in ("threshold_sigma", "threshold_tolerance", "psf_sidelobe_factor"):
         if name in controls:
             check_nonnegative(name, controls[name], scalar=True)
@@ -566,7 +580,12 @@ def _check_control_shapes(controls, image_params, *, mode):
 
     # Per-cycle arrays use native (time, frequency, polarization) order.
     # Continuum's Taylor stack has one effective frequency plane.
-    for name in ("max_iter_per_cycle_updated", "threshold_per_cycle", "max_iter"):
+    for name in (
+        "max_iter_per_cycle_updated",
+        "threshold_per_cycle",
+        "refinement_threshold_per_cycle",
+        "max_iter",
+    ):
         if name not in controls or np.ndim(controls[name]) == 0:
             continue
         shape = np.shape(controls[name])
@@ -1549,6 +1568,31 @@ def check_fraction(name, value):
         raise ValueError(message) from error
     if not 0 <= fraction <= 1:
         raise ValueError(message)
+
+
+def check_refinement_fraction(refinement_fraction):
+    """Require ``None`` or a fraction above 0 and at most 1.
+
+    Parameters
+    ----------
+    refinement_fraction : float or None
+        The part of the peak residual down to which a model update cleans the point
+        sources that the sky model has already; ``None`` for no such level.
+
+    Raises
+    ------
+    TypeError
+        The value is not a real scalar.
+    ValueError
+        The value is not finite or out of its range.
+    """
+    if refinement_fraction is None:
+        return
+    check_fraction("refinement_fraction", refinement_fraction)
+    if refinement_fraction == 0:
+        raise ValueError(
+            "refinement_fraction=0 must be above 0. None cleans down to one level."
+        )
 
 
 def check_deconvolver(deconvolver, *, mode):

@@ -88,6 +88,11 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           threshold of each plane for this model update, as the cycle
           controller sets it. Not filled in here; without it the model update
           uses ``threshold``.
+        - ``refinement_threshold_per_cycle`` : float or ``(nt, nf, np)`` array,
+          the lower level of the point sources that the model has already
+          (:mod:`~astroviper.processing_functions.imaging.model_update.model_update_levels`),
+          as the cycle controller sets it. Hogbom only, read by
+          :func:`deconvolve` only. Without it a model update has one level.
         - ``primary_beam_limit`` : float in ``[0, 1]``, primary-beam mask
           cutoff: no pixel with a smaller primary beam is cleaned (used to build the
           deconvolution mask, *not* the deconvolver stopping threshold).
@@ -446,10 +451,10 @@ def create_imaging_dict(
         Name of the modified output data group whose ``"sky"`` key
         resolves to the post-CLEAN model variable.
     deconvolve_params : dict
-        Validated deconvolution parameter dict; ``max_iter`` and ``gain`` are
-        recorded per plane, along with the ``threshold_per_cycle`` each plane
-        was cleaned to (the per-plane array or scalar in the dict, else the
-        absolute ``threshold``).
+        Validated deconvolution parameter dict; ``max_iter``, ``gain`` and, for
+        two levels, ``refinement_fraction`` are recorded per plane, along with
+        the ``threshold_per_cycle`` each plane was cleaned to (the per-plane
+        array or scalar in the dict, else the absolute ``threshold``).
     selected_calculations : dict
         Precomputed inputs for the return dict. Required keys:
 
@@ -540,6 +545,11 @@ def create_imaging_dict(
     if threshold_per_cycle_used is None:
         threshold_per_cycle_used = deconvolve_params.get("threshold", None)
     threshold_per_cycle_is_per_plane = np.ndim(threshold_per_cycle_used) > 0
+    refinement_threshold = deconvolve_params.get("refinement_threshold_per_cycle")
+    if refinement_threshold is not None:
+        refinement_threshold = np.broadcast_to(
+            refinement_threshold, residual_arr.shape[:3]
+        )
 
     imaging_dict = {}
 
@@ -584,6 +594,14 @@ def create_imaging_dict(
                     "peakres_nomask": peakres_nomask,
                     "masksum": int(masksum[tt, nn, pp]),
                 }
+                if refinement_threshold is not None:
+                    returnvals["refinement_threshold_per_cycle"] = float(
+                        refinement_threshold[tt, nn, pp]
+                    )
+                    if "refinement_fraction" in deconvolve_params:
+                        returnvals["refinement_fraction"] = deconvolve_params[
+                            "refinement_fraction"
+                        ]
                 if stop_code is not None:
                     # The code of every model update; ``stop_code`` keeps
                     # only that of the last one that ran.
@@ -882,36 +900,73 @@ def deconvolve(
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
     )
+    from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+        diverged_windows_message,
+        model_update_by_regions,
+    )
+    from astroviper.processing_functions.imaging.model_update.model_update_levels import (
+        model_update_in_levels,
+    )
 
-    if region_psf_xds is None:
-        results = DECONVOLVERS[deconvolver].deconvolve(
+    def clean(mask_cube, max_iter_per_cycle_updated, threshold_per_cycle):
+        """Run the deconvolver once for all planes."""
+        if region_psf_xds is not None:
+            return model_update_by_regions(
+                deconvolver,
+                region_psf_xds,
+                residual_arr,
+                model_arr,
+                mask_cube,
+                max_iter_per_cycle_updated,
+                threshold_per_cycle,
+                deconvolve_params,
+                processing_function_threads,
+                kernels=kernels,
+            )
+        return DECONVOLVERS[deconvolver].deconvolve(
             residual_cube=residual_arr,
             psf_cube=psf_arr,
             model_cube=model_arr,
-            deconvolve_params=deconvolve_params,
+            deconvolve_params={
+                **deconvolve_params,
+                "max_iter_per_cycle_updated": max_iter_per_cycle_updated,
+                "threshold_per_cycle": threshold_per_cycle,
+            },
             processing_function_threads=processing_function_threads,
-            mask_cube=mask_arr,
+            mask_cube=mask_cube,
             kernels=kernels,
             input_checked=True,
         )
-    else:
-        from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
-            model_update_by_regions,
-        )
 
-        results = model_update_by_regions(
-            deconvolver,
-            region_psf_xds,
+    limits = _per_plane_per_cycle_limits(
+        deconvolve_params, *residual_arr.shape[:3], np.float64
+    )
+    refinement_threshold = deconvolve_params.get("refinement_threshold_per_cycle")
+    if refinement_threshold is None:
+        results = clean(mask_arr, *limits)
+    else:
+        _check_mask_type(mask_arr)
+        role = "beam_fit_params_point_spread_function"
+        if role not in data_group_in:
+            raise ValueError(
+                "refinement_threshold_per_cycle needs the clean beam, but the data group "
+                f"{image_data_group_in_name!r} has no {role!r}."
+            )
+        results = model_update_in_levels(
+            clean,
             residual_arr,
             model_arr,
-            mask_arr,
-            *_per_plane_per_cycle_limits(
-                deconvolve_params, *residual_arr.shape[:3], np.float64
-            ),
-            deconvolve_params,
-            processing_function_threads,
-            kernels=kernels,
+            _mask_in_box(mask_arr, deconvolve_params["clean_box"], residual_arr.shape),
+            *limits,
+            np.broadcast_to(refinement_threshold, residual_arr.shape[:3]),
+            img_xds[data_group_in[role]].values,
+            [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")],
         )
+    n_diverged_windows = results.get("n_diverged_windows")
+    if n_diverged_windows is not None and n_diverged_windows.any():
+        # The caller sees one part of the image, and only this model update. A warning for
+        # the whole run comes from its record (wide_field_warnings).
+        logger.debug(diverged_windows_message(deconvolver, n_diverged_windows))
 
     iters = np.asarray(results["iterations_performed"])
     # Every Hogbom component is a point.
@@ -951,24 +1006,53 @@ def deconvolve(
     return imaging_dict
 
 
+def _check_mask_type(mask_cube):
+    """Refuse a clean mask that the Hogbom binding refuses. The steps of a model update give
+    the binding masks of their own, so it does not see this one."""
+    if mask_cube is None:
+        return
+    if mask_cube.dtype != bool:
+        raise RuntimeError(
+            f"mask has wrong dtype; expected bool, got {mask_cube.dtype}; no implicit "
+            "conversion is performed"
+        )
+    if not mask_cube.flags.c_contiguous:
+        raise RuntimeError("mask must be C-contiguous (no copy is made)")
+
+
+def _slices_of_box(clean_box, ny, nx):
+    """The rows and the columns of ``clean_box`` in an image of ``ny`` x ``nx`` pixels."""
+    xbeg, xend, ybeg, yend = (-1, -1, -1, -1) if clean_box is None else clean_box
+    xbeg = 0 if xbeg == -1 else max(0, min(xbeg, nx - 1))
+    xend = nx if xend == -1 else max(xbeg + 1, min(xend, nx))
+    ybeg = 0 if ybeg == -1 else max(0, min(ybeg, ny - 1))
+    yend = ny if yend == -1 else max(ybeg + 1, min(yend, ny))
+    return slice(ybeg, yend), slice(xbeg, xend)
+
+
+def _mask_in_box(mask_cube, clean_box, shape):
+    """The clean mask of a cube of ``shape`` without the pixels outside of ``clean_box``. It
+    is ``mask_cube`` itself, which can be ``None``, if the box is the whole image."""
+    box = _slices_of_box(clean_box, *shape[-2:])
+    if box == _slices_of_box(None, *shape[-2:]):
+        return mask_cube
+    in_box = np.zeros(shape, dtype=bool)
+    in_box[(..., *box)] = True if mask_cube is None else mask_cube[(..., *box)]
+    return in_box
+
+
 def _hogbom_peak_cube(residual_cube, mask_cube, clean_box):
     """Return the absolute residual peak in each CLEAN search region.
 
     Every plane is scanned in blocks of rows, so no copy of the cube or of a
     plane is made.
     """
-    _, _, _, ny, nx = residual_cube.shape
-    xbeg, xend, ybeg, yend = clean_box
-    xbeg = 0 if xbeg == -1 else max(0, min(xbeg, nx - 1))
-    xend = nx if xend == -1 else max(xbeg + 1, min(xend, nx))
-    ybeg = 0 if ybeg == -1 else max(0, min(ybeg, ny - 1))
-    yend = ny if yend == -1 else max(ybeg + 1, min(yend, ny))
-
+    box = _slices_of_box(clean_box, *residual_cube.shape[-2:])
     plane_shape = residual_cube.shape[:-2]
     peak = np.zeros(plane_shape, dtype=np.float64)
     for index in np.ndindex(plane_shape):
-        plane = residual_cube[index][ybeg:yend, xbeg:xend]
-        mask = None if mask_cube is None else mask_cube[index][ybeg:yend, xbeg:xend]
+        plane = residual_cube[index][box]
+        mask = None if mask_cube is None else mask_cube[index][box]
         # np.where(mask, |residual|, 0).max(): NaN propagates, 0 if none selected
         peak[index] = imgstats.plane_abs_max(plane, mask=mask)
     return peak

@@ -93,6 +93,8 @@ FIELD_ACCUM = {
     "residual_snr",  # Peak / RMS of the residual at the start of each cycle
     "model_update_stop_code",  # Stop code of the deconvolver in each model update
     "threshold_per_cycle",  # Threshold each model update cleaned to (Jy)
+    # Level of the point sources that were in the sky model already (Jy)
+    "refinement_threshold_per_cycle",
     "gridded_model_flux",  # Model flux the degridder predicted for the residual (Jy)
     *RESIDUAL_STATISTICS,
     *(f"start_{field}" for field in RESIDUAL_STATISTICS),

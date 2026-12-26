@@ -19,6 +19,7 @@ from astroviper.processing_functions.imaging.config_check import (
         ("threshold", np.ones((1, 1, 2))),
         ("threshold_per_cycle", np.ones((1, 2))),
         ("threshold_per_cycle", np.ones((1, 2, 2))),
+        ("refinement_threshold_per_cycle", np.ones((1, 2, 2))),
         ("max_iter_per_cycle_updated", np.ones((2, 1, 2), dtype=int)),
         ("max_iter", [1, 2]),
     ],

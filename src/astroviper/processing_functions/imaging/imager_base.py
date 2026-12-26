@@ -27,6 +27,9 @@ class Imager(metaclass=Interface):
         ``"single_field"`` or ``"mosaic"``.
     continuum_mode : str or None
         The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
+    uses_refinement_fraction : bool
+        Whether its model updates clean the point sources that they know deeper than the
+        rest (``cycle_control_params["refinement_fraction"]``).
     images_channels : bool or None
         Whether the imager forms one image per channel (a cube and an MVC
         continuum image, whose map tasks drop the channel-sized variables
@@ -60,6 +63,7 @@ class Imager(metaclass=Interface):
     imaging_kind = None
     field_layout = None
     continuum_mode = None
+    uses_refinement_fraction = False
     images_channels = None
     own_params = ()
     gridded_data_group_name = None

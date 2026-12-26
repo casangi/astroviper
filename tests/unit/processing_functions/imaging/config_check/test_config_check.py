@@ -251,6 +251,7 @@ def test_supported_continuum_model_configs(deconvolver, nterms):
         ("threshold", None, TypeError),
         ("threshold_per_cycle", None, TypeError),
         ("threshold_per_cycle", [0, -1], ValueError),
+        ("refinement_threshold_per_cycle", -1e-3, ValueError),
     ],
 )
 def test_model_thresholds(name, value, error):

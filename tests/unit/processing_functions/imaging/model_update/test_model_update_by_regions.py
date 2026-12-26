@@ -65,14 +65,18 @@ def _image():
         "sky": "SKY_RESIDUAL",
         "point_spread_function": "PSF",
         "max_sidelobe_point_spread_function": "SIDE_LOBE",
+        "beam_fit_params_point_spread_function": "BEAM",
         "mask": "MASK",
         "primary_beam": "PRIMARY_BEAM",
     }
+    # The width of the PSF follows from that of its (u, v) points.
+    beam = 1e-4 * np.array([1.0, 1.0, 0.0]) * np.sqrt(2 * np.log(2)) / (np.pi * 0.09)
     img_xds = xr.Dataset(
         {
             "SKY_RESIDUAL": (DIMS, residual),
             "PSF": (DIMS, np.broadcast_to(psf_of_image, residual.shape).copy()),
             "SIDE_LOBE": (DIMS[:3], np.full((1, 1, 2), 0.3)),
+            "BEAM": ((*DIMS[:3], "beam_params_label"), np.tile(beam, (1, 1, 2, 1))),
             "MASK": (DIMS, mask),
             "PRIMARY_BEAM": (DIMS, np.ones(residual.shape, np.float32)),
         },
@@ -88,9 +92,12 @@ def _image():
     return img_xds, psf
 
 
-@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
-def test_one_region_is_the_model_update_of_the_image(deconvolver):
-    """The same bits and the same record, also when a model exists."""
+@pytest.mark.parametrize(
+    "deconvolver, lower_level", [("hogbom", None), ("hogbom", 0.1), ("asp", None)]
+)
+def test_one_region_is_the_model_update_of_the_image(deconvolver, lower_level):
+    """The same bits and the same record, also when a model exists, and in the steps of two
+    levels, of which one diverges."""
     of_image, psf = _image()
     of_region = of_image.copy(deep=True)
     n_l, n_m = of_image.sizes["l"], of_image.sizes["m"]
@@ -109,6 +116,8 @@ def test_one_region_is_the_model_update_of_the_image(deconvolver):
             "max_iter_per_cycle_updated": max_iter,
             "threshold_per_cycle": threshold,
         }
+        if lower_level is not None:
+            params["refinement_threshold_per_cycle"] = lower_level * threshold
         expected = deconvolve(of_image, deconvolver, {**params, **without})
         found, timing_df = IMAGERS["cube_mosaic"].model_update(
             of_region, deconvolver, {**params, **with_regions}
@@ -120,6 +129,8 @@ def test_one_region_is_the_model_update_of_the_image(deconvolver):
         for plane, fields in expected.items():
             assert fields["iter_done"][0] > 0
             assert found[plane] == {**fields, "n_diverged_windows": [0]}
+            level = fields.get("refinement_threshold_per_cycle")
+            assert level == (lower_level and [lower_level * threshold])
 
 
 @pytest.mark.parametrize(
@@ -213,15 +224,18 @@ def test_the_iterations_and_stop_codes_of_a_plane():
         np.testing.assert_allclose(residual[plane], of_residual, rtol=0, atol=1e-6)
 
 
-def test_a_region_that_diverges_does_not_stop_the_others(monkeypatch):
-    """The PSF of the third square has more than its peak two rows below. The first source
-    is in the last row, where this does no harm, and the second one is not. So the residual
-    of the window is smallest after the first iteration, and only this one counts. In the
-    second plane there is no first source: nothing goes into the model."""
-    warnings = []
-    monkeypatch.setattr(logger, "warning", warnings.append)
+def _psfs_that_diverge():
+    """The PSF of the third square has more than its peak two rows below."""
     psf = _point_psfs()
     psf[2, 20 + 2, 24] = 2.5
+    return psf
+
+
+def test_a_region_that_diverges_does_not_stop_the_others():
+    """The first source is in the last row, where the PSF of its square does no harm, and the
+    second one is not. So the residual of the window is smallest after the first iteration,
+    and only this one counts. Without the first source nothing goes into the model."""
+    psf = _psfs_that_diverge()
     first = (19, 8)
     sky = {first: 0.9, B: 0.7, C: -0.6, A: 1.0}
     _, model, results = _clean(psf, [1000], sky=sky)
@@ -234,12 +248,74 @@ def test_a_region_that_diverges_does_not_stop_the_others(monkeypatch):
         assert abs(sky[pixel] - model[(0, *pixel)]) < 0.1
     assert model[(0, *first)] == pytest.approx(0.45)
     assert np.count_nonzero(model[0, 10:, :12]) == 1
-    # The record of a run gives one for all of its model updates.
-    assert warnings == []
 
     _, model, results = _clean(psf, [1000], sky={B: 0.7})
     assert results["stop_code"] == [MODEL_UPDATE_DIVERGENCE]
     assert results["iterations_performed"] == [0] and not model.any()
+
+
+def _deconvolve(residual, model, monkeypatch, **levels):
+    """One model update of an image with the squares, whose third one has the PSF that
+    diverges. ``residual`` and ``model`` are the fluxes of single pixels. Returns the
+    residual, the record of the plane and the messages on its windows."""
+    messages, warnings = [], []
+    monkeypatch.setattr(logger, "debug", lambda message, **_: messages.append(message))
+    monkeypatch.setattr(logger, "warning", lambda text, **_: warnings.append(text))
+    img_xds = _image()[0].isel(l=slice(20), m=slice(24), polarization=slice(1))
+    img_xds = img_xds.copy(deep=True)
+    img_xds["SKY_MODEL"] = xr.zeros_like(img_xds.SKY_RESIDUAL)
+    img_xds.data_groups["model"] = {"sky": "SKY_MODEL"}
+    img_xds.SKY_RESIDUAL[:], img_xds.MASK[:] = 0.0, True
+    for name, sky in (("SKY_RESIDUAL", residual), ("SKY_MODEL", model)):
+        for pixel, flux in sky.items():
+            img_xds[name].values[(0, 0, 0, *pixel)] = flux
+    region_psf_xds = _region_psfs(_psfs_that_diverge(), SQUARES)
+    params = {"gain": 0.5, "region_psf_xds": region_psf_xds, **levels}
+    (fields,) = deconvolve(img_xds, "hogbom", params).values()
+    # The record of a run gives one for all of its model updates.
+    assert warnings == []
+    messages = [message for message in messages if "windows of a mosaic" in message]
+    return img_xds.SKY_RESIDUAL.values[0, 0, 0], fields, messages
+
+
+@pytest.mark.parametrize("lower_level, n_window", [(None, 1), (0.1, 3)])
+def test_a_search_that_diverges_in_one_square(lower_level, n_window, monkeypatch):
+    """The other squares go on, with two levels down to the lower one. Each of the searches
+    down to 0.7, 0.49, 0.34 and 0.3 finds one of their sources, and the last three find the
+    one that makes its window diverge. One message has all of these windows."""
+    in_other_squares = {A: 1.0, C: -0.6, (3, 10): 0.4, D: 0.32}
+    sky = {(19, 8): 0.9, B: 0.7, **in_other_squares}
+    residual, fields, messages = _deconvolve(
+        sky,
+        {},
+        monkeypatch,
+        threshold_per_cycle=0.3,
+        refinement_threshold_per_cycle=lower_level,
+    )
+    assert residual[B] == pytest.approx(0.7)
+    for pixel in in_other_squares:
+        assert abs(residual[pixel]) <= (lower_level or 0.3)
+    assert fields["model_update_stop_code"] == [MODEL_UPDATE_DIVERGENCE]
+    assert fields["n_diverged_windows"] == [n_window]
+    (message,) = messages
+    assert f"'hogbom' diverged in windows of a mosaic: {n_window} in the" in message
+    assert "in the plane (0, 0, 0) (time, " in message
+
+
+def test_a_step_at_known_sources_that_diverges_in_one_square(monkeypatch):
+    """Cleaning one of the two components makes the residual at the other one larger. No
+    search follows, so this is no divergence of the plane, and no message tells it."""
+    sky = {(12, 5): 0.28, (14, 5): -0.1, A: 0.25}
+    residual, fields, messages = _deconvolve(
+        sky,
+        dict.fromkeys(sky, 1.0),
+        monkeypatch,
+        threshold_per_cycle=0.3,
+        refinement_threshold_per_cycle=0.1,
+    )
+    assert residual[12, 5] == pytest.approx(0.28) and abs(residual[A]) <= 0.1
+    assert fields["model_update_stop_code"] == [MODEL_UPDATE_THRESHOLD_PER_CYCLE]
+    assert fields["n_diverged_windows"] == [0] and messages == []
 
 
 @pytest.mark.parametrize(
