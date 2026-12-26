@@ -2,9 +2,19 @@
 samples and numbers made by hand, and at the zenith with the exact interferometer."""
 
 import numpy as np
+import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.residual_update import chi_squared
+from astroviper.processing_functions.imaging.residual_update.take_model_step import (
+    remember_model_step,
+)
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    check_convergence,
+    ensure_planes,
+    get_per_cycle_limits,
+    make_cycle_control_state,
+)
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from tests.unit.processing_functions.imaging import exact_small_field as field
 
@@ -58,53 +68,142 @@ def test_the_sum_over_the_samples_that_enter_the_image(monkeypatch):
         )
 
 
-# Chi squared of a channel after 0, 1, ... model updates, where None is a change that was
-# shortened, and the number of the updates whose sky model comes back.
+# Chi squared of a channel after 0 to 5 model updates and one more residual update, and the stop
+# codes of its two planes then. "9>5" stands for a change that is shortened, from 9 to 5, and
+# "=5" for the same sky model as before. If a sky model comes back: the number of its updates,
+# the update after which this happens and the stop code of the channel.
 CHANNELS = (
-    ([100, 5, 4, 4.1, 4.2, 4.3], 2),
-    ([100, 5, 6, 6, 7, 1], 1),  # the sky model stayed the same once
-    ([100, 5, 6, None, 7, 1], 1),
-    ([100, 110, 120, 1, 1, 1], 0),
-    ([100, 5, 6, 5.5, 5.6, 5.5], None),
-    ([100, 5, 5 * (1 + 6e-7), 5 * (1 + 12e-7), 5 * (1 + 18e-7), 5], None),
-    ([100, 1e-11, 2e-11, 3e-11, 4e-11, 5e-11], None),  # rounding
+    # Chi squared grows twice.
+    ("100 5 4 4.1 4.2 1 =1", (9, 9), (2, 4, 5)),
+    ("100 5 6 =6 7 1 =1", (9, 9), (1, 4, 5)),
+    ("100 110 120 1 1 1 =1", (9, 9), (0, 2, 5)),
+    ("100 9>5 9>4 9>4.1 9>4.2 1 =1", (9, 9), (2, 4, 5)),
+    ("100 6 5>4 =4.2 4.3 4.4 =4.4", (9, 9), (2, 5, 5)),
+    # It does not.
+    ("100 5 6 9>5.5 9>5.6 5.5 =5.5", (2, 2), None),
+    ("100 5>4.1 =4.2 4.15 =4.15 4.16 =4.16", (2, 2), None),
+    ("100 5 5.000003 5.000006 5.000009 5 =5", (2, 2), None),
+    ("100 1e-11 2e-11 3e-11 4e-11 5e-11 =5e-11", (9, 9), None),  # rounding
+    # It is not the smallest one when the run ends.
+    ("100 5 4 6 3 3.5 =3.5", (2, 9), (4, 6, 9)),
+    ("100 5 4 6 9>3 9>3.5 =3.6", (1, 9), (4, 6, 9)),
+    ("100 5 3 6 5 4.5 =4.5", (7, 4), (2, 6, 4)),
+    ("100 5 4 6 3 3.5 =3.5", (2, 10), None),
+    ("100 5 4 6 3 9>2.5 =3.5", (9, 9), None),
+    ("100 5 4 6 3 3.000001 =3.000001", (9, 9), None),
 )
 
 
-def test_a_channel_in_which_chi_squared_grows_twice_gets_its_best_model_back():
+def test_a_channel_gets_its_best_sky_model_back():
     rng = np.random.default_rng(8)
     n_channel = len(CHANNELS)
-    models = rng.normal(size=(6, 1, n_channel, 2, 5, 4)).astype(np.float32)
+    models = rng.normal(size=(7, 1, n_channel, 2, 5, 4)).astype(np.float32)
     models *= rng.random(models.shape) < 0.3
+    # In one channel only the values change, and in another one only the second polarization.
+    models[1:, 0, 0] = rng.random((6, 1, 1, 1)) * models[1, 0, 0]
+    models[1:, 0, 1, 0] = models[1, 0, 1, 0]
     models[0] = 0.0
-    img_xds = xr.Dataset({"CHI_SQUARED": (("time", "frequency"), np.ones((1, 7)))})
-    data_groups = {"residual": {"chi_squared": "CHI_SQUARED"}}
-    img_xds.attrs["data_groups"] = data_groups
-    history, returned_after = {}, {}
-    for n in range(6):
-        values = [of_updates[n] for of_updates, _ in CHANNELS]
-        is_exact = np.array([[value is not None for value in values]])
-        img_xds.CHI_SQUARED.values[0] = [value or 1e9 for value in values]
-        if n > 0:
-            img_xds["SKY_MODEL"] = (DIMS, models[n].copy())
-            data_groups["model"] = {"sky": "SKY_MODEL"}
-        has_returned = chi_squared.return_to_best_model(img_xds, history, is_exact, n)
-        for channel in range(n_channel * (n > 0)):
-            found = img_xds.SKY_MODEL.values[0, channel]
-            if not np.array_equal(found, models[n][0, channel]):
-                returned_after[channel] = n
-                best = CHANNELS[channel][1]
-                np.testing.assert_array_equal(found, models[best][0, channel])
-        assert has_returned == (n in returned_after.values())
-    assert returned_after == {0: 4, 1: 4, 2: 4, 3: 2}
+    img_xds = xr.Dataset(
+        {
+            "CHI_SQUARED": (("time", "frequency"), np.zeros((1, n_channel))),
+            "SKY_RESIDUAL": (DIMS, np.zeros_like(models[0])),
+        }
+    )
+    residual = {"sky": "SKY_RESIDUAL", "chi_squared": "CHI_SQUARED"}
+    img_xds.attrs["data_groups"] = {"residual": residual}
+    history, previous = {}, None
+    going_on = np.ones(n_channel, dtype=bool)
 
-    state = {"divergence_stopped": np.zeros((1, n_channel, 2), dtype=bool)}
-    record = {Key(0, p, c): {} for c in range(n_channel) for p in range(2)}
+    def check(n, has_returned, returns):
+        """``returns`` are the channels that have to get their best sky model back now."""
+        expected = models[n, 0].copy()
+        for channel in returns:
+            expected[channel] = models[CHANNELS[channel][2][0], 0, channel]
+        found = img_xds.SKY_MODEL.values[0]
+        np.testing.assert_array_equal(found[going_on], expected[going_on])
+        assert has_returned == (len(returns) > 0)
+        going_on[returns] = False
+
+    for n in range(7):
+        excess = np.zeros((1, n_channel))
+        for channel, (values, *_) in enumerate(CHANNELS):
+            value = values.split()[n]
+            if value.startswith("="):
+                models[n, 0, channel] = models[n - 1, 0, channel]
+            whole, _, left = value.strip("=").partition(">")
+            img_xds.CHI_SQUARED.values[0, channel] = float(whole)
+            excess[0, channel] = float(whole) - float(left or whole)
+        if n == 1:
+            img_xds["SKY_MODEL"] = xr.zeros_like(img_xds.SKY_RESIDUAL)
+            img_xds.attrs["data_groups"]["model"] = {"sky": "SKY_MODEL"}
+        if n > 0:
+            img_xds.SKY_MODEL.values[0, going_on] = models[n, 0, going_on]
+        chi_squared.remember_best_model(img_xds, history, min(n, 5), excess, previous)
+        has_returned = chi_squared.return_to_best_model(img_xds, history)
+        previous = remember_model_step(img_xds) if n < 5 else None
+        if n > 0:
+            grown = [c for c, (*_, r) in enumerate(CHANNELS) if r and r[1:] == (n, 5)]
+            check(n, has_returned, grown)
+
+    stop_codes = np.array([[codes for _, codes, _ in CHANNELS]])
+    has_returned = chi_squared.return_to_best_model(img_xds, history, stop_codes)
+    check(6, has_returned, [9, 10, 11])
+
+    # The first plane of each channel is above its threshold now, and the second one below.
+    state = make_cycle_control_state(threshold=0.1)
+    record = {
+        Key(0, pol, channel): {
+            "peakres": peak,
+            "masksum": 1,
+            "max_psf_sidelobe": 0.2,
+        }
+        for channel in range(n_channel)
+        for pol, peak in enumerate((1.0, 0.05))
+    }
+    ensure_planes(state, 1, n_channel, 2)
     chi_squared.record_best_model(state, record, history)
+    check_convergence(state, record)
+    n_iter, _ = get_per_cycle_limits(state, record)
+    for channel, (_, _, returned) in enumerate(CHANNELS):
+        best, _, stop_code = returned or (None, None, 0)
+        planes = [record[Key(0, pol, channel)] for pol in range(2)]
+        assert [f["stop_code"].imaging for f in planes] == [stop_code, 2], channel
+        assert (n_iter[0, channel, 0] == 0) == (returned is not None)
+        for fields in planes:
+            assert fields.get("n_model_updates_kept") == best
+
+
+@pytest.mark.parametrize("threshold, stop_code", [(0.0, 9), (6e-3, 2)])
+def test_a_run_whose_last_model_update_is_worse(threshold, stop_code, monkeypatch):
+    """Chi squared is made larger by hand after the last model update. The sky model of the
+    one before comes back, but not if all planes have reached the threshold."""
+    ms_xdt = field.observe()
+
+    def image(max_cycles):
+        cycle_controls = {"max_cycles": max_cycles, "threshold": threshold}
+        return field.image([ms_xdt], cycle_controls=cycle_controls)
+
+    n_kept = 3 if stop_code == 9 else 4
+    expected, _, expected_record = image(n_kept)
+    n_calls, add_chi_squared = [], chi_squared.add_chi_squared
+
+    def with_a_worse_end(ps_xdt, img_xds, *args):
+        add_chi_squared(ps_xdt, img_xds, *args)
+        n_calls.append(1)
+        if len(n_calls) == 5:
+            img_xds.CHI_SQUARED[:] *= 1e6
+
+    monkeypatch.setattr(chi_squared, "add_chi_squared", with_a_worse_end)
+    img_xds, timing_df, record = image(4)
+    assert timing_df.n_cycles.item() == 4
     for key, fields in record.items():
-        best = CHANNELS[key.chan][1]
-        assert fields.get("n_model_updates_kept") == best
-        assert state["divergence_stopped"][0, key.chan, key.pol] == (best is not None)
+        assert fields["stop_code"].imaging == stop_code
+        assert ("n_model_updates_kept" in fields) == (n_kept == 3)
+        if n_kept == 3:
+            assert fields["n_model_updates_kept"] == 3
+            assert fields["chi_squared"][-1] == expected_record[key]["chi_squared"][-1]
+    for name in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED"):
+        np.testing.assert_array_equal(img_xds[name], expected[name])
 
 
 def test_a_run_that_gets_worse_ends_with_its_best_model():

@@ -169,10 +169,10 @@ def wide_field_warnings(imaging_dict, primary_beam_limit, frequency):
     Returns
     -------
     list of str
-        At most one text of each kind: channels that have diverged, windows of a mosaic in
-        which the deconvolver diverged, channels that end with a larger residual than they
-        had before, channels without a valid sample, pixels of the clean mask that are left
-        out, and sources that the cycles cannot clean.
+        At most one text of each kind: channels that got their best sky model back, windows
+        of a mosaic in which the deconvolver diverged, channels that end with a larger
+        residual than they had before, channels without a valid sample, pixels of the clean
+        mask that are left out, and sources that the cycles cannot clean.
     """
     messages = _divergence_warnings(imaging_dict)
     empty = sorted(
@@ -276,10 +276,9 @@ def _divergence_warnings(imaging_dict):
     if n_updates:
         texts = [f"channel {c} after {n} model updates" for c, n in n_updates.items()]
         messages.append(
-            f"{len(texts)} of {len(peaks)} image channels have diverged: the residual "
-            "visibilities got larger in two model updates one after the other. These "
-            "channels have stopped, with the best sky model that they had: "
-            f"{_joined(texts)}."
+            f"{len(texts)} of {len(peaks)} image channels do not have their last sky "
+            "model, because the residual visibilities had got larger. They have the best "
+            f"one that they had: {_joined(texts)}."
         )
     if n_windows:
         texts = [

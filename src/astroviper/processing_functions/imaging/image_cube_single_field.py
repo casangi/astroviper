@@ -789,7 +789,8 @@ def image_cube_single_field(
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         If the residual visibilities of a channel grow all the same, in two model
         updates one after the other, the channel stops with the sky model that fits
-        the data best
+        the data best. A channel that ends without reaching its ``threshold``, for
+        example by ``max_cycles``, has this one, too
         (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
@@ -939,8 +940,10 @@ def image_cube_single_field(
         this means that the beams, the calibration or the sky model do not fit
         the data; the largest residual alone does not show it. If the sum grows
         in two model updates one after the other, the channel stops as diverged
-        and gets its best sky model back: ``n_model_updates_kept`` tells how
-        many model updates this one has.
+        and gets its best sky model back. A channel that ends without reaching
+        its ``threshold`` gets it back, too, if the last one is worse, but
+        keeps its stop code. ``n_model_updates_kept`` then tells how many model
+        updates the sky model has.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (

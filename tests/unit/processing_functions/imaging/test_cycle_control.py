@@ -3115,6 +3115,18 @@ class TestEntropyStop(unittest.TestCase):
         # the plane spent 50 iterations, in the one model update it took part in
         self.assertEqual(controller["max_iter_remaining"][0, 0, 0], 950)
 
+    def test_the_best_sky_model_can_have_a_lower_entropy(self):
+        """A channel that got its best sky model back keeps its own stop code."""
+        for name, stop_code in (("divergence_stopped", 5), ("stop_code_of_channel", 9)):
+            controller = self._controller()
+            for entropy in ((7.4, 7.3), (7.5, 7.4)):
+                self._cycle(controller, entropy)
+            controller[name][...] = stop_code
+            check_convergence(controller, self._residual((7.4, 7.3)))
+            self.assertEqual(
+                controller["stop_code_imaging"][0, 0].tolist(), [stop_code] * 2
+            )
+
     def test_entropy_that_is_not_a_number_is_skipped(self):
         # image_residual_entropy returns no number while the peak of the
         # residual is above entropy_max_snr times its RMS

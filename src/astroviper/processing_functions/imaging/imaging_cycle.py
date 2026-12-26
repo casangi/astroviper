@@ -801,7 +801,8 @@ def imaging_cycle(
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         If the residual visibilities of a channel grow all the same, in two model
         updates one after the other, the channel stops with the sky model that fits
-        the data best
+        the data best. A channel that ends without reaching its ``threshold``, for
+        example by ``max_cycles``, has this one, too
         (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
@@ -961,8 +962,10 @@ def imaging_cycle(
         this means that the beams, the calibration or the sky model do not fit
         the data; the largest residual alone does not show it. If the sum grows
         in two model updates one after the other, the channel stops as diverged
-        and gets its best sky model back: ``n_model_updates_kept`` tells how
-        many model updates this one has.
+        and gets its best sky model back. A channel that ends without reaching
+        its ``threshold`` gets it back, too, if the last one is worse, but
+        keeps its stop code. ``n_model_updates_kept`` then tells how many model
+        updates the sky model has.
     """
     from astroviper.processing_functions.imaging.config_check import check_config
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
@@ -988,6 +991,7 @@ def imaging_cycle(
 
     from astroviper.processing_functions.imaging.residual_update.chi_squared import (
         record_best_model,
+        remember_best_model,
         return_to_best_model,
     )
     from astroviper.processing_functions.imaging.residual_update.take_model_step import (
@@ -1141,15 +1145,16 @@ def imaging_cycle(
             chi_squared_excess = np.zeros(is_exact.shape)
             if before_model_update is not None:
                 part, excess = take_model_step(img_xds, before_model_update)
-                before_model_update = None
                 is_exact = np.all(part == 1.0, axis=2)
                 chi_squared_excess = np.sum(excess / sensitivity**2, axis=2)
                 # The model update did not change the planes that had stopped before it.
                 is_running = cycle_control_state["stop_code_imaging"] == 0
                 model_step = np.where(is_running, part, model_step)
-            has_returned = return_to_best_model(
-                img_xds, best_models, is_exact, n_cycles
+            remember_best_model(
+                img_xds, best_models, n_cycles, chi_squared_excess, before_model_update
             )
+            before_model_update = None
+            has_returned = return_to_best_model(img_xds, best_models)
             timing["T_model_step"] += time.time() - start
             if has_returned:
                 # The residual image of the best sky model comes first.
@@ -1237,15 +1242,20 @@ def imaging_cycle(
             processing_set_data_group_name=processing_set_data_group_name,
             normalization_xds=setup_products.get("normalization_xds"),
         )
-        if not np.all(is_exact):
+        if beam_models is not None:
             # The residual image of a shortened change is a mixture, and the visibilities are
-            # those of the whole change. A run does not end with them: if the stop test would
-            # end it here, it is made after one more residual update of the shortened model.
-            # The trial takes a copy of the state, so that no residual counts twice.
-            trial, _ = check_convergence(
-                copy.deepcopy(cycle_control_state), residual_imaging_dict
-            )
-            if trial.imaging != 0:
+            # those of the whole change. A run does not end with them, nor with a sky model
+            # that is worse than an earlier one. If the stop test would end it here, it is
+            # made after one more residual update. The trial takes a copy of the state, so
+            # that no residual counts twice.
+            trial_state = copy.deepcopy(cycle_control_state)
+            trial, _ = check_convergence(trial_state, residual_imaging_dict)
+            if trial.imaging != 0 and (
+                not np.all(is_exact)
+                or return_to_best_model(
+                    img_xds, best_models, trial_state["stop_code_imaging"]
+                )
+            ):
                 timing["T_stop_test"] += time.time() - start
                 continue
         stopcode, stopdesc = check_convergence(

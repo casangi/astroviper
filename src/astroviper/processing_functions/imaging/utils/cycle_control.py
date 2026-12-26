@@ -899,6 +899,7 @@ def make_cycle_control_state(
         ``max_cycles_divergence``                 int            Diverged model updates in a row that stop a plane (-1: no such stop)
         ``diverged_model_updates``                int array      Model updates in a row that ended diverged
         ``divergence_stopped``                    bool array     The divergence stop has ended the plane
+        ``stop_code_of_channel``                  int array      Stop code of a channel that got its best sky model back, else 0
         ``previous_refreshed_peak_residual``      float array    Residual peak after the preceding residual update
         ``refreshed_residual_divergence_stopped`` bool array     The refreshed residual peak grew by more than the given factor
         ``max_cycles``                            int or str     Imaging cycles left (-1: no limit, ``"auto"``: not resolved yet)
@@ -987,6 +988,7 @@ def make_cycle_control_state(
     cycle_control_state["max_cycles_divergence"] = int(max_cycles_divergence)
     cycle_control_state["diverged_model_updates"] = None
     cycle_control_state["divergence_stopped"] = None
+    cycle_control_state["stop_code_of_channel"] = None
     cycle_control_state["previous_refreshed_peak_residual"] = None
     cycle_control_state["refreshed_residual_divergence_stopped"] = None
     cycle_control_state["max_cycles"] = validate_max_cycles(
@@ -1073,6 +1075,7 @@ _PLANE_ARRAYS = (
     ("entropy_stopped", False, bool),
     ("diverged_model_updates", 0, int),
     ("divergence_stopped", False, bool),
+    ("stop_code_of_channel", IMAGING_CONTINUE, int),
 )
 # The two arrays check_refreshed_residual_divergence allocates.
 _REFRESHED_ARRAYS = (
@@ -1743,11 +1746,14 @@ def check_convergence(
        ``max_cycles_divergence`` model updates all ended diverged,
        :func:`check_refreshed_residual_divergence` marked its exact
        refreshed residual as a runaway, no part of the last change of its
-       sky model was useful (:func:`record_model_step`), or its channel got
-       its best sky model back
+       sky model was useful (:func:`record_model_step`), or the residual
+       visibilities of its channel grew, so that it got its best sky model
+       back
        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.record_best_model`).
        The stop is final for the plane: it gets no more iterations and
-       keeps this stop code.
+       keeps this stop code. A channel can also get its best sky model back
+       after another stop. A plane that is above its ``threshold`` with this
+       one then gets the stop code that had ended the channel.
     6. Imaging cycle limit (stopcode 9): max_cycles == 0 (if not -1). A
        ``max_cycles="auto"`` has to be resolved first
        (:func:`resolve_max_cycles`).
@@ -1885,6 +1891,8 @@ def check_convergence(
             maj = IMAGING_ENTROPY
         elif cycle_control_state["divergence_stopped"][idx]:
             maj = IMAGING_DIVERGENCE
+        elif cycle_control_state["stop_code_of_channel"][idx]:
+            maj = int(cycle_control_state["stop_code_of_channel"][idx])
         elif (
             cycle_control_state["max_cycles"] != -1
             and cycle_control_state["max_cycles"] <= 0
@@ -2076,9 +2084,13 @@ def _follow_entropy(cycle_control_state, idx, fields):
     higher one becomes the new maximum. An entry without an entropy, or
     with one that is not a number (the peak of the residual is above
     ``entropy_max_snr`` times its RMS), changes nothing. Nor does any
-    entropy of a plane that has been stopped already.
+    entropy of a plane that has been stopped already: the residual of a
+    channel that got its best sky model back can have an earlier, lower one.
     """
-    if cycle_control_state["entropy_stopped"][idx]:
+    if any(
+        cycle_control_state[name][idx]
+        for name in ("entropy_stopped", "divergence_stopped", "stop_code_of_channel")
+    ):
         return
     entropy = _latest(fields, "entropy", np.nan)
     if entropy is None or not np.isfinite(entropy):
@@ -3074,7 +3086,8 @@ def get_per_cycle_limits(cycle_control_state, residual_imaging_dict):
         ``(time, frequency, polarization)`` int array: the iterations each
         plane may spend in the next model update,
         ``min(max_iter_per_cycle, max_iter_remaining)`` per plane (0 for a
-        plane the entropy or divergence stop has ended, and with a
+        plane the entropy or divergence stop has ended, for one whose channel
+        got its best sky model back, and with a
         ``threshold_tolerance`` above 0 for a plane the threshold stop has
         ended).
     threshold_per_cycle : numpy.ndarray
@@ -3097,11 +3110,11 @@ def get_per_cycle_limits(cycle_control_state, residual_imaging_dict):
         max=max_iter_per_cycle_cap
     )
     # A plane that the entropy or divergence stop has ended is not cleaned any
-    # further while the other planes of its channel carry on.
-    if cycle_control_state["entropy_stopped"] is not None:
-        max_iter_per_cycle_updated[cycle_control_state["entropy_stopped"]] = 0
-    if cycle_control_state["divergence_stopped"] is not None:
-        max_iter_per_cycle_updated[cycle_control_state["divergence_stopped"]] = 0
+    # further while the other planes of its channel carry on. Nor is one whose
+    # channel got its best sky model back.
+    for name in ("entropy_stopped", "divergence_stopped", "stop_code_of_channel"):
+        if cycle_control_state[name] is not None:
+            max_iter_per_cycle_updated[cycle_control_state[name] != 0] = 0
     # Nor is a plane the threshold stop has ended within a tolerance above 0,
     # whose peak can lie above its threshold_per_cycle; without a tolerance the
     # peak is at or below it and the deconvolver does no iteration.

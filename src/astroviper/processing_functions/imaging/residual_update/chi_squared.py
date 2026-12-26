@@ -15,6 +15,12 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     image_planes,
 )
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    IMAGING_DIVERGENCE,
+    IMAGING_ENTROPY,
+    IMAGING_THRESHOLD,
+    IMAGING_ZERO_MASK,
+)
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
@@ -27,8 +33,10 @@ _BLOCK_SAMPLES = 1 << 20
 _SMALLEST_GROWTH = 1e-6
 # and larger than this part of its value without a sky model. Below that it is rounding.
 _ROUNDING = 1e-12
-# After so many residual updates one after the other in which it has grown a channel stops.
+# After so many model updates one after the other in which it has grown a channel stops.
 _N_GROWN = 2
+# The stop codes of a plane that has reached what it was cleaned for.
+_REACHED = (IMAGING_ZERO_MASK, IMAGING_THRESHOLD, IMAGING_ENTROPY)
 
 
 def add_chi_squared(
@@ -84,39 +92,101 @@ def add_chi_squared(
         data_group[role] = role.upper()
 
 
-def return_to_best_model(
+def remember_best_model(
     img_xds,
     history,
-    is_exact,
     n_model_updates,
+    chi_squared_excess,
+    previous=None,
     image_data_group_model_name="model",
     image_data_group_residual_name="residual",
 ):
-    """Give a channel its best sky model back when chi squared grows.
+    """Keep the best sky model of each channel, and count how often its fit got worse.
 
     To be called after each residual update, when
     :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`
-    has judged the last change. A channel in which chi squared has grown in two residual
-    updates one after the other gets the sky model back with which it was smallest. All
-    polarizations of a channel belong together here, because each correlation sees all of
-    them.
+    has judged the last change of the sky model. The best sky model of a channel is the one
+    with the smallest chi squared. All polarizations of a channel belong together here,
+    because each correlation sees all of them.
 
     Parameters
     ----------
     img_xds : xarray.Dataset
         Image after :func:`add_chi_squared` and, if there was a model update, with a sky
-        model. Changed in place: the sky model of a channel that gets its best one back.
+        model.
     history : dict
-        Empty before the first residual update. Changed in place: what this function keeps
+        Empty before the first residual update. Changed in place: what this module keeps
         of each channel ``(time, frequency)``. This has the best sky model, as the pixels
         that are not zero and their values.
-    is_exact : numpy.ndarray of bool, [n_time, n_frequency]
-        Whether chi squared is that of the sky model in the image. It is not after a change
-        that was shortened, because the visibilities are those of the whole change. Such a
-        residual update does not count.
     n_model_updates : int
         The number of model updates until now.
+    chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
+        How much larger chi squared of the image is than that of its sky model. This is
+        above 0 after a change that was shortened, because the visibilities are those of
+        the whole change. The two residual images tell the difference, which is not exact.
+    previous : dict, optional
+        From
+        :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.remember_model_step`
+        before the last model update. ``None`` if there was no model update since the last
+        call: a residual update of the same sky model makes chi squared exact.
     image_data_group_model_name, image_data_group_residual_name : str, optional
+    """
+    data_groups = img_xds.attrs["data_groups"]
+    models = None
+    if image_data_group_model_name in data_groups:
+        models = image_planes(img_xds, data_groups[image_data_group_model_name])
+    name = data_groups[image_data_group_residual_name]["chi_squared"]
+    for channel, value in np.ndenumerate(img_xds[name].values - chi_squared_excess):
+        kept = history.setdefault(
+            channel,
+            {
+                "start": value,
+                "last": value,
+                "n_last": n_model_updates,
+                "smallest": np.inf,
+                "n_best": None,
+                "n_grown": 0,
+                "stop_code": None,
+            },
+        )
+        if kept["stop_code"] is not None:
+            continue
+        planes = [] if models is None else models[channel]
+        model = [_pixels_and_values(plane) for plane in planes]
+        if previous is not None and _has_changed(model, previous["model"], channel):
+            has_grown = _is_larger(value, kept["last"], kept["start"])
+            kept["n_grown"] = kept["n_grown"] + 1 if has_grown else 0
+            kept["n_last"] = n_model_updates
+        kept["last"] = value
+        # The value of the best sky model can become exact.
+        if value < kept["smallest"] or kept["n_best"] == kept["n_last"]:
+            kept.update(smallest=value, n_best=kept["n_last"], model=model)
+
+
+def return_to_best_model(
+    img_xds, history, stop_codes=None, image_data_group_model_name="model"
+):
+    """Give a channel its best sky model back when chi squared grows, or when a run ends.
+
+    To be called after :func:`remember_best_model`. A channel in which chi squared has grown
+    in two residual updates one after the other gets its best sky model back. So does a
+    channel at the end of a run if its last sky model is not the best one, but only if a
+    limit or a model update without progress has ended one of its planes. If all of them
+    have reached their threshold, their highest entropy or an empty mask, the last sky model
+    stays.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image with a sky model if there was a model update. Changed in place: the sky model
+        of a channel that gets its best one back.
+    history : dict
+        From :func:`remember_best_model`. Changed in place: why a channel got its best sky
+        model back.
+    stop_codes : numpy.ndarray of int, [n_time, n_frequency, n_polarization], optional
+        At the end of a run, when chi squared is exact: the stop code of each plane
+        (:func:`~astroviper.processing_functions.imaging.utils.cycle_control.check_convergence`).
+    image_data_group_model_name : str, optional
 
     Returns
     -------
@@ -125,51 +195,46 @@ def return_to_best_model(
         before, so another residual update must follow. :func:`record_best_model` stops the
         channel.
     """
-    data_groups = img_xds.attrs["data_groups"]
-    models = None
-    if image_data_group_model_name in data_groups:
-        models = image_planes(img_xds, data_groups[image_data_group_model_name])
-    name = data_groups[image_data_group_residual_name]["chi_squared"]
     has_returned = False
-    for channel, value in np.ndenumerate(img_xds[name].values):
-        kept = history.get(channel)
-        if kept is None:
-            kept = history[channel] = {
-                "start": value,
-                "last": np.inf,
-                "smallest": np.inf,
-                "n_grown": 0,
-                "is_stopped": False,
-            }
-        # The value stays the same when the sky model does.
-        if kept["is_stopped"] or not is_exact[channel] or value == kept["last"]:
+    for channel, kept in history.items():
+        if kept["stop_code"] is not None:
             continue
-        has_grown = value > max(
-            (1.0 + _SMALLEST_GROWTH) * kept["last"], _ROUNDING * kept["start"]
-        )
-        kept["n_grown"] = kept["n_grown"] + 1 if has_grown else 0
-        kept["last"] = value
-        if value < kept["smallest"]:
-            kept["smallest"] = value
-            kept["n_model_updates"] = n_model_updates
-            kept["model"] = {
-                polarization: _pixels_and_values(plane)
-                for polarization, plane in enumerate(
-                    [] if models is None else models[channel]
-                )
-            }
-        elif kept["n_grown"] == _N_GROWN:
-            models[channel] = 0.0
-            for polarization, (pixels, values) in kept["model"].items():
-                models[channel][polarization].flat[pixels] = values
-            kept["is_stopped"] = has_returned = True
+        codes = []
+        if stop_codes is None:
+            if kept["n_grown"] == _N_GROWN:
+                codes = [IMAGING_DIVERGENCE]
+        elif _is_larger(kept["last"], kept["smallest"], kept["start"]):
+            codes = [int(c) for c in stop_codes[channel] if c not in _REACHED]
+        if codes:
+            data_group = img_xds.attrs["data_groups"][image_data_group_model_name]
+            planes = image_planes(img_xds, data_group)[channel]
+            planes[...] = 0.0
+            for plane, (pixels, values) in zip(planes, kept["model"], strict=False):
+                plane.flat[pixels] = values
+            kept["stop_code"] = max(codes)
+            has_returned = True
     return has_returned
+
+
+def _is_larger(value, other, start):
+    """Whether chi squared is larger than another one by more than rounding. ``start`` is
+    the one without a sky model."""
+    return value > max((1.0 + _SMALLEST_GROWTH) * other, _ROUNDING * start)
 
 
 def _pixels_and_values(plane):
     """The pixels of a sky model that are not zero, in the flat plane, and their values."""
     pixels = np.flatnonzero(plane)
     return pixels, plane.flat[pixels]
+
+
+def _has_changed(model, previous, channel):
+    """Whether the pixels or the values of the sky model of a channel are other ones."""
+    return any(
+        not np.array_equal(now, before)
+        for polarization, plane in enumerate(model)
+        for now, before in zip(plane, previous[*channel, polarization], strict=True)
+    )
 
 
 def record_best_model(cycle_control_state, imaging_dict, history):
@@ -179,16 +244,18 @@ def record_best_model(cycle_control_state, imaging_dict, history):
     ----------
     cycle_control_state : dict
         Cycle control state with the arrays of its planes. Changed in place: the planes of
-        these channels are stopped as diverged.
+        these channels are stopped (``stop_code_of_channel``), as diverged if chi squared has
+        grown twice, and else with the stop code that had ended the channel.
     imaging_dict : dict
         Statistics of the residual images. Changed in place: the planes of these channels
         get ``n_model_updates_kept``, the number of the model updates that are in their sky
         model.
     history : dict
-        From :func:`return_to_best_model`.
+        From :func:`remember_best_model` and :func:`return_to_best_model`.
     """
     for key, fields in imaging_dict.items():
         kept = history[key.time, key.chan]
-        if kept["is_stopped"]:
-            cycle_control_state["divergence_stopped"][key.time, key.chan] = True
-            fields["n_model_updates_kept"] = kept["n_model_updates"]
+        if kept["stop_code"] is not None:
+            stop_codes = cycle_control_state["stop_code_of_channel"]
+            stop_codes[key.time, key.chan] = kept["stop_code"]
+            fields["n_model_updates_kept"] = kept["n_best"]

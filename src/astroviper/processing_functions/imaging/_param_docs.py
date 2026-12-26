@@ -217,7 +217,8 @@ _MODEL_STEP_DOC = (
     "(:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).\n"
     "If the residual visibilities of a channel grow all the same, in two model\n"
     "updates one after the other, the channel stops with the sky model that fits\n"
-    "the data best\n"
+    "the data best. A channel that ends without reaching its ``threshold``, for\n"
+    "example by ``max_cycles``, has this one, too\n"
     "(:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).\n"
 )
 _IMAGER_BEAM_MODELS_DOC = (
