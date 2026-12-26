@@ -261,9 +261,9 @@ FFTs and the factor of the layer.
   tests at the corner of four regions need them. The deconvolver cleans the whole window,
   but only the components inside the region stay. All regions of a plane have one level,
   from the largest side lobe of all their PSFs (`MAX_SIDELOBE_ALL_REGIONS`). And the
-  response of what stays is subtracted from the whole image. Only cycle control reads
-  this side lobe: the automatic mask, which takes that of the PSF of the image, would
-  leave out sources.
+  response of what stays is subtracted from the whole image (`subtract_response.py`).
+  Only cycle control reads this side lobe: the automatic mask, which takes that of the PSF
+  of the image, would leave out sources.
 - Asp takes a PSF with as many pixels as its image. So its window has a border outside
   the mask and is twice as long on each axis, 16 regions in all, with about 55 bytes of
   memory for each pixel in single precision and 80 in double. Without the border the side

@@ -4,12 +4,16 @@ import functools
 
 import numpy as np
 
-from astroviper.processing_functions import fft
 from astroviper.processing_functions.image_analysis.image_statistics import (
     plane_abs_max,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
+)
+from astroviper.processing_functions.imaging.model_update.subtract_response import (
+    cut_psf,
+    slices,
+    subtract_response,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_ALGORITHM,
@@ -24,8 +28,6 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
 
 # A square can have this many iterations, however many squares there are.
 _SMALLEST_N_ITER = 100
-# For more components FFTs are faster than to subtract the PSF at each of them.
-_LARGEST_N_DIRECT = 4
 
 
 def model_update_by_regions(
@@ -238,7 +240,7 @@ def _clean_plane(
     first, last = squares[:, ::2], squares[:, 1::2]
 
     def largest_residual(square):
-        pixels = _slices(first[square], last[square])
+        pixels = slices(first[square], last[square])
         return plane_abs_max(residual[pixels], None if mask is None else mask[pixels])
 
     # The largest residuals of the squares that wait for their turn, and -1 for the others.
@@ -278,9 +280,15 @@ def _clean_plane(
         )
         # What the window has of the square.
         here, end = np.clip([first[square], last[square]], start, stop)
-        components = components[_slices(here - start + border, end - start + border)]
-        model[_slices(here, end)] += components
-        _subtract_response(residual, components, here, psf, processing_function_threads)
+        components = components[slices(here - start + border, end - start + border)]
+        model[slices(here, end)] += components
+        subtract_response(
+            residual[None],
+            components[None],
+            here,
+            psf[None],
+            processing_function_threads,
+        )
         codes[square] = _stop_code(found)
         for name, value in found.items():
             if name != "stop_code":
@@ -313,7 +321,7 @@ def _clean_plane(
 def _box_of_mask(mask, start, stop):
     """The smallest part of a window that has all of its pixels in the mask: its first pixel
     and the one after its last. A window without such a pixel stays as it is."""
-    is_inside = mask[_slices(start, stop)] != 0
+    is_inside = mask[slices(start, stop)] != 0
     rows, columns = (np.flatnonzero(is_inside.any(axis=axis)) for axis in (1, 0))
     if not len(rows):
         return start, stop
@@ -363,7 +371,7 @@ def _window(residual, mask, start, stop, border):
     With a mask the border has the residual outside of it, where a deconvolver measures the
     noise. The rest of it is 0.
     """
-    window, inside = _slices(start, stop), _slices(border, border + stop - start)
+    window, inside = slices(start, stop), slices(border, border + stop - start)
     if not np.any(border):
         part = residual[window].copy()
         return part, np.ones(part.shape, bool) if mask is None else mask[window].copy()
@@ -372,76 +380,8 @@ def _window(residual, mask, start, stop, border):
     part_mask = np.zeros(shape, bool if mask is None else mask.dtype)
     if mask is not None:
         here = np.maximum(start - border, 0), np.minimum(stop + border, residual.shape)
-        there = _slices(*(place - start + border for place in here))
-        part[there] = np.where(mask[_slices(*here)], 0.0, residual[_slices(*here)])
+        there = slices(*(place - start + border for place in here))
+        part[there] = np.where(mask[slices(*here)], 0.0, residual[slices(*here)])
     part[inside] = residual[window]
     part_mask[inside] = True if mask is None else mask[window]
     return part, part_mask
-
-
-def _slices(first, last):
-    """The pixels from ``first`` up to ``last``, along ``l`` and ``m``."""
-    return tuple(slice(start, stop) for start, stop in zip(first, last, strict=True))
-
-
-def cut_psf(psf, shape, dtype=None):
-    """A copy of a PSF with another number of pixels.
-
-    Parameters
-    ----------
-    psf : numpy.ndarray, [l, m]
-        With its peak at the pixel ``n // 2`` of each axis.
-    shape : sequence of int
-    dtype : numpy.dtype, optional
-        That of the copy; default: that of ``psf``.
-
-    Returns
-    -------
-    numpy.ndarray, shape
-        Its peak is at ``n // 2`` again. It is 0 beyond the end of ``psf``.
-    """
-    n_psf, shape = np.array(psf.shape), np.array(shape)
-    before = np.minimum(n_psf // 2, shape // 2)
-    behind = np.minimum(n_psf - n_psf // 2, shape - shape // 2)
-    cut = np.zeros(shape, psf.dtype if dtype is None else dtype)
-    cut[_slices(shape // 2 - before, shape // 2 + behind)] = psf[
-        _slices(n_psf // 2 - before, n_psf // 2 + behind)
-    ]
-    return cut
-
-
-def _subtract_response(residual, components, first, psf, processing_function_threads):
-    """Subtract the PSF at each component. ``first`` is the pixel of ``residual`` with
-    ``components[0, 0]``."""
-    first_of_psf = first - np.array(psf.shape) // 2
-    pixels = np.argwhere(components)
-    if len(pixels) <= _LARGEST_N_DIRECT:
-        for pixel in pixels:
-            response = components[tuple(pixel)] * psf
-            _subtract(residual, response, first_of_psf + pixel)
-        return
-    n_response = np.array(components.shape) + psf.shape - 1
-    size = [fft.next_fast_len(int(n)) for n in n_response]
-    threads = max(1, processing_function_threads)
-    # A model update has no parameter for the FFT library.
-    transform = fft.rfft2(
-        components, s=size, processing_function_threads=threads, fft_backend="scipy"
-    )
-    transform *= fft.rfft2(
-        psf.astype(residual.dtype, copy=False),
-        s=size,
-        processing_function_threads=threads,
-        fft_backend="scipy",
-    )
-    response = fft.irfft2(
-        transform, s=size, processing_function_threads=threads, fft_backend="scipy"
-    )
-    _subtract(residual, response[_slices((0, 0), n_response)], first_of_psf)
-
-
-def _subtract(image, part, first):
-    """Subtract ``part`` where it lies in ``image``. ``first`` is the pixel of ``image`` with
-    ``part[0, 0]``."""
-    here = np.maximum(first, 0)
-    stop = np.minimum(first + part.shape, image.shape)
-    image[_slices(here, stop)] -= part[_slices(here - first, stop - first)]

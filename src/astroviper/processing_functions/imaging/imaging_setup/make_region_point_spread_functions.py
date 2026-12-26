@@ -24,7 +24,7 @@ from astroviper.processing_functions.image_analysis.point_spread_function_gaussi
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
     check_region_size,
 )
-from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+from astroviper.processing_functions.imaging.model_update.subtract_response import (
     cut_psf,
 )
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
