@@ -17,21 +17,7 @@ from astroviper.processing_functions.imaging.gridders.gridder_base import (
     LayeredGridder,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
-from astroviper.processing_functions.imaging.gridders.measurement_sets import (
-    degrid_measurement_sets,
-)
-from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
-    grid_point_spread_function_single_field,
-)
 from astroviper.processing_functions.imaging.normalization import fourier_transform
-from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
-    make_undeconvolved_image_continuum_single_field,
-    make_undeconvolved_image_single_field,
-)
-from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
-    make_visibility_model_continuum_single_field,
-    make_visibility_model_single_field,
-)
 from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projection_test_data import (
     kernel_arguments,
     w_layers,
@@ -39,35 +25,12 @@ from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projectio
 from tests.unit.processing_functions.imaging.gridders.layered_gridder_cases import (
     CASES,
     THREADS,
+    assert_same,
     degrid_model,
     grid_images,
     layered_case,
     random_model,
 )
-
-
-@pytest.fixture
-def n_fft(monkeypatch):
-    """A list that gets an entry for each FFT."""
-    calls = []
-
-    def counted(transform):
-        def count_and_transform(*args, **kwargs):
-            calls.append(1)
-            return transform(*args, **kwargs)
-
-        return count_and_transform
-
-    for name in ("ifft_uv_to_lm", "fft_lm_to_uv"):
-        transform = counted(getattr(fourier_transform, name))
-        monkeypatch.setattr(fourier_transform, name, transform)
-    return calls
-
-
-def _assert_same(actual, expected, tolerance=1e-10):
-    """Up to rounding: the layers of w_projection cancel in part at the image corner."""
-    atol = tolerance * np.abs(expected).max()
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=atol)
 
 
 def test_which_gridders_have_layers():
@@ -116,7 +79,7 @@ def test_the_ffts_leave_out_only_what_does_not_count(name, n_times_longer, monke
         monkeypatch.setattr(fourier_transform, function, transform)
     actual = grid_images(case, ps_xdt)[0], *degrid_model(case, ps_xdt, model).values()
     for with_gaps, reference in zip(actual, expected, strict=True):
-        _assert_same(with_gaps, reference)
+        assert_same(with_gaps, reference)
     rows, columns = np.max(left_out, axis=0)
     assert rows > 0.05 and (columns > 0.1) == (n_times_longer == 1.0), (rows, columns)
 
@@ -135,7 +98,7 @@ def test_measurement_sets_share_the_ffts(name, n_fft):
     n_of_images = len(n_fft)
     assert n_of_images >= 2 * 4
     for actual, reference in zip(grid_images(case, case.parts), expected, strict=True):
-        _assert_same(actual, reference)
+        assert_same(actual, reference)
     assert len(n_fft) == 2 * n_of_images
 
     n_fft.clear()
@@ -144,9 +107,9 @@ def test_measurement_sets_share_the_ffts(name, n_fft):
     n_of_prediction = len(n_fft)
     predicted = degrid_model(case, case.parts, model)
     assert len(n_fft) == 2 * n_of_prediction
-    _assert_same(predicted["first times"], visibilities[:2])
-    _assert_same(predicted["low channels"], visibilities[2:, :, :2])
-    _assert_same(predicted["last channel"], visibilities[2:, :, 2:])
+    assert_same(predicted["first times"], visibilities[:2])
+    assert_same(predicted["low channels"], visibilities[2:, :, :2])
+    assert_same(predicted["last channel"], visibilities[2:, :, 2:])
 
 
 @pytest.mark.parametrize("name", ["w_projection", "aw_projection"])
@@ -159,7 +122,7 @@ def test_the_point_spread_function_of_several_measurement_sets(name, n_fft):
     for actual, reference in zip(
         grid_images(case, case.parts, **options), expected, strict=True
     ):
-        _assert_same(actual, reference)
+        assert_same(actual, reference)
 
 
 @pytest.mark.parametrize("axis", ["time", "baseline_id", "frequency"])
@@ -179,9 +142,9 @@ def test_a_measurement_set_without_data(name, axis):
         empty = {"empty": xr.map_over_datasets(without_data, full["all"])}
     actual, expected = grid_images(case, empty | full), grid_images(case, full)
     for one, other in zip(actual, expected, strict=True):
-        _assert_same(one, other)
+        assert_same(one, other)
     predicted = degrid_model(case, empty | full, model)
-    _assert_same(predicted["all"], degrid_model(case, full, model)["all"])
+    assert_same(predicted["all"], degrid_model(case, full, model)["all"])
     assert not any(array.any() for array in grid_images(case, empty))
     for visibility in (predicted["empty"], degrid_model(case, empty, model)["empty"]):
         assert visibility.shape == empty["empty"].VISIBILITY.shape
@@ -202,22 +165,15 @@ def test_two_times_of_the_image(name):
         expected, sums = grid_images(case, part)
         # The layers of w_projection depend on the largest w of all data.
         tolerance = 1e-4 if name == "w_projection" else 1e-10
-        _assert_same(images[time_plane], expected[0], tolerance)
+        assert_same(images[time_plane], expected[0], tolerance)
         np.testing.assert_allclose(normalization[time_plane], sums[0], rtol=1e-4)
         predicted = degrid_model(case, part, model[time_plane : time_plane + 1])["part"]
-        _assert_same(visibilities[rows], predicted, tolerance)
+        assert_same(visibilities[rows], predicted, tolerance)
 
 
 # --------------------------------------------------------------------------
 # Factors of the channels
 # --------------------------------------------------------------------------
-
-
-@pytest.fixture
-def one_uv_grid(monkeypatch):
-    """The same uv grid for all channels, so that the calls of these tests agree to more
-    digits than the tables have."""
-    monkeypatch.setattr(images_with_beams, "beam_grid_size", lambda *_: (240, 256))
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -240,7 +196,7 @@ def test_the_planes_of_taylor_terms(name, n_fft, one_uv_grid):
         of_channels, sums = grid_images(case, case.parts, weight_factor=weights)
         # A channel of a low frequency can reach a layer less.
         assert len(n_fft) <= n_of_terms <= 1.1 * len(n_fft)
-        _assert_same(images[0, term], of_channels[0].sum(axis=0))
+        assert_same(images[0, term], of_channels[0].sum(axis=0))
         np.testing.assert_allclose(normalization[0, term], sums[0].sum(axis=0))
         of_term = degrid_model(case, case.parts, model[:, [term, term]])
         for part, x in offset.items():
@@ -269,7 +225,7 @@ def test_equal_factors_and_zeros(name, one_uv_grid):
     for term in range(3):
         weights = {part: factors[term] for part, factors in factor.items()}
         of_channels, sums = grid_images(case, parts, weight_factor=weights)
-        _assert_same(images[0, term], of_channels[0].sum(axis=0))
+        assert_same(images[0, term], of_channels[0].sum(axis=0))
         np.testing.assert_allclose(normalization[0, term], sums[0].sum(axis=0))
         of_term = degrid_model(case, parts, model[:, [term, term]])
         for part, factors in factor.items():
@@ -330,7 +286,7 @@ def test_a_channel_between_two_tables(name, n_fft):
     images = make_images((0, 1), table_factor)
     assert len(n_fft) == 4 * len(layers)
     of_tables = [make_images((table,), table_factor) for table in (0, 1)]
-    _assert_same(images, sum(of_tables))
+    assert_same(images, sum(of_tables))
     assert np.abs(of_tables[1]).max() > 0.1 * np.abs(images).max()
 
     model = random_model(case)[0, 0]
@@ -338,7 +294,7 @@ def test_a_channel_between_two_tables(name, n_fft):
     visibility = predict(model, (0, 1), table_factor)
     assert len(n_fft) == 4 * len(layers)
     ones = np.ones_like(table_factor)
-    _assert_same(
+    assert_same(
         visibility,
         sum(
             predict(model, (table,), ones) * table_factor[table][:, None]
@@ -349,115 +305,6 @@ def test_a_channel_between_two_tables(name, n_fft):
     np.testing.assert_allclose(
         np.vdot(model, images).real, np.vdot(visibility, weighted).real, rtol=1e-12
     )
-
-
-# --------------------------------------------------------------------------
-# The functions of the imagers
-# --------------------------------------------------------------------------
-
-TAYLOR = {"n_taylor_terms": 2, "reference_frequency": 1.1e9, "input_checked": True}
-
-
-def _of_an_imager(case, ps_xdt, n_taylor_terms, n_fft):
-    """What the functions of an imager make: the images and the sums of their weights, the
-    visibilities of a model ``{name: visibilities}``, and the number of FFTs of each function.
-    The point spread function has no beams, so it is made with ``w_projection`` only."""
-    ps_xdt = {name: ms_xds.copy() for name, ms_xds in ps_xdt.items()}
-    img_xds = case.img_xds.isel(frequency=slice(0, 1 if n_taylor_terms else None))
-    planes = "taylor_term" if n_taylor_terms else "frequency"
-    model = (("time", planes, "polarization", "l", "m"), random_model(case))
-    data_groups = {"residual": {}, "model": {"sky": "SKY_MODEL"}}
-    model_xds = img_xds.assign(SKY_MODEL=model)
-    img_xds.attrs = model_xds.attrs = {
-        "type": "image_dataset",
-        "data_groups": data_groups,
-    }
-    make_images = make_undeconvolved_image_single_field
-    predict = make_visibility_model_single_field
-    taylor, of_psf, params = {}, {}, {"fft_padding": 1.2}
-    if n_taylor_terms:
-        make_images = make_undeconvolved_image_continuum_single_field
-        predict = make_visibility_model_continuum_single_field
-        taylor, of_psf = TAYLOR, {
-            "n_psf_taylor_terms": 3, "reference_frequency": 1.1e9
-        }  # fmt: skip
-    options = {
-        "ms_data_group_in_name": case.group,
-        "gridder": case.gridder.name,
-        "processing_function_threads": THREADS,
-    }
-    counts = [len(n_fft)]
-    make_images(ps_xdt, img_xds, params, case.gcf_xds, **taylor, **options)
-    counts.append(len(n_fft))
-    if case.gridder.name == "w_projection":
-        grid_point_spread_function_single_field(
-            ps_xdt, img_xds, params,
-            image_data_group_in_name="residual", image_data_group_out_name="residual",
-            gridding_kernel_params=None, complex_dtype=None, **of_psf, **options,
-        )  # fmt: skip
-    counts.append(len(n_fft))
-    predict(ps_xdt, model_xds, case.gcf_xds, **taylor, **options)
-    counts.append(len(n_fft))
-    images = [img_xds[name].values for name in img_xds.data_vars]
-    visibilities = {name: ms.VISIBILITY_MODEL.values for name, ms in ps_xdt.items()}
-    return images, visibilities, np.diff(counts).tolist()
-
-
-@pytest.mark.parametrize("n_taylor_terms", [None, 2])
-@pytest.mark.parametrize("name", CASES)
-def test_the_imagers_give_a_gridder_all_measurement_sets(
-    name, n_taylor_terms, n_fft, one_uv_grid
-):
-    """Three sets have the images and the visibilities of the observation that they are parts
-    of, with as many FFTs. One of them can have another order of the correlations."""
-    case = layered_case(name)
-    images, visibilities, n_of_one = _of_an_imager(
-        case, case.together, n_taylor_terms, n_fft
-    )
-    visibilities, order = visibilities["all"], [0, 1, 2, 3]
-    for has_other_order in (False, True):
-        parts = dict(case.parts)
-        if has_other_order:
-            order = [3, 1, 0, 2]
-            parts["low channels"] = parts["low channels"].isel(polarization=order)
-        actual, predicted, n_of_parts = _of_an_imager(
-            case, parts, n_taylor_terms, n_fft
-        )
-        assert has_other_order or n_of_parts == n_of_one
-        for one, reference in zip(actual, images, strict=True):
-            _assert_same(one, reference)
-        _assert_same(predicted["first times"], visibilities[:2])
-        _assert_same(predicted["low channels"], visibilities[2:, :, :2][..., order])
-        _assert_same(predicted["last channel"], visibilities[2:, :, 2:])
-
-
-@pytest.mark.parametrize("gridder", ["w_projection", "direct_fourier_transform"])
-def test_all_taylor_terms_go_into_a_new_array(gridder):
-    """The terms have the visibilities of their sum. A gridder without layers gets one after
-    the other, and does not take the array of the first for one from before the call."""
-    case = layered_case("w_projection")
-    model = random_model(case)
-    maps = [
-        {name: np.zeros(ms.sizes[dim], int) for name, ms in case.parts.items()}
-        for dim in ("time", "frequency")
-    ]
-    maps.append(dict.fromkeys(case.parts, np.arange(4)))
-
-    def predict(model, factor):
-        ps_xdt = {name: ms.copy(deep=True) for name, ms in case.parts.items()}
-        channel_factor = factor and {
-            name: np.outer(factor, np.ones(ms.sizes["frequency"]))
-            for name, ms in ps_xdt.items()
-        }
-        degrid_measurement_sets(
-            gridder, ps_xdt, case.img_xds, case.gcf_xds, model, *maps, case.group, "model",
-            None, False, 1.2, THREADS, "", channel_factor=channel_factor,
-        )  # fmt: skip
-        return [ms.VISIBILITY_MODEL.values for ms in ps_xdt.values()]
-
-    expected = predict(model[:, :1] - 0.3 * model[:, 1:], None)
-    for one, reference in zip(predict(model, [1.0, -0.3]), expected, strict=True):
-        _assert_same(one, reference)
 
 
 # --------------------------------------------------------------------------

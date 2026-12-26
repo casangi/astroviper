@@ -129,3 +129,9 @@ def degrid_model(case, ps_xdt, model, time_map=None, **options):
 def random_model(case, n_time=1, n_plane=2):
     shape = (n_time, n_plane, 4, case.img_xds.sizes["l"], case.img_xds.sizes["m"])
     return random_samples(np.random.default_rng(2), shape)
+
+
+def assert_same(actual, expected, tolerance=1e-10):
+    """Up to rounding: the layers of w_projection cancel in part at the image corner."""
+    atol = tolerance * np.abs(expected).max()
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=atol)

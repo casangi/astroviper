@@ -171,6 +171,7 @@ MANIFEST = {
     | _AW_IMAGE,
     f"{_PF}/imaging/gridders/w_projection/test_gridder_w_projection.py": _W_IMAGE,
     f"{_PF}/imaging/gridders/test_layered_gridders.py": _AW | _AW_IMAGE | _W_IMAGE,
+    f"{_PF}/imaging/gridders/test_measurement_sets.py": _AW | _AW_IMAGE | _W_IMAGE,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
     f"{_PF}/imaging/imaging_setup/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
