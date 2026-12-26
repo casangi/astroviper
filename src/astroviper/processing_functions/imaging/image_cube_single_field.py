@@ -632,7 +632,14 @@ def image_cube_single_field(
           from the pixels above this times the largest PSF sidelobe times the
           peak residual (the sidelobe level) or, when larger,
           ``noise_threshold`` times the noise. In a mosaic this is the sidelobe of
-          the PSF of the image, also with regions (``psf_region_size``).
+          the PSF of the image, also with regions (``psf_region_size``). ``None``
+          is the default of the cube applications with ``beam_models``, and
+          possible only there. The sidelobe level is then 2 times the largest
+          sidelobe times the peak, because a model update does not clean deeper
+          (``psf_sidelobe_factor``), but at most exp(-2 ``min_beam_fraction``) of
+          the peak: pruning never removes the strongest unresolved source. A
+          snapshot of an array can have sidelobes of 0.25 and more, for which 3.0
+          leaves out all unresolved sources.
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is
           relative to the median of the noise sample. A large image has more
@@ -653,7 +660,7 @@ def image_cube_single_field(
         - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
           smaller than this fraction of the clean beam area are removed before
           smoothing; 0 keeps them. An unresolved source is removed whatever its
-          signal to noise when ``sidelobe_threshold`` times the largest PSF
+          signal to noise when a ``sidelobe_threshold`` times the largest PSF
           sidelobe is above exp(-``min_beam_fraction``), and a warning is logged.
         - ``cut_threshold`` (0.01) [``cutthreshold``] : A smoothed mask is cut
           at this fraction of its peak, in (0, 1).

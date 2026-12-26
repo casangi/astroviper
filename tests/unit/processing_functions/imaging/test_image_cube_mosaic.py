@@ -356,6 +356,22 @@ def test_the_automatic_mask_of_an_image_with_regions(region_psfs_made_once):
         assert fields["max_psf_sidelobe"] == level[plane.pol]
 
 
+def test_the_automatic_mask_of_a_snapshot():
+    """The largest side lobe of the image is 0.34. With the level of ``tclean``, three times
+    as much, the mask of every plane would be empty."""
+    center = CENTERS["circular"]
+    img_xds, _, _ = mosaic.image(
+        [mosaic.observe(center=center, n_time=9, longest_hour_angle=0.05)],
+        center=center,
+        auto_mask_params={},
+    )
+    assert img_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.values.min() > 0.3
+    mask = img_xds.MASK.values[0, 0, 0]
+    assert all(mask[pixel] for pixel, _ in mosaic.SOURCES) and mask.mean() < 0.5
+    error = _largest(field.errors(img_xds, mosaic.SOURCES))
+    assert error["residual"] < 1e-3 and error["restored"] < 2e-3, error
+
+
 def _setup(imager, measurement_sets, *args, gridder="aw_projection", **kwargs):
     """The setup of an imager, with the arguments of :func:`field.image_arguments`.
 

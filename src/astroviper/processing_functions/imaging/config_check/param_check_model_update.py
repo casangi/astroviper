@@ -77,6 +77,14 @@ def check_model_update(config, *, mode, require_complete=False):
         check_auto_mask_params(config["auto_mask_params"])
         if config.get("clean_mask") is not None:
             raise ValueError("clean_mask and auto_mask_params exclude each other.")
+        if (
+            config["auto_mask_params"].get("sidelobe_threshold", 0.0) is None
+            and config.get("beam_models") is None
+        ):
+            raise ValueError(
+                "sidelobe_threshold of auto_mask_params can only be None with "
+                "beam_models. Without them give a number, or leave it out for 3.0."
+            )
 
     # ========================================================================
     # 2. PSF fitting and helper inputs

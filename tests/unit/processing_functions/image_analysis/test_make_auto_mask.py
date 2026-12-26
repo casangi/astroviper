@@ -613,6 +613,32 @@ class TestPruningWarning:
         assert not plane_mask(pruned).any()
         assert len(warnings) == 1
 
+    @pytest.mark.parametrize(
+        "sidelobe, expected", [(0.1, 0.2), (0.26, 0.52), (0.45, math.exp(-0.6))]
+    )
+    def test_a_level_from_the_sidelobe_keeps_the_source(
+        self, sidelobe, expected, warnings
+    ):
+        """Without a ``sidelobe_threshold``. The one of ``tclean`` leaves the source out if
+        the sidelobe is 0.26 or 0.45."""
+        plane = noise_plane(1, 0.01) + gaussian((40, 60), 50.0)
+        params = {"sidelobe_threshold": None}
+        level = _plane_levels(
+            50.0, sidelobe, 0.01, {**AUTO_MASK_DEFAULTS, **params}, "I"
+        )
+        assert level[0] == pytest.approx(50.0 * expected)
+        xds = image(plane, sidelobe=sidelobe)
+        make_auto_mask(xds, params)
+        assert plane_mask(xds)[40, 60] and not warnings
+        of_tclean = image(plane, sidelobe=sidelobe)
+        make_auto_mask(of_tclean, {})
+        assert plane_mask(of_tclean).any() == (sidelobe == 0.1) == (not warnings)
+
+    def test_a_level_from_the_sidelobe_without_pruning(self):
+        xds = image(noise_plane(1, 0.01) + gaussian((40, 60), 50.0), sidelobe=0.9)
+        make_auto_mask(xds, {"sidelobe_threshold": None, "min_beam_fraction": 0.0})
+        assert plane_mask(xds)[40, 60]
+
     def test_the_message_gives_the_way_out(self, warnings):
         make_auto_mask(image(noise_plane(), sidelobe=0.27), {})
         assert "up to 0.81 in 1 of 1 planes" in warnings[0]

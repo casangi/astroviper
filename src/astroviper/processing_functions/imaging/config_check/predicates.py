@@ -76,7 +76,7 @@ def check_auto_mask_params(value):
 
     Keys left out take the defaults of
     :func:`~astroviper.processing_functions.image_analysis.make_auto_mask.make_auto_mask`.
-    ``negative_threshold`` may be ``None``.
+    ``sidelobe_threshold`` and ``negative_threshold`` may be ``None``.
 
     Parameters
     ----------
@@ -116,7 +116,8 @@ def check_auto_mask_params(value):
         "negative_threshold",
         "min_beam_fraction",
     ):
-        if key not in value or (key == "negative_threshold" and value[key] is None):
+        may_be_none = key in ("sidelobe_threshold", "negative_threshold")
+        if key not in value or (value[key] is None and may_be_none):
             continue
         if require_finite_real(key, value[key], scalar=True) < 0:
             raise ValueError(f"{key} must not be negative.")

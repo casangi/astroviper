@@ -33,16 +33,36 @@ AUTO_MASK_DEFAULTS = {
     "min_percent_change": -1.0,
     "fast_noise": True,
 }
-# Defaults with beam models, which give Q, U and V of sources of both signs.
-WIDE_FIELD_AUTO_MASK = {"negative_threshold": None}
+# Defaults with beam models: the level of the mask follows from the sidelobes of the image,
+# and Q, U and V have sources of both signs.
+WIDE_FIELD_AUTO_MASK = {"sidelobe_threshold": None, "negative_threshold": None}
+# In place of a ``sidelobe_threshold`` of None: the default of ``psf_sidelobe_factor``. A
+# model update cleans down to this times the largest sidelobe times the peak, or less deep. A
+# higher level of the mask would hide sources from it.
+_SIDELOBE_THRESHOLD = 2.0
+# Without pruning a pixel must be above the level, too.
+_SMALLEST_BEAM_FRACTION = 0.1
 
 MAD_TO_SIGMA = 1.4826
 # Half width of the smoothing kernel in units of its major axis FWHM.
 KERNEL_HALF_WIDTH = 3.0
 
 
+def _sidelobe_fraction(sidelobe, params):
+    """The sidelobe level of a plane as a fraction of its peak.
+
+    With a ``sidelobe_threshold`` of None the strongest unresolved source always passes
+    pruning (:func:`_warn_when_unresolved_sources_are_pruned`): at least twice the area that
+    pruning asks for is above the level.
+    """
+    if params["sidelobe_threshold"] is not None:
+        return params["sidelobe_threshold"] * sidelobe
+    beam_fraction = max(params["min_beam_fraction"], _SMALLEST_BEAM_FRACTION)
+    return min(_SIDELOBE_THRESHOLD * sidelobe, math.exp(-2.0 * beam_fraction))
+
+
 def _warn_when_unresolved_sources_are_pruned(sidelobe, params):
-    """Warn when the sidelobe level alone prunes every unresolved source.
+    """Warn when a ``sidelobe_threshold`` alone prunes every unresolved source.
 
     A Gaussian holds ln(1 / f) beam areas above the fraction f of its peak, so
     an unresolved source passes pruning only for f below
@@ -56,6 +76,8 @@ def _warn_when_unresolved_sources_are_pruned(sidelobe, params):
     params : dict
         Complete ``auto_mask_params``.
     """
+    if params["sidelobe_threshold"] is None:
+        return
     limit = math.exp(-params["min_beam_fraction"])
     fraction = params["sidelobe_threshold"] * sidelobe
     n_planes = np.count_nonzero(fraction > limit)
@@ -115,7 +137,7 @@ def _plane_levels(peak, sidelobe, noise, params, stokes):
         ``None`` in a plane whose mask treats them as the positive ones, and inf if it takes
         none.
     """
-    sidelobe_level = sidelobe * params["sidelobe_threshold"] * peak
+    sidelobe_level = _sidelobe_fraction(sidelobe, params) * peak
     noise_level = params["noise_threshold"] * noise
     negative_threshold = params["negative_threshold"]
     if negative_threshold is None and stokes in ("Q", "U", "V"):
@@ -362,9 +384,13 @@ def make_auto_mask(
     beams and cut at ``cut_threshold`` of the peak of the smoothed mask. A mask
     of the preceding residual update also grows through the pixels above the
     larger of the sidelobe level and ``low_noise_threshold`` times the noise.
-    With ``negative_threshold`` above 0 the mask takes the negative features too,
-    smoothed only. With ``None`` the planes Q, U and V treat them exactly as the
-    positive ones. A mask never loses pixels, except in ``planes_without_model``.
+    With a ``sidelobe_threshold`` of ``None`` the sidelobe level is 2 times the
+    largest PSF sidelobe times the peak, but low enough that pruning keeps the
+    strongest unresolved source: at most exp(-2 ``min_beam_fraction``) of the
+    peak. With ``negative_threshold`` above 0 the mask takes the negative features
+    too, smoothed only. With ``None`` the planes Q, U and V treat them exactly as
+    the positive ones. A mask never loses pixels, except in
+    ``planes_without_model``.
 
     Parameters
     ----------

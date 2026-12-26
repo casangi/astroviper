@@ -150,7 +150,10 @@ and parallactic angle.
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
   (`WIDE_FIELD_CYCLE_CONTROL`). So has the automatic mask (`WIDE_FIELD_AUTO_MASK`):
-  it also takes the negative sources of Q, U and V.
+  it starts at 2 times the largest sidelobe, because a model update does not clean deeper,
+  and always takes the strongest unresolved source. It also takes the negative sources of
+  Q, U and V. With the levels of `tclean` it is empty where the largest sidelobe is above
+  0.25, as in a snapshot.
 - For the same reason a change of the model can be too long, most of all where the
   emission is extended: then the residual grows from cycle to cycle. `imaging_cycle`
   calls `remember_model_step` before each model update and `take_model_step` after the

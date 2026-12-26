@@ -34,8 +34,8 @@ def test_a_full_set_of_values_is_accepted():
     )
 
 
-def test_only_the_negative_threshold_may_be_none():
-    check_auto_mask_params({"negative_threshold": None})
+def test_only_two_thresholds_may_be_none():
+    check_auto_mask_params({"sidelobe_threshold": None, "negative_threshold": None})
     with pytest.raises(TypeError, match="noise_threshold"):
         check_auto_mask_params({"noise_threshold": None})
 
@@ -98,6 +98,20 @@ class TestModelUpdateChecker:
                 {"auto_mask_params": {}, "clean_mask": clean_mask}, mode=mode
             )
 
+    def test_refuses_a_level_from_the_sidelobe_without_beam_models(self, mode):
+        with pytest.raises(ValueError, match="sidelobe_threshold .* with beam_models"):
+            check_model_update(
+                {"auto_mask_params": {"sidelobe_threshold": None}, "beam_models": None},
+                mode=mode,
+            )
+
     def test_refuses_a_bad_value(self, mode):
         with pytest.raises(ValueError, match="Unknown auto_mask_params keys"):
             check_model_update({"auto_mask_params": {"noise": 5.0}}, mode=mode)
+
+
+def test_a_level_from_the_sidelobe_with_beam_models():
+    check_model_update(
+        {"auto_mask_params": {"sidelobe_threshold": None}, "beam_models": ["dish"]},
+        mode=CUBE_SINGLE_FIELD,
+    )
