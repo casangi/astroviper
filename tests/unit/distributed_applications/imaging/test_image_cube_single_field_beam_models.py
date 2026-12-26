@@ -362,6 +362,27 @@ def test_one_task_that_reads_with_xradio(run, stored_small_field, tmp_path):
     xr.testing.assert_equal(one_task, run[0][list(one_task.data_vars)])
 
 
+def test_the_order_of_the_correlations(stored_small_field, tmp_path):
+    """The images are the same if one of the two Measurement Sets has another order."""
+    ps_xdt = open_processing_set(stored_small_field["ps_store"]).load()
+    ps_xdt["second"] = ps_xdt["second"].isel(polarization=[3, 1, 0, 2])
+    ps_xdt.to_zarr(tmp_path / "other.ps.zarr")
+    expected, found = (
+        image(
+            stored_small_field,
+            tmp_path / f"{number}.img.zarr",
+            cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 2},
+            single_precision_image=False,
+            **options,
+        )[0]
+        for number, options in enumerate(
+            ({}, {"ps_store": str(tmp_path / "other.ps.zarr")})
+        )
+    )
+    assert expected.SKY_MODEL.any()
+    xr.testing.assert_allclose(found, expected, rtol=1e-9, atol=1e-12)
+
+
 def test_a_node_task_alone(run, stored_small_field, tmp_path):
     """It writes its whole image, completes the settings as the application does, and does
     not change data that it is given. Its second image channel has no data of its own and

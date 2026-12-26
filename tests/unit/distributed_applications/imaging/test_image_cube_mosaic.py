@@ -314,6 +314,16 @@ def write_parts(ps_store, parts, path):
     return str(path)
 
 
+def assert_same_images(img_xds, expected):
+    """To the rounding of double precision."""
+    assert expected.SKY_MODEL.any()
+    for name, image in expected.data_vars.items():
+        tolerance = 1e-12 * np.abs(image).max().item()
+        np.testing.assert_allclose(
+            img_xds[name], image, rtol=0, atol=tolerance, err_msg=name
+        )
+
+
 def test_phase_centers_in_one_or_in_four_measurement_sets(
     small_mosaic, four_centers, tmp_path
 ):
@@ -341,12 +351,35 @@ def test_phase_centers_in_one_or_in_four_measurement_sets(
         )
     )
     assert of_one[1]["phase_centers"].sizes == of_four[1]["phase_centers"].sizes
-    assert of_one[0].SKY_MODEL.any()
-    for name, expected in of_one[0].data_vars.items():
-        tolerance = 1e-12 * np.abs(expected).max().item()
-        np.testing.assert_allclose(
-            of_four[0][name], expected, rtol=0, atol=tolerance, err_msg=name
-        )
+    assert_same_images(of_four[0], of_one[0])
+
+
+def test_the_order_of_the_correlations(small_mosaic, four_centers, tmp_path):
+    """The images are the same if one of two Measurement Sets has another order."""
+
+    def half(number, order, part):
+        times = slice(6 * number, 6 * number + 6)
+        return part.isel(time=times, polarization=order)
+
+    usual, other = [0, 1, 2, 3], [3, 1, 0, 2]
+    expected, found = (
+        image(
+            small_mosaic,
+            tmp_path / f"{name}.img.zarr",
+            ps_store=write_parts(
+                four_centers,
+                {
+                    "first": functools.partial(half, 0, usual),
+                    "second": functools.partial(half, 1, order),
+                },
+                tmp_path / f"{name}.ps.zarr",
+            ),
+            cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 2},
+            single_precision_image=False,
+        )[0]
+        for name, order in (("usual", usual), ("other", other))
+    )
+    assert_same_images(found, expected)
 
 
 def test_two_epochs_and_a_third_with_an_antenna_less(

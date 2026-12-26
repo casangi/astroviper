@@ -513,6 +513,34 @@ def test_the_noise_is_flat_and_has_the_sensitivity_of_the_setup():
     np.testing.assert_allclose(rms[2], 1.0, rtol=0.03)
 
 
+def test_chi_squared_tells_of_a_source_outside_of_the_image():
+    """A source is 2 arcmin beyond the edge. False components take away most of what it
+    leaves in the residual image, but not in the visibilities."""
+    inside, outside = mosaic.SOURCES[:4], ((-6, 40), (0.5, 0.05, 0.03, 0.01))
+    rng = np.random.default_rng(3)
+    for sources in (inside, (*inside, outside)):
+        ms_xdt = mosaic.observe(sources=sources)
+        sigma = 0.01 / np.sqrt(ms_xdt.WEIGHT.values)
+        noise = rng.normal(size=sigma.shape) + 1j * rng.normal(size=sigma.shape)
+        ms_xdt.VISIBILITY[:] += sigma * noise
+        ms_xdt.WEIGHT[:] = 1.0 / sigma**2
+        _, _, record = mosaic.image(
+            [ms_xdt],
+            cycle_controls={
+                "max_cycles": 5,
+                "threshold": 0.0,
+                "psf_region_size": None,
+            },
+        )
+        fields = next(iter(record.values()))
+        assert fields["peakres"][-1] < 0.02 * fields["start_peakres"][0]
+        per_value = fields["chi_squared"][-1] / (2 * fields["n_valid"][-1])
+        if sources is inside:
+            assert per_value == pytest.approx(1.0, abs=0.1)
+        else:
+            assert per_value > 20.0
+
+
 def test_a_pointing_that_only_the_lower_channel_sees(monkeypatch):
     """The second pointing is 17 arcmin away from the image, and the beam of the gridder
     ends 23 arcmin from a pointing in one channel and 15 arcmin in the other. There its
