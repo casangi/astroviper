@@ -92,7 +92,7 @@ There are two levels: the tasks of the graph, and the threads of one task.
   observed, and how many of its integrations each image channel uses.
 - `calculate_mapping_parallelism_for_cube_imaging` chooses the number of tasks from
   the memory of one task. `imaging/task_memory.py` has what a task needs beside its
-  images: the deconvolver and, with `beam_models`, the visibilities, the uv planes, the
+  images: the deconvolver and, with `beam_models`, the visibilities, the gridder, the
   tables of the beams, the PSFs of the regions of a mosaic and the sky models that the
   cycles keep. The numbers of the deconvolver and of the visibilities are measured, the
   others follow from the sizes of the arrays. Measure again after a change of a stage.

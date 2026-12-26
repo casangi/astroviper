@@ -509,19 +509,17 @@ def predict_aw_projection_visibilities(
             output_visibilities[name][:, :, part.channels] = values
 
 
-def aw_projection_bytes(
+def aw_projection_sizes(
     img_xds,
     pointing_lm,
     packed_beam_models,
-    n_polarization,
-    complex_dtype,
     n_element=0,
     tolerance=TABLE_TOLERANCE,
     beam_radius=None,
     processing_function_threads=1,
 ):
-    """Largest memory of a gridder with the beams of the antennas, beside the images and the
-    data. An application needs it before it reads the data, for the number of its tasks.
+    """The uv grid and the table of a gridder with the beams of the antennas. An application
+    needs their sizes before it reads the data, for the memory of its tasks.
 
     Parameters
     ----------
@@ -532,10 +530,6 @@ def aw_projection_bytes(
         Direction cosines ``(l, m)`` in which the antennas point.
     packed_beam_models : list of dict
         With one channel, at the lowest frequency of the image.
-    n_polarization : int
-        Number of the polarization planes of the image.
-    complex_dtype : numpy.dtype
-        Of the images, as in the imager.
     n_element : int, optional
         Number of the elements of the Mueller matrix in the table. 0 (default): a round beam.
     tolerance : float, optional
@@ -549,8 +543,9 @@ def aw_projection_bytes(
 
     Returns
     -------
-    uv_planes : int
-        Bytes, once for any number of channels.
+    n_uv : tuple of int
+        Size of a uv plane, for
+        :func:`~astroviper.processing_functions.imaging.gridders.gridder_bytes.gridder_bytes`.
     table : int
         Bytes for each channel of the image. The table of a round beam, below 1 MB, is
         given as 0.
@@ -584,8 +579,6 @@ def aw_projection_bytes(
         )
         beam_radius = radius[-1]
     n_uv = beam_grid_size(img_xds, pointing_lm, beam_radius)
-    dtype = np.result_type(complex_dtype, np.complex64)
-    n_plane = uv_planes_at_once(n_element > 0, n_polarization, n_uv, dtype)
     table = 0
     if n_element:
         pixel = [abs(float(img_xds[axis][1] - img_xds[axis][0])) for axis in ("l", "m")]
@@ -598,7 +591,7 @@ def aw_projection_bytes(
             min(1.0 / (n * d) for n, d in zip(n_uv, pixel, strict=True)),
             processing_function_threads,
         )
-    return n_plane * int(np.prod(n_uv)) * dtype.itemsize, table
+    return n_uv, table
 
 
 def check_center_of_uv_sampling(img_xds):

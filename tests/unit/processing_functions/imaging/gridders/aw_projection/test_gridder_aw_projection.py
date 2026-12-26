@@ -257,8 +257,8 @@ def test_an_antenna_without_a_direction_has_no_visibilities():
 
 @pytest.mark.parametrize("mueller_selection", [None, range(16), (0, 5, 10, 15)])
 def test_the_memory_is_known_before_the_data(mueller_selection, monkeypatch):
-    """That of the uv planes from the pointings. The table is for any ``w``, so it may have a
-    few times the size of this one. Two correlations have one plane each."""
+    """The uv grid from the pointings. The table is for any ``w``, so it may have a few times
+    the size of this one."""
     order = FOUR if mueller_selection is None else (0, 3)
     if mueller_selection is None:
         case = round_beam_case("circular", order, (1.09e9, 1.11e9))
@@ -273,23 +273,22 @@ def test_the_memory_is_known_before_the_data(mueller_selection, monkeypatch):
 
     def record(*args):
         planes = allocate(*args)
-        allocated.append(planes.nbytes)
+        allocated.append(planes.shape[-2:])
         return planes
 
     monkeypatch.setattr(aw_projection_image, "_allocate_uv_planes", record)
     _grid(GRIDDERS["aw_projection"], ms_xdt, img_xds, gcf_xds, np.complex64)
-    uv_planes, table = aw_projection_image.aw_projection_bytes(
+    n_uv, table = aw_projection_image.aw_projection_sizes(
         img_xds,
         ms_xdt["tangent_plane_geometry_xds"].POINTING_LM.values,
         [
             packed_model_at_channels(model, [0])
             for model in case.mosaic.response["beam_models"]
         ],
-        len(order),
-        np.complex64,
         n_element,
     )
-    assert max(allocated) <= uv_planes <= 1.1 * max(allocated)
+    largest = np.prod(allocated, axis=1).max()
+    assert largest <= np.prod(n_uv) <= 1.1 * largest
     if mueller_selection is None:
         assert table == 0 and gcf_xds.A_TERM.nbytes < 1e6
     else:

@@ -1799,12 +1799,9 @@ def run_cube_imaging(
             from astroviper._kernels import parse_kernels
 
             asp_on_card = parse_kernels(kernels).selection["asp"] == "gpu"
+        config = {**locals(), "clean_mask": clean_mask_array, "kernels": kernels}
         memory_of_task = memory_beside_images(
-            ps_xdt,
-            img_xds,
-            {**locals(), "clean_mask": clean_mask_array},
-            mode,
-            asp_on_card,
+            ps_xdt, img_xds, config, mode, asp_on_card
         )
     n_frequency_chunks = int(
         calculate_mapping_parallelism_for_cube_imaging(

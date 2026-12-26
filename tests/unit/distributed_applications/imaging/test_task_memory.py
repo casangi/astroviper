@@ -20,6 +20,7 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
 )
+from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridder_bytes
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     make_field_and_source_xds,
 )
@@ -123,6 +124,7 @@ def config(**options):
         "instrument_polarization_basis": "linear",
         "single_precision_image": True,
         "processing_function_threads": 2,
+        "kernels": None,
         **options,
     }
 
@@ -173,11 +175,12 @@ def test_the_pointings_that_reach_the_image_size_the_grid(gridder, single, dtype
         ps_xdt, image(), config(**options), CUBE_MOSAIC
     )
     # No copy of a beam reaches the image: half of it, the pointing and the beam. The sizes
-    # for the FFTs are 108 and 216. One plane is enough for a round beam.
+    # for the FFTs are 108 and 216.
     n_pixels = (25 + 25.15) / 0.5 * (30 + 45 + 25.15) / 0.5
     assert 0.8 * 108 * 216 < n_pixels < 108 * 216
-    planes = 108 * 216 * dtype().itemsize
-    assert estimate["uv planes"] == (0, int(1.2 * planes))
+    shapes = (1, 1, 4, 100, 120), dtype, (108, 216), (6, 1, 4)
+    of_image, _ = gridder_bytes(gridder, *shapes, processing_function_threads=2)
+    assert estimate["gridder"] == (0, of_image)
     assert estimate["tables of the beams"] == estimate["PSFs of the regions"] == (0, 0)
     assert (degridder, window) == (0, None)
 

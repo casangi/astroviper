@@ -213,8 +213,9 @@ def test_a_beam_without_a_table_goes_through_the_direct_sum(
 
 
 def test_the_memory_is_known_before_the_data(observe, monkeypatch):
-    """The largest arrays: uv planes, tables and images of the correlations. The tables are
-    for any ``w``, and these data have a large one."""
+    """The largest arrays: uv planes, tables, images of the correlations and visibilities.
+    The tables are for any ``w``, and these data have a large one. 9 MB are for a thread and
+    the plans of the FFTs."""
     ps_xdt, img_xds, products = observation = observe(largest_w=3000.0)
     allocated = {}
 
@@ -231,13 +232,17 @@ def test_the_memory_is_known_before_the_data(observe, monkeypatch):
     record(aw_projection_image, "_allocate_uv_planes", lambda planes: planes.nbytes)
     record(degrid_sky_model, "make_aw_term", lambda gcf_xds: gcf_xds.A_TERM.nbytes)
     record(degrid_sky_model, "_correlation_planes", lambda planes: planes.nbytes)
-    predict(observation, tolerance=1e-2)
+    predicted = predict(observation, tolerance=1e-2)
+    allocated["visibilities"] = predicted.nbytes
+    n_time, n_baseline, *n_visibility = predicted.shape
     models = products["antenna_responses"]["ms_0"]["beam_models"]
     known = degrid_sky_model.degridder_bytes(
         img_xds,
         np.array([(0.0, 0.0), (0.012, 0.004)]),
         [packed_model_at_channels(model, [0]) for model in models],
         1e-2,
+        (n_time * n_baseline, *n_visibility),
     )
-    assert len(allocated) == 3
-    assert sum(allocated.values()) <= known <= 5 * sum(allocated.values()), allocated
+    assert len(allocated) == 4
+    size = sum(allocated.values())
+    assert size <= known - 9e6 <= 5 * size, allocated

@@ -22,6 +22,7 @@ the data:
   lattice those of other emission are different, but not brighter or fainter.
 """
 
+import math
 import time
 
 import numpy as np
@@ -36,8 +37,9 @@ from astroviper.processing_functions.image_analysis.transform_polarization_basis
     select_transform_matrix,
 )
 from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
-    aw_projection_bytes,
+    aw_projection_sizes,
 )
+from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridder_bytes
 from astroviper.processing_functions.imaging.gridders.measurement_sets import (
     degrid_measurement_sets,
 )
@@ -218,8 +220,11 @@ def degridder_bytes(
     pointing_lm,
     packed_beam_models,
     tolerance,
+    visibility_shape,
     n_table_frequency=1,
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Largest memory of the degridder beside the images and the data. An application needs
     it before it reads the data, for the number of its tasks.
@@ -235,18 +240,25 @@ def degridder_bytes(
         With one channel, at the lowest frequency of the image.
     tolerance : float
         ``convolution_function_tolerance`` of ``visibility_prediction_params``.
+    visibility_shape : sequence of int
+        ``(n_row, n_frequency, n_correlation)`` of all data of a channel of the image. A row
+        is a time and a baseline.
     n_table_frequency : int, optional
         Largest number of tables for a channel of the image. With a tolerance of 1e-4 each
         channel of the data needs its own. Those in memory at a time have at most 2 GiB.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
     int
-        Bytes, for any number of channels of the image. They are the uv planes, the tables
-        and the images of the four correlations.
+        Bytes, for any number of channels of the image. They are the uv planes and the work
+        arrays, the tables, the images of the four correlations, and the visibilities of the
+        faint pixels.
 
     Raises
     ------
@@ -261,19 +273,29 @@ def degridder_bytes(
         tolerance,
         processing_function_threads,
     )
-    uv_planes, table = aw_projection_bytes(
+    n_uv, table = aw_projection_sizes(
         img_xds,
         pointing_lm,
         packed_beam_models,
-        len(STOKES),
-        np.complex64,
         16,
         tolerance,
         beam_radius,
         processing_function_threads,
     )
-    of_planes = len(STOKES) * img_xds.sizes["l"] * img_xds.sizes["m"] * _PIXEL_SIZE
-    return uv_planes + min(n_table_frequency * table, MAX_TABLE_SIZE) + of_planes
+    planes = (1, 1, len(STOKES), img_xds.sizes["l"], img_xds.sizes["m"])
+    _, of_gridder = gridder_bytes(
+        "aw_projection",
+        planes,
+        np.complex64,
+        n_uv,
+        visibility_shape,
+        has_jones_matrices=True,
+        processing_function_threads=processing_function_threads,
+        kernels=kernels,
+    )
+    of_tables = min(n_table_frequency * table, MAX_TABLE_SIZE)
+    of_visibilities = math.prod(visibility_shape) * np.dtype(np.complex128).itemsize
+    return of_gridder + of_tables + math.prod(planes) * _PIXEL_SIZE + of_visibilities
 
 
 class Degridder:

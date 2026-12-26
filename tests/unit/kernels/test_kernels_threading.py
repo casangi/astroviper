@@ -73,6 +73,10 @@ CHAIN = {
     (f"{DA}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (f"{DA}/imaging/image_cube_single_field.py", "run_cube_imaging"): KEYWORD,
     (f"{DA}/imaging/image_cube_mosaic.py", "image_cube_mosaic"): KEYWORD,
+    # the memory of a task, for the number of tasks
+    (f"{DA}/imaging/task_memory.py", "memory_beside_images"): _dict("config"),
+    (f"{DA}/imaging/task_memory.py", "wide_field_bytes"): _dict("config"),
+    (f"{DA}/imaging/task_memory.py", "_beam_bytes"): _dict("config"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
@@ -382,6 +386,7 @@ CHAIN = {
     },
     # reads the selection: the memory of a gridder depends on it
     (f"{GR}/gridder_bytes.py", "gridder_bytes"): KEYWORD,
+    (f"{IM}/residual_update/degrid_sky_model.py", "degridder_bytes"): KEYWORD,
     (f"{GR}/measurement_sets.py", "grid_measurement_sets"): KEYWORD,
     (f"{GR}/measurement_sets.py", "degrid_measurement_sets"): KEYWORD,
     (f"{GR}/aw_projection/aw_projection_grid.py", "aw_projection_grid"): KEYWORD,
@@ -756,7 +761,6 @@ ROOTS = {
     ),
     (f"{DA}/imaging/feather.py", "feather"),
     (f"{DA}/simulation/simulate_processing_set.py", "simulate_processing_set"),
-    (f"{GR}/gridder_bytes.py", "gridder_bytes"),
     *(
         (f"{IM}/{module}.py", function)
         for module, function in (

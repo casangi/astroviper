@@ -19,15 +19,16 @@ _CARD_START_BYTES = int(0.4 * _GIB)
 # The visibilities of a task with beam models over their size in the store: the arrays of all
 # its channels and the chunks that they are read from, and the work copies of the one channel
 # that it images at a time. Measured with one to eight channels, for one field and a mosaic,
-# two and four correlations, single and double precision.
+# two and four correlations, single and double precision. The gridder was at work: what it
+# makes for the data counts twice if it applies the beams.
 _LOADED_DATA = 2.3
 _WORK_COPIES = 2.2
 # What does not grow with the images or the data, and the work arrays for the products of
 # Jones matrices in the weight matrix.
 _WIDE_FIELD_BYTES = int(0.1 * _GIB)
 _JONES_WORK_BYTES = int(0.1 * _GIB)
-# The gridder and the degridder over the sizes of their uv planes and tables.
-_ALL_OF_GRIDDER = 1.2
+# The tables of the beams with the arrays that they are made of, over their size.
+_ALL_OF_TABLES = 1.2
 
 
 def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
@@ -161,8 +162,8 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         ``beam_params``, ``gridder``, ``gridding_kernel_params``,
         ``visibility_prediction_params``, ``deconvolver``, ``cycle_control_params``,
         ``clean_mask``, ``processing_set_data_group_name``, ``correlation_coords``,
-        ``instrument_polarization_basis``, ``single_precision_image`` and
-        ``processing_function_threads``.
+        ``instrument_polarization_basis``, ``single_precision_image``,
+        ``processing_function_threads`` and ``kernels``.
     mode : ImagingMode
 
     Returns
@@ -170,8 +171,8 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
     beside_images : dict
         ``{name: (for_each_channel, once)}`` with the bytes for each image channel of a task
         and for the task: ``"visibilities"``, those of the image channel with the most of
-        them; ``"uv planes"`` and ``"tables of the beams"`` of a gridder with the beams of
-        the antennas; ``"PSFs of the regions"`` of a mosaic; ``"residual before a model
+        them; ``"gridder"`` and ``"tables of the beams"`` of a gridder with the beams of the
+        antennas; ``"PSFs of the regions"`` of a mosaic; ``"residual before a model
         update"``, a copy of the residual image; and ``"libraries"``, which do not grow. A
         task images one channel at a time.
     degridder : int
@@ -181,21 +182,22 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         Pixels of the largest window in which the deconvolver cleans a region of a mosaic,
         ``None`` without regions.
     """
-    planes, tables, degridder, region_psfs, window = _beam_bytes(
-        ps_xdt, img_xds, config, mode
+    visibilities, visibility_shape = _visibility_bytes(
+        ps_xdt,
+        img_xds,
+        config["processing_set_data_group_name"],
+        len(config["correlation_coords"]),
+    )
+    gridder, tables, degridder, region_psfs, window = _beam_bytes(
+        ps_xdt, img_xds, config, mode, visibility_shape
     )
     residual = 0
     if _has_model_updates(config["cycle_control_params"]):
         n_pixels = np.prod([img_xds.sizes[axis] for axis in ("polarization", "l", "m")])
         residual = int(n_pixels) * (4 if config["single_precision_image"] else 8)
     beside_images = {
-        "visibilities": _visibility_bytes(
-            ps_xdt,
-            img_xds,
-            config["processing_set_data_group_name"],
-            len(config["correlation_coords"]),
-        ),
-        "uv planes": (0, planes),
+        "visibilities": visibilities,
+        "gridder": (0, gridder),
         "tables of the beams": (0, tables),
         "PSFs of the regions": (0, region_psfs),
         "residual before a model update": (0, residual),
@@ -205,12 +207,13 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
 
 
 def _visibility_bytes(ps_xdt, img_xds, group_name, n_correlations):
-    """Bytes of the visibilities for each image channel of a task, and once."""
+    """Bytes of the visibilities for each image channel of a task, and once. And the shape
+    ``(n_row, n_frequency, n_correlation)`` of all data of the image channel with the most of
+    them; a row is a time and a baseline."""
     from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
 
     # The chunks of the store have all its correlations.
-    n_frequency = img_xds.sizes["frequency"]
-    stored, used = np.zeros(n_frequency), np.zeros(n_frequency)
+    stored, used, n_row, n_sample = np.zeros((4, img_xds.sizes["frequency"]))
     for ms_xdt in ps_xdt.values():
         data_group = ms_xdt.attrs["data_groups"][group_name]
         n_baseline = ms_xdt.sizes["time"] * ms_xdt.sizes["baseline_id"]
@@ -221,18 +224,24 @@ def _visibility_bytes(ps_xdt, img_xds, group_name, n_correlations):
         channel = map_to_nearest_coordinate(
             ms_xdt.frequency.values, img_xds.frequency.values
         )
-        n_channel = np.bincount(channel[channel >= 0], minlength=n_frequency)
+        n_channel = np.bincount(channel[channel >= 0], minlength=stored.size)
         of_uvw = 3 * ms_xdt[data_group["uvw"]].dtype.itemsize * (n_channel > 0)
         samples = n_channel * of_sample
         stored += n_baseline * (samples * ms_xdt.sizes["polarization"] + of_uvw)
         used += n_baseline * (samples * n_correlations + of_uvw)
-    return int(_LOADED_DATA * stored.max()), int(_WORK_COPIES * used.max())
+        n_row += n_baseline * (n_channel > 0)
+        n_sample += n_baseline * n_channel
+    most = n_sample.argmax()
+    n_row = max(1, int(n_row[most]))
+    visibility_shape = (n_row, int(np.ceil(n_sample[most] / n_row)), n_correlations)
+    of_visibilities = int(_LOADED_DATA * stored.max()), int(_WORK_COPIES * used.max())
+    return of_visibilities, visibility_shape
 
 
-def _beam_bytes(ps_xdt, img_xds, config, mode):
-    """What depends on the beams of the antennas: bytes of the uv planes and of the tables of
-    the gridder, 0 for one without these beams, what the degridder of the sky model needs
-    more, bytes of the PSFs of the regions, and the pixels of the largest window for them."""
+def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
+    """What depends on the beams of the antennas: bytes of the gridder and of its tables, 0 for
+    one without these beams, what the degridder of the sky model needs more, bytes of the PSFs
+    of the regions, and the pixels of the largest window for them."""
     from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
 
     from astroviper.processing_functions.antenna_beams.jones_beams import (
@@ -245,7 +254,10 @@ def _beam_bytes(ps_xdt, img_xds, config, mode):
         resolve_visibility_prediction_params,
     )
     from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
-        aw_projection_bytes,
+        aw_projection_sizes,
+    )
+    from astroviper.processing_functions.imaging.gridders.gridder_bytes import (
+        gridder_bytes,
     )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
@@ -276,7 +288,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode):
         ps_xdt, img_xds, config["processing_set_data_group_name"]
     )
     n_pixels = _n_pixels_of_model(img_xds, config["clean_mask"])
-    planes = tables = of_degridder = region_psfs = 0
+    of_gridder = tables = of_degridder = region_psfs = 0
     window = None
     try:
         if GRIDDERS[config["gridder"]].applies_beam:
@@ -289,14 +301,23 @@ def _beam_bytes(ps_xdt, img_xds, config, mode):
                 beam_reaches_image(img_xds, pointing_lm, radius[-1])
             ]
             elements = (config["gridding_kernel_params"] or {}).get("mueller_selection")
-            planes, tables = aw_projection_bytes(
+            n_element = 0 if elements is None else len(elements)
+            n_uv, tables = aw_projection_sizes(
                 img_xds,
                 pointing_lm,
                 models,
-                img_xds.sizes["polarization"],
-                np.complex64 if config["single_precision_image"] else np.complex128,
-                0 if elements is None else len(elements),
+                n_element,
                 processing_function_threads=threads,
+            )
+            of_gridder, _ = gridder_bytes(
+                config["gridder"],
+                (1, 1, *(img_xds.sizes[axis] for axis in ("polarization", "l", "m"))),
+                np.complex64 if config["single_precision_image"] else np.complex128,
+                n_uv,
+                visibility_shape,
+                has_jones_matrices=n_element > 0,
+                processing_function_threads=threads,
+                kernels=config["kernels"],
             )
             if mode.field_layout == "mosaic":
                 region_psfs, window = _region_bytes(
@@ -329,8 +350,10 @@ def _beam_bytes(ps_xdt, img_xds, config, mode):
                 pointing_lm,
                 models,
                 prediction["convolution_function_tolerance"],
+                visibility_shape,
                 np.bincount(channel[channel >= 0], minlength=1).max(),
                 threads,
+                kernels=config["kernels"],
             )
     except ValueError:
         # There can be no tables, or no pointing reaches the image. The checks of the data
@@ -338,10 +361,10 @@ def _beam_bytes(ps_xdt, img_xds, config, mode):
         # sum predicts the sky model.
         pass
     return (
-        int(_ALL_OF_GRIDDER * planes),
-        int(_ALL_OF_GRIDDER * tables) + (_JONES_WORK_BYTES if tables else 0),
+        of_gridder,
+        int(_ALL_OF_TABLES * tables) + (_JONES_WORK_BYTES if tables else 0),
         # The gridder has no uv planes while the degridder works.
-        int(_ALL_OF_GRIDDER * max(0, of_degridder - planes)),
+        max(0, of_degridder - of_gridder),
         region_psfs,
         window,
     )

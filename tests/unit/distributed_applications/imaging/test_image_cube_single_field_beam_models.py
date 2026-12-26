@@ -23,8 +23,9 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
 )
 from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
-    aw_projection_bytes,
+    aw_projection_sizes,
 )
+from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridder_bytes
 from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
     degridder_bytes,
 )
@@ -289,7 +290,7 @@ def test_the_parallelism_counts_the_tables_of_the_beams(
     seen = []
 
     def mapping(*_, bytes_beside_images, degridder_bytes, **__):
-        parts = ("uv planes", "tables of the beams")
+        parts = ("gridder", "tables of the beams")
         seen.extend(bytes_beside_images[part] for part in parts)
         seen.append(degridder_bytes)
         raise InterruptedError
@@ -317,14 +318,18 @@ def test_the_parallelism_counts_the_tables_of_the_beams(
         beyond_valid_radius="extrapolate",
     )
     center = np.zeros((1, 2))
-    planes, table = aw_projection_bytes(img_xds, center, models, 4, np.complex64, 4)
-    degridder = degridder_bytes(img_xds, center, models, 1e-3, n_table_frequency=2)
+    n_uv, table = aw_projection_sizes(img_xds, center, models, 4)
+    # 7 times of 28 baselines have one channel, and 5 times of 15 baselines two.
+    visibilities = (7 * 28 + 5 * 15, 2, 4)
+    shapes = (1, 1, 4, 48, 64), np.complex64, n_uv, visibilities
+    of_image, _ = gridder_bytes("aw_projection", *shapes, has_jones_matrices=True)
+    of_degridder = degridder_bytes(img_xds, center, models, 1e-3, visibilities, 2)
     # The products of the Jones matrices take 0.1 GiB. Two sky models have at most 12 bytes
     # for each pixel of the four planes.
     of_table = int(1.2 * table) + int(0.1 * 1024**3)
     of_models = 2 * 4 * 48 * 64 * 12
-    of_degridder = int(1.2 * (degridder - planes)) + of_models
-    assert seen == [(0, int(1.2 * planes)), (0, of_table), of_degridder]
+    assert of_degridder > of_image
+    assert seen == [(0, of_image), (0, of_table), of_degridder - of_image + of_models]
 
 
 def test_a_degridder_that_does_not_fit_is_no_error(monkeypatch):
@@ -349,7 +354,7 @@ def test_a_degridder_that_does_not_fit_is_no_error(monkeypatch):
     assert n_task(degridder_bytes=2**31) == 8
     assert "The degridder needs up to 2 GiB" in warnings[0]
     with pytest.raises(AssertionError, match="Not enough cluster memory"):
-        n_task(bytes_beside_images={"uv planes": (0, 2**31)})
+        n_task(bytes_beside_images={"gridder": (0, 2**31)})
 
 
 def test_one_task_that_reads_with_xradio(run, stored_small_field, tmp_path):

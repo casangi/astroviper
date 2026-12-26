@@ -308,10 +308,11 @@ FFTs and the factor of the layer.
   makes it, and refuses a table that would need more than 2 GiB (`MAX_TABLE_SIZE`)
   for its tolerance. The prediction then takes the exact sum. Never cut a table to
   make it fit: an image shows nothing of the error.
-- `aw_projection_bytes` and `degridder_bytes` give the memory of the uv planes and
-  the tables, for an estimate of the memory of a task
-  (`distributed_applications/imaging/task_memory.py`). `region_psf_bytes` and
-  `largest_window` do the same for the regions of a mosaic.
+- An application needs the memory of a task before it reads the data
+  (`distributed_applications/imaging/task_memory.py`). `aw_projection_sizes` gives the
+  size of the uv grid, for `gridder_bytes`, and that of the tables; `degridder_bytes`
+  all that the degridder needs. `region_psf_bytes` and `largest_window` are for the
+  regions of a mosaic.
 - `aw_projection_grid` and `aw_projection_degrid` call the kernel `aw` of `kernels`:
   the C++ reference, or its fast version, which is 3 to 7 times as fast.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the oracle of the C++ one:
