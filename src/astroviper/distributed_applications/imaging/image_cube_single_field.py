@@ -1224,12 +1224,15 @@ def image_cube_single_field(
         the same in all Stokes planes. It is 0 where the beams of the antennas have
         ended: nothing is cleaned there. The residual, the sky model and the apparent
         restored image are the sky times this beam and have flat noise in Stokes I;
-        the primary beam corrected image is the sky. Q and U of the images refer to
-        north at each pixel. During the imaging cycles they refer to the axis ``m`` of
-        the image, which is north at its centre: so do the thresholds, the automatic
-        masks and the record of the cycles in these two planes. An image of I and Q has
-        no U for the turn to north, which makes Q too small far from the centre, most
-        near a pole
+        the primary beam corrected image is the sky. In Q, U and V the noise is about
+        the same where ``PRIMARY_BEAM`` is above 0.01. Near the first null of the beams
+        a gridder without a beam, such as ``w_projection``, makes it many times larger,
+        because the beams of the two receptors cancel there: do not use these planes
+        there. Q and U of the images refer to north at each pixel. During the imaging
+        cycles they refer to the axis ``m`` of the image, which is north at its centre:
+        so do the thresholds, the automatic masks and the record of the cycles in these
+        two planes. An image of I and Q has no U for the turn to north, which makes Q
+        too small far from the centre, most near a pole
         (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_linear_polarization`).
         The time of the sum is proportional to the visibilities times the pixels of the
         sky model that are not zero. ``kernels`` chooses its implementation (``vis``),

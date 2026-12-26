@@ -26,6 +26,12 @@ source has the value ``P S``. ``F I_W / P`` is the **flat sky** image, with the 
 below, which is a little larger than the image: if the best place is outside of the image,
 ``P`` is below 1 everywhere in it.
 
+In Q, U and V the noise of ``F I_W`` is about the same where ``P`` is above 0.01. Near the
+first null of the beams a gridder without a beam makes it many times larger: for a Stokes
+parameter of the cross hands ``D`` has the mean of the product of the beams of the two
+receptors. This product changes its sign with the parallactic angle there, so that its mean
+can be 0.
+
 With two correlations the matrices are 2 x 2: Stokes I and V, or I and Q. A source has the
 values ``P S`` then only if the other two Stokes parameters, which the data do not tell, are
 0 or do not leak into these.
