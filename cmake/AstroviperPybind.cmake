@@ -161,8 +161,9 @@ target_compile_definitions(astroviper_cpp_flags INTERFACE
 
 # One pocketfft configuration for every kernel (the one-definition rule): a
 # cache of 16 plans, as the deconvolvers transform the same shapes many times,
-# and threads compiled in. Never define a pocketfft macro in a source.
-target_compile_definitions(astroviper_cpp_flags INTERFACE POCKETFFT_CACHE_SIZE=16)
+# threads compiled in, and its handlers that give a child of fork() the threads
+# of the pool (see thread_pool.hpp). Never define a pocketfft macro in a source.
+target_compile_definitions(astroviper_cpp_flags INTERFACE POCKETFFT_CACHE_SIZE=16 POCKETFFT_PTHREADS)
 
 # Every AstroVIPER kernel uses std::thread.
 target_link_libraries(astroviper_cpp_flags INTERFACE Threads::Threads)

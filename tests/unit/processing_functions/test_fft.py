@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-POCKETFFT_CONFIGURATION = ["-pthread", "-DPOCKETFFT_CACHE_SIZE=16"]
+POCKETFFT_CONFIGURATION = [
+    "-pthread",
+    "-DPOCKETFFT_CACHE_SIZE=16",
+    "-DPOCKETFFT_PTHREADS",
+]
 
 
 def _compile(arguments, timeout):
@@ -59,9 +63,10 @@ def test_transforms_for_every_thread_count(fft_test_binary, scenario):
 @pytest.mark.parametrize(
     "macros",
     [
-        [],
-        ["-DPOCKETFFT_CACHE_SIZE=8"],
-        ["-DPOCKETFFT_CACHE_SIZE=16", "-DPOCKETFFT_NO_MULTITHREADING"],
+        ["-DPOCKETFFT_PTHREADS"],
+        ["-DPOCKETFFT_PTHREADS", "-DPOCKETFFT_CACHE_SIZE=8"],
+        ["-DPOCKETFFT_CACHE_SIZE=16"],
+        [*POCKETFFT_CONFIGURATION, "-DPOCKETFFT_NO_MULTITHREADING"],
     ],
 )
 def test_fft_refuses_another_pocketfft_configuration(macros):

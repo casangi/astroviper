@@ -13,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <thread>
+
+#include <pthread.h>  // pthread_atfork
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>  // MXCSR
@@ -41,6 +44,43 @@ inline FpState fp_state() {
 inline void set_fp_state(const FpState& state) { std::fesetenv(&state); }
 #endif
 
+// A pass that runs. A child of fork() would have no thread of the pool, so the handlers
+// of pocketfft (POCKETFFT_PTHREADS) end the threads before a fork and start them again in
+// both processes. A pass on another thread would not survive that: a fork waits for the
+// passes that run, and a pass that begins during a fork waits for its end. So a task must
+// not start a pass: the two would wait for each other.
+class Pass {
+public:
+    Pass() {
+        const std::lock_guard<std::mutex> lock(forks().gate);
+        ++forks().passes;
+    }
+    ~Pass() { --forks().passes; }
+    Pass(const Pass&) = delete;
+    Pass& operator=(const Pass&) = delete;
+
+private:
+    struct Forks {
+        std::mutex gate;             // locked during a fork
+        std::atomic<int> passes{0};  // that run
+        Forks() {
+            // The handlers here come after those of pocketfft, which it sets with its pool:
+            // they run first before a fork and last after it.
+            pocketfft::detail::threading::get_pool();
+            pthread_atfork(
+                [] {
+                    forks().gate.lock();
+                    while (forks().passes > 0) std::this_thread::yield();
+                },
+                [] { forks().gate.unlock(); }, [] { forks().gate.unlock(); });
+        }
+    };
+    static Forks& forks() {
+        static Forks state;
+        return state;
+    }
+};
+
 // f(t) for t in [0, n_threads) on the pool, on the calling thread for n_threads <= 1.
 // When all have ended, it throws the exception of one that threw.
 template <typename F>
@@ -49,6 +89,7 @@ void run(int n_threads, F f) {
         f(0);
         return;
     }
+    const Pass pass;
     namespace threading = pocketfft::detail::threading;
     const FpState caller = fp_state();
     threading::thread_map(static_cast<std::size_t>(n_threads), [&] {

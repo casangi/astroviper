@@ -1,13 +1,18 @@
 // thread_pool.hpp, the kernels' passes on the threads of pocketfft's pool:
 // parallel_for's parts (every item once, contiguous), make_then_use's blocks (made
 // at once, used in their order), the caller's floating-point state in every task,
-// which leaves the state of the pool's threads as it was, and the exception of a task.
+// which leaves the state of the pool's threads as it was, the exception of a task, and
+// passes beside fork().
 
 #include "thread_pool.hpp"
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <array>
 #include <cfenv>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -107,6 +112,35 @@ void check_floating_point_state() {
     require(tasks_that_round_up() == 0, "a task changed the state of a thread of the pool");
 }
 
+// Passes in children of fork(), while another thread of the parent runs passes too.
+void check_forks() {
+    const auto pass = [] {
+        std::atomic<int> sum{0};
+        pool::run(4, [&](int t) { sum += t + 1; });
+        return sum == 10;
+    };
+    std::atomic<bool> stop{false}, passed{true};
+    std::thread other([&] {
+        while (!stop)
+            if (!pass()) passed = false;
+    });
+    int failed = 0;
+    for (int k = 0; k < 20; ++k) {
+        const pid_t child = fork();
+        if (child == 0) {
+            alarm(10);  // ends a child whose pass never does
+            std::exit(pass() ? 0 : 1);
+        }
+        int status = 1;
+        waitpid(child, &status, 0);
+        failed += status != 0;
+    }
+    stop = true;
+    other.join();
+    require(failed == 0, "a pass failed in " + std::to_string(failed) + " of 20 children of fork()");
+    require(passed, "a pass failed in the parent of fork()");
+}
+
 }  // namespace
 
 int main() {
@@ -120,6 +154,7 @@ int main() {
             check_make_then_use(threads, 40, -1, 17);
         }
         check_floating_point_state();
+        check_forks();
         require(pool::threads_for(4, 10.0, 100.0) == 1 && pool::threads_for(4, 250.0, 100.0) == 2 &&
                     pool::threads_for(4, 1e300, 1.0) == 4 && pool::threads_for(0, 1e300, 1.0) == 1,
                 "threads_for");

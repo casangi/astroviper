@@ -19,14 +19,17 @@
 //
 // Every transform takes the number of threads pocketfft may use; a count
 // below 1 runs one thread. pocketfft gives each thread whole lines of a
-// transform, so the results do not depend on the count.
+// transform, so the results do not depend on the count. A kernel that uses
+// more than one thread makes the passes of fft_passes.hpp: a fork() waits for
+// those (thread_pool.hpp), not for a transform of this header.
 //
 // pocketfft has one configuration for all kernels, set in
-// cmake/AstroviperPybind.cmake (the one-definition rule): a plan cache of 16
-// and threads compiled in. This header refuses a build without threads or
-// with another cache size.
-#if defined(POCKETFFT_NO_MULTITHREADING) || !defined(POCKETFFT_CACHE_SIZE) || POCKETFFT_CACHE_SIZE != 16
-#error "pocketfft is configured in cmake/AstroviperPybind.cmake only: POCKETFFT_CACHE_SIZE=16, threads on"
+// cmake/AstroviperPybind.cmake (the one-definition rule): a plan cache of 16,
+// threads compiled in, and its handlers of fork(). This header refuses another
+// one.
+#if defined(POCKETFFT_NO_MULTITHREADING) || !defined(POCKETFFT_PTHREADS) || !defined(POCKETFFT_CACHE_SIZE) || \
+    POCKETFFT_CACHE_SIZE != 16
+#error "pocketfft is configured in cmake/AstroviperPybind.cmake only: POCKETFFT_CACHE_SIZE=16, POCKETFFT_PTHREADS"
 #endif
 
 #include "scalar_buffer.hpp"
