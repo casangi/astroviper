@@ -73,7 +73,9 @@ def test_one_psf_is_transformed_once_for_all_planes(n_psf, n_transforms, monkeyp
         fft, "rfft2", lambda *args, **kw: calls.append(1) or rfft2(*args, **kw)
     )
     residual, components, psfs = _planes()
-    subtract_response(residual, components, FIRST, psfs[:n_psf])
+    # The graphics card has other FFTs, so this names the reference: a session of the tests
+    # can have another implementation by default.
+    subtract_response(residual, components, FIRST, psfs[:n_psf], kernels="fft=ref")
     assert len(calls) == n_transforms
 
 
