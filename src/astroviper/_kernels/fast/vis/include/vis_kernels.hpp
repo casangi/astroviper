@@ -10,8 +10,11 @@
 
 #include <cstdint>
 
+#include "sky_frame.hpp"
+
 namespace vis_fast {
 
+using astroviper::SkyFrame;
 using i64 = std::int64_t;
 
 // The sources of a block. Its visibilities are summed in the precision of the output, and the
@@ -38,11 +41,11 @@ struct Sources {
     double north[3][kBlock];
     double offset[3][kBlock];  // (l, m, n - 1) from the phase centre
     double flux[8][kBlock];    // Jy, real and imaginary parts of the elements pp, pq, qp, qq
-};
-
-// A direction on the sky, and the directions of the east and the north there, as unit vectors.
-struct SkyFrame {
-    double toward[3], east[3], north[3];
+    // For visibilities that are means over a channel and an integration: the products of offset_moves
+    // with the uvw are the changes of the paths in an integration, and place is the mean place of
+    // the source in the channel and in the integration, from the middle and in units of the width.
+    double offset_moves[3][kBlock];
+    double place[2][kBlock];
 };
 
 struct Beam;  // a beam model at one channel and elevation (vis_fast.cpp)
@@ -56,6 +59,8 @@ struct AntennaGroup {
     double cos_parallactic, sin_parallactic;
     double cos_receptor, sin_receptor;    // of the position angle of the receptors at the pointing,
     double cos_corrected, sin_corrected;  // and at the phase centre, which the data do not have
+
+    i64 mean_antenna;  // the number of the one that stands for these antennas (Block)
 
     const Beam* beam;
     double beam_radius;  // rad: the response is zero there and beyond
@@ -91,8 +96,8 @@ struct Correlation {
 
 struct Block {
     const RadialTable* table;
-    const Sources* sources;
-    i64 n_source;  // a multiple of 8, at most kBlock
+    Sources* sources;  // with mean antennas add_block() sets the place
+    i64 n_source;      // a multiple of 8, at most kBlock
     double scale;  // frequency / speed of light, 1 / m
     bool circular_receptors;
 
@@ -106,6 +111,20 @@ struct Block {
     const double* uvw;  // [n_baseline, 3], m
     i64 n_baseline;
 
+    // Whether the visibilities are means over a channel or an integration. The phase of a source turns
+    // by channel_scale times its path over the channel, and at most by these turns over the two.
+    bool are_means;
+    double channel_scale;  // channel width / speed of light, 1 / m
+    double largest_over_channel, largest_over_time;
+    // The antennas that tell how the beams change, with their weights: over the channel, whose width
+    // is relative_width times its frequency, and over the integration with the way pointing_motion.
+    const AntennaGroup* mean_antenna;  // [n_mean_antenna]
+    const double* mean_antenna_weight;
+    const i64* mean_antenna_map;  // [n_antenna], the number of the one that stands for an antenna
+    i64 n_mean_antenna;
+    double relative_width;
+    double pointing_motion[2];  // rad, east and north
+
     const FirstSum* first_sum;  // [n_first], n_first <= kMaxFirst
     i64 n_first;
     const Correlation* correlation;  // [n_polarization]
@@ -115,9 +134,23 @@ struct Block {
     // own phases, n_first and 4 complex arrays over the sources.
     double* first;   // [n_antenna, n_first, 2, kBlock]
     double* second;  // [n_antenna, 4, 2, kBlock]
+    // For the means only: for each antenna the turns of its phases over the channel and over the
+    // integration and their cosine and sine, and what the mean over the channel leaves of the fringes,
+    // which the first channel of a block sets for all of them.
+    float* turns;           // [n_antenna, 4, kBlock]
+    float* channel_factor;  // [n_baseline, kBlock]
+    bool first_channel;
+    // With mean antennas also the change of the beam of each one from the middle to the mean, in the
+    // basis of the receptors, and the visibilities that all baselines between two of them have in common.
+    double* mean_change;       // [n_mean_antenna, 4, 2, kBlock]
+    double* of_all_baselines;  // [n_mean_antenna, n_mean_antenna, n_polarization, 2, kBlock]
+    double* steps;             // [n_mean_antenna, kMeanPlaces, kStepSize]
 };
 
 constexpr i64 kMaxFirst = 16;  // two p, two j and four selections of i
+// The middle, and two places in the channel and in the integration.
+constexpr i64 kMeanPlaces = 5;
+constexpr i64 kStepSize = (4 + kMaxFirst) * 2 * 4;  // complex numbers for up to 4 sources
 
 struct Kernels {
     // Add the visibilities of a block to visibility[n_baseline, n_polarization, 2] (real and

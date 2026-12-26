@@ -9,6 +9,10 @@ from astroviper.processing_functions.simulation import subtract_sky_components a
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+    add_data_effects,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 
@@ -137,6 +141,71 @@ def test_the_image_of_a_field_with_strong_sources_outside():
     assert max(values.max() for values in error.values()) < 1e-6, error
     assert timing_df.n_cycles.item() <= 14
     assert without["residual"].max() > 1e-3 and without["model"].max() > 1e-2, without
+
+
+def test_a_known_source_with_the_effects_of_measured_data():
+    """In March, with channels of 10 MHz and integrations of 10 s, in each of which the equal
+    antennas move by 1 arcmin."""
+    observed = field.observe(
+        beam_model_map=(1,) * 9,
+        n_time=3,
+        time=1772323200.0 + 10.0 * np.arange(3),
+        sources=[POINT],
+        pointing_error=0.0,
+        vertical_spread=0.0,
+        channel_width=1e7,
+        integration_time=10.0,
+        scan_rate=[0.08 * field.ARCMIN, 0.06 * field.ARCMIN],
+    )
+    left = []
+    for data_effects in (list(DATA_EFFECTS), None):
+        ps_xdt = {"ms_0": observed.copy(deep=True)}
+        add_data_effects(ps_xdt, "base", data_effects)
+        subtract_sky_components(
+            ps_xdt,
+            field.empty_image(field.CORRELATIONS["circular"]),
+            _observation()[2][:1],
+            _beam_models("circular"),
+            None,
+            "base",
+        )
+        left.append(np.abs(ps_xdt["ms_0"].VISIBILITY.values).max())
+    assert left[0] < 1.5e-4 and left[1] > 2e-3, left
+
+
+def test_a_known_source_in_an_integration_with_missing_data():
+    """The second one has a half of its length: the baselines turn by a half of the angle, and
+    the antennas move by a half of the way. The attribute of the times does not tell this."""
+    observed = field.observe(
+        beam_model_map=(1,) * 9,
+        n_time=3,
+        time=1772323200.0 + 10.0 * np.arange(3),
+        sources=[POINT],
+        pointing_error=0.0,
+        vertical_spread=0.0,
+        integration_time=np.array([10.0, 5.0, 10.0]),
+        scan_rate=[0.08 * field.ARCMIN, 0.06 * field.ARCMIN],
+    )
+    left = []
+    for lost in ([], ["EFFECTIVE_INTEGRATION_TIME"]):
+        ms_xdt = observed.copy(deep=True)
+        for name in lost:
+            del ms_xdt[name]
+        ps_xdt = {"ms_0": ms_xdt}
+        add_data_effects(
+            ps_xdt, "base", ["aberration", "integration_time", "beam_motion"]
+        )
+        subtract_sky_components(
+            ps_xdt,
+            field.empty_image(field.CORRELATIONS["circular"]),
+            _observation()[2][:1],
+            _beam_models("circular"),
+            None,
+            "base",
+        )
+        left.append(np.abs(ms_xdt.VISIBILITY.values).max(axis=(1, 2, 3)))
+    assert left[0][1] < 1e-5 and left[1][1] > 1e-3, left
+    np.testing.assert_array_equal(left[1][[0, 2]], left[0][[0, 2]])
 
 
 def test_the_parameters_of_the_beams_act():

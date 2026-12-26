@@ -4,8 +4,9 @@ Visibilities of point sources on the GPU, selected by ``kernels="vis=gpu"``.
 ``calculate_visibilities`` takes the arguments of the reference
 (``processing_functions/visibility_prediction/visibility_kernel_cpp``) and adds to
 ``visibility`` the same direct sum over the sources: a beam, a pointing and angles
-of their own for each antenna, and any selection of Mueller elements. The sum is
-calculated by ``cuda/vis.cu``.
+of their own for each antenna, any selection of Mueller elements, and the effects of a
+measurement (the velocity of the array, and the means over a channel and an integration).
+The sum is calculated by ``cuda/vis.cu``.
 
 Precision. The GPU takes the calls with a complex64 ``visibility``, which the
 reference refuses. Out to 10 degrees from the phase centre the visibilities of a source
@@ -18,7 +19,8 @@ the device memory that a call may use. For the symmetric beam models a NaN in a
 parallactic angle does not reach the same visibilities as in the reference.
 
 As for ``vis=fast``, ``direction_offset`` can also be the phase centres,
-``[n_time | 1, 2]`` in rad. Then the offsets of the sources are made on the device.
+``[n_time | 1, 2]`` in rad, and with an ``array_velocity`` it must be. Then the offsets of
+the sources are made on the device.
 
 How it works:
 
@@ -29,6 +31,10 @@ How it works:
 * The functions J_(n+1)(k) / k of the aperture and Airy models come from the table of
   ``vis=fast``, which stays on the device between the calls (0.3 MB). For an Airy disk
   the arguments beyond it, at high frequencies and without a cut, have a series.
+* The kernel ``changes`` finds from the mean antennas how the beams change within a channel
+  and an integration. It moves the offsets of the sources, so that the phases are for the
+  mean place in both, and has what the changes add to the Jones matrices of the antennas and
+  to the visibilities. Each baseline then has two factors ``sinc``.
 * The times, the channels and the sources come in tiles. The fields of the antennas
   and the sums of a tile take at most ``TILE_BYTES``, and less where the device memory
   that is free, or that ``gpu_memory_limit`` allows, is too small for that.
@@ -57,8 +63,9 @@ part of the visibilities are written.
 
 Speed (RTX 3090): 10,000 sources with an aperture model of 66 terms, 351 baselines, 864
 times and four correlations with all 16 Mueller elements take 0.14 s, and 8 ms with 36
-times. The first call of a process takes 0.15 s more, or 0.5 s if the kernels must be
-compiled.
+times. All effects of a measurement take 1.9 times as long. The first call of a process
+takes 0.15 s more, or 0.6 s if the kernels must be compiled, and 1.3 s for beams that
+change within a channel or an integration.
 """
 
 import functools
@@ -116,6 +123,9 @@ _PARAMETERS = (
     "mueller_selection",
     "processing_function_threads",
 )
+# How far the places at which the beams of a channel and of an integration are needed are from
+# the middle, in units of the width: kMeanPoint of cuda/vis.cu.
+_MEAN_POINT = 0.5 * 0.6**0.5
 _SPEED_OF_LIGHT = 299792458.0
 # The scale and the number of radii of the Airy disk of CASA (beam_model.cpp).
 _CASA_AIRY_TWIDDLE = (180 * 7.016 * _SPEED_OF_LIGHT) / (np.pi**2 * 1e9 * 1.566 * 24.5)
@@ -133,17 +143,18 @@ _TABLE_POWERS = 8
 # struct AntennaFrame, struct Model and struct Launch of cuda/vis.cu
 _ANTENNA_FRAME = np.dtype(
     [(name, "f8", 3) for name in ("toward", "x", "y", "east", "north")]
-    + [("corrected", "f8", 2), ("uvw", "f8", 3), ("weight", "f8")]
-    + [("elevation", "i8", 2), ("model", "i8")]
+    + [("motion", "f8", 2), ("corrected", "f8", 2), ("uvw", "f8", 3), ("weight", "f8")]
+    + [("elevation", "i8", 2), ("model", "i8"), ("mean", "i8")]
 )
 _MODEL = np.dtype([(name, "i8") for name in ("kind", "first", "n_value", "n_order")])
 _LAUNCH = np.dtype(
     [(name, "i8") for name in ("n_antenna", "n_baseline", "n_source", "n_channel")]
     + [(name, "i8") for name in ("first_channel", "n_frequency")]
-    + [(name, "i8") for name in ("n_frame_time", "n_offset_time")]
+    + [(name, "i8") for name in ("n_frame_time", "n_offset_time", "n_offset_channel")]
     + [(name, "i8") for name in ("n_flux_time", "n_flux_channel")]
     + [("n_interval", "i8"), ("n_order", "i8"), ("intervals_per_unit", "f8")]
     + [("circular", "i8"), ("selection", "i8")]
+    + [("n_mean", "i8"), ("channel_width", "f8")]
 )
 _KINDS = {"aperture": 0, "analytic": 1, "polynomial": 2}  # of struct Model
 
@@ -328,12 +339,14 @@ def _antenna_uvw(call):
     return of_antennas, np.where(differ[:, None, None], call["uvw"], 0.0)
 
 
-def _unit_vectors(ra_dec):
-    """The unit vectors ``[..., 3]`` to directions ``[..., 2]``."""
-    ra, dec = ra_dec[..., 0], ra_dec[..., 1]
-    return np.stack(
-        [np.cos(ra) * np.cos(dec), np.sin(ra) * np.cos(dec), np.sin(dec)], -1
+def _sky_frames(ra_dec, velocity=None):
+    """The unit vectors ``[..., 3]`` to directions ``[..., 2]`` and to the east and the north
+    there, as an array with the velocity ``[..., 3]`` sees them."""
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sky_frames,
     )
+
+    return np.moveaxis(sky_frames(ra_dec, velocity), -2, 0)
 
 
 def _antenna_frames(call, antenna_uvw):
@@ -343,19 +356,32 @@ def _antenna_frames(call, antenna_uvw):
         cosine, sine = np.cos(angle)[..., None], np.sin(angle)[..., None]
         return cosine * east - sine * north, sine * east + cosine * north
 
-    ra, dec = call["pointing_ra_dec"][..., 0], call["pointing_ra_dec"][..., 1]
-    cos_ra, sin_ra, cos_dec, sin_dec = np.cos(ra), np.sin(ra), np.cos(dec), np.sin(dec)
-    east = np.stack([-sin_ra, cos_ra, np.zeros_like(ra)], -1)
-    north = np.stack([-sin_dec * cos_ra, -sin_dec * sin_ra, cos_dec], -1)
+    velocity = call.get("array_velocity")
+    toward, east, north = _sky_frames(
+        call["pointing_ra_dec"], None if velocity is None else velocity[:, None]
+    )
     antennas = np.zeros(call["elevation"].shape, _ANTENNA_FRAME)
-    antennas["toward"] = _unit_vectors(call["pointing_ra_dec"])
+    antennas["toward"] = toward
     against_x, antennas["y"] = turned(call["parallactic_angle"])
     antennas["x"] = -against_x
+    if call.get("pointing_motion") is not None:
+        to_east, to_north = np.moveaxis(call["pointing_motion"][:, None], -1, 0)
+        angle = call["parallactic_angle"]
+        cosine, sine = np.cos(angle), np.sin(angle)
+        motion = sine * to_north - cosine * to_east, sine * to_east + cosine * to_north
+        antennas["motion"] = np.stack(motion, -1)
+    if call.get("frequency_factor") is not None:
+        # The response at another frequency is that at a scale of the offsets.
+        for name in ("x", "y", "motion"):
+            antennas[name] *= call["frequency_factor"][:, None, None]
     antennas["east"], antennas["north"] = turned(call["receptor_position_angle"])
     corrected = call["corrected_angle"]
     antennas["corrected"] = np.stack([np.cos(corrected), np.sin(corrected)], -1)
     antennas["uvw"] = antenna_uvw
     antennas["model"] = call["beam_model_map"]
+    if call.get("mean_antenna_map") is not None:
+        of_antennas = call["mean_antenna_map"]
+        antennas["mean"][:, : of_antennas.size] = of_antennas
     for index, model in enumerate(call["beam_models"]):
         if model["kind"] != "aperture" or model["elevation"].size == 1:
             continue
@@ -372,13 +398,31 @@ def _antenna_frames(call, antenna_uvw):
     return antennas
 
 
+def _change_of_radii(call):
+    """Upper bounds of what the effects of a measurement do to a radius: a factor, for the
+    aberration and the frequencies of the beams, and before it an addend, for the motion."""
+    factor, addend = 1.0, 0.0
+    if call.get("array_velocity") is not None:
+        speed = np.linalg.norm(call["array_velocity"], axis=-1).max()
+        factor *= np.sqrt((1 + speed) / (1 - speed))
+    if call.get("frequency_factor") is not None:
+        factor *= np.abs(call["frequency_factor"]).max()
+    if call.get("mean_antenna_weight") is not None:
+        width = np.abs(call.get("channel_width", 0.0) / call["frequency"]).max()
+        factor *= 1 + _MEAN_POINT * width
+    if call.get("pointing_motion") is not None:
+        way = np.linalg.norm(call["pointing_motion"], axis=-1).max()
+        addend = _MEAN_POINT * way
+    return factor, addend
+
+
 def _largest_radius(call):
     """An upper bound of the radii (the sines of angles) at which a call needs the beams: the way
     from a pointing to a source is not longer than that by way of the mean of the pointings.
     Directions that are NaN do not count."""
 
     def finite(ra_dec):
-        return _unit_vectors(ra_dec[np.isfinite(ra_dec).all(-1)])
+        return _sky_frames(ra_dec[np.isfinite(ra_dec).all(-1)])[0]
 
     def farthest(vectors):
         return np.linalg.norm(vectors - mean, axis=-1).max(initial=0.0)
@@ -387,7 +431,8 @@ def _largest_radius(call):
     mean = pointing.sum(0) / max(len(pointing), 1)
     # Time by time: there can be many sources, and they can move.
     sources = max(farthest(finite(at_time)) for at_time in call["point_source_ra_dec"])
-    return farthest(pointing) + sources
+    factor, addend = _change_of_radii(call)
+    return factor * (farthest(pointing) + sources + addend)
 
 
 def _beams(call):
@@ -408,7 +453,8 @@ def _beams(call):
             k_x, ratio = wave_number * model["radius"], model["axis_ratio"]
             # The largest argument k: the radius is the sine of an angle, at most 1.
             k_per_radius = np.abs(k_x).max(0) * np.maximum(1.0, np.abs(ratio).max(0))
-            k_max = k_per_radius * np.minimum(np.abs(cut), 1.0)
+            factor, addend = _change_of_radii(call)
+            k_max = k_per_radius * np.minimum(np.abs(cut), factor * (1.0 + addend))
             if np.any(k_max >= fast.RADIAL_END):  # as for a beam without an end
                 k_max = np.minimum(k_max, k_per_radius * largest_radius())
             in_table = n_order <= fast.RADIAL_ORDERS and np.all(k_max < fast.RADIAL_END)
@@ -482,20 +528,31 @@ class _Prediction:
         self.call = call
         self.writes = False  # whether the visibilities may have changed
         self.n_time, self.n_baseline, self.n_frequency = call["visibility"].shape[:3]
-        self.n_antenna = call["beam_model_map"].size
+        weights = call.get("mean_antenna_weight")
+        self.n_mean = 0 if weights is None else weights.size  # the last antennas
+        self.n_antenna = call["beam_model_map"].size - self.n_mean
         self.n_source = call["point_source_ra_dec"].shape[1]
         self.codes, self.places = _first_sums(
             call["correlation_index"], call["mueller_selection"]
         )
         self.selection = sum(code << 5 * i for i, code in enumerate(self.codes))
+        # The bytes of fields() for a time, a channel and a source, with those of changes().
+        self.field_bytes = 16 * (len(self.codes) + 2) * self.n_antenna
+        if self.n_mean:
+            self.field_bytes += 8 * self.n_antenna + 32 * self.n_mean + 24
+            self.field_bytes += 16 * len(self.codes) * self.n_mean**2
         with np.errstate(all="ignore"):  # a NaN or infinity goes on to the visibilities
             models, tables = _beams(call)
             antenna_uvw, uvw = _antenna_uvw(call)
             antennas = _antenna_frames(call, antenna_uvw)
         self.n_order = int(models["n_order"].max())
+
+        def of_antennas(part):
+            return np.ascontiguousarray(antennas[:, part]).view(np.uint8)
+
         # What the device has for the whole call, a struct as a row of bytes.
         self.arrays = {
-            "antennas": antennas.view(np.uint8),
+            "antennas": of_antennas(slice(self.n_antenna)),
             "models": models.view(np.uint8),
             "tables": tables,
             "scale": call["frequency"] / _SPEED_OF_LIGHT,
@@ -504,11 +561,22 @@ class _Prediction:
         }
         if uvw is not None:
             self.arrays["uvw"] = uvw
+        for name in ("array_velocity", "uvw_rotation", "mean_antenna_weight"):
+            if call.get(name) is not None:
+                self.arrays[name] = call[name]
+        if self.n_mean:
+            self.arrays["means"] = of_antennas(slice(self.n_antenna, None))
+        # Whether the visibilities are means over a channel or an integration.
+        self.are_means = (
+            bool(self.n_mean)
+            or call.get("channel_width", 0.0) != 0.0
+            or "uvw_rotation" in self.arrays
+        )
 
     def _tile(self, nbytes):
         """The times, channels and sources of a tile with fields and sums of about
         ``nbytes``: at least one time, one channel and one part of the sources."""
-        fields = 16 * (len(self.codes) + 2) * self.n_antenna * min(_PART, self.n_source)
+        fields = self.field_bytes * min(_PART, self.n_source)
         sums = 32 * len(self.codes) * self.n_baseline  # of a part, or in total
         n_pair = min(max(nbytes // (fields + 2 * sums), 1), _MAX_GRID)
         n_frequency = min(self.n_frequency, n_pair)
@@ -524,21 +592,29 @@ class _Prediction:
         )
         # The sums of the parts, their total, and this once more in single precision, twice.
         n_pair, n_sum = n_time * n_frequency, 2 - (-n_source // _PART)
-        n_offset, n_center = min(offset[0], n_time), 0
+        moves = (
+            "array_velocity" in self.arrays
+        )  # then all directions change with the time
+        n_direction, n_frame = (
+            min(n, n_time) for n in (ra_dec[0], n_time if moves else ra_dec[0])
+        )
+        n_offset, n_center, n_center_frame = min(offset[0], n_time), 0, 0
         if len(offset) == 2:  # the phase centres
-            n_offset, n_center = min(max(offset[0], ra_dec[0]), n_time), n_offset
+            n_center, n_center_frame = n_offset, n_time if moves else n_offset
+            n_offset = max(n_center_frame, n_frame)
         fast = _fast()
         n_interval = int(fast.RADIAL_END * fast.RADIAL_INTERVALS_PER_UNIT)
         return (
             sum(array.nbytes for array in self.arrays.values())
             + 4 * _TABLE_POWERS * fast.RADIAL_ORDERS * n_interval
-            + 16 * (len(self.codes) + 2) * self.n_antenna * n_pair * n_source
+            + self.field_bytes * n_pair * n_source
             + 32 * len(self.codes) * self.n_baseline * n_pair * n_sum
-            + (16 + 64) * min(ra_dec[0], n_time) * n_source  # with the frames
-            + 24 * n_offset * n_source
-            + (16 + 64) * n_center
+            + (16 * n_direction + 72 * n_frame) * n_source  # with the frames
+            + (24 + 16 * self.are_means) * n_offset * n_source
+            + 16 * n_center
+            + 72 * n_center_frame
             + 32 * min(flux[1], n_time) * min(flux[2], n_frequency) * n_source
-            + 16 * _runtime.POOL_UNIT  # as the pool rounds the arrays up
+            + 24 * _runtime.POOL_UNIT  # as the pool rounds the arrays up
         )
 
     def _fit(self, device, limit):
@@ -565,7 +641,8 @@ class _Prediction:
         cp, n_code = device.cp, len(self.codes)
         start = time.perf_counter()
         names = ("source_frames", "direction_offsets", f"fields<{n_code}>")
-        names += (f"sums<{n_code}>", "add_parts")
+        names += (f"sums<{n_code}, {str(self.are_means).lower()}>", "add_parts")
+        names += (f"changes<{n_code}, {self.n_mean}>",) * bool(self.n_mean)
         kernels = device.module("vis", names)
         kernels = [kernels[name] for name in names]
         begin = time.perf_counter()
@@ -581,6 +658,7 @@ class _Prediction:
         )
         there.first = cp.empty((n_field, n_code, 4), np.float32)
         there.second = cp.empty((n_field, 2, 4), np.float32)
+        there.phases = cp.empty((n_field, 2), np.float32) if self.n_mean else None
         there.part_sums = cp.empty((-(-n_source // _PART), n_total), np.complex128)
         there.total = cp.empty(n_total, np.complex128)
 
@@ -617,22 +695,45 @@ class _Prediction:
             """Launches a short kernel over n items."""
             kernel((-(-n // _THREADS),), (_THREADS,), args)
 
+        def of_times(name):
+            """The part of an array for the times of the tile, None without the array."""
+            return getattr(there, name)[times] if name in self.arrays else None
+
         def frames_of(ra_dec):
-            """The frames of directions, ``[..., 8]``."""
-            n = ra_dec.size // 2
-            frames = cp.empty((*ra_dec.shape[:-1], 8))
-            cover(source_frames, n, ra_dec, np.int64(n), frames)
+            """The frames ``[n_time | 1, n, 9]`` of directions ``[n_time | 1, n, 2]``, as the
+            array sees them."""
+            velocity, n_row = of_times("array_velocity"), len(ra_dec)
+            shape = (n_row if velocity is None else n_time, ra_dec.shape[1])
+            frames = cp.empty((*shape, 9))
+            cover(
+                source_frames, shape[0] * shape[1],
+                ra_dec, np.int64(n_row), velocity, *map(np.int64, shape), frames,
+            )  # fmt: skip
             return frames
 
-        source_frames, direction_offsets, fields, sums, add_parts = kernels
+        def launch_with(offset, flux):
+            """``struct Launch`` with ``offset[n_time | 1, n_channel | 1, n_source, 3]`` and
+            ``flux[n_source, n_time | 1, n_channel | 1, 4]``."""
+            return np.array(
+                (self.n_antenna, self.n_baseline, n_source, n_channel)
+                + (channels.start, self.n_frequency, len(frames), *offset.shape[:2])
+                + (*flux.shape[1:3], *there.radial_table.shape[:2])
+                + (_fast().RADIAL_INTERVALS_PER_UNIT,)
+                + (self.call["circular_receptors"], self.selection, self.n_mean)
+                + (self.call.get("channel_width", 0.0) / _SPEED_OF_LIGHT,),
+                _LAUNCH,
+            )
+
+        source_frames, direction_offsets, fields, sums, add_parts, *changes = kernels
+        n_time, n_channel = times.stop - times.start, channels.stop - channels.start
         ra_dec = upload("point_source_ra_dec", np.float64, times, sources)
         frames = frames_of(ra_dec)
         flux = upload("point_source_flux", np.complex64, sources, times, channels)
-        n_source, n_channel = ra_dec.shape[1], channels.stop - channels.start
+        n_source = ra_dec.shape[1]
         if self.call["direction_offset"].ndim == 3:
             offset = upload("direction_offset", np.float64, times, sources)
         else:
-            centers = frames_of(upload("direction_offset", np.float64, times))
+            centers = frames_of(upload("direction_offset", np.float64, times)[:, None])
             shape = (max(len(centers), len(frames)), n_source)
             offset = cp.empty((*shape, 3))
             sizes = [np.int64(n) for n in (len(frames), len(centers), *shape)]
@@ -640,29 +741,46 @@ class _Prediction:
                 direction_offsets, shape[0] * n_source,
                 frames, sizes[0], centers, *sizes[1:], offset,
             )  # fmt: skip
-        launch = np.array(
-            (self.n_antenna, self.n_baseline, n_source, n_channel)
-            + (channels.start, self.n_frequency, len(ra_dec), len(offset))
-            + (*flux.shape[1:3], *there.radial_table.shape[:2])
-            + (_fast().RADIAL_INTERVALS_PER_UNIT,)
-            + (self.call["circular_receptors"], self.selection),
-            _LAUNCH,
-        )
-        n_part, n_pair = -(-n_source // _PART), (times.stop - times.start) * n_channel
+        n_part, n_pair = -(-n_source // _PART), n_time * n_channel
+        of_beams = (there.models, there.tables, there.radial_table, there.scale, frames)
+        shared_mem = 64 * ((self.n_order + 1) ** 2 // 4)  # the coefficients of a beam
+        directions = None
+        if self.are_means:
+            directions = cp.zeros((*offset.shape[:2], 4), np.float32)
+            directions[..., :3] = offset
+        n_direction_time, offset = np.int64(len(offset)), offset[:, None]
+        rotation = of_times("uvw_rotation")
+        mean_change = of_all = None
+        if self.n_mean:
+            pairs, n_code = (n_time, n_channel, n_source), len(self.codes)
+            mean_change = cp.empty((*pairs, self.n_mean, 2, 4), np.float32)
+            of_all = cp.empty((*pairs, self.n_mean**2, n_code, 4), np.float32)
+            changed_offset = cp.empty((*pairs, 3))
+            changes[0](
+                (n_part, n_pair),
+                (_PART,),
+                (there.means[times], there.mean_antenna_weight, *of_beams, rotation)
+                + (offset, flux, launch_with(offset, flux))
+                + (mean_change, of_all, changed_offset),
+                shared_mem=shared_mem,
+            )
+            offset = changed_offset
+        launch = launch_with(offset, flux)
         fields(
             (n_part, self.n_antenna, n_pair),
             (_FIELD_THREADS,),
-            (there.antennas[times], there.models, there.tables, there.radial_table)
-            + (there.scale, frames, offset, flux, launch, there.first, there.second),
-            shared_mem=64 * ((self.n_order + 1) ** 2 // 4),  # the coefficients
+            (there.antennas[times], *of_beams, offset, flux, mean_change)
+            + (launch, there.first, there.second, there.phases),
+            shared_mem=shared_mem,
         )
         threads = min(-(-self.n_baseline // 32) * 32, _SUM_THREADS)
-        uvw = there.uvw[times] if "uvw" in self.arrays else None
         sums(
             (-(-self.n_baseline // threads), n_pair, n_part),
             (threads,),
-            (there.first, there.second, there.antenna1, there.antenna2, uvw)
-            + (there.scale, offset, launch, there.part_sums),
+            (there.first, there.second, there.antenna1, there.antenna2)
+            + (of_times("uvw"), there.scale, offset, there.antennas[times])
+            + (directions, n_direction_time, rotation, of_all, there.phases)
+            + (launch, there.part_sums),
         )
         n = 2 * total.size
         cover(add_parts, n, there.part_sums, np.int64(n_part), np.int64(n), total)
@@ -671,16 +789,23 @@ class _Prediction:
 # -------------------------------------------------------------------------- the prewarm
 def _prewarm(limit=None):
     """Compiles the kernels and runs them on a small call, with all Mueller elements and
-    with those of the diagonal, and with offsets of the sources and with a phase centre;
-    ``RuntimeError`` if the GPU does not run it."""
-    n_time, n_antenna, n_source = 2, 3, 300
-    antenna1, antenna2 = np.triu_indices(n_antenna, 1)
+    with those of the diagonal, with offsets of the sources and with a phase centre, and
+    without and with the means over the channels, for one mean antenna; ``RuntimeError`` if
+    the GPU does not run it."""
+    n_time, n_antenna, n_source = 2, 4, 300
+    antenna1, antenna2 = np.triu_indices(n_antenna - 1, 1)
     angles = np.zeros((n_time, n_antenna))
     beam = {"kind": "analytic", "func": "airy", "max_rad_1GHz": 0.8 * np.pi / 180}
     beam |= {"dish_diameter": 25.0, "blockage_diameter": 0.0}
-    for mueller_selection, direction_offset in (
-        (np.arange(16), np.zeros((1, n_source, 3))),
-        (np.array([0, 5, 10, 15]), np.zeros((1, 2))),
+    # The last antenna has no baselines, or is the mean one.
+    means = {"channel_width": 1e6, "mean_antenna_weight": np.ones(1)}
+    means["mean_antenna_map"] = np.zeros(n_antenna - 1, int)
+    for (mueller_selection, direction_offset), effects in itertools.product(
+        (
+            (np.arange(16), np.zeros((1, n_source, 3))),
+            (np.array([0, 5, 10, 15]), np.zeros((1, 2))),
+        ),
+        ({}, means),
     ):
         call = {
             "visibility": np.zeros((n_time, antenna1.size, 1, 4), np.complex64),
@@ -701,6 +826,7 @@ def _prewarm(limit=None):
             "corrected_angle": angles,
             "circular_receptors": True,
             "mueller_selection": mueller_selection,
+            **effects,
         }
         try:
             _run(call, 0, limit)

@@ -208,7 +208,8 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     KeyError, ValueError
         As for that function, for
         :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_directions`,
-        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.check_data_effects`
         and for the checks of
         :mod:`~astroviper.processing_functions.antenna_beams.beam_checks`.
     """
@@ -248,6 +249,9 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
         uv_grid_of_image,
     )
+    from astroviper.processing_functions.visibility_prediction.data_effects import (
+        check_data_effects,
+    )
     from astroviper.processing_functions.visibility_prediction.image_point_sources import (
         image_reference_direction,
     )
@@ -277,6 +281,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         config.get("pointing", "pointing_table"),
         config.get("parallactic_angle_site"),
     )
+    check_data_effects(ps_xdt, group_name, config.get("data_effects"))
 
     # --- Beam models ---
     # One line in the log for each model, not for each Measurement Set.
@@ -350,6 +355,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
             beam_model_map,
         )
         antenna1, antenna2 = baseline_antennas(ms_xdt)
+        # Without the scale of the aberration: 1e-4 does not matter for these checks.
         largest_w[ms_name], wavelengths = _read_uvw(
             uvw,
             antenna1 != antenna2,

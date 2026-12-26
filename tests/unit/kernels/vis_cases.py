@@ -32,6 +32,18 @@ N_TIME, N_ANTENNA = 3, 7
 FREQUENCY = np.array([1.1e9, 1.4e9])  # Hz
 FIELD = 0.045  # rad: 1.2 degrees at 3 GHz, for the higher of the frequencies
 
+#: The arguments of a call that has all effects of a measurement.
+EFFECTS = (
+    "array_velocity",
+    "frequency_factor",
+    "channel_width",
+    "uvw_rotation",
+    "pointing_motion",
+    "mean_antenna_weight",
+    "mean_antenna_map",
+)
+MEAN_ANTENNAS = EFFECTS[-2:]
+
 #: name -> the changes of the arguments of :func:`make_call`
 CASES = {
     "full axes": {},
@@ -63,6 +75,40 @@ CASES = {
         "mueller_selection": [0, 3, 6, 9, 14],
         "circular": False,
     },
+}
+
+
+#: The same for calls with the effects of a measurement.
+EFFECT_CASES = {
+    "effects": {"effects": EFFECTS},
+    "effects, axes of size 1, linear": {
+        "effects": EFFECTS,
+        "full_axes": False,
+        "circular": False,
+    },
+    "effects, sources and pointings that do not move": {
+        "effects": EFFECTS,
+        "parts": {
+            "point_source_ra_dec": np.s_[:1],
+            "direction_offset": np.s_[:1],
+            "pointing_ra_dec": np.s_[:, :1],
+            "point_source_flux": np.s_[:, :1, :1],
+        },
+    },
+    "effects, some elements and correlations": {
+        "effects": EFFECTS,
+        "correlation_index": [3, 0, 2],
+        "mueller_selection": [0, 3, 6, 9, 14],
+        "circular": False,
+    },
+    "aberration": {"effects": ("array_velocity",)},
+    "aberration of converted frequencies": {
+        "effects": ("array_velocity", "frequency_factor")
+    },
+    "channel width": {"effects": ("channel_width", *MEAN_ANTENNAS)},
+    "channel width without mean antennas": {"effects": ("channel_width",)},
+    "integration time": {"effects": ("uvw_rotation",)},
+    "motion of the pointing": {"effects": ("pointing_motion", *MEAN_ANTENNAS)},
 }
 
 
@@ -126,6 +172,7 @@ def make_call(
     parts=(),
     beyond_the_table=False,
     beyond_valid_radius="zero",
+    effects=(),
 ):
     """The arguments of a call, by name.
 
@@ -135,7 +182,8 @@ def make_call(
     arguments, by their names, that take the place of them. ``beyond_the_table`` and
     ``beyond_valid_radius``: of :func:`beam_models`. The first source is behind the
     antennas, the next three are 0.28 rad from their pointings, the others within
-    ``FIELD``.
+    ``FIELD``. ``effects``: which ones of ``EFFECTS`` the call has. Its phases turn by up
+    to 4 over a channel and over an integration then.
     """
     rng = np.random.default_rng(7)
     times = n_time if full_axes else 1
@@ -181,9 +229,41 @@ def make_call(
         "mueller_selection": np.array(mueller_selection),
         "processing_function_threads": 1,
     }
+    if effects:
+        call |= _effects(call, centre, effects, rng)
     for name, part in dict(parts).items():
         call[name] = np.ascontiguousarray(call[name][part])
     return call
+
+
+def _effects(call, centre, names, rng):
+    """The arguments of a call that change with the effects ``names``: the speed is 0.01 c, and
+    two mean antennas come after the others. The first and the last of these have the same beam
+    model, but not the same mean antenna."""
+    n_time = len(call["uvw"])
+    velocity = 0.01 * np.array([0.6, -0.5, 0.6]) + rng.normal(0, 1e-4, (n_time, 3))
+    values = {
+        "array_velocity": velocity,
+        "frequency_factor": 1 + rng.normal(0, 1e-3, n_time),
+        "channel_width": 4e6,
+        "uvw_rotation": rng.normal(0, 2e-3, (n_time, 3)),
+        "pointing_motion": rng.normal(0, 1e-3, (n_time, 2)),
+        "mean_antenna_weight": np.array([0.7, 0.3]),
+        "mean_antenna_map": np.array([0, 1, 0, 1, 0, 1, 1]),
+    }
+    changed = {name: values[name] for name in names}
+    if "array_velocity" in names:
+        changed["direction_offset"] = centre.copy()
+    if "mean_antenna_weight" in names:
+        for name in ("pointing_ra_dec", "parallactic_angle", "elevation"):
+            of_antennas = call[name]
+            if of_antennas.shape[1] > 1:
+                of_antennas = np.concatenate([of_antennas, of_antennas[:, :2]], axis=1)
+            changed[name] = of_antennas
+        for name in ("receptor_position_angle", "corrected_angle"):
+            changed[name] = changed["parallactic_angle"] + 0.4
+        changed["beam_model_map"] = np.append(call["beam_model_map"], [1, 4])
+    return changed
 
 
 def run(entry, call, **changes):
@@ -288,6 +368,21 @@ def check_errors_in_single_precision(entry, of_sum):
         assert np.abs(run(entry, call) - reference(call)).max() <= bound * 700
 
 
+def check_means_over_any_number_of_turns(entry):
+    """For a source of 1 Jy whose phase turns by almost nothing up to 100 times over a channel
+    and over an integration the bounds of the docstrings hold as without these means."""
+    turning = np.random.default_rng(1).normal(0, 1, (N_TIME, 3))
+    for width, rotation in (
+        (1e4, 1e-6), (1e5, 1e-5), (5e5, 1e-4), (4e6, 2e-3), (2e7, 1e-2), (1e8, 0.1),
+    ):  # fmt: skip
+        for arcmin in (0.1, 2, 20, 150):
+            call = call_near_the_pointing(arcmin, 1)
+            call["channel_width"] = width
+            call["uvw_rotation"] = rotation * turning
+            error = np.abs(run(entry, call) - reference(call))
+            assert error.max() <= 1e-6 and np.sqrt(np.mean(error**2)) <= 2e-7
+
+
 def call_with_other_uvw():
     """A call whose uvw are not differences between antennas, by 0.1 mm on one baseline at one
     time and by a NaN on another baseline at the next time."""
@@ -299,23 +394,29 @@ def call_with_other_uvw():
 
 def check_uvw_that_are_not_differences_between_antennas(entry):
     """Single precision uses the phases of the antennas only where the uvw allow it: the
-    visibilities of :func:`call_with_other_uvw` are still those of the reference."""
-    call = call_with_other_uvw()
-    visibility, expected = run(entry, call), reference(call)
-    lost = np.isnan(expected)
-    assert lost[2, 8].all() and lost.sum() == lost[2, 8].size
-    np.testing.assert_array_equal(np.isnan(visibility), lost)
-    assert_agrees(visibility[~lost], expected[~lost], call["point_source_flux"])
+    visibilities of :func:`call_with_other_uvw` are still those of the reference, also as means
+    over a channel and an integration."""
+    means = {"channel_width": 4e6, "uvw_rotation": np.full((N_TIME, 3), 1e-3)}
+    for call in (call_with_other_uvw(), call_with_other_uvw() | means):
+        visibility, expected = run(entry, call), reference(call)
+        lost = np.isnan(expected)
+        assert lost[2, 8].all() and lost.sum() == lost[2, 8].size
+        np.testing.assert_array_equal(np.isnan(visibility), lost)
+        assert_agrees(visibility[~lost], expected[~lost], call["point_source_flux"])
 
 
 def check_pointing_that_is_nan(entry):
-    """It loses the baselines of its antenna only."""
+    """It loses the baselines of its antenna only, and for a mean antenna none."""
     call = make_call(dtype=np.complex64)
     call["pointing_ra_dec"][1, 4, 0] = np.nan
     lost = np.isnan(run(entry, call))
     expected = np.zeros_like(lost)
     expected[1, (call["antenna1"] == 4) | (call["antenna2"] == 4)] = True
     np.testing.assert_array_equal(lost, expected)
+
+    call = make_call(dtype=np.complex64, effects=EFFECTS)
+    call["pointing_ra_dec"][1, N_ANTENNA, 0] = np.nan
+    assert_agrees(run(entry, call), reference(call), call["point_source_flux"])
 
 
 #: The changes of a call that the reference refuses.
@@ -332,7 +433,26 @@ REFUSED = [
     lambda call: {"beam_models": call["beam_models"][:5]},
     lambda call: {"beam_models": tuple(call["beam_models"])},
     lambda call: {"beam_models": [m | {"max_rad_1GHz": "1"} for m in call["beam_models"]]},
+    lambda call: {"array_velocity": np.zeros((N_TIME, 3))},  # with the offsets of the sources
+    lambda call: {"array_velocity": np.zeros((1, 3)), "direction_offset": np.zeros((1, 2))},
+    lambda call: {"frequency_factor": np.ones((N_TIME, 1))},
+    lambda call: {"uvw_rotation": np.zeros((N_TIME, 3), np.float32)},
+    lambda call: {"pointing_motion": np.zeros((N_TIME, 3))},
+    lambda call: {"channel_width": "wide"},
+    lambda call: {"mean_antenna_weight": np.ones(1)},
+    lambda call: {"mean_antenna_map": np.zeros(N_ANTENNA, int)},
+    lambda call: {"mean_antenna_weight": np.ones(N_ANTENNA), "mean_antenna_map": np.zeros(0, int)},
+    # the last antenna has baselines
+    lambda call: {"mean_antenna_weight": np.ones(1), "mean_antenna_map": np.zeros(N_ANTENNA - 1, int)},
+    lambda call: _all_effects(call, mean_antenna_map=np.zeros(N_ANTENNA + 2, int)),
+    lambda call: _all_effects(call, mean_antenna_map=np.zeros(N_ANTENNA, np.int32)),
+    lambda call: _all_effects(call, mean_antenna_map=np.arange(N_ANTENNA) % 3),
+    lambda call: _all_effects(call, mean_antenna_map=np.arange(N_ANTENNA) - 5),
 ]  # fmt: skip
+
+
+def _all_effects(call, **changes):
+    return make_call(dtype=call["visibility"].dtype, effects=EFFECTS) | changes
 
 
 def check_refused_call(entry, change, dtype):

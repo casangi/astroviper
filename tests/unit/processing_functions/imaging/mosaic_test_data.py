@@ -11,8 +11,14 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    apparent_uvw_scale,
+)
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     make_antenna_response,
+)
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    measurement_effects,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
@@ -58,6 +64,7 @@ def make_mosaic(
     baseline_length=90.0,
     models=None,
     zenith_step=0.02,
+    velocity=None,
     seed=1,
 ):
     """An MSv4 with ``n_time`` integrations of each phase centre, in turn over the sky.
@@ -67,7 +74,9 @@ def make_mosaic(
     correlations of a sample have the same weight. ``order`` are the correlations of the
     data. The errors of the pointings are in rad. ``baseline_length`` is the largest
     coordinate of a baseline in m, or that of ``u``, ``v`` and ``w``. The zeniths of two
-    antennas that follow each other have a distance of ``zenith_step`` rad.
+    antennas that follow each other have a distance of ``zenith_step`` rad. With a
+    ``velocity`` ``[3]``, in units of that of light, the array moves, and the data have what
+    the effect "aberration" gives them.
     """
     rng = np.random.default_rng(seed)
     models = models or [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
@@ -149,6 +158,15 @@ def make_mosaic(
             },
         )
     )
+    if velocity is not None:
+        velocity = np.tile(velocity, (center.size, 1))
+        scale = apparent_uvw_scale(velocity, phase_center)
+        ms_xdt["UVW"] = ms_xdt.UVW * xr.Variable(("time", "uvw_label"), scale)
+        geometry_xdt = ms_xdt["observation_geometry_xds"]
+        geometry_xdt["ARRAY_VELOCITY"] = xr.Variable(
+            ("time", "cartesian_pos_label"), velocity
+        )
+        geometry_xdt["FREQUENCY_FACTOR"] = xr.Variable("time", np.ones(center.size))
     response = make_antenna_response(
         labels,
         phase_center,
@@ -160,6 +178,7 @@ def make_mosaic(
         ),
         np.arange(16),
         receptor_angle,
+        measurement_effects(ms_xdt["observation_geometry_xds"]),
     )
     truth = {
         "uvw": uvw,
@@ -173,6 +192,7 @@ def make_mosaic(
         "receptor_angle": receptor_angle,
         "models": models,
         "beam_model_map": beam_model_map,
+        "velocity": velocity,
     }
     return SimpleNamespace(
         ms_xdt=ms_xdt,

@@ -38,6 +38,9 @@ from astroviper.processing_functions.visibility_prediction.antenna_response impo
     antenna_response_without_ends,
     make_antenna_response,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    measurement_effects,
+)
 from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
 
@@ -65,7 +68,9 @@ def make_wide_field_products(
     ps_xdt : xarray.DataTree or dict
         Measurement Sets ``{name: node}`` with the imaging weights, and with the
         sub-datasets ``antenna_xds`` and ``observation_geometry_xds`` (from
-        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`).
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
+        with the effects of
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`).
         Changed in place for a gridder with a beam: each gets the sub-dataset
         ``tangent_plane_geometry_xds``, from
         :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
@@ -341,4 +346,5 @@ def _antenna_response(ms_xdt, geometry, beam_models, beam_params):
         ),
         beam_params["mueller_selection"],
         geometry.ANTENNA_RECEPTOR_ANGLE.values,
+        measurement_effects(geometry),
     )

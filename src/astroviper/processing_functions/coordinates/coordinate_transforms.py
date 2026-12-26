@@ -259,6 +259,75 @@ def direction_offset(ra_dec_center: np.ndarray, ra_dec: np.ndarray) -> np.ndarra
     )
 
 
+def sky_frames(ra_dec: np.ndarray, velocity: np.ndarray | None = None) -> np.ndarray:
+    """Directions on the sky, and the directions of the east and the north there.
+
+    Parameters
+    ----------
+    ra_dec : np.ndarray, [..., 2], radians
+        Right ascension and declination, as an observer at rest sees them.
+    velocity : np.ndarray, [..., 3], optional
+        Velocity of an observer in units of the speed of light, along the axes of the
+        result. ``None``: at rest.
+
+    Returns
+    -------
+    np.ndarray, [..., 3, 3]
+        Unit vectors as rows: towards the direction, to the east and to the north. x points
+        to right ascension 0 and declination 0, z to the pole.
+
+    Notes
+    -----
+    An observer who moves sees every direction displaced (:func:`seen_directions`) on its
+    great circle to the direction of the velocity. The east and the north are carried along
+    this circle, as the polarization of the light is. So they are those of the catalogue, and
+    not those of the pole at the displaced place.
+    """
+    ra_dec = np.asarray(ra_dec, dtype=np.float64)
+    ra, dec = ra_dec[..., 0], ra_dec[..., 1]
+    cos_ra, sin_ra, cos_dec, sin_dec = np.cos(ra), np.sin(ra), np.cos(dec), np.sin(dec)
+    toward = np.stack([cos_ra * cos_dec, sin_ra * cos_dec, sin_dec], axis=-1)
+    axes = np.stack(
+        [
+            np.stack([-sin_ra, cos_ra, np.zeros_like(ra)], axis=-1),
+            np.stack([-sin_dec * cos_ra, -sin_dec * sin_ra, cos_dec], axis=-1),
+        ],
+        axis=-2,
+    )
+    if velocity is not None:
+        seen = seen_directions(toward, velocity)
+        # An axis x at s, carried to s' on the great circle: x - x . s' (s + s') / (1 + s . s').
+        between = 1.0 + np.sum(toward * seen, axis=-1, keepdims=True)
+        along = np.einsum("...ij,...j->...i", axes, seen) / between
+        both = (toward + seen)[..., None, :]
+        axes = axes - along[..., None] * both
+        toward = seen
+    return np.concatenate([toward[..., None, :], axes], axis=-2)
+
+
+def seen_directions(toward: np.ndarray, velocity: np.ndarray) -> np.ndarray:
+    """The directions in which an observer who moves sees sources (aberration of light).
+
+    Parameters
+    ----------
+    toward : np.ndarray, [..., 3]
+        Unit vectors to the sources, for an observer at rest.
+    velocity : np.ndarray, [..., 3]
+        Velocity ``b`` of the observer in units of the speed of light, along the same axes.
+
+    Returns
+    -------
+    np.ndarray, [..., 3]
+        The unit vectors ``(s / gamma + (1 + gamma b . s / (1 + gamma)) b) / (1 + b . s)``, with
+        ``gamma = 1 / sqrt(1 - b^2)``.
+    """
+    velocity = np.asarray(velocity, dtype=np.float64)
+    inverse_gamma = np.sqrt(1.0 - np.sum(velocity**2, axis=-1, keepdims=True))
+    along = np.sum(toward * velocity, axis=-1, keepdims=True)
+    of_velocity = 1.0 + along / (1.0 + inverse_gamma)
+    return (inverse_gamma * toward + of_velocity * velocity) / (1.0 + along)
+
+
 def antenna_frame_coordinates(
     l: np.ndarray,  # noqa: E741
     m: np.ndarray,

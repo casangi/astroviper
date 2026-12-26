@@ -20,6 +20,13 @@ the data:
   these are much wider than the steps of the lattice. Emission that is wider than these
   steps also has nearly the same visibilities. On baselines that are too long for the
   lattice those of other emission are different, but not brighter or fainter.
+
+Of the effects of measured data
+(:mod:`~astroviper.processing_functions.visibility_prediction.data_effects`) the degridder
+has the scale of the baselines. The direct sum has all of them, so what the degridder leaves
+out is in its error: the means over a channel and an integration. Channels of 2 MHz at 3 GHz
+take 3e-3 of a source at the half power point in the B configuration of the VLA, and 4e-2 on
+the longest baseline.
 """
 
 import math
@@ -591,20 +598,30 @@ class Degridder:
         # with squint, leakage or a phase. And the most that the angles can do.
         offset = pointing * diameter * image_frequency[channel] / SPEED_OF_LIGHT
         is_enough = error < 3.0 * (0.1 * offset + 0.7 * offset**2 + angle)
+        reason = (
+            "The degridder takes the mean of the pointings and of the parallactic angles of "
+            "two antennas"
+            if is_enough
+            else "This comes from the tables of the beam models, because the pointings and "
+            "the parallactic angles of two antennas are too similar for it"
+        )
+        if any(
+            {"channel_width", "uvw_rotation", "pointing_motion"}
+            & of_ms.antenna_response.keys()
+            for of_ms in self.data.values()
+        ):
+            reason = (
+                "The degridder leaves out the means over a channel and an integration, for "
+                "which data_effects ask, and it takes the mean of the pointings and of the "
+                "parallactic angles of two antennas"
+            )
         faint, total = (of_model[channel, 0] for of_model in flux_of_pixels)
         logger.warning(
             "The degridder predicts the faint pixels of the sky model with an error of "
             f"{error:.1e} of their visibilities (rms), {of_all[channel]:.1e} of all, in "
             f"channel {channel} of the image. These pixels have {faint:.3g} Jy of the "
-            f"{total:.3g} Jy of the model in Stokes {self.sky_model.stokes[0]}. "
-            + (
-                "The degridder takes the mean of the pointings and of the parallactic "
-                "angles of two antennas"
-                if is_enough
-                else "This comes from the tables of the beam models, because the "
-                "pointings and the parallactic angles of two antennas are too similar for it"
-            )
-            + f". They differ by {np.degrees(pointing) * 3600.0:.2g} arcsec and "
+            f"{total:.3g} Jy of the model in Stokes {self.sky_model.stokes[0]}. {reason}. "
+            f"They differ by {np.degrees(pointing) * 3600.0:.2g} arcsec and "
             f"{np.degrees(angle):.2g} degrees (rms), and the data are up to "
             f"{measured['table_distance'] / 1e6:.3g} MHz from the frequency of their "
             "table. A larger n_dft_pixels in visibility_prediction_params takes more "

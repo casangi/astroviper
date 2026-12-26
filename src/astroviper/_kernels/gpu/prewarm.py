@@ -21,9 +21,10 @@ and cell rule (``weights._prewarm_calls``), the DFT imager's two entries
 for each image dtype, on 64 x 64 pixels with w != 0, then the kernels that
 its "auto" rule chooses for 160 x 160 pixels (``dft_image.prewarm_call``),
 the visibilities of 300 sources with all Mueller elements and with those of the
-diagonal (``vis._prewarm``), and the images and predictions of the gridders with w
-layers, for a small image (``aw_image._prewarm`` and ``w_image._prewarm``), then
-prints the timings as one JSON line. Without
+diagonal, without and with a width of the channels (``vis._prewarm``), and the
+images and predictions of the gridders with w layers, for a small image
+(``aw_image._prewarm`` and ``w_image._prewarm``), then prints the timings as one JSON
+line. Without
 ``--kernels`` every available GPU implementation is prewarmed, with no memory
 limit but CuPy's.
 Exits with status 1 and the reason on standard error when the GPU cannot run

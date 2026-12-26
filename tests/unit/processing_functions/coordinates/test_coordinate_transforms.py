@@ -16,8 +16,10 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     rotation_matrix_x,
     rotation_matrix_y,
     rotation_matrix_z,
+    seen_directions,
     sin_pixel_to_celestial_coord,
     sin_project,
+    sky_frames,
     tan_project,
     tangent_plane_uvw,
 )
@@ -189,6 +191,27 @@ def test_direction_offset_keeps_its_digits_near_the_centre():
         direction_offset([0.5, 0.5], [0.5, 0.5 + step]),
         [0.0, step, -(step**2) / 2],
         rtol=1e-15,
+    )
+
+
+@pytest.mark.parametrize("speed", [None, 0.0, 1e-4, 0.6])
+def test_an_observer_who_moves_sees_other_directions_and_the_same_polarization(speed):
+    """The frames are those of the wave vectors, with the axes carried on the great circle. The
+    directions are over the whole sphere, each with its own velocity."""
+    rng = np.random.default_rng(14)
+    ra_dec = rng.uniform([-3, -1.5], [3, 1.5], (20, 2))
+    velocity = rng.normal(size=(20, 3))
+    velocity *= (speed or 0.0) / np.linalg.norm(velocity, axis=1, keepdims=True)
+    expected = []
+    for direction, b in zip(exact.unit_vector(ra_dec), velocity, strict=True):
+        toward, (north, east) = exact.seen(direction, b)
+        expected.append([toward, east, north])
+    if speed:
+        assert np.abs(expected - sky_frames(ra_dec)).max() > 0.5 * speed
+    frames = sky_frames(ra_dec, None if speed is None else velocity)
+    np.testing.assert_allclose(frames, expected, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(
+        seen_directions(exact.unit_vector(ra_dec), velocity), frames[:, 0], atol=1e-15
     )
 
 

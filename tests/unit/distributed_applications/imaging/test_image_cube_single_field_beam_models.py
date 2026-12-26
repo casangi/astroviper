@@ -528,12 +528,17 @@ def test_wrong_settings_stop_a_node_task(options, message, run):
 
 @pytest.mark.skipif(not _ENGINE_AVAILABLE, reason=_ENGINE_REASON or "no open_msv2")
 def test_a_measurement_set_v2(stored_small_field, tmp_path):
-    """XRADIO gives other names to its antennas; a list needs no names."""
+    """XRADIO gives other names to its antennas; a list needs no names. The length of an
+    integration comes from the column ``EXPOSURE``: here the Earth hardly turns in it."""
+    from arcae.lib.arrow_tables import Table
+
     ps_store, beam_model_map = (
         stored_small_field[name] for name in ("ps_store", "beam_model_map")
     )
     antennas = open_processing_set(ps_store)["first"]["antenna_xds"].antenna_name.values
     path = write_measurement_set_v2(ps_store, str(tmp_path / "first.ms"), "first")
+    with Table.from_filename(path, readonly=False) as main:
+        main.putcol("EXPOSURE", np.full(main.nrow(), 1e-3))
     image_params = {
         **stored_small_field["image_params"],
         "frequency_coords": [3.03e9],
@@ -547,6 +552,7 @@ def test_a_measurement_set_v2(stored_small_field, tmp_path):
         image_params=image_params,
         beam_model_map=[beam_model_map[name] for name in antennas],
         sky_components=[{**component, "flux": component["flux"][:1]}],
+        data_effects=["integration_time"],
     )
     assert_exact(img_xds)
 

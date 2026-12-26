@@ -12,7 +12,6 @@ import xarray as xr
 
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
-    scale_uvw_by_aberration,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imaging_conclude import (
@@ -20,6 +19,10 @@ from astroviper.processing_functions.imaging.imaging_conclude import (
 )
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.residual_update import predict_sky_model
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+    add_data_effects,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
     GridderPointingImages,
@@ -1119,28 +1122,75 @@ def test_options_lead_to_the_same_sky(options):
     }
 
 
+def _image_with(ms_xdt, data_effects, **options):
+    """The image with ``data_effects``. The model is in the pixels of the sources, so that an
+    error of the prediction stays in the residual."""
+    ms_xdt = ms_xdt.copy(deep=True)
+    add_data_effects({"ms_0": ms_xdt}, "base", data_effects)
+    img_xds, _, _ = field.image(
+        [ms_xdt],
+        data_effects=data_effects,
+        clean_mask=field.mask_of(field.SOURCES),
+        **options,
+    )
+    return img_xds
+
+
+def _errors_with(ms_xdt, data_effects):
+    """The largest errors of :func:`_image_with`, and the equation of the image."""
+    img_xds = _image_with(ms_xdt, data_effects)
+    return _largest(field.errors(img_xds)), img_xds.attrs["measurement_equation"]
+
+
 def test_two_epochs_of_an_array_that_moves_with_the_earth():
     """In March and in August the velocities along the line of sight are -0.97e-4 and 0.96e-4
-    of that of light. The scale of the baselines corrects the phases. The beams are so wide
-    that their scale, which the prediction does not have, changes nothing."""
-    models = field.MODELS_OF_SMALL_DISHES
+    of that of light."""
     hours = np.repeat([0.0, 182.0 * 24], 6) + np.tile(np.arange(6), 2)
-    ms_xdt = field.observe(models=models, time=1772323200.0 + 3600.0 * hours)
-
-    def image_errors(**options):
-        img_xds, _, _ = field.image(
-            [ms_xdt],
-            beam_models=[
-                field.beam_dataset(model, "circular", 1.0, 2.5) for model in models
-            ],
-            clean_mask=field.mask_of(field.SOURCES),
-            **options,
-        )
-        return _largest(field.errors(img_xds)), img_xds.attrs["measurement_equation"]
-
-    error, record = image_errors()
+    ms_xdt = field.observe(time=1772323200.0 + 3600.0 * hours)
+    error, record = _errors_with(ms_xdt, None)
     assert error["residual"] > 1e-4 and record["data_effects"] == []
-    scale_uvw_by_aberration({"ms_0": ms_xdt}, "base")
-    error, record = image_errors(data_effects=["aberration"])
+    error, record = _errors_with(ms_xdt, ["aberration"])
     assert max(error.values()) < 1e-6, error
     assert record["data_effects"] == ["aberration"]
+
+
+def test_each_effect_of_measured_data():
+    """Two epochs with channels of 20 MHz and with integrations of 100 s, in each of which the
+    antennas move by 1 arcmin. An effect that the prediction does not have leaves errors that
+    are five times as large as those of all four."""
+    day, length = 86400.0, 100.0
+    time = (
+        np.repeat([0.0, 0.1, 182.0, 182.1], 3) * day + np.tile(np.arange(3), 4) * length
+    )
+    ms_xdt = field.observe(
+        time=1772323200.0 + time,
+        pointing_error=0.1 * field.ARCMIN,
+        channel_width=2e7,
+        integration_time=length,
+        scan_rate=field.ARCMIN / length * np.array([0.8, 0.6]),
+        n_point=4,
+    )
+    error, record = _errors_with(ms_xdt, list(DATA_EFFECTS))
+    assert error["residual"] < 1.2e-5 and error["model"] < 1.6e-5, error
+    assert record["data_effects"] == list(DATA_EFFECTS)
+    for left_out in DATA_EFFECTS:
+        others = [name for name in DATA_EFFECTS if name != left_out]
+        error, record = _errors_with(ms_xdt, others)
+        assert max(error["residual"], error["model"]) > 6e-5, (left_out, error)
+        assert record["data_effects"] == others
+
+
+def test_the_cycles_correct_a_psf_without_the_mean_over_a_channel():
+    """A channel of 50 MHz takes 1e-3 of a source. Only the prediction has this: the PSF and
+    the primary beam keep their bits, and the cycles correct what the PSF does not tell."""
+    ms_xdt = field.observe(beam_model_map=(0,) * 9, channel_width=5e7, n_point=4)
+    keep = ["sky_residual", "sky_model", "point_spread_function"]
+    without, corrected = (
+        _image_with(ms_xdt, data_effects, image_data_variables_keep=keep)
+        for data_effects in (None, ["channel_width"])
+    )
+    for name in ("POINT_SPREAD_FUNCTION", "PRIMARY_BEAM"):
+        np.testing.assert_array_equal(corrected[name], without[name])
+    assert _largest(field.errors(without))["model"] > 1e-3
+    error = _largest(field.errors(corrected))
+    assert error["residual"] < 3e-5 and error["model"] < 1.5e-5, error

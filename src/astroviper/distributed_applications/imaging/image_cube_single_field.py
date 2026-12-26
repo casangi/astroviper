@@ -1365,25 +1365,54 @@ def image_cube_single_field(
     data_effects : list of str or None, optional
         Effects of measured data that the prediction of the visibilities has with
         ``beam_models``. ``None`` (default): none, which is right for the data of
-        ``simulate_processing_set``. For measured data give all of them. A list of these
-        names:
+        ``simulate_processing_set`` without its ``data_effects``. For measured data give all
+        of them. A list of these names:
 
-        - ``"aberration"``: the array moves with the Earth, which changes the distances of
-          the sources from the phase centre by up to 1e-4 of the distance, with another
-          factor at each time and in each direction. The ``uvw`` in data of the VLA and of
-          ALMA do not have this scale (data that have it must not get it again). Here they
-          get it in memory, for each integration, before anything else uses them; the stored
-          data stay as they are. Without it a source 18 arcmin from the phase centre is up to
-          0.1 arcsec from its place. An image of two epochs with a beam of 2.5 arcsec then
-          keeps 4e-3 of a source at the half power point of the antennas in its residual. The
-          frequencies of the data can be those that the array has measured (``TOPO``) or
-          converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect
-          already. The beams of the antennas do not get the scale: this is an error of up to
-          1.5e-4 of the flux density of a source at the half power point. The node task calls
-          :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`
-          for this; a processing function needs data after this call.
+        - ``"aberration"``: the array moves with the Earth and sees the sources in other
+          directions. This changes their distances from the phase centre, and from the axis
+          of a beam, by up to 1e-4, with another factor at each time and in each direction.
+          Without it a source 18 arcmin from the phase centre is up to 0.1 arcsec from its
+          place, and an image of two epochs with a beam of 2.5 arcsec keeps 4e-3 of a source
+          at the half power point of the antennas in its residual. The ``uvw`` in data of
+          the VLA and of ALMA do not have this scale. They get it in memory, for each
+          integration, before anything else uses them; the stored data stay as they are.
+          Data whose baselines have it already are refused, because these are then longer or
+          shorter than the distances between the antennas. The observer of the frequencies
+          must be known: those that the array has measured (``TOPO``), or converted ones
+          (``BARY``, ``lsrk``, ``lsrd``), which have a part of the effect already. Other
+          observers are refused. The gridder has the first order only, which leaves 0.28 mas
+          at 18 arcmin in the images of the cycles, and nothing in the sky model.
+        - ``"channel_width"``: a visibility is the mean over its channel. On long baselines
+          this makes a source weaker, the more the farther it is from the phase centre:
+          channels of 2 MHz at 3 GHz take 3e-3 of a source at the half power point in the B
+          configuration of the VLA, and 1.3e-2 at 14 arcmin. It needs the attribute
+          ``channel_width`` of ``frequency``.
+        - ``"integration_time"``: a visibility is the mean over its integration, in which
+          the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the
+          same data, and 5e-4 on their longest baseline; the loss grows with the square of
+          the time. It needs the attribute ``integration_time`` of ``time``.
+        - ``"beam_motion"``: the antennas move over the sky while they observe, as in the
+          scans of VLASS: 1.5 arcmin in an integration change a source at the half power
+          point by 1.5e-3. The motion comes from the pointing table, at the neighbouring
+          integrations of the same Measurement Set. It is not for antennas that go from one
+          pointing to the next between two integrations: with a gap in the times they do not
+          move, and without one the motion would be wrong.
 
-        The attribute ``measurement_equation`` of the image names them.
+        The widths are one number for each Measurement Set. Data that were averaged with
+        different ones (``EFFECTIVE_CHANNEL_WIDTH``, ``EFFECTIVE_INTEGRATION_TIME``) are not
+        covered. The change of the beams within a channel and an integration is that of a
+        mean antenna for each beam model, or for each size of the dishes with more than four
+        models. In a scan of 1.5 arcmin in an integration, pointing errors of 20 arcsec then
+        leave 2e-5 of a source in the residual, and two very different models 5e-5. The PSF
+        of a field and the primary beam do not have these means, because the cycles correct
+        it. Not corrected are the bending of the light by the Sun (up to 2.5e-7 of a
+        distance), refraction, and a phase centre that was moved after the observation with
+        baselines without the scale (up to 1e-4 of the move).
+
+        The node task calls
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
+        for this; a processing function needs data after this call. The attribute
+        ``measurement_equation`` of the image names the effects.
     sky_components : list of dict or None, optional
         Known sources that are subtracted from the data once, before the imaging; the
         images do not hold them. It is for strong sources outside of the image: the sky
@@ -1989,6 +2018,9 @@ def run_cube_imaging(
     # through XRADIO's engine. Nothing is read here.
     timing_distributed_application["T_add_lazy_input_data"] = 0.0
     if input_is_msv2:
+        from astroviper.processing_functions.visibility_prediction.data_effects import (
+            needs_integration_times,
+        )
         from astroviper.utils.io.measurement_set_v2_input import add_lazy_input_data
 
         start = time.time()
@@ -1997,6 +2029,7 @@ def run_cube_imaging(
             node_task_data_mapping,
             processing_set_data_group_name,
             load_sub_datasets=beam_models is not None,
+            load_integration_times=needs_integration_times(data_effects),
         )
         timing_distributed_application["T_add_lazy_input_data"] = time.time() - start
 

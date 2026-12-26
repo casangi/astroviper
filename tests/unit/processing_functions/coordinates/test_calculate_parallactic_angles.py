@@ -6,6 +6,7 @@ import erfa
 import numpy as np
 import pytest
 from astropy.coordinates import (
+    ITRS,
     AltAz,
     EarthLocation,
     SkyCoord,
@@ -18,6 +19,7 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
     antenna_receptor_angles,
     azimuth_axis_positions,
     calculate_antenna_velocities,
+    calculate_earth_rotation,
     calculate_elevations,
     calculate_parallactic_angles,
     calculate_zenith_directions,
@@ -42,6 +44,26 @@ def _horizontal():
     """The horizontal frame of each antenna at each time, without refraction."""
     location = EarthLocation.from_geocentric(*(ANTENNA_POSITION.T * u.m))
     return AltAz(location=location[None], obstime=TIME[:, None])
+
+
+def test_the_rotation_of_the_earth_is_calculated_once(monkeypatch):
+    """For the same times, whoever asks. A caller cannot change it."""
+    calls = []
+    original = ITRS.transform_to
+    monkeypatch.setattr(
+        ITRS,
+        "transform_to",
+        lambda self, frame: calls.append(self.shape) or original(self, frame),
+    )
+    time = TIME.unix + 12345.0
+    calculate_zenith_directions(time, ANTENNA_POSITION)
+    before = calculate_earth_rotation(time)
+    before *= 2.0
+    calculate_antenna_velocities(time.copy(), ANTENNA_POSITION)
+    np.testing.assert_array_equal(2.0 * calculate_earth_rotation(time), before)
+    assert len(calls) == 1
+    calculate_earth_rotation(time + 1.0)
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("frame", ["icrs", "fk5"])
@@ -76,6 +98,25 @@ def test_the_velocities_are_those_of_the_earth_and_of_its_rotation():
     np.testing.assert_allclose(velocity, expected, rtol=0, atol=1e-11)
 
 
+def test_the_zenith_turns_about_the_axis_of_the_earth():
+    """In 20 s, about an axis that is 2.6e-3 rad from the pole of the catalogue. The zenith
+    has the aberration of light taken out: this changes its rate by up to 1e-4."""
+    rotation = calculate_earth_rotation(TIME.unix)
+    before, after = (
+        calculate_zenith_directions(TIME.unix + step, ANTENNA_POSITION)
+        for step in (-10.0, 10.0)
+    )
+    middle = calculate_zenith_directions(TIME.unix, ANTENNA_POSITION)
+    np.testing.assert_allclose(
+        (after - before) / 20.0,
+        np.cross(rotation[:, None], middle),
+        rtol=0,
+        atol=1.5e-4 * exact.TURN_OF_THE_EARTH,
+    )
+    tilt = np.arccos(rotation[:, 2] / np.linalg.norm(rotation, axis=1))
+    np.testing.assert_allclose(tilt, 2.6e-3, atol=1e-4)
+
+
 def test_the_sky_is_smaller_where_the_observer_goes():
     """With 0.6 times the speed of light: towards the source, across, and away from it."""
     there = np.array([0.7, -0.4])
@@ -108,6 +149,28 @@ def test_parallactic_angles_and_elevations_are_those_of_astropy():
         calculate_parallactic_angles(zenith_direction, ra_dec[:1, :1])[0, 0],
         angle[0, 0],
     )
+
+
+def test_angles_that_antennas_in_motion_see():
+    """At a hundredth of the speed of light, from the apparent vectors. The angle is that of
+    increasing elevation from the north that is carried to the apparent pointing."""
+    rng = np.random.default_rng(6)
+    ra_dec = rng.uniform([-3.0, -1.2], [3.0, 1.2], (2, 3, 2))
+    zenith = exact.unit_vector(ra_dec + rng.uniform(-0.6, 0.6, (2, 3, 2)))
+    velocity = 0.01 * exact.unit_vector(rng.uniform(-1.0, 1.0, (2, 2)))
+    angle = calculate_parallactic_angles(zenith, ra_dec, velocity)
+    elevation = calculate_elevations(zenith, ra_dec, velocity)
+    at_rest = calculate_parallactic_angles(zenith, ra_dec)
+    assert np.abs(np.exp(1j * (angle - at_rest)) - 1.0).max() > 2e-3
+    for t, a in np.ndindex(2, 3):
+        pointing, (north, east) = exact.seen(
+            exact.unit_vector(ra_dec[t, a]), velocity[t]
+        )
+        vertical = exact.apparent(zenith[t, a], velocity[t])
+        _, up = exact.azimuth_and_elevation(pointing, vertical)
+        found = np.cos(angle[t, a]) * north + np.sin(angle[t, a]) * east
+        np.testing.assert_allclose(found, up, atol=1e-13)
+        assert np.sin(elevation[t, a]) == pytest.approx(pointing @ vertical, abs=1e-14)
 
 
 @pytest.mark.parametrize(

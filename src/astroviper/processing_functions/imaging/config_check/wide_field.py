@@ -10,6 +10,7 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.beam_models import beam_model_kind
 from astroviper.processing_functions.antenna_beams.jones_beams import (
+    aperture_diameters,
     check_beam_model_map,
     check_receptors,
     pack_beam_models,
@@ -42,7 +43,7 @@ from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     wavelengths_on_uv_grid,
 )
 from astroviper.processing_functions.visibility_prediction.data_effects import (
-    check_data_for_effects,
+    effects_of_geometry,
     resolve_data_effects,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
@@ -68,6 +69,10 @@ _HORIZON = 1.0
 
 # Largest distance of the centre of the image from the phase centre, in cells.
 _CENTER_TOLERANCE = 0.01
+
+# An antenna that observes while it moves goes less far in an integration, in units of
+# wavelength / diameter.
+_LONGEST_MOTION = 0.5
 
 # The radius of a beam is calculated at frequencies with this step in their logarithm.
 _FREQUENCY_STEP = 0.02
@@ -593,7 +598,8 @@ def check_wide_field_data(
     A warning is about what can be meant so, but is often a mistake: a gridder without the
     w term, a beam model that is used beyond the radius for which it was made, that has
     leakage which the image does not show, or that is for another dish, antennas that point
-    elsewhere, and known sources behind the end of a beam.
+    elsewhere or whose motion in an integration is not known, and known sources behind the
+    end of a beam.
 
     Parameters
     ----------
@@ -674,8 +680,9 @@ def check_wide_field_data(
         the uv grid, if a beam model or ``instrument_polarization_basis`` has other
         receptors than the data, for a known source that is not valid, and if the gridder
         leaves out a w term that is too large.
-        For ``data_effects`` if the data do not tell what an effect needs, and if ``uvw`` in
-        memory has the scale of the aberration but not the list, or the reverse.
+        For ``data_effects`` if they are not those that
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
+        gave the data.
         Also if there can be no beam for a gridder that applies one, or no table of the
         Jones matrices for it or for the degridder that ``visibility_prediction_params``
         ask for: for a beam model that depends on the elevation, for one that ends with an
@@ -709,7 +716,7 @@ def check_wide_field_data(
         # The other Measurement Sets are not imaged.
         ps_xdt = {ms_name: ps_xdt[ms_name] for ms_name in geometry}
     data_effects = resolve_data_effects(config.get("data_effects"))
-    check_data_for_effects(ps_xdt, data_effects)
+    _check_effects_of_data(geometry, data_effects)
     phase_center_ra_dec = np.concatenate(
         [xds.PHASE_CENTER_RA_DEC.values for xds in geometry.values()]
     )
@@ -735,7 +742,6 @@ def check_wide_field_data(
         group = config.get("processing_set_data_group_name", "corrected")
         largest_w, uv_wavelengths = {}, {}
         for ms_name, xds in geometry.items():
-            _check_scale_of_uvw(ms_name, xds, data_effects)
             ms_xdt = ps_xdt[ms_name]
             data_group = ms_xdt.attrs["data_groups"][group]
             uvw = ms_xdt[data_group.get("uvw_phase_center", data_group["uvw"])]
@@ -849,6 +855,10 @@ def check_wide_field_data(
             )
         messages += _other_dishes(of_beam_models, beam_models, packed_models, antennas)
         messages += _pointing_elsewhere(ps_xdt, antennas, beam_models, beam_params)
+        if "beam_motion" in data_effects:
+            messages += _motion_of_the_beams(
+                geometry, [packed_models[i_model] for i_model in used_radius], frequency
+            )
         for message in messages:
             logger.warning(message)
         if of_mosaic.get("n_time_outside_image"):
@@ -908,22 +918,17 @@ def largest_abs_w(uvw):
     return float(np.max(w, initial=0.0, where=np.isfinite(w)))
 
 
-def _check_scale_of_uvw(ms_name, geometry_xds, data_effects):
-    """Refuse baselines without the scale of the aberration if ``data_effects`` have it, and
-    baselines with it if they do not."""
-    is_scaled = "ARRAY_VELOCITY" in geometry_xds
-    if is_scaled == ("aberration" in data_effects):
-        return
-    if is_scaled:
-        raise ValueError(
-            f"The baselines of the Measurement Set {ms_name!r} have the scale of the "
-            f"aberration: data_effects must have 'aberration', got {data_effects}."
-        )
-    raise ValueError(
-        f"data_effects has 'aberration', but the baselines of the Measurement Set "
-        f"{ms_name!r} do not have its scale: call scale_uvw_by_aberration "
-        "(astroviper.processing_functions.coordinates.observation_geometry) first."
-    )
+def _check_effects_of_data(geometries, data_effects):
+    """Refuse Measurement Sets that were given other effects than ``data_effects``."""
+    for ms_name, geometry_xds in geometries.items():
+        effects = effects_of_geometry(geometry_xds)
+        if effects != data_effects:
+            raise ValueError(
+                f"data_effects is {data_effects}, but the Measurement Set {ms_name!r} was "
+                f"given what the prediction needs for {effects}: call add_data_effects "
+                "(astroviper.processing_functions.visibility_prediction.data_effects) once, "
+                "after add_observation_geometry and with the same data_effects."
+            )
 
 
 def _check_phase_center(geometries, img_xds, reference):
@@ -1529,6 +1534,34 @@ def _pointing_elsewhere(ps_xdt, antennas, beam_models, beam_params):
         f"{power:.2g} of its peak at {frequency / 1e9:.4g} GHz. If its pointing table does "
         "not belong to the field, use pointing='phase_center'."
     ]
+
+
+def _motion_of_the_beams(geometry, packed_models, frequency):
+    """Warnings for the effect "beam_motion": about integrations in which the motion of the
+    antennas is not known, or is so long that they hardly observe on the way. Flagged data
+    count, too."""
+    motion = np.concatenate([xds.POINTING_MOTION.values for xds in geometry.values()])
+    length = np.hypot(*motion.T)
+    messages = []
+    n_unknown = np.count_nonzero(np.isnan(length))
+    if n_unknown:
+        messages.append(
+            f"data_effects has 'beam_motion', but {n_unknown} of the {length.size} "
+            "integrations have no motion, because no other one of their Measurement Set "
+            "follows them, or comes before them, without a gap."
+        )
+    largest_dish = max(aperture_diameters(model)[1] for model in packed_models)
+    beam_width = SPEED_OF_LIGHT / frequency / largest_dish
+    is_long = length > _LONGEST_MOTION * beam_width
+    if is_long.any():
+        messages.append(
+            f"data_effects has 'beam_motion', and in {np.count_nonzero(is_long)} of the "
+            f"{length.size} integrations the antennas move by up to "
+            f"{np.degrees(60.0 * np.nanmax(length)):.3g} arcmin, which is more than half of "
+            "the width of a beam. If they go from one pointing to the next and do not "
+            "observe on the way, leave 'beam_motion' out."
+        )
+    return messages
 
 
 def _name_of_beam_model(beam_model, packed_model):

@@ -164,12 +164,20 @@ def test_the_prediction_makes_no_offsets_in_single_precision(kernel, monkeypatch
     np.testing.assert_allclose(double, expected, rtol=0, atol=1e-12)
 
 
-@pytest.mark.parametrize("kernels, dtype", [("vis=fast", np.complex64), ("vis=fast", np.complex128), (None, np.complex64)])  # fmt: skip
+@pytest.mark.parametrize(
+    "kernels, dtype, moves",
+    [
+        ("vis=fast", np.complex64, False),
+        ("vis=fast", np.complex128, False),
+        (None, np.complex64, False),
+        (None, np.complex64, True),
+    ],
+)
 def test_the_blocks_of_pixels_do_not_depend_on_the_phase_centres(
-    monkeypatch, kernels, dtype
+    monkeypatch, kernels, dtype, moves
 ):
     """With 600 phase centres a block of 32 MB has 555 pixels, if the array of their offsets
-    from these must be in it."""
+    from these must be in it. An array that moves has no such array."""
     centers = np.random.default_rng(1).uniform(-0.01, 0.01, (300, 2))
     mosaic = mosaic_test_data.make_mosaic("circular", (1.0, 0.9), centers, n_time=2)
     img_xds = mosaic_test_data.make_image((1.0, 0.9), 50, 100, 1e-4)
@@ -184,14 +192,15 @@ def test_the_blocks_of_pixels_do_not_depend_on_the_phase_centres(
         "add_point_source_visibilities",
         lambda *args, **_: n_pixel.append(len(args[5])),
     )
+    velocity = {"array_velocity": np.zeros((600, 3))} if moves else {}
     predict_sky_model.predict_sky_model_visibilities(
         {"ms_0": mosaic.ms_xdt},
         img_xds,
-        {"antenna_responses": {"ms_0": mosaic.response}},
+        {"antenna_responses": {"ms_0": mosaic.response | velocity}},
         "corrected",
         instrument_polarization_basis="circular",
         complex_dtype=dtype,
         kernels=kernels,
     )
-    in_one = kernels is not None and dtype == np.complex64
+    in_one = moves or (kernels is not None and dtype == np.complex64)
     assert n_pixel == [5000] if in_one else 24 * 600 * max(n_pixel) < 10e6

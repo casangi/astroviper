@@ -42,11 +42,17 @@ def phase_centers(center):
 
 
 def observe(
-    basis="circular", center=field.CENTER, n_time=27, sources=SOURCES, **options
+    basis="circular",
+    center=field.CENTER,
+    n_time=27,
+    sources=SOURCES,
+    n_integration=1,
+    **options,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer
-    (:func:`exact_small_field.observe`). The phase centres follow each other in time."""
-    phase_center = phase_centers(center)
+    (:func:`exact_small_field.observe`). The phase centres follow each other in time, each
+    with ``n_integration`` integrations."""
+    phase_center = np.repeat(phase_centers(center), n_integration, axis=0)
     return field.observe(
         basis,
         center=center,

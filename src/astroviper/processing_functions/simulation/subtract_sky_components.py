@@ -21,6 +21,9 @@ from astroviper.processing_functions.simulation.sky_components import (
     polarization_basis_of,
     slice_sky_components,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    measurement_effects,
+)
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
 )
@@ -45,7 +48,8 @@ def subtract_sky_components(
     They are those of the simulator
     (:func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`):
     exact, with the ``w`` term and through the Jones matrices of the two antennas, each
-    with its own pointing and parallactic angle, as the imager predicts its sky model.
+    with its own pointing and parallactic angle, as the imager predicts its sky model, and
+    with the same effects of measured data.
 
     The images that are made of the data do not hold these sources. This is for sources
     that the sky model cannot have, above all strong ones outside of the image: their
@@ -56,7 +60,9 @@ def subtract_sky_components(
     ps_xdt : xarray.DataTree or dict
         Measurement Sets ``{name: node}`` with the sub-datasets ``antenna_xds`` and
         ``observation_geometry_xds`` (from
-        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`).
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`,
+        with the effects of
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`).
         Changed in place: the visibilities of the data group, which are read into memory
         if they are lazy.
     img_xds : xarray.Dataset
@@ -150,5 +156,6 @@ def subtract_sky_components(
                 geometry_xds.ANTENNA_RECEPTOR_ANGLE.values,
                 processing_function_threads,
                 sky_components=components_of[ms_name],
+                measurement_effects=measurement_effects(geometry_xds),
                 kernels=kernels,
             )

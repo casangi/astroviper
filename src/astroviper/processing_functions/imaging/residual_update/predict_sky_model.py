@@ -9,7 +9,8 @@ There are two ways to make them:
   (:mod:`~astroviper.processing_functions.imaging.residual_update.degrid_sky_model`)
   takes the same time for any number of pixels. Its error is about 1e-4 of the visibilities
   of its pixels. It is larger where the two antennas of a baseline have other pointings or
-  parallactic angles, because the degridder takes the mean of both.
+  parallactic angles, because the degridder takes the mean of both, and where
+  ``data_effects`` ask for the means over a channel and an integration, which it leaves out.
 
 So the direct sum gets the brightest pixels, and the degridder the others, whose
 visibilities are small. Each time the degridder is used, its error is measured with the
@@ -349,7 +350,9 @@ def add_direct_sum(
         frame=sky_model.frame,
         direction_frame=sky_model.frame,
         n_phase_center=1
-        if kernel_makes_direction_offsets(visibility.dtype, kernels)
+        if kernel_makes_direction_offsets(
+            visibility.dtype, kernels, data.antenna_response
+        )
         else len(data.antenna_response["phase_center_ra_dec"]),
         polarization_frame="image_axes",
     ):

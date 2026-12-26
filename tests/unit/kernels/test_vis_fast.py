@@ -19,7 +19,11 @@ ext = pytest.importorskip(
 )
 FAST = impl("vis", "calculate_visibilities", "fast", isa=OPTIONS["isa"])
 BOTH_DTYPES = pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-CASES = vis.CASES | {"models beyond the table": {"beyond_the_table": True}}
+CASES = (
+    vis.CASES
+    | vis.EFFECT_CASES
+    | {"models beyond the table": {"beyond_the_table": True}}
+)
 
 
 @BOTH_DTYPES
@@ -54,14 +58,18 @@ def test_sources_behind_and_far_from_the_antennas():
 
 def test_errors_in_single_precision():
     vis.check_errors_in_single_precision(FAST, of_sum=8e-8)
+    vis.check_means_over_any_number_of_turns(FAST)
 
 
 @BOTH_DTYPES
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
 @pytest.mark.parametrize("shape", [{}, {"n_time": 1, "n_source": 1300}])
-def test_bits_do_not_depend_on_the_threads_or_the_instruction_set(shape, dtype):
+def test_bits_do_not_depend_on_the_threads_or_the_instruction_set(
+    shape, effects, dtype
+):
     """The threads share the times and channels in the first call and the sources in the
     second one."""
-    call = vis.make_call(dtype=dtype, **shape)
+    call = vis.make_call(dtype=dtype, effects=effects, **shape)
     generic = impl("vis", "calculate_visibilities", "fast", isa="generic")
     expected = vis.run(FAST, call)
     for threads in (0, 2, 3):
@@ -71,12 +79,13 @@ def test_bits_do_not_depend_on_the_threads_or_the_instruction_set(shape, dtype):
 
 
 @BOTH_DTYPES
-def test_bits_do_not_depend_on_the_other_times_and_channels(dtype):
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
+def test_bits_do_not_depend_on_the_other_times_and_channels(effects, dtype):
     """An observation can come in one call or in several. The threads share the times and
     channels of the whole call here, but the sources of a call with one time. The uvw are near
     enough to differences between antennas at the lower frequency only, whatever the other
     one is."""
-    call = vis.make_call(dtype=dtype, n_source=1300)
+    call = vis.make_call(dtype=dtype, n_source=1300, effects=effects)
     call["processing_function_threads"] = 2
     low, high = call["frequency"]
     call["uvw"][:, 8] += 1.1 * ext.UVW_TOLERANCE * 299792458.0 / high
@@ -90,6 +99,30 @@ def test_bits_do_not_depend_on_the_other_times_and_channels(dtype):
         np.testing.assert_array_equal(vis.run(FAST, call | its), expected[now])
     only_low = vis.run(FAST, call, frequency=np.array([low, low]))
     np.testing.assert_array_equal(only_low[:, :, 0], expected[:, :, 0])
+
+
+@BOTH_DTYPES
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
+def test_more_channels_than_a_thread_takes_together(monkeypatch, effects, dtype):
+    """The kernel shares between the channels of a time what does not depend on them. The bits
+    are those of a call for each channel."""
+    frequency = np.linspace(1.1e9, 1.4e9, 11)
+    monkeypatch.setattr(vis, "FREQUENCY", frequency)
+    call = vis.make_call(dtype=dtype, effects=effects)
+    visibility = vis.run(FAST, call)
+    vis.assert_agrees(visibility, vis.reference(call), call["point_source_flux"])
+    for channel in range(len(frequency)):
+        its = np.s_[channel : channel + 1]
+        monkeypatch.setattr(vis, "FREQUENCY", frequency[its])
+        alone = {
+            "visibility": call["visibility"][:, :, its].copy(),
+            "frequency": frequency[its],
+            "point_source_flux": call["point_source_flux"][:, :, its].copy(),
+            "beam_models": vis.beam_models(),
+        }
+        np.testing.assert_array_equal(
+            vis.run(FAST, call | alone), visibility[:, :, its]
+        )
 
 
 def test_uvw_that_are_not_differences_between_antennas():

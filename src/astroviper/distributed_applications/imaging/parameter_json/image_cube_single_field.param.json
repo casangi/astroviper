@@ -65,7 +65,12 @@
         "data_effects": {
             "type": ["list"],
             "struct type": ["str"],
-            "allowed": ["aberration"],
+            "allowed": [
+                "aberration",
+                "channel_width",
+                "integration_time",
+                "beam_motion"
+            ],
             "nullable": true
         },
         "sky_components": { "type": ["list"], "nullable": true },

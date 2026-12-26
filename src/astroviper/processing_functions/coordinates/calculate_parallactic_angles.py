@@ -3,12 +3,17 @@ their velocity."""
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    seen_directions,
+    sky_frames,
+)
 from astroviper.utils.polarization_labels import polarization_basis
 
 EARTH_ROTATION_RATE = 7.292115e-5  # rad/s
@@ -144,6 +149,24 @@ def calculate_antenna_velocities(
     )
 
 
+def calculate_earth_rotation(time: np.ndarray) -> np.ndarray:
+    """The rotation of the Earth, as a vector along its axis.
+
+    Parameters
+    ----------
+    time : np.ndarray, [n_time]
+        As for :func:`calculate_zenith_directions`.
+
+    Returns
+    -------
+    np.ndarray, [n_time, 3], rad / s
+        Along the axes of ICRS. The axis is that of the date, 2.6e-3 rad from the pole of ICRS
+        in the year 2027.
+    """
+    _, rotation = _rotation_of_the_earth(time)
+    return EARTH_ROTATION_RATE * rotation[:, :, 2]
+
+
 def aberration_scale(velocity: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
     """Scale of the sky around a direction for an observer who moves.
 
@@ -171,21 +194,36 @@ def aberration_scale(velocity: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
 
 def _rotation_of_the_earth(time):
     """The astropy times of ``time`` ([n_time], ISO strings or unix seconds, UTC) and
-    ``[n_time, 3, 3]`` the rotation from ITRF to GCRS at each of them."""
-    import astropy.coordinates as coord
+    ``[n_time, 3, 3]`` the rotation from ITRF to GCRS at each of them, which cannot be
+    changed."""
+    time = np.asarray(time)
+    time = time.astype(np.float64 if np.issubdtype(time.dtype, np.number) else str)
+    return _astropy_times(time), _rotation_at(time.tobytes(), time.dtype.str)
+
+
+def _astropy_times(time):
+    """The astropy times of unix seconds or ISO strings, UTC."""
     from astropy.time import Time
 
-    time = np.asarray(time)
-    if np.issubdtype(time.dtype, np.number):
-        obstime = Time(time.astype(np.float64), format="unix", scale="utc")
-    else:
-        obstime = Time(time.astype(str), scale="utc")
+    is_unix = np.issubdtype(time.dtype, np.number)
+    return Time(time, format="unix" if is_unix else None, scale="utc")
+
+
+# The zenith, the velocity and the turn of the baselines need it for the same times, and
+# often several Measurement Sets have these. It takes 0.2 ms for each time.
+@functools.lru_cache(maxsize=16)
+def _rotation_at(time, dtype):
+    """The rotation of :func:`_rotation_of_the_earth` for the bytes of times of a ``dtype``."""
+    import astropy.coordinates as coord
+
+    obstime = _astropy_times(np.frombuffer(time, dtype))[:, None]
     # From the images of the axes.
     axes = coord.ITRS(
-        coord.CartesianRepresentation(np.eye(3)[:, None, :]), obstime=obstime[:, None]
+        coord.CartesianRepresentation(np.eye(3)[:, None, :]), obstime=obstime
     )
-    rotation = axes.transform_to(coord.GCRS(obstime=obstime[:, None])).cartesian.xyz
-    return obstime, np.moveaxis(rotation.value, 0, 1)
+    rotation = axes.transform_to(coord.GCRS(obstime=obstime)).cartesian.xyz.value
+    rotation.flags.writeable = False
+    return np.moveaxis(rotation, 0, 1)
 
 
 def _velocities(obstime, rotation, antenna_position):
@@ -232,7 +270,9 @@ def _remove_aberration(apparent, velocity):
 
 
 def calculate_parallactic_angles(
-    zenith_direction: np.ndarray, direction_ra_dec: np.ndarray
+    zenith_direction: np.ndarray,
+    direction_ra_dec: np.ndarray,
+    velocity: np.ndarray | None = None,
 ) -> np.ndarray:
     """Parallactic angle of each antenna at the direction in which it points.
 
@@ -249,6 +289,12 @@ def calculate_parallactic_angles(
         From :func:`calculate_zenith_directions`.
     direction_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], rad
         Right ascension and declination, in the frame of ``zenith_direction``.
+    velocity : np.ndarray, [n_time | 1, 3], optional
+        Velocity of the array in units of the speed of light, along the axes of
+        ``zenith_direction``. The angles are then those that the antennas see, from the
+        north that :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.sky_frames`
+        carries to the apparent direction. ``None``: the angles of the directions at rest,
+        which differ by less than 1e-4 rad above the horizon.
 
     Returns
     -------
@@ -257,13 +303,13 @@ def calculate_parallactic_angles(
 
     Notes
     -----
-    The great circle joins the directions at rest. The antenna sees them
-    displaced by the aberration of light, which turns its vertical by less than
-    1e-4 rad above the horizon. The parallactic angles of casacore
-    (``mscal.pa1`` in TaQL, CASA's A-projection) differ by more: they are for the
-    geocentric vertical, up to 0.2 degrees from the azimuth axis, and relative to
-    the pole of date.
+    The parallactic angles of casacore (``mscal.pa1`` in TaQL, CASA's A-projection)
+    differ by up to 0.2 degrees: they are for the geocentric vertical, not for the azimuth
+    axis, and relative to the pole of date.
     """
+    if velocity is not None:
+        _, east, north = _seen_zenith(zenith_direction, direction_ra_dec, velocity)
+        return np.arctan2(east, north)
     ra, dec = np.moveaxis(np.asarray(direction_ra_dec, dtype=np.float64), -1, 0)
     x, y, z = np.moveaxis(np.asarray(zenith_direction, dtype=np.float64), -1, 0)
     east = -np.sin(ra) * x + np.cos(ra) * y
@@ -272,25 +318,39 @@ def calculate_parallactic_angles(
 
 
 def calculate_elevations(
-    zenith_direction: np.ndarray, direction_ra_dec: np.ndarray
+    zenith_direction: np.ndarray,
+    direction_ra_dec: np.ndarray,
+    velocity: np.ndarray | None = None,
 ) -> np.ndarray:
     """Elevation of each antenna at the direction in which it points.
 
     Parameters
     ----------
-    zenith_direction, direction_ra_dec : np.ndarray
-        As for :func:`calculate_parallactic_angles`.
+    zenith_direction, direction_ra_dec, velocity : np.ndarray
+        As for :func:`calculate_parallactic_angles`. Without the velocity the elevations are
+        within 1.5e-4 rad of the apparent ones: the aberration of light is not the same at
+        the zenith.
 
     Returns
     -------
     np.ndarray, [n_time, n_antenna], rad
-        Without refraction, negative below the horizon, and within 1.5e-4 rad
-        of the apparent elevation: the aberration of light is not the same at
-        the zenith.
+        Without refraction, negative below the horizon.
     """
-    ra, dec = np.moveaxis(np.asarray(direction_ra_dec, dtype=np.float64), -1, 0)
-    cosine = np.sum(np.asarray(zenith_direction) * _unit_vector(ra, dec), axis=-1)
+    if velocity is not None:
+        cosine, _, _ = _seen_zenith(zenith_direction, direction_ra_dec, velocity)
+    else:
+        ra, dec = np.moveaxis(np.asarray(direction_ra_dec, dtype=np.float64), -1, 0)
+        cosine = np.sum(np.asarray(zenith_direction) * _unit_vector(ra, dec), axis=-1)
     return np.arcsin(np.clip(cosine, -1.0, 1.0))
+
+
+def _seen_zenith(zenith_direction, ra_dec, velocity):
+    """The components of the zenith along the direction, the east and the north, each
+    ``[n_time, n_antenna]``, as an observer with ``velocity`` sees all of them."""
+    velocity = np.asarray(velocity)[:, None]
+    zenith = seen_directions(np.asarray(zenith_direction, dtype=np.float64), velocity)
+    components = sky_frames(ra_dec, velocity) @ zenith[..., None]
+    return np.moveaxis(components[..., 0], -1, 0)
 
 
 def antenna_receptor_angles(

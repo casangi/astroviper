@@ -70,7 +70,13 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
                                py::array source_ra_dec, py::array pointing_ra_dec, py::array beam_model_map,
                                py::list beam_models, py::array parallactic_angle, py::array elevation,
                                py::array receptor_position_angle, py::array corrected_angle, bool circular_receptors,
-                               py::array mueller_selection, int processing_function_threads) {
+                               py::array mueller_selection, int processing_function_threads,
+                               const std::optional<py::array>& array_velocity,
+                               const std::optional<py::array>& frequency_factor, double channel_width,
+                               const std::optional<py::array>& uvw_rotation,
+                               const std::optional<py::array>& pointing_motion,
+                               const std::optional<py::array>& mean_antenna_weight,
+                               const std::optional<py::array>& mean_antenna_map) {
     vis_fast::Call call;
     call.single = has_dtype<std::complex<float>>(visibility);
     if (call.single) beam_model::checked_buffer<std::complex<float>>(visibility, "visibility", 4, true);
@@ -84,6 +90,7 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
     call.n_polarization = size(visibility, 3);
     call.n_source = size(source_ra_dec, 1);
     call.n_antenna = size(beam_model_map, 0);
+    call.n_mean_antenna = mean_antenna_weight ? size(*mean_antenna_weight, 0) : 0;
     call.n_mueller = size(mueller_selection, 0);
     const auto one_or = [](i64 all, i64 length) { return length == 1 ? 1 : all; };
     call.n_flux_time = one_or(call.n_time, size(flux, 1));
@@ -94,8 +101,12 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
     call.n_pointing_antenna = one_or(call.n_antenna, size(pointing_ra_dec, 1));
     call.circular_receptors = circular_receptors;
     call.processing_function_threads = processing_function_threads;
+    call.channel_width = channel_width;
 
     const py::array& out = visibility;
+    const i64 n_observing = call.n_antenna - call.n_mean_antenna;
+    const auto take_effect = [&](const std::optional<py::array>& array, std::initializer_list<i64> shape,
+                                 const double*& data) { return !array || take(*array, shape, out, data); };
     const i64 n_model = static_cast<i64>(beam_models.size());
     if (!take(uvw, {call.n_time, call.n_baseline, 3}, out, call.uvw) ||
         !take(antenna1, {call.n_baseline}, out, call.antenna1) ||
@@ -114,10 +125,19 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
         !take(receptor_position_angle, {call.n_time, call.n_antenna}, out, call.receptor_position_angle) ||
         !take(corrected_angle, {call.n_time, call.n_antenna}, out, call.corrected_angle) ||
         !take(mueller_selection, {call.n_mueller}, out, call.mueller_selection) ||
+        !take_effect(array_velocity, {call.n_time, 3}, call.array_velocity) ||
+        !take_effect(frequency_factor, {call.n_time}, call.frequency_factor) ||
+        !take_effect(uvw_rotation, {call.n_time, 3}, call.uvw_rotation) ||
+        !take_effect(pointing_motion, {call.n_time, 2}, call.pointing_motion) ||
+        !take_effect(mean_antenna_weight, {call.n_mean_antenna}, call.mean_antenna_weight) ||
+        (array_velocity && call.phase_center_ra_dec == nullptr) || n_observing <= 0 ||
+        mean_antenna_weight.has_value() != mean_antenna_map.has_value() ||
+        (mean_antenna_map && (!take(*mean_antenna_map, {n_observing}, out, call.mean_antenna_map) ||
+                              !all_below(call.mean_antenna_map, n_observing, call.n_mean_antenna))) ||
         !all_below(call.correlation_index, call.n_polarization, 4) ||
         !all_below(call.mueller_selection, call.n_mueller, 16) ||
-        !all_below(call.antenna1, call.n_baseline, call.n_antenna) ||
-        !all_below(call.antenna2, call.n_baseline, call.n_antenna) ||
+        !all_below(call.antenna1, call.n_baseline, n_observing) ||
+        !all_below(call.antenna2, call.n_baseline, n_observing) ||
         !all_below(call.beam_model_map, call.n_antenna, n_model))
         return kDeclined;
     std::vector<py::buffer_info> keep;  // the buffers of the beam models
@@ -175,7 +195,11 @@ PYBIND11_MODULE(_vis_fast_ext, module) {
                py::arg("point_source_ra_dec"), py::arg("pointing_ra_dec"), py::arg("beam_model_map"),
                py::arg("beam_models"), py::arg("parallactic_angle"), py::arg("elevation"),
                py::arg("receptor_position_angle"), py::arg("corrected_angle"), py::arg("circular_receptors"),
-               py::arg("mueller_selection"), py::arg("processing_function_threads") = 1,
+               py::arg("mueller_selection"), py::arg("processing_function_threads") = 1, py::kw_only(),
+               py::arg("array_velocity") = py::none(), py::arg("frequency_factor") = py::none(),
+               py::arg("channel_width") = 0.0, py::arg("uvw_rotation") = py::none(),
+               py::arg("pointing_motion") = py::none(), py::arg("mean_antenna_weight") = py::none(),
+               py::arg("mean_antenna_map") = py::none(),
                "Adds the visibilities to `visibility` (complex64 or complex128) and returns 'fast', or writes "
                "nothing and returns 'declined'. isa: 'best', 'generic', or None, which returns the same and "
                "calculates nothing.");

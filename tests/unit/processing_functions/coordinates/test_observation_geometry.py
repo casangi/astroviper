@@ -12,11 +12,18 @@ from astropy.coordinates import GCRS, AltAz, EarthLocation, SkyCoord, SpectralCo
 from astropy.time import Time
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    aberration_scale,
+)
 from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
+    array_motion,
     baseline_antennas,
     calculate_observation_geometry,
+    calculate_pointing_motion,
     drop_times_outside_image,
+    effective_integration_times,
+    interval_width,
     phase_center_frame,
     scale_uvw_by_aberration,
 )
@@ -649,7 +656,8 @@ def test_times_whose_beams_do_not_reach_the_image_are_dropped():
 # the scale of the baselines for an array that moves
 # ----------------------------------------------------------------------------
 DAY = 86400.0
-VLA = EarthLocation.from_geocentric(-1601185.4, -5041977.5, 3554875.9, unit=u.m)
+VLA_POSITION = np.array([-1601185.4, -5041977.5, 3554875.9])
+VLA = EarthLocation.from_geocentric(*VLA_POSITION, unit=u.m)
 
 
 def measured_data(observer="TOPO"):
@@ -661,7 +669,13 @@ def measured_data(observer="TOPO"):
     ms_xds = ms_xdt.to_dataset()
     ms_xdt.dataset = ms_xds.assign_coords(time=ms_xds.time.copy(data=time))
     ms_xdt.frequency.attrs["observer"] = observer
-    uvw = np.random.default_rng(8).uniform(-1e4, 1e4, (N_TIME, 2, 3))
+    # Any directions, but the lengths are the distances between the antennas.
+    uvw = np.random.default_rng(8).normal(size=(N_TIME, 2, 3))
+    uvw /= np.linalg.norm(uvw, axis=-1, keepdims=True)
+    position = ms_xdt["antenna_xds"].ANTENNA_POSITION.values
+    uvw *= np.linalg.norm(
+        np.subtract(*position[np.stack(baseline_antennas(ms_xdt))]), axis=-1
+    )[:, None]
     uvw[1, 0] = np.nan
     ms_xdt["UVW"] = xr.DataArray(uvw, dims=("time", "baseline_id", "uvw_label"))
     ms_xdt.attrs["data_groups"]["base"]["uvw"] = "UVW"
@@ -728,11 +742,20 @@ def test_converted_frequencies_have_a_part_of_the_scale(observer, frame):
         .to_value(u.GHz)
         for time, source in zip(times, center, strict=True)
     ]
-    converted = factors_of_uvw(measured_data(observer))
+    of_observer = measured_data(observer)
+    converted = factors_of_uvw(of_observer)
     assert np.ptp(ratio) > 1e-4
     np.testing.assert_allclose(
         converted * np.array(ratio)[:, None], factors, rtol=0, atol=1e-8
     )
+    # The frequency that the array measures, over that of the data.
+    for data, expected in (
+        (ms_xdt, np.ones(N_TIME)),
+        (of_observer, 1.0 / np.array(ratio)),
+    ):
+        factor = data["observation_geometry_xds"].FREQUENCY_FACTOR
+        assert factor.dims == ("time",)
+        np.testing.assert_allclose(factor, expected, rtol=0, atol=1e-8)
 
 
 def test_the_baselines_are_scaled_once_and_in_a_new_array():
@@ -799,3 +822,126 @@ def test_no_baselines_are_scaled_if_a_velocity_is_unknown(change, error, message
     assert caught.value.__notes__ == ["This is about the Measurement Set 'bad'."]
     assert good.UVW.values is stored
     assert "ARRAY_VELOCITY" not in good["observation_geometry_xds"]
+
+
+def scaled_already(ms_xdt, part):
+    """The baselines of ``ms_xdt`` with a ``part`` of the scale that another program would
+    give to all of their axes."""
+    geometry = ms_xdt["observation_geometry_xds"]
+    phase_center = geometry.PHASE_CENTER_RA_DEC.values
+    velocity, _ = array_motion(
+        ms_xdt.time.values,
+        ms_xdt["antenna_xds"].ANTENNA_POSITION.values[0],
+        phase_center,
+        "TOPO",
+    )
+    scale = 1.0 + part * (aberration_scale(velocity, phase_center) - 1.0)
+    ms_xdt["UVW"] = ms_xdt.UVW * xr.DataArray(scale, dims="time")
+
+
+def test_baselines_that_have_the_scale_are_refused():
+    """Those that are nearer to it than to the distances between the antennas."""
+    not_scaled, good, bad = measured_data(), measured_data(), measured_data()
+    scaled_already(not_scaled, 0.45)
+    scale_uvw_by_aberration({"not scaled": not_scaled}, "base")
+    scaled_already(bad, 0.55)
+    stored = good.UVW.values
+    with pytest.raises(
+        ValueError, match="have the scale of the aberration already"
+    ) as caught:
+        scale_uvw_by_aberration({"good": good, "bad": bad}, "base")
+    assert caught.value.__notes__ == ["This is about the Measurement Set 'bad'."]
+    assert good.UVW.values is stored
+    # Without the distances between the antennas, or with wrong ones, nothing can be told.
+    position = bad["antenna_xds"].ANTENNA_POSITION
+    for factor in (0.0, 1.001):
+        ms_xdt = bad.copy(deep=True)
+        moved = VLA_POSITION + factor * (position - VLA_POSITION)
+        ms_xdt["antenna_xds"]["ANTENNA_POSITION"] = moved
+        scale_uvw_by_aberration({"bad": ms_xdt}, "base")
+
+
+# ----------------------------------------------------------------------------
+# channels and integrations with a width, and antennas that move
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "attrs, width",
+    [
+        ({"channel_width": {"attrs": {"units": "Hz"}, "data": -2e6, "dims": []}}, 2e6),
+        ({"channel_width": {"data": [1e6, 2e6]}}, 2e6),
+        ({"channel_width": {"data": np.nan}}, 0.0),
+        ({"channel_width": None}, 0.0),
+        ({}, 0.0),
+    ],
+)
+def test_width_of_a_channel(attrs, width):
+    frequency = xr.DataArray([3e9], dims="frequency", attrs=attrs)
+    assert interval_width(frequency, "channel_width") == width
+
+
+@pytest.mark.parametrize("each_channel", [False, True])
+def test_the_length_of_an_integration_is_that_of_its_samples(each_channel):
+    """Of those that are not flagged. Without one, the attribute tells it."""
+    ms_xdt = measured_data()
+    ms_xdt.time.attrs["integration_time"] = {"data": 6.0}
+    np.testing.assert_array_equal(
+        effective_integration_times(ms_xdt, "base"), np.full(N_TIME, 6.0)
+    )
+    dims = ("time", "baseline_id", "frequency", "polarization")
+    n_channel, n_polarization = (ms_xdt.sizes[name] for name in dims[2:])
+    flag = np.zeros((N_TIME, 2, n_channel, n_polarization), dtype=bool)
+    length = np.array([[3.0, 3.0], [2.0, 5.0], [np.nan, 4.0], [0.0, 1.0], [5.0, 6.0]])
+    flag[1, 1], flag[3, 1] = True, True
+    flag[4, 1, 0, 0] = True  # The other correlations are good.
+    ms_xdt["FLAG"] = xr.Variable(dims, flag)
+    ms_xdt.attrs["data_groups"]["base"]["flag"] = "FLAG"
+    if each_channel:
+        length = np.broadcast_to(length[..., None, None], flag.shape)
+    ms_xdt["EFFECTIVE_INTEGRATION_TIME"] = xr.Variable(dims[: length.ndim], length)
+    # Each correlation is a sample if the lengths are those of the channels.
+    last = 5.0 if each_channel else 5.5
+    np.testing.assert_array_equal(
+        effective_integration_times(ms_xdt, "base"), [3.0, 2.0, 4.0, 6.0, last]
+    )
+
+
+def test_antennas_move_as_their_neighbouring_directions_tell():
+    """Along a parallel of declination 60 degrees with 2e-4 rad on the sky in an integration,
+    for the integrations 0 to 3 and, after a gap, 4 to 7. In 6 and 7 they stand still."""
+    time = 0.5 * np.array([0, 1, 2, 3, 9, 10, 11, 12], dtype=float) + 1.7e9
+    step, dec = 2e-4, np.pi / 3
+    place = np.array([0, 1, 2, 3, 40, 41, 42, 42], dtype=float)
+    pointing = np.empty((8, 3, 2))
+    pointing[..., 0] = 1.0 + step * place[:, None] / np.cos(dec)
+    pointing[..., 1] = dec
+    expected = step * np.array([1, 1, 1, 1, 1, 1, 0, 0])
+    way = calculate_pointing_motion(time, pointing, 0.5)
+    np.testing.assert_allclose(way[:, 0], expected, rtol=1e-6)
+    # The mean of the two steps is along the parallel. One step alone is on a great circle.
+    np.testing.assert_allclose(way[1:3, 1], 0.0, atol=1e-12)
+    np.testing.assert_allclose(way[:, 1], 0.0, atol=step**2)
+    # With the same speed, an integration of 0.6 s takes them farther. One that is shorter by
+    # 0.5 percent than the distance of the times has no gap.
+    for length in (0.6, 0.5 / 1.005):
+        other = calculate_pointing_motion(time, pointing, length)
+        np.testing.assert_allclose(other, length / 0.5 * way, rtol=1e-12)
+    # Where data are missing, the way is shorter, and there is no gap.
+    length = np.array([0.5, 0.25, 0.5, 0.1, 0.5, 0.5, 0.2, 0.5])
+    shorter = calculate_pointing_motion(time, pointing, length, 0.5)
+    np.testing.assert_allclose(shorter, length[:, None] / 0.5 * way, rtol=1e-12)
+
+    # One antenna goes its own way, and two others have gaps in the pointing table.
+    pointing = np.concatenate([pointing, pointing[:, :2]], axis=1)
+    pointing[:, 0] = np.random.default_rng(1).uniform(-1.0, 1.0, (8, 2))
+    pointing[2, 1], pointing[4:, 2] = np.nan, np.nan
+    found = calculate_pointing_motion(time, pointing, 0.5)
+    np.testing.assert_allclose(found[:6], way[:6], rtol=0, atol=1e-7)
+
+    # Nothing is known without a neighbour or a direction, and an integration that is shorter
+    # than the distance of the times has gaps.
+    for unknown in (
+        calculate_pointing_motion(time[:1], pointing[:1], 0.5),
+        calculate_pointing_motion(time, np.full((8, 3, 2), np.nan), 0.5),
+        calculate_pointing_motion(time, pointing, 0.4),
+    ):
+        assert np.isnan(unknown).all()

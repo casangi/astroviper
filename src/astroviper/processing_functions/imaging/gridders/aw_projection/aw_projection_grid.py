@@ -502,7 +502,9 @@ def _samples_of_layer(
         n_pointing = np.sqrt(1.0 - pointing @ pointing)
         axes = antenna_axes[i_time, antennas].mean(axis=0)
         # The mean of axes that are turned against each other is too short. The
-        # determinant of the axes at one pointing is 1 / n.
+        # determinant of the axes at one pointing is 1 / n. So a factor on all axes has no
+        # effect: the beams are at the directions of the catalogue, not at those that a
+        # moving array sees, and the weight matrix takes them there, too.
         axes /= np.sqrt(abs(np.linalg.det(axes)) * n_pointing)
         delta_w = w - w_layer
         w_rest = delta_w / n_pointing

@@ -32,6 +32,13 @@ parameter of the cross hands ``D`` has the mean of the product of the beams of t
 receptors. This product changes its sign with the parallactic angle there, so that its mean
 can be 0.
 
+Of the effects of measured data
+(:mod:`~astroviper.processing_functions.visibility_prediction.data_effects`) ``M_k`` has the
+apparent directions and frequencies at the beams, and not the means over a channel and an
+integration, whose loss depends on the baseline: the cycles correct it, as the residual
+images show it. The gridders apply their beams at the directions of the catalogue, and so
+does ``G_k``. The flux density is right in any case, because ``D`` has the products of both.
+
 With two correlations the matrices are 2 x 2: Stokes I and V, or I and Q. A source has the
 values ``P S`` then only if the other two Stokes parameters, which the data do not tell, are
 0 or do not leak into these.
@@ -103,6 +110,7 @@ from astroviper.processing_functions.imaging.utils.plane_mapping import (
 from astroviper.processing_functions.imaging.weight_statistics import valid_sample_mask
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     ANTENNA_ANGLES,
+    EFFECTS_IN_TIME,
     antenna_response_without_ends,
     mean_antenna_response,
 )
@@ -438,6 +446,9 @@ def make_weight_sums(
         if gridder_elements is None:
             _add_mueller_matrices(matrix_sum, noise_sum, *arguments, kernels=kernels)
         else:
+            # Its beams are at the directions of the catalogue.
+            for effect in EFFECTS_IN_TIME:
+                response.pop(effect, None)
             response["beam_models"] = beams_of_gridder[name]
             response["mueller_selection"] = gridder_elements
             of_gridder = mean_antenna_response(response, antenna_weight, group)
@@ -1386,8 +1397,9 @@ def _mueller_matrices(
     of_item = np.repeat(time, n_stokes)
     visibility = np.zeros((len(of_item), n_pair, *plane), np.complex128)
     response = dict(antenna_response)
-    for key in _PER_INTEGRATION:
-        response[key] = antenna_response[key][of_item]
+    for key in (*_PER_INTEGRATION, *EFFECTS_IN_TIME):
+        if key in antenna_response:
+            response[key] = antenna_response[key][of_item]
     add_point_source_visibilities(
         visibility,
         np.zeros((len(of_item), n_pair, 3)),

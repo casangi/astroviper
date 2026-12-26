@@ -75,6 +75,7 @@ def load_processing_set(
     processing_function_threads=1,
     lazy_input_data=None,
     load_sub_datasets=False,
+    load_integration_times=False,
 ):
     """Load a node task's selection of a processing set.
 
@@ -146,6 +147,9 @@ def load_processing_set(
         sub-datasets: one on the axis ``time`` gets an axis of its own
         (``time_pointing``, ``time_field_and_source``) if the task selects
         times. Default ``False``.
+    load_integration_times : bool, optional
+        If true, each MSv4 also gets the variable ``EFFECTIVE_INTEGRATION_TIME`` (s),
+        if the data have it. Default ``False``.
 
     Returns
     -------
@@ -216,6 +220,13 @@ def load_processing_set(
                 os.path.join(input_data_store, ms_name),
                 processing_set_data_group_name,
                 selection,
+            )
+    if load_integration_times:
+        from astroviper.utils.io.measurement_set_v4 import attach_integration_times
+
+        for ms_name, selection in data_selection.items():
+            attach_integration_times(
+                ps_xdt[ms_name], os.path.join(input_data_store, ms_name), selection
             )
     attach_observation_frequency_boundaries(ps_xdt, observation_frequency_boundaries)
     return ps_xdt

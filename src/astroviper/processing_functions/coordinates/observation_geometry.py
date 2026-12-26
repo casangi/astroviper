@@ -20,6 +20,7 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     directional_cosines,
+    sin_project,
 )
 from astroviper.processing_functions.coordinates.direction_frame_conversion import (
     convert_direction_frame,
@@ -46,6 +47,17 @@ _TIME_ROUNDING = 1e-6
 # apart. A sample is the middle of its step, and holds a little longer than this step.
 _LARGEST_STEP = 1.5
 _SAMPLE_HOLDS_FOR = 0.6
+
+# Two integrations follow each other without a gap if their times are not more than this
+# multiple of the integration time apart. An antenna needs longer to go to another pointing.
+_NO_GAP = 1.01
+
+# The lengths of the baselines tell whether they have the scale of the apparent sky already, if
+# it is this far from 1. They follow the positions of the antennas to about 2e-6.
+_VISIBLE_SCALE = 1e-5
+# The motion of the Earth gives 1.1e-4 at most. Lengths that differ by more than this have
+# another reason: the antennas are not where the data tell.
+_LARGEST_SCALE = 3e-4
 
 
 @shares_param_docs
@@ -196,7 +208,7 @@ def calculate_observation_geometry(
         observing = np.unique([antenna1, antenna2])
         pointing_ra_dec[:, observing] = _antenna_pointings(
             time,
-            _integration_time(ms_xds.time),
+            interval_width(ms_xds.time, "integration_time"),
             antenna_name.values[observing],
             ms_xdt["pointing_xds"].dataset,
             horizon_position[observing],
@@ -386,8 +398,9 @@ def add_observation_geometry(
     - ``ANTENNA_RECEPTOR_ANGLE[antenna_name]``, rad,
 
     and ``BEAM_MODEL_MAP[antenna_name]``. In a mosaic :func:`drop_times_outside_image`
-    adds ``REACHES_IMAGE[time, image_frequency]``, and :func:`scale_uvw_by_aberration` adds
-    ``ARRAY_VELOCITY[time, cartesian_pos_label]``. The attributes are the settings:
+    adds ``REACHES_IMAGE[time, image_frequency]``, and
+    :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
+    adds what the prediction needs for the effects of measured data. The attributes are the settings:
     ``frame``, ``field_and_source`` (the dataset of the phase centres), ``pointing``
     and ``parallactic_angle_site``, for ``None`` the one of the telescope.
     """
@@ -482,21 +495,17 @@ def scale_uvw_by_aberration(
     ps_xdt : xr.DataTree or dict of xr.DataTree
         Measurement Sets v4 by name, with ``antenna_xds`` and the
         ``observation_geometry_xds`` of :func:`add_observation_geometry`. Changed in place:
-        the baselines are a new array, with a factor for each time, and the geometry gets
-        ``ARRAY_VELOCITY[time, cartesian_pos_label]``, the velocity of the array against the
-        barycentre of the solar system, in units of the speed of light, along the axes of
-        ICRS. A Measurement Set that has this variable already stays as it is.
+        the baselines are a new array in the memory, with a factor for each time, and the
+        geometry gets what :func:`add_array_motion` tells. The attribute ``scaled_uvw`` of
+        its ``ARRAY_VELOCITY`` is the name of the baselines that have the scale: they do not
+        get it a second time.
     ms_data_group_in_name : str
         Data group of the baselines (its role ``uvw``).
 
     Raises
     ------
-    KeyError
-        If a Measurement Set has no ``observation_geometry_xds``. Then nothing is changed.
-    ValueError
-        If the times are not in unix seconds, UTC, or if the attribute ``observer`` of
-        ``frequency`` is not ``"TOPO"``, ``"BARY"``, ``"lsrk"`` or ``"lsrd"``. Then nothing
-        is changed.
+    KeyError, ValueError
+        As for :func:`add_array_motion`. Then nothing is changed.
 
     Notes
     -----
@@ -511,40 +520,255 @@ def scale_uvw_by_aberration(
         m' = D(s) (m + b2 (1 - n) / (1 + b3))      D0 = D(s0)
         1 - n' = D(s) D0 (1 - n)
 
-    and the phase is ``2 pi (u l' + v m' + w (n' - 1)) frequency / c``. Near the phase centre
+    and the phase is ``2 pi (u l' + v m' + w (n' - 1)) frequency / c``, with the baselines as
+    the data have them and the frequency that the array measures. Near the phase centre
     ``l' = D0 l``, ``m' = D0 m`` and ``1 - n' = D0^2 (1 - n)``. So the factors are ``D0`` for
-    ``u`` and ``v``, and ``D0^2`` for ``w``. They leave out a shift of the source by
-    ``D0 ((l^2 + m^2) / 2 (b1, b2) - (b1 l + b2 m) (l, m))``. For a velocity of 1e-4 this is
-    at most 0.09 mas at 10 arcmin from the phase centre, and 0.28 mas at 18 arcmin. The
-    baselines in data of the VLA and of ALMA have no scale, and follow these axes within a
+    ``u`` and ``v``, and ``D0^2`` for ``w``, times ``FREQUENCY_FACTOR``. They leave out a shift
+    of the source by ``D0 ((l^2 + m^2) / 2 (b1, b2) - (b1 l + b2 m) (l, m))``. For a velocity of
+    1e-4 this is at most 0.09 mas at 10 arcmin from the phase centre, and 0.28 mas at 18
+    arcmin. The gridders use these baselines. The exact prediction takes ``D0`` out of them
+    again and uses the apparent directions, for the beams of the antennas as well
+    (:mod:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities`).
+
+    The baselines in data of the VLA and of ALMA have no scale, and follow these axes within a
     few arcsec.
-
-    This holds for the frequencies that the array has measured (TOPO). Frequencies that were
-    converted to those of an observer at rest are ``D0 / Dr`` times as large, with ``Dr`` the
-    ``D0`` of the velocity of this observer: 0 for the barycentre (BARY), and 20 or 17 km/s
-    for the local standards of rest (lsrk, lsrd). For them the factors are ``Dr`` and
-    ``D0 Dr``.
-
-    The beams of the antennas need the factor of ``u`` and ``v`` as well, because they also
-    depend on the distance times the frequency. The prediction does not have it. This changes
-    the power at the half power point by up to 1.5e-4 of its value.
     """
-    scales = {}
+    add_array_motion(ps_xdt, ms_data_group_in_name)
+    for ms_xdt in ps_xdt.values():
+        name = ms_xdt.attrs["data_groups"][ms_data_group_in_name]["uvw"]
+        geometry_xdt = ms_xdt["observation_geometry_xds"]
+        velocity = geometry_xdt.ARRAY_VELOCITY.variable
+        if velocity.attrs.get("scaled_uvw") == name:
+            continue
+        scale = apparent_uvw_scale(
+            velocity.values,
+            geometry_xdt.PHASE_CENTER_RA_DEC.values,
+            geometry_xdt.FREQUENCY_FACTOR.values,
+        )
+        uvw = ms_xdt[name]
+        scaled = uvw.variable * xr.Variable(("time", "uvw_label"), scale)
+        ms_xdt[name] = uvw.copy(data=scaled.transpose(*uvw.dims).data)
+        geometry_xdt["ARRAY_VELOCITY"] = xr.Variable(
+            velocity.dims, velocity.values, {**velocity.attrs, "scaled_uvw": name}
+        )
+
+
+def add_array_motion(
+    ps_xdt: xr.DataTree | dict[str, xr.DataTree], ms_data_group_in_name: str
+) -> None:
+    """Keep the velocity of the array with the data, and check that the baselines do not have
+    the scale of :func:`scale_uvw_by_aberration` from another program.
+
+    Parameters
+    ----------
+    ps_xdt : xr.DataTree or dict of xr.DataTree
+        As for :func:`scale_uvw_by_aberration`. The geometry gets the results of
+        :func:`array_motion`: ``ARRAY_VELOCITY[time, cartesian_pos_label]``, the velocity of
+        the array, and ``FREQUENCY_FACTOR[time]``. A Measurement Set that has these variables
+        already stays as it is. The baselines are not changed, and only those of at most three
+        integrations are read.
+    ms_data_group_in_name : str
+        Data group of the baselines (its role ``uvw``).
+
+    Raises
+    ------
+    KeyError
+        If a Measurement Set has no ``observation_geometry_xds``. Then nothing is changed.
+    ValueError
+        If the times are not in unix seconds, UTC, if the attribute ``observer`` of
+        ``frequency`` is not ``"TOPO"``, ``"BARY"``, ``"lsrk"`` or ``"lsrd"``, or if the
+        baselines have the scale already. This is so if it differs from 1 by more than 1e-5,
+        and their lengths are nearer to it than to the distances between the antennas. Then
+        nothing is changed.
+    """
+    motions = {}
     for ms_name, ms_xdt in ps_xdt.items():
         try:
-            scales[ms_name] = _scale_of_uvw(ms_xdt)
+            motions[ms_name] = _motion_of_array(ms_xdt, ms_data_group_in_name)
         except (KeyError, ValueError) as error:
             error.add_note(f"This is about the Measurement Set {ms_name!r}.")
             raise
-    for ms_name, (velocity, scale) in scales.items():
-        if scale is None:
+    for ms_name, motion in motions.items():
+        if motion is None:
             continue
-        ms_xdt = ps_xdt[ms_name]
-        name = ms_xdt.attrs["data_groups"][ms_data_group_in_name]["uvw"]
-        uvw = ms_xdt[name]
-        scaled = uvw.variable * scale
-        ms_xdt[name] = uvw.copy(data=scaled.transpose(*uvw.dims).values)
-        ms_xdt["observation_geometry_xds"]["ARRAY_VELOCITY"] = velocity
+        velocity, frequency_factor = motion
+        geometry_xdt = ps_xdt[ms_name]["observation_geometry_xds"]
+        geometry_xdt["ARRAY_VELOCITY"] = xr.Variable(
+            ("time", "cartesian_pos_label"),
+            velocity,
+            {"units": "speed of light", "frame": "icrs"},
+        )
+        geometry_xdt["FREQUENCY_FACTOR"] = xr.Variable("time", frequency_factor)
+
+
+def array_motion(
+    time: np.ndarray,
+    site_position: np.ndarray,
+    phase_center_ra_dec: np.ndarray,
+    frequency_observer: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The velocity of an array, and the frequencies that it measures.
+
+    Parameters
+    ----------
+    time : np.ndarray, [n_time]
+        UTC times (unix seconds or ISO strings).
+    site_position : np.ndarray, [3], m
+        ITRF geocentric position of the array.
+    phase_center_ra_dec : np.ndarray, [n_time | 1, 2], rad
+        In ICRS or FK5, whose axes are the same to 1e-7 rad.
+    frequency_observer : {"TOPO", "BARY", "lsrk", "lsrd"}
+        The observer of the frequencies of the data (:func:`check_frequency_observer`).
+
+    Returns
+    -------
+    velocity : np.ndarray, [n_time, 3]
+        Against the barycentre of the solar system, in units of the speed of light, along the
+        axes of ICRS.
+    frequency_factor : np.ndarray, [n_time]
+        The frequency that the array measures, over that of the data. It is 1 for the array
+        itself (TOPO). Frequencies that were converted to those of an observer at rest are
+        ``D0 / Dr`` times as large as the measured ones, with ``D0`` the
+        :func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.aberration_scale`
+        of the array at the phase centre, and ``Dr`` that of the velocity of this observer: 0
+        for the barycentre (BARY), and 20 or 17 km/s for the local standards of rest (lsrk,
+        lsrd). Then the factor is ``Dr / D0``.
+    """
+    velocity = calculate_antenna_velocities(time, np.asarray(site_position)[None])[:, 0]
+    if frequency_observer == "TOPO":
+        return velocity, np.ones(len(velocity))
+    of_observer, of_array = (
+        aberration_scale(b, phase_center_ra_dec)
+        for b in (_velocity_at_rest(frequency_observer), velocity)
+    )
+    return velocity, of_observer / of_array
+
+
+def apparent_uvw_scale(
+    velocity: np.ndarray,
+    phase_center_ra_dec: np.ndarray,
+    frequency_factor: np.ndarray | float = 1.0,
+) -> np.ndarray:
+    """The factors of :func:`scale_uvw_by_aberration` for ``u``, ``v`` and ``w``.
+
+    Parameters
+    ----------
+    velocity : np.ndarray, [n_time, 3]
+    frequency_factor : np.ndarray, [n_time]
+        Both from :func:`array_motion`.
+    phase_center_ra_dec : np.ndarray, [n_time | 1, 2], rad
+
+    Returns
+    -------
+    np.ndarray, [n_time, 3]
+        ``D0``, ``D0`` and ``D0^2``, times ``frequency_factor``.
+    """
+    of_array = aberration_scale(velocity, phase_center_ra_dec)
+    of_u = frequency_factor * of_array
+    return np.stack([of_u, of_u, of_u * of_array], axis=-1)
+
+
+def interval_width(coordinate: xr.DataArray, name: str) -> float:
+    """The length of an integration, or the width of a channel.
+
+    Parameters
+    ----------
+    coordinate : xr.DataArray
+        ``time`` or ``frequency`` of a Measurement Set v4.
+    name : {"integration_time", "channel_width"}
+        The attribute of ``coordinate`` with this quantity.
+
+    Returns
+    -------
+    float, s or Hz
+        One number for all integrations or channels, 0 if the attribute does not tell it.
+    """
+    quantity = coordinate.attrs.get(name) or {"data": 0.0}
+    return abs(float(np.nan_to_num(np.max(quantity["data"]))))
+
+
+def effective_integration_times(
+    ms_xdt: xr.DataTree, ms_data_group_in_name: str
+) -> np.ndarray:
+    """How long each integration of an MSv4 is, without the time for which data are missing.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        One Measurement Set v4.
+    ms_data_group_in_name : str
+        Data group of the flags (its role ``flag``).
+
+    Returns
+    -------
+    np.ndarray, [n_time], s
+        The median of ``EFFECTIVE_INTEGRATION_TIME`` over the samples of an integration that
+        are not flagged. Without this variable, or without such a sample, it is the attribute
+        ``integration_time`` of ``time`` (:func:`interval_width`).
+    """
+    nominal = interval_width(ms_xdt.time, "integration_time")
+    if "EFFECTIVE_INTEGRATION_TIME" not in ms_xdt.data_vars:
+        return np.full(ms_xdt.sizes["time"], nominal)
+    length = ms_xdt["EFFECTIVE_INTEGRATION_TIME"].transpose("time", "baseline_id", ...)
+    is_flagged = ms_xdt[ms_xdt.attrs["data_groups"][ms_data_group_in_name]["flag"]]
+    other_dims = [dim for dim in is_flagged.dims if dim not in length.dims]
+    is_flagged = is_flagged.all(other_dims)
+    counts = ((length > 0.0) & ~is_flagged).transpose(*length.dims)
+    length = np.ma.masked_array(length.values, ~counts.values)
+    of_time = np.ma.median(length.reshape(len(length), -1), axis=1)
+    return np.ma.filled(of_time, nominal)
+
+
+def calculate_pointing_motion(
+    time: np.ndarray,
+    pointing_ra_dec: np.ndarray,
+    integration_time: float | np.ndarray,
+    nominal_integration_time: float = 0.0,
+) -> np.ndarray:
+    """The way of the antennas over the sky within an integration.
+
+    Parameters
+    ----------
+    time : np.ndarray, [n_time], s
+        In increasing order.
+    pointing_ra_dec : np.ndarray, [n_time, n_antenna, 2], rad
+        Directions in which the antennas point, NaN where they are not known.
+    integration_time : float or np.ndarray, [n_time], s
+        Length of the integrations.
+    nominal_integration_time : float, s, optional
+        Their length with the time for which data are missing, if this is longer. It tells
+        whether there is a gap between two integrations.
+
+    Returns
+    -------
+    np.ndarray, [n_time, 2], rad
+        To the east and to the north, the median over the antennas. NaN where it is not
+        known: for an integration without a neighbour, and without a direction.
+
+    Notes
+    -----
+    The way of an antenna is the mean of the steps from the integration before and to the one
+    after, if these follow without a gap. Where one of the steps is less than half as long as
+    the other one, the antenna starts or stops there, and the shorter one counts. A step over
+    a gap does not count, because an antenna that goes to another pointing between two
+    integrations takes time for this.
+    """
+    length = np.broadcast_to(np.asarray(integration_time, np.float64), np.shape(time))
+    nominal = np.maximum(length, nominal_integration_time)
+    without_gap = _NO_GAP * 0.5 * (nominal[1:] + nominal[:-1]) + _TIME_ROUNDING
+    interval = np.diff(time)
+    interval[~((interval > 0) & (interval <= without_gap))] = np.nan
+    # The steps from the integration before and to the one after, along the axes of this one.
+    steps = np.full((2, *pointing_ra_dec.shape), np.nan)
+    before, after = pointing_ra_dec[:-1], pointing_ra_dec[1:]
+    steps[0, 1:] = -(length[1:] / interval)[:, None, None] * sin_project(after, before)
+    steps[1, :-1] = (length[:-1] / interval)[:, None, None] * sin_project(before, after)
+    distance = np.linalg.norm(steps, axis=-1)
+    counts = 0.5 * distance <= np.fmin(distance[0], distance[1])
+    n_steps = counts.sum(axis=0)[..., None]
+    way = np.sum(steps, axis=0, where=counts[..., None]) / np.maximum(n_steps, 1)
+    unknown = np.broadcast_to(n_steps == 0, way.shape)
+    return np.ma.median(np.ma.masked_array(way, unknown), axis=1).filled(np.nan)
 
 
 def check_frequency_observer(ms_xdt: xr.DataTree) -> str:
@@ -575,10 +799,9 @@ def check_frequency_observer(ms_xdt: xr.DataTree) -> str:
     return observer
 
 
-def _scale_of_uvw(ms_xdt):
-    """The velocity of the array and the factors of ``u``, ``v`` and ``w`` for
-    :func:`scale_uvw_by_aberration`, as variables with the axis ``time``; ``None`` for both
-    if the MSv4 has this scale already."""
+def _motion_of_array(ms_xdt, ms_data_group_in_name):
+    """The velocity and the frequency factor of an MSv4 for :func:`add_array_motion`;
+    ``None`` if its geometry has them already."""
     if "observation_geometry_xds" not in ms_xdt.children:
         raise KeyError(
             "The Measurement Set has no observation_geometry_xds: call "
@@ -586,31 +809,57 @@ def _scale_of_uvw(ms_xdt):
         )
     geometry_xds = ms_xdt["observation_geometry_xds"].dataset
     if "ARRAY_VELOCITY" in geometry_xds:
-        return None, None
+        return None
     observer = check_frequency_observer(ms_xdt)
     _check_time(ms_xdt.time, "time")
     antenna_xds = ms_xdt["antenna_xds"].dataset
     position = antenna_xds.ANTENNA_POSITION.transpose("antenna_name", ...).values
-    site_position = observatory_position(_telescope_name(antenna_xds), position)
-    velocity = calculate_antenna_velocities(ms_xdt.time.values, site_position[None])
-    velocity = velocity[:, 0]
-    # The axes of FK5 are those of ICRS to 1e-7 rad.
     phase_center = geometry_xds.PHASE_CENTER_RA_DEC.values
-    of_array = aberration_scale(velocity, phase_center)
-    of_observer = (
-        of_array
-        if observer == "TOPO"
-        else aberration_scale(_velocity_at_rest(observer), phase_center)
+    velocity, frequency_factor = array_motion(
+        ms_xdt.time.values,
+        observatory_position(_telescope_name(antenna_xds), position),
+        phase_center,
+        observer,
     )
-    scale = np.stack([of_observer, of_observer, of_observer * of_array], axis=-1)
-    return (
-        xr.Variable(
-            ("time", "cartesian_pos_label"),
-            velocity,
-            {"units": "speed of light", "frame": "icrs"},
-        ),
-        xr.Variable(("time", "uvw_label"), scale),
+    uvw = ms_xdt[ms_xdt.attrs["data_groups"][ms_data_group_in_name]["uvw"]]
+    _refuse_scaled_baselines(
+        uvw.transpose("time", "baseline_id", ...),
+        position,
+        baseline_antennas(ms_xdt),
+        aberration_scale(velocity, phase_center),
     )
+    return velocity, frequency_factor
+
+
+def _refuse_scaled_baselines(uvw, antenna_position, antennas, scale):
+    """Refuse baselines ``uvw[time, baseline_id, uvw_label]`` (m) that have the scale of the
+    apparent sky already.
+
+    The longest quarter of the baselines of at most three integrations is compared with the
+    distances between the ``antenna_position`` (``[n_antenna, 3]``, m) of the two
+    ``antennas``. ``scale`` is ``[n_time]``. Without distances, or with other ones than
+    those of the data, nothing can be told.
+    """
+    length = np.linalg.norm(np.subtract(*antenna_position[np.stack(antennas)]), axis=-1)
+    known = np.flatnonzero(length > 0)
+    longest = known[np.argsort(length[known])[-max(1, known.size // 4) :]]
+    times = np.flatnonzero(np.abs(scale - 1.0) > _VISIBLE_SCALE)
+    if not (longest.size and times.size):
+        return
+    times = times[np.unique([0, times.size // 2, times.size - 1])]
+    of_data = np.linalg.norm(uvw[times, longest].values, axis=-1) / length[longest]
+    has_data = np.isfinite(of_data).any(axis=1)
+    if not has_data.any():
+        return
+    ratio, scale = np.nanmedian(of_data[has_data], axis=1), scale[times[has_data]]
+    is_comparable = np.abs(ratio - 1.0).max() < _LARGEST_SCALE
+    if is_comparable and np.median((ratio - 1.0) / (scale - 1.0)) > 0.5:
+        raise ValueError(
+            "The baselines have the scale of the aberration already: their lengths differ from "
+            f"the distances between the antennas by {ratio[0] - 1.0:+.2e} of these, and the "
+            f"scale would change them by {scale[0] - 1.0:+.2e}. Leave 'aberration' out of "
+            "data_effects."
+        )
 
 
 def _velocity_at_rest(observer):
@@ -756,13 +1005,6 @@ def _check_time(time, name):
     found = {key: time.attrs.get(key) for key in needed}
     if found != needed:
         raise ValueError(f"The attributes of {name} must be {needed}, got {found}.")
-
-
-def _integration_time(time):
-    """Length of an integration (s) from the attributes of ``time`` (xr.DataArray), 0 if
-    they do not tell it."""
-    quantity = time.attrs.get("integration_time") or {"data": 0.0}
-    return float(np.nan_to_num(np.max(quantity["data"])))
 
 
 def _positions_of_names(wanted, names, where):

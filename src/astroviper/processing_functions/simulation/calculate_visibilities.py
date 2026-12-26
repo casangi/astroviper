@@ -109,6 +109,7 @@ def calculate_visibilities(
     gaussian_ring_source_shape: np.ndarray | None = None,
     sky_components: list | None = None,
     *,
+    measurement_effects: dict | None = None,
     kernels: str | dict | None = None,
 ) -> np.ndarray:
     """Simulate the visibilities of point sources and analytic extended components for one in-memory chunk.
@@ -116,6 +117,8 @@ def calculate_visibilities(
     Parameters
     ----------
     uvw : np.ndarray, [n_time, n_baseline, 3], metres
+        With the ``array_velocity`` of ``measurement_effects`` they have the scale of
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`.
     antenna1, antenna2 : np.ndarray, [n_baseline] int
     frequency : np.ndarray, [n_frequency], Hz
     polarization : list of str
@@ -190,6 +193,11 @@ def calculate_visibilities(
         :func:`~astroviper.processing_functions.simulation.sky_components.normalize_sky_components`).
         The ``<kind>_source_*`` arrays above are the bulk form of the same
         components and may be combined with this list.
+    measurement_effects : dict, optional
+        Effects of measured data, as
+        :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`
+        takes them. The means over a channel and an integration are those of a point source
+        at the centre of an extended component. ``None``: none.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -241,6 +249,7 @@ def calculate_visibilities(
         packed_beam_models,
         mueller_selection,
         antenna_receptor_angle,
+        measurement_effects,
     )
     visibility_shape = (n_time, uvw.shape[1], n_frequency, len(polarization))
 

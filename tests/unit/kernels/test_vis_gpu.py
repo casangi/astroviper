@@ -64,10 +64,13 @@ def traced(tmp_path):
 
 
 # ------------------------------------------------------------------- calls on the device
-@pytest.mark.parametrize("case", vis.CASES)
+CASES = vis.CASES | vis.EFFECT_CASES
+
+
+@pytest.mark.parametrize("case", CASES)
 def test_agrees_with_the_reference(device, traced, monkeypatch, case):
     """In one tile, and with the same bits in tiles of one time, one channel and 256 sources."""
-    call = vis.make_call(dtype=np.complex64, **vis.CASES[case])
+    call = vis.make_call(dtype=np.complex64, **CASES[case])
     visibility, line = traced(call)
     assert line["path"] == "gpu" and line["device_s"] > 0
     vis.assert_agrees(visibility, vis.reference(call), call["point_source_flux"])
@@ -77,6 +80,7 @@ def test_agrees_with_the_reference(device, traced, monkeypatch, case):
 
 def test_errors_in_single_precision(device):
     vis.check_errors_in_single_precision(GPU, of_sum=1.5e-7)
+    vis.check_means_over_any_number_of_turns(GPU)
 
 
 def test_symmetric_beam_models(device):
@@ -180,7 +184,8 @@ def test_a_call_leaves_only_the_table_on_the_device(device):
     assert device.reclaim() and gpu._table is None
 
 
-def test_the_memory_limit(device, traced, monkeypatch, caplog):
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
+def test_the_memory_limit(device, traced, monkeypatch, caplog, effects):
     """The bits do not depend on the tiles, and a call uses no more memory than it says:
     in one tile, and in the smallest ones of one time, one channel and 256 sources. With one
     byte less than these need ``vis=fast`` runs the call, which is logged once."""
@@ -194,7 +199,7 @@ def test_the_memory_limit(device, traced, monkeypatch, caplog):
         def malloc_postprocess(self, **_):
             self.most = max(self.most, device.pool.used_bytes())
 
-    call = vis.make_call(dtype=np.complex64, n_source=600)
+    call = vis.make_call(dtype=np.complex64, n_source=600, effects=effects)
     expected, _ = traced(call)
     prediction = gpu._Prediction(call)
     device.reclaim()
@@ -262,8 +267,25 @@ def test_memory_that_is_gone_after_the_check(device, traced, monkeypatch):
     np.testing.assert_array_equal(visibility, vis.run(FAST, call))
 
 
-def test_prewarm(device):
+def test_prewarm(device, monkeypatch):
+    """After it the calls without a mean antenna and with one compile nothing."""
+    monkeypatch.setattr(device, "_modules", {})
     assert prewarm.prewarm("vis=gpu")["kernels"] == ["vis"]
+    compiled = set(device._modules)
+    call = vis.make_call(dtype=np.complex64)
+    # Without the baselines of the last antenna, which is the mean one here.
+    others = (call["antenna2"] < vis.N_ANTENNA - 1).nonzero()[0]
+    for name, axis in (("visibility", 1), ("uvw", 1), ("antenna1", 0), ("antenna2", 0)):
+        call[name] = np.ascontiguousarray(np.take(call[name], others, axis=axis))
+    means = {
+        "channel_width": 1e6,
+        "mean_antenna_weight": np.ones(1),
+        "mean_antenna_map": np.zeros(vis.N_ANTENNA - 1, int),
+    }
+    for selection in (np.arange(16), np.array([0, 5, 10, 15])):
+        for effects in ({}, means):
+            vis.run(GPU, call | {"mueller_selection": selection} | effects)
+    assert set(device._modules) == compiled
     with pytest.raises(RuntimeError, match=r"did not run .* \(does not fit\)"):
         prewarm.prewarm({"selection": "vis=gpu", "gpu_memory_limit": 4096})
 

@@ -288,6 +288,38 @@ def attach_sub_datasets(
         add_sub_dataset(ms_xdt, name, sub_xds)
 
 
+def attach_integration_times(
+    ms_xdt: xr.DataTree, ms_path: str, selection: dict | None
+) -> None:
+    """Load the integration times of the samples of an MSv4 into memory.
+
+    Parameters
+    ----------
+    ms_xdt : xr.DataTree
+        The main dataset, as a node task loaded it. Changed in place: it gets the variable
+        ``EFFECTIVE_INTEGRATION_TIME`` (s), if the stored MSv4 has it.
+    ms_path : str
+        Path of the stored MSv4.
+    selection : dict or None
+        ``{dimension: selector}`` with which ``ms_xdt`` was read.
+    """
+    from astroviper.utils.io.chunk_io.zarr_chunks import retry_transient_io
+
+    name = "EFFECTIVE_INTEGRATION_TIME"
+    if name in ms_xdt.data_vars:  # XRADIO's loader reads it with the others.
+        return
+
+    def load():
+        xds = xr.open_zarr(ms_path, chunks=None, consolidated=False)
+        if name in xds:
+            variable = xds[name].variable
+            return variable.isel(selection or {}, missing_dims="ignore").load()
+
+    variable = retry_transient_io(f"{name} of {ms_path}", load)
+    if variable is not None:
+        ms_xdt[name] = variable
+
+
 def add_sub_dataset(ms_xdt: xr.DataTree, name: str, sub_xds: xr.Dataset) -> None:
     """Put a sub-dataset, whole, under an MSv4 in memory.
 

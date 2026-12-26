@@ -178,11 +178,12 @@ itself.
   turns, with a warning above 0.07. The other warnings are about what is often a
   mistake: a beam model that is used beyond its valid radius, that ends before a
   known source, that is for another dish than that of its antennas, or that has
-  leakage from Stokes parameters that the image does not have, and antennas that do
-  not point at the field. An effect in `data_effects` is refused if the data do not
-  tell what it needs, `"aberration"` also if the baselines in the memory do not have
-  its scale yet. It returns the attribute `measurement_equation` of the image, which
-  tells how the image was made.
+  leakage from Stokes parameters that the image does not have, antennas that do not
+  point at the field, and integrations in which the motion of the antennas is not
+  known or too long. It is refused if `data_effects` are not those of the geometry.
+  Before the first write the application calls `check_data_effects`, which refuses an
+  effect for which the data have no metadata. The check returns the attribute
+  `measurement_equation` of the image, which tells how the image was made.
 
 Both call `resolve_visibility_prediction_params`, which has the defaults of the
 prediction of the sky model. The degridder needs a table of the Jones matrices, as a

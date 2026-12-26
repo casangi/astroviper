@@ -85,6 +85,7 @@ def _observation(
     frequency=(1.1e9,),
     order=(0, 1, 2, 3),
     scan_step=0.0,
+    velocity=(0.0, 0.0, 0.0),
     seed=1,
 ):
     """An MSv4 of all baselines, also of each antenna with itself, its antenna response
@@ -93,7 +94,9 @@ def _observation(
     Each antenna has its own pointing error, each type its own receptor angle. The
     parallactic angles change by tens of degrees, and no two weights are equal.
     ``order`` are the correlations of the data. The array scans in declination with
-    ``scan_step`` (rad) between two times.
+    ``scan_step`` (rad) between two times. With a ``velocity``, in units of that of light, it
+    measures 1.01 times the frequencies of the data, at which the beams are smaller. Their
+    illumination is that of the channel.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
@@ -102,8 +105,14 @@ def _observation(
     offset[..., 0] /= np.cos(declination)
     offset[..., 1] += scan_step * (np.arange(n_time)[:, None] % 9 - 4)
     hour_angle = np.linspace(-0.6, 0.6, n_time)[:, None] + 0.02 * np.arange(n_antenna)
+    factor = 1.01 if np.any(velocity) else 1.0
+    effects = {
+        "array_velocity": np.tile(velocity, (n_time, 1)),
+        "frequency_factor": np.full(n_time, factor),
+    }
     truth = {
-        "frequency": np.array(frequency),
+        "frequency": factor * np.array(frequency),
+        "velocity": effects["array_velocity"],
         "phase_center_ra_dec": np.tile(center, (n_time, 1)),
         "pointing_ra_dec": center + offset,
         "zenith": exact.unit_vector(
@@ -124,6 +133,7 @@ def _observation(
         ),
         np.arange(16),
         truth["receptor_angle"],
+        effects if np.any(velocity) else None,
     )
 
     antenna1, antenna2 = np.triu_indices(n_antenna)
@@ -144,7 +154,7 @@ def _observation(
             {name.upper(): (DIMS, values) for name, values in roles.items()},
             coords={
                 "time": np.arange(n_time),
-                "frequency": truth["frequency"],
+                "frequency": np.array(frequency),
                 "polarization": labels,
                 "baseline_antenna1_name": ("baseline_id", antennas[antenna1]),
                 "baseline_antenna2_name": ("baseline_id", antennas[antenna2]),
@@ -168,7 +178,9 @@ def _observation(
             "antenna2": antenna2,
             "circular": basis == "circular",
             "flux": np.ones((1, 4)),
-            "models": MODELS,
+            "models": [
+                {**model, "frequency": factor * model["frequency"]} for model in MODELS
+            ],
         },
         weight=np.where(used, weight, np.inf),
         weight_imaging=np.where(used, weight_imaging, 0.0),
@@ -227,15 +239,34 @@ def _response(observation, direction, uvw=None):
     return (mueller @ observation.to_correlations)[..., observation.order, :]
 
 
-@pytest.mark.parametrize("basis, declination", [("linear", -0.35), ("circular", 1.4)])
-def test_matrices_are_those_of_the_exact_beams(basis, declination, monkeypatch):
+@pytest.mark.parametrize(
+    "basis, declination, velocity",
+    [
+        ("linear", -0.35, (0.0, 0.0, 0.0)),
+        ("circular", 1.4, (0.0, 0.0, 0.0)),
+        ("circular", 1.4, (0.006, -0.005, 0.007)),
+    ],
+)
+def test_matrices_are_those_of_the_exact_beams(
+    basis, declination, velocity, monkeypatch
+):
     """At the nodes, for two Measurement Sets with other antennas, channels and orders of
     correlations. Each antenna has its own beam model: there is no mean beam."""
+    options = {"velocity": velocity}
     observations = {
         "a": _observation(
-            basis, declination, [0, 1], 5e-3, 5, (1.08e9, 1.12e9, 1.3e9), (3, 0, 1, 2)
+            basis,
+            declination,
+            [0, 1],
+            5e-3,
+            5,
+            (1.08e9, 1.12e9, 1.3e9),
+            (3, 0, 1, 2),
+            **options,
         ),
-        "b": _observation(basis, declination, [1, 0], 5e-3, 4, (1.3e9,), seed=2),
+        "b": _observation(
+            basis, declination, [1, 0], 5e-3, 4, (1.3e9,), seed=2, **options
+        ),
     }
     img_xds = _image([1.0, declination], 7, 4, 4e-3, (1.1e9, 1.3e9))
     ps_xdt = {name: observation.ms_xdt for name, observation in observations.items()}
@@ -944,27 +975,60 @@ def test_a_source_in_a_mosaic_gets_its_flux_times_the_primary_beam(
         beam_model_map=(0, 1, 1),
         models=None if selection is None else fixed,
     )
+    # The mean pointing of the antennas has the weights of all channels together. For three
+    # baselines with random weights this is most of the error. The table of the beams has an
+    # error of 1e-3.
+    limit = 6e-4 if gridder == "pointing_images" else 1e-3
+    places = np.add(middle, [(0.003, -0.006), (-0.021, 0.012), (-0.006, 0.024)])
+    in_mosaic, error = _primary_beam_and_errors(
+        mosaic, field, flat_noise_image, primary_beam_at, places, stokes
+    )
+    assert np.abs(error).max() < limit, error
+    assert in_mosaic[0, 1] > 0.8 and 0.1 < in_mosaic[:, 1].min() < 0.35
+    assert in_mosaic[:, 0].any() == (FREQUENCY[0] in frequency)
+
+
+def _primary_beam_and_errors(
+    mosaic, field, flat_noise_image, primary_beam_at, places, stokes
+):
+    """For a source at each of the ``places``, ``(l, m)`` in the axes of the tangent point,
+    alone in the data: the primary beam, ``[n_place, n_frequency]``, and the errors of the
+    flat noise image (Jy), ``[n_place, n_frequency, n_polarization]``."""
     tangent_point = field.coordinate_system_info["reference_direction"]["data"]
-    in_mosaic = []
-    for offset in [(0.003, -0.006), (-0.021, 0.012), (-0.006, 0.024)]:
-        place = np.add(middle, offset)
+    primary_beams, errors = [], []
+    for place in places:
         window = make_image(tangent_point, 3, 2, 8e-4, FREQUENCY, center=place)
         window = window.sel(polarization=field.polarization)
         direction = direction_at(tangent_point, place)
         flux = _axis_to_north(tangent_point, direction) @ stokes
         visibility = exact_visibilities(mosaic, [direction], [flux])
         found = flat_noise_image(visibility, window)[..., 1, 1]
-        primary_beam = primary_beam_at(window)[:, 1, 1]
-        expected = np.outer(primary_beam, stokes[: found.shape[1]])
-        # The mean pointing of the antennas has the weights of all channels together. For
-        # three baselines with random weights this is most of the error. The table of the
-        # beams has an error of 1e-3.
-        limit = 6e-4 if gridder == "pointing_images" else 1e-3
-        np.testing.assert_allclose(found, expected, rtol=0, atol=limit)
-        in_mosaic.append(primary_beam)
-    in_mosaic = np.array(in_mosaic)
-    assert in_mosaic[0, 1] > 0.8 and 0.1 < in_mosaic[:, 1].min() < 0.35
-    assert in_mosaic[:, 0].any() == (FREQUENCY[0] in frequency)
+        primary_beams.append(primary_beam_at(window)[:, 1, 1])
+        errors.append(found - np.outer(primary_beams[-1], stokes[: found.shape[1]]))
+    return np.array(primary_beams), np.array(errors)
+
+
+@pytest.mark.parametrize("selection", [None, range(16)])
+def test_a_source_in_the_mosaic_of_an_array_that_moves(selection, monkeypatch):
+    """With 1 % of the speed of light. The gridder has its beams at the directions of the
+    catalogue, where they are up to 1 % too strong or too weak. The normalization knows it."""
+    products = _mosaic(
+        "circular",
+        -20,
+        np.zeros(2),
+        monkeypatch,
+        gridder="aw_projection",
+        mueller_selection=selection,
+        frequency=(1.1e9,),
+        beam_model_map=(0, 1, 1),
+        models=[aperture_model(1), aperture_model(2)],
+        velocity=(0.004, 0.006, -0.007),
+    )
+    mosaic, field, _, *functions = products
+    places = [(-0.021, 0.012), (-0.006, 0.024), (0.02, -0.018)]
+    stokes = [1.0, 0.3, -0.5, 0.2]
+    _, error = _primary_beam_and_errors(mosaic, field, *functions, places, stokes)
+    assert np.abs(error).max() < 4e-4, error
 
 
 @pytest.mark.parametrize(

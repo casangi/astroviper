@@ -4,7 +4,8 @@ Fast visibilities of point sources, selected by ``kernels="vis=fast"``.
 ``calculate_visibilities`` takes the arguments of the reference
 (``processing_functions/visibility_prediction/visibility_kernel_cpp``) and adds to
 ``visibility`` the same direct sum over the sources: a beam, a pointing and angles
-of their own for each antenna, and any selection of Mueller elements.
+of their own for each antenna, any selection of Mueller elements, and the effects of a
+measurement (the velocity of the array, and the means over a channel and an integration).
 
 Precision. It follows the dtype of ``visibility``:
 
@@ -22,10 +23,11 @@ Precision. It follows the dtype of ``visibility``:
 The bits of a visibility do not depend on ``processing_function_threads``, on the
 instruction set or on the other times and channels of the call.
 
-``direction_offset`` can also be the phase centres, ``[n_time | 1, 2]`` in rad. Then the
-offsets of the sources are calculated for one time and 128 sources after the other, and
-there is no array of times x sources, which for a mosaic takes longer to make than the
-sum. They agree with ``direction_offset()`` of ``coordinate_transforms`` to 4e-16.
+``direction_offset`` can also be the phase centres, ``[n_time | 1, 2]`` in rad, and with an
+``array_velocity`` it must be. Then the offsets of the sources are calculated for one time
+and 128 sources after the other, and there is no array of times x sources, which for a
+mosaic takes longer to make than the sum. Without a velocity they agree with
+``direction_offset()`` of ``coordinate_transforms`` to 4e-16.
 
 What makes it fast:
 
@@ -37,6 +39,13 @@ What makes it fast:
   of at most 1.6e-7 rad out to 10 degrees from the phase centre, and of 1.7e-6 rad
   anywhere). Where it does not hold, and always for complex128, each baseline has its
   own phases, which takes 1.6 times as long.
+* The means over a channel and an integration need the beams at up to five places of the
+  mean antennas only. What the changes of two of them give together is the same for all
+  baselines between their antennas, and is calculated once. The phases of the antennas have
+  what moves the fringe, and each baseline has what makes it weaker. Where a phase turns by
+  more than ``kMostTurns`` in a channel and an integration, each baseline has its own phases.
+* A thread takes up to 8 channels of a time together, which share the directions, the
+  angles and most of the phases.
 * The functions J_(n+1)(k) / k of the aperture models come from one table over k,
   for all models, frequencies and elevations (0.7 MB, made in 2 ms at the first
   call). Its error is below 1e-15. For k >= 256, a radial order above 15 and the
@@ -49,13 +58,16 @@ zeros of complex128, and its result is added. The path of such a call in the tra
 ``"declined"``. Nothing is written before.
 
 Threads. They share the times and channels, or, if a call has more than 512 sources
-for each of these, the blocks of sources. Each thread needs about 16 kB for each
-antenna and 90 bytes for each baseline.
+for each of these, the blocks of sources. For an aperture model of 66 terms each thread
+needs 16 kB for each antenna and 90 bytes for each baseline, for each further channel that
+it takes together 4 kB and 64 bytes, and for the means 2 kB and 512 bytes. Four mean
+antennas take 0.2 MB more.
 
 Speed (12 cores, 8 threads): 10,000 sources with an aperture model of 66 terms, 351
 baselines, 864 times and four correlations with all 16 Mueller elements take 2.2 s in
 complex64 with AVX2. The baseline routines take 2.2 times as long, complex128 1.7
-times, and the reference 13 times.
+times, and the reference 13 times. All effects of a measurement take 1.4 times as long if
+each antenna has its own pointing, and 1.9 times if the antennas share their matrices.
 
 ``_vis_fast_ext`` also has ``radial_table`` and ``antenna_uvw``, for the tests and
 for ``vis=gpu``.
@@ -138,8 +150,8 @@ def _run(isa, visibility, args, kwargs):
 
 
 def _with_offsets(args, kwargs):
-    """The arguments after ``visibility`` for the reference: it takes the offsets of the
-    sources, not the phase centres."""
+    """The arguments after ``visibility`` for the reference: without an ``array_velocity``
+    it takes the offsets of the sources, not the phase centres."""
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         direction_offset,
     )
@@ -148,7 +160,7 @@ def _with_offsets(args, kwargs):
     place = 6  # of the first one of the two
     of_call = dict(zip(names, args[place:], strict=False)) | kwargs
     phase_center = of_call.get("direction_offset")
-    if np.shape(phase_center)[1:] != (2,):
+    if np.shape(phase_center)[1:] != (2,) or kwargs.get("array_velocity") is not None:
         return args, kwargs
     offset = direction_offset(phase_center[:, None], of_call["point_source_ra_dec"])
     if "direction_offset" in kwargs:

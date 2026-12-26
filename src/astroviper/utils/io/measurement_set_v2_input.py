@@ -265,6 +265,7 @@ def add_lazy_input_data(
     node_task_data_mapping,
     processing_set_data_group_name,
     load_sub_datasets=False,
+    load_integration_times=False,
 ):
     """Add every node task's lazily indexed data to the graph mapping, in place.
 
@@ -317,6 +318,9 @@ def add_lazy_input_data(
         (:func:`load_processing_set_msv2`): ``antenna_xds``, the field and source
         dataset of the data group and, if the processing set was opened with
         ``with_pointing=True`` and has one, ``pointing_xds``. Default ``False``.
+    load_integration_times : bool, optional
+        If true, the datasets also have the variable ``EFFECTIVE_INTEGRATION_TIME``
+        (s), if the MSv4 has it. Default ``False``.
 
     Raises
     ------
@@ -346,6 +350,7 @@ def add_lazy_input_data(
                     ms_name,
                     processing_set_data_group_name,
                     kept_coordinates,
+                    ("EFFECTIVE_INTEGRATION_TIME",) if load_integration_times else (),
                 )
                 sub_datasets[ms_name] = (
                     _observation_sub_datasets(
@@ -415,7 +420,9 @@ def _checked_data_group(ms_xdt, ms_name, data_group_name):
     return data_group, names, dataset
 
 
-def _data_group_dataset(ms_xdt, ms_name, data_group_name, kept_coordinates):
+def _data_group_dataset(
+    ms_xdt, ms_name, data_group_name, kept_coordinates, other_variables=()
+):
     """The data group's variables of one MSv4, with the kept coordinates only.
 
     Parameters
@@ -428,11 +435,13 @@ def _data_group_dataset(ms_xdt, ms_name, data_group_name, kept_coordinates):
         Data group to image.
     kept_coordinates : tuple of str
         Coordinates to keep.
+    other_variables : tuple of str
+        Variables to keep beside those of the data group, where the MSv4 has them.
 
     Returns
     -------
     xarray.Dataset
-        Lazy dataset: the group's four variables, the kept coordinates (the
+        Lazy dataset: these variables, the kept coordinates (the
         names as codes, see :func:`_encode_names`) and
         ``attrs["data_groups"] = {data_group_name: group}``.
 
@@ -443,6 +452,7 @@ def _data_group_dataset(ms_xdt, ms_name, data_group_name, kept_coordinates):
         missing (see :func:`_checked_data_group`).
     """
     data_group, names, dataset = _checked_data_group(ms_xdt, ms_name, data_group_name)
+    names += [name for name in other_variables if name in dataset.data_vars]
     dataset = dataset[names]
     dataset = dataset.drop_vars(
         [name for name in dataset.coords if name not in kept_coordinates]

@@ -12,7 +12,6 @@ import pytest
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
     drop_times_outside_image,
-    scale_uvw_by_aberration,
 )
 from astroviper.processing_functions.imaging.config_check.mosaic import (
     find_times_that_reach_image,
@@ -44,6 +43,10 @@ from astroviper.processing_functions.simulation.subtract_sky_components import (
 )
 from astroviper.processing_functions.visibility_manipulation import (
     join_measurement_sets,
+)
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+    add_data_effects,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
@@ -281,32 +284,49 @@ def test_the_functions_that_prepare_the_data():
         np.testing.assert_allclose(found[name], expected[name], rtol=0, atol=1e-10)
 
 
+def _errors_with(ms_xdt, data_effects):
+    """The largest errors of the images with ``data_effects``. The model is in the pixels of the
+    sources, so that an error of the prediction stays in the residual."""
+    ms_xdt = ms_xdt.copy(deep=True)
+    add_data_effects({"ms_0": ms_xdt}, "base", data_effects)
+    img_xds, _, _ = mosaic.image(
+        [ms_xdt],
+        center=CENTERS["circular"],
+        data_effects=data_effects,
+        clean_mask=field.mask_of(mosaic.SOURCES, mosaic.IMAGE_SIZE),
+    )
+    return _largest(field.errors(img_xds, mosaic.SOURCES))
+
+
 def test_three_epochs_of_an_array_that_moves_with_the_earth():
-    """The velocities along the line of sight are -0.7e-4, 0.2e-4 and 0.7e-4 of that of light.
-    The scale of the baselines corrects the phases for each phase centre. The beams are so
-    wide that their scale, which the prediction does not have, changes nothing."""
-    models, center = field.MODELS_OF_SMALL_DISHES, CENTERS["circular"]
+    """The velocities along the line of sight are -0.7e-4, 0.2e-4 and 0.7e-4 of that of light."""
     minutes = np.repeat([0.0, 90.0, 180.0], 9) * 24 * 60 + np.tile(np.arange(9), 3)
     ms_xdt = mosaic.observe(
-        center=center, models=models, time=1772323200.0 + 60.0 * minutes
+        center=CENTERS["circular"], time=1772323200.0 + 60.0 * minutes
     )
-
-    def image_errors(**options):
-        img_xds, _, _ = mosaic.image(
-            [ms_xdt],
-            center=center,
-            beam_models=[
-                field.beam_dataset(model, "circular", 1.0, 2.5) for model in models
-            ],
-            clean_mask=field.mask_of(mosaic.SOURCES, mosaic.IMAGE_SIZE),
-            **options,
-        )
-        return _largest(field.errors(img_xds, mosaic.SOURCES))
-
-    assert image_errors()["residual"] > 1e-4
-    scale_uvw_by_aberration({"ms_0": ms_xdt}, "base")
-    error = image_errors(data_effects=["aberration"])
+    assert _errors_with(ms_xdt, None)["residual"] > 5e-5
+    error = _errors_with(ms_xdt, ["aberration"])
     assert max(error.values()) < 1e-6, error
+
+
+def test_the_effects_of_a_scan():
+    """The antennas move over the fields, by 7/3 arcmin in each integration of 100 s, and the
+    channel has 20 MHz. The two beam models have very different changes."""
+    length = 100.0
+    time = np.repeat([0.0, 90.0, 180.0], 9) * 86400 + np.tile(np.arange(9), 3) * length
+    ms_xdt = mosaic.observe(
+        center=CENTERS["circular"],
+        n_integration=3,
+        time=1772323200.0 + time,
+        channel_width=2e7,
+        integration_time=length,
+        scan_rate=field.ARCMIN / length * np.array([-7.0 / 3.0, 0.0]),
+        n_point=4,
+    )
+    error = _errors_with(ms_xdt, None)
+    assert error["residual"] > 5e-4 and error["model"] > 3e-3, error
+    error = _errors_with(ms_xdt, list(DATA_EFFECTS))
+    assert error["residual"] < 1.8e-4 and error["model"] < 7e-5, error
 
 
 def test_flags_a_dead_antenna_and_a_channel_without_data():

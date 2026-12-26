@@ -19,7 +19,10 @@ struct Inputs {
     const double* frequency = nullptr;                // [n_frequency], Hz
     const std::int64_t* correlation_index = nullptr;  // [n_polarization], 0..3 in the order pp, pq, qp, qq
     const std::complex<double>* flux = nullptr;       // [n_source, n_flux_time, n_flux_frequency, 4]
-    const double* direction_offset = nullptr;         // [n_offset_time, n_source, 3], (l, m, n - 1) from the phase centre
+    // The offsets (l, m, n - 1) of the sources from the phase centre, [n_offset_time, n_source, 3], or null
+    // and the phase centres, [n_offset_time, 2], rad.
+    const double* direction_offset = nullptr;
+    const double* phase_center_ra_dec = nullptr;
     const double* source_ra_dec = nullptr;            // [n_source_time, n_source, 2], rad
     const double* pointing_ra_dec = nullptr;          // [n_pointing_time, n_pointing_antenna, 2], rad
     const std::int64_t* beam_model_map = nullptr;     // [n_antenna]
@@ -30,6 +33,15 @@ struct Inputs {
     const double* corrected_angle = nullptr;          // position angle of its receptors, at the phase centre
     bool circular_receptors = false;                  // R and L; otherwise X and Y
     const std::int64_t* mueller_selection = nullptr;  // [n_mueller], 0..15
+    // The effects of a measurement, each null or 0 without it:
+    const double* array_velocity = nullptr;       // [n_time, 3], in units of the speed of light
+    const double* frequency_factor = nullptr;     // [n_time], from `frequency` to that of the beams
+    double channel_width = 0.0;                   // Hz
+    const double* uvw_rotation = nullptr;         // [n_time, 3], rad, of the baselines in an integration
+    const double* pointing_motion = nullptr;      // [n_time, 2], rad, of the antennas in it, to the east and north
+    const double* mean_antenna_weight = nullptr;  // [n_mean_antenna]: these are the last antennas
+    // [n_antenna - n_mean_antenna], the number of the mean antenna that stands for each other one
+    const std::int64_t* mean_antenna_map = nullptr;
 
     std::int64_t n_time = 0;
     std::int64_t n_baseline = 0;
@@ -37,6 +49,7 @@ struct Inputs {
     std::int64_t n_polarization = 0;
     std::int64_t n_source = 0;
     std::int64_t n_antenna = 0;
+    std::int64_t n_mean_antenna = 0;
     std::int64_t n_mueller = 0;
     // 1 or the full size of the axis
     std::int64_t n_flux_time = 0;

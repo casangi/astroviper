@@ -193,11 +193,14 @@ and parallactic angle.
   After the cycles `utils/wide_field_record.py` adds to the convergence record what
   they could not do: a channel without a valid sample, a strong source below
   `primary_beam_limit`. A run logs each of these warnings once, for all its channels.
-- `data_effects` names the effects of measured data that the prediction has. For
-  `"aberration"` the caller, in a run of the application its node task, gives the
-  baselines their scale before the cycles (`scale_uvw_by_aberration`). It leaves out
-  shifts of second order, 0.09 mas at 10 arcmin from the phase centre, and the same
-  scale in the beams, up to 1.5e-4 of the power at the half power point.
+- `data_effects` names the effects of measured data that the prediction has. The caller,
+  in a run of the application its node task, gives the data what they need before the
+  cycles (`add_data_effects`). `check_wide_field_data` compares the two. The exact
+  prediction has all effects, of the sky model, of the known sources and in the PSFs of
+  the regions of a mosaic. The gridders and the degridder have only the scale of the
+  baselines, and the weight matrix the apparent beams, but not the means over a channel
+  and an integration. So the PSF of a field and the primary beam are not exactly those of
+  the data: the cycles correct it, as other errors of the images.
 - A small residual does not prove that the model is right. Tests compare the
   model and the restored image with the true sky (`exact_small_field.py`, and
   `exact_small_mosaic.py` for several pointings).
@@ -213,8 +216,8 @@ FFTs and the factor of the layer.
 
 - `image_cube_mosaic` runs the imaging cycles of one field with `ImagerCubeMosaic`. The
   caller, in a run of the application its node task, prepares the data in this order:
-  `add_observation_geometry`, `find_times_that_reach_image`, `drop_times_outside_image`,
-  `scale_uvw_by_aberration` if `data_effects` has `"aberration"`,
+  `add_observation_geometry`, `add_data_effects` (the motion of the antennas comes from
+  neighbouring integrations), `find_times_that_reach_image`, `drop_times_outside_image`,
   `subtract_sky_components`, `join_measurement_sets`.
 - `join_measurement_sets` is there because a mosaic often has a Measurement Set for each
   field, and each of them takes its own time in every stage: the small mosaic of the tests

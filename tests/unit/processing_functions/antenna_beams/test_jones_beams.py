@@ -274,6 +274,21 @@ def test_symmetric_beam_response_is_the_sampled_voltage_pattern():
         symmetric_beam_response({"kind": "aperture"}, 0.0, 0.0, 3e9)
 
 
+def test_coefficients_are_those_of_the_channel():
+    """A frequency other than that of a channel changes only the size of its beam: also between
+    channels that are closer to each other, on both sides of a step of the coefficients."""
+    frequency = 3.0e9 + 1e4 * np.arange(-40, 40)
+    model = read_beam_polynomial_coefficients("EVLA_")
+    packed = pack_beam_models([model], frequency)[0]
+    assert np.unique(packed["coefficients"], axis=0).shape[0] == 2
+    lm = np.stack([np.linspace(0.0, 3e-3, 7), np.linspace(1e-3, 0.0, 7)], axis=-1)
+    np.testing.assert_allclose(
+        sample_jones(packed, lm, 1.0001 * frequency, 0.0),
+        sample_jones(packed, 1.0001 * lm, frequency, 0.0),
+        rtol=1e-13,
+    )
+
+
 def test_symmetric_beam_cut_is_at_sqrt_of_l2_plus_m2():
     """The beam is zero where sqrt(l * l + m * m), the radius the C++ kernel
     computes, reaches the cut, and not one ulp inside it."""

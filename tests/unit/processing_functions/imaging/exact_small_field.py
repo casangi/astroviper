@@ -171,6 +171,17 @@ def velocity_of_the_vla(time):
     return (earth.xyz + rotation.xyz).to_value(u.m / u.s).T / exact.SPEED_OF_LIGHT
 
 
+def pole_of_date(time):
+    """``[3]`` unit vector of the axis of the Earth along the axes of ICRS at ``time`` (unix
+    seconds). The precession moves it by 2004.19 arcsec in a century towards the right
+    ascension 0; the nutation, up to 5e-5 rad, is left out."""
+    centuries = (time - 946728000.0) / (
+        36525 * 86400
+    )  # since the noon of 2000 January 1
+    angle = np.radians(2004.19 / 3600) * centuries
+    return np.array([np.sin(angle), 0.0, np.cos(angle)])
+
+
 def observe(
     basis="circular",
     beam_model_map=(0, 1, 0, 0, 1, 0, 1, 1, 0),
@@ -187,6 +198,7 @@ def observe(
     image_size=IMAGE_SIZE,
     longest_hour_angle=1.1,
     time=None,
+    scan_rate=None,
     **effects,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
@@ -203,7 +215,10 @@ def observe(
     By default the array is at rest. With ``time`` ``[n_time]`` (unix seconds, UTC) it has the
     velocity of the VLA at these times, and the frequencies are those that it measures.
     ``effects`` are the options of :func:`exact_interferometer.mueller_terms` for the width of
-    a channel and the length of an integration.
+    a channel and the length of an integration. If each integration has its own length, data are
+    missing in those that are shorter than the longest one. With ``scan_rate`` ``[2]`` (rad/s
+    on the sky, to east and north) the antennas move while they observe, with pointing errors
+    that stay: in each row of integrations without a gap over the mean of its phase centres.
     """
     rng = np.random.default_rng(seed)
     n_antenna = len(beam_model_map)
@@ -235,15 +250,29 @@ def observe(
         uvw[t] = baseline @ np.stack([east, north, direction], axis=-1)
     error = rng.normal(0.0, pointing_error, (n_time, n_antenna, 2))
     error[..., 0] /= np.cos(phase_center[:, 1:])
+    pointing = phase_center[:, None] + error
+    if scan_rate is not None:
+        row = np.cumsum(
+            np.diff(time, prepend=time[0]) > 1.5 * np.max(effects["integration_time"])
+        )
+        middle, center_of_row = (
+            np.array([values[row == i].mean(axis=0) for i in row])
+            for values in (time, phase_center)
+        )
+        rate = np.tile(scan_rate, (n_time, 1))
+        rate[:, 0] /= np.cos(center_of_row[:, 1])
+        way = center_of_row + (time - middle)[:, None] * rate
+        pointing = way[:, None] + error[row]
+        effects["pointing_rate"] = np.broadcast_to(rate[:, None], pointing.shape)
     geometry = {
         "phase_center_ra_dec": phase_center.copy(),
-        "pointing_ra_dec": phase_center[:, None] + error,
+        "pointing_ra_dec": pointing,
         "zenith": exact.unit_vector(vertical),
         "receptor_angle": np.array([0.7, -1.2])[list(beam_model_map)],
         "beam_model_map": np.array(beam_model_map),
     }
     if time is not None:
-        effects["velocity"] = velocity_of_the_vla(time)
+        effects.update(velocity=velocity_of_the_vla(time), pole=pole_of_date(time[0]))
     mueller = exact.mueller_terms(
         uvw,
         antenna1,
@@ -284,6 +313,21 @@ def observe(
             attrs={"data_groups": {"base": roles}},
         )
     )
+    for axis, width in {
+        "frequency": "channel_width",
+        "time": "integration_time",
+    }.items():
+        if width in effects:
+            ms_xdt[axis].attrs[width] = {
+                "attrs": {},
+                "data": float(np.max(effects[width])),
+                "dims": [],
+            }
+    if np.ndim(effects.get("integration_time", 0.0)):
+        ms_xdt["EFFECTIVE_INTEGRATION_TIME"] = xr.Variable(
+            ("time", "baseline_id"),
+            np.repeat(effects["integration_time"][:, None], antenna1.size, axis=1),
+        )
     antenna_xds = xr.Dataset(coords={"antenna_name": names})
     if time is not None:
         ms_xdt.time.attrs.update(units="s", scale="utc", format="unix")

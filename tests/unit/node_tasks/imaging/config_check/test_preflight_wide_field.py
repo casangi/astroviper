@@ -6,6 +6,7 @@ import pytest
 import toolviper.utils.logger as logger
 import xarray as xr
 from dask import delayed
+from xarray.core import indexing
 
 from astroviper.node_tasks.imaging import config_check
 from astroviper.processing_functions.imaging.config_check import (
@@ -26,7 +27,11 @@ from astroviper.processing_functions.simulation.measurement_set_layout import (
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.utils.io.test_measurement_set_v2_input import RecordingArray
 
 N_TIME = 5
 TIME = make_time_coordinate(
@@ -107,22 +112,31 @@ def preflight(
 
 
 def test_the_record_comes_from_the_metadata_and_uvw(monkeypatch, tmp_path):
-    """The set with other channels has another phase centre, and nobody looks at it."""
+    """``uvw`` is read in blocks. The set with other channels has another phase centre, and
+    nobody looks at it."""
     monkeypatch.setattr(config_check, "UVW_ROWS_PER_BLOCK", 7)  # one or two times
     ps_xdt = {
         "ms_0": measurement_set(w=100.0),
         "ms_1": measurement_set(antennas=(2, 7, 20), w=400.0),
         "other": measurement_set(frequency=5e9, center=[4.8, 0.1], w=1e5),
     }
+    reads = {}
+    for name, ms_xdt in ps_xdt.items():
+        uvw = RecordingArray(ms_xdt.UVW.values, reads.setdefault(name, []))
+        lazy = indexing.LazilyIndexedArray(uvw)
+        ms_xdt["UVW"] = xr.Variable(ms_xdt.UVW.dims, lazy)
     path = tmp_path / "synthetic.arm.zarr"
     model = field.beam_dataset(field.BEAM_MODELS[0], "circular")
     model.to_zarr(path, group="a_dish", consolidated=False)
     record, phase_centers = preflight(
-        ps_xdt, beam_models=[f"{path}/a_dish", AIRY], data_effects=["aberration"]
+        ps_xdt, beam_models=[f"{path}/a_dish", AIRY], data_effects=list(DATA_EFFECTS)
     )
     assert phase_centers is None
-    # The node tasks give the baselines this scale, not the preflight.
-    assert record["data_effects"] == ["aberration"]
+    assert not reads.pop("other")
+    for name, of_set in reads.items():
+        rows = np.empty((N_TIME, ps_xdt[name].sizes["baseline_id"]), dtype=bool)
+        assert max(rows[key[:2]].size for key in of_set) <= 7
+    assert record["data_effects"] == list(DATA_EFFECTS)
     one_minus_n = 1.0 - np.sqrt(1.0 - (40 * field.CELL) ** 2)
     assert record["largest_w_phase"] == pytest.approx(
         400.0 * 3.1e9 / 299792458.0 * one_minus_n, rel=5e-3
@@ -152,11 +166,17 @@ def with_frequencies_of_nobody(ms_xdt):
     ms_xdt.frequency.attrs["observer"] = "REST"
 
 
+def without_channel_width(ms_xdt):
+    del ms_xdt.frequency.attrs["channel_width"]
+
+
 @pytest.mark.parametrize(
     "change, options, message",
     [
         (without_pointing_table, {}, "pointing='phase_center'"),
         (with_frequencies_of_nobody, {"data_effects": ["aberration"]}, "'ms_0' does not fit data_effects .*observer .*'REST'"),
+        (without_channel_width, {"data_effects": ["channel_width"]}, "'ms_0' does not fit data_effects .*'channel_width'"),
+        (None, {"data_effects": ["beam_motion"], "pointing": "phase_center"}, "'beam_motion'.* must be 'pointing_table'"),
         (on_an_equatorial_mount, {}, "aperture model needs antennas with the mount ALT-AZ"),
         (None, {"beam_model_map": {"W06": 0}}, "beam_model_map has no beam model for"),
         (None, {"beam_models": [field.beam_dataset(field.BEAM_MODELS[0], "linear"), AIRY]}, "receptors"),

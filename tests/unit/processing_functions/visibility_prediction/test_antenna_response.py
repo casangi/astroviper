@@ -12,6 +12,7 @@ from astroviper.processing_functions.visibility_prediction.antenna_response impo
     make_antenna_response,
     mean_antenna_response,
     select_antenna_response,
+    with_mean_antennas,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
@@ -39,6 +40,15 @@ def _arguments():
         "mueller_selection": [5, 0, 5],
         "antenna_receptor_angle": np.array([0.3, -1.2, 2.0]),
     }
+
+
+EFFECTS = {
+    "array_velocity": np.array([[1e-2, 0.0, 2e-3], [0.0, -5e-3, 7e-3]]),
+    "frequency_factor": np.array([1.001, 0.998]),
+    "channel_width": 2e6,
+    "uvw_rotation": np.array([[0.0, 1e-4, 2e-4], [0.0, 3e-4, 4e-4]]),
+    "pointing_motion": np.array([[1e-4, 0.0], [2e-4, 3e-4]]),
+}
 
 
 def _position_angle(vector, direction):
@@ -127,11 +137,42 @@ def test_a_fixed_phase_center_has_one_row():
         ({"antenna_receptor_angle": np.ones(2)}, r"antenna_receptor_angle must have shape \[n_antenna\] = \[3\]"),
         ({"beam_model_map": [0, 1, 2]}, r"must have an index 0 \.\. 1 of a beam model"),
         ({"mueller_selection": [16]}, "0 to 15"),
+        ({"measurement_effects": {"array_velocity": np.ones((1, 3))}}, r"array_velocity must have shape .* = \[2, 3\]"),
+        ({"measurement_effects": {"frequency_factor": np.ones((2, 1))}}, "frequency_factor must have shape"),
+        ({"measurement_effects": {"uvw_rotation": np.ones((2, 2))}}, "uvw_rotation must have shape"),
+        ({"measurement_effects": {"pointing_motion": np.ones((2, 3))}}, "pointing_motion must have shape"),
+        ({"measurement_effects": {"speed": 1.0}}, r"measurement_effects has \['speed'\]; allowed are"),
     ],
 )  # fmt: skip
 def test_unusable_arguments_are_refused(changed, message):
     with pytest.raises(ValueError, match=message):
         make_antenna_response(**{**_arguments(), **changed})
+
+
+def test_angles_of_antennas_that_move():
+    """All of them are those that the array sees: at the pointings and at the phase centre."""
+    arguments = _arguments()
+    velocity = EFFECTS["array_velocity"]
+    response = make_antenna_response(
+        **arguments, measurement_effects={"array_velocity": velocity}
+    )
+    np.testing.assert_array_equal(response["array_velocity"], velocity)
+    receptor_angle = arguments["antenna_receptor_angle"]
+    for t, a in np.ndindex(2, 3):
+        vertical = exact.apparent(arguments["zenith_direction"][t, a], velocity[t])
+        for name, ra_dec in (
+            ("receptor_position_angle", arguments["pointing_ra_dec"][t, a]),
+            ("corrected_angle", arguments["phase_center_ra_dec"][t]),
+        ):
+            direction, (north, east) = exact.seen(
+                exact.unit_vector(ra_dec), velocity[t]
+            )
+            _, up = exact.azimuth_and_elevation(direction, vertical)
+            angle = np.arctan2(up @ east, up @ north) + receptor_angle[a]
+            assert np.exp(1j * (response[name][t, a] - angle)) == pytest.approx(1.0)
+            if name == "receptor_position_angle":
+                elevation = np.arcsin(direction @ vertical)
+                assert response["elevation"][t, a] == pytest.approx(elevation)
 
 
 @pytest.mark.parametrize("pointing", ["own", "phase centre"])
@@ -142,8 +183,13 @@ def test_some_times_and_antennas(n_phase_center, pointing):
     arguments["phase_center_ra_dec"] = arguments["phase_center_ra_dec"][:n_phase_center]
     if pointing == "phase centre":
         arguments["pointing_ra_dec"] = None
+    arguments["measurement_effects"] = EFFECTS
     times, antennas = np.array([1]), np.array([2, 0])
     found = select_antenna_response(make_antenna_response(**arguments), times, antennas)
+    arguments["measurement_effects"] = {
+        name: value if name == "channel_width" else value[times]
+        for name, value in EFFECTS.items()
+    }
     if n_phase_center == 2:
         arguments["phase_center_ra_dec"] = arguments["phase_center_ra_dec"][times]
     for name in ("pointing_ra_dec", "zenith_direction"):
@@ -213,3 +259,82 @@ def test_mean_antennas():
 
     with pytest.raises(ValueError, match=r"weight must have shape .* = \[2, 3\]"):
         mean_antenna_response(response, weight[0])
+
+
+def test_the_mean_of_some_integrations_keeps_the_velocity_and_no_width():
+    """The images of the weights have no mean over a channel or an integration."""
+    response = make_antenna_response(**_arguments(), measurement_effects=EFFECTS)
+    mean = mean_antenna_response(response, None, np.array([0, 0]))
+    for name in ("array_velocity", "frequency_factor"):
+        np.testing.assert_allclose(mean[name], [EFFECTS[name].mean(axis=0)])
+    assert not mean.keys() & {"channel_width", "uvw_rotation", "pointing_motion"}
+
+
+@pytest.mark.parametrize("by_size", [False, True])
+def test_mean_antennas_of_the_beam_models_or_sizes(by_size):
+    """Each model has a mean antenna. With more than four models the dishes of a size have
+    one, with the most frequent model.
+
+    The antenna 4 does not observe, and the pointing of the antenna 5 is not known at the first
+    time. At the second one the antenna 3 points farther from the others than a tenth of
+    wavelength / diameter, which is 6e-4 for the large dishes at the highest frequency, and two of
+    the small ones far from each other."""
+    diameters = np.array([12.0, 25.0, 24.5, 25.5, 24.0, 100.0])
+    beam_model_map = [1, 0, 2, 3, 5, 0, 3, 4] if by_size else [1, 0, 1, 1, 5, 0, 0, 1]
+    models = pack_beam_models(
+        [{**DISC, "dish_diameter": diameter} for diameter in diameters], FREQUENCY
+    )
+    arguments = {
+        **_arguments(),
+        "zenith_direction": np.repeat(exact.unit_vector([[[1.4, 0.6]]] * 2), 8, axis=1),
+        "beam_model_map": np.array(beam_model_map),
+        "packed_beam_models": models,
+        "antenna_receptor_angle": np.zeros(8),
+    }
+    step = np.array([[0, 0], [1, 0], [2, 0], [0, 3], [9, 9], [3, 0], [0, 0], [0, 5]])
+    step = np.stack([step, step])
+    step[1, [3, 1, 5]] = [[0, 9], [-20, 0], [30, 0]]
+    pointing = arguments["phase_center_ra_dec"][:, None] + 1e-4 * step
+    pointing[0, 5] = np.nan
+    response = make_antenna_response(**{**arguments, "pointing_ra_dec": pointing})
+    observing = np.array([0, 1, 2, 3, 5, 6, 7])
+    found = with_mean_antennas(response, observing, FREQUENCY)
+    np.testing.assert_array_equal(found["beam_model_map"], [*beam_model_map, 6, 7])
+    dishes = [model["dish_diameter"] for model in found["beam_models"][6:]]
+    assert dishes == [12, 25.5 if by_size else 25]
+    np.testing.assert_array_equal(found["pointing_ra_dec"][:, :8], pointing)
+    is_large = np.isin(np.arange(8), [0, 2, 3, 6, 7] if by_size else [0, 2, 3, 7])
+    np.testing.assert_array_equal(found["mean_antenna_map"], is_large)
+    np.testing.assert_allclose(
+        found["mean_antenna_weight"], np.array([2, 5] if by_size else [3, 4]) / 7
+    )
+    # Without an antenna near the median all of them are in the mean.
+    if by_size:
+        means = [([1], [0, 2, 3, 6, 7]), ([1, 5], [0, 2, 6, 7])]
+    else:
+        means = [([1, 6], [0, 2, 3, 7]), ([6], [0, 2, 7])]
+    offset = found["pointing_ra_dec"][:, 8:] - arguments["phase_center_ra_dec"][:, None]
+    for t, antennas in enumerate(means):
+        mean = [step[t, its].mean(axis=0) for its in antennas]
+        np.testing.assert_allclose(offset[t] * 1e4, mean, atol=2e-2)
+    for name in ANTENNA_ANGLES:
+        mean = [response[name][1, its].mean() for its in means[1]]
+        np.testing.assert_allclose(found[name][1, 8:], mean, rtol=2e-5, err_msg=name)
+
+    pointing[1, [1, 5, 6]] = np.nan  # all the small dishes
+    response = make_antenna_response(**{**arguments, "pointing_ra_dec": pointing})
+    found = with_mean_antennas(response, observing, FREQUENCY)["pointing_ra_dec"]
+    assert np.isnan(found[:, 8:]).all(axis=-1).tolist() == [[False] * 2, [True, False]]
+
+
+def test_a_mean_antenna_has_a_beam_without_steps():
+    """A beam polynomial with the lookup table of CASA has steps, and no slope between them."""
+    lookup = read_beam_polynomial_coefficients("EVLA_", n_sample=10000)
+    arguments = {
+        **_arguments(),
+        "beam_model_map": np.zeros(3, int),
+        "packed_beam_models": pack_beam_models([lookup], FREQUENCY),
+    }
+    response = make_antenna_response(**arguments)
+    models = with_mean_antennas(response, np.arange(3), FREQUENCY)["beam_models"]
+    assert [model["n_sample"] for model in models] == [10000, None]

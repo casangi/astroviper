@@ -27,6 +27,10 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+    add_data_effects,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
 
@@ -430,6 +434,93 @@ def test_two_epochs_and_a_third_with_an_antenna_less(
     assert result["measurement_equation"]["data_effects"] == ["aberration"]
     assert (result["phase_centers"].N_TIME_USED.sum("phase_center") == 12).all()
     assert img_xds.SKY_MODEL.any()
+
+
+def test_the_effects_of_measured_data_in_a_scan(small_mosaic, tmp_path):
+    """A task describes the effects before it leaves out the integrations whose beams do not
+    reach the image: the motion of the antennas next to them follows from them, too. The images
+    are those of the processing function with this description of the whole scan.
+
+    One spectral window has integrations of two lengths. The other one, which has a task of
+    its own, has a gap after each integration, so that nobody knows how its antennas move.
+    """
+    ps_store = str(tmp_path / "scan.ps.zarr")
+    antennas = ["N01", "W03", "E02", "N04", "W05", "E05"]
+    place = np.array([-48, -17, 1, 20, 51]) * field.ARCMIN
+    for i, name in enumerate(("scan", "gaps")):
+        field.write_measurement_set(
+            ps_store,
+            name,
+            {name: small_mosaic["beam_model_map"][name] for name in antennas},
+            field.STORED_FREQUENCY[i] + np.array([0.0, 2e7]),
+            len(place),
+            pointing_offset=np.stack([0.0 * place, place], axis=-1),
+            sources=mosaic.SOURCES,
+            image_size=mosaic.IMAGE_SIZE,
+        )
+        group = zarr.open_group(f"{ps_store}/{name}", mode="r+")
+        time = dict(group["time"].attrs)
+        step = time["integration_time"]["data"]
+        if name == "gaps":
+            time["integration_time"]["data"] = 0.5 * step
+            group["time"].attrs.update(time)
+            continue
+        length = np.full(group["UVW"].shape[:2], step)
+        length[[1, 3]] *= 0.5
+        group.create_array(
+            "EFFECTIVE_INTEGRATION_TIME",
+            data=length,
+            dimension_names=("time", "baseline_id"),
+        )
+    zarr.consolidate_metadata(ps_store)
+
+    img_xds, result = image(
+        small_mosaic,
+        tmp_path / "scan.img.zarr",
+        ps_store=ps_store,
+        sky_components=None,
+        data_effects=list(DATA_EFFECTS),
+        cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 2},
+    )
+    assert len(result["timing_node_tasks"]) == 2
+    used = result["phase_centers"].N_TIME_USED.sum("phase_center")
+    np.testing.assert_array_equal(used, 3)
+
+    stored = open_processing_set(ps_store).load()
+    for channel, name in enumerate(("scan", "gaps")):
+        ps_xdt = {name: stored[name]}
+        add_observation_geometry(
+            ps_xdt, "base", "icrs", 2, small_mosaic["beam_model_map"]
+        )
+        add_data_effects(ps_xdt, "base", list(DATA_EFFECTS))
+        motion = ps_xdt[name]["observation_geometry_xds"].POINTING_MOTION[1:-1]
+        if name == "gaps":
+            assert np.isnan(motion).all()
+        else:
+            # A half of the way in an integration with a half of the length.
+            way = np.array([0.5 * (31 + 18) / 2, (18 + 19) / 2, 0.5 * (19 + 31) / 2])
+            np.testing.assert_allclose(motion[:, 1], way * field.ARCMIN, rtol=0.05)
+        arguments, options = field.image_arguments(
+            [ps_xdt[name].isel(time=slice(1, -1))],
+            center=field.VLA_CENTER,
+            frequency=field.STORED_FREQUENCY[[channel]],
+            image_size=mosaic.IMAGE_SIZE,
+            cycle_controls={"max_cycles": 2},
+            single_precision_image=True,
+            image_data_variables_keep=KEEP,
+            data_effects=list(DATA_EFFECTS),
+        )
+        frequency = field.STORED_FREQUENCY[channel]
+        arguments[1].frequency.attrs["frequency_boundaries"] = {
+            str(frequency): [frequency - 0.05e9, frequency + 0.05e9]
+        }
+        pf.imaging.image_cube_mosaic(*arguments, **options)
+        for variable, expected in arguments[1].data_vars.items():
+            if variable in img_xds:
+                np.testing.assert_array_equal(
+                    img_xds[variable][:, [channel]], expected, err_msg=variable
+                )
+        assert np.abs(arguments[1].SKY_MODEL).max() > 0.1
 
 
 def test_a_node_task_alone(run, small_mosaic, tmp_path):

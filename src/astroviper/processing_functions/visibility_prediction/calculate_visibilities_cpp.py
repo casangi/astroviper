@@ -47,6 +47,7 @@ def calculate_visibilities_cpp(
     processing_function_threads: int = 1,
     *,
     kernels: str | dict | None = None,
+    **effects,
 ) -> None:
     """Add the visibilities of point sources with the C++ kernel.
 
@@ -56,7 +57,7 @@ def calculate_visibilities_cpp(
     Fourier transform does (``cos_sin_of_turns``), the NumPy implementation with
     ``np.exp``. With ``vis=fast`` or ``vis=gpu``, ``visibility`` can also be
     ``complex64``, and ``direction_offset`` the phase centres, ``[n_time | 1, 2]`` in
-    rad. In addition:
+    rad. ``effects`` are the keyword arguments of the NumPy implementation. In addition:
 
     Parameters
     ----------
@@ -81,6 +82,7 @@ def calculate_visibilities_cpp(
     def integers(values):
         return np.ascontiguousarray(values, dtype=np.int64)
 
+    kinds = {"channel_width": float, "mean_antenna_map": integers}  # the others: floats
     _kernel(
         visibility,
         floats(uvw),
@@ -101,4 +103,5 @@ def calculate_visibilities_cpp(
         circular_receptors,
         integers(mueller_selection),
         int(processing_function_threads),
+        **{name: kinds.get(name, floats)(value) for name, value in effects.items()},
     )

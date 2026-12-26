@@ -22,7 +22,7 @@ from math import factorial, isqrt
 import numpy as np
 
 SPEED_OF_LIGHT = 299792458.0
-TURN_OF_THE_EARTH = 7.292115e-5  # rad/s, about the axis z
+TURN_OF_THE_EARTH = 7.292115e-5  # rad/s
 LINEAR_TO_CIRCULAR = np.array([[1, 1j], [1, -1j]]) / np.sqrt(2)
 
 
@@ -88,11 +88,13 @@ def seen(direction, velocity):
     ]
 
 
-def turned(vector, time):
-    """Vectors ``[..., 3]`` that turn with the Earth, some time (s) later."""
+def turned(vector, time, pole=(0.0, 0.0, 1.0)):
+    """Vectors ``[..., 3]`` that turn with the Earth about its axis ``pole``, some time (s)
+    later."""
     angle = TURN_OF_THE_EARTH * time
-    c, s = np.cos(angle), np.sin(angle)
-    return vector @ np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
+    along = np.multiply.outer(vector @ np.asarray(pole), pole)
+    across = np.cross(pole, vector)
+    return along + np.cos(angle) * (vector - along) + np.sin(angle) * across
 
 
 def receptor_vectors(direction, zenith, receptor_angle):
@@ -252,6 +254,7 @@ def mueller_terms(
     channel_width=0.0,
     integration_time=0.0,
     pointing_rate=None,
+    pole=(0.0, 0.0, 1.0),
     n_point=6,
 ):
     """The part of each Mueller element in the visibilities of point sources.
@@ -281,6 +284,8 @@ def mueller_terms(
         for the parallactic angle is that of the middle.
     pointing_rate : [n_time, n_antenna, 2], rad/s, optional
         Change of the right ascension and declination of the pointings in an integration.
+    pole : [3]
+        Unit vector along the axis of the Earth, by default the pole of the catalogue.
     n_point : int
         Number of the frequencies and of the times in the two means (:func:`mean_over`).
 
@@ -316,8 +321,8 @@ def mueller_terms(
         ]
         sources = [seen(source, velocity[t]) for source in unit_vector(source_ra_dec)]
         for later, part_of_time in mean_over(integration_time[t], n_point):
-            uvw_now = turned(uvw[t] @ frame, later) @ frame.T
-            up = turned(vertical, later)
+            uvw_now = turned(uvw[t] @ frame, later, pole) @ frame.T
+            up = turned(vertical, later, pole)
             pointing = [
                 apparent(
                     unit_vector(pointing_ra_dec[t, a] + later * pointing_rate[t, a]),

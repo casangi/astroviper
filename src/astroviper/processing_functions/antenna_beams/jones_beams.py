@@ -322,11 +322,13 @@ def sample_jones(
     Parameters
     ----------
     packed_model : dict
-        One element of :func:`pack_beam_models`, for the same ``frequency``.
+        One element of :func:`pack_beam_models`, for the same channels.
     lm : np.ndarray, [n, 2]
         Direction cosines from the direction in which the antenna points,
         towards increasing azimuth and increasing elevation.
     frequency : np.ndarray, [n_frequency], Hz
+        That of the size of the beam at each channel. The coefficients are those of the channel,
+        also if this is another frequency than the one for which the model was packed.
     elevation : np.ndarray, [n] or a scalar, rad
         Elevation of the antenna, for an aperture model that depends on it.
 
@@ -341,8 +343,11 @@ def sample_jones(
     if packed_model["kind"] == "aperture":
         jones = aperture_model_response(packed_model, lm, frequency, elevation)
     else:
+        of_channels = packed_model
+        if packed_model["kind"] == "polynomial":  # else it takes the row of the nearest
+            of_channels = {**packed_model, "frequency": frequency}
         jones = np.zeros((lm.shape[0], frequency.size, 4), dtype=np.complex128)
-        jones[..., 0] = symmetric_beam_response(packed_model, l, m, frequency)
+        jones[..., 0] = symmetric_beam_response(of_channels, l, m, frequency)
         jones[..., 3] = jones[..., 0]
     jones[outside_beam_cut(packed_model, l, m, frequency)] = 0.0
     return jones

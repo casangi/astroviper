@@ -26,6 +26,10 @@ from astroviper.processing_functions.imaging.config_check.wide_field import (
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     complete_cycle_control_params,
 )
+from astroviper.processing_functions.visibility_prediction.data_effects import (
+    DATA_EFFECTS,
+    effects_of_geometry,
+)
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.utils.traced_memory import traced_memory
 
@@ -216,16 +220,28 @@ def give_an_unknown_model(ms_xdt):
     ms_xdt["observation_geometry_xds"].BEAM_MODEL_MAP[3] = 2
 
 
-def with_frequencies_of_the_array(ms_xdt):
-    ms_xdt.frequency.attrs["observer"] = "TOPO"
+def with_effects(*effects, motion=0.0):
+    """What ``add_data_effects`` does to the geometry. The antennas move by ``motion``
+    (arcmin) in an integration, and in the last one it is not known."""
 
+    def change(ms_xdt):
+        n_time = ms_xdt.sizes["time"]
+        way = np.tile([0.0, motion * field.ARCMIN], (n_time, 1))
+        way[-1] = np.nan
+        of_effects = {
+            "aberration": ("ARRAY_VELOCITY", np.zeros((n_time, 3))),
+            "channel_width": ("CHANNEL_WIDTH", np.array(2e6)),
+            "integration_time": ("UVW_ROTATION", np.zeros((n_time, 3))),
+            "beam_motion": ("POINTING_MOTION", way),
+        }
+        geometry_xdt = ms_xdt["observation_geometry_xds"]
+        for name in effects:
+            variable, values = of_effects[name]
+            dims = ("time", f"axis_of_{name}")[: values.ndim]
+            geometry_xdt[variable] = xr.DataArray(values, dims=dims)
+        assert effects_of_geometry(geometry_xdt.dataset) == list(effects)
 
-def with_scaled_baselines(ms_xdt):
-    with_frequencies_of_the_array(ms_xdt)
-    velocity = np.zeros((ms_xdt.sizes["time"], 3))
-    ms_xdt["observation_geometry_xds"]["ARRAY_VELOCITY"] = xr.DataArray(
-        velocity, dims=("time", "cartesian_pos_label")
-    )
+    return change
 
 
 ABERRATION = {"data_effects": ["aberration"]}
@@ -235,9 +251,9 @@ ABERRATION = {"data_effects": ["aberration"]}
     "options, error, message",
     [
         ({"change": without_geometry}, KeyError, "'ms_0'.*add_observation_geometry"),
-        (ABERRATION, ValueError, "'ms_0' does not fit data_effects .*'aberration'.*observer"),
-        ({"change": with_frequencies_of_the_array, **ABERRATION}, ValueError, "'ms_0' do not have its scale: call scale_uvw_by_aberration"),
-        ({"change": with_scaled_baselines}, ValueError, r"'ms_0' have the scale .*must have 'aberration', got \[\]"),
+        (ABERRATION, ValueError, r"is \['aberration'\], but .*'ms_0' .* for \[\]: call add_data_effects"),
+        ({"change": with_effects("aberration")}, ValueError, r"is \[\], but .*'ms_0' .* for \['aberration'\]"),
+        ({"change": with_effects("aberration", "channel_width"), **ABERRATION}, ValueError, r"'ms_0' .* for \['aberration', 'channel_width'\]"),
         ({"image": {"direction_reference": "fk5"}}, ValueError, "must be in the frame.*'fk5'"),
         ({"change": lambda ms: move_phase_center(ms, time=1)}, ValueError, "one phase centre, got 2.*image_cube_mosaic"),
         ({"change": lambda ms: move_phase_center(ms, 0.02)}, ValueError, "is 0.02 cells away.*image_cube_mosaic"),
@@ -632,6 +648,28 @@ def test_antennas_that_do_not_point_at_the_field(check, diagnostic_warnings):
         match="'ms_0' point about 10 arcmin .* 0.2.* pointing='phase_center'"
     ):
         check(pointing_at(10))
+
+
+@pytest.mark.parametrize("motion, is_long", [(6.0, False), (7.5, True)])
+def test_motion_of_the_beams_that_is_not_known_or_too_long(
+    check, diagnostic_warnings, motion, is_long
+):
+    """Half of the width of a beam is 6.9 arcmin. All effects of the data are in the
+    record."""
+    with diagnostic_warnings() as messages:
+        record = check(
+            with_effects(*DATA_EFFECTS, motion=motion),
+            beam_models=[{**AIRY, "dish_diameter": 12.0}, AIRY],
+            data_effects=list(DATA_EFFECTS),
+        )
+    assert record["data_effects"] == list(DATA_EFFECTS)
+    messages = [item.message for item in messages if "beam_motion" in item.message]
+    n_time = 2
+    assert f"1 of the {n_time} integrations have no motion" in messages[0]
+    assert len(messages) == 1 + is_long
+    if is_long:
+        assert f"in 1 of the {n_time} integrations the antennas move" in messages[1]
+        assert f"by up to {motion:.3g} arcmin" in messages[1]
 
 
 def test_a_beam_model_for_another_dish(check, diagnostic_warnings):

@@ -37,11 +37,20 @@ struct Call {
     const double* corrected_angle = nullptr;
     bool circular_receptors = false;
     const i64* mueller_selection = nullptr;  // [n_mueller], 0..15
+    // The effects of a measurement, each null or 0 without it. The first four have a row for each time.
+    const double* array_velocity = nullptr;       // [n_time, 3], in units of the speed of light
+    const double* frequency_factor = nullptr;     // [n_time], from `frequency` to that of the beams
+    const double* uvw_rotation = nullptr;         // [n_time, 3], rad, of the baselines in an integration
+    const double* pointing_motion = nullptr;      // [n_time, 2], rad, of the antennas in it, east and north
+    const double* mean_antenna_weight = nullptr;  // [n_mean_antenna]: these are the last antennas
+    // [n_antenna - n_mean_antenna], the number of the mean antenna that stands for each other one
+    const i64* mean_antenna_map = nullptr;
+    double channel_width = 0.0;                   // Hz
     std::vector<beam_model::BeamModel> beam_models;
     int processing_function_threads = 1;
 
     i64 n_time = 0, n_baseline = 0, n_frequency = 0, n_polarization = 0;
-    i64 n_source = 0, n_antenna = 0, n_mueller = 0;
+    i64 n_source = 0, n_antenna = 0, n_mean_antenna = 0, n_mueller = 0;
     // 1 or the full size of the axis
     i64 n_flux_time = 0, n_flux_frequency = 0, n_offset_time = 0, n_source_time = 0;
     i64 n_pointing_time = 0, n_pointing_antenna = 0;
@@ -51,7 +60,8 @@ struct Call {
 // anything is written.
 //
 // The phases of a complex64 call are those of the antennas, at each time and channel at which the
-// uvw of the baselines are differences between antennas within kUvwTolerance; else, and for
+// uvw of the baselines are differences between antennas within kUvwTolerance, and for the blocks of
+// sources whose phases turn by at most kMostTurns over a channel and an integration; else, and for
 // complex128, they are those of the baselines, as in the reference. The bits of a visibility
 // depend neither on the number of threads nor on the other times and channels of the call: the
 // same blocks of sources are added in the same order.
@@ -60,6 +70,11 @@ void calculate_visibilities(const Call& call, astroviper::fast::Isa isa);
 // In wavelengths, for each of u, v and w: the error of a phase (rad) is at most
 // 2 pi (|l| + |m| + |n - 1|) times as large.
 inline constexpr double kUvwTolerance = 1e-7;
+
+// How far a phase turns in a channel and in an integration is the difference between two antennas in
+// single precision. With this limit the error is at most 5e-7 turns, or 7e-7 of the mean of a fringe
+// (measured: 1.7e-7 with the rest of the errors, and 6e-8 rms).
+inline constexpr double kMostTurns = 4.0;
 
 // The table of the aperture models, made at the first call with bessel_j_over_x() of the reference.
 const RadialTable& radial_table();

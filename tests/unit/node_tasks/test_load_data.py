@@ -7,6 +7,7 @@ import shutil
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
 
 from astroviper.node_tasks import load_data
 from astroviper.processing_functions.coordinates.observation_geometry import (
@@ -287,6 +288,43 @@ def test_sub_datasets_give_the_geometry_of_the_observation(
     # The Measurement Set v2 stores complex64.
     tolerance = 5e-7 if isinstance(store, xr.DataTree) else 1e-12
     np.testing.assert_allclose(ms_xdt.VISIBILITY, visibility, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize(
+    "io_engine, store",
+    [
+        ("chunk", "mosaic_store"),
+        ("xradio", "mosaic_store"),
+        pytest.param("chunk", "mosaic_msv2", marks=requires_msv2_engine),
+    ],
+    ids=["chunk", "xradio", "msv2"],
+)
+def test_the_integration_times_of_the_samples(io_engine, store, request, tmp_path):
+    """They come on request, cut as the visibilities, where the data have them."""
+    selection = {"time": slice(2, 5), "baseline_id": [4, 1], "frequency": slice(0, 2)}
+    store = request.getfixturevalue(store)
+    expected = np.full((6, 6), 600.0)
+    if isinstance(store, str):
+        ms_xdt = _load_ms(io_engine, store, selection, load_integration_times=True)
+        assert "EFFECTIVE_INTEGRATION_TIME" not in ms_xdt.data_vars
+        with_times = str(tmp_path / "with_times.ps.zarr")
+        store = shutil.copytree(store, with_times)
+        (ms_name,) = (entry.name for entry in os.scandir(store) if entry.is_dir())
+        expected -= np.arange(36.0).reshape(6, 6)
+        zarr.open_group(f"{store}/{ms_name}", mode="r+").create_array(
+            "EFFECTIVE_INTEGRATION_TIME",
+            data=expected,
+            dimension_names=("time", "baseline_id"),
+        )
+        zarr.consolidate_metadata(store)
+    ms_xdt = _load_ms(io_engine, store, selection, load_integration_times=True)
+    assert ms_xdt.EFFECTIVE_INTEGRATION_TIME.dims == ("time", "baseline_id")
+    np.testing.assert_array_equal(
+        ms_xdt.EFFECTIVE_INTEGRATION_TIME, expected[2:5][:, [4, 1]]
+    )
+    if io_engine == "chunk":
+        without = _load_ms(io_engine, store, selection)
+        assert "EFFECTIVE_INTEGRATION_TIME" not in without.data_vars
 
 
 def test_selected_times_and_baselines_of_the_main_dataset(mosaic_store):
