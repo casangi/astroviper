@@ -1,11 +1,15 @@
 """All Measurement Sets and Taylor terms of an image, for the gridders with and without layers
 in w."""
 
+import itertools
+
 import numpy as np
 import pytest
 
+from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.gridders.measurement_sets import (
     degrid_measurement_sets,
+    grid_measurement_sets,
 )
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     grid_point_spread_function_single_field,
@@ -110,6 +114,61 @@ def _maps_to_one_plane(ps_xdt):
         for dim in ("time", "frequency")
     )
     return time_map, frequency_map, dict.fromkeys(ps_xdt, np.arange(4))
+
+
+@pytest.mark.parametrize("method", ["grid", "grid_uv_sampling"])
+@pytest.mark.parametrize("as_stored", [np.float32, np.asfortranarray, np.asarray])
+@pytest.mark.parametrize("n_taylor_terms", [1, 3])
+def test_a_gridder_without_layers_gets_contiguous_double_weights(
+    n_taylor_terms, as_stored, method, monkeypatch
+):
+    """Its fast kernels take no others. So it gets them for each Taylor term of an image and of a
+    point spread function, whatever the type and the order of the weights in memory. Weights
+    that are like this already, here those of the first of three sets, are not copied."""
+    case, gridder = layered_case("w_projection"), GRIDDERS["anti_alias"]
+    products = gridder.make_gcf_xds(None, 1.2)
+    maps = _maps_to_one_plane(case.parts)
+    of_data = {
+        name: as_stored(ms.WEIGHT_IMAGING.values) for name, ms in case.parts.items()
+    }
+    factor = {
+        name: (ms.frequency.values / 1.1e9 - 1.0) ** np.arange(n_taylor_terms)[:, None]
+        for name, ms in case.parts.items()
+    }
+    is_psf = method == "grid_uv_sampling"
+    shape, dtype, *_ = gridder.grid_layout(
+        case.img_xds, (1, n_taylor_terms, 4), is_psf, 1.2, np.complex128
+    )
+    grid, sums = np.zeros(shape, dtype), np.zeros(shape[:3])
+    of_calls, sums_of_calls = np.zeros_like(grid), np.zeros_like(sums)
+    for name, term in itertools.product(case.parts, range(n_taylor_terms)):
+        weights = of_data[name] * factor[name][term][:, None]
+        plane = np.s_[:, term : term + 1]
+        getattr(gridder, method)(
+            case.parts[name], case.img_xds, products, np.ascontiguousarray(weights),
+            *(values[name] for values in maps), of_calls[plane], sums_of_calls[plane],
+            case.group, 1.2, THREADS,
+        )  # fmt: skip
+
+    is_ready, is_copied = [], []
+
+    def record_and_grid(*args, weights, **options):
+        is_ready.append(weights.dtype == np.float64 and weights.flags.c_contiguous)
+        is_copied.append(
+            not any(np.shares_memory(weights, array) for array in of_data.values())
+        )
+        getattr(gridder, method)(*args, weights=weights, **options)
+
+    recorder = type("Recorder", (gridder,), {method: staticmethod(record_and_grid)})
+    monkeypatch.setitem(GRIDDERS, "anti_alias", recorder)
+    grid_measurement_sets(
+        "anti_alias", case.parts, case.img_xds, products, of_data, *maps, grid, sums,
+        case.group, 1.2, THREADS, channel_factor=factor, uv_sampling=is_psf,
+    )  # fmt: skip
+    assert len(is_ready) == 3 * n_taylor_terms and all(is_ready)
+    assert is_copied.count(False) == (as_stored is np.asarray)
+    assert_same(grid, of_calls)
+    assert_same(sums, sums_of_calls)
 
 
 @pytest.mark.parametrize("gridder", ["w_projection", "direct_fourier_transform"])

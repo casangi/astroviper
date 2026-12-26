@@ -86,9 +86,13 @@ def grid_measurement_sets(
                 planes = np.s_[:, plane : plane + 1]
                 grid_of_plane = grid[planes]
                 sum_of_weights = np.zeros_like(normalization[planes])
-                if np.any(factor != 1.0):
-                    weighted = np.multiply(of_plane, factor[:, None], out=weighted)
-                    of_plane = weighted
+                # A gridder takes contiguous float64 weights, and its fast kernels no others.
+                # Those of the data can have another type or another order in memory.
+                is_ready = of_plane.dtype == np.float64 and of_plane.flags.c_contiguous
+                if np.any(factor != 1.0) or not is_ready:
+                    if weighted is None:
+                        weighted = np.empty(of_plane.shape)
+                    of_plane = np.multiply(of_plane, factor[:, None], out=weighted)
             grid_method(
                 ms_xdt,
                 img_xds,
