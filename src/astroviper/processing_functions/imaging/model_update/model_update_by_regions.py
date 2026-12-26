@@ -16,6 +16,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_CONTINUE,
     MODEL_UPDATE_DIVERGENCE,
     MODEL_UPDATE_MAX_ITER_PER_CYCLE,
+    MODEL_UPDATE_THRESHOLD_PER_CYCLE,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     COMPONENT_COUNT_FIELDS,
@@ -44,8 +45,9 @@ def model_update_by_regions(
 
     The planes follow each other. In a plane the square with the largest residual inside
     the mask is cleaned first, then the one with the largest residual that is left, until
-    no square that was not cleaned yet has a residual above ``threshold_per_cycle`` or the
-    iterations of the plane are spent.
+    no square that was not cleaned yet has a residual above ``threshold_per_cycle``. Those
+    that needed more than their part of the iterations then get another turn, until they are
+    ready, too, or the iterations of the plane are spent.
 
     The deconvolver works on a window: the square and half of its size on each side. It
     cleans the whole window, because a source beside the square has side lobes in it. Only
@@ -77,8 +79,8 @@ def model_update_by_regions(
         Clean mask; ``None`` for none.
     max_iter_per_cycle_updated : numpy.ndarray, [time, frequency, polarization]
         Iterations of each plane, for all of its squares together. Those for components that
-        are not kept count, too. A square gets at most an equal part of those that are left
-        for the squares above the threshold, but at least 100.
+        are not kept count, too. In each turn a square gets at most an equal part of those
+        that are left for the squares above the threshold, but at least 100.
     threshold_per_cycle : numpy.ndarray, [time, frequency, polarization]
         Level down to which all squares of a plane are cleaned. If each had its own, a
         source in a square with a low level would be cleaned against the side lobes of
@@ -97,10 +99,10 @@ def model_update_by_regions(
         ``iterations_performed``, ``stop_code``, ``diverged``, ``n_diverged_windows`` and
         the counts of components of the deconvolver, each ``[time, frequency,
         polarization]``, over all squares of a plane. The stop code is that for divergence
-        if one window diverged; else that for the iterations if they are spent; else that of
-        the squares, if they have the same, or that for a test of the deconvolver itself. It
-        is 0 without iterations, and for a residual that is not a number: this ends the
-        update of the plane.
+        if one window diverged; else that for the iterations if they are spent and a square
+        is left above the threshold; else that of the squares, if they have the same, or that
+        for a test of the deconvolver itself. It is 0 without iterations, and for a residual
+        that is not a number: this ends the update of the plane.
 
     Notes
     -----
@@ -253,55 +255,61 @@ def _clean_plane(
     total = {"iterations_performed": 0, "n_diverged_windows": 0}
     if max_iter <= 0:
         return {**total, "stop_code": MODEL_UPDATE_CONTINUE}
+    if len(squares) == 1:
+        psf = region_psf[region_of_square[0]]
+        found, _ = clean(residual, psf, model, mask, max_iter, threshold)
+        return {**total, **found, "stop_code": _stop_code(found)}
     first, last = squares[:, ::2], squares[:, 1::2]
 
     def largest_residual(square):
         pixels = _slices(first[square], last[square])
         return plane_abs_max(residual[pixels], None if mask is None else mask[pixels])
 
+    # The largest residuals of the squares that wait for their turn, and -1 for the others.
     largest = np.array([largest_residual(square) for square in range(len(squares))])
-    codes = []
+    # The stop code of each square that was cleaned, from its last turn.
+    codes = {}
+
+    def let_unfinished_wait():
+        """Those that are above the threshold, because their part of the iterations ended."""
+        for square, code in codes.items():
+            if code == MODEL_UPDATE_MAX_ITER_PER_CYCLE:
+                residual_left = largest_residual(square)
+                if residual_left > threshold:
+                    largest[square] = residual_left
+                else:
+                    codes[square] = MODEL_UPDATE_THRESHOLD_PER_CYCLE
+
     while max_iter > total["iterations_performed"]:
-        # One that is not a number is the first. The deconvolver then does nothing.
-        square = np.argmax(largest)
         # The deconvolver itself decides on the first square, also below the threshold.
-        if codes and not largest[square] > threshold:
-            break
+        if codes and not largest.max() > threshold:
+            let_unfinished_wait()
+            if not largest.max() > threshold:
+                break
+        # One that is not a number is the first. The deconvolver then does nothing.
+        square = int(np.argmax(largest))
         n_left = max_iter - total["iterations_performed"]
         n_to_clean = max(1, np.count_nonzero(largest > threshold))
         n_iter = min(n_left, max(_SMALLEST_N_ITER, n_left // n_to_clean))
         psf = region_psf[region_of_square[square]]
-        if len(squares) == 1:
-            found, _ = clean(residual, psf, model, mask, n_iter, threshold)
-        else:
-            limits = _limits_of_window(
-                first[square], last[square], residual.shape, with_border
-            )
-            found, components = _clean_window(
-                clean, residual, mask, limits, psf, n_iter, threshold
-            )
-            if found["stop_code"] == MODEL_UPDATE_DIVERGENCE:
-                total["n_diverged_windows"] += 1
-            start = limits[0] - limits[2]
-            components = components[
-                _slices(first[square] - start, last[square] - start)
-            ]
-            model[_slices(first[square], last[square])] += components
-            _subtract_response(
-                residual, components, first[square], psf, processing_function_threads
-            )
-        code = int(found.pop("stop_code"))
-        n_done = int(found["iterations_performed"])
-        # Asp has no code for a limit that its first components spend.
-        codes.append(
-            MODEL_UPDATE_MAX_ITER_PER_CYCLE
-            if code == MODEL_UPDATE_CONTINUE and n_done > 0
-            else code
+        limits = _limits_of_window(
+            first[square], last[square], residual.shape, with_border
         )
+        found, components = _clean_window(
+            clean, residual, mask, limits, psf, n_iter, threshold
+        )
+        start = limits[0] - limits[2]
+        components = components[_slices(first[square] - start, last[square] - start)]
+        model[_slices(first[square], last[square])] += components
+        _subtract_response(
+            residual, components, first[square], psf, processing_function_threads
+        )
+        codes[square] = _stop_code(found)
         for name, value in found.items():
-            total[name] = total.get(name, 0) + int(value)
+            if name != "stop_code":
+                total[name] = total.get(name, 0) + int(value)
         largest[square] = -1.0
-        if codes[-1] == MODEL_UPDATE_CONTINUE:
+        if codes[square] == MODEL_UPDATE_CONTINUE:
             break
         reach = np.array(psf.shape) // 2
         for other in np.flatnonzero(largest >= 0.0):
@@ -310,16 +318,29 @@ def _clean_plane(
             ):
                 largest[other] = largest_residual(other)
 
-    if not codes or MODEL_UPDATE_CONTINUE in codes:
+    let_unfinished_wait()
+    of_squares = list(codes.values())
+    total["n_diverged_windows"] = of_squares.count(MODEL_UPDATE_DIVERGENCE)
+    if MODEL_UPDATE_CONTINUE in of_squares:
         total["stop_code"] = MODEL_UPDATE_CONTINUE
-    elif MODEL_UPDATE_DIVERGENCE in codes:
+    elif MODEL_UPDATE_DIVERGENCE in of_squares:
         total["stop_code"] = MODEL_UPDATE_DIVERGENCE
-    elif MODEL_UPDATE_MAX_ITER_PER_CYCLE in codes or largest.max() > threshold:
+    elif largest.max() > threshold:
         total["stop_code"] = MODEL_UPDATE_MAX_ITER_PER_CYCLE
     else:
-        is_same = len(set(codes)) == 1
-        total["stop_code"] = codes[0] if is_same else MODEL_UPDATE_ALGORITHM
+        is_same = len(set(of_squares)) == 1
+        total["stop_code"] = of_squares[0] if is_same else MODEL_UPDATE_ALGORITHM
     return total
+
+
+def _stop_code(found):
+    """The stop code of one run of the deconvolver. Asp has none for a limit of iterations
+    that its first components spend."""
+    code = int(found["stop_code"])
+    if code in (MODEL_UPDATE_CONTINUE, MODEL_UPDATE_MAX_ITER_PER_CYCLE):
+        did_nothing = found["iterations_performed"] == 0
+        code = MODEL_UPDATE_CONTINUE if did_nothing else MODEL_UPDATE_MAX_ITER_PER_CYCLE
+    return code
 
 
 def _clean_window(clean, residual, mask, limits, psf, n_iter, threshold):

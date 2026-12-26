@@ -162,7 +162,13 @@ def _point_psfs():
 
 
 def _clean(
-    psf, max_iter, deconvolver="hogbom", outside_mask=(), sky=SKY, **deconvolve_params
+    psf,
+    max_iter,
+    deconvolver="hogbom",
+    outside_mask=(),
+    sky=SKY,
+    squares=SQUARES,
+    **deconvolve_params,
 ):
     """Clean the sources down to 0.1 with a gain of one half, each plane with its own
     ``max_iter``. The mask of the last plane does not have the pixels ``outside_mask``.
@@ -177,7 +183,7 @@ def _clean(
     model = np.zeros_like(residual)
     results = model_update_by_regions(
         deconvolver,
-        _region_psfs(psf, SQUARES),
+        _region_psfs(psf, squares),
         residual,
         model,
         mask if outside_mask else None,
@@ -300,7 +306,7 @@ def test_only_a_window_that_diverges_has_a_history(rms, n_best, monkeypatch):
     assert results["n_diverged_windows"] == [1]
 
 
-def _deconvolve(residual, model, monkeypatch, **levels):
+def _deconvolve(residual, model, monkeypatch, **controls):
     """One model update of an image with the squares, whose third one has the PSF that
     diverges. ``residual`` and ``model`` are the fluxes of single pixels. Returns the
     residual, the record of the plane and the messages on its windows."""
@@ -316,7 +322,7 @@ def _deconvolve(residual, model, monkeypatch, **levels):
         for pixel, flux in sky.items():
             img_xds[name].values[(0, 0, 0, *pixel)] = flux
     region_psf_xds = _region_psfs(_psfs_that_diverge(), SQUARES)
-    params = {"gain": 0.5, "region_psf_xds": region_psf_xds, **levels}
+    params = {"gain": 0.5, "region_psf_xds": region_psf_xds, **controls}
     (fields,) = deconvolve(img_xds, "hogbom", params).values()
     # The record of a run gives one for all of its model updates.
     assert warnings == []
@@ -404,8 +410,7 @@ class OnlyCounts:
         shape = arguments["residual_cube"].shape[:3]
         return {
             "iterations_performed": np.full(shape, n_iter),
-            "stop_code": np.full(shape, MODEL_UPDATE_MAX_ITER_PER_CYCLE),
-            "iteration_residual_rms": [[[np.ones(n_iter)]]],
+            "stop_code": np.full(shape, 1 if n_iter == limit else 2),
         }
 
 
@@ -465,21 +470,57 @@ def test_no_square_takes_the_iterations_of_the_others(
 
 
 @pytest.mark.parametrize(
+    "lower_level, max_iter, n_iter, stop_code",
+    [
+        (None, 240, 135 + 35 + 22, MODEL_UPDATE_THRESHOLD_PER_CYCLE),
+        (None, 3 * 135, 135 + 35 + 22, MODEL_UPDATE_THRESHOLD_PER_CYCLE),
+        (None, 150, 150, MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+        (0.05, 400, 149 + 49 + 35, MODEL_UPDATE_THRESHOLD_PER_CYCLE),
+        (0.05, 150, 150, MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+    ],
+)
+def test_a_square_that_needs_more_than_its_part_gets_another_turn(
+    lower_level, max_iter, n_iter, stop_code, monkeypatch
+):
+    """Each iteration takes a twentieth. The first source needs 135 of them to get down to
+    0.1. One third of 240 is only 80, and one third of 405 is just enough."""
+    monkeypatch.setattr(by_regions, "_SMALLEST_N_ITER", 10)
+    sky = {A: 100.0, C: -0.6, D: 0.3}
+    residual, fields, _ = _deconvolve(
+        sky,
+        {},
+        monkeypatch,
+        gain=0.05,
+        max_iter_per_cycle_updated=max_iter,
+        threshold_per_cycle=0.1,
+        refinement_threshold_per_cycle=lower_level,
+    )
+    assert fields["iter_done"] == [n_iter]
+    assert fields["model_update_stop_code"] == [stop_code]
+    is_ready = np.abs(residual).max() <= (lower_level or 0.1)
+    assert is_ready == (stop_code == MODEL_UPDATE_THRESHOLD_PER_CYCLE)
+
+
+@pytest.mark.parametrize(
     "of_squares, of_plane",
     [
-        # The iterations of each square and its stop code.
+        # The iterations of each square and its stop code; None for one that is not cleaned.
         ([(3, 2), (5, 2), (1, 2), (1, 2)], MODEL_UPDATE_THRESHOLD_PER_CYCLE),
         ([(3, 5), (5, 5), (1, 5), (1, 5)], MODEL_UPDATE_ALGORITHM),
         ([(3, 2), (5, 5), (1, 2), (1, 2)], MODEL_UPDATE_ALGORITHM),
-        ([(3, 2), (5, 4), (1, 1), (1, 2)], MODEL_UPDATE_DIVERGENCE),
-        ([(3, 2), (97, 1)], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+        ([(3, 2), (5, 4), (1, 5), (1, 2)], MODEL_UPDATE_DIVERGENCE),
+        ([(3, 2), (97, 1), None, None], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
         # Asp has no code for a limit that its first components spend.
-        ([(3, 2), (97, 0)], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+        ([(3, 2), (97, 0), None, None], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
+        ([(100, 0)], MODEL_UPDATE_MAX_ITER_PER_CYCLE),
         # It does nothing where the residual is not a number.
+        ([(0, 0), None, None, None], MODEL_UPDATE_CONTINUE),
         ([(0, 0)], MODEL_UPDATE_CONTINUE),
     ],
 )
 def test_the_stop_code_of_a_plane(of_squares, of_plane, monkeypatch):
+    n_square = len(of_squares)
+    of_squares = [of_square for of_square in of_squares if of_square is not None]
     calls, of_square = iter(of_squares), []
 
     class Deconvolver:
@@ -502,7 +543,12 @@ def test_the_stop_code_of_a_plane(of_squares, of_plane, monkeypatch):
             }
 
     monkeypatch.setitem(DECONVOLVERS, "of_squares", Deconvolver)
-    _, _, results = _clean(_point_psfs(), [100], deconvolver="of_squares")
+    _, _, results = _clean(
+        _point_psfs()[:n_square],
+        [100],
+        deconvolver="of_squares",
+        squares=SQUARES[:n_square],
+    )
     assert list(calls) == [], "each of these squares must be cleaned once"
     n_iter = sum(n for n, code in of_squares if code != MODEL_UPDATE_DIVERGENCE)
     assert results["stop_code"] == [of_plane]
