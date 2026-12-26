@@ -3,15 +3,28 @@
 Exercises
 :func:`astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.make_point_spread_function_single_field`
 on the local TW Hya processing set used by the stakeholder imaging test (the
-download fixture for this data is not yet published, so the test is skipped when
-the local copy is absent).  The PSF normalization (peak ``1.0`` at the image
-centre) is the same convention the stakeholder test validates against CASA.
+download fixture for this data is not yet published, so these tests are skipped
+when the local copy is absent).  The PSF normalization (peak ``1.0`` at the image
+centre) is the same convention the stakeholder test validates against CASA. The
+tests of the planes that are copies make their data.
 """
 
 from pathlib import Path
 
 import numpy as np
 import pytest
+import xarray as xr
+
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    imaging_setup_single_field,
+)
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
+    calculate_imaging_weights,
+)
+from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+    make_point_spread_function_single_field,
+)
+from tests.unit.processing_functions.imaging import exact_small_field as field
 
 # The processing set lives next to the stakeholder imaging test.
 PS_STORE = (
@@ -20,10 +33,6 @@ PS_STORE = (
     / "twhya_selfcal_lsrk_5chans.ps.zarr"
 )
 
-pytestmark = pytest.mark.skipif(
-    not PS_STORE.exists(),
-    reason=f"local processing set not available: {PS_STORE}",
-)
 
 IMAGE_SIZE = [250, 250]
 CELL_SIZE = np.array([-0.1, 0.1]) * np.pi / (180 * 3600)
@@ -36,16 +45,11 @@ def psf_result():
     Mirrors the once-per-chunk setup: compute the imaging weights, then make the
     point spread function.
     """
+    if not PS_STORE.exists():
+        pytest.skip(f"local processing set not available: {PS_STORE}")
     from xradio.image import make_empty_sky_image
     from xradio.measurement_set import open_processing_set
     from xradio.measurement_set.load_processing_set import load_processing_set
-
-    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
-        calculate_imaging_weights,
-    )
-    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
-        make_point_spread_function_single_field,
-    )
 
     ps_meta = open_processing_set(str(PS_STORE))
     combined = ps_meta.xr_ps.get_combined_field_and_source_xds()
@@ -142,3 +146,62 @@ def test_point_spread_function_timing_columns(psf_result):
     for column in ("T_gcf", "T_vis_mask", "T_uv_sampling_grid", "T_fft_norm"):
         assert column in return_df.columns
         assert float(return_df[column].iloc[0]) >= 0.0
+
+
+@pytest.mark.parametrize("weights_are_equal", [True, False])
+@pytest.mark.parametrize(
+    "gridder", ["anti_alias", "w_projection", "direct_fourier_transform"]
+)
+def test_copies_of_equal_planes(gridder, weights_are_equal):
+    """One thread gives the same bits to planes made one by one. The images have the same
+    arrays and data groups, also if the weights of one correlation differ."""
+    (ps_xdt, img_xds, image_params, weighting, _), _ = field.image_arguments(
+        [field.observe(n_time=4)]
+    )
+    calculate_imaging_weights(
+        ps_xdt,
+        img_xds,
+        weighting,
+        ms_data_group_in_name="base",
+        ms_data_group_out_name="base",
+    )
+    if not weights_are_equal:
+        ps_xdt["ms_0"].WEIGHT_IMAGING.values[::2, ..., 1] *= 0.5
+    img_xds.xr_img.add_data_group("residual", {"description": ""})
+    images = [img_xds.copy(deep=True) for _ in range(2)]
+    for image, copy_equal_planes in zip(images, (False, True), strict=True):
+        make_point_spread_function_single_field(
+            ps_xdt,
+            image,
+            image_params,
+            image_data_variables_keep=["uv_sampling"],
+            gridder=gridder,
+            copy_equal_planes=copy_equal_planes,
+        )
+        del image.attrs["data_groups"]["residual"]["date"]
+    xr.testing.assert_identical(*images)
+    psf = images[0].POINT_SPREAD_FUNCTION.values[0, 0]
+    assert psf.shape[0] == 4
+    assert np.array_equal(psf[1], psf[0]) == weights_are_equal
+    assert images[1].POINT_SPREAD_FUNCTION.values.flags.c_contiguous
+
+
+def test_the_setup_with_beam_models_makes_one_plane():
+    """Made one by one with several threads, the planes can have different rounding errors.
+    Copies never have."""
+    psf = {}
+    for of_the_beams in ("beam_models", "primary_beam_params"):
+        arguments, options = field.image_arguments([field.observe(n_time=4)])
+        options["primary_beam_params"] = {"telescope": "vla"}
+        imaging_setup_single_field(
+            *arguments[:-1],
+            processing_set_data_group_name="base",
+            single_precision_image=False,
+            processing_function_threads=4,
+            gridder="w_projection",
+            **{of_the_beams: options[of_the_beams]},
+        )
+        psf[of_the_beams] = arguments[1].POINT_SPREAD_FUNCTION.values[0, 0]
+    copies, one_by_one = psf["beam_models"], psf["primary_beam_params"]
+    assert (copies == copies[0]).all()
+    np.testing.assert_allclose(copies, one_by_one, rtol=0, atol=1e-8)

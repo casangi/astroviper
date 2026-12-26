@@ -1156,6 +1156,7 @@ def imaging_setup_single_field(
         complex_dtype=complex_dtype,
         gridder=gridder,
         kernels=kernels,
+        copy_equal_planes=beam_models is not None,
     )
     T_make_point_spread_function = time.time() - T_start_psf
 

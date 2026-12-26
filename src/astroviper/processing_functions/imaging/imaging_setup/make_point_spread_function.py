@@ -188,6 +188,7 @@ def make_point_spread_function_single_field(
     gridder="anti_alias",
     *,
     kernels: str | dict | None = None,
+    copy_equal_planes: bool = False,
 ):
     """Build the point spread function for a single-field image chunk.
 
@@ -413,6 +414,12 @@ def make_point_spread_function_single_field(
         ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
         in the free device memory runs on the CPU) and ``"trace"`` (a directory
         for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+    copy_equal_planes : bool, optional
+        If the imaging weights are equal in all correlations (``NaN`` at the same
+        samples), make the PSF of the first correlation only, and copy it to the others.
+        This saves their FFTs, and all planes have the same bits. Made one by one with
+        several threads they differ by rounding errors. ``False`` (default) makes every
+        plane by itself.
 
     Returns
     -------
@@ -428,11 +435,23 @@ def make_point_spread_function_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
+    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
 
     if complex_dtype is None:
         complex_dtype = np.complex128
     if image_data_variables_keep is None:
         image_data_variables_keep = []
+
+    image_of_all = None
+    if copy_equal_planes:
+        for ms_xdt in ps_xdt.values():
+            drop_auto_correlations(ms_xdt)
+        if _correlation_weights_equal(ps_xdt, ms_data_group_in_name):
+            ps_xdt = _first_correlation(ps_xdt, ms_data_group_in_name)
+            image_of_all = img_xds
+            img_xds = img_xds.drop_vars(img_xds.data_vars).isel(
+                polarization=slice(0, 1)
+            )
 
     timing_df = grid_point_spread_function_single_field(
         ps_xdt,
@@ -468,6 +487,8 @@ def make_point_spread_function_single_field(
         ),
         kernels=kernels,
     )
+    if image_of_all is not None:
+        _copy_to_all_correlations(img_xds, image_of_all)
     timing_df["T_fft_norm"] = time.time() - T_start_fft_norm
     return timing_df
 
@@ -903,6 +924,19 @@ def _first_correlation(ps_xdt, ms_data_group_in_name):
         )
         first[ms_name] = ms_first
     return first
+
+
+def _copy_to_all_correlations(plane_xds, img_xds):
+    """Give every correlation of ``img_xds`` the arrays of ``plane_xds``, which has one."""
+    n_correlation = img_xds.sizes["polarization"]
+    for name, plane in plane_xds.data_vars.items():
+        axis = plane.get_axis_num("polarization")
+        img_xds[name] = (
+            plane.dims,
+            np.repeat(plane.values, n_correlation, axis=axis),
+            plane.attrs,
+        )
+    img_xds.attrs["data_groups"] = plane_xds.attrs["data_groups"]
 
 
 def _validate_mtmfs_parameters(
