@@ -398,7 +398,8 @@ def test_a_sample_that_is_not_finite_counts_as_flagged(gridder):
 
 def test_a_strong_source_that_is_not_cleaned(monkeypatch):
     """``PRIMARY_BEAM`` is 0.15 at its pixel. False sources in its sidelobes take over a part
-    of its flux, so the last residual is smaller than the flux times ``PRIMARY_BEAM``."""
+    of its flux, so the last residual is smaller than the flux times ``PRIMARY_BEAM``. It is
+    polarized, and the record of Stokes I tells of it."""
     messages = []
     monkeypatch.setattr(logger, "warning", messages.append)
     pixel = (3, 61)
@@ -414,20 +415,18 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
 
     not_cleaned = {"primary_beam_limit": 0.2}
     residual, record, (message,) = cycles(not_cleaned)
-    assert message.startswith("In 2 of 4 image planes ")
-    in_i, in_q = record.pop((0, 0, 0)), record.pop((0, 1, 0))
+    assert message.startswith("In 1 of 1 image channels ")
+    fields = record.pop((0, 0, 0))
     assert not any("uncleaned_residual" in others for others in record.values())
     assert 0.5 < residual < 1.0
-    for fields, flux in ((in_i, 20.0), (in_q, -12.0)):
-        assert fields["uncleaned_residual"] == pytest.approx(0.153 * flux, rel=0.01)
-        place = [fields["uncleaned_ra"], fields["uncleaned_dec"]]
-        np.testing.assert_allclose(
-            place,
-            field.source_ra_dec(field.CENTER, pixel),
-            rtol=0,
-            atol=0.1 * field.CELL,
-        )
-        assert fields["uncleaned_primary_beam"] == pytest.approx(0.153, abs=1e-3)
+    assert fields["uncleaned_residual"] == pytest.approx(0.153 * 20.0, rel=0.01)
+    np.testing.assert_allclose(
+        [fields["uncleaned_ra"], fields["uncleaned_dec"]],
+        field.source_ra_dec(field.CENTER, pixel),
+        rtol=0,
+        atol=0.1 * field.CELL,
+    )
+    assert fields["uncleaned_primary_beam"] == pytest.approx(0.153, abs=1e-3)
 
     residual, _, messages_of_all = cycles({"primary_beam_limit": 0.05})
     assert residual < 1e-6 * 20.0 and messages_of_all == []
@@ -481,6 +480,47 @@ def test_the_residual_that_tells_of_a_source_that_is_not_cleaned(monkeypatch):
 
     fields, texts = stokes_i(threshold=0.0)
     assert texts == [] and "uncleaned_residual" not in fields
+
+
+def test_only_stokes_i_tells_of_a_source_near_the_null_of_the_beams(monkeypatch):
+    """A gridder without a beam makes the noise of Q, U and V many times larger there, so a
+    strong residual in them is no source. At the source ``PRIMARY_BEAM`` is 0.004, and no
+    ``primary_beam_limit`` can be so small."""
+    messages = []
+    monkeypatch.setattr(logger, "warning", messages.append)
+    image_size, pixel = [96, 128], (84, 15)
+
+    def named_sources(flux):
+        ms_xdt = field.observe(
+            sources=[(pixel, (flux, 0.0, 0.0, 0.0))], image_size=image_size
+        )
+        noise = np.random.default_rng(1).normal(size=(2, *ms_xdt.VISIBILITY.shape))
+        noise = (noise[0] + 1j * noise[1]) / np.sqrt(ms_xdt.WEIGHT.values)
+        ms_xdt.VISIBILITY.values[...] += noise
+        messages.clear()
+        _, _, record = field.image(
+            [ms_xdt],
+            image_size=image_size,
+            gridder="w_projection",
+            restore=False,
+            cycle_controls={"threshold": 1.0},
+        )
+        in_noise = [f["peakres_nomask"][-1] / f["sensitivity"] for f in record.values()]
+        assert max(in_noise[1:]) > 10.0
+        sources = {
+            tuple(key): fields
+            for key, fields in record.items()
+            if "uncleaned_residual" in fields
+        }
+        return sources, [text for text in messages if "sky_components" in text]
+
+    assert named_sources(0.0) == ({}, [])
+    # 20 times the noise of 0.028 Jy/beam.
+    sources, (message,) = named_sources(141.0)
+    assert list(sources) == [(0, 0, 0)]
+    residual = sources[0, 0, 0]["uncleaned_residual"]
+    assert residual == pytest.approx(141.0 * 0.004, rel=0.1)
+    assert message.endswith("PRIMARY_BEAM is 0.004. Give the source in sky_components.")
 
 
 def test_no_polarization_is_cleaned_beside_a_bright_stokes_i_with_an_empty_mask():

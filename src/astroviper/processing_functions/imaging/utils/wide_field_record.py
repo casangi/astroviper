@@ -25,7 +25,9 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
     image_reference_direction,
 )
 
-# A residual that is stronger than this times the noise is not noise.
+# A residual that is stronger than this times the noise is not noise. Only for Stokes I, whose
+# noise is the same everywhere: near the first null of the beams a gridder without a beam makes
+# that of Q, U and V many times larger. A polarized source is in Stokes I, too.
 _SOURCE_TO_NOISE = 10.0
 # The peak of a source moves by at most so many pixels while the others are cleaned.
 _SAME_PLACE = 2
@@ -40,7 +42,7 @@ _MOST_NAMED = 5
 
 
 def strongest_residuals_below(img_xds, primary_beam_limit):
-    """The strongest residual of each plane where ``PRIMARY_BEAM`` is below the limit.
+    """The strongest residual of Stokes I where ``PRIMARY_BEAM`` is below the limit.
 
     Parameters
     ----------
@@ -52,13 +54,15 @@ def strongest_residuals_below(img_xds, primary_beam_limit):
     -------
     dict
         For the :class:`~astroviper.processing_functions.imaging.utils.imaging_dict.Key` of
-        each plane the residual (Jy/beam) and its pixel ``(l, m)``.
+        each plane of Stokes I the residual (Jy/beam) and its pixel ``(l, m)``.
     """
     dims = ("time", "polarization", "frequency", "l", "m")
     residual = img_xds.SKY_RESIDUAL.transpose(*dims)
     primary_beam = img_xds.PRIMARY_BEAM.transpose(*dims)
     strongest = {}
     for plane in np.ndindex(residual.shape[:3]):
+        if residual.polarization.values[plane[1]] != "I":
+            continue
         is_below = primary_beam[plane].values < primary_beam_limit
         of_plane = np.where(is_below, residual[plane].values, 0.0)
         pixel = np.unravel_index(np.abs(of_plane).argmax(), of_plane.shape)
@@ -83,11 +87,11 @@ def add_wide_field_record(
     - ``clean_mask_pixels_left_out``: the number of pixels of ``clean_mask`` that are not
       cleaned, because the beams are too weak there. Only with a clean mask.
     - ``uncleaned_residual`` (Jy/beam), ``uncleaned_ra`` and ``uncleaned_dec`` (rad), and
-      ``uncleaned_primary_beam``: the strongest residual of the plane after the last model
-      update, its place and the primary beam there. Only if ``PRIMARY_BEAM`` is below
-      ``primary_beam_limit`` there and the residual is above 10 times the noise: this is a
-      source that the cycles cannot clean. Not with a clean mask, which says itself what is
-      cleaned, and not for a run without model updates.
+      ``uncleaned_primary_beam``: the strongest residual of a plane of Stokes I after the
+      last model update, its place and the primary beam there. Only if ``PRIMARY_BEAM`` is
+      below ``primary_beam_limit`` there and the residual is above 10 times the noise: this
+      is a source that the cycles cannot clean. Not with a clean mask, which says itself what
+      is cleaned, and not for a run without model updates.
     - ``uncleaned_is_first_residual`` (bool): ``uncleaned_residual`` is the residual before
       the first model update. This one stands there if it is larger and was the strongest one
       below the limit at the same place then: with each model update false sources in the
@@ -132,7 +136,7 @@ def add_wide_field_record(
             )
             continue
         in_mask, in_plane = fields["peakres"][-1], fields["peakres_nomask"][-1]
-        if can_clean and in_plane > in_mask:
+        if can_clean and key in first_residuals and in_plane > in_mask:
             pixel = np.abs(plane_xds.SKY_RESIDUAL).argmax(("l", "m"))
             peak = plane_xds.isel(pixel)
             residual, is_first = float(peak.SKY_RESIDUAL), False
@@ -146,7 +150,6 @@ def add_wide_field_record(
             ):
                 center, _ = image_reference_direction(img_xds)
                 ra, dec = inverse_sin_project(center, [peak.l, peak.m])
-                fields["stokes"] = str(peak.polarization.values)
                 fields["uncleaned_residual"] = residual
                 fields["uncleaned_is_first_residual"] = is_first
                 fields["uncleaned_ra"] = float(ra)
@@ -229,16 +232,20 @@ def wide_field_warnings(imaging_dict, primary_beam_limit, frequency):
                 f"has {residual} after the last model update (false sources in its "
                 "sidelobes can have taken a part of it)"
             )
+        advice = (
+            "Use a smaller primary_beam_limit, or give the source in sky_components."
+        )
+        if fields["uncleaned_primary_beam"] < SMALLEST_PRIMARY_BEAM_LIMIT:
+            advice = "Give the source in sky_components."
+        n_channel = len({key.chan for key in imaging_dict})
         messages.append(
-            f"In {len(uncleaned)} of {len(imaging_dict)} image planes the strongest "
-            "residual is a source that is not cleaned, because PRIMARY_BEAM is below "
+            f"In {len(uncleaned)} of {n_channel} image channels the strongest residual of "
+            "Stokes I is a source that is not cleaned, because PRIMARY_BEAM is below "
             f"primary_beam_limit={primary_beam_limit} there. Its sidelobes stay in the "
-            f"image and can make false sources. The strongest one {residual}, in "
-            f"Stokes {fields['stokes']} of image channel {strongest.chan}, near "
-            f"ra_dec=[{fields['uncleaned_ra']:.8f}, {fields['uncleaned_dec']:.8f}] rad, "
-            "where PRIMARY_BEAM is "
-            f"{fields['uncleaned_primary_beam']:.2g}. Use a smaller primary_beam_limit, or "
-            "give the source in sky_components."
+            f"image and can make false sources. The strongest one {residual}, in image "
+            f"channel {strongest.chan}, near ra_dec=[{fields['uncleaned_ra']:.8f}, "
+            f"{fields['uncleaned_dec']:.8f}] rad, where PRIMARY_BEAM is "
+            f"{fields['uncleaned_primary_beam']:.2g}. {advice}"
         )
     return messages
 

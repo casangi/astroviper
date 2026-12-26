@@ -21,7 +21,6 @@ FREQUENCY = 3.0e9 + 1e7 * np.arange(24)
 def test_one_warning_of_each_kind_for_all_planes():
     record = {
         Key(0, pol, chan): {
-            "stokes": "IQ"[pol],
             "peakres_nomask": [1e-3],
             "chi_squared": [1.0],
             "sensitivity": 1e-3,
@@ -38,7 +37,7 @@ def test_one_warning_of_each_kind_for_all_planes():
         if key.chan in (1, 11):
             fields["clean_mask_pixels_left_out"] = key.chan
     for chan, residual in ((2, 0.3), (5, -0.6)):
-        record[Key(0, 1, chan)] |= {
+        record[Key(0, 0, chan)] |= {
             "uncleaned_residual": residual,
             "uncleaned_is_first_residual": True,
             "uncleaned_ra": 1.0,
@@ -53,12 +52,12 @@ def test_one_warning_of_each_kind_for_all_planes():
     assert left_out.startswith(
         "11 pixels of clean_mask are not cleaned in image channel 11, "
     )
-    assert uncleaned.startswith("In 2 of 24 image planes ")
+    assert uncleaned.startswith("In 2 of 12 image channels ")
     assert "primary_beam_limit=0.05 there" in uncleaned
     assert (
         "The strongest one had -0.6 Jy/beam in the residual image before the first model "
-        "update, in Stokes Q of image channel 5, near ra_dec=[1.00000000, 0.20000000] "
-        "rad, where PRIMARY_BEAM is 0.031."
+        "update, in image channel 5, near ra_dec=[1.00000000, 0.20000000] rad, where "
+        "PRIMARY_BEAM is 0.031. Use a smaller primary_beam_limit, or"
     ) in uncleaned
 
 
