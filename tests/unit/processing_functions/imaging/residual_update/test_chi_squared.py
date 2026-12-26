@@ -258,3 +258,34 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
     assert (min(steps) == 1.0) == (refinement_fraction is None)
     for name in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED"):
         np.testing.assert_array_equal(img_xds[name], best_xds[name])
+
+
+def test_a_run_whose_shortened_changes_explode_ends_with_its_best_model():
+    """Four antennas with beams that differ very much. Nearly every change of the sky model is
+    shortened, so chi squared of the sky model is only estimated."""
+    models = [
+        {**model, "coefficients": np.array(model["coefficients"])}
+        for model in field.FIXED_BEAM_MODELS
+    ]
+    for model in models:
+        model["coefficients"][..., 1:] *= 2.5
+    ms_xdt = field.observe(
+        sources=[((9, 26), (1.0, 0.1, -0.06, 0.02))],
+        models=models,
+        beam_model_map=(0, 1, 0, 1),
+        n_time=4,
+        pointing_error=0.0,
+    )
+    _, timing_df, record = field.image(
+        [ms_xdt],
+        beam_models=[field.beam_dataset(model, "circular") for model in models],
+        clean_mask=np.ones(field.IMAGE_SIZE, dtype=bool),
+        cycle_controls={"max_cycles": 12, "gain": 0.2, "min_psf_fraction": 0.33},
+        restore=False,
+    )
+    assert timing_df.n_cycles.item() < 12
+    for key, of_plane in record.items():
+        *values, last = of_plane["chi_squared_kept"]
+        assert of_plane["n_model_updates_kept"] == np.argmin(values)
+        assert last < 0.5 * values[0]
+        assert of_plane["stop_code"].imaging == 5, key
