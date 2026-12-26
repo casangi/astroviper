@@ -296,10 +296,11 @@ def imaging_cycle(
           Everything else is cleaned down to ``threshold_per_cycle`` only. In
           tests without noise on 104 fields with 20 sources at the centres of
           pixels all but one were ready after 13 to 30 cycles. With one level 97
-          were not ready after 40. A source between the pixels needs components
-          at several of them, and keeps an error. In four mosaics with such
-          sources and noise the largest error was 0.4 to 1 times that with one
-          level, and the rms error away from the sources 0.3 to 1.2 times.
+          were not ready after 40. A source between the pixels that is not in
+          the list of ``max_point_sources`` needs components at several of them,
+          and keeps an error. In four mosaics with such sources and noise the
+          largest error was 0.4 to 1 times that with one level, and the rms
+          error away from the sources 0.3 to 1.2 times.
           A channel whose fit gets worse goes on without this level, from the
           best sky model that it had (``beam_models``).
           ``None`` cleans everything down to ``threshold_per_cycle``. It can be
@@ -311,6 +312,31 @@ def imaging_cycle(
           Hogbom deconvolvers of cube imaging only. Default ``None``. With
           ``beam_models`` it is 0.1, if every ``threshold`` is above 0. No CASA
           equivalent.
+        - ``max_point_sources`` : Length of the list of point sources in the sky
+          model of each channel, for sources between the pixels. On pixels such
+          a source needs many components of both signs, and its restored image
+          keeps errors of some tenths of a per cent of its flux. So each model
+          update first fits the flux and the place of all listed sources
+          together to the residual image, the place to Stokes I, and looks for
+          new ones: peaks of Stokes I above ``threshold_per_cycle`` that look
+          like a point source, and components on the pixels that stand alone.
+          The deconvolver then cleans what is left: extended emission, and the
+          point sources for which a full list has no place. In four tests with
+          40 sources and noise 9 or 10 cycles were enough, with errors at the
+          noise, and without the list 20 left errors 12 to 16 times as large.
+          Two sources closer than 0.8 widths of the clean beam can stay partly
+          on the pixels, with larger errors. Strong sources outside of the
+          image belong in ``sky_components``. The image store has the list as
+          ``POINT_SOURCE_FLUX`` and ``POINT_SOURCE_RA_DEC``: the flux densities
+          of the sky itself, and the places. ``SKY_MODEL`` does not hold these
+          sources, the restored images do. A listed flux density is what was
+          subtracted from the data. It is 0 in Q, U or V if nothing above the
+          level of this plane was there. To measure a source, read the restored
+          image at its place, which also has what the residual image has there.
+          Needs ``beam_models``, Stokes I, one image time and
+          ``output_image_format="zarr"``. 0 for no list. Default 0, with
+          ``beam_models`` 100 where a list is possible. Cube imaging only. No
+          CASA equivalent.
         - ``max_iter_divergence`` : Divergence test of the model update.
           Number of consecutive deconvolution iterations the RMS of
           a plane's residual, taken over the clean mask, may be above
@@ -529,7 +555,10 @@ def imaging_cycle(
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
         ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        processing functions may retain their working grids in memory. If the sky
+        model can have a list of point sources (``max_point_sources``), the
+        distributed applications add ``"point_source_flux"`` and
+        ``"point_source_ra_dec"``: the pixels of the model do not hold them.
     restore : bool, optional
         If ``True`` produce a restored image after deconvolution: the model
         convolved with the clean beam (the Gaussian fit to the PSF) plus the
@@ -1113,6 +1142,7 @@ def imaging_cycle(
         measurement of its error), which ``T_residual_update`` includes;
         ``T_model_step``; and ``T_polarization_to_north``, the turn of Q and U after
         the last cycle. A sky model with a list of point sources has
+        ``T_fit_point_sources``, which ``T_model_update`` includes, and
         ``T_point_sources``, their part of the restored images.
     combined_imaging_dict : dict
         Per-plane convergence statistics for this chunk: one entry per model
@@ -1134,13 +1164,21 @@ def imaging_cycle(
         component; empty for the closing entry);
         with ``max_cycles="auto"`` it holds ``max_cycles_auto``, the limit
         predicted for the plane (the channel's limit is the largest of its
-        planes'). With ``beam_models`` it has the fields of
+        planes'). If the sky model has a list of point sources (``max_point_sources``),
+        an entry of a model update also holds ``n_listed_point_sources``, how many
+        sources are in the list after it; ``n_fitted_point_sources``, how many of them
+        it has changed in the plane; and ``t_fit_point_sources``, the seconds of their
+        fit, which ``t_model_update`` includes. The model flux then counts the listed
+        sources, too, times the primary beam, and ``threshold_per_cycle`` is higher
+        than the level of cycle control where the fit has left false peaks.
+        With ``beam_models`` it has the fields of
         :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`
         and ``model_step``, the part of its last change that the sky model of the
         plane has kept: 1 for the whole change, and 0 if no part of it was
-        useful, which stops the plane as diverged (stop code 5). Every entry holds the
-        ``gridded_model_flux`` of the residual update, and once the degridder was
-        used, the plane holds its ``gridded_prediction_error``
+        useful. This stops the plane as diverged (stop code 5), with a list of point
+        sources after the second time in a row. Every entry
+        holds the ``gridded_model_flux`` of the residual update, and once the degridder
+        was used, the plane holds its ``gridded_prediction_error``
         (``visibility_prediction_params``).
         With ``beam_models`` every entry also tells how well the sky model fits
         the data of the channel, with the same numbers for all its planes:
@@ -1194,6 +1232,7 @@ def imaging_cycle(
     )
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
+        can_have_point_sources,
         check_convergence,
         complete_cycle_control_params,
         copy_residual_statistics,
@@ -1213,6 +1252,9 @@ def imaging_cycle(
     from astroviper.processing_functions.imaging.utils.clean_mask import (
         install_clean_mask,
     )
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        has_point_source_list,
+    )
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []
@@ -1226,6 +1268,7 @@ def imaging_cycle(
         cycle_control_params,
         wide_field=beam_models is not None,
         deconvolver=deconvolver,
+        has_point_sources=can_have_point_sources(image_params),
     )
     cycle_control_state = make_cycle_control_state_from_params(cycle_control_params)
     smallest_primary_beam = None
@@ -1418,6 +1461,7 @@ def imaging_cycle(
                 residual_imaging_dict,
                 model_step,
                 chi_squared_excess,
+                has_point_sources=has_point_source_list(img_xds),
             )
             record_best_model(cycle_control_state, residual_imaging_dict, best_models)
             record_peaks_without_mask(

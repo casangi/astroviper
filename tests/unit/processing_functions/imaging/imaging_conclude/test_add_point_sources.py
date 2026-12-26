@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources import (
-    add_point_sources,
+from astroviper.processing_functions.imaging.imaging_conclude.primary_beam_correction import (
+    correct_sky_by_primary_beam,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_image,
@@ -41,7 +41,7 @@ def _primary_beam(channel, i_l, i_m):
 
 
 def _image(dtype):
-    """An image before the restore, with a residual of random values."""
+    """An image before the restore, with a residual of random values and an empty list."""
     img_xds = field.empty_image(list(STOKES), CENTER, (2.9e9, 3.1e9))
     pixels = np.indices(field.IMAGE_SIZE)
     beam = np.array([[_primary_beam(channel, *pixels)] * 4 for channel in (0, 1)])
@@ -50,7 +50,11 @@ def _image(dtype):
     img_xds["SKY_RESIDUAL"] = (
         DIMS,
         residual.astype(dtype),
-        {"type": "sky", "sky_convention": "flat_noise"},
+        {
+            "type": "sky",
+            "sky_convention": "flat_noise",
+            "linear_polarization_axis": "m",
+        },
     )
     fits = np.array(BEAMS)[None, :, None] * [field.CELL, field.CELL, 1.0]
     img_xds["BEAM_FIT_PARAMS"] = (
@@ -87,20 +91,15 @@ def _on_axis(place, flux):
 @pytest.mark.parametrize("dtype, tolerance", [("f4", 1e-6), ("f8", 1e-12)])
 @pytest.mark.parametrize("output", ["both", "primary_beam_corrected"])
 def test_each_source_is_the_beam_at_its_exact_place(dtype, tolerance, output):
-    img_xds = _image(dtype)
-    # The corners of the corrected image are below this limit. The model of an image that is
-    # not kept becomes the restored one.
-    restore_image(
-        img_xds, restoration_output=output, primary_beam_limit=0.6, consume_model=True
-    )
-    assert ("SKY_MODEL" in img_xds) == (output != "both")
-    before = img_xds.copy(deep=True)
-    add_point_sources(img_xds)
-    assert img_xds.identical(before)  # an empty list
-
+    given, img_xds = _image(dtype), _image(dtype)
     _set_list(img_xds, SOURCES)
-    given = img_xds.copy(deep=True)
-    add_point_sources(img_xds)
+    for image in (given, img_xds):
+        # The corners of the corrected image are below this limit. The model of an image
+        # that is not kept becomes the restored one.
+        restore_image(
+            image, restoration_output=output, primary_beam_limit=0.6, consume_model=True
+        )
+        assert ("SKY_MODEL" in image) == (output != "both")
     expected = {
         name: np.zeros((2, 4, *field.IMAGE_SIZE)) for name in (RESTORED, CORRECTED)
     }
@@ -130,8 +129,8 @@ def test_each_source_is_the_beam_at_its_exact_place(dtype, tolerance, output):
             rtol=0,
             atol=tolerance,
         )
-    changed = [n for n in given.data_vars if not img_xds[n].identical(given[n])]
-    assert set(changed) == set(names)
+    changed = {n for n in given.data_vars if not img_xds[n].identical(given[n])}
+    assert changed == {*names, "POINT_SOURCE_FLUX", "POINT_SOURCE_RA_DEC"}
 
 
 @pytest.mark.parametrize("beam", [None, [8.0 * field.CELL, 7.5 * field.CELL, 0.3]])
@@ -142,23 +141,44 @@ def test_a_source_at_the_centre_of_a_pixel_is_that_of_the_restore(beam, has_fit)
     options = {"restoration_output": "both", "primary_beam_limit": 0.6}
     options["restoring_beam"] = beam
     pixels = [((20, 11), (0.5, 0.05, 0.02, 0.04)), ((26, 35), (2.0, -0.15, 0.1, -0.05))]
-    img_xds, on_pixels = _image("f8"), _image("f8")
-    if not has_fit:
-        for image in (img_xds, on_pixels):
-            image.BEAM_FIT_PARAMS.values[0, 1] = np.nan
+    img_xds, on_pixels, without = (_image("f8") for _ in range(3))
     _set_list(img_xds, [pixels, pixels[:1]])
-    restore_image(img_xds, **options)
-    before = img_xds.copy(deep=True)
-    add_point_sources(img_xds, beam)
     for channel, sources in enumerate([pixels, pixels[:1]]):
         for pixel, flux in sources:
             on_pixels.SKY_MODEL.values[(0, channel, slice(None), *pixel)] = (
                 _primary_beam(channel, *pixel) * _on_axis(pixel, flux)
             )
-    restore_image(on_pixels, **options)
+    for image in (img_xds, on_pixels, without):
+        if not has_fit:
+            image.BEAM_FIT_PARAMS.values[0, 1] = np.nan
+        restore_image(image, **options)
     for name in (RESTORED, CORRECTED):
         for channel, has_beam in enumerate([True, has_fit or beam is not None]):
-            expected = (on_pixels if has_beam else before)[name][0, channel]
+            expected = (on_pixels if has_beam else without)[name][0, channel]
             image = img_xds[name][0, channel]
             np.testing.assert_allclose(image, expected, rtol=0, atol=1e-10)
-            assert image.equals(before[name][0, channel]) != has_beam
+            assert image.equals(without[name][0, channel]) != has_beam
+
+
+def test_a_finished_image_that_is_restored_again():
+    """It keeps its images. Q and U refer to north by then, which has another direction at
+    each pixel around the pole, so their last digit can change."""
+    sources = [
+        ((25.4, 36.3), (2.0, 0.3, 0.1, 0.05)),
+        ((12.7, 45.5), (0.5, -0.1, 0.0, 0.0)),
+    ]
+    finished, _, _ = field.image(
+        [field.observe(sources=sources, center=CENTER)],
+        center=CENTER,
+        cycle_controls={"threshold": 1e-5},
+        image_data_variables_keep=["sky_residual", "sky_model", "primary_beam"],
+    )
+    again, corrected = finished.copy(deep=True), finished.copy(deep=True)
+    options = {"primary_beam_limit": 0.05}
+    restore_image(again, restoration_output="both", **options)
+    correct_sky_by_primary_beam(corrected, **options)
+    for image, name in ((again, RESTORED), (again, CORRECTED), (corrected, CORRECTED)):
+        assert image[name].attrs == finished[name].attrs
+        i_and_v = {"polarization": ["I", "V"]}
+        assert image[name].sel(i_and_v).equals(finished[name].sel(i_and_v))
+        np.testing.assert_allclose(image[name], finished[name], rtol=0, atol=1e-15)

@@ -202,9 +202,16 @@ def _of_plane(values, row, stokes):
         return None
 
 
+def _has_fit(row):
+    """Whether a model update has fitted listed point sources to a plane."""
+    return bool(np.any(_list(row.get("n_fitted_point_sources")) > 0))
+
+
 def _idle_text(record, images):
-    """The planes without an iteration in words, ``""`` if there are none."""
-    idle = record[~(record["iter_total"] > 0)]
+    """The planes without an iteration and without a fit of listed point sources in words,
+    ``""`` if there are none."""
+    has_fit = np.array([_has_fit(row) for _, row in record.iterrows()], dtype=bool)
+    idle = record[~(record["iter_total"] > 0) & ~has_fit]
     return ", ".join(
         plane_name(label)
         # The planes of all Taylor terms have one record.
@@ -338,7 +345,7 @@ def _add_cycles(document, record, threshold, stokes, images):
     for _, row in chosen.iterrows():
         start = _list(row.get("start_peakres"))
         channel = f"channel {int(row['chan'])}"
-        if not start.size or not row.get("iter_total"):
+        if not start.size or not (row.get("iter_total") or _has_fit(row)):
             continue
         n_updates = start.size
         planes.append(

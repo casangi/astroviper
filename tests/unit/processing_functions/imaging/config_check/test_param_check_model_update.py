@@ -111,6 +111,57 @@ def test_the_planes_at_once_are_a_count_or_none(value):
         check_model_update({"n_planes_at_once": value}, mode=CUBE_SINGLE_FIELD)
 
 
+@pytest.mark.parametrize(
+    "changed, error, message",
+    [
+        ({"beam_models": None}, ValueError, "can only be used with beam_models"),
+        (
+            {"output_image_format": "fits"},
+            NotImplementedError,
+            "output_image_format='fits'",
+        ),
+        (
+            {"image_params": {"time_coords": [0.0, 1.0]}},
+            NotImplementedError,
+            "more than one time",
+        ),
+        (
+            {"image_params": {"polarization_coords": ["V"]}},
+            ValueError,
+            r"needs Stokes I in polarization_coords.* got \['V'\]",
+        ),
+    ],
+)
+def test_a_sky_model_that_can_have_no_list_of_point_sources(changed, error, message):
+    """Only a length that somebody asks for is refused."""
+    config = {
+        "beam_models": ["a model"],
+        "image_params": {"polarization_coords": ["I", "Q", "U", "V"]},
+        "cycle_control_params": {"max_point_sources": 5},
+    }
+    check_model_update(config, mode=CUBE_SINGLE_FIELD)
+    with pytest.raises(error, match=f"max_point_sources=5 .*{message}"):
+        check_model_update(config | changed, mode=CUBE_SINGLE_FIELD)
+    for controls in ({"max_point_sources": 0}, {}):
+        config["cycle_control_params"] = controls
+        check_model_update(config | changed, mode=CUBE_SINGLE_FIELD)
+
+
+def test_a_continuum_image_has_no_list_of_point_sources():
+    config = {"deconvolver": "mtmfs", "deconvolve_params": {"max_point_sources": 0}}
+    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+    config["deconvolve_params"]["max_point_sources"] = 5
+    with pytest.raises(ValueError, match="max_point_sources=5 can only .* a cube"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize("length, error", [(2.0, TypeError), (-1, ValueError)])
+def test_the_length_of_the_list_of_point_sources(length, error):
+    config = {"cycle_control_params": {"max_point_sources": length}}
+    with pytest.raises(error, match=f"max_point_sources must be .*got {length}"):
+        check_model_update(config, mode=CUBE_SINGLE_FIELD)
+
+
 @pytest.mark.parametrize("size", [[0, 32], [32], [[32, 32]]])
 def test_scale_support_rejects_invalid_image_extents(size):
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (

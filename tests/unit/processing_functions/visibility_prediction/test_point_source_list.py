@@ -77,9 +77,13 @@ def test_each_channel_has_its_own_list(img_xds):
     assert np.isnan(ra_dec.values[0, 0, 1:]).all()
     for channel, given in enumerate((second, first)):
         found = point_sources_of_channel(img_xds, (0, channel))
-        # The image has no U.
-        np.testing.assert_array_equal(found.flux, given.flux * [1.0, 1.0, 0.0, 1.0])
+        i_q_v = [0, 1, 3]
+        np.testing.assert_array_equal(found.flux[:, i_q_v], given.flux[:, i_q_v])
         np.testing.assert_array_equal(found.ra_dec, given.ra_dec)
+        # The image has no U. It is 0 relative to its axis m, not relative to north.
+        of_axes = turn_point_source_flux(found, field.CENTER, to_north=False)
+        np.testing.assert_allclose(of_axes[:, 2], 0.0, atol=1e-12)
+        assert np.abs(found.flux[:, 2]).min() > 0.01
 
     # A list for a sky model that is there already.
     img_xds.SKY_MODEL.values[..., 3, 4] = 2.0

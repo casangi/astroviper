@@ -6,6 +6,24 @@ from astroviper.processing_functions.imaging.config_check.common import (
     makes_channel_images,
     require_mapping,
 )
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    can_have_point_sources,
+    complete_cycle_control_params,
+)
+
+
+def _has_point_sources(config, mode):
+    """Whether the sky model of a run has a list of point sources, also by default."""
+    if mode.imaging_kind != "cube":
+        return False
+    controls = complete_cycle_control_params(
+        config.get("cycle_control_params") or {},
+        wide_field=config.get("beam_models") is not None,
+        has_point_sources=can_have_point_sources(
+            config.get("image_params", {}), config.get("output_image_format", "zarr")
+        ),
+    )
+    return controls.get("max_point_sources", 0) > 0
 
 
 def check_kept_variables(
@@ -87,12 +105,11 @@ def check_kept_variables(
             )
 
         # --- List of point sources ---
-        # No model update of an imager puts sources into such a list.
         listed = requested & {"point_source_flux", "point_source_ra_dec"}
-        if listed:
+        if listed and not _has_point_sources(config, mode):
             raise ValueError(
-                f"The imagers do not make the variables {sorted(listed)}: their sky model "
-                "has no list of point sources."
+                f"The run does not make the variables {sorted(listed)}: without "
+                "max_point_sources its sky model has no list of point sources."
             )
 
         # --- Restoration-dependent products ---

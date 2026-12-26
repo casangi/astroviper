@@ -154,28 +154,37 @@ def test_the_pole_inside_of_the_image(basis):
     assert max(error.values()) < 1e-6, error
 
 
-@pytest.mark.parametrize("basis", CENTERS)
-def test_listed_point_sources_between_the_pixels(basis, monkeypatch):
-    """Beside sources on pixels, with the pole inside of the image. In the first model update
-    Stokes I of the list is a fifth too large, and then it is right."""
+@pytest.mark.parametrize(
+    "basis, deconvolver", [("circular", "hogbom"), ("linear", "asp")]
+)
+def test_point_sources_between_the_pixels(basis, deconvolver):
+    """Beside sources on pixels, with the pole inside of the image, where north turns fast
+    from one source to the next. Two sources are 1.2 clean beams apart, and one is where the
+    primary beam is 0.3. Without a list 30 imaging cycles leave a residual of 1e-5 and errors
+    of 6e-3 in the restored image, and with Asp more."""
     center = _below_the_pole(1.6)
-    listed = [
+    between = [
         ((25.4, 36.3), (2.0, 0.3, -0.2, -0.05)),
         ((12.7, 45.5), (0.5, -0.1, 0.1, 0.06)),
+        ((14.2, 50.1), (0.1, 0.01, 0.02, -0.01)),
+        ((6.2, 8.7), (0.3, -0.02, 0.03, 0.01)),
     ]
-    sources = [*field.SOURCES, *listed]
-    field.list_in_model_updates(monkeypatch, "cube_single_field", listed, center=center)
+    sources = [*field.SOURCES, *between]
     img_xds, timing_df, record = field.image(
         [field.observe(basis, center=center, sources=sources)],
         basis,
         center,
         gridder="w_projection",
-        cycle_controls={"min_psf_fraction": 0.5, "max_psf_fraction": 0.5},
+        deconvolver=deconvolver,
     )
     error = _largest(field.errors(img_xds, sources))
     assert max(error.values()) < 1e-6, error
+    assert field.errors_of_places(img_xds, sources).max() < 1e-5
+    assert timing_df.n_cycles.item() <= 12
     assert timing_df["T_point_sources"].item() > 0.0
-    assert {fields["model_step"] for fields in record.values()} == {1.0}
+    assert timing_df["T_fit_point_sources"].item() > 0.0
+    for fields in record.values():
+        assert fields["n_listed_point_sources"][-1] == len(sources)
 
 
 @pytest.mark.parametrize("restore", [False, True])
@@ -195,7 +204,9 @@ def test_images_without_a_cycle_are_relative_to_north_too(restore):
     np.testing.assert_allclose(
         at_source.SKY_RESIDUAL / at_source.PRIMARY_BEAM, flux, atol=3e-3
     )
+    # The sky model is there, without a source.
     assert not img_xds.SKY_MODEL.any()
+    assert img_xds.POINT_SOURCE_FLUX.isnull().all()
     assert timing_df["T_polarization_to_north"].item() > 0.0
     assert ("SKY_RESTORED" in img_xds) == restore
     if restore:
@@ -210,7 +221,11 @@ def test_cycles_relative_to_north_lead_to_the_same_images_far_from_the_pole(
     """There north turns so little from a source to its sidelobes that the cycles repair
     the difference. The restored image is compared at the sources: beside them the clean
     beam holds the angle from the axis m, or that from north."""
-    data, options = [_observation("circular")], {"gridder": "direct_fourier_transform"}
+    data = [_observation("circular")]
+    options = {
+        "gridder": "direct_fourier_transform",
+        "cycle_controls": {"max_point_sources": 0},
+    }
     images = [field.image(data, **options)[0]]
 
     apply_flat_noise_matrix = weight_matrix.apply_flat_noise_matrix
@@ -329,19 +344,25 @@ def test_the_order_of_the_correlations(with_beam_models):
         xr.testing.assert_allclose(img_xds, expected, rtol=1e-9, atol=1e-12)
 
 
-@pytest.mark.parametrize("basis, stokes", [("circular", "IV"), ("linear", "IQ")])
-def test_two_correlations(basis, stokes):
+@pytest.mark.parametrize(
+    "basis, stokes, arcmin",
+    [("circular", "IV", None), ("linear", "IQ", None), ("linear", "IQ", 1.6)],
+)
+def test_two_correlations(basis, stokes, arcmin):
     """They do not tell the other two Stokes parameters. These are 0 here, U relative to the
-    axis m of the image: relative to north it has a small value."""
-    axis_m = field.angle_of_axis_m(field.CENTER)
+    axis m of the image: relative to north it has a small value, and a large one with the pole
+    in the image."""
+    center = _below_the_pole(arcmin) if arcmin else field.CENTER
+    axis_m = field.angle_of_axis_m(center)
     sources = []
     for pixel, (i, q, _, v) in field.SOURCES:
         linear = q * ("Q" in stokes) * np.exp(2j * axis_m[pixel])
         flux = (i, linear.real, linear.imag, v * ("V" in stokes))
         sources.append((pixel, flux))
     img_xds, _, _ = field.image(
-        [field.observe(basis, order=(0, 3), sources=sources)],
+        [field.observe(basis, order=(0, 3), center=center, sources=sources)],
         basis,
+        center,
         stokes=stokes,
         gridder="w_projection",
     )
@@ -443,7 +464,7 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
         residual = max(fields["peakres_nomask"][-1] for fields in record.values())
         return residual, record, [text for text in messages if "sky_components" in text]
 
-    not_cleaned = {"primary_beam_limit": 0.2}
+    not_cleaned = {"primary_beam_limit": 0.2, "max_point_sources": 0}
     residual, record, (message,) = cycles(not_cleaned)
     assert message.startswith("In 1 of 1 image channels ")
     fields = record.pop((0, 0, 0))
@@ -458,11 +479,12 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
     )
     assert fields["uncleaned_primary_beam"] == pytest.approx(0.153, abs=1e-3)
 
-    residual, _, messages_of_all = cycles({"primary_beam_limit": 0.05})
+    all_cleaned = {"primary_beam_limit": 0.05, "max_point_sources": 0}
+    residual, _, messages_of_all = cycles(all_cleaned)
     assert residual < 1e-6 * 20.0 and messages_of_all == []
     # An automatic mask of positive sources leaves out the negative one for another reason.
     positive = {"negative_threshold": 0.0}
-    automatic = cycles({"primary_beam_limit": 0.05}, auto_mask_params=positive)
+    automatic = cycles(all_cleaned, auto_mask_params=positive)
     assert automatic[0] > 0.1 and automatic[2] == []
     # The mask of a user says itself what is cleaned.
     clean_mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
@@ -483,7 +505,11 @@ def test_the_residual_that_tells_of_a_source_that_is_not_cleaned(monkeypatch):
         messages.clear()
         _, _, record = field.image(
             [field.observe(sources=[*field.SOURCES, *sources])],
-            cycle_controls={"primary_beam_limit": 0.2, "threshold": threshold},
+            cycle_controls={
+                "primary_beam_limit": 0.2,
+                "threshold": threshold,
+                "max_point_sources": 0,
+            },
             restore=False,
         )
         texts = [text for text in messages if "sky_components" in text]
@@ -579,7 +605,12 @@ def test_q_u_and_v_do_not_wait_for_a_stokes_i_that_hardly_falls():
     residual of I has not become much smaller for two residual updates in a row."""
     _, _, record = field.image(
         [_observation("circular")],
-        cycle_controls={"gain": 0.01, "max_iter_per_cycle": 1, "max_cycles": 6},
+        cycle_controls={
+            "gain": 0.01,
+            "max_iter_per_cycle": 1,
+            "max_cycles": 6,
+            "max_point_sources": 0,
+        },
         restore=False,
     )
     psf_fraction = field.CYCLE_CONTROLS["max_psf_fraction"]
@@ -606,7 +637,11 @@ def test_the_cycles_end_where_the_model_can_not_change_any_more():
     def image(max_cycles):
         img_xds, timing_df, record = field.image(
             [ms_xdt],
-            cycle_controls={"threshold": 0.0, "max_cycles": max_cycles},
+            cycle_controls={
+                "threshold": 0.0,
+                "max_cycles": max_cycles,
+                "max_point_sources": 0,
+            },
             single_precision_image=True,
             restore=False,
         )
@@ -625,10 +660,10 @@ def test_the_cycles_end_where_the_model_can_not_change_any_more():
 
 
 def test_a_crowded_field():
-    """Twelve sources of 1 Jy to 1 mJy, one to two beams apart. The sidelobes of the strong ones
-    move the peaks of the faint ones. If a model update has one level, 37 of them are needed,
-    1653 pixels have a component at the end, and the errors of the restored image are
-    1.6e-4 Jy."""
+    """Twelve sources of 1 Jy to 1 mJy on pixels, one to two beams apart. The sidelobes of the
+    strong ones move the peaks of the faint ones. If a model update has one level, 37 of them
+    are needed, 1653 pixels have a component at the end, and the errors of the restored image
+    are 1.6e-4 Jy."""
     rng = np.random.default_rng(1)
     places = [(8 * i, 8 * j) for i in range(1, 6) for j in range(1, 8)]
     pixels = rng.permutation(places)[:12] + rng.integers(-2, 3, (12, 2))
@@ -644,6 +679,7 @@ def test_a_crowded_field():
             "threshold": 1e-6,
             "min_psf_fraction": 0.5,
             "max_psf_fraction": 0.5,
+            "max_point_sources": 0,
         },
     )
     assert timing_df.n_cycles.item() < 18
@@ -666,6 +702,7 @@ def test_the_automatic_mask_of_a_faint_polarization_plane(noise_threshold, flux)
     ]
     img_xds, _, record = field.image(
         [field.observe(sources=sources)],
+        cycle_controls={"max_point_sources": 0},
         auto_mask_params={
             "sidelobe_threshold": 0.2,
             "noise_threshold": noise_threshold,
@@ -736,7 +773,9 @@ def test_beams_that_end_where_they_have_power(
     center = CENTERS[basis]
     beam_models, beams = _beams_that_end(ends, basis)
     observation = field.observe(basis, center=center, n_time=n_time, models=beam_models)
-    img_xds, _, _ = field.image([observation], basis, center, **{**beams, **options})
+    img_xds, _, record = field.image(
+        [observation], basis, center, **{**beams, **options}
+    )
     error = _largest(field.errors(img_xds))
     assert max(error.values()) < 1e-6, error
     beam = img_xds.PRIMARY_BEAM.values
@@ -749,8 +788,8 @@ def test_beams_that_end_where_they_have_power(
     np.testing.assert_array_equal(
         img_xds.MASK, beam >= (0.005 if "clean_mask" in options else 0.05)
     )
-    components = np.count_nonzero(img_xds.SKY_MODEL.any(dim="polarization"))
-    assert components == len(field.SOURCES)
+    assert record[0, 0, 0]["n_listed_point_sources"][-1] == len(field.SOURCES)
+    assert np.count_nonzero(img_xds.SKY_MODEL.any(dim="polarization")) < 5
     np.testing.assert_array_equal(
         np.isnan(img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED), beam < 0.05
     )
@@ -779,7 +818,7 @@ def test_the_pointing_of_an_antenna_without_data_changes_nothing(
         field.image(
             [ms_xdt],
             gridder=gridder,
-            cycle_controls={"max_cycles": 2},
+            cycle_controls={"max_cycles": 2, "max_point_sources": 2},
             visibility_prediction_params={
                 "n_dft_pixels": 1,
                 "convolution_function_tolerance": 1e-3,
@@ -882,6 +921,7 @@ def test_a_degridder_predicts_the_faint_pixels(basis, gridder, jones_matrices):
             "threshold": 2e-8,
             "min_psf_fraction": 0.1,
             "max_psf_fraction": 0.1,
+            "max_point_sources": 0,
         },
         visibility_prediction_params={
             "n_dft_pixels": 13,
@@ -913,6 +953,7 @@ def test_the_automatic_mask_has_the_sources_of_both_signs():
         field.image(
             [_observation("circular")],
             gridder="direct_fourier_transform",
+            cycle_controls={"max_point_sources": 0},
             auto_mask_params=auto_mask_params,
         )[0]
         for auto_mask_params in ({}, {"negative_threshold": 0.0})

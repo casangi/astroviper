@@ -50,7 +50,9 @@ ITERATION_HISTORY_FIELDS = (
 # The components of each kind a model update subtracted, per plane: points
 # and scale components for every deconvolver, the rest for Asp (its residual
 # shaped and significance components, its Hogbom runs and what started them).
-# The last one counts the windows of a mosaic in which the deconvolver diverged.
+# Then the windows of a mosaic in which the deconvolver diverged, the point sources in the
+# list of the sky model after the model update, and those that its fit has changed
+# (max_point_sources).
 COMPONENT_COUNT_FIELDS = (
     "n_point_components",
     "n_scale_components",
@@ -61,6 +63,8 @@ COMPONENT_COUNT_FIELDS = (
     "n_switch_point_scales",
     "n_switch_fused",
     "n_diverged_windows",
+    "n_listed_point_sources",
+    "n_fitted_point_sources",
 )
 
 # The sums of the positive and of the negative model pixels after each model
@@ -73,8 +77,13 @@ MODEL_FLUX_SIGN_FIELDS = ("model_flux_positive", "model_flux_negative")
 # that take_model_step has kept.
 CHI_SQUARED_FIELDS = ("chi_squared", "n_valid", "chi_squared_kept")
 
-# Seconds of the residual update a cycle starts with and of its model update.
-CYCLE_TIMING_FIELDS = ("t_residual_update", "t_model_update")
+# Seconds of the residual update a cycle starts with, of its model update, and of the fit of
+# the listed point sources in it (max_point_sources).
+CYCLE_TIMING_FIELDS = (
+    "t_residual_update",
+    "t_model_update",
+    "t_fit_point_sources",
+)
 
 # Fields that accumulate as lists (per-cycle measurements). The residual
 # statistics (RESIDUAL_STATISTICS) are those of the residual each model

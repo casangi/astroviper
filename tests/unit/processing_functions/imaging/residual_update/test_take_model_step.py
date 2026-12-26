@@ -207,7 +207,8 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
 
 def test_a_list_of_point_sources_that_is_three_times_too_bright():
     """In Stokes I, with the pole inside of the image. The brightest source is where the
-    primary beam is 0.6."""
+    primary beam is 0.6. In the other planes only the leakage of Stokes I changes, so they
+    keep the same part, and the mixed images are right in all planes."""
     pixels = [(9.7, 43.2), (25.4, 30.3), (33.5, 12.1)]
     flux = np.array(
         [(2.0, -0.15, 0.1, -0.05), (0.5, 0.05, 0.02, 0.04), (0.3, 0.0, 0.0, 0.0)]
@@ -236,14 +237,15 @@ def test_a_list_of_point_sources_that_is_three_times_too_bright():
     of_the_part = img_xds.SKY_RESIDUAL.values[0, 0].copy()
 
     np.testing.assert_allclose(part[0, 0, 0], 1.0 / 3.0, rtol=1e-3)
-    assert np.all(part[0, 0, 1:] == 1.0)
+    assert np.all(part[0, 0, 1:] == part[0, 0, 0])
+    assert np.all(excess[0, 0, 1:] == 0.0)
     found = point_sources_of_channel(img_xds, (0, 0))
     np.testing.assert_array_equal(found.ra_dec, ra_dec)
     np.testing.assert_allclose(
         found.flux, flux * [3.0 * part[0, 0, 0], 1.0, 1.0, 1.0], rtol=1e-12
     )
     assert not img_xds.SKY_MODEL.any()
-    np.testing.assert_allclose(of_the_part[0], residual_image()[0], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(of_the_part, residual_image(), rtol=0, atol=1e-10)
     # The visibilities also hold the leakage of what is missing in I.
     decrease = excess[0, 0, 0] / products["normalization_xds"].SENSITIVITY[0, 0] ** 2
     assert chi_squared - img_xds.CHI_SQUARED.item() == pytest.approx(decrease, rel=0.03)
@@ -406,6 +408,36 @@ def test_the_part_of_a_change_of_the_list_that_stays():
         np.testing.assert_array_equal(of_list, given[:3])
 
 
+def test_small_steps_across_the_middle_between_two_pixels(monkeypatch):
+    """Most of the sources lie in the middle between two pixels. So the nearest pixel of a
+    source can change also with the last small steps, which are shorter than 1e-5 pixels. All
+    model updates go the right way, and the cycles end at the threshold."""
+    sources = [
+        ((20, 40), (1.0, 0.1, 0.0, 0.0)),
+        ((30.5, 22.5), (1.0, 0.0, 0.05, 0.0)),
+        ((36.5, 45), (1.0, 0.0, 0.0, 0.02)),
+        ((12, 12.5), (0.5, 0.0, 0.0, 0.0)),
+        ((27, 49.5), (0.5, 0.0, -0.03, 0.0)),
+    ]
+    slopes, part_to_keep = [], take_model_step._part_to_keep
+
+    def recorded(b_0, b_1):
+        slopes.append(b_0)
+        return part_to_keep(b_0, b_1)
+
+    monkeypatch.setattr(take_model_step, "_part_to_keep", recorded)
+    img_xds, timing_df, record = field.image(
+        [field.observe(sources=sources)],
+        deconvolver="asp",
+        cycle_controls={"threshold": 1e-6},
+    )
+    of_intensity = slopes[::4]
+    assert len(of_intensity) == timing_df.n_cycles.item()
+    assert min(of_intensity) > 0.0
+    assert {fields["stop_code"].imaging for fields in record.values()} == {2}
+    assert field.errors(img_xds, sources)["restored"].max() < 2e-6
+
+
 def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
     """A Gaussian blob of 3 arcmin in a mosaic, cleaned down to the sidelobes with one PSF
     for the whole image. With whole changes the restored image is at its best after two
@@ -508,6 +540,7 @@ def test_a_plane_whose_change_has_no_useful_part_stops(measurement_set, monkeypa
         gridder="w_projection",
         cycle_controls={
             "max_cycles": 6,
+            "max_point_sources": 0,
             "polarization_threshold_fraction": 0.0,
             "refinement_fraction": None,
         },
@@ -522,6 +555,38 @@ def test_a_plane_whose_change_has_no_useful_part_stops(measurement_set, monkeypa
         assert np.all(np.array(fields["iter_done"][2:-1]) == 0) == is_q
     error = field.errors(img_xds)["residual"][0]
     assert error[0] < 0.1 * error[1]
+
+
+def test_a_change_that_is_rejected_in_the_last_model_update(
+    measurement_set, monkeypatch
+):
+    """V changes the wrong way there, when the other planes have stopped. The images are made
+    again without this change, which does not count as a second one in a row: the run has
+    ended by ``max_cycles``, and V has not diverged."""
+    n_updates, model_update = [], IMAGERS["cube_single_field"].model_update
+
+    def with_a_wrong_end(img_xds, *args, **kwargs):
+        n_updates.append(1)
+        before = img_xds.copy(deep=True)
+        result = model_update(img_xds, *args, **kwargs)
+        if len(n_updates) == 4:
+            for name in ("SKY_MODEL", "POINT_SOURCE_FLUX"):
+                in_v = img_xds[name].values[0, 0, 3]
+                in_v[:] = 2.0 * before[name].values[0, 0, 3] - in_v
+        return result
+
+    _replace_method(monkeypatch, "cube_single_field", "model_update", with_a_wrong_end)
+    _, _, record = field.image(
+        [measurement_set],
+        gridder="w_projection",
+        cycle_controls={
+            "max_cycles": 4,
+            "threshold": [1e-2, 1e-2, 1e-2, 1e-7],
+            "polarization_threshold_fraction": 0.0,
+        },
+    )
+    assert [record[0, pol, 0]["model_step"] for pol in range(4)] == [1.0, 1.0, 1.0, 0.0]
+    assert [record[0, pol, 0]["stop_code"].imaging for pol in range(4)] == [2, 2, 2, 9]
 
 
 def test_the_residual_of_a_shortened_change_leaves_no_trace(
@@ -567,6 +632,7 @@ def test_the_residual_of_a_shortened_change_leaves_no_trace(
         gridder="w_projection",
         cycle_controls={
             "max_cycles": 3,
+            "max_point_sources": 0,
             "entropy_stop": True,
             "polarization_threshold_fraction": 0.05,
         },

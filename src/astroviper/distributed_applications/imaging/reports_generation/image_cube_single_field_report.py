@@ -39,8 +39,10 @@ def image_cube_single_field_report(
        with the value of each pixel that is farthest from 0 over the channels; the primary
        beam, that of a mosaic with its phase centres, epochs and integrations
        (:func:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report.add_phase_centers`);
-       and the brightest sources with their places, brightness, polarization, cut-outs and,
-       for more than 3 channels, spectra;
+       the brightest sources with their places, brightness, polarization, cut-outs and,
+       for more than 3 channels, spectra; and the point sources that the sky model lists
+       beside its pixels (``max_point_sources``), with their places, flux and polarization
+       (:func:`~astroviper.distributed_applications.imaging.reports_generation.point_source_report.add_listed_sources`);
     4. their quality: the pixels of the residual against the noise, the noise at each place
        of a mosaic
        (:func:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report.add_noise_map`),

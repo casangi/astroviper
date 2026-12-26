@@ -1,4 +1,5 @@
 import functools
+import time
 
 import numpy as np
 import toolviper.utils.logger as logger
@@ -9,10 +10,19 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers import (
     aspclean,
     hogbom,
 )
+from astroviper.processing_functions.imaging.model_update.fit_point_sources import (
+    fit_point_sources,
+)
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    record_cycle_time,
+)
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     COMPONENT_COUNT_FIELDS,
     ITERATION_HISTORY_FIELDS,
     add_to_imaging_dict,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    point_source_flux_by_sign,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -95,6 +105,11 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           (:mod:`~astroviper.processing_functions.imaging.model_update.model_update_levels`),
           as the cycle controller sets it. Hogbom only, read by
           :func:`deconvolve` only. Without it a model update has one level.
+        - ``max_point_sources`` : int, length of the list of point sources
+          between the pixels
+          (:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`).
+          Above 0 a model update fits them first. Read by :func:`deconvolve`
+          only. Without it the sky model has no list.
         - ``primary_beam_limit`` : float in ``[0, 1]``, primary-beam mask
           cutoff: no pixel with a smaller primary beam is cleaned (used to build the
           deconvolution mask, *not* the deconvolver stopping threshold).
@@ -399,9 +414,8 @@ def starting_statistics(
         Name of the modified output data group whose ``"sky"`` key
         resolves to the starting model variable.
     zero_model : bool
-        If ``True``, the starting model is assumed to be all zeros and
-        ``start_model_flux`` is filled with zeros without reading
-        ``model_arr``.
+        If ``True``, the pixels of the starting model are assumed to be all
+        zeros and are not read for ``start_model_flux``.
     processing_function_threads : int, optional
         Number of planes at a time.
 
@@ -409,7 +423,9 @@ def starting_statistics(
     -------
     dict
         Dictionary with keys ``start_peakres``, ``start_peakres_nomask``,
-        and ``start_model_flux`` — each a ``(nt, nf, np)`` float64 array.
+        and ``start_model_flux`` — each a ``(nt, nf, np)`` float64 array. The
+        model flux is that of the pixels and of the listed point sources, these
+        times the primary beam.
         Suitable for merging into the ``selected_calculations`` argument
         of :func:`create_imaging_dict`.
     """
@@ -427,6 +443,11 @@ def starting_statistics(
         mask_arr,
         None if zero_model else model_arr,
         processing_function_threads,
+    )
+    start_model_flux += sum(
+        point_source_flux_by_sign(
+            img_xds, image_data_group_in_name, image_data_group_out_name
+        )
     )
     return {
         "start_peakres": start_peakres,
@@ -491,8 +512,11 @@ def create_imaging_dict(
         ``iteration_component_scale`` and ``iteration_component_flux``),
         nested lists indexed ``[t][f][p]`` of 1-D float64 arrays with one
         value per component (see :func:`hogbom_clean`); every plane's entry
-        gets its arrays and ``iteration_model_flux``, its
-        ``start_model_flux`` plus the cumulative sum of its component fluxes.
+        gets its arrays and ``iteration_model_flux``, its model flux when the
+        iterations started plus the cumulative sum of its component fluxes.
+        This model flux is ``model_flux_before_iterations``, an
+        ``(nt, nf, np)`` array, and ``start_model_flux`` without it: the fit
+        of the listed point sources comes before the iterations.
         The component counts of the deconvolver
         (:data:`~astroviper.processing_functions.imaging.utils.imaging_dict.COMPONENT_COUNT_FIELDS`),
         ``(nt, nf, np)`` int arrays, are recorded per plane as well.
@@ -549,6 +573,16 @@ def create_imaging_dict(
     )
     peakres, peakres_nomask, model_flux = _peaks_and_model_flux(
         residual_arr, mask_arr, model_arr, processing_function_threads
+    )
+    # The model flux is that of the pixels and of the listed point sources.
+    listed_positive, listed_negative = point_source_flux_by_sign(
+        img_xds, image_data_group_in_name, image_data_group_out_name
+    )
+    model_flux_positive += listed_positive
+    model_flux_negative += listed_negative
+    model_flux += listed_positive + listed_negative
+    model_flux_before_iterations = selected_calculations.get(
+        "model_flux_before_iterations", start_model_flux
     )
     if stop_code is not None:
         from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -622,7 +656,7 @@ def create_imaging_dict(
                 for field, history in iteration_history.items():
                     returnvals[field] = history[tt][nn][pp]
                 if iteration_history:
-                    returnvals["iteration_model_flux"] = start_model_flux[
+                    returnvals["iteration_model_flux"] = model_flux_before_iterations[
                         tt, nn, pp
                     ] + np.cumsum(returnvals["iteration_component_flux"])
                 for field, counts in component_counts.items():
@@ -755,6 +789,14 @@ def deconvolve(
       with its own PSF
       (:func:`~astroviper.processing_functions.imaging.model_update.model_update_by_regions.model_update_by_regions`),
       and the PSF of the image is not used.
+    - With ``deconvolve_params["max_point_sources"]`` above 0 the point sources
+      between the pixels are fitted first
+      (:func:`~astroviper.processing_functions.imaging.model_update.fit_point_sources.fit_point_sources`).
+      This changes the list of the sky model, which it makes if there is none, the
+      residual, and the pixels of the model where a new source takes the place of
+      components. The deconvolver cleans what is left, down to a level that can be
+      above ``threshold_per_cycle``. The image needs Stokes I and flat noise, as
+      the imager with beam models makes it (``sky_convention``).
     - Deconvolution is performed independently on each
       ``(time, frequency, polarization)`` plane; parallelization across
       planes happens inside the C++ binding.
@@ -918,6 +960,44 @@ def deconvolve(
         processing_function_threads=processing_function_threads,
     )
 
+    limits = _per_plane_per_cycle_limits(
+        deconvolve_params, *residual_arr.shape[:3], np.float64
+    )
+
+    # The point sources between the pixels come first. The deconvolver cleans what is left.
+    of_point_sources = {}
+    if deconvolve_params.get("max_point_sources"):
+        start = time.time()
+        of_point_sources = fit_point_sources(
+            img_xds,
+            psf_arr,
+            _mask_in_box(mask_arr, deconvolve_params["clean_box"], residual_arr.shape),
+            limits[1],
+            limits[0] > 0,
+            deconvolve_params,
+            processing_function_threads,
+            image_data_group_in_name,
+            image_data_group_out_name,
+        )
+        threshold_per_cycle = of_point_sources.pop("threshold_per_cycle")
+        lower = deconvolve_params.get("refinement_threshold_per_cycle")
+        if lower is not None:
+            # A plane with one level keeps one.
+            deconvolve_params["refinement_threshold_per_cycle"] = np.where(
+                lower < limits[1], lower, threshold_per_cycle
+            )
+        deconvolve_params["threshold_per_cycle"] = threshold_per_cycle
+        limits = limits[0], threshold_per_cycle
+        t_fit_point_sources = time.time() - start
+        if deconvolve_params.get("record_iteration_history"):
+            start_stats["model_flux_before_iterations"] = sum(
+                imgstats.cube_flux_by_sign(model_arr, processing_function_threads)
+            ) + sum(
+                point_source_flux_by_sign(
+                    img_xds, image_data_group_in_name, image_data_group_out_name
+                )
+            )
+
     # Drive the CLEAN loop in C++. The helper owns the full
     # (time, frequency, polarization) iteration and the parallel worker
     # pool.
@@ -965,9 +1045,6 @@ def deconvolve(
             input_checked=True,
         )
 
-    limits = _per_plane_per_cycle_limits(
-        deconvolve_params, *residual_arr.shape[:3], np.float64
-    )
     refinement_threshold = deconvolve_params.get("refinement_threshold_per_cycle")
     if refinement_threshold is None:
         results = clean(mask_arr, *limits)
@@ -999,6 +1076,7 @@ def deconvolve(
     # Every Hogbom component is a point.
     results.setdefault("n_point_components", iters)
     results.setdefault("n_scale_components", np.zeros_like(iters))
+    results.update(of_point_sources)
     stop_code = np.asarray(results["stop_code"], dtype=int)
     diverged = results.get("diverged", None)
     if diverged is not None:
@@ -1031,6 +1109,8 @@ def deconvolve(
         },
         processing_function_threads=processing_function_threads,
     )
+    if of_point_sources:
+        record_cycle_time(imaging_dict, "t_fit_point_sources", t_fit_point_sources)
     return imaging_dict
 
 

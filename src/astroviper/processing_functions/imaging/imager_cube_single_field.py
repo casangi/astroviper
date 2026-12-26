@@ -409,12 +409,16 @@ class ImagerCubeSingleField(ImagerCube):
         if not model_exists:
             # No model update ran. Make what one without components would have
             # left, so that every channel of a node task holds the same
-            # variables: a zero model, as continuum imaging writes, and, when a
+            # variables: a zero model, as continuum imaging writes, with an
+            # empty list of point sources if it can have one, and, when a
             # model update could run, the mask it would have made.
             import xarray as xr
 
             from astroviper.processing_functions.image_analysis.make_mask import (
                 make_mask,
+            )
+            from astroviper.processing_functions.visibility_prediction.point_source_list import (
+                make_point_source_list,
             )
             from astroviper.utils.data_group_tools import (
                 create_data_groups_in_and_out,
@@ -447,6 +451,10 @@ class ImagerCubeSingleField(ImagerCube):
             modify_data_groups_xds(
                 img_xds, "model", model_group, description="Created model."
             )
+            if cycle_control_params.get("max_point_sources"):
+                make_point_source_list(
+                    img_xds, cycle_control_params["max_point_sources"]
+                )
 
         restore_return_df = None
         if restore:
@@ -482,24 +490,13 @@ class ImagerCubeSingleField(ImagerCube):
 
         import pandas as pd
 
-        from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources import (
-            add_point_sources,
-        )
         from astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north import (
             turn_polarization_to_north,
         )
-        from astroviper.processing_functions.visibility_prediction.point_source_list import (
-            has_point_source_list,
-        )
 
-        timing = {}
-        if restore and has_point_source_list(img_xds):
-            start = time.time()
-            add_point_sources(img_xds, restoring_beam)
-            timing["T_point_sources"] = [time.time() - start]
         start = time.time()
         turn_polarization_to_north(
             img_xds, processing_function_threads=processing_function_threads
         )
-        timing["T_polarization_to_north"] = [time.time() - start]
-        return pd.concat([restore_return_df, pd.DataFrame(timing)], axis=1)
+        timing = pd.DataFrame({"T_polarization_to_north": [time.time() - start]})
+        return pd.concat([restore_return_df, timing], axis=1)

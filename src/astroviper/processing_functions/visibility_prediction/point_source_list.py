@@ -35,6 +35,10 @@ import xarray as xr
 
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     meridian_convergence,
+    sin_project,
+)
+from astroviper.processing_functions.image_analysis.image_values_at import (
+    image_values_at,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
@@ -60,7 +64,9 @@ class PointSources(NamedTuple):
     """The listed point sources of one channel."""
 
     #: ``[n_source, 4]``, Jy, the Stokes parameters I, Q, U and V of the sky, Q and U
-    #: relative to north at the source. One that the image does not have is 0.
+    #: relative to north at the source. One that the image does not have is 0, as on its
+    #: pixels: Q or U without the other one is 0 relative to the axis ``m`` of the image, or
+    #: relative to north in a simulated sky, whose pixels refer to north.
     flux: np.ndarray
     #: ``[n_source, 2]``, rad.
     ra_dec: np.ndarray
@@ -239,9 +245,20 @@ def point_sources_of_channel(
             "The flux or the place of a listed point source is not finite in channel "
             f"{channel} (time, frequency), at the places {not_finite.tolist()} of the list."
         )
-    flux = np.zeros((np.count_nonzero(is_used), len(STOKES)))
-    flux[:, _planes_of_image(img_xds)] = of_planes[is_used]
-    return PointSources(flux, ra_dec[is_used])
+    flux, ra_dec = np.zeros((np.count_nonzero(is_used), len(STOKES))), ra_dec[is_used]
+    planes = _planes_of_image(img_xds)
+    flux[:, planes] = of_planes[is_used]
+    q, u = STOKES.index("Q"), STOKES.index("U")
+    has_one = (q in planes) != (u in planes)
+    if has_one and not pixels_hold_point_sources(img_xds, image_data_group_name):
+        # The other one is 0 relative to the axis m, and so not 0 relative to north.
+        center, _ = image_reference_direction(img_xds)
+        ratio = np.tan(2.0 * meridian_convergence(center, ra_dec))
+        if q in planes:
+            flux[:, u] = flux[:, q] * ratio
+        else:
+            flux[:, q] = -flux[:, u] * ratio
+    return PointSources(flux, ra_dec)
 
 
 def set_point_sources_of_channel(
@@ -278,6 +295,83 @@ def set_point_sources_of_channel(
     of_planes[:n_source] = point_sources.flux[:, _planes_of_image(img_xds)]
     ra_dec[:n_source] = point_sources.ra_dec
     of_planes[n_source:], ra_dec[n_source:] = np.nan, np.nan
+
+
+def point_sources_in_image(
+    point_sources: PointSources,
+    img_xds: xr.Dataset,
+    channel: tuple[int, int],
+    image_data_group_name: str = "residual",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Where point sources lie in an image, and what its planes have of them.
+
+    Parameters
+    ----------
+    point_sources : PointSources
+    img_xds : xarray.Dataset
+        Image in Stokes parameters, with Q and U relative to its axis ``m``.
+    channel : tuple of int
+        The numbers of its time and of its frequency.
+    image_data_group_name : str, optional
+        Data group with the primary beam.
+
+    Returns
+    -------
+    places : numpy.ndarray, [n_source, 2], rad
+        Direction cosines ``l`` and ``m``.
+    flux : numpy.ndarray, [n_source, n_polarization], Jy
+        Flux density in each plane of the image, with Q and U relative to its axis ``m``. It
+        is that of the sky, not times the primary beam.
+    primary_beam : numpy.ndarray, [n_source]
+        The primary beam at the exact place, not at the next pixel. NaN outside of the image.
+    """
+    center, _ = image_reference_direction(img_xds)
+    places = sin_project(center, point_sources.ra_dec)
+    flux = turn_point_source_flux(point_sources, center, to_north=False)
+    name = img_xds.attrs["data_groups"][image_data_group_name]["primary_beam"]
+    # It is the same in all polarization planes.
+    where = dict(zip(("time", "frequency"), channel, strict=True), polarization=0)
+    primary_beam = img_xds[name].isel(where).transpose("l", "m").values
+    of_sources = image_values_at(
+        primary_beam, img_xds.l.values, img_xds.m.values, places
+    )
+    return places, flux[:, _planes_of_image(img_xds)], of_sources
+
+
+def point_source_flux_by_sign(
+    img_xds: xr.Dataset,
+    image_data_group_in_name: str = "residual",
+    image_data_group_out_name: str = "model",
+) -> tuple[np.ndarray, np.ndarray]:
+    """The flux of the listed point sources in the units of the pixels of the sky model.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Flat noise image of the imager with beam models.
+    image_data_group_in_name, image_data_group_out_name : str, optional
+        Data groups of the residual image, with the primary beam, and of the sky model.
+
+    Returns
+    -------
+    positive, negative : numpy.ndarray, [time, frequency, polarization], Jy
+        In each plane the sums of the positive and of the negative flux densities, times the
+        primary beam at the exact places. They are 0 without a list.
+    """
+    sizes = [img_xds.sizes[dim] for dim in ("time", "frequency", "polarization")]
+    positive, negative = np.zeros((2, *sizes))
+    if has_point_source_list(img_xds, image_data_group_out_name):
+        for channel in np.ndindex(*sizes[:2]):
+            listed = point_sources_of_channel(
+                img_xds, channel, image_data_group_out_name
+            )
+            _, flux, primary_beam = point_sources_in_image(
+                listed, img_xds, channel, image_data_group_in_name
+            )
+            flux *= np.nan_to_num(primary_beam)[:, None]
+            positive[channel] = np.maximum(flux, 0.0).sum(axis=0)
+            negative[channel] = np.minimum(flux, 0.0).sum(axis=0)
+    return positive, negative
 
 
 def turn_point_source_flux(

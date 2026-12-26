@@ -30,7 +30,8 @@ def make_empty_image_xds(
     timing,
     **sky_image_options,
 ):
-    """The empty image dataset of a driver, with the data groups of its kept variables.
+    """The empty image dataset of a driver, with the data groups of its kept variables and,
+    for a list of point sources, the coordinate ``sky_dir_label``.
 
     Parameters
     ----------
@@ -87,6 +88,8 @@ def make_empty_image_xds(
             description=f"Created by the {application_name} driver; "
             "populated by its node tasks.",
         )
+    if "point_source_ra_dec" in image_data_variables_keep:
+        img_xds = img_xds.assign_coords(sky_dir_label=["ra", "dec"])
     return img_xds
 
 

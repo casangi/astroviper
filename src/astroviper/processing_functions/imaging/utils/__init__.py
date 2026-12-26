@@ -8,6 +8,7 @@ imaging processing functions but are not themselves imaging science kernels.
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     StopCode,
     build_residual_imaging_dict,
+    can_have_point_sources,
     check_convergence,
     check_refreshed_residual_divergence,
     complete_cycle_control_params,
@@ -87,6 +88,7 @@ __all__ = [
     "resolve_auto_max_cycles",
     "complete_cycle_control_params",
     "make_cycle_control_state_from_params",
+    "can_have_point_sources",
     "check_convergence",
     "check_refreshed_residual_divergence",
     "ensure_planes",

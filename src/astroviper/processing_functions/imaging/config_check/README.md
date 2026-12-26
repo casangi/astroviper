@@ -158,6 +158,11 @@ imager whose model updates have one level (`uses_refinement_fraction = False`) r
 number. It may be above `min_psf_fraction`: the lower level is then `threshold_per_cycle`
 itself.
 
+`max_point_sources` above 0 needs a cube, `beam_models`, Stokes I, one image time and a Zarr
+image (`check_max_point_sources`). Only a number that the caller gives is refused. The default is
+100 where a list is possible and 0 elsewhere (`complete_cycle_control_params`,
+`can_have_point_sources`).
+
 ## Beam models of the antennas
 
 `wide_field.py` has the checks for `beam_models`, in two parts:
@@ -631,9 +636,9 @@ MFS can publish its Taylor UV grids; an explicitly requested sampling grid
 remains in the static cache for final publication after cleaning. Ordinary runs
 retain no extra grid buffers. Cube and MVC reject UV-grid disk requests before
 creating output. MVC does not silently omit requested channel grids.
-No imager makes a list of point sources in its sky model
-(`visibility_prediction/point_source_list.py`), so all of them refuse to keep
-`point_source_flux` and `point_source_ra_dec`.
+An imager without a list of point sources in its sky model (`max_point_sources` is 0, or
+there are no `beam_models`) refuses to keep `point_source_flux` and `point_source_ra_dec`.
+With a list the distributed applications keep both, also if the caller does not ask for them.
 
 Continuum automatic cycle limits are resolved from the first dirty Taylor-zero
 image before convergence is checked. Positive thresholds require no extra

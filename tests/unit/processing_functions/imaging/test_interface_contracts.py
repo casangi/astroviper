@@ -816,7 +816,9 @@ def _cube_residual_update(stages, beam_models=False):
     def check(timing_df):
         assert isinstance(timing_df, pd.DataFrame)
         assert img_xds.SKY_RESIDUAL.attrs == (
-            {"sky_convention": "flat_noise"} if beam_models else {}
+            {"sky_convention": "flat_noise", "linear_polarization_axis": "m"}
+            if beam_models
+            else {}
         )
         assert img_xds.SKY_MODEL.identical(model)
         assert list(timing_df) == [

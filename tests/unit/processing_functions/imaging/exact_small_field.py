@@ -748,26 +748,20 @@ def errors(img_xds, sources=SOURCES):
     Three arrays with the largest error for each channel and Stokes parameter: of the
     residual, of the flux densities of the model, in all pixels and in its list of point
     sources, and of the restored images, with the primary beam correction and without it.
-    A source at a place between the pixels (:func:`source_ra_dec`) must be in the list, if
-    there is one, and not in the pixels. The clean beam keeps the angle of a source from
-    the axis ``m`` of the image, so that from north changes across it.
+    The model can have a source at the centre of a pixel in the pixels and in the list, but
+    one at a place between the pixels (:func:`source_ra_dec`) only in the list. The clean
+    beam keeps the angle of a source from the axis ``m`` of the image, so that from north
+    changes across it.
     """
     planes = img_xds.isel(time=0).transpose("frequency", "polarization", "l", "m", ...)
     stokes = ["IQUV".index(label) for label in planes.polarization.values]
-    model = np.zeros(planes.SKY_MODEL.shape)
     restored, times_beam = np.zeros((2, *planes.SKY_MODEL.shape))
     beam = planes.BEAM_FIT_PARAMS_SKY_RESTORED.values[..., None, None]
     major, minor, angle = np.moveaxis(beam, 2, 0)
     center = tuple(planes.coordinate_system_info["reference_direction"]["data"])
     image_size = planes.SKY_MODEL.shape[2:]
     axis_m = angle_of_axis_m(center, image_size)
-    places_between, flux_between = [], []
     for pixel, flux in sources:
-        if any(number % 1 for number in pixel):
-            places_between.append(source_ra_dec(center, pixel, image_size))
-            flux_between.append(np.array(flux)[stokes])
-        else:
-            model[(..., *pixel)] = np.array(flux)[stokes]
         turn = axis_m - angle_of_axis_m_at(center, pixel, image_size)
         turned = (flux[1] + 1j * flux[2]) * np.exp(2j * turn)
         flux = np.stack(
@@ -785,10 +779,8 @@ def errors(img_xds, sources=SOURCES):
         restored += source
         times_beam += _primary_beam_at(planes, pixel) * source
     strong = planes.PRIMARY_BEAM.values > 0.1
-    primary_beam = np.where(strong, planes.PRIMARY_BEAM.values, 1.0)
     found = {
         "residual": [(planes.SKY_RESIDUAL.values, 0.0)],
-        "model": [(planes.SKY_MODEL.values / primary_beam, model)],
         "restored": [(planes.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values, restored)],
     }
     if "SKY_RESTORED" in planes:
@@ -800,11 +792,21 @@ def errors(img_xds, sources=SOURCES):
         )
         for name, images in found.items()
     }
-    if places_between and "POINT_SOURCE_FLUX" in planes:
-        of_list = _errors_of_list(planes, places_between, flux_between)
-        largest["model"] = np.maximum(largest["model"], of_list)
+    largest["model"] = _errors_of_model(planes, center, sources, stokes, strong)
     brightest = np.max([np.array(flux)[stokes] for _, flux in sources])
     return {name: error / brightest for name, error in largest.items()}
+
+
+def errors_of_places(img_xds, sources):
+    """How far the nearest listed point source is from each source, in pixels:
+    ``[n_frequency, n_source]``."""
+    planes = img_xds.isel(time=0)
+    center = tuple(planes.coordinate_system_info["reference_direction"]["data"])
+    image_size = [planes.sizes["l"], planes.sizes["m"]]
+    ra_dec = [source_ra_dec(center, pixel, image_size) for pixel, _ in sources]
+    listed = exact.unit_vector(planes.POINT_SOURCE_RA_DEC.values)[:, :, None]
+    distance = np.linalg.norm(listed - exact.unit_vector(np.array(ra_dec)), axis=3)
+    return np.nanmin(distance, axis=1) / CELL
 
 
 def _primary_beam_at(planes, pixel):
@@ -817,23 +819,34 @@ def _primary_beam_at(planes, pixel):
     return np.reshape(values, (-1, 1, 1, 1))
 
 
-def _errors_of_list(planes, ra_dec, flux):
-    """The largest error of the listed flux densities for each channel and Stokes parameter.
+def _errors_of_model(planes, center, sources, stokes, strong):
+    """The largest error of the flux densities of the model for each channel and Stokes
+    parameter.
 
-    All that is listed less than a pixel from a source is its flux. Another listed source is
-    an error."""
-    found = np.nan_to_num(planes.POINT_SOURCE_FLUX.values)
-    largest = np.zeros(found.shape[:2])
-    for channel, places in enumerate(planes.POINT_SOURCE_RA_DEC.values):
-        distance = exact.unit_vector(places)[:, None] - exact.unit_vector(ra_dec)
-        # NaN for an unused place of the list, which is near no source.
-        is_near = np.linalg.norm(distance, axis=2) < CELL
-        error = np.concatenate(
-            [
-                found[channel] @ is_near - np.transpose(flux),
-                found[channel][:, ~is_near.any(axis=1)],
-            ],
-            axis=1,
-        )
-        largest[channel] = np.abs(error).max(axis=1)
-    return largest
+    The flux of a source is that of its pixel, if it is at the centre of one, and all that is
+    listed less than a pixel from it. Every other pixel and listed source is an error."""
+    pixels = np.where(strong, planes.SKY_MODEL.values, 0.0)
+    pixels /= np.where(strong, planes.PRIMARY_BEAM.values, 1.0)
+    listed, places = (
+        np.zeros((*pixels.shape[:2], 1)),
+        np.full((len(pixels), 1, 2), np.nan),
+    )
+    if "POINT_SOURCE_FLUX" in planes:
+        listed = np.nan_to_num(planes.POINT_SOURCE_FLUX.values)
+        places = planes.POINT_SOURCE_RA_DEC.values
+    ra_dec = [source_ra_dec(center, pixel, pixels.shape[2:]) for pixel, _ in sources]
+    distance = exact.unit_vector(places)[:, :, None] - exact.unit_vector(
+        np.array(ra_dec)
+    )
+    # NaN for an unused place of the list, which is near no source.
+    is_near = np.linalg.norm(distance, axis=3) < CELL
+    largest = np.abs(listed * ~is_near.any(axis=2)[:, None]).max(axis=2)
+    for source, (pixel, flux) in enumerate(sources):
+        found = np.einsum("fps,fs->fp", listed, is_near[..., source])
+        if not any(number % 1 for number in pixel):
+            found += pixels[(..., *pixel)]
+            pixels[(..., *pixel)] = 0.0
+        error = np.abs(found - np.array(flux)[stokes])
+        nearest = tuple(round(number) for number in pixel)
+        largest = np.maximum(largest, np.where(strong[(..., *nearest)], error, 0.0))
+    return np.maximum(largest, np.abs(pixels).max(axis=(2, 3)))

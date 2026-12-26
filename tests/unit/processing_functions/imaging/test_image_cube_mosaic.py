@@ -132,28 +132,27 @@ def test_the_model_and_the_images_are_the_true_sky(
         assert record["psf_region_size"] == pytest.approx(size, rel=0.1)
 
 
-def test_listed_point_sources_between_the_pixels(region_psfs_made_once, monkeypatch):
-    """Beside sources on pixels. In the first model update Stokes I of the list is a fifth too
-    large, and then it is right."""
-    listed = [
+def test_point_sources_between_the_pixels(region_psfs_made_once):
+    """Beside sources on pixels. Two of them are 1.2 clean beams apart, and one is where the
+    primary beam is 0.3. Without a list 20 imaging cycles leave errors of 2e-3 in the
+    restored image."""
+    between = [
         ((25.4, 30.3), (2.0, -0.15, 0.1, -0.05)),
         ((56.7, 47.5), (0.5, -0.1, 0.1, 0.06)),
+        ((58.2, 52.1), (0.1, 0.01, 0.02, -0.01)),
+        ((3.4, 2.7), (0.3, -0.02, 0.03, 0.01)),
     ]
-    sources = [*mosaic.SOURCES, *listed]
-    field.list_in_model_updates(
-        monkeypatch,
-        "cube_mosaic",
-        listed,
-        center=CENTERS["circular"],
-        image_size=mosaic.IMAGE_SIZE,
-    )
-    img_xds, timing_df, _ = mosaic.image(
+    sources = [*mosaic.SOURCES, *between]
+    img_xds, timing_df, record = mosaic.image(
         [mosaic.observe(center=CENTERS["circular"], sources=sources)],
         center=CENTERS["circular"],
     )
     error = _largest(field.errors(img_xds, sources))
     assert max(error.values()) < 1e-6, error
-    assert timing_df.n_cycles.item() <= 14
+    assert field.errors_of_places(img_xds, sources).max() < 1e-5
+    assert timing_df.n_cycles.item() <= 12
+    for fields in record.values():
+        assert fields["n_listed_point_sources"][-1] == len(sources)
 
 
 def test_extended_emission_at_the_corner_of_four_regions(region_psfs_made_once):
@@ -179,6 +178,7 @@ def test_extended_emission_at_the_corner_of_four_regions(region_psfs_made_once):
     assert error["residual"] * brightest / peak < 5e-5, error
     assert error["restored"] * brightest / peak < 1e-2, error
     found = (planes.SKY_MODEL / planes.PRIMARY_BEAM).sum(["l", "m"])
+    found += planes.POINT_SOURCE_FLUX.sum("point_source")
     flux = np.sum([stokes for _, stokes in sources], axis=0)
     np.testing.assert_allclose(found, flux, rtol=0, atol=1e-3 * flux[0])
 
@@ -187,7 +187,7 @@ def test_the_images_do_not_depend_on_the_division_of_the_data():
     """Four parts, each with times of all phase centres, against the joined set. One part
     has only data of the antennas with the first beam model: in the joined set the others
     have flags there. A part with flags only does not count. The model update cleans inside
-    of a mask."""
+    of a mask, and it lists one source."""
     mask = np.zeros(mosaic.IMAGE_SIZE, dtype=bool)
     mask[20:55, 15:60] = True
     ms_xdt = _observation("circular")
@@ -209,7 +209,11 @@ def test_the_images_do_not_depend_on_the_division_of_the_data():
         mosaic.image(
             measurement_sets,
             center=CENTERS["circular"],
-            cycle_controls={"max_cycles": 1, "psf_region_size": None},
+            cycle_controls={
+                "max_cycles": 1,
+                "max_point_sources": 1,
+                "psf_region_size": None,
+            },
             clean_mask=mask,
             image_data_variables_keep=[
                 "point_spread_function",
@@ -223,13 +227,16 @@ def test_the_images_do_not_depend_on_the_division_of_the_data():
         for measurement_sets in (parts, [joined])
     )
     is_cleaned = of_joined.SKY_MODEL.values[0, 0].any(axis=0)
-    assert is_cleaned[33, 44] and not is_cleaned[~mask].any()
+    assert is_cleaned[50, 20] and not is_cleaned[~mask].any()
+    assert of_joined.POINT_SOURCE_FLUX.values[0, 0, 0, 0] == pytest.approx(1.0, abs=0.1)
     assert set(of_parts.data_vars) == set(of_joined.data_vars)
     for name, image in of_joined.data_vars.items():
         # The fit of a beam to the PSF stops within a tolerance of its own. The restored
-        # images have this beam, and the largest side lobe is outside of it.
+        # images have this beam, and the largest side lobe is outside of it. The others have
+        # the rounding of the PSF, about 1e-12 of its peak: its sums go over the data in
+        # another order, and the threads change it from run to run.
         of_fit = name.startswith(("BEAM_FIT", "MAX_SIDELOBE", "SKY_RESTORED"))
-        limit = 1e-8 if of_fit else 1e-12
+        limit = 1e-8 if of_fit else 1e-11
         tolerance = limit * np.abs(image).max().item()
         np.testing.assert_allclose(
             of_parts[name], image, rtol=0, atol=tolerance, err_msg=name
@@ -321,6 +328,7 @@ def _errors_with(ms_xdt, data_effects):
         center=CENTERS["circular"],
         data_effects=data_effects,
         clean_mask=field.mask_of(mosaic.SOURCES, mosaic.IMAGE_SIZE),
+        cycle_controls={"max_point_sources": 0},
     )
     return _largest(field.errors(img_xds, mosaic.SOURCES))
 

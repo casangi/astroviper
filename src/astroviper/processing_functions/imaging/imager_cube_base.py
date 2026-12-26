@@ -192,7 +192,10 @@ class ImagerCube(Imager):
             Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
             ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
             The distributed cube writer does not publish UV grids; standalone
-            processing functions may retain their working grids in memory.
+            processing functions may retain their working grids in memory. If the sky
+            model can have a list of point sources (``max_point_sources``), the
+            distributed applications add ``"point_source_flux"`` and
+            ``"point_source_ra_dec"``: the pixels of the model do not hold them.
         image_data_group_in_name : str, optional
             Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
             ``"mask"``) roles name the input data variables.  Datasets without
@@ -510,9 +513,7 @@ class ImagerCube(Imager):
         """Make the products of the image after the last imaging cycle.
 
         Without a model update, a zero model (and the mask a model update
-        would have made); with ``restore``, the restored image, in which the listed
-        point sources of the sky model are at their exact places
-        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.add_point_sources.add_point_sources`).
+        would have made); with ``restore``, the restored image.
         With ``beam_models`` Q and U of all images of the sky, which refer to the axis
         ``m`` of the image during the cycles, are turned to north at each pixel
         (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_polarization_to_north`).

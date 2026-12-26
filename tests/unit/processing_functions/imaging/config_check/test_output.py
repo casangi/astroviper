@@ -7,6 +7,7 @@ import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
+    CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
     check_driver_workflow,
 )
@@ -188,16 +189,26 @@ def test_distributed_uv_outputs_are_refused_for_workflows_without_them(
     check_kept_variables(config, mode=mode, distributed=False)
 
 
-@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
-def test_a_list_of_point_sources_that_no_imager_makes_is_refused(mode):
+def test_a_list_of_point_sources_is_kept_only_if_there_is_one():
     from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
     )
 
     config = {"image_data_variables_keep": ["sky_model", "point_source_flux"]}
     check_kept_variables(config)  # another writer can have one
-    with pytest.raises(ValueError, match=r"do not make .*\['point_source_flux'\]"):
-        check_kept_variables(config, mode=mode)
+    with_beams = config | {"beam_models": ["a model"]}
+    for mode in (CUBE_SINGLE_FIELD, CUBE_MOSAIC):
+        check_kept_variables(with_beams, mode=mode)
+    for mode, others in (
+        (CUBE_SINGLE_FIELD, {"beam_models": None}),
+        (CUBE_MOSAIC, {"cycle_control_params": {"max_point_sources": 0}}),
+        (CUBE_SINGLE_FIELD, {"output_image_format": "fits"}),
+        (CUBE_SINGLE_FIELD, {"image_params": {"time_coords": [0.0, 1.0]}}),
+        (CUBE_MOSAIC, {"image_params": {"polarization_coords": ["V"]}}),
+        (CONTINUUM_SINGLE_FIELD, {}),
+    ):
+        with pytest.raises(ValueError, match=r"not make .*\['point_source_flux'\]"):
+            check_kept_variables(with_beams | others, mode=mode)
 
 
 def test_zarr_v2_codec_contract_rejects_unknown_objects(monkeypatch):

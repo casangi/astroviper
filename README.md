@@ -81,7 +81,9 @@ processing set holds. To image a part of them, select it before.
 `image_cube_mosaic` cleans one image of all pointings. They share one uv grid, and the visibilities of the model
 are predicted for each antenna with its own beam and pointing. Its images `SKY_RESIDUAL`, `SKY_MODEL` and
 `SKY_RESTORED` are the sky times `PRIMARY_BEAM`, so that their noise is flat. `SKY_RESTORED_PRIMARY_BEAM_CORRECTED`
-is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. See
+is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. The point sources that the imager finds are not in `SKY_MODEL`.
+`POINT_SOURCE_FLUX` and `POINT_SOURCE_RA_DEC` list them, with the flux densities of the sky itself and their exact
+places. With `beam_models`, `image_cube_single_field` makes the same images and the same list. See
 [the tutorial](docs/distributed_applications_tutorials/imaging/mosaic_cube.ipynb).
 
 ## Fast CPU and GPU kernels

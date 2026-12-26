@@ -407,9 +407,7 @@ def _image_params(ps_store, n_taylor_terms=None):
     return params
 
 
-def _cube(
-    inputs, threads, directory, weighting=NATURAL, primary_beam_limit=0.0, **kwargs
-):
+def _cube(inputs, threads, directory, weighting=NATURAL, cycle_controls=None, **kwargs):
     store = str(directory / "cube.img.zarr")
     with dask.config.set(scheduler="synchronous"):
         result = distributed_applications.imaging.image_cube_single_field(
@@ -419,7 +417,8 @@ def _cube(
             imaging_weights_params=weighting,
             cycle_control_params={
                 **CONTROLS,
-                "primary_beam_limit": primary_beam_limit,
+                "primary_beam_limit": 0.0,
+                **(cycle_controls or {}),
             },
             image_data_variables_keep=[
                 "sky_residual",
@@ -449,14 +448,16 @@ def _cube_with_known_sky(inputs, threads, directory, **kwargs):
     )
 
 
-def _cube_with_beam_models(inputs, threads, directory, gridder=DFT, **kwargs):
+def _cube_with_beam_models(
+    inputs, threads, directory, gridder=DFT, cycle_controls=None, **kwargs
+):
     """``_cube`` through the beams of the antennas. The second source is a known one. The
     weight matrix, the prediction and the subtraction hand the count to one kernel."""
     return _cube(
         inputs,
         threads,
         directory,
-        primary_beam_limit=0.05,
+        cycle_controls={"primary_beam_limit": 0.05, **(cycle_controls or {})},
         gridder=gridder,
         beam_models=[airy_disk_model("alma")],
         pointing="phase_center",
@@ -545,9 +546,14 @@ def _feather(inputs, threads, directory):
 
 
 def _mosaic(inputs, threads, directory):
+    """Without a list of point sources, so that the restore has pixels to convolve."""
     store = str(directory / "mosaic.img.zarr")
     arguments = exact_small_mosaic.write_small_mosaic(directory)
-    controls = {**arguments["cycle_control_params"], "max_cycles": 2}
+    controls = {
+        **arguments["cycle_control_params"],
+        "max_cycles": 2,
+        "max_point_sources": 0,
+    }
     with dask.config.set(scheduler="synchronous"):
         result = distributed_applications.imaging.image_cube_mosaic(
             **{**arguments, "cycle_control_params": controls},
@@ -590,9 +596,11 @@ RUNS = {
     "R6": partial(_simulator, report="html", **GRIDDED_PREDICTION),
     "R7": _feather,
     "R8": partial(_cube, gridder="w_projection"),
-    # The degridder predicts all pixels of the sky model.
+    # The degridder predicts all pixels of the sky model. In a list of point sources they
+    # would have no flux.
     "R9": partial(
         _cube_with_beam_models,
+        cycle_controls={"max_point_sources": 0},
         gridder="aw_projection",
         gridding_kernel_params={"mueller_selection": list(range(16))},
         visibility_prediction_params={

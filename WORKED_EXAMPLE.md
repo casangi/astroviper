@@ -308,8 +308,13 @@ The layers, the stages and the cycles are the same. What is different:
   there is no FFT and no degridding. After the turn back to Stokes
   `normalization/weight_matrix.py::apply_flat_noise_matrix` takes the beams out
   of the residual image and leaves it with flat noise.
-- **Conclude** — after the restore `imaging_conclude/add_point_sources.py` puts the
-  listed point sources into the restored images. Then
+- **Model update** — it begins with `model_update/fit_point_sources.py::fit_point_sources`,
+  which fits the listed point sources to the residual image and looks for new ones. The
+  deconvolver cleans what is left. The list is `POINT_SOURCE_FLUX` and
+  `POINT_SOURCE_RA_DEC`, the flux densities of the sky itself: `SKY_MODEL` does not hold
+  these sources.
+- **Conclude** — the restore also puts the listed point sources into the restored images
+  (`imaging_conclude/add_point_sources.py`). Then
   `imaging_conclude/polarization_to_north.py` turns Q and U of all images to north.
 - **After the loop** — `utils/wide_field_record.py::add_wide_field_record` adds
   to the convergence record what the cycles could not clean.
@@ -392,6 +397,8 @@ The layers, the stages and the cycles are the same. What is different:
 - **Model update**:
   - Masks: `image_analysis/make_mask.py` (`make_mask`),
     `image_analysis/make_auto_mask.py` (`make_auto_mask`).
+  - Point sources between the pixels: `model_update/fit_point_sources.py`
+    (`fit_point_sources`), called by `deconvolve` before the deconvolver.
   - Deconvolvers: `model_update/deconvolve.py` (`deconvolve`) →
     `model_update/deconvolvers/deconvolver_registry.py` (`DECONVOLVERS`) →
     `model_update/deconvolvers/hogbom` (C++),

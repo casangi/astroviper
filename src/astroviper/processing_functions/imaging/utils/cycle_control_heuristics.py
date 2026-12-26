@@ -105,9 +105,9 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # 38 updates. With one level 97 of them were not ready after 40. In half of the fields the
     # restored image was right to 2e-6 Jy (5e-6 Jy at -40 degrees) instead of 8e-4 Jy (3e-4
     # Jy), and in all of them to 3e-4 Jy instead of 4e-3 Jy. 0.05 gave about the same in 52 of
-    # them. With the sources between the pixels no field was ready after 40 updates. In the
-    # median of 26 fields the largest error was then 0.7 times that with one level, and the rms
-    # error 0.9 times.
+    # them. With the sources between the pixels, and no list of them (max_point_sources), no
+    # field was ready after 40 updates. In the median of 26 fields the largest error was then
+    # 0.7 times that with one level, and the rms error 0.9 times.
     "refinement_fraction": 0.1,
     # The clean mask of a region can be small and hold one strong source between pixels, whose
     # residuals of both signs stand side by side. The first iteration takes a part of one sign
@@ -121,6 +121,14 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # once for 13. The price of 10 is up to 15 times more iterations where a mask misses
     # sources: the model update goes on with their sidelobes.
     "max_iter_divergence": 10,
+    # A source between the pixels has components of both signs on many of them, and its
+    # restored image keeps errors. Measured in four mosaics with 40 such sources of up to 5 Jy
+    # and a noise of 0.1 mJy: with the list 9 or 10 updates to a residual of 4.5 times the
+    # noise and errors at the noise, near the sources, too; without it errors of 6 to 8 mJy
+    # after 20 updates. In one field with four such sources, four on pixels and no noise: 10
+    # updates and errors of 1e-8 of the brightest source with it, 30 updates and 3e-3 without.
+    # A list that stays empty costs less than 1 % of the time.
+    "max_point_sources": 100,
     # Only Stokes I. Asp starts with wide components that have the shape of the residual. In
     # a plane with both signs they add false flux, on the scales that no baseline measures,
     # if only the positive part gets them. Measured without noise on a nebula with structure

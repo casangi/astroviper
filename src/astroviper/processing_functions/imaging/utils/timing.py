@@ -82,6 +82,7 @@ IMAGING_TIMING_PHASES = [
         [
             ("cycle control", "T_cycle_control"),
             ("make mask", "T_make_mask"),
+            ("fit of point sources", "T_fit_point_sources"),
             ("deconvolve", "T_deconvolve"),
             ("convergence / merge", "T_convergence"),
         ],

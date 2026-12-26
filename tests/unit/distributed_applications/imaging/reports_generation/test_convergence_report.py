@@ -314,6 +314,20 @@ def test_planes_without_an_iteration():
         "Not deconvolved (no iteration): Stokes Q in channels 0 (3 GHz), 3 to 5 (3.3 to "
         "3.5 GHz), Stokes V in channels 0 (3 GHz), 3 to 5 (3.3 to 3.5 GHz)."
     ) in notes
+    # A fit of listed point sources is work, too.
+    record = deconvolution_record(
+        1,
+        "IQV",
+        iter_done=lambda *_: [0, 0, 0],
+        n_fitted_point_sources=lambda pol, _: [4 * (pol == 0), 0, 0],
+    )
+    run = report_of(images_of_a_run(1, "IQV"), {"deconvolution": record})
+    document = RecordedReport()
+    run.add_convergence(document)
+    notes = [note for (note,) in document.arguments("note")]
+    assert "Not deconvolved (no iteration): Stokes Q, Stokes V." in notes
+    cycles = figures_of(document)["imaging_cycles"]
+    assert "Stokes I" in " ".join(figure_texts(cycles))
     # One channel: the name of the plane is enough.
     record = deconvolution_record(1, "IV", iter_done=lambda pol, _: [10 * (pol == 0)])
     run = report_of(images_of_a_run(1, "IV"), {"deconvolution": record})

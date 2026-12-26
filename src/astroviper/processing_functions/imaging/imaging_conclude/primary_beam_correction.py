@@ -35,6 +35,9 @@ def correct_sky_by_primary_beam(
     ``impbcor`` blank below ``pblimit``); there the correction amplifies noise
     without bound.
 
+    The listed point sources of the model are added at their exact places
+    (:func:`~astroviper.processing_functions.imaging.imaging_conclude.add_point_sources.add_point_sources`).
+
     :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_image`
     makes the same corrected image in its own pass when asked to, which is
     what the imaging cycle uses; this function serves an image that has been
@@ -96,6 +99,9 @@ def correct_sky_by_primary_beam(
     from astroviper.processing_functions.imaging.config_check.predicates import (
         require_square_pixels,
     )
+    from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources import (
+        add_point_sources,
+    )
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         clean_beam_grid,
         clean_beam_kernel_ft,
@@ -105,6 +111,7 @@ def correct_sky_by_primary_beam(
         create_data_groups_in_and_out,
         modify_data_groups_xds,
     )
+    from astroviper.utils.io.image_store import SKY_CONVENTIONS
 
     start = time.time()
 
@@ -173,10 +180,20 @@ def correct_sky_by_primary_beam(
                     fft_backend=fft_backend,
                 )
 
-    img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"] = xr.DataArray(
-        corrected, dims=residual_da.dims
+    corrected_name = "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
+    img_xds[corrected_name] = xr.DataArray(corrected, dims=residual_da.dims)
+    img_xds[corrected_name].attrs["type"] = "sky"
+    if "sky_convention" in residual_da.attrs:
+        img_xds[corrected_name].attrs["sky_convention"] = SKY_CONVENTIONS[
+            "sky_restored_primary_beam_corrected"
+        ]
+    add_point_sources(
+        img_xds,
+        [corrected_name],
+        beam[:, :, beam_polarization_index],
+        image_data_group_in_residual_name,
+        image_data_group_in_model_name,
     )
-    img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].attrs["type"] = "sky"
 
     modify_data_groups_xds(
         img_xds,

@@ -41,6 +41,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (  # Sto
     StopCode,
     build_residual_imaging_dict,
     calculate_per_cycle_limits,
+    can_have_point_sources,
     check_convergence,
     check_refreshed_residual_divergence,
     complete_cycle_control_params,
@@ -57,6 +58,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (  # Sto
     merge_imaging_dicts,
     per_plane_threshold_per_cycle,
     plot_convergence_history,
+    record_model_step,
     record_model_update,
     record_peaks_without_mask,
     refinement_threshold_per_cycle,
@@ -419,6 +421,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "chi_squared_kept",
             "t_residual_update",
             "t_model_update",
+            "t_fit_point_sources",
             "gridded_model_flux",
         }
         self.assertEqual(FIELD_ACCUM, expected_fields)
@@ -4003,25 +4006,37 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
 
     def test_a_model_update_that_changes_no_pixel(self):
         """Stokes I has components, but its sky model stays the same. This is no
-        progress of I, and Q has nothing to wait for."""
+        progress of I, and Q has nothing to wait for. If the fit has changed listed
+        point sources, and nothing was left for the deconvolver, this is progress."""
         controller = make_cycle_control_state(
             max_iter=1000,
             psf_sidelobe_factor=1.0,
             polarization_threshold_fraction=0.1,
         )
         peaks = np.array([[[1.0, 0.09]]])
-        record = self._record(
-            peaks,
-            start_peakres=peaks,
-            threshold_per_cycle=np.array([0.3, 0.1]),
-            iter_done=np.array([5, 0]),
-            n_point_components=np.array([5, 0]),
-        )
-        for i_has_changed, expected in ((False, 1), (True, 0), (False, 1), (False, 2)):
+        for i_has_changed, n_components, n_fitted, expected in (
+            (False, 5, 0, 1),
+            (True, 5, 0, 0),
+            (False, 5, 0, 1),
+            (False, 0, 2, 0),
+            (False, 5, 0, 1),
+            (False, 5, 0, 2),
+        ):
+            record = self._record(
+                peaks,
+                start_peakres=peaks,
+                threshold_per_cycle=np.array([0.3, 0.1]),
+                iter_done=np.array([n_components, 0]),
+                n_point_components=np.array([n_components, 0]),
+                n_fitted_point_sources=np.array([n_fitted, 0]),
+            )
             has_changed = np.array([[[i_has_changed, False]]])
             record_model_update(controller, record, has_changed=has_changed)
             self.assertEqual(
                 controller["zero_iter_model_updates"][0, 0].tolist(), [expected] * 2
+            )
+            self.assertEqual(
+                controller["was_cleaned"][0, 0].tolist(), [expected == 0, False]
             )
         check_convergence(controller, self._record(peaks))
         self.assertEqual(
@@ -4231,6 +4246,7 @@ def test_defaults_with_beam_models():
         "min_psf_fraction": 0.5,
         "refinement_fraction": 0.1,
         "max_iter_divergence": 10,
+        "max_point_sources": 100,
         "asp_residual_component_positive_only": None,
     }
     assert complete_cycle_control_params(given, wide_field=False) == given
@@ -4251,6 +4267,74 @@ def test_defaults_with_beam_models():
             params = given | {"threshold": threshold}
             completed = complete_cycle_control_params(params, True, deconvolver)
             assert completed.keys() == (given | others).keys() - {name}
+
+
+@pytest.mark.parametrize(
+    "image, has_list",
+    [
+        ({}, True),
+        ({"time_coords": [5.0], "polarization_coords": ["I", "V"]}, True),
+        ({"time_coords": np.array([5.0, 6.0])}, False),
+        ({"polarization_coords": ["Q", "U"]}, False),
+        ({"output_image_format": "fits"}, False),
+    ],
+)
+def test_the_default_list_of_point_sources(image, has_list):
+    """The images that cannot have one get the length 0, unless a user gives another."""
+    file_format = image.pop("output_image_format", "zarr")
+    assert can_have_point_sources(image, file_format) == has_list
+    completed = complete_cycle_control_params({}, True, has_point_sources=has_list)
+    assert completed["max_point_sources"] == (100 if has_list else 0)
+    given = {"max_point_sources": 7}
+    completed = complete_cycle_control_params(given, True, has_point_sources=has_list)
+    assert completed["max_point_sources"] == 7
+    assert complete_cycle_control_params({}, False, has_point_sources=has_list) == {}
+
+
+def _model_steps(steps, **options):
+    """Which of two planes the steps stop. Each is the kept parts and, for each plane, how
+    many listed sources the model update before it has changed, or ``None`` without one."""
+    state = make_cycle_control_state(threshold=0.1)
+    stopped = []
+    for parts, n_changed in steps:
+        n_fitted = n_changed or [0, 0]
+        record = {
+            Key(0, pol, 0): {
+                "peakres": [1.0],
+                "iter_done": [0],
+                "chi_squared": [2.0],
+                "n_fitted_point_sources": [n],
+                "stop_code": StopCode(IMAGING_CONTINUE, MODEL_UPDATE_CONTINUE),
+            }
+            for pol, n in enumerate(n_fitted)
+        }
+        if n_changed is not None:
+            record_model_update(state, record)
+        record_model_step(
+            state, record, np.array([[parts]]), np.full((1, 1), 0.5), **options
+        )
+        assert [fields["model_step"] for fields in record.values()] == parts
+        assert record[Key(0, 0, 0)]["chi_squared_kept"] == [1.5]
+        stopped.append(state["divergence_stopped"][0, 0].tolist())
+    return stopped
+
+
+def test_a_change_without_a_useful_part_stops_a_plane():
+    """At once, but with a list of point sources after the second one in a row, and not a
+    plane in which the model update has cleaned nothing. Images that are made again without a
+    model update count nothing."""
+    nothing = [False, False]
+    without_list = _model_steps([([1.0, 0.0], [0, 0])])
+    assert without_list == [[False, True]]
+    steps = [
+        ([0.0, 0.0], [3, 0]),
+        ([0.4, 0.0], [3, 0]),
+        ([0.0, 0.0], [3, 0]),
+        ([0.0, 0.0], None),
+        ([0.0, 0.0], [3, 0]),
+    ]
+    stopped = _model_steps(steps, has_point_sources=True)
+    assert stopped == [nothing, nothing, nothing, nothing, [True, False]]
 
 
 def test_the_second_level_needs_a_threshold():

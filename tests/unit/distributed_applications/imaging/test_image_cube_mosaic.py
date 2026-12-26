@@ -347,7 +347,7 @@ def write_parts(ps_store, parts, path):
 
 def assert_same_images(img_xds, expected):
     """To the rounding of double precision."""
-    assert expected.SKY_MODEL.any()
+    assert expected.POINT_SOURCE_FLUX.notnull().any()
     for name, image in expected.data_vars.items():
         tolerance = 1e-12 * np.abs(image).max().item()
         np.testing.assert_allclose(
@@ -437,7 +437,7 @@ def test_two_epochs_and_a_third_with_an_antenna_less(
     )
     assert result["measurement_equation"]["data_effects"] == ["aberration"]
     assert (result["phase_centers"].N_TIME_USED.sum("phase_center") == 12).all()
-    assert img_xds.SKY_MODEL.any()
+    assert img_xds.POINT_SOURCE_FLUX.notnull().any()
 
 
 def test_the_effects_of_measured_data_in_a_scan(small_mosaic, tmp_path):

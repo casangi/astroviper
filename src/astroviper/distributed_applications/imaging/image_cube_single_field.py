@@ -451,10 +451,11 @@ def image_cube_single_field(
           Everything else is cleaned down to ``threshold_per_cycle`` only. In
           tests without noise on 104 fields with 20 sources at the centres of
           pixels all but one were ready after 13 to 30 cycles. With one level 97
-          were not ready after 40. A source between the pixels needs components
-          at several of them, and keeps an error. In four mosaics with such
-          sources and noise the largest error was 0.4 to 1 times that with one
-          level, and the rms error away from the sources 0.3 to 1.2 times.
+          were not ready after 40. A source between the pixels that is not in
+          the list of ``max_point_sources`` needs components at several of them,
+          and keeps an error. In four mosaics with such sources and noise the
+          largest error was 0.4 to 1 times that with one level, and the rms
+          error away from the sources 0.3 to 1.2 times.
           A channel whose fit gets worse goes on without this level, from the
           best sky model that it had (``beam_models``).
           ``None`` cleans everything down to ``threshold_per_cycle``. It can be
@@ -466,6 +467,31 @@ def image_cube_single_field(
           Hogbom deconvolvers of cube imaging only. Default ``None``. With
           ``beam_models`` it is 0.1, if every ``threshold`` is above 0. No CASA
           equivalent.
+        - ``max_point_sources`` : Length of the list of point sources in the sky
+          model of each channel, for sources between the pixels. On pixels such
+          a source needs many components of both signs, and its restored image
+          keeps errors of some tenths of a per cent of its flux. So each model
+          update first fits the flux and the place of all listed sources
+          together to the residual image, the place to Stokes I, and looks for
+          new ones: peaks of Stokes I above ``threshold_per_cycle`` that look
+          like a point source, and components on the pixels that stand alone.
+          The deconvolver then cleans what is left: extended emission, and the
+          point sources for which a full list has no place. In four tests with
+          40 sources and noise 9 or 10 cycles were enough, with errors at the
+          noise, and without the list 20 left errors 12 to 16 times as large.
+          Two sources closer than 0.8 widths of the clean beam can stay partly
+          on the pixels, with larger errors. Strong sources outside of the
+          image belong in ``sky_components``. The image store has the list as
+          ``POINT_SOURCE_FLUX`` and ``POINT_SOURCE_RA_DEC``: the flux densities
+          of the sky itself, and the places. ``SKY_MODEL`` does not hold these
+          sources, the restored images do. A listed flux density is what was
+          subtracted from the data. It is 0 in Q, U or V if nothing above the
+          level of this plane was there. To measure a source, read the restored
+          image at its place, which also has what the residual image has there.
+          Needs ``beam_models``, Stokes I, one image time and
+          ``output_image_format="zarr"``. 0 for no list. Default 0, with
+          ``beam_models`` 100 where a list is possible. Cube imaging only. No
+          CASA equivalent.
         - ``max_iter_divergence`` : Divergence test of the model update.
           Number of consecutive deconvolution iterations the RMS of
           a plane's residual, taken over the clean mask, may be above
@@ -708,7 +734,10 @@ def image_cube_single_field(
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
         ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        processing functions may retain their working grids in memory. If the sky
+        model can have a list of point sources (``max_point_sources``), the
+        distributed applications add ``"point_source_flux"`` and
+        ``"point_source_ra_dec"``: the pixels of the model do not hold them.
     compressor : numcodecs compressor
         Compressor applied to each chunk of the on-disk image.
     processing_set_data_group_name : str
@@ -1808,6 +1837,7 @@ def run_cube_imaging(
             check_find_continuum_first_round(image_params, output_image_format)
 
     from astroviper.processing_functions.imaging.utils.cycle_control import (
+        can_have_point_sources,
         complete_cycle_control_params,
     )
 
@@ -1815,6 +1845,7 @@ def run_cube_imaging(
         cycle_control_params,
         wide_field=beam_models is not None,
         deconvolver=deconvolver,
+        has_point_sources=can_have_point_sources(image_params, output_image_format),
     )
 
     from astroviper.utils.io.image_store import check_image_output_destination
@@ -1889,6 +1920,7 @@ def run_cube_imaging(
         restoring_beam,
         report,
         find_continuum_first_round,
+        cycle_control_params.get("max_point_sources", 0),
     )
 
     # Every driver step is timed into ``timing_distributed_application``; the
@@ -2159,14 +2191,17 @@ def run_cube_imaging(
         create_empty_data_variables_on_disk(
             image_store,
             image_data_variables_keep,
-            shape_dict=img_xds.sizes,
+            shape_dict={
+                **img_xds.sizes,
+                "point_source": cycle_control_params.get("max_point_sources", 0),
+            },
             parallel_coords=parallel_coords,
             compressor=compressor,
             double_precision=not single_precision_image,
             data_variable_definitions=(
                 "imaging"
                 if beam_models is None
-                else _definitions_of_wide_field_images(single_precision_image)
+                else _definitions_of_wide_field_images(img_xds, single_precision_image)
             ),
             image_chunking=image_chunking,
             image_sharding=image_sharding,
@@ -2718,9 +2753,11 @@ def _kept_image_variables(
     restoring_beam,
     report,
     find_continuum_first_round,
+    max_point_sources,
 ):
     """The image variables the cube driver keeps: those asked for, and those
-    that its restore, its report and find_continuum's first round need.
+    that its restore, its report and find_continuum's first round need, and the
+    list of point sources of the sky model.
 
     Parameters
     ----------
@@ -2736,6 +2773,8 @@ def _kept_image_variables(
         The report of the run.
     find_continuum_first_round : bool
         Whether the run makes find_continuum's first round.
+    max_point_sources : int
+        Length of the list of point sources of the sky model, 0 for none.
 
     Returns
     -------
@@ -2788,6 +2827,13 @@ def _kept_image_variables(
             )
             if variable not in image_data_variables_keep
         ]
+    # The pixels of the sky model are only a part of it.
+    if max_point_sources:
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            variable
+            for variable in ("point_source_flux", "point_source_ra_dec")
+            if variable not in image_data_variables_keep
+        ]
     return image_data_variables_keep
 
 
@@ -2831,12 +2877,16 @@ def _give_sky_components_to_tasks(
         )
 
 
-def _definitions_of_wide_field_images(single_precision_image):
+def _definitions_of_wide_field_images(img_xds, single_precision_image):
     """The definitions of the stored image variables of a run with beam models.
 
     The images have the attributes ``type`` and ``units`` of XRADIO's image schema. Each
-    image of the sky also has the attribute ``sky_convention`` that the imager gives it.
+    image of the sky also has the attribute ``sky_convention`` that the imager gives it, and
+    the places of the listed point sources have the ``frame`` of the image ``img_xds``.
     """
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
     from astroviper.utils.io.image_store import (
         SKY_CONVENTIONS,
         imaging_data_variables_and_dims_double_precision,
@@ -2858,6 +2908,8 @@ def _definitions_of_wide_field_images(single_precision_image):
     }
     for key in ("point_spread_function", "primary_beam", "mask"):
         attributes[key] = {"type": key}
+    _, frame = image_reference_direction(img_xds)
+    attributes["point_source_ra_dec"] = {"frame": frame}
     return definitions | {
         key: {**definitions[key], "attrs": {**definitions[key].get("attrs", {}), **new}}
         for key, new in attributes.items()

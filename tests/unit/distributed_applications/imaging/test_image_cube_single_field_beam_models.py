@@ -29,6 +29,9 @@ from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridd
 from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
     degridder_bytes,
 )
+from astroviper.processing_functions.simulation.sky_components import (
+    sky_components_from_point_source_list,
+)
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
@@ -130,6 +133,57 @@ def test_the_image_tells_how_it_was_made(run):
         "SKY_RESTORED": "flat_noise",
         "SKY_RESTORED_PRIMARY_BEAM_CORRECTED": "flat_sky",
     }
+
+
+def test_the_listed_sources_are_known_sources_for_another_run(
+    run, stored_small_field, tmp_path
+):
+    """The store has them with the flux of the sky, for each channel. The other run
+    subtracts them from the data, and nothing is left."""
+    img_xds, result, _ = run
+    flux, ra_dec = img_xds.POINT_SOURCE_FLUX, img_xds.POINT_SOURCE_RA_DEC
+    planes = ("time", "frequency", "polarization")
+    assert flux.dims == (*planes, "point_source")
+    assert ra_dec.dims == (*planes[:2], "point_source", "sky_dir_label")
+    assert flux.dtype == ra_dec.dtype == np.float64
+    assert flux.sizes["point_source"] == 100
+    assert flux.attrs["units"] == "Jy" and ra_dec.attrs["units"] == "rad"
+    assert ra_dec.attrs["frame"] == "icrs"
+    assert img_xds.sky_dir_label.values.tolist() == ["ra", "dec"]
+    roles = img_xds.attrs["data_groups"]["model"]
+    assert roles["point_source_flux"] == "POINT_SOURCE_FLUX"
+    assert roles["point_source_ra_dec"] == "POINT_SOURCE_RA_DEC"
+    expected = [
+        (of_stokes, np.mod(field.source_ra_dec(field.VLA_CENTER, pixel), 2 * np.pi))
+        for pixel, of_stokes in sorted(SOURCES, key=lambda source: -source[1][0])
+    ]
+    for channel in range(2):
+        of_channel = {"time": 0, "frequency": channel}
+        assert flux.isel(of_channel).notnull().sum() == 4 * len(SOURCES)
+        for number, (of_stokes, place) in enumerate(expected):
+            np.testing.assert_allclose(
+                flux.isel(of_channel).values[:, number], of_stokes, rtol=0, atol=3e-7
+            )
+            np.testing.assert_allclose(
+                ra_dec.isel(of_channel).values[number],
+                place,
+                rtol=0,
+                atol=1e-5 * field.CELL,
+            )
+        record = result["deconvolution"][0, 0, channel]
+        assert record["n_listed_point_sources"][-1] == len(SOURCES)
+
+    known = sky_components_from_point_source_list(img_xds)
+    dirty_image, _ = image(
+        stored_small_field,
+        tmp_path / "subtracted.img.zarr",
+        sky_components=[*stored_small_field["sky_components"], *known],
+        cycle_control_params={**field.CYCLE_CONTROLS, "max_iter": 0},
+        restore=False,
+    )
+    assert np.abs(dirty_image.SKY_RESIDUAL).max() < 1e-6
+    # The list is there, without a source.
+    assert dirty_image.POINT_SOURCE_FLUX.isnull().all()
 
 
 def test_the_bits_are_those_of_the_processing_function(run, stored_small_field):
@@ -268,7 +322,7 @@ def field_of_fixed_beams(tmp_path_factory):
     "gridder, mueller_selection, prediction, limit",
     [
         ("aw_projection", None, None, 1e-6),
-        # The degridder predicts the faintest of the three sources.
+        # The degridder predicts the faintest of the three sources, if all are on pixels.
         (
             "a_projection",
             list(range(16)),
@@ -286,13 +340,18 @@ def test_the_gridders_with_the_beams(
         gridder=gridder,
         gridding_kernel_params={"mueller_selection": mueller_selection},
         visibility_prediction_params=prediction,
-        cycle_control_params={**field.CYCLE_CONTROLS, "threshold": limit / 10},
+        cycle_control_params={
+            **field.CYCLE_CONTROLS,
+            "threshold": limit / 10,
+            "max_point_sources": 100 if prediction is None else 0,
+        },
     )
     for name, error in field.errors(img_xds, SOURCES).items():
         assert error.max() < limit, name
     record = result["measurement_equation"]
     assert record["gridder"] == gridder
     assert ("degridder" in record["prediction"]) == (prediction is not None)
+    assert ("POINT_SOURCE_FLUX" in img_xds) == (prediction is None)
     for plane, fields in result["deconvolution"].items():
         flux = 0.0 if prediction is None else SOURCES[-1][1][plane.pol]
         found = fields["gridded_model_flux"][-1]
@@ -401,7 +460,7 @@ def test_the_order_of_the_correlations(stored_small_field, tmp_path):
             ({}, {"ps_store": str(tmp_path / "other.ps.zarr")})
         )
     )
-    assert expected.SKY_MODEL.any()
+    assert expected.POINT_SOURCE_FLUX.notnull().any()
     xr.testing.assert_allclose(found, expected, rtol=1e-9, atol=1e-12)
 
 

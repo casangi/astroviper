@@ -14,6 +14,7 @@ from astroviper.processing_functions.imaging.config_check.predicates import (
     check_taylor_count,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
+    can_have_point_sources,
     complete_cycle_control_params,
 )
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
@@ -186,12 +187,20 @@ def check_model_update(config, *, mode, require_complete=False):
             "deconvolve_params", config.get("deconvolve_params", {})
         )
 
+    # --- List of point sources ---
+    # Only a length that the caller asks for is refused. The default follows the image.
+    if "max_point_sources" in controls:
+        check_max_point_sources(controls["max_point_sources"], config, mode=mode)
+
     # --- Defaults with beam models ---
     # The imagers fill them in after this check; the configuration does not change.
     controls = complete_cycle_control_params(
         controls,
         wide_field=config.get("beam_models") is not None,
         deconvolver=deconvolver,
+        has_point_sources=can_have_point_sources(
+            image_params, config.get("output_image_format", "zarr")
+        ),
     )
 
     for name in ("threshold", "threshold_per_cycle"):
@@ -263,6 +272,7 @@ def check_model_update(config, *, mode, require_complete=False):
         "exact_psf_subtraction",
         "subtraction_psf_cube",
         "psf_region_size",
+        "max_point_sources",
         "region_psf_xds",
         "entropy_stop",
         "entropy_max_snr",
@@ -1600,6 +1610,60 @@ def check_refinement_fraction(refinement_fraction):
     if refinement_fraction == 0:
         raise ValueError(
             "refinement_fraction=0 must be above 0. None cleans down to one level."
+        )
+
+
+def check_max_point_sources(max_point_sources, config, *, mode):
+    """Refuse a list of point sources that the sky model of the image cannot have.
+
+    Parameters
+    ----------
+    max_point_sources : int
+        Length of the list; 0 for none.
+    config : mapping
+        With ``cycle_control_params`` that of an imager, and then with ``beam_models`` for a
+        list; also ``image_params`` and ``output_image_format``. A model update alone gets
+        ``deconvolve_params`` and looks at its image itself.
+    mode : ImagingMode
+
+    Raises
+    ------
+    TypeError
+        The value is not an integer.
+    ValueError
+        The value is below 0, or the image is no cube, or there are no ``beam_models`` or no
+        Stokes I for a list.
+    NotImplementedError
+        For FITS files, or for an image with more than one time.
+    """
+    require_integer("max_point_sources", max_point_sources)
+    if max_point_sources == 0:
+        return
+    text = f"max_point_sources={max_point_sources}"
+    if mode.imaging_kind != "cube":
+        raise ValueError(
+            f"{text} can only be used for a cube: the sky model of a continuum image has no "
+            "list of point sources."
+        )
+    if "cycle_control_params" in config and config.get("beam_models") is None:
+        raise ValueError(
+            f"{text} can only be used with beam_models: without them the imager does not "
+            "predict the visibilities of a source between its pixels."
+        )
+    image_params = config.get("image_params", {})
+    if config.get("output_image_format", "zarr") == "fits":
+        raise NotImplementedError(
+            f"{text} is not implemented for output_image_format='fits': the files have no "
+            "place for the list, and the image of the sky model lacks its sources."
+        )
+    if np.size(image_params.get("time_coords", 0)) > 1:
+        raise NotImplementedError(
+            f"{text} is not implemented for an image with more than one time."
+        )
+    if "I" not in image_params.get("polarization_coords", ["I"]):
+        raise ValueError(
+            f"{text} needs Stokes I in polarization_coords, where the sources are found, "
+            f"got {list(image_params['polarization_coords'])}."
         )
 
 

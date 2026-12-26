@@ -141,7 +141,8 @@ def model_update_cube_single_field(
         iteration history (``ITERATION_HISTORY_FIELDS``).
     return_df : pandas.DataFrame
         One-row timing frame with the ``T_make_mask`` and ``T_deconvolve``
-        columns.
+        columns, and with ``T_fit_point_sources`` for a list of point sources
+        (``max_point_sources``).
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -213,9 +214,13 @@ def model_update_cube_single_field(
     )
     T_deconvolve = time.time() - start
 
-    return_df = pd.DataFrame(
-        {"T_make_mask": [T_make_mask], "T_deconvolve": [T_deconvolve]}
-    )
+    times = {"T_make_mask": [T_make_mask], "T_deconvolve": [T_deconvolve]}
+    of_plane = next(iter(imaging_dict.values()), {})
+    if "t_fit_point_sources" in of_plane:
+        T_fit_point_sources = of_plane["t_fit_point_sources"][-1]
+        times["T_fit_point_sources"] = [T_fit_point_sources]
+        times["T_deconvolve"] = [T_deconvolve - T_fit_point_sources]
+    return_df = pd.DataFrame(times)
 
     return imaging_dict, return_df
 

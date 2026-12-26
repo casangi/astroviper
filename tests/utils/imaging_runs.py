@@ -12,6 +12,11 @@ from astroviper.distributed_applications.imaging.reports_generation.run_images i
 from astroviper.distributed_applications.imaging.reports_generation.run_report import (
     RunReport,
 )
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    PointSources,
+    make_point_source_list,
+    set_point_sources_of_channel,
+)
 from tests.utils.reports import RecordedReport
 
 ARCSEC = np.pi / 180.0 / 3600.0
@@ -125,6 +130,20 @@ def images_of_a_run(
                 xds[name] = xds[name].isel({axis: 0})
         xds = xds.assign_coords({axis: np.arange(n_channels), "frequency": 3e9})
     return xds
+
+
+def give_list(xds, sources_of_channels, max_point_sources=30):
+    """Give the sky model of the images of a run a list of point sources: for each channel
+    their flux on the sky ``[n_source, 4]`` in Jy and their right ascension and declination
+    ``[n_source, 2]`` in radians."""
+    xds["SKY_RESIDUAL"].attrs["sky_convention"] = "flat_noise"
+    xds.attrs["data_groups"] = {
+        "residual": {"sky": "SKY_RESIDUAL"},
+        "model": {"sky": "SKY_MODEL"},
+    }
+    make_point_source_list(xds, max_point_sources)
+    for channel, sources in enumerate(sources_of_channels):
+        set_point_sources_of_channel(xds, (0, channel), PointSources(*sources))
 
 
 def statistics_of(xds):

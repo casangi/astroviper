@@ -30,7 +30,8 @@ def turn_polarization_to_north(
     img_xds : xarray.Dataset
         Image in Stokes parameters. Changed in place, without a copy of an image: the
         variables of the roles ``sky`` and ``sky_primary_beam_corrected`` of the data
-        groups, as :func:`turn_linear_polarization` does it.
+        groups, as :func:`turn_linear_polarization` does it. Their attribute
+        ``linear_polarization_axis``, which tells that they are not turned, is deleted.
     image_data_group_names : sequence of str, optional
         Data groups to turn. A group, a role or a variable that is not there is left out,
         and a variable with two roles is turned once.
@@ -44,7 +45,7 @@ def turn_polarization_to_north(
         group.get(role)
         for group in groups
         for role in ("sky", "sky_primary_beam_corrected")
-    }
+    } & set(img_xds.data_vars)
     reference_direction, _ = image_reference_direction(img_xds)
     turn_linear_polarization(
         [
@@ -52,7 +53,6 @@ def turn_polarization_to_north(
             .transpose("time", "frequency", "polarization", "l", "m")
             .values
             for name in names
-            if name in img_xds.data_vars
         ],
         img_xds.polarization.values.tolist(),
         img_xds.l.values,
@@ -60,6 +60,8 @@ def turn_polarization_to_north(
         reference_direction,
         processing_function_threads=processing_function_threads,
     )
+    for name in names:
+        img_xds[name].attrs.pop("linear_polarization_axis", None)
 
 
 def turn_linear_polarization(

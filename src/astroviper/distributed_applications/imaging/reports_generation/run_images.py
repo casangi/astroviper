@@ -542,6 +542,8 @@ class RunImages:
         self._primary_beam, self._relative_noise = {}, {}
         # {channel: what model_in_sources found}
         self._models = {}
+        # {channel: the listed point sources of the sky model}
+        self._listed = {}
 
     @property
     def restored_name(self):
@@ -589,6 +591,44 @@ class RunImages:
             return []
         noise = self.noise.isel(time=0).transpose("frequency", "polarization").values
         return np.flatnonzero(~(noise > 0).any(axis=1)).tolist()
+
+    @property
+    def max_listed_sources(self):
+        """The length of the list of point sources that the sky model of each channel has
+        beside its pixels (``max_point_sources``,
+        :mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`); 0
+        for a run without a list."""
+        return self.img_xds.sizes.get("point_source", 0)
+
+    @cached_property
+    def n_listed_sources(self):
+        """The number of the point sources in the list of each channel, ``[n_channels]``."""
+        name = self.img_xds.attrs["data_groups"]["model"]["point_source_flux"]
+        flux = self.img_xds[name].isel(time=0)
+        flux = flux.transpose(self.axis, "point_source", "polarization").values
+        return np.isfinite(flux).any(axis=2).sum(axis=1)
+
+    def listed_sources(self, channel):
+        """The point sources that the sky model of a channel lists beside its pixels, the
+        brightest one first, as
+        :class:`~astroviper.processing_functions.image_analysis.known_sky_comparison.KnownPointSources`
+        with their flux on the sky; ``None`` for a run without a list.
+
+        Parameters
+        ----------
+        channel : int
+        """
+        from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+            known_point_sources,
+        )
+
+        if not self.max_listed_sources:
+            return None
+        if channel not in self._listed:
+            self._listed[channel] = known_point_sources(
+                self.img_xds, (0, channel), "model", self.img_xds
+            )
+        return self._listed[channel]
 
     @property
     def text_on_empty_channels(self):

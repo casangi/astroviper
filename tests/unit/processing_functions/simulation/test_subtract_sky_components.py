@@ -135,9 +135,11 @@ def test_only_the_other_sources_are_left(basis, monkeypatch):
 
 
 def test_the_image_of_a_field_with_strong_sources_outside():
-    """Their sidelobes stop the cycles, unless the data do not hold them any more."""
-    _, observed, components = _observation()
-    without = field.errors(field.image([observed])[0])
+    """Their sidelobes stop the cycles, unless the data do not hold them any more. The sky
+    model lists the sources in the image, one of them between the pixels."""
+    sources = (*field.SOURCES, ((25.4, 30.3), (2.0, -0.15, 0.1, -0.05)))
+    _, observed, components = _observation(sources=sources)
+    without = field.errors(field.image([observed])[0], sources)
     ps_xdt = {"ms_0": observed.copy(deep=True)}
     subtract_sky_components(
         ps_xdt,
@@ -147,10 +149,11 @@ def test_the_image_of_a_field_with_strong_sources_outside():
         None,
         "base",
     )
-    img_xds, timing_df, _ = field.image(list(ps_xdt.values()))
-    error = field.errors(img_xds)
+    img_xds, timing_df, record = field.image(list(ps_xdt.values()))
+    error = field.errors(img_xds, sources)
     assert max(values.max() for values in error.values()) < 1e-6, error
     assert timing_df.n_cycles.item() <= 14
+    assert record[0, 0, 0]["n_listed_point_sources"][-1] == len(sources)
     assert without["residual"].max() > 1e-3 and without["model"].max() > 1e-2, without
 
 

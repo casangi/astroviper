@@ -3,8 +3,14 @@ import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources import (
+    add_point_sources,
+)
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
     next_fft_friendly_size,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    has_point_source_list,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -1192,6 +1198,11 @@ def restore_image(
     convolved on a larger grid (:func:`clean_beam_grid`), so that its beam does
     not come back at the opposite edge.
 
+    If the sky model has a list of point sources, they are added to the restored
+    images at their exact places
+    (:func:`~astroviper.processing_functions.imaging.imaging_conclude.add_point_sources.add_point_sources`).
+    The residual data group must then have the primary beam.
+
     With ``restoration_output="primary_beam_corrected"`` only the corrected
     image is made; ``"both"`` also retains the apparent image. The corrected
     image is stored as
@@ -1354,8 +1365,9 @@ def restore_image(
     return_df : pandas.DataFrame
         One-row timing frame with a ``T_restore`` column (wall-clock seconds of
         the clean-beam convolution), matching the other imaging processing
-        functions, and a ``T_correct_sky_by_primary_beam`` column when a
-        primary beam corrected image is made.
+        functions, a ``T_correct_sky_by_primary_beam`` column when a
+        primary beam corrected image is made, and ``T_point_sources`` when the
+        sky model has a list of point sources.
 
     Notes
     -----
@@ -1381,6 +1393,8 @@ def restore_image(
     primary beam into the transform, and in single precision their rounding
     spreads over the corrected image.
     """
+    import time
+
     import pandas as pd
 
     from astroviper.processing_functions.imaging.config_check.predicates import (
@@ -1437,7 +1451,8 @@ def restore_image(
     beam_name = resolve_restoration_product(
         img_xds, image_data_group_in_residual_name, beam_fit_params_key
     )
-    if correct:
+    has_list = has_point_source_list(img_xds, image_data_group_in_model_name)
+    if correct or has_list:
         primary_beam_name = resolve_restoration_product(
             img_xds, image_data_group_in_residual_name, primary_beam_key
         )
@@ -1552,6 +1567,19 @@ def restore_image(
     timing = {"T_restore": [float(array_timing["apparent"])]}
     if correct:
         timing["T_correct_sky_by_primary_beam"] = [T_correct]
+    if has_list:
+        start = time.time()
+        beams = beam[:, :, beam_polarization_index]
+        if restoring_beam is not None:
+            beams = np.broadcast_to(restoring_beam, beams.shape)
+        add_point_sources(
+            img_xds,
+            [restored_sky_name, *([corrected_sky_name] if correct else [])],
+            beams,
+            image_data_group_in_residual_name,
+            image_data_group_in_model_name,
+        )
+        timing["T_point_sources"] = [time.time() - start]
     return_df = pd.DataFrame(timing)
 
     return return_df

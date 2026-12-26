@@ -295,10 +295,11 @@ def image_cube_mosaic(
           Everything else is cleaned down to ``threshold_per_cycle`` only. In
           tests without noise on 104 fields with 20 sources at the centres of
           pixels all but one were ready after 13 to 30 cycles. With one level 97
-          were not ready after 40. A source between the pixels needs components
-          at several of them, and keeps an error. In four mosaics with such
-          sources and noise the largest error was 0.4 to 1 times that with one
-          level, and the rms error away from the sources 0.3 to 1.2 times.
+          were not ready after 40. A source between the pixels that is not in
+          the list of ``max_point_sources`` needs components at several of them,
+          and keeps an error. In four mosaics with such sources and noise the
+          largest error was 0.4 to 1 times that with one level, and the rms
+          error away from the sources 0.3 to 1.2 times.
           A channel whose fit gets worse goes on without this level, from the
           best sky model that it had (``beam_models``).
           ``None`` cleans everything down to ``threshold_per_cycle``. It can be
@@ -310,6 +311,31 @@ def image_cube_mosaic(
           Hogbom deconvolvers of cube imaging only. Default ``None``. With
           ``beam_models`` it is 0.1, if every ``threshold`` is above 0. No CASA
           equivalent.
+        - ``max_point_sources`` : Length of the list of point sources in the sky
+          model of each channel, for sources between the pixels. On pixels such
+          a source needs many components of both signs, and its restored image
+          keeps errors of some tenths of a per cent of its flux. So each model
+          update first fits the flux and the place of all listed sources
+          together to the residual image, the place to Stokes I, and looks for
+          new ones: peaks of Stokes I above ``threshold_per_cycle`` that look
+          like a point source, and components on the pixels that stand alone.
+          The deconvolver then cleans what is left: extended emission, and the
+          point sources for which a full list has no place. In four tests with
+          40 sources and noise 9 or 10 cycles were enough, with errors at the
+          noise, and without the list 20 left errors 12 to 16 times as large.
+          Two sources closer than 0.8 widths of the clean beam can stay partly
+          on the pixels, with larger errors. Strong sources outside of the
+          image belong in ``sky_components``. The image store has the list as
+          ``POINT_SOURCE_FLUX`` and ``POINT_SOURCE_RA_DEC``: the flux densities
+          of the sky itself, and the places. ``SKY_MODEL`` does not hold these
+          sources, the restored images do. A listed flux density is what was
+          subtracted from the data. It is 0 in Q, U or V if nothing above the
+          level of this plane was there. To measure a source, read the restored
+          image at its place, which also has what the residual image has there.
+          Needs ``beam_models``, Stokes I, one image time and
+          ``output_image_format="zarr"``. 0 for no list. Default 0, with
+          ``beam_models`` 100 where a list is possible. Cube imaging only. No
+          CASA equivalent.
         - ``max_iter_divergence`` : Divergence test of the model update.
           Number of consecutive deconvolution iterations the RMS of
           a plane's residual, taken over the clean mask, may be above
@@ -543,7 +569,10 @@ def image_cube_mosaic(
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
         ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        processing functions may retain their working grids in memory. If the sky
+        model can have a list of point sources (``max_point_sources``), the
+        distributed applications add ``"point_source_flux"`` and
+        ``"point_source_ra_dec"``: the pixels of the model do not hold them.
     restore : bool, optional
         If ``True`` produce a restored image after deconvolution: the model
         convolved with the clean beam (the Gaussian fit to the PSF) plus the

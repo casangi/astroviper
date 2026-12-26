@@ -1208,7 +1208,10 @@ def residual_update_continuum_single_field(
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
         ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``, ``"mask"``).
         The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        processing functions may retain their working grids in memory. If the sky
+        model can have a list of point sources (``max_point_sources``), the
+        distributed applications add ``"point_source_flux"`` and
+        ``"point_source_ra_dec"``: the pixels of the model do not hold them.
 
     memory_mode : str, optional
         Currently only ``"in_memory"`` is supported.

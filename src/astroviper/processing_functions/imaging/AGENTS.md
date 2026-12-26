@@ -10,7 +10,7 @@ cube image through the code.
 | `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
 | `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry and PSFs of a mosaic |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
-| `model_update/` | Clean mask, deconvolution, regions of a mosaic, continuum model |
+| `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of a mosaic, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
 | `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`) |
@@ -148,8 +148,21 @@ and parallactic angle.
   cycles. The exact sum predicts all listed sources, at any distance from the centre of
   the image. A shortened change of the model shortens the change of the list, and the
   best model has the list of its cycle. `imaging_conclude/add_point_sources.py` puts the
-  sources into the restored images, with `PRIMARY_BEAM` at their exact places. No model
-  update of an imager makes a list, so the checks refuse to keep one.
+  sources into the restored images, with `PRIMARY_BEAM` at their exact places. The restore
+  and the primary beam correction call it, so an image that is restored again keeps them.
+- With `max_point_sources` above 0, the default with `beam_models`, each model update first
+  fits all sources of the list to the residual image and looks for new ones
+  (`model_update/fit_point_sources.py`). The deconvolver cleans what is left. The fit uses
+  the PSF of the image or of a region and splines between the pixels. What it does wrong is
+  in the next residual image. So an error of the fit costs a part of a model update, and it
+  does not stay in the images. A new source takes over the components on the pixels beside
+  it, so no flux is counted twice.
+- Where the PSF of a source is not that of the fit, the fit leaves false peaks all over the
+  image. The deconvolver must not clean them, because false components beside a source hold
+  up its fit. So the fit returns the level for the deconvolver, which can be above
+  `threshold_per_cycle` of cycle control.
+- A test about components on pixels needs `max_point_sources: 0`: with the default the
+  sources of the tests are in the list, also those on pixels.
 - The residual, the model and the apparent restored image are the sky times
   `PRIMARY_BEAM`, with flat noise. The attribute `sky_convention` of an image of
   the sky is `flat_noise`, or `flat_sky` after the primary beam correction.
@@ -160,7 +173,8 @@ and parallactic angle.
   centre to the pixel. A source then has one angle in all sidelobes of its image,
   as a model update subtracts it. `imaging_conclude` restores in this frame, too,
   and turns all images to north at the pixel once at the end
-  (`polarization_to_north.py`).
+  (`polarization_to_north.py`). Until then they have the attribute
+  `linear_polarization_axis`.
 - Each source has its own PSF. A model update that cleans below the difference
   adds false components, so cycle control has other defaults
   (`WIDE_FIELD_CYCLE_CONTROL`). So has the automatic mask (`WIDE_FIELD_AUTO_MASK`):
@@ -173,7 +187,8 @@ and parallactic angle.
   the sky model has already deeper (`refinement_fraction`), and looks for new ones in
   small steps. A component in extended emission is no point source: cleaned deeper, it
   would get the flux of the pixels beside it. So would one beside a source that lies
-  between the pixels. The slope of the residual shows how far away the source is. The
+  between the pixels. The slope of the residual shows how far away the source is. The fit
+  of the list tells point sources with the same function (`look_for_point_sources`). The
   deconvolver gets each step as a mask and a level, so its kernels know nothing of this.
   Only for deconvolvers that clean single pixels: Asp gives a source components of another
   size in each update.
@@ -187,7 +202,11 @@ and parallactic angle.
   residual update that follows it. The two residual images tell the best part of the
   change, for each plane alone. A shortened plane has a residual image that is mixed
   from the two, and the visibilities of the whole change. So a run that ends with a
-  shortened change makes one more residual update.
+  shortened change makes one more residual update. The places of the listed sources come
+  from Stokes I. So a plane of Q, U or V whose pixels did not change keeps the same part of
+  the change as Stokes I. A change without a useful part ends the cycles of a plane. With
+  a list only the second one after the other does, because the first can be a single wrong
+  source.
 - With beams that turn fast on the sky the images do not see that a change is wrong.
   So each residual update writes chi squared of the visibilities into the image, for
   each channel, and the record has it. A channel in which it grows in two model

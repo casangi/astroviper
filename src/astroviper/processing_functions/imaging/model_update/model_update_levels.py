@@ -49,7 +49,27 @@ _SMALLEST_MEASURE = 0.7
 _LARGEST_OFFSET = 0.4
 
 
-def make_ring(beam, cell):
+def pixels_to_widths(beam, cell):
+    """The matrix from pixels to widths of the clean beam.
+
+    Parameters
+    ----------
+    beam, cell
+        As for :func:`make_ring`.
+
+    Returns
+    -------
+    numpy.ndarray, [2, 2]
+        Its product with a distance along ``l`` and ``m`` in pixels is this distance along
+        the major and the minor axis of the beam, in units of its widths there.
+    """
+    major, minor, position_angle = (float(value) for value in beam)
+    # The position angle goes from m towards l.
+    sine, cosine = np.sin(position_angle), np.cos(position_angle)
+    return np.array([[sine, cosine], [cosine, -sine]]) * cell / [[major], [minor]]
+
+
+def make_ring(beam, cell, distances=_RING):
     """What a point source looks like in the pixels around it.
 
     Parameters
@@ -59,6 +79,8 @@ def make_ring(beam, cell):
     cell : array_like, [2]
         Step of the coordinates ``l`` and ``m`` from one pixel to the next in radians, with
         its sign.
+    distances : tuple of float, optional
+        The inner and the outer edge of the ring, in widths of the clean beam.
 
     Returns
     -------
@@ -73,20 +95,19 @@ def make_ring(beam, cell):
         ``m`` in pixels, from the differences between the pixel after and the one before it
         along ``l`` and ``m``.
     """
-    major, minor, position_angle = (float(value) for value in beam)
+    major, minor = (float(value) for value in beam[:2])
     if not np.min([major, minor]) > 0:
         return np.zeros((0, 2), dtype=int), 0.0, np.zeros((2, 2))
-    # From pixels to widths of the beam along its axes. The position angle goes from m
-    # towards l.
-    sine, cosine = np.sin(position_angle), np.cos(position_angle)
-    to_widths = np.array([[sine, cosine], [cosine, -sine]]) * cell / [[major], [minor]]
+    to_widths = pixels_to_widths(beam, cell)
     # Eight pixels over the width of the beam are enough: of a wider one take every second,
     # every third, and so on.
     stride = np.maximum(1, min(major, minor) / np.abs(cell) // 8).astype(int)
-    n_l, n_m = np.ceil(_RING[1] * max(major, minor) / np.abs(cell) / stride).astype(int)
+    n_l, n_m = np.ceil(distances[1] * max(major, minor) / np.abs(cell) / stride).astype(
+        int
+    )
     steps = stride * np.mgrid[-n_l : n_l + 1, -n_m : n_m + 1].reshape(2, -1).T
     distance = np.hypot(*(to_widths @ steps.T))
-    is_in_ring = (distance > _RING[0]) & (distance <= _RING[1])
+    is_in_ring = (distance > distances[0]) & (distance <= distances[1])
     of_point_source = 0.5 ** (4 * distance[is_in_ring] ** 2)
     # The beam is exp(-x @ curvature @ x / 2). Beside its peak its slope is the distance times
     # the curvature. The difference over two pixels is 2 exp(-curvature / 2) times the slope.
@@ -153,6 +174,32 @@ def point_source_pixels(residual, model, mask, threshold, ring):
 def _point_sources(residual, model, pixels, ring):
     """Those of the ``pixels`` where the residual looks like a point source at the centre of
     the pixel (:func:`point_source_pixels`), and the square of the residual there."""
+    pixels, squared, offset = look_for_point_sources(residual, model, pixels, ring)
+    is_at_centre = np.abs(offset).sum(axis=0) <= _LARGEST_OFFSET
+    return pixels[is_at_centre], squared[is_at_centre]
+
+
+def look_for_point_sources(residual, model, pixels, ring):
+    """Where the residual looks like a point source, and where this source lies.
+
+    Parameters
+    ----------
+    residual, model, ring
+        As for :func:`point_source_pixels`, which has the measure and the smallest value of
+        a point source.
+    pixels : numpy.ndarray of int, [n]
+        Indices into the flat plane.
+
+    Returns
+    -------
+    pixels : numpy.ndarray of int, [n_found]
+        Those of the ``pixels`` where the residual falls off like a point source.
+    squared : numpy.ndarray, [n_found]
+        The square of the residual there.
+    offset : numpy.ndarray, [2, n_found]
+        Distance of the source from the centre of the pixel along ``l`` and ``m``, in pixels.
+        Infinite if the component and the residual together have no flux.
+    """
     steps, mean_of_point_source, offset_of_difference = ring
     n_term, n_l, n_m = residual.shape
     residual, model = residual.reshape(n_term, -1), model.reshape(n_term, -1)
@@ -178,10 +225,12 @@ def _point_sources(residual, model, pixels, ring):
         step = np.where((place > 0) & (place < size - 1), step, 0)
         difference[axis] = residual[:, pixels + step]
         difference[axis] -= residual[:, pixels - step]
-    offset = offset_of_difference @ np.einsum("atn,tn->an", difference, flux)
-    largest = _LARGEST_OFFSET * np.einsum("tn,tn->n", flux, flux)
-    is_at_centre = np.abs(offset).sum(axis=0) <= largest
-    return pixels[is_at_centre], squared[is_at_centre]
+    moment = np.einsum("ab,btn,tn->an", offset_of_difference, difference, flux)
+    flux_squared = np.einsum("tn,tn->n", flux, flux)
+    offset = np.divide(
+        moment, flux_squared, out=np.full_like(moment, np.inf), where=flux_squared > 0.0
+    )
+    return pixels, squared, offset
 
 
 def model_update_levels(

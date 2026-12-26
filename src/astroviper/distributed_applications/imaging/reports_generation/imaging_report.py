@@ -583,7 +583,7 @@ def draw_planes(
     )
 
 
-def direction_text(images, places):
+def direction_text(images, places, decimals=2):
     """The directions of places ``(l, m)`` in words, ``""`` where the image has none.
 
     Parameters
@@ -591,6 +591,8 @@ def direction_text(images, places):
     images : RunImages
     places : array_like, [n, 2]
         In radians.
+    decimals : int, optional
+        Of the seconds.
     """
     from astropy.coordinates import SkyCoord
 
@@ -606,7 +608,7 @@ def direction_text(images, places):
         f"{text} ({frame})"
         for text in SkyCoord(
             right_ascension, declination, unit="rad", frame=frame
-        ).to_string("hmsdms", precision=2)
+        ).to_string("hmsdms", precision=decimals)
     ]
 
 
@@ -715,6 +717,18 @@ def add_images(document, images, channel, sources):
     guarded(
         document, "The section on the sources", _add_sources, images, channel, sources
     )
+    if images.max_listed_sources:
+        from astroviper.distributed_applications.imaging.reports_generation.point_source_report import (
+            add_listed_sources,
+        )
+
+        guarded(
+            document,
+            "The section on the listed point sources",
+            add_listed_sources,
+            images,
+            channel,
+        )
     if images.spectral_index is not None:
         from astroviper.distributed_applications.imaging.reports_generation.taylor_term_report import (
             add_spectral_index,

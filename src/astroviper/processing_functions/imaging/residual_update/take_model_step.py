@@ -16,7 +16,7 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     sin_project,
 )
 from astroviper.processing_functions.image_analysis.image_values_at import (
-    image_values_at,
+    image_derivatives_at,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
@@ -25,6 +25,7 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 )
 from astroviper.processing_functions.visibility_prediction.point_source_list import (
     PointSources,
+    point_sources_in_image,
     point_sources_of_channel,
     set_point_sources_of_channel,
     turn_point_source_flux,
@@ -89,10 +90,11 @@ def remember_model_step(
 
 
 def find_changed_planes(img_xds, previous, image_data_group_model_name="model"):
-    """Which planes of the sky model a model update has changed.
+    """Which planes of the sky model have other pixels after a model update.
 
     A deconvolver can find components and change nothing: a component that is smaller than
-    the rounding of its pixel is lost.
+    the rounding of its pixel is lost. The listed point sources do not count here: their fit
+    tells how many of them it changed (``n_fitted_point_sources``).
 
     Parameters
     ----------
@@ -135,7 +137,7 @@ def take_model_step(
     its flux behind the primary beam times the residual, both at its exact place: the new
     list counts with the sign ``+`` and the old one with ``-``.
 
-    Each plane (time, frequency, polarization) is judged alone:
+    Each plane (time, frequency, polarization) is judged alone, with one exception:
 
     - A change of which at least 0.75 is useful stays as it is, without any rounding. No
       change is made longer.
@@ -147,7 +149,10 @@ def take_model_step(
       rest of its old one.
     - If no part is useful (``b_0 <= 0``), the plane gets its old sky model and residual image
       back. The next model update would propose the same change, so the caller must stop the
-      plane.
+      plane, or with a list after the second time: Stokes I moves the sources of all planes.
+    - If the listed sources have changed in Stokes I, but no pixel in one of the other planes,
+      that plane keeps the part of Stokes I. Its own ``b_0`` tells little: most of its
+      residual image before the change can be the leakage of what Stokes I has just gained.
 
     The mixture is exact if all polarization planes keep the same part. Else it lacks the
     leakage between the planes that goes with the difference of their parts. In tests this
@@ -193,7 +198,17 @@ def take_model_step(
         image_data_group_model_name,
         image_data_group_residual_name,
     )
-    for plane in np.ndindex(part.shape):
+    is_intensity = np.array([str(x) == "I" for x in img_xds.polarization.values])
+    has_moved = {
+        channel: is_intensity.any()
+        and _has_changed_in_intensity(
+            old, point_sources_of_channel(img_xds, channel, image_data_group_model_name)
+        )
+        for channel, old in previous["point_sources"].items()
+    }
+    # Stokes I comes first: the other planes may have to follow it.
+    for plane in sorted(np.ndindex(part.shape), key=lambda at: not is_intensity[at[2]]):
+        channel = plane[:2]
         model, residual = models[plane], residuals[plane]
         old_residual = previous["residual"][plane]
         old_pixels, old_values = previous["model"][plane]
@@ -205,6 +220,8 @@ def take_model_step(
         b_0 = np.sum(change * old_residual.flat[pixels]) + b_0_of_list[plane]
         b_1 = np.sum(change * residual.flat[pixels]) + b_1_of_list[plane]
         kept = _part_to_keep(b_0, b_1)
+        if has_moved[channel] and not is_intensity[plane[2]] and not np.any(change):
+            kept = part[channel][is_intensity][0]
         if kept == 0.0:
             model.flat[pixels] = old_model
             residual[...] = old_residual
@@ -242,6 +259,14 @@ def _part_to_keep(b_0, b_1):
     return best if best < _SMALLEST_BEST_PART_OF_A_WHOLE_CHANGE else 1.0
 
 
+def _has_changed_in_intensity(old, new):
+    """Whether two lists of point sources differ in Stokes I or in the places."""
+    return not (
+        np.array_equal(old.ra_dec, new.ra_dec)
+        and np.array_equal(old.flux[:, 0], new.flux[:, 0])
+    )
+
+
 def _are_equal(old, new):
     """Whether two lists of point sources have the same values, in the same order."""
     return all(map(np.array_equal, old, new))
@@ -252,33 +277,38 @@ def _slopes_of_point_sources(
 ):
     """What the change of the listed point sources adds to ``b_0`` and ``b_1`` of each plane,
     ``[2, n_time, n_frequency, n_polarization]``. A source outside of the image adds
-    nothing."""
+    nothing.
+
+    Between two pixels, where the window of the splines changes, the values of an image jump
+    a little. For a source that makes a small step across this line the jump would be larger
+    than what the step changes. So the old place gets the window of the new one.
+    """
     residual_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
     residuals = previous["residual"], image_planes(img_xds, residual_group)
     slopes = np.zeros((2, *residuals[0].shape[:3]))
+    axes = [img_xds[axis].values for axis in ("l", "m")]
+    first, second = np.transpose([axis[:2] for axis in axes])
+    last = [axis.size - 1 for axis in axes]
     for channel, old in previous["point_sources"].items():
         new = point_sources_of_channel(img_xds, channel, image_data_group_model_name)
         if _are_equal(old, new):
             continue
-        l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
-        center, _ = image_reference_direction(img_xds)
-        stokes = [
-            STOKES.index(label) for label in stokes_labels(img_xds.polarization.values)
-        ]
-        # The primary beam is the same in all polarization planes.
-        primary_beam = image_planes(img_xds, {"sky": residual_group["primary_beam"]})[
-            channel
-        ][0]
-        for sign, sources in ((-1.0, old), (1.0, new)):
-            places = sin_project(center, sources.ra_dec)
-            beam = image_values_at(primary_beam, l, m, places)
-            in_image = ~np.isnan(beam)
-            # The residual refers to the axes of the image.
-            flux = turn_point_source_flux(sources, center, to_north=False)[:, stokes]
-            flux = sign * beam[in_image, None] * flux[in_image]
-            for slope, residual in zip(slopes, residuals, strict=True):
-                values = image_values_at(residual[channel], l, m, places[in_image])
-                slope[channel] += np.sum(flux * values, axis=0)
+        n_new = len(new.flux)
+        both = PointSources(*map(np.concatenate, zip(new, old, strict=True)))
+        places, flux, beam = point_sources_in_image(
+            both, img_xds, channel, image_data_group_residual_name
+        )
+        flux *= np.nan_to_num(beam)[:, None]
+        places = (places - first) / (second - first)
+        nearest = np.round(places).clip(0, last).astype(int)
+        to_new = np.linalg.norm(places[:, None] - places[:n_new], axis=2)
+        for source in np.flatnonzero(to_new.min(axis=1, initial=1.0) < 1.0):
+            nearest[source] = nearest[to_new[source].argmin()]
+        for slope, residual in zip(slopes, residuals, strict=True):
+            for plane, image in enumerate(residual[channel]):
+                values = image_derivatives_at(image, places, 0, nearest)[:, 0, 0]
+                of_new, of_old = np.split(flux[:, plane] * values, [n_new])
+                slope[(*channel, plane)] = of_new.sum() - of_old.sum()
     return slopes
 
 

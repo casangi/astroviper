@@ -42,7 +42,9 @@ def make_residual_image(
         From
         :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`,
         with a raster that covers the image. With it the image has flat noise, and says so
-        in its attribute ``sky_convention``. ``None`` (default): the image of the gridder.
+        in its attribute ``sky_convention``. Its Q and U refer to its axis ``m``: this is
+        the attribute ``linear_polarization_axis``. ``None`` (default): the image of the
+        gridder.
     image_data_group_out_name : str, optional
         Data group of the image, which must exist.
     image_data_variables_keep : list of str, optional
@@ -136,9 +138,11 @@ def make_residual_image(
             image_data_group_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
         )
-        # The model is made like the residual image and takes the attribute over.
+        # The model is made like the residual image and takes the attributes over.
         residual_name = img_xds.attrs["data_groups"][image_data_group_out_name]["sky"]
-        img_xds[residual_name].attrs["sky_convention"] = SKY_CONVENTIONS["sky_residual"]
+        img_xds[residual_name].attrs.update(
+            sky_convention=SKY_CONVENTIONS["sky_residual"], linear_polarization_axis="m"
+        )
         timing["T_flat_noise"] = time.time() - start
 
     return pd.concat([pd.DataFrame([timing]), gridding_df], axis=1)

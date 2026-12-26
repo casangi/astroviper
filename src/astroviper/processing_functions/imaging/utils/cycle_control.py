@@ -656,7 +656,34 @@ def validate_entropy_params(cycle_control_params):
     )
 
 
-def complete_cycle_control_params(cycle_control_params, wide_field, deconvolver=None):
+def can_have_point_sources(image_params, output_image_format="zarr"):
+    """Whether the sky model of an image can have a list of point sources.
+
+    The list needs Stokes I, where the sources are found, and an image with one time. FITS
+    files have no place for it, and the image of the sky model alone lacks its sources.
+
+    Parameters
+    ----------
+    image_params : dict
+        ``time_coords`` and ``polarization_coords`` as for the imaging applications. What is
+        missing does not count.
+    output_image_format : str, optional
+        ``"zarr"`` or ``"fits"``.
+
+    Returns
+    -------
+    bool
+    """
+    return (
+        output_image_format != "fits"
+        and np.size(image_params.get("time_coords", 0)) == 1
+        and "I" in image_params.get("polarization_coords", ["I"])
+    )
+
+
+def complete_cycle_control_params(
+    cycle_control_params, wide_field, deconvolver=None, has_point_sources=True
+):
     """The cycle controls with the defaults that depend on the beam models.
 
     All layers need the same values, so each calls this function at its entry. The
@@ -670,6 +697,9 @@ def complete_cycle_control_params(cycle_control_params, wide_field, deconvolver=
     deconvolver : str, optional
         The deconvolver of the model updates. It gets no control that only another one
         takes, because the checks refuse these. ``None`` (default): all controls.
+    has_point_sources : bool, optional
+        Whether the sky model can have a list of point sources
+        (:func:`can_have_point_sources`). If not, ``max_point_sources`` is 0 by default.
 
     Returns
     -------
@@ -683,6 +713,8 @@ def complete_cycle_control_params(cycle_control_params, wide_field, deconvolver=
     defaults = dict(WIDE_FIELD_CYCLE_CONTROL) if wide_field else {}
     if wide_field and not np.all(cycle_control_params.get("threshold", 0)):
         defaults["refinement_fraction"] = None
+    if wide_field and not has_point_sources:
+        defaults["max_point_sources"] = 0
     if deconvolver in DECONVOLVERS:
         own_controls = DECONVOLVERS[deconvolver].own_controls
         for other in DECONVOLVERS.values():
@@ -931,6 +963,8 @@ def make_cycle_control_state(
         ``entropy_stopped``                       bool array     The entropy stop has ended the plane
         ``max_cycles_divergence``                 int            Diverged model updates in a row that stop a plane (-1: no such stop)
         ``diverged_model_updates``                int array      Model updates in a row that ended diverged
+        ``was_cleaned``                           bool array     A model update since the last model step made progress in the plane
+        ``rejected_model_updates``                int array      With a list of point sources: such model updates in a row of which the sky model kept nothing
         ``divergence_stopped``                    bool array     The divergence stop has ended the plane
         ``stop_code_of_channel``                  int array      Stop code of a channel that got its best sky model back, else 0
         ``has_one_level``                         bool array     The channel goes on without ``refinement_fraction``, because its fit got worse
@@ -1027,6 +1061,8 @@ def make_cycle_control_state(
         raise ValueError(str(error)) from error
     cycle_control_state["max_cycles_divergence"] = int(max_cycles_divergence)
     cycle_control_state["diverged_model_updates"] = None
+    cycle_control_state["was_cleaned"] = None
+    cycle_control_state["rejected_model_updates"] = None
     cycle_control_state["divergence_stopped"] = None
     cycle_control_state["stop_code_of_channel"] = None
     cycle_control_state["has_one_level"] = None
@@ -1121,6 +1157,8 @@ _PLANE_ARRAYS = (
     ("max_entropy", np.nan, float),
     ("entropy_stopped", False, bool),
     ("diverged_model_updates", 0, int),
+    ("was_cleaned", False, bool),
+    ("rejected_model_updates", 0, int),
     ("divergence_stopped", False, bool),
     ("stop_code_of_channel", IMAGING_CONTINUE, int),
     ("has_one_level", False, bool),
@@ -1308,14 +1346,20 @@ def _planes_at_rest(cycle_control_state, imaging_dict):
     return [key for key in going_on if (key.time, key.chan) not in not_at_rest]
 
 
-def _was_cleaned(cycle_control_state, fields):
+def _was_cleaned(cycle_control_state, fields, has_changed):
     """Whether the model update of an imaging_dict entry cleaned the plane.
 
-    With a ``polarization_threshold_fraction`` of 0 every iteration counts. With
+    It did if the fit has changed a listed point source. Otherwise the pixels of the
+    sky model must be other ones (``has_changed``), and with a
+    ``polarization_threshold_fraction`` of 0 every iteration counts. With
     a fraction above 0 a plane is often at or below its ``threshold_per_cycle``
     when a model update starts, and Asp reports one iteration, without a
     component, for such a plane; then only subtracted components count.
     """
+    if int(_latest(fields, "n_fitted_point_sources", 0)) > 0:
+        return True
+    if not has_changed:
+        return False
     if cycle_control_state["polarization_threshold_fraction"] == 0:
         return int(_latest(fields, "iter_done", 0)) > 0
     return any(
@@ -1919,7 +1963,8 @@ def check_convergence(
        ``max_cycles_divergence`` model updates all ended diverged,
        :func:`check_refreshed_residual_divergence` marked its exact
        refreshed residual as a runaway, no part of the last change of its
-       sky model was useful (:func:`record_model_step`), or the residual
+       sky model was useful, with a list of point sources none of the last
+       two (:func:`record_model_step`), or the residual
        visibilities of its channel grew, so that it got its best sky model
        back
        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.record_best_model`).
@@ -2178,7 +2223,8 @@ def record_model_update(
     subtracted no component from the plane: the one iteration Asp reports for a
     plane that starts below its ``threshold_per_cycle`` does not count. Nor does
     a model update that left the sky model of the plane as it was
-    (``has_changed``), whatever the deconvolver has counted.
+    (``has_changed``), whatever the deconvolver has counted. A listed point source
+    that the fit has changed is progress, also if no pixel is another one.
 
     With a fraction above 0 a plane can also wait for a brighter one. It waits
     when three things are true:
@@ -2211,11 +2257,13 @@ def record_model_update(
         a ``polarization_threshold_fraction`` above 0 also ``start_peakres``,
         ``threshold_per_cycle`` and the component counts
         (``n_point_components``, ...). For a mosaic that is cleaned in windows
-        also ``n_diverged_windows``, ``start_peakres`` and ``peakres``.
+        also ``n_diverged_windows``, ``start_peakres`` and ``peakres``, and with a
+        list of point sources ``n_fitted_point_sources``.
     time, pol, chan : int, optional
         Restrict the booking to a selection (otherwise all planes).
     has_changed : numpy.ndarray of bool, [n_time, n_frequency, n_polarization], optional
-        Whether the sky model of each plane is another one after the model update
+        Whether the pixels of the sky model of each plane are other ones after the model
+        update
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.find_changed_planes`).
         By default only the counts in ``imaging_dict`` tell.
 
@@ -2229,14 +2277,18 @@ def record_model_update(
     cleaned = {
         key
         for key, fields in imaging_dict.items()
-        if _was_cleaned(cycle_control_state, fields)
-        and (has_changed is None or has_changed[_key_index(key)])
+        if _was_cleaned(
+            cycle_control_state,
+            fields,
+            has_changed is None or has_changed[_key_index(key)],
+        )
     }
     waiting = _waiting_planes(cycle_control_state, imaging_dict, cleaned)
     for key, fields in imaging_dict.items():
         if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
+        cycle_control_state["was_cleaned"][idx] = key in cleaned
         if key in waiting:
             cycle_control_state["zero_iter_model_updates"][idx] = 0
             cycle_control_state["max_entropy"][idx] = np.nan
@@ -3120,7 +3172,7 @@ def record_cycle_time(imaging_dict, field, seconds):
     imaging_dict : dict
         Record of the cycle. Modified in place.
     field : str
-        ``t_residual_update`` or ``t_model_update``.
+        One of :data:`~astroviper.processing_functions.imaging.utils.imaging_dict.CYCLE_TIMING_FIELDS`.
     seconds : float
         Wall time of the step, shared by the planes it processed.
     """
@@ -3196,11 +3248,24 @@ def record_peaks_without_mask(
         imaging_dict[key]["peakres_empty_mask"] = float(peak)
 
 
-def record_model_step(cycle_control_state, imaging_dict, part, chi_squared_excess):
+def record_model_step(
+    cycle_control_state,
+    imaging_dict,
+    part,
+    chi_squared_excess,
+    has_point_sources=False,
+):
     """Record the part of its last change that the sky model of each plane has kept.
 
     If this is 0, no part of the change was useful, and the next model update would propose
-    the same one. So the plane is stopped as diverged: it gets no more iterations.
+    the same one. So the plane is stopped as diverged: it gets no more iterations. With a
+    list of point sources it is stopped after ``NO_PROGRESS_MODEL_UPDATES`` such changes in a
+    row: the places of the sources come from Stokes I, so the next change of another plane is
+    not the same one if Stokes I has kept its own.
+    The list also changes a little in a plane without progress, for example in one that
+    waits for a brighter one (:func:`record_model_update`): this does not count.
+    In a channel that goes on with one level (:func:`go_on_with_one_level`) the count starts
+    again, because its next change is another one.
 
     Parameters
     ----------
@@ -3214,9 +3279,19 @@ def record_model_step(cycle_control_state, imaging_dict, part, chi_squared_exces
         From :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`.
     chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
         How much larger ``chi_squared`` is than that of the sky model that was kept.
+    has_point_sources : bool, optional
+        Whether the sky model has a list of point sources.
     """
     _ensure_state(cycle_control_state, imaging_dict)
-    cycle_control_state["divergence_stopped"][part == 0.0] = True
+    is_stopped = part == 0.0
+    if has_point_sources:
+        rejected = cycle_control_state["rejected_model_updates"]
+        rejected[part > 0.0] = 0
+        rejected[(part == 0.0) & cycle_control_state["was_cleaned"]] += 1
+        # The images can be made again without a model update, and this does not count again.
+        cycle_control_state["was_cleaned"][:] = False
+        is_stopped = rejected >= NO_PROGRESS_MODEL_UPDATES
+    cycle_control_state["divergence_stopped"][is_stopped] = True
     for key, fields in imaging_dict.items():
         fields["model_step"] = float(part[_key_index(key)])
         kept = fields["chi_squared"][-1] - chi_squared_excess[key.time, key.chan]
