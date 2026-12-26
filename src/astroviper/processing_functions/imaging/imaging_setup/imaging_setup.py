@@ -93,7 +93,7 @@ def _attach_continuum_metadata(
 def convert_primary_beam_to_reference_frequency(
     img_xds,
     *,
-    image_params,
+    primary_beam_params,
     reference_frequency,
     n_taylor_terms,
     float_dtype,
@@ -138,15 +138,34 @@ def convert_primary_beam_to_reference_frequency(
         polarization, l, m``) and ``MFS_PRIMARY_BEAM_FIT_MOMENTS`` (``time,
         psf_taylor_order, polarization``, with ``2 * n_taylor_terms - 1``
         orders).
-    image_params : dict
-        The beam: ``primary_beam_model``, ``"airy"`` (default) or ``"casa_airy"``;
-        ``list_dish_diameters`` and ``list_blockage_diameters`` in metres, of which
-        the first is used;
-        ``primary_beam_ipower``, the exponent of the voltage pattern (default 2, the
-        power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the
-        support radius in radians at 1 GHz, which scales inversely with frequency.
-        The driver adds the values that are left out from the antennas
-        (:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`).
+    primary_beam_params : dict
+        The primary beam of the imager. There are no antennas here to look it up
+        from: give ``effective_dish_diameter`` and ``blockage_diameter`` (metres),
+        ``telescope`` or ``beam_model``. ``max_rad_1GHz`` (radians at 1 GHz, scaled
+        as 1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Aperture (Zernike) models are not supported: they are not azimuthally
+        symmetric and turn on the sky with the parallactic angle.
     reference_frequency : float
         Taylor reference frequency in Hz: the reference beam is evaluated
         there, and the fit expands in
@@ -188,9 +207,12 @@ def convert_primary_beam_to_reference_frequency(
     import numpy as np
     import xarray as xr
 
-    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        continuum_primary_beam_attrs,
-        continuum_primary_beam_image,
+    from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+        iter_symmetric_beam_planes,
+    )
+    from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+        primary_beam_attrs,
+        resolve_primary_beam_model,
     )
 
     data_groups = img_xds.attrs.get("data_groups", {})
@@ -199,6 +221,7 @@ def convert_primary_beam_to_reference_frequency(
         raise KeyError(f"Image data group {image_data_group_in_name!r} is missing.")
 
     reference_frequency = float(reference_frequency)
+    beam_model = resolve_primary_beam_model(primary_beam_params)
     image_axes = (img_xds.l.values, img_xds.m.values)
     plane_shape = (img_xds.sizes["l"], img_xds.sizes["m"])
     common_coords = {
@@ -270,10 +293,11 @@ def convert_primary_beam_to_reference_frequency(
             dtype=np.float64,
         )
         weighted_beam = np.empty(plane_shape, dtype=np.float64)
-        for channel, frequency in enumerate(channel_frequencies):
-            channel_beam = continuum_primary_beam_image(
-                image_params, *image_axes, [frequency], float_dtype
-            )[0]
+        beam_planes = iter_symmetric_beam_planes(
+            beam_model, *image_axes, channel_frequencies, ipower=2, dtype=float_dtype
+        )
+        for channel in range(channel_frequencies.size):
+            channel_beam = next(beam_planes)
             for polarization in range(img_xds.sizes["polarization"]):
                 np.multiply(
                     channel_beam,
@@ -287,7 +311,7 @@ def convert_primary_beam_to_reference_frequency(
                         weighted_beam *= x_frequency[channel]
             # Release this plane before evaluating the next channel's beam.
             del channel_beam
-        del weighted_beam
+        del beam_planes, weighted_beam
 
         # These spectral moments have no spatial axes and remain small even
         # for many channels. Keep their existing reduction and normalization.
@@ -337,8 +361,10 @@ def convert_primary_beam_to_reference_frequency(
                 "spectral_weighting": "post_flagging_imaging_weight_sum",
             },
         )
-    reference_beam = continuum_primary_beam_image(
-        image_params, *image_axes, [reference_frequency], float_dtype
+    reference_beam = next(
+        iter_symmetric_beam_planes(
+            beam_model, *image_axes, [reference_frequency], ipower=2, dtype=float_dtype
+        )
     )
     reference_primary_beam = xr.DataArray(
         np.broadcast_to(
@@ -350,8 +376,7 @@ def convert_primary_beam_to_reference_frequency(
         name="PRIMARY_BEAM_REFERENCE",
         attrs={
             "description": "MFS primary beam evaluated at the reference frequency.",
-            **continuum_primary_beam_attrs(image_params),
-            "type": "primary_beam",
+            **primary_beam_attrs(beam_model),
             "continuum_mode": "mfs",
             "continuum_pb_order": 0,
             "reference_frequency": reference_frequency,
@@ -646,6 +671,7 @@ def imaging_setup_single_field(
     gridding_kernel_params=None,
     primary_beam_params=None,
     *,
+    restoring_beam=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder="anti_alias",
@@ -858,6 +884,13 @@ def imaging_setup_single_field(
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         anti-alias gridder's that sum times the kernel's stencil sums.
 
+    restoring_beam : array_like or None, optional
+        Optional target beam ``[major, minor, pa]`` in radians. Immediately
+        after the PSF fit, setup checks that the target contains the fitted
+        beam of each plane with usable data. A missing fit or an undersized
+        target on such a plane raises ``ValueError`` before the first model
+        update. ``None`` skips the target-beam check.
+
     Returns
     -------
     return_df : pandas.DataFrame
@@ -985,6 +1018,22 @@ def imaging_setup_single_field(
         fitting_method=psf_fitting_method,
         input_checked=True,
     )
+    if restoring_beam is not None:
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+            _correcting_transforms,
+            _cube_planes_without_data,
+        )
+
+        beam_name = img_xds.attrs["data_groups"][image_data_group_out_name][
+            "beam_fit_params_point_spread_function"
+        ]
+        _correcting_transforms(
+            img_xds[beam_name].values[:, :, 0],
+            restoring_beam,
+            abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
+            ("frequency in Hz", img_xds.frequency.values.tolist()),
+            empty_planes=_cube_planes_without_data(img_xds, image_data_group_out_name),
+        )
     T_psf_fit = time.time() - start
 
     import pandas as pd

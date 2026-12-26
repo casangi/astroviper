@@ -54,7 +54,7 @@
         },
         "weight_memory_mode": {
             "type": ["str"],
-            "allowed": ["in_memory", "in_place"]
+            "allowed": ["in_memory", "in_place", "in_processing_set"]
         },
         "visibility_memory_mode": {
             "type": ["str"],
@@ -66,7 +66,6 @@
         },
         "cache_directory": { "type": ["str"], "nullable": true },
         "write_visibility_model_to_ps": { "type": "boolean" },
-        "write_imaging_weights_to_ps": { "type": "boolean" },
         "clear_cache": { "type": "boolean" },
         "vizualize_graph": { "type": "boolean" },
         "disk_chunk_sizes": { "type": ["dict", "str"], "nullable": true },
@@ -78,6 +77,7 @@
         },
         "restoring_beam": { "type": ["list", "ndarray"], "nullable": true },
         "gridding_kernel_params": { "type": ["dict"], "nullable": true },
+        "primary_beam_params": { "type": ["dict"], "nullable": true },
         "io_engine": { "type": ["str"], "allowed": ["chunk", "xradio"] },
         "output_image_format": { "type": ["str"], "allowed": ["zarr", "fits"] },
         "compute_backend": { "type": ["str"], "allowed": ["dask", "mpi"] },

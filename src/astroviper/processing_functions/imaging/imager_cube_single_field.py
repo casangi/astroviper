@@ -26,6 +26,7 @@ class ImagerCubeSingleField(ImagerCube):
         gridding_kernel_params=None,
         primary_beam_params=None,
         *,
+        restoring_beam=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -64,6 +65,7 @@ class ImagerCubeSingleField(ImagerCube):
             psf_fitting_method=psf_fitting_method,
             gridding_kernel_params=gridding_kernel_params,
             primary_beam_params=primary_beam_params,
+            restoring_beam=restoring_beam,
             kernels=kernels,
             input_checked=input_checked,
             gridder=gridder,
@@ -369,6 +371,7 @@ class ImagerCubeSingleField(ImagerCube):
         processing_function_threads,
         fft_backend,
         *,
+        defer_beam_fallback=False,
         input_checked: bool = False,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_conclude`: the zero model and the restore."""
@@ -414,28 +417,24 @@ class ImagerCubeSingleField(ImagerCube):
                 img_xds, "model", model_group, description="Created model."
             )
 
-        restore_return_df = None
-        if restore:
-            from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-                restore_image,
+        from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
+            conclude_image,
+        )
+
+        if not input_checked and restore:
+            from astroviper.processing_functions.imaging.config_check.predicates import (
+                check_restoration_output,
             )
 
-            restore_return_df = restore_image(
-                img_xds,
-                image_data_group_in_residual_name="residual",
-                image_data_group_in_model_name="model",
-                image_data_group_out_restore_name="restored",
-                processing_function_threads=processing_function_threads,
-                # The model cube is dead weight after the restore unless it is
-                # written to the output store; let the restore reuse its buffer
-                # instead of allocating a fresh restored cube.
-                consume_model="sky_model" not in image_data_variables_keep,
-                restoration_output=restoration_output,
-                restoring_beam=restoring_beam,
-                input_checked=input_checked,
-                primary_beam_limit=(
-                    cycle_control_params.get("primary_beam_limit", 0.0) or 0.2
-                ),
-                fft_backend=fft_backend,
-            )
-        return restore_return_df
+            check_restoration_output(restoration_output)
+        return conclude_image(
+            img_xds,
+            restore=restore,
+            restoration_output=restoration_output,
+            primary_beam_limit=cycle_control_params.get("primary_beam_limit", 0.0)
+            or 0.2,
+            restoring_beam=restoring_beam,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            defer_beam_fallback=defer_beam_fallback,
+        )

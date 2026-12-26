@@ -115,6 +115,8 @@ struct CertifiedStats {
     std::atomic<std::int64_t> certified_planes{0};   // of them, with the box pass
     std::atomic<std::int64_t> byte_mask_planes{0};   // of them, whose box passes read the scale-0 mask as bytes
     std::atomic<std::int64_t> snapshots{0};          // replay snapshots taken
+    std::atomic<std::size_t> live_snapshot_bytes{0};
+    std::atomic<std::size_t> peak_snapshot_bytes{0};
     std::atomic<std::int64_t> box_passes{0};         // box passes made
     std::atomic<std::int64_t> cached_searches{0};    // scale-0 searches served by a box pass
     std::atomic<std::int64_t> restores{0};           // serial loops run again to make the sums exact (all)

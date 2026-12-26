@@ -2953,12 +2953,26 @@ AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T>
                           !(asp_fused_threshold < 0) && max_iter_per_cycle_updated > 0 && region &&
                           static_cast<double>(n) <= 0x1p33 && default_fp_state();
     if (!eligible) return run(false);
-    std::unique_ptr<T[]> snapshot;
+    const std::size_t snapshot_elements = 2 * n;  // residual and model
+    const std::size_t snapshot_bytes = snapshot_elements * sizeof(T);
+    const auto release_snapshot = [call, snapshot_bytes](T* data) noexcept {
+        delete[] data;
+        if (call) call->stats.live_snapshot_bytes.fetch_sub(snapshot_bytes, std::memory_order_relaxed);
+    };
+    std::unique_ptr<T[], decltype(release_snapshot)> snapshot(nullptr, release_snapshot);
     if (divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0)) {
         // Uninitialized (the threaded copy below is the first touch of its pages) and nothrow: taken before the
         // plane's first write, so a failed allocation (or a test's snapshot_fails) runs today's code instead.
-        if (!(call && call->force.snapshot_fails)) snapshot.reset(new (std::nothrow) T[2 * n]);
+        if (!(call && call->force.snapshot_fails)) snapshot.reset(new (std::nothrow) T[snapshot_elements]);
         if (!snapshot) return run(false);
+        if (call) {
+            auto& stats = call->stats;
+            const auto live = stats.live_snapshot_bytes.fetch_add(snapshot_bytes, std::memory_order_relaxed) + snapshot_bytes;
+            auto peak = stats.peak_snapshot_bytes.load(std::memory_order_relaxed);
+            while (peak < live && !stats.peak_snapshot_bytes.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {
+                // Another plane updated the peak; compare against its value.
+            }
+        }
         constexpr std::size_t kChunk = std::size_t(1) << 20;
         const std::size_t chunks = (n + kChunk - 1) / kChunk;
         T* const copy = snapshot.get();

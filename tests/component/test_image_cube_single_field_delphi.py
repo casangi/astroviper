@@ -29,6 +29,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control_heuristics impo
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 delphi_module = importlib.import_module(
     "astroviper.distributed_applications.imaging.image_cube_single_field_delphi"
@@ -150,7 +151,14 @@ def test_delphi_parameters_file_then_image_from_it(tmp_path, named_field):
 
     result = image_cube_single_field(parameters_file=parameters_file)
     img = load_image(image_store)
-    for name in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED", "PRIMARY_BEAM"):
+    assert arguments["restoration_output"] == "both"
+    for name in (
+        "SKY_MODEL",
+        "SKY_RESIDUAL",
+        "SKY_RESTORED",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+        "PRIMARY_BEAM",
+    ):
         assert name in img.data_vars, name
     assert img.sizes["l"] == size
     # The imager's own fit of the highest channel has 5 pixels across its minor
@@ -163,8 +171,9 @@ def test_delphi_parameters_file_then_image_from_it(tmp_path, named_field):
     stokes_i = 0
     model_flux = np.nansum(img.SKY_MODEL.values[0, :, stokes_i], axis=(1, 2))
     np.testing.assert_allclose(model_flux, [1.0, 1.0], rtol=0.1)
-    # The residual is noise like at about the theoretical sensitivity.
-    residual_rms = np.nanstd(img.SKY_RESIDUAL.values[0, :, stokes_i], axis=(1, 2))
+    # The predicted sensitivity is in the apparent, flat-noise basis.
+    apparent = apparent_model_and_residual_for_numerics(img)
+    residual_rms = np.nanstd(apparent.SKY_RESIDUAL.values[0, :, stokes_i], axis=(1, 2))
     sensitivity = np.array(derived["sensitivity"])[:, stokes_i]
     assert np.all((residual_rms > 0.5 * sensitivity) & (residual_rms < 2 * sensitivity))
     # Every plane stops on its threshold, within the tolerance and max_cycles: a round

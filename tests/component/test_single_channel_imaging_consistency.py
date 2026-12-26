@@ -32,9 +32,12 @@ residual written is the residual of the true model.
   there is neither a kernel nor a w error. The imaging weights the PSF is made
   of, the PSF, the clean mask, the dirty image and the fitted beam of the two
   imagers agree to ``PRODUCT_RTOL`` of their peaks (measured on Linux x86-64:
-  they are the same bit for bit), the primary beam to
-  ``CONTINUUM_PRIMARY_BEAM_ATOL`` (both imagers interpolate the Airy disk in
-  tables). The imaging (visibilities to image) is checked on its own: the
+  they are the same bit for bit). The internal primary beams are exactly
+  equal because both imagers use the same evaluator. On their common support,
+  the published beams agree to ``CONTINUUM_PRIMARY_BEAM_ATOL``.
+  The written continuum beam is blanked below the primary-beam limit and is
+  compared with the cube's unblanked beam only on their common support.
+  The imaging (visibilities to image) is checked on its own: the
   dirty image and the PSF of both imagers at the source pixels and at seeded
   others are those of a NumPy direct Fourier transform of the store's
   visibilities with the imaging weights the PSF transform got
@@ -182,6 +185,8 @@ from astroviper.processing_functions.imaging.utils.cycle_control_heuristics impo
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
+from tests.utils.recording_imager import record_imager_method
 
 STOKES = ["I", "Q", "U", "V"]
 LAYOUT = "aca.cycle8"
@@ -250,9 +255,10 @@ REFERENCE_SEED = 20261026
 # fft_backend="pyfftw").
 # The two imagers' products, relative to their peaks: the same bit for bit.
 PRODUCT_RTOL = 1e-12
-# The continuum's primary beam against the cube's, absolute. Both take the Airy
-# disk from a table of step AIRY_TABLE_STEP.
-CONTINUUM_PRIMARY_BEAM_ATOL = 1e-7
+# The internal primary beams use the same Airy evaluator and are identical.
+# One-term MFS publishes its fitted coefficient: its absolute difference
+# from the cube beam on their common support is 1.1e-16 on macOS arm64.
+CONTINUUM_PRIMARY_BEAM_ATOL = 1e-12
 # The cube's primary beam (a radial table, AIRY_TABLE_STEP) at the sources
 # against the simulator's, absolute: 2.3e-10.
 CUBE_PRIMARY_BEAM_ATOL = 1e-9
@@ -315,14 +321,10 @@ DECONVOLUTION_CONTROLS = {
     "max_psf_fraction": 0.8,
     "max_iter_per_cycle": -1,
 }
-# The model, residual and restored image of the two imagers, over the brightest
-# apparent Stokes I flux: the same bit for bit, with the same iterations
-# (measured on macOS arm64).
+# With the same iterations and primary-beam evaluator, the two imagers agree
+# to roundoff: the largest difference in the flat-sky restored images,
+# relative to the brightest apparent Stokes I flux, is 2.2e-16 on macOS arm64.
 DECONVOLUTION_RTOL = 1e-12
-# Their flat-sky restored products differ at the rounding of the independently
-# evaluated cube primary beam and one-term MFS primary-beam Taylor polynomial
-# (measured: 2.9e-8 of the brightest apparent Stokes I flux).
-DECONVOLUTION_RESTORED_RTOL = 1e-7
 # Errors of the deconvolution against the truth, per Stokes plane (measured in
 # both imagers; :func:`deconvolution_errors`): the model in the 3 x 3 pixels of
 # a source minus its apparent flux (largest over the sources) and the restored
@@ -335,7 +337,7 @@ DECONVOLUTION_RESTORED_RTOL = 1e-7
 DECONVOLUTION_ERRORS = {
     "I": {"model_flux": 2.910e-3, "spurious_flux": 3.859e-2, "restored": 1.529e-2},
     "Q": {"model_flux": 1.154e-3, "spurious_flux": 7.548e-3, "restored": 5.020e-3},
-    "U": {"model_flux": 2.229e-3, "spurious_flux": 2.575e-2, "restored": 1.029e-2},
+    "U": {"model_flux": 2.229e-3, "spurious_flux": 2.575e-2, "restored": 1.028e-2},
     "V": {"model_flux": 3.094e-3, "spurious_flux": 4.381e-2, "restored": 1.297e-2},
 }
 # The errors may rise by these factors (design G.2 of Memo 13a: 3 for the
@@ -542,6 +544,8 @@ def image(
     made of, and the number of model updates; with ``controls`` also, per
     Stokes plane, the imaging stop code and the iterations of every model
     update, and the convergence record of the model updates (``record``).
+    Written model and residual are expressed in the apparent-sky basis of
+    the visibility oracle and CLEAN threshold; restoration stays flat sky.
     ``overrides`` replace arguments of the imager call.
     """
     deconvolve = controls is not None
@@ -590,10 +594,8 @@ def image(
                 **image_params,
                 "n_taylor_terms": 1,
                 "reference_frequency": FREQUENCY,
-                "primary_beam_model": "airy",
-                "list_dish_diameters": [DISH_DIAMETER],
-                "list_blockage_diameters": [BLOCKAGE_DIAMETER],
             },
+            primary_beam_params={"telescope": TELESCOPE},
             imaging_weights_params={
                 **IMAGING_WEIGHTS_PARAMS,
                 "weighting_scope": "local",
@@ -602,13 +604,25 @@ def image(
             continuum_mode="mfs",
             primary_beam_limit=PRIMARY_BEAM_LIMIT,
             image_data_variables_keep=(
-                KEEP + ["sky_restored_flat_sky"] if deconvolve else KEEP
+                KEEP + ["sky_primary_beam_corrected_restored"] if deconvolve else KEEP
             ),
             visibility_memory_mode="recompute",
         )
     arguments.update(overrides)
     captured = {}
+
+    def record_primary_beam(img_xds, *args, image_data_group_in_name, **kwargs):
+        if "primary_beam" not in captured:
+            roles = img_xds.attrs["data_groups"][image_data_group_in_name]
+            beam = img_xds[roles["primary_beam"]]
+            captured["primary_beam"] = (
+                beam.isel(time=0, frequency=0)
+                .transpose("polarization", "l", "m")
+                .values.copy()
+            )
+
     with (
+        pytest.MonkeyPatch.context() as patch,
         dask.config.set(scheduler="synchronous"),
         mock.patch.object(
             deconvolve_module,
@@ -621,13 +635,17 @@ def image(
             psf_weights_spy(captured),
         ),
     ):
+        record_imager_method(
+            patch, f"{imager}_single_field", "model_update", record_primary_beam
+        )
         result = driver(**arguments)
     if not deconvolve:
         assert captured.get("n_model_updates") == 1, captured.get("n_model_updates")
-    img = load_image(image_store)
+    public_image = load_image(image_store)
+    img = apparent_model_and_residual_for_numerics(public_image)
 
-    def planes(name):
-        data = img[name]
+    def planes(name, dataset=img):
+        data = dataset[name]
         other = {dim: 0 for dim in data.dims if dim not in ("polarization", "l", "m")}
         return (
             data.isel(other)
@@ -638,11 +656,16 @@ def image(
     beam = img["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"]
     (label_dim,) = (dim for dim in beam.dims if dim.startswith("beam_param"))
     other = {dim: 0 for dim in beam.dims if dim not in ("polarization", label_dim)}
+    written_primary_beam = planes("PRIMARY_BEAM")
+    blanked = ~np.isfinite(written_primary_beam)
+    # The public model must be zero where no beam coefficient is published.
+    # Preserve those zeroes when the apparent-sky conversion multiplies by NaN.
+    assert np.all(planes("SKY_MODEL", public_image)[blanked] == 0.0)
     captured.update(
         residual=planes("SKY_RESIDUAL"),
-        model=planes("SKY_MODEL"),
+        model=np.where(blanked, 0.0, planes("SKY_MODEL")),
         written_point_spread_function=planes("POINT_SPREAD_FUNCTION"),
-        written_primary_beam=np.nan_to_num(planes("PRIMARY_BEAM")),
+        written_primary_beam=written_primary_beam,
         beam=beam.isel(other).transpose("polarization", label_dim).values,
     )
     if not deconvolve:
@@ -653,11 +676,7 @@ def image(
     n_model_updates = captured["n_model_updates"]
     captured.update(
         record=result["deconvolution"],
-        restored=planes(
-            "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
-            if imager == "cube"
-            else "SKY_RESTORED_FLAT_SKY"
-        ),
+        restored=planes("SKY_PRIMARY_BEAM_CORRECTED_RESTORED"),
         stop_code={
             STOKES[key.pol]: int(fields["stop_code"].imaging)
             for key, fields in final.items()
@@ -789,7 +808,7 @@ def clean_beam_truth(sky, beam):
 def deconvolution_errors(run, sky, threshold):
     """Per Stokes plane, the errors of a deconvolved run against the truth.
 
-    ``peak_residual``: the peak of the written residual in the mask over the
+    ``peak_residual``: the peak apparent residual in the mask over the
     plane's threshold; ``model_flux``: the largest difference over the sources
     between the model in the 3 x 3 pixels of a source and its apparent flux;
     ``restored``: the largest difference in the mask between the restored image
@@ -848,10 +867,19 @@ def assert_same_products(cube, continuum, sky):
     at_sources = cube["written_primary_beam"][0][pixels]
     difference = np.abs(at_sources - sky["primary_beam"]).max()
     assert difference <= CUBE_PRIMARY_BEAM_ATOL, difference
-    difference = np.abs(
-        continuum["written_primary_beam"] - cube["written_primary_beam"]
-    ).max()
-    assert difference <= CONTINUUM_PRIMARY_BEAM_ATOL, difference
+    assert np.isfinite(cube["primary_beam"]).all()
+    np.testing.assert_array_equal(continuum["primary_beam"], cube["primary_beam"])
+    cube_beam = cube["written_primary_beam"]
+    continuum_beam = continuum["written_primary_beam"]
+    support = cube_beam >= PRIMARY_BEAM_LIMIT
+    np.testing.assert_array_equal(np.isfinite(continuum_beam), support)
+    np.testing.assert_allclose(
+        continuum_beam[support],
+        cube_beam[support],
+        rtol=0,
+        atol=CONTINUUM_PRIMARY_BEAM_ATOL,
+        equal_nan=False,
+    )
     # both write the true model unchanged (measured on macOS arm64)
     for run in (cube, continuum):
         difference = np.abs(run["model"] - sky["true_model"]).max()
@@ -953,10 +981,7 @@ def test_deconvolution_cube_against_continuum(tmp_path, field):
                 np.isfinite(continuum[name]), np.isfinite(cube[name])
             )
         difference = np.nanmax(np.abs(continuum[name] - cube[name])) / sky["f_ref"]["I"]
-        tolerance = (
-            DECONVOLUTION_RESTORED_RTOL if name == "restored" else DECONVOLUTION_RTOL
-        )
-        assert difference <= tolerance, (name, difference)
+        assert difference <= DECONVOLUTION_RTOL, (name, difference)
     for name, run in runs.items():
         errors = deconvolution_errors(run, sky, threshold)
         print(

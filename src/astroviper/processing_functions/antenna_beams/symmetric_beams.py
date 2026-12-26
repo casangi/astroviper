@@ -272,15 +272,29 @@ def symmetric_beam_image(beam_model, l, m, frequency, ipower=1, dtype=np.float64
     numpy.ndarray, [n_frequency, n_l, n_m]
         Zero beyond ``max_rad_1GHz / (frequency / 1 GHz)`` of the model.
     """
+    frequency = np.atleast_1d(frequency)
+    image = np.empty((frequency.size, np.size(l), np.size(m)), dtype=dtype)
+    planes = iter_symmetric_beam_planes(beam_model, l, m, frequency, ipower, dtype)
+    for target in image:
+        target[...] = next(planes)
+    return image
+
+
+def iter_symmetric_beam_planes(beam_model, l, m, frequency, ipower=1, dtype=np.float64):  # noqa: E741
+    """Yield the planes of :func:`symmetric_beam_image` in input frequency order.
+
+    Pack the model and prepare its angular grid once for the frequency block.
+    Each yielded array has shape ``(n_l, n_m)`` and the requested dtype.
+    """
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
     packed_model = pack_symmetric_beam_model(beam_model, frequency)
     l_grid = np.asarray(l, dtype=np.float64)[:, None]
     m_grid = np.asarray(m, dtype=np.float64)[None, :]
-    image = np.empty((frequency.size, l_grid.size, m_grid.size), dtype=dtype)
     if packed_model["kind"] == "analytic" and packed_model["func"] == "airy":
         radius = np.sqrt(l_grid**2 + m_grid**2)
-        for plane, channel_frequency in zip(image, frequency, strict=True):
-            plane[...] = airy_disk_response_from_table(
+
+        def airy_plane(channel_frequency):
+            plane = airy_disk_response_from_table(
                 radius,
                 channel_frequency,
                 packed_model["dish_diameter"],
@@ -290,9 +304,12 @@ def symmetric_beam_image(beam_model, l, m, frequency, ipower=1, dtype=np.float64
             plane[
                 radius >= packed_model["max_rad_1GHz"] / (channel_frequency / 1e9)
             ] = 0
+            return plane.astype(dtype, copy=False)
+
+        for channel_frequency in frequency:
+            yield airy_plane(channel_frequency)
     else:
-        for plane, channel_frequency in zip(image, frequency, strict=True):
-            plane[...] = symmetric_beam_response(
+        for channel_frequency in frequency:
+            yield symmetric_beam_response(
                 packed_model, l_grid, m_grid, channel_frequency, ipower
-            )
-    return image
+            ).astype(dtype, copy=False)

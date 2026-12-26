@@ -532,15 +532,21 @@ def test_requested_static_sampling_grid_is_complete_and_shared(missing):
     )
     if missing:
         static = static.drop_vars(missing)
-        image = xr.Dataset()
-        with pytest.raises(KeyError, match="supplied together"):
-            continuum_node._install_static_continuum_products(image, static)
-        assert not image.data_vars
-    else:
-        result = xr.Dataset()
-        continuum_node._install_static_continuum_products(result, static)
-        assert result.attrs["data_groups"]["residual"]["uv_sampling"] == "UV_SAMPLING"
-        assert np.shares_memory(result.UV_SAMPLING.values, static.UV_SAMPLING.values)
+    result = xr.Dataset()
+    if missing == "UV_SAMPLING_NORMALIZATION":
+        with pytest.raises(KeyError, match="requires UV_SAMPLING_NORMALIZATION"):
+            continuum_node._install_static_continuum_products(result, static)
+        assert not result.data_vars
+        return
+    continuum_node._install_static_continuum_products(result, static)
+    roles = result.attrs["data_groups"]["residual"]
+    for name in ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"):
+        if name == missing:
+            assert name.lower() not in roles and name not in result
+        else:
+            assert roles[name.lower()] == name
+            assert np.shares_memory(result[name].values, static[name].values)
+            assert not result[name].values.flags.writeable
 
 
 def test_install_static_products_rejects_frequency_still_in_use():
@@ -1042,9 +1048,8 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         "fft_padding": 1.2,
         "n_taylor_terms": 1,
         "reference_frequency": FREQUENCY,
-        "list_dish_diameters": [10.7],
-        "list_blockage_diameters": [0.75],
     }
+    beam_params = {"effective_dish_diameter": 10.7, "blockage_diameter": 0.75}
     keep = ["visibility", "uv_sampling"]
     img_xds = _empty_image(polarization)
     residual_update_continuum_single_field(
@@ -1053,6 +1058,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         image_params,
         {"weighting": "natural"},
         imager="continuum_single_field",
+        primary_beam_params=beam_params,
         processing_set_data_group_name="base",
         single_precision_image=False,
         fft_backend="scipy",
@@ -1065,6 +1071,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         {
             "image_params": image_params,
             "imager": "continuum_single_field",
+            "primary_beam_params": beam_params,
             "image_data_variables_keep": keep,
             "single_precision_image": False,
             "fft_backend": "scipy",
@@ -1198,8 +1205,8 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
     monkeypatch.setattr(
         continuum_node,
         "_write_continuum_weights_in_place",
-        lambda ps_xdt, ps_store, io_engine: written.update(
-            processing_set=ps_xdt, store=ps_store
+        lambda ps_xdt, ps_store, io_engine, persisted_imaging_weights=None: (
+            written.update(processing_set=ps_xdt, store=ps_store)
         ),
     )
     params = _weight_node_params()
@@ -2156,9 +2163,12 @@ def test_model_update_constructs_controller_when_omitted():
 
 
 def test_finalization_reuses_prepared_residual_without_another_transform(monkeypatch):
-    image = _model_dataset(0.25).rename({"SKY_MODEL": "SKY_RESIDUAL"})
-    image.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
-    model = _model_dataset(0.75)
+    from tests.unit.processing_functions.imaging.test_public_image_conventions import (
+        image_case,
+    )
+
+    image, _, _ = image_case("mfs")
+    model = image[["SKY_MODEL"]].copy(deep=True)
     original_residual = image.SKY_RESIDUAL.data
 
     def unexpected_prepare(*args, **kwargs):
@@ -2172,46 +2182,71 @@ def test_finalization_reuses_prepared_residual_without_another_transform(monkeyp
         {"image": image, "residual_converged": True},
         {
             "prepared_continuum_image": True,
+            "imager": "continuum_single_field",
             "static_xds": xr.Dataset(),
             "model_xds": model,
             "restore": False,
         },
     )
-    assert result["image"].SKY_RESIDUAL.data is original_residual
-    np.testing.assert_array_equal(result["image"].SKY_MODEL, model.SKY_MODEL)
+    assert result["image"].SKY_RESIDUAL.data is not original_residual
+    assert (
+        result["image"].SKY_RESIDUAL.attrs["residual_representation"]
+        == "coefficient_space"
+    )
+    np.testing.assert_allclose(
+        result["image"].SKY_MODEL.values[:, 0], model.SKY_MODEL.values[:, 0] / 0.7
+    )
     assert result["residual_converged"]
 
 
-def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
-    """The final append node enables MT-MFS principal-solution restoration."""
-    image = _model_dataset(0.25).rename({"SKY_MODEL": "SKY_RESIDUAL"})
-    image.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
-    received = {}
-
-    def fake_restore(image, **kwargs):
-        image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
-        return pd.DataFrame({"T_restore": [0.0]})
-
-    record_imager_method(
-        monkeypatch,
-        "continuum_single_field",
-        "imaging_conclude",
-        lambda image, **kwargs: received.update(kwargs),
-        fake_restore,
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize(
+    "restore,output",
+    [
+        (False, "both"),
+        (True, "primary_beam_corrected"),
+        (True, "apparent"),
+        (True, "both"),
+    ],
+)
+def test_finalization_retains_inputs_only_for_requested_apparent_restoration(
+    monkeypatch, mode, restore, output
+):
+    """The final node converts principal residuals once and consumes temporary inputs."""
+    from tests.unit.processing_functions.imaging.test_public_image_conventions import (
+        image_case,
     )
-    continuum_node.continuum_finalize_node(
+
+    finalizer = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
+    )
+    image, _, rho = image_case(mode)
+    finalize = finalizer.finalize_image_products
+    captured = []
+
+    def record(*args, **kwargs):
+        captured.append(kwargs["apparent_inputs"])
+        return finalize(*args, **kwargs)
+
+    monkeypatch.setattr(finalizer, "finalize_image_products", record)
+    result = continuum_node.continuum_finalize_node(
         {"image": image, "residual_converged": True},
         {
-            "imager": "continuum_single_field",
+            "imager": "continuum_single_field"
+            if mode == "mfs"
+            else "continuum_mvc_single_field",
             "prepared_continuum_image": True,
             "static_xds": xr.Dataset(),
-            "model_xds": _model_dataset(0.75),
-            "restore": True,
+            "model_xds": image[["SKY_MODEL"]].copy(deep=True),
+            "restore": restore,
+            "restoration_output": output,
+            "continuum_mode": mode,
             "deconvolver": "mtmfs",
         },
-    )
-
-    assert received["deconvolver"] == "mtmfs"
+    )["image"]
+    np.testing.assert_allclose(result.SKY_RESIDUAL, rho)
+    assert captured == ([{}] if restore and output in ("apparent", "both") else [None])
+    assert ("SKY_RESTORED" in result) == (restore and output in ("apparent", "both"))
 
 
 @pytest.mark.parametrize("fft_backend", [None, "numpy", "scipy", "pyfftw"])
@@ -2222,7 +2257,6 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
     received = {}
 
     def fake_restore(image, **kwargs):
-        image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
         return pd.DataFrame({"T_restore": [0.0]})
 
     record_imager_method(
@@ -2246,6 +2280,7 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
         {"image": image, "residual_converged": True}, params
     )
 
+    assert received["deconvolver"] == "mtmfs"
     assert received["fft_backend"] == (fft_backend or "scipy")
 
 
@@ -2271,7 +2306,7 @@ def _stub_mvc_beam_diagnostic(monkeypatch):
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "fit_mvc_primary_beam_taylor",
-        lambda image: xr.DataArray(0.0, name="PRIMARY_BEAM_TAYLOR"),
+        lambda image, **kwargs: xr.DataArray(0.0, name="PRIMARY_BEAM_TAYLOR"),
     )
 
 

@@ -357,8 +357,6 @@ def image_products(product, store, w_zeroed, kernels):
             "frequency_coords": np.array(FREQUENCIES),
             "n_taylor_terms": 2,
             "reference_frequency": float(np.mean(FREQUENCIES)),
-            "list_dish_diameters": [10.7],
-            "list_blockage_diameters": [0.75],
         }
         img_xds = _empty_image(FREQUENCIES)
         residual_update_continuum_single_field(
@@ -367,6 +365,7 @@ def image_products(product, store, w_zeroed, kernels):
             image_params,
             {"weighting": "natural"},
             imager="continuum_single_field",
+            primary_beam_params={"telescope": "alma"},
             single_precision_image=False,
             is_first_cycle=True,
             **common,

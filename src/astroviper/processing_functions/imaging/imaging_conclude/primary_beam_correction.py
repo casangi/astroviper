@@ -21,7 +21,7 @@ def correct_sky_by_primary_beam(
     definition). With ``M`` the model, ``R`` the residual and ``B`` the clean
     beam, the corrected restored image is::
 
-        SKY_RESTORED_PRIMARY_BEAM_CORRECTED = (M / P) * B + R / P
+        SKY_PRIMARY_BEAM_CORRECTED_RESTORED = (M / P) * B + R / P
 
     The model is divided by the primary beam where it is a pixel value and
     then convolved with the clean beam, so for a model that represents the
@@ -87,6 +87,11 @@ def correct_sky_by_primary_beam(
     """
     import time
 
+    if img_xds.attrs.get("public_image_convention") == "flat_sky":
+        raise ValueError(
+            "Model and residual are already flat sky; use restore_image to restore finalized products."
+        )
+
     import numpy as np
     import pandas as pd
     import xarray as xr
@@ -107,7 +112,7 @@ def correct_sky_by_primary_beam(
         data_group_in_name=image_data_group_in_name,
         data_group_out_name=image_data_group_out_name,
         data_group_out_modified={
-            "sky_primary_beam_corrected": "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
+            "sky_primary_beam_corrected": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         },
         overwrite=overwrite,
     )
@@ -166,10 +171,10 @@ def correct_sky_by_primary_beam(
                     fft_backend=fft_backend,
                 )
 
-    img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"] = xr.DataArray(
+    img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = xr.DataArray(
         corrected, dims=residual_da.dims
     )
-    img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].attrs["type"] = "sky"
+    img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].attrs["type"] = "sky"
 
     modify_data_groups_xds(
         img_xds,

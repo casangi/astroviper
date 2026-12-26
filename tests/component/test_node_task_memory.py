@@ -222,7 +222,9 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #   model_update                 2.5 + 0.5   the model cube of two planes is
 #                                            created in the first call; later
 #                                            calls add nothing
-#   restore_image                7.0 + 0.5   restored and primary beam
+#   finalize_image_products      6.75 + 0.5  flat-sky model and residual and
+#                                            primary-beam division scratch
+#   restore_finalized_image      7.0 + 0.5   restored and primary beam
 #                                            corrected images of two planes
 #                                            each and the FFT convolution;
 #                                            the same with a restoring beam
@@ -264,8 +266,13 @@ PHASES = [
         3.0,
     ),
     (
-        "astroviper.processing_functions.imaging.imaging_conclude.restore",
-        "restore_image",
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
+        "finalize_image_products",
+        7.25,
+    ),
+    (
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
+        "restore_finalized_image",
         7.5,
     ),
     (
@@ -284,11 +291,11 @@ PHASE_BUDGETS = {
 }
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
-# a phase + what the phase adds). Measured 16.82 to 16.83 planes on macOS
-# arm64, in the restore (9.82 held + 7.00), the same with a restoring beam; the
-# third residual update (16.46), the statistics (11.25 + 3.26) and the write
-# (11.25 + 4.00) stay below it.
-TRACEMALLOC_BUDGET_PLANES = 17.0
+# a phase + what the phase adds). Historical baseline: 17.83 to 17.84 planes, in the
+# restore (10.83 held + 7.00), with a restoring beam 17.83 (macOS arm64); the
+# third residual update (17.47), the statistics (12.26 + 3.22) and the write
+# (12.26 + 2.00) stay below it.
+TRACEMALLOC_BUDGET_PLANES = 18.0
 # --- release budgets ---------------------------------------------------------
 # Run 1, the whole call of the distributed application, garbage collector on
 # as in production: traced memory kept, without the modules it imports for
@@ -433,7 +440,8 @@ GROSS_UNTRACED_BUDGET_PLANES = 0.05
 #                                               memory management)
 #   residual_update              -0.08   0.33
 #   model_update                 -0.02   0.27
-#   restore_image                -2.00   2.25   the restored and corrected
+#   restore_finalized_image      -2.00   2.25   historical restore baseline:
+#                                               the restored and corrected
 #                                               cubes (two planes each) are
 #                                               allocated first and written
 #                                               plane by plane after the clean

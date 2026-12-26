@@ -15,6 +15,7 @@ def fit_primary_beam_taylor(
     continuum_mode,
     primary_beam_limit,
     usage,
+    mask_below_limit=True,
 ):
     """Solve a globally reduced primary-beam polynomial fit.
 
@@ -52,6 +53,8 @@ def fit_primary_beam_taylor(
         Pixels whose fitted zeroth-order coefficient is below this value are
         NaN in every Taylor term. Stored as the ``primary_beam_limit``
         attribute of the result.
+    mask_below_limit : bool, optional
+        Mask fitted coefficients below the primary-beam cutoff.
     usage : str
         Stored as the ``usage`` attribute of the result.
 
@@ -101,20 +104,12 @@ def fit_primary_beam_taylor(
 
     taylor_orders = np.arange(nterms)
     hankel = np.add.outer(taylor_orders, taylor_orders)
-    gram = np.asarray(
-        moments.transpose("time", "polarization", "psf_taylor_order").values[
-            ..., hankel
-        ],
-        dtype=np.float64,
-    )
-    rhs = np.asarray(
-        numerator.transpose("time", "polarization", "taylor_term", "l", "m").values,
-        dtype=np.float64,
-    )
+    gram = np.asarray(moments.values[:, hankel, :], dtype=np.float64)
+    rhs = np.asarray(numerator.values, dtype=np.float64)
     coefficients = np.empty_like(rhs)
     for time_index in range(rhs.shape[0]):
-        for polarization_index in range(rhs.shape[1]):
-            matrix = gram[time_index, polarization_index]
+        for polarization_index in range(rhs.shape[2]):
+            matrix = gram[time_index, :, :, polarization_index]
             if nterms == 1:
                 frequency_scale = 1.0
             else:
@@ -145,7 +140,7 @@ def fit_primary_beam_taylor(
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 scaled_matrix = matrix / frequency_scale**hankel
                 scaled_rhs = (
-                    rhs[time_index, polarization_index].reshape(nterms, -1)
+                    rhs[time_index, :, polarization_index].reshape(nterms, -1)
                     / coefficient_scale[:, None]
                 )
             if not np.all(np.isfinite(scaled_matrix)) or not np.all(
@@ -178,19 +173,18 @@ def fit_primary_beam_taylor(
                     "non-finite coefficients for "
                     f"time={time_index}, polarization={polarization_index}."
                 )
-            coefficients[time_index, polarization_index] = fitted_coefficients.reshape(
-                rhs.shape[2:]
+            coefficients[time_index, :, polarization_index] = (
+                fitted_coefficients.reshape((nterms, *rhs.shape[3:]))
             )
 
-    supported = np.isfinite(coefficients[:, :, 0]) & (
-        coefficients[:, :, 0] >= primary_beam_limit
-    )
-    coefficients = np.where(supported[:, :, None], coefficients, np.nan)
+    if mask_below_limit:
+        supported = np.isfinite(coefficients[:, 0]) & (
+            coefficients[:, 0] >= primary_beam_limit
+        )
+        coefficients = np.where(supported[:, None], coefficients, np.nan)
     coefficients = coefficients.astype(numerator.dtype, copy=False)
 
-    result = numerator.copy(
-        data=coefficients.transpose(0, 2, 1, 3, 4),
-    )
+    result = numerator.copy(data=coefficients)
     result.name = "PRIMARY_BEAM_TAYLOR"
     result.attrs = {
         "description": (
@@ -211,29 +205,32 @@ def fit_primary_beam_taylor(
     return result
 
 
-def fit_mvc_primary_beam_taylor(contributions):
+def fit_mvc_primary_beam_taylor(contributions, *, mask_below_limit=True):
     """Fit the frequency-dependent MVC primary beam in the Taylor basis.
 
     Map tasks supply additive weighted PB projections and spectral weight
     moments.  Solving their globally reduced normal equations produces the PB
     polynomial without carrying a channel-sized image cube through reduce.
-    This product is diagnostic only: MVC has already incorporated the channel
-    PB in its common-beam normal equations, so it must not be applied again to
-    the restored Taylor coefficients.
+    MVC finalization removes the common beam from its model and principal
+    residual. This actual frequency-dependent beam polynomial reconstructs
+    their apparent coefficients for optional flat-noise restoration.
 
     Parameters
     ----------
     contributions : xarray.Dataset
         Globally reduced first-cycle MVC contributions.
+    mask_below_limit : bool, optional
+        Set False only when reconstructing apparent inputs for flat-noise
+        restoration, which requires beam coefficients below the sky cutoff.
 
     Returns
     -------
     xarray.DataArray
         ``PRIMARY_BEAM_TAYLOR`` with dimensions
         ``(time, taylor_term, polarization, l, m)``. Pixels whose fitted
-        zeroth-order PB is not above the configured PB limit are NaN.
+        zeroth-order PB is below the configured PB limit are NaN unless
+        mask_below_limit is False.
     """
-
     primary_beam_limit = float(contributions.attrs.get("primary_beam_limit", 0.2))
     result = fit_primary_beam_taylor(
         contributions,
@@ -241,7 +238,8 @@ def fit_mvc_primary_beam_taylor(contributions):
         moments_name="MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS",
         continuum_mode="mvc",
         primary_beam_limit=primary_beam_limit,
-        usage="diagnostic_only_already_incorporated_by_mvc",
+        usage="reconstruct_apparent_polynomial_after_common_beam_removal",
+        mask_below_limit=mask_below_limit,
     )
     output_dtype = contributions.attrs.get("mvc_output_dtype")
     if output_dtype is not None:

@@ -73,7 +73,7 @@ def test_restore_requires_or_infers_consistent_continuum_mode():
         mvc_image,
         restoration_output="both",
     )
-    assert "SKY_RESTORED_FLAT_SKY" in mvc_image
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in mvc_image
 
     image = make_continuum_image()
     image["SKY_RESIDUAL"].attrs.pop("continuum_mode")

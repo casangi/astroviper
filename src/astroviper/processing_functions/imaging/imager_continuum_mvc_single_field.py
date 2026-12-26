@@ -1,15 +1,11 @@
 """The imager of single-field continuum imaging by MVC."""
 
-import functools
 import time
 
 import numpy as np
 
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
-)
-from astroviper.processing_functions.imaging.imaging_conclude.restore_primary_beam_corrected import (
-    restore_mvc_primary_beam_corrected,
 )
 from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
     fit_mvc_primary_beam_taylor,
@@ -69,6 +65,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         make_primary_beam_taylor=True,
         gridding_kernel_params=None,
         *,
+        primary_beam_params=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -98,7 +95,11 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
             make_continuum_primary_beam_single_field,
         )
+        from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+            complete_primary_beam_params,
+        )
 
+        primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)
         float_dtype = np.float32 if single_precision_image else np.float64
         complex_dtype = np.complex64 if single_precision_image else np.complex128
 
@@ -136,7 +137,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
 
         primary_beam_return_df = make_continuum_primary_beam_single_field(
             img_xds,
-            image_params,
+            primary_beam_params=primary_beam_params,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
             float_dtype=float_dtype,
@@ -453,15 +454,20 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         primary_beam_limit=0.2,
         primary_beam_key="primary_beam",
         deconvolver="hogbom",
-        restoration_output="apparent",
+        restoration_output="primary_beam_corrected",
         restoring_beam=None,
         input_checked=False,
         fft_backend="scipy",
+        *,
+        restore=True,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are restored, then divided by the common primary beam."""
+        """Finalize this imager's sky coefficients and optionally restore them."""
+        from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
+            conclude_image,
+            prepare_mvc_sky,
+        )
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             check_continuum_restore_configuration,
-            restore_continuum_single_field,
         )
 
         if not input_checked:
@@ -472,17 +478,17 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 },
                 img_xds,
             )
-        return restore_continuum_single_field(
+        return conclude_image(
             img_xds,
-            ImagerContinuumMvcSingleField.continuum_mode,
-            functools.partial(
-                restore_mvc_primary_beam_corrected, primary_beam_key=primary_beam_key
-            ),
+            continuum_mode=ImagerContinuumMvcSingleField.continuum_mode,
+            restore=restore,
+            prepare_sky=prepare_mvc_sky,
             image_data_group_in_residual_name=image_data_group_in_residual_name,
             image_data_group_in_model_name=image_data_group_in_model_name,
             image_data_group_out_restore_name=image_data_group_out_restore_name,
             processing_function_threads=processing_function_threads,
             primary_beam_limit=primary_beam_limit,
+            primary_beam_key=primary_beam_key,
             deconvolver=deconvolver,
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
@@ -656,7 +662,14 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
     @staticmethod
     def fit_primary_beam_taylor(input_data, input_params):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.fit_primary_beam_taylor`: the fit of the reduced MVC contributions."""
-        restoration_xds = fit_mvc_primary_beam_taylor(input_data["image"]).to_dataset()
+        restoration_xds = fit_mvc_primary_beam_taylor(
+            input_data["image"],
+            mask_below_limit=not (
+                input_params.get("restore", False)
+                and input_params.get("restoration_output", "primary_beam_corrected")
+                in ("apparent", "both")
+            ),
+        ).to_dataset()
         return restoration_xds
 
     @staticmethod

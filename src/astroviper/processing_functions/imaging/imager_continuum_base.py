@@ -78,6 +78,7 @@ class ImagerContinuum(Imager):
         make_primary_beam_taylor=True,
         gridding_kernel_params=None,
         *,
+        primary_beam_params=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -122,15 +123,39 @@ class ImagerContinuum(Imager):
             require padding at least 1.05; CASA's fixed kernel permits 1.0.
             Continuum imaging also requires ``frequency_coords``,
             ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-            ``spectral_reference``
-            sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-            selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
-            ``list_blockage_diameters`` are arrays in metres,
-            ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-            ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-            (default 2, the power beam). A diameter that is left out is that of the
-            antennas of the data
-            (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+            ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
+        primary_beam_params : dict, optional
+            The primary beam of the imager, the power pattern that gives the clean
+            mask and the primary beam correction. ``None`` is the textbook obscured
+            Airy disk of the antennas of the data, without a cut: their dish and
+            blockage diameters are looked up with
+            :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+            ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+            these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+            1 / frequency) is a cut, beyond which the beam is zero.
+            ``telescope`` selects a beam by name and not from the antennas:
+            ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+            :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+            of which the diameters and the cut can be replaced;
+            or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+            with the coefficients CASA picks for each channel (of its two 10052 MHz
+            rows, the first), at the exact radius and zero beyond 58 arcmin at
+            1 GHz, past the 5 percent power level its polynomials were fitted to; it
+            refuses the diameters.
+            ``beam_model``, alone, is an analytic dict
+            or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+            ``beam_models`` (``"vla"`` is
+            ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+            of the voltage pattern the simulator applies for the model, computed by
+            the same function
+            (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
+            an Airy disk (``func="airy"``) the imager interpolates from a radial
+            table, within 1e-9 of it.
+            The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+            models: ``airy_disk_model(telescope, func="casa_airy")`` and
+            ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+            Aperture (Zernike) models are not supported: they are not azimuthally
+            symmetric and turn on the sky with the parallactic angle.
         imaging_weights_params : dict
             Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
             ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -362,15 +387,7 @@ class ImagerContinuum(Imager):
             require padding at least 1.05; CASA's fixed kernel permits 1.0.
             Continuum imaging also requires ``frequency_coords``,
             ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-            ``spectral_reference``
-            sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-            selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
-            ``list_blockage_diameters`` are arrays in metres,
-            ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-            ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-            (default 2, the power beam). A diameter that is left out is that of the
-            antennas of the data
-            (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+            ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
         is_first_cycle : bool
             True for the first imaging cycle, in which no model prediction is required.
         processing_set_data_group_name : str, optional
@@ -870,15 +887,17 @@ class ImagerContinuum(Imager):
         primary_beam_limit=0.2,
         primary_beam_key="primary_beam",
         deconvolver="hogbom",
-        restoration_output="apparent",
+        restoration_output="primary_beam_corrected",
         restoring_beam=None,
         input_checked=False,
         fft_backend="scipy",
+        *,
+        restore=True,
     ):
         """Restore the continuum image of this imager.
 
         Checks the configuration (unless ``input_checked``) and calls
-        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_single_field`
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.finalize_image.conclude_image`
         with the imager's ``continuum_mode`` and its correction for the primary
         beam.
         :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`,
@@ -892,9 +911,11 @@ class ImagerContinuum(Imager):
             :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`.
             ``img_xds`` is changed in place: its restored products are added.
 
+        restore : bool, optional
+            Also convolve and publish the selected restored products.
+
         Returns
         -------
-        timing_df : pandas.DataFrame
-            ``T_restore`` and, with a primary-beam corrected product,
-            ``T_correct_sky_by_primary_beam``.
+        timing_df : pandas.DataFrame or None
+            Restoration timing, or None when only finalizing the sky.
         """

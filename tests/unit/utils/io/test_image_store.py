@@ -32,7 +32,13 @@ class TestImageDataGroupsForKeptVariables:
                     "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
                 ),
             },
-            "model": {"sky": "SKY_MODEL"},
+            "model": {
+                "sky": "SKY_MODEL",
+                "mask": "MASK",
+                "point_spread_function": "POINT_SPREAD_FUNCTION",
+                "primary_beam": "PRIMARY_BEAM",
+                "beam_fit_params_point_spread_function": "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+            },
         }
 
     def test_restored_goes_to_its_own_group(self):
@@ -51,21 +57,56 @@ class TestImageDataGroupsForKeptVariables:
             }
         }
 
-    def test_continuum_spectral_products_join_the_restored_group(self):
-        """Alpha, its error, and beta have stable public registry roles."""
-        groups = image_data_groups_for_kept_variables(["alpha", "alpha_error", "beta"])
-        assert groups == {
-            "restored": {
-                "alpha": "ALPHA",
-                "alpha_error": "ALPHA_ERROR",
-                "beta": "BETA",
-            }
-        }
+    @pytest.mark.parametrize(
+        "keys,expected_skies",
+        [
+            (["sky_restored"], {"restored": "SKY_RESTORED"}),
+            (
+                ["sky_primary_beam_corrected_restored"],
+                {"restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"},
+            ),
+            (
+                ["sky_restored", "sky_primary_beam_corrected_restored"],
+                {
+                    "restored": "SKY_RESTORED",
+                    "primary_beam_corrected_restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+                },
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("keep_beam", [False, True])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_restored_groups_follow_selection_independently_of_keep_order(
+        self, keys, expected_skies, keep_beam, reverse
+    ):
+        kept = [*keys, "sky_model", "sky_residual", "primary_beam"]
+        if keep_beam:
+            kept.append("beam_fit_params_sky_restored")
+        if reverse:
+            kept.reverse()
+        original = list(kept)
+        groups = image_data_groups_for_kept_variables(kept)
+        assert set(groups) == {"model", "residual", *expected_skies}
+        for name, sky in expected_skies.items():
+            expected = {"sky": sky, "primary_beam": "PRIMARY_BEAM"}
+            if keep_beam:
+                expected["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
+            assert groups[name] == expected
+        assert kept == original
 
     def test_variables_without_membership_are_skipped(self):
         # sky_dirty has no data-group membership; only sky_residual registers.
         groups = image_data_groups_for_kept_variables(["sky_dirty", "sky_residual"])
         assert groups == {"residual": {"sky": "SKY_RESIDUAL"}}
+
+    def test_standalone_spectral_diagnostics_are_not_registered_for_imaging(self):
+        keys = {"alpha", "alpha_error", "beta"}
+        for registry in (
+            imaging_data_variables_and_dims_single_precision,
+            imaging_data_variables_and_dims_double_precision,
+            imaging_data_variable_data_group_roles,
+        ):
+            assert keys.isdisjoint(registry)
 
     def test_empty_keep_list(self):
         assert image_data_groups_for_kept_variables([]) == {}
@@ -558,3 +599,43 @@ class TestWriteResultChunk:
         engine = kwargs.pop("io_engine")
         with pytest.raises(ValueError, match=match):
             write_result_chunk(engine, "unused", [], {}, None, **kwargs)
+
+
+def test_continuum_bandwidth_uses_selected_observation_channel_edges():
+    import numpy as np
+    import xarray as xr
+
+    from astroviper.utils.io.image_store import continuum_frequency_span
+
+    ds = xr.Dataset(coords={"frequency": [1e9, 2e9, 3e9, 4e9]})
+    ds.frequency.attrs["channel_width"] = {"data": [1e8, 2e8, 4e8, 8e8]}
+    tree = xr.DataTree.from_dict({"ms": ds})
+    mapping = {
+        0: {"data_selection": {"ms": {"frequency": [1, 2]}}},
+        1: {"data_selection": {"ms": {"frequency": [2]}}},
+    }
+    np.testing.assert_allclose(continuum_frequency_span(tree, mapping), 1.3e9)
+
+
+@pytest.mark.parametrize("missing", [0.0, float("nan")])
+def test_cube_beam_fill_uses_largest_fit_across_all_written_regions(tmp_path, missing):
+    import numpy as np
+    import zarr
+
+    from astroviper.utils.io.image_store import fill_zarr_restored_beams_without_fit
+
+    store = str(tmp_path / "assembled.img.zarr")
+    root = zarr.open_group(store, mode="w")
+    beams = root.create_array(
+        "BEAM_FIT_PARAMS_SKY_RESTORED", shape=(1, 3, 1, 3), dtype="f8"
+    )
+    # Different workers may finish in any order. A missing plane must wait
+    # for the largest fit, even when a smaller fit has already been written.
+    beams[:, :2] = [[[[3e-5, 2e-5, 0.0]], [[missing, missing, missing]]]]
+    beams[:, 2] = [[[6e-5, 4e-5, 0.2]]]
+    fill_zarr_restored_beams_without_fit(store)
+    actual = beams[:]
+    np.testing.assert_array_equal(actual[:, 0], [[[3e-5, 2e-5, 0.0]]])
+    np.testing.assert_array_equal(actual[:, 1], actual[:, 2])
+    fill_zarr_restored_beams_without_fit(store)
+    np.testing.assert_array_equal(beams[:], actual)

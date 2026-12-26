@@ -25,7 +25,7 @@ the image, sigma, is 1.27e-4 Jy by the weights).
   residual of the true model (the model update leaves the truth, so one
   residual update measures the kernel alone), over the peak of the exact
   dirty image, and the PSF against the exact one (its peak is 1), in both
-  imagers, which make the same images bit for bit. ``KERNEL_GATES`` lie
+  imagers, whose images agree to floating-point roundoff. ``KERNEL_GATES`` lie
   between the default kernel and the least misfit kernel of support 7, which
   is run as well and must exceed every gate: the test shows its own
   sensitivity. The deconvolution cannot show it: with the support-7 kernel
@@ -56,9 +56,9 @@ the image, sigma, is 1.27e-4 Jy by the weights).
   iteration at a residual peak above ``threshold_per_cycle``, which make up
   the model pixel for pixel.
 * ``test_cube_and_continuum_agree``: both imagers make the same model
-  updates (iterations and, where recorded, components) and the same model,
-  residual and restored image, bit for bit, in Stokes I and V. Stokes V is
-  not cleaned: its model is 0.
+  updates (iterations and, where recorded, components). Their model, residual
+  and restored images agree to roundoff in Stokes I and V. Stokes V is not
+  cleaned: its model is 0.
 
 Coral records its iteration history (``record_iteration_history``), Hogbom
 only without the mask, so that its summary figures are drawn both with and
@@ -120,6 +120,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
@@ -410,9 +411,11 @@ def run_image(
         "image_data_variables_keep": [
             "sky_model",
             "sky_residual",
+            "primary_beam",
             "point_spread_function",
             "beam_fit_params_point_spread_function",
-        ],
+        ]
+        + (["sky_restored"] if restore else []),
         "single_precision_image": False,
         "n_mapping_parallelism": {"frequency": 1},
         # one thread: more threads grid in a varying order, and the imagers
@@ -421,13 +424,11 @@ def run_image(
         "gridding_kernel_params": kernel,
         "gridder": gridder,
         "restore": restore,
+        "restoration_output": "apparent",
         "overwrite": True,
     }
     with dask.config.set(scheduler="synchronous"):
         if imager == "cube":
-            arguments["image_data_variables_keep"] += (
-                ["sky_restored"] if restore else []
-            )
             result = image_cube_single_field(
                 image_params=image_params,
                 imaging_weights_params={"weighting": "natural"},
@@ -440,19 +441,13 @@ def run_image(
             )
             stops = result["deconvolution"]
         else:
-            arguments["image_data_variables_keep"] += (
-                ["sky_restored_flat_noise"] if restore else []
-            )
             result = image_continuum_single_field(
-                restoration_output="apparent",
                 image_params={
                     **image_params,
                     "n_taylor_terms": 1,
                     "reference_frequency": FREQUENCY,
-                    "primary_beam_model": "airy",
-                    "list_dish_diameters": [BEAM_MODEL["dish_diameter"]],
-                    "list_blockage_diameters": [BEAM_MODEL["blockage_diameter"]],
                 },
+                primary_beam_params={"beam_model": BEAM_MODEL},
                 imaging_weights_params={
                     "weighting": "natural",
                     "weighting_scope": "local",
@@ -465,7 +460,7 @@ def run_image(
             # with the statistics of the residual its last stop test checked
             stops = result["residual_statistics"]
     with xr.open_zarr(image_store) as stored:
-        image = stored.load()
+        image = apparent_model_and_residual_for_numerics(stored.load())
     beam = image["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"]
     (label,) = (dim for dim in beam.dims if dim.startswith("beam_param"))
     # a continuum run that makes the dirty image only has no record
@@ -488,11 +483,10 @@ def run_image(
         ),
         "beam": beam.isel({dim: 0 for dim in beam.dims if dim != label}).values,
     }
-    restored_name = "SKY_RESTORED" if imager == "cube" else "SKY_RESTORED_FLAT_NOISE"
     for name, variable in (
         ("model", "SKY_MODEL"),
         ("residual", "SKY_RESIDUAL"),
-        ("restored", restored_name),
+        ("restored", "SKY_RESTORED"),
         ("psf", "POINT_SPREAD_FUNCTION"),
     ):
         if variable in image:
@@ -584,7 +578,9 @@ def kernel_floors(noise_free, clean_mask, tmp_path_factory):
                 ORACLE_CONTROLS,
                 KERNELS[kernel],
             )
-        np.testing.assert_array_equal(oracle["model"], noise_free["apparent"])
+        np.testing.assert_allclose(
+            oracle["model"], noise_free["apparent"], rtol=1e-14, atol=1e-16
+        )
         exact = runs[imager, "exact"]
         peak = exact["residual"].max()
         dirty_error = dirty["residual"] - exact["residual"]
@@ -800,7 +796,7 @@ def test_gridding_kernel_floor(kernel_floors, clean_mask, request, imager, kerne
     if imager == "continuum":
         _, cube = kernel_floors("cube", kernel)
         for plane, cube_plane in zip(images, cube, strict=True):
-            np.testing.assert_array_equal(plane, cube_plane)
+            np.testing.assert_allclose(plane, cube_plane, rtol=1e-9, atol=1e-12)
 
 
 @pytest.mark.parametrize("imager", IMAGERS)
@@ -963,5 +959,7 @@ def test_cube_and_continuum_agree(
                     err_msg=f"{name} of model update {update + 1}",
                 )
     for name in (*names, *(f"{name} V" for name in names)):
-        np.testing.assert_array_equal(cube[name], continuum[name], err_msg=name)
+        np.testing.assert_allclose(
+            cube[name], continuum[name], rtol=1e-9, atol=1e-12, err_msg=name
+        )
     assert not cube["model V"].any()

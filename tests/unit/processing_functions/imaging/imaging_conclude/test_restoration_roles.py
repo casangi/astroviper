@@ -1,4 +1,4 @@
-"""Shared restoration roles preserve operation-specific product requirements."""
+"""Restoration roles and the primary-beam requirements of finalization."""
 
 import dask.array as da
 import numpy as np
@@ -66,9 +66,9 @@ def test_bad_registered_products_fail_before_restoration_writes(kind, group, rol
     else:
         image = make_continuum_image(continuum_mode=kind)
     if kind == "mfs" and role == "primary_beam":
-        # MFS corrects the Taylor polynomial; MVC and cube use the common beam.
+        # MFS finalization validates the fitted Taylor beam separately.
         role = "primary_beam_taylor"
-    # The variable of the default name stays: it does not replace a bad role.
+    # Leave the default variable present to catch any fallback to its name.
     image.attrs["data_groups"][group][role] = "MISSING_PRODUCT"
     snapshot = image.copy(deep=True)
     with pytest.raises(KeyError, match="MISSING_PRODUCT"):
@@ -81,22 +81,30 @@ def test_bad_registered_products_fail_before_restoration_writes(kind, group, rol
     xr.testing.assert_identical(image, snapshot)
 
 
-@pytest.mark.parametrize("kind", ["cube", "mfs", "mvc"])
-def test_primary_beam_role_is_required_only_for_correction(kind):
-    if kind == "cube":
-        image = _make_restore_xds(ny=8, nx=8)
-        assert "POINT_SPREAD_FUNCTION" not in image
-        restore = restore_image
-    else:
-        image = make_continuum_image(continuum_mode=kind)
-        restore = restore_continuum_image
-    image.attrs["data_groups"]["residual"]["primary_beam"] = "MISSING_UNUSED_BEAM"
-    if kind == "mfs":
-        image.attrs["data_groups"]["residual"]["primary_beam_taylor"] = (
-            "MISSING_UNUSED_BEAM"
-        )
-    restore(image, restoration_output="apparent")
-    restored_group = image.attrs["data_groups"]["restored"]
-    assert np.all(np.isfinite(image[restored_group["sky"]]))
-    assert "sky_primary_beam_corrected" not in restored_group
-    assert "sky_flat_sky" not in restored_group
+def test_apparent_cube_restoration_accepts_an_unused_primary_beam_role():
+    image = _make_restore_xds(ny=8, nx=8)
+    assert "POINT_SPREAD_FUNCTION" not in image
+    image.attrs["data_groups"]["residual"]["primary_beam"] = "MISSING_BEAM"
+    restore_image(image, restoration_output="apparent")
+    group = image.attrs["data_groups"]["restored"]
+    assert group["sky"] == "SKY_RESTORED"
+    assert np.all(np.isfinite(image[group["sky"]]))
+    assert "sky_primary_beam_corrected" not in group
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in image
+
+
+@pytest.mark.parametrize(
+    "mode,role",
+    [
+        ("mfs", "primary_beam_taylor"),
+        ("mvc", "primary_beam"),
+        ("mvc", "primary_beam_taylor"),
+    ],
+)
+def test_apparent_continuum_restoration_validates_registered_beams(mode, role):
+    image = make_continuum_image(continuum_mode=mode)
+    image.attrs["data_groups"]["residual"][role] = "MISSING_BEAM"
+    snapshot = image.copy(deep=True)
+    with pytest.raises(KeyError, match="MISSING_BEAM"):
+        restore_continuum_image(image, restoration_output="apparent")
+    xr.testing.assert_identical(image, snapshot)

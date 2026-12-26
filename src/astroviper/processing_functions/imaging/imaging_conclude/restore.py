@@ -1,5 +1,4 @@
 import numpy as np
-import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.processing_functions import fft
@@ -7,7 +6,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
-from astroviper.utils.io.planes_without_fit import NO_FIT_BEAM, fill_planes_without_fit
+from astroviper.utils.io.planes_without_fit import fill_planes_without_fit
 from astroviper.utils.param_docs import shares_param_docs
 
 # FWHM = 2 * sqrt(2 * ln 2) * sigma. Matches the factor used by the PSF Gaussian
@@ -588,7 +587,41 @@ def divide_taylor_polynomials(
     return result
 
 
-def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=None):
+def _cube_planes_without_data(image, data_group_name):
+    """Identify empty cube planes from their zero PSF gridding weight.
+
+    Parameters
+    ----------
+    image : xarray.Dataset
+        Cube with its UV sampling normalization in the Stokes basis.
+    data_group_name : str
+        Data group registering the UV sampling normalization.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Boolean mask with shape ``(time, frequency)``. Without the weight sum
+        or Stokes I, there is no evidence that a missing fit means no data.
+    """
+    name = (
+        image.attrs.get("data_groups", {})
+        .get(data_group_name, {})
+        .get("uv_sampling_normalization")
+    )
+    if name is None or name not in image:
+        return None
+    weights = image[name]
+    dims = ("time", "frequency", "polarization")
+    if set(weights.dims) != set(dims) or "I" not in weights.polarization.values:
+        return None
+    # Stokes I is the sum of the parallel-hand contributions (up to scale);
+    # a difference such as Stokes Q alone could be zero even with data.
+    return np.all(weights.transpose(*dims).values == 0.0, axis=-1)
+
+
+def _correcting_transforms(
+    beam, restoring_beam, pixel_size, plane_coordinate=None, *, empty_planes=None
+):
     """The correcting transform of every plane whose residual goes to the target.
 
     Parameters
@@ -600,17 +633,18 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
     pixel_size : float
         Absolute image-cell size in radians.
     plane_coordinate : tuple, optional
-        ``(name, values)`` of the plane axis, by which the warning names the
+        ``(name, values)`` of the plane axis, by which the error names the
         planes; their indices by default.
+    empty_planes : numpy.ndarray, optional
+        Boolean ``(time, plane)`` mask of planes known to have no usable data.
 
     Returns
     -------
     dict
         ``(time, plane)`` to ``(covariance_pixels, area_ratio)`` of
         :func:`_multiply_by_correcting_transform`. A plane whose PSF beam is
-        the target, has no fit or is not contained by the target is left out:
-        its residual is kept unconvolved and unscaled. The last two are named
-        in one warning.
+        the target needs no transform, nor does a known empty plane. For a
+        nonempty plane, a missing fit or an impossible target raises ValueError.
     """
     from astroviper.processing_functions.image_analysis.common_beam import (
         correcting_covariance,
@@ -619,6 +653,8 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
     covariance, area_ratio, state = correcting_covariance(beam, restoring_beam)
     transforms, not_contained, no_fit = {}, [], []
     for index in np.ndindex(beam.shape[:2]):
+        if empty_planes is not None and empty_planes[index]:
+            continue
         if state[index] == "no fit":
             no_fit.append(index)
         elif state[index] == "not contained":
@@ -639,10 +675,10 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
         without_fit = [
             (time_index, values[plane_index]) for time_index, plane_index in no_fit
         ]
-        logger.warning(
-            f"restoring_beam {list(map(float, restoring_beam))} rad: the residual "
-            f"of these (time index, {name}) planes is kept unconvolved and "
-            "unscaled. Not contained by the target (growth factor that would "
+        raise ValueError(
+            f"restoring_beam {list(map(float, restoring_beam))} rad cannot be "
+            f"achieved for these (time index, {name}) planes. "
+            "Not contained by the target (growth factor that would "
             f"contain them): {growth}. Without a PSF fit: {without_fit}."
         )
     return transforms
@@ -808,6 +844,8 @@ def restore_image_arrays(
     restoring_beam=None,
     plane_coordinate=None,
     fft_backend="scipy",
+    *,
+    empty_planes=None,
 ):
     """Restore generic image planes without assuming an axis coordinate name.
 
@@ -816,10 +854,11 @@ def restore_image_arrays(
     Taylor term). This core owns their common clean-beam convolution, safe
     primary-beam division, cutoff masking, and output allocation.
 
-    With ``restoring_beam`` every plane is restored to that beam: the model is
+    With ``restoring_beam`` planes with data are restored to that beam: the model is
     convolved with its clean beam, built once per call, and the residual is
-    taken from the plane's beam to it (:func:`_restore_plane_to_beam`), except
-    where :func:`_correcting_transforms` keeps the residual.
+    taken from the plane's beam to it (:func:`_restore_plane_to_beam`).
+    Known empty planes require no convolution. Invalid native beams in any
+    other plane or an impossible target cause an error before any output is written.
 
     Parameters
     ----------
@@ -860,9 +899,12 @@ def restore_image_arrays(
         Target beam ``[major, minor, pa]`` in radians; ``None`` restores each
         plane with its own beam.
     plane_coordinate : tuple, optional
-        ``(name, values)`` of the plane axis, by which the warning of
+        ``(name, values)`` of the plane axis, by which the error of
         :func:`_correcting_transforms` names the planes; their indices by
         default.
+    empty_planes : numpy.ndarray, optional
+        Boolean ``(time, plane)`` mask of planes known to have no usable data.
+        Used only with a target beam.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -924,13 +966,23 @@ def restore_image_arrays(
                 "primary_beam polarization must be singleton or match the image."
             )
 
+    if restoring_beam is not None:
+        transforms = _correcting_transforms(
+            beam[:, :, 0],
+            restoring_beam,
+            pixel_size,
+            plane_coordinate,
+            empty_planes=empty_planes,
+        )
+
     workers = processing_function_threads
     nt, nplane, npol, ny, nx = residual.shape
     consume = (
         make_apparent
         and consume_model
         and model.dtype == residual.dtype
-        and model is not residual
+        and model.flags.writeable
+        and not np.shares_memory(model, residual)
     )
     apparent = model if consume else np.empty_like(residual) if make_apparent else None
     corrected = np.empty_like(residual) if make_corrected else None
@@ -951,9 +1003,6 @@ def restore_image_arrays(
             if model.any()
             else None
         )
-        transforms = _correcting_transforms(
-            beam[:, :, 0], restoring_beam, pixel_size, plane_coordinate
-        )
 
     for time_index in range(nt):
         for plane_index in range(nplane):
@@ -969,7 +1018,12 @@ def restore_image_arrays(
                 )
                 transform = None
             else:
-                kernel_ft = target_kernel_ft
+                kernel_ft = (
+                    None
+                    if empty_planes is not None
+                    and empty_planes[time_index, plane_index]
+                    else target_kernel_ft
+                )
                 transform = transforms.get((time_index, plane_index))
             for polarization_index in range(npol):
                 model_plane = model[time_index, plane_index, polarization_index]
@@ -1121,7 +1175,7 @@ def restore_image(
     With ``restoration_output="primary_beam_corrected"`` only the corrected
     image is made; ``"both"`` also retains the apparent image. The corrected
     image is stored as
-    ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED`` (role ``sky_primary_beam_corrected``
+    ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (role ``sky_primary_beam_corrected``
     of the restored group): the model and the residual are divided by the
     primary beam before the convolution, ``(SKY_MODEL / P) * B + SKY_RESIDUAL
     / P``, which is exact for the model part (see
@@ -1224,30 +1278,25 @@ def restore_image(
         match; otherwise a fresh cube is allocated as for ``False``.  Default
         ``False`` (model preserved).
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
-        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
-        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
-        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
-        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
-        Cube corrects the model and residual by the channel power primary beam
-        before convolution. MFS divides their Taylor polynomials; MVC divides
-        by its common power primary beam. Corrected pixels below
-        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
-        selector only when ``restore=True``.
+        Restored products to compute. ``"apparent"`` (default) gives
+        ``SKY_RESTORED``, ``"primary_beam_corrected"`` gives
+        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED``, and ``"both"`` gives both.
     restoring_beam : list of float, optional
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
         in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
         since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
         target beam, and the residual with the Gaussian that takes the plane's
         PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
+        Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. With
+        primary-beam correction a restore cutoff below 1e-3 is
         refused (``primary_beam_limit``; in cube imaging that of
         ``cycle_control_params``, where 0 restores at 0.2): in the transform to
         the target, the float32 rounding of the residual divided by the primary
@@ -1289,8 +1338,9 @@ def restore_image(
     Gaussian fit.  Frequencies whose beam-fit parameters are non-finite or
     non-positive have no defined clean beam; without ``restoring_beam`` their
     restored plane falls back to the residual (the model cannot be restored
-    without a beam), with a target their model is restored with the target and
-    their residual added unconvolved and unscaled.
+    without a beam). With a target, a plane known to have no data does not
+    need a transform; otherwise an undefined native beam or an impossible
+    target raises ValueError before restoration.
 
     With ``restoring_beam`` the residual is multiplied in the uv plane by
     ``H = (Omega_T / Omega_p) exp(-2 pi^2 f^T D f)``, with ``D`` the covariance
@@ -1307,6 +1357,46 @@ def restore_image(
     primary beam into the transform, and in single precision their rounding
     spreads over the corrected image.
     """
+
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        check_restoration_output,
+    )
+
+    check_restoration_output(restoration_output)
+    if img_xds.attrs.get("public_image_convention") == "flat_sky":
+        from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
+            restore_finalized_image,
+        )
+
+        if image_data_group_out_modified is not None:
+            raise ValueError(
+                "Finalized image restoration uses canonical public product names"
+            )
+        if primary_beam_key != "primary_beam":
+            raise ValueError("Finalized images use their registered primary_beam role")
+        if not overwrite and (
+            image_data_group_out_restore_name in img_xds.attrs.get("data_groups", {})
+            or any(
+                name in img_xds
+                for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
+            )
+        ):
+            raise FileExistsError("Restored public products already exist")
+        restored, timing = restore_finalized_image(
+            img_xds,
+            restoration_output=restoration_output,
+            restoring_beam=restoring_beam,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            beam_fit_params_key=beam_fit_params_key,
+            beam_polarization_index=beam_polarization_index,
+            image_data_group_in_residual_name=image_data_group_in_residual_name,
+            image_data_group_in_model_name=image_data_group_in_model_name,
+            image_data_group_out_restore_name=image_data_group_out_restore_name,
+        )
+        img_xds.update(restored)
+        img_xds.attrs = restored.attrs
+        return timing
     import pandas as pd
 
     if not input_checked:
@@ -1340,7 +1430,7 @@ def restore_image(
         image_data_group_out_modified = {
             "sky": "SKY_RESTORED"
             if make_apparent
-            else "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
+            else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         }
     # The output-variable check of overwrite=False then covers the beam.
     image_data_group_out_modified = {
@@ -1359,6 +1449,18 @@ def restore_image(
     beam_name = resolve_restoration_product(
         img_xds, image_data_group_in_residual_name, beam_fit_params_key
     )
+    empty_planes = None
+    if restoring_beam is not None:
+        empty_planes = _cube_planes_without_data(
+            img_xds, image_data_group_in_residual_name
+        )
+        _correcting_transforms(
+            img_xds[beam_name].values[:, :, beam_polarization_index],
+            restoring_beam,
+            abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
+            ("frequency in Hz", img_xds.frequency.values.tolist()),
+            empty_planes=empty_planes,
+        )
     if correct:
         primary_beam_name = resolve_restoration_product(
             img_xds, image_data_group_in_residual_name, primary_beam_key
@@ -1390,7 +1492,7 @@ def restore_image(
     if correct:
         primary_beam = img_xds[primary_beam_name].values
         corrected_sky_name = (
-            "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
+            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
             if make_apparent
             else restored_sky_name
         )
@@ -1422,6 +1524,7 @@ def restore_image(
         consume_model=(consume_model and model_sky_name != residual_sky_name),
         restoring_beam=restoring_beam,
         plane_coordinate=("frequency in Hz", residual_da["frequency"].values.tolist()),
+        empty_planes=empty_planes,
         fft_backend=fft_backend,
     )
     consume = bool(array_timing["consumed_model"])
@@ -1473,114 +1576,6 @@ def restore_image(
     return_df = pd.DataFrame(timing)
 
     return return_df
-
-
-def _restored_spectral_products(
-    restored_da,
-    restoration_residual_da,
-    *,
-    flat_noise_restored_zero_da=None,
-    flat_noise_residual_zero_da=None,
-):
-    """Derive CASA-style alpha, alpha error, and beta image products.
-
-    Product values use flat-sky restored Taylor coefficients and their
-    corresponding corrected residuals when those are supplied. Their validity
-    mask instead uses the flat-noise Taylor-zero restored image and the
-    flat-noise principal Taylor-zero residual, avoiding amplification of edge
-    noise by primary-beam division. Each time/polarization plane is selected
-    independently using the absolute signal and residual, so negative Q, U,
-    or V emission is treated symmetrically with positive emission. For MT-MFS
-    the residuals are principal-solution residuals, not the stored Taylor
-    right-hand sides. Invalid pixels are represented by NaN because xarray
-    does not attach CASA lattice masks.
-
-    The optional flat-noise inputs are zeroth-order four-dimensional arrays.
-    Omitting them preserves the helper's standalone behavior by using the
-    zeroth-order planes of ``restored_da`` and ``restoration_residual_da``.
-
-    ``ALPHA_ERROR`` uses CASA's residual-based diagnostic,
-
-    ``sqrt(R1**2 + alpha**2 * R0**2) / abs(I0)``.
-
-    It is a pixel-residual measure, not a statistically calibrated one-sigma
-    uncertainty. This algebraic form remains finite when ``I1`` and therefore
-    ``alpha`` are zero.
-    """
-    import numpy as np
-    import xarray as xr
-
-    if restored_da.sizes.get("taylor_term", 0) < 2:
-        return {}
-
-    spatial_dims = tuple(dim for dim in ("l", "m") if dim in restored_da.dims)
-    restored_zero = restored_da.isel(taylor_term=0, drop=True)
-    restored_one = restored_da.isel(taylor_term=1, drop=True)
-    residual_zero = restoration_residual_da.isel(taylor_term=0, drop=True)
-    residual_one = restoration_residual_da.isel(taylor_term=1, drop=True)
-    if flat_noise_restored_zero_da is None:
-        flat_noise_restored_zero_da = restored_zero
-    if flat_noise_residual_zero_da is None:
-        flat_noise_residual_zero_da = residual_zero
-    spectral_threshold = (
-        abs(flat_noise_residual_zero_da).max(dim=spatial_dims, skipna=True) / 10.0
-    )
-    valid = (
-        np.isfinite(restored_zero)
-        & np.isfinite(restored_one)
-        & np.isfinite(flat_noise_restored_zero_da)
-        & (abs(flat_noise_restored_zero_da) > spectral_threshold)
-        & (restored_zero != 0.0)
-    )
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-        alpha = xr.where(valid, restored_one / restored_zero, np.nan)
-        alpha_error = np.sqrt(residual_one**2 + (alpha * residual_zero) ** 2) / abs(
-            restored_zero
-        )
-    alpha_error = xr.where(valid & np.isfinite(alpha_error), alpha_error, np.nan)
-
-    alpha = alpha.astype(restored_da.dtype, copy=False)
-    alpha_error = alpha_error.astype(restored_da.dtype, copy=False)
-    alpha.attrs = {
-        "type": "spectral_index",
-        "units": "dimensionless",
-        "description": "Spectral index alpha derived from restored tt1 / tt0.",
-        "spectral_product_threshold": (
-            "abs(flat-noise tt0) > peak abs flat-noise principal tt0 residual / 10"
-        ),
-    }
-    alpha_error.attrs = {
-        "type": "spectral_index_error",
-        "units": "dimensionless",
-        "description": (
-            "CASA-style residual-based spectral-index diagnostic; not a "
-            "calibrated one-sigma uncertainty."
-        ),
-        "spectral_product_threshold": (
-            "abs(flat-noise tt0) > peak abs flat-noise principal tt0 residual / 10"
-        ),
-    }
-    products = {"ALPHA": alpha, "ALPHA_ERROR": alpha_error}
-
-    if restored_da.sizes["taylor_term"] >= 3:
-        restored_two = restored_da.isel(taylor_term=2, drop=True)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            beta = restored_two / restored_zero - 0.5 * alpha * (alpha - 1.0)
-        beta = xr.where(valid & np.isfinite(restored_two), beta, np.nan).astype(
-            restored_da.dtype, copy=False
-        )
-        beta.attrs = {
-            "type": "spectral_curvature",
-            "units": "dimensionless",
-            "description": "Spectral curvature beta derived from restored Taylor terms.",
-            "spectral_product_threshold": (
-                "abs(flat-noise tt0) > peak abs flat-noise principal tt0 residual / 10"
-            ),
-        }
-        products["BETA"] = beta
-
-    return products
 
 
 def resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
@@ -1639,156 +1634,6 @@ def resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     return continuum_mode
 
 
-def repeat_for_taylor(data_array, taylor_coord):
-    """Repeat one continuum plane across the Taylor coordinate.
-
-    Parameters
-    ----------
-    data_array : xarray.DataArray
-        One continuum plane, without a ``taylor_term`` dimension.
-    taylor_coord : xarray.DataArray
-        Taylor coordinate whose values label the new ``taylor_term`` dimension.
-
-    Returns
-    -------
-    xarray.DataArray
-        ``data_array`` with a ``taylor_term`` dimension inserted right after
-        ``time`` (first without ``time``), the same plane for every term.
-    """
-    axis = data_array.dims.index("time") + 1 if "time" in data_array.dims else 0
-    return data_array.expand_dims(
-        taylor_term=taylor_coord.values,
-        axis=axis,
-    )
-
-
-def require_backend_product(backend_products, product_name):
-    """A product of the shared restoration backend, which must have created it.
-
-    Parameters
-    ----------
-    backend_products : dict[str, numpy.ndarray]
-        Products of :func:`restore_image_arrays`.
-    product_name : str
-        Key of the required product, ``"apparent"`` or
-        ``"primary_beam_corrected"``.
-
-    Returns
-    -------
-    numpy.ndarray
-        ``backend_products[product_name]``.
-
-    Raises
-    ------
-    RuntimeError
-        If ``backend_products`` has no ``product_name``.
-    """
-    if product_name not in backend_products:
-        raise RuntimeError(
-            f"The shared restoration backend did not create {product_name!r}."
-        )
-    return backend_products[product_name]
-
-
-@shares_param_docs
-def restore_taylor_terms(
-    residual_ordered,
-    model_ordered,
-    beam_taylor,
-    pixel_size,
-    processing_function_threads,
-    primary_beam,
-    primary_beam_limit,
-    restoration_output,
-    restoring_beam,
-    fft_backend,
-):
-    """Restore the continuum Taylor terms in one call of the shared restoration.
-
-    With ``primary_beam`` (a ``(time, taylor_term, polarization, l, m)``
-    array) the corrected terms divide by it; the products that
-    ``restoration_output`` asks for are required. Returns the products and
-    their timing.
-
-    Parameters
-    ----------
-    residual_ordered, model_ordered : xarray.DataArray
-        Residual and model Taylor terms with the dimensions ``(time,
-        taylor_term, polarization, l, m)``, in that order.
-    beam_taylor : xarray.DataArray
-        Beam-fit parameters ``[major, minor, pa]`` in radians with the
-        dimensions ``(time, taylor_term, polarization, beam_params)``, in that
-        order; those of polarization 0 restore every polarization.
-    pixel_size : float
-        Absolute image-cell size in radians.
-    processing_function_threads : int
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels. A distributed application resolves ``0`` (auto) once, before
-        its checks, to the CPUs per Dask worker thread of the host with the
-        fewest, at least 1 (1 where these are not known, as under MPI), and
-        warns when a host's worker threads times the count exceed its CPUs
-        (see
-        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
-        Node tasks and processing functions do not resolve ``0``; those that
-        check the count refuse it. Given a count below 1, a C++ kernel and the
-        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
-        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
-        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
-        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
-        thread.
-    primary_beam : xarray.DataArray or None
-        Primary-beam power the corrected terms divide by; may be ``None``
-        without a corrected output.
-    primary_beam_limit : float
-        Beam cutoff below which corrected pixels are set to NaN.
-    restoration_output : {"apparent", "primary_beam_corrected", "both"}
-        Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or
-        ``"both"``.
-    restoring_beam : array_like or None
-        Target beam ``[major, minor, pa]`` in radians; ``None`` restores each
-        plane with its own beam.
-    fft_backend : {"numpy", "scipy", "pyfftw"}
-        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
-        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
-        kernels' FFTs do not use it.
-
-    Returns
-    -------
-    products : dict[str, numpy.ndarray]
-        Requested arrays of :func:`restore_image_arrays`, keyed by
-        ``"apparent"`` and/or ``"primary_beam_corrected"``.
-    timing : dict
-        Timing of :func:`restore_image_arrays`.
-
-    Raises
-    ------
-    RuntimeError
-        If :func:`restore_image_arrays` did not make a requested product
-        (:func:`require_backend_product`).
-    """
-    products, array_timing = restore_image_arrays(
-        residual_ordered.values,
-        model_ordered.values,
-        beam_taylor.values,
-        pixel_size,
-        processing_function_threads=processing_function_threads,
-        primary_beam=(primary_beam.values if primary_beam is not None else None),
-        primary_beam_limit=primary_beam_limit,
-        output=restoration_output,
-        restoring_beam=restoring_beam,
-        fft_backend=fft_backend,
-    )
-    for required_product in (
-        {"apparent"} if restoration_output in {"apparent", "both"} else set()
-    ) | (
-        {"primary_beam_corrected"}
-        if restoration_output in {"primary_beam_corrected", "both"}
-        else set()
-    ):
-        require_backend_product(products, required_product)
-    return products, array_timing
-
-
 def check_continuum_restore_configuration(config, img_xds):
     """Check the configuration of a continuum restore.
 
@@ -1815,7 +1660,7 @@ def check_continuum_restore_configuration(config, img_xds):
     restoring_beam = config["restoring_beam"]
 
     check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
-    config = {**config, "restore": True}
+    config = {**config, "restore": config.get("restore", True)}
     if config["continuum_mode"] is None:
         del config["continuum_mode"]
     check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
@@ -1834,443 +1679,6 @@ def check_continuum_restore_configuration(config, img_xds):
         )
 
 
-def resolve_continuum_restoration_products(
-    img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
-):
-    """The residual and the model that a continuum restore reads.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        The image to restore.
-    image_data_group_in_residual_name : str
-        The data group of the residual.
-    image_data_group_in_model_name : str
-        The data group of the model.
-
-    Returns
-    -------
-    residual_name, model_name : str
-        Their variables, each with a ``taylor_term`` dimension of at least one
-        term.
-
-    Raises
-    ------
-    ValueError
-        If either has no ``taylor_term`` dimension or no Taylor term.
-    """
-    # ------------------------------------------------------------------
-    # Resolve the residual and model variables using the shared role contract.
-    # Taylor-axis checks and cube-view construction remain local to continuum.
-    # ------------------------------------------------------------------
-    residual_name = resolve_restoration_product(
-        img_xds, image_data_group_in_residual_name, "sky"
-    )
-    model_name = resolve_restoration_product(
-        img_xds, image_data_group_in_model_name, "sky"
-    )
-
-    residual_da = img_xds[residual_name]
-    model_da = img_xds[model_name]
-
-    for variable_name, data_array in (
-        (residual_name, residual_da),
-        (model_name, model_da),
-    ):
-        if "taylor_term" not in data_array.dims:
-            raise ValueError(
-                f"{variable_name!r} must contain a 'taylor_term' "
-                f"dimension. Found {data_array.dims}."
-            )
-
-        if data_array.sizes["taylor_term"] < 1:
-            raise ValueError(f"{variable_name!r} contains no Taylor terms.")
-
-    return residual_name, model_name
-
-
-def prepare_continuum_restoration(
-    img_xds,
-    residual_name,
-    model_name,
-    image_data_group_in_residual_name,
-    deconvolver,
-):
-    """The arrays that a continuum restore restores, in the order it restores
-    them.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        The image to restore.
-    residual_name, model_name : str
-        Its residual and model
-        (:func:`resolve_continuum_restoration_products`).
-    image_data_group_in_residual_name : str
-        The data group of the residual, which names the PSF and its beam.
-    deconvolver : str
-        The deconvolver, whose ``prepare_restoration`` gives the residual to
-        restore.
-
-    Returns
-    -------
-    dict
-        ``residual_da``, ``model_da`` and ``beam_da`` (the variables);
-        ``restoration_residual_da``; ``image_dims``,
-        ``("time", "taylor_term", "polarization", "l", "m")``;
-        ``residual_ordered`` and ``model_ordered`` (in that order);
-        ``taylor_coord``; ``beam_taylor``, the PSF beam of every Taylor term
-        ``(time, taylor_term, polarization, beam_params)``; ``pixel_size`` in
-        radians.
-    """
-    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
-        DECONVOLVERS,
-    )
-
-    residual_da = img_xds[residual_name]
-    model_da = img_xds[model_name]
-
-    # ------------------------------------------------------------------
-    # Resolve the PSF.
-    # ------------------------------------------------------------------
-    psf_name = resolve_restoration_product(
-        img_xds,
-        image_data_group_in_residual_name,
-        "point_spread_function",
-    )
-
-    psf_da = img_xds[psf_name]
-    for plane_dimension in ("psf_taylor_order", "taylor_term", "frequency"):
-        if plane_dimension in psf_da.dims and psf_da.sizes[plane_dimension] < 1:
-            raise ValueError(
-                f"PSF variable {psf_name!r} contains no Taylor-order planes."
-            )
-
-    restoration_residual_da = DECONVOLVERS[deconvolver].prepare_restoration(
-        residual_da, psf_da
-    )
-
-    # ------------------------------------------------------------------
-    # Resolve the fitted restoring beam.
-    # ------------------------------------------------------------------
-    beam_fit_key = "beam_fit_params_point_spread_function"
-    beam_name = resolve_restoration_product(
-        img_xds,
-        image_data_group_in_residual_name,
-        beam_fit_key,
-    )
-
-    beam_da = img_xds[beam_name]
-
-    image_dims = ("time", "taylor_term", "polarization", "l", "m")
-    for variable_name, data_array in (
-        (residual_name, restoration_residual_da),
-        (model_name, model_da),
-    ):
-        missing_dims = [dim for dim in image_dims if dim not in data_array.dims]
-        if missing_dims:
-            raise ValueError(
-                f"{variable_name!r} is missing restoration dimensions {missing_dims}."
-            )
-    residual_ordered = restoration_residual_da.transpose(*image_dims)
-    model_ordered = model_da.transpose(*image_dims)
-    taylor_coord = residual_ordered.taylor_term
-
-    beam_plane = beam_da
-    for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
-        if plane_dimension in beam_plane.dims:
-            beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
-    beam_taylor = repeat_for_taylor(beam_plane, taylor_coord)
-    expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
-    missing_beam_dims = [
-        dim for dim in expected_beam_dims if dim not in beam_taylor.dims
-    ]
-    if missing_beam_dims:
-        raise ValueError(
-            f"Beam variable {beam_name!r} cannot be converted to dimensions "
-            f"{expected_beam_dims}. Missing dimensions: {missing_beam_dims}."
-        )
-    beam_taylor = beam_taylor.transpose(*expected_beam_dims)
-
-    pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
-
-    return {
-        "residual_da": residual_da,
-        "model_da": model_da,
-        "beam_da": beam_da,
-        "restoration_residual_da": restoration_residual_da,
-        "image_dims": image_dims,
-        "residual_ordered": residual_ordered,
-        "model_ordered": model_ordered,
-        "taylor_coord": taylor_coord,
-        "beam_taylor": beam_taylor,
-        "pixel_size": pixel_size,
-    }
-
-
-def write_continuum_restoration(
-    img_xds,
-    prepared,
-    products,
-    array_timing,
-    corrected_spectral_residual,
-    correction_primary_beam,
-    image_data_group_in_residual_name,
-    image_data_group_out_restore_name,
-    restoration_output,
-    restoring_beam,
-):
-    """Write the products of a continuum restore into the image, in place.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        The image restored; changed in place: the restored Taylor images,
-        ``BEAM_FIT_PARAMS_SKY_RESTORED``, the spectral products and the
-        restored data group.
-    prepared : dict
-        The arrays of :func:`prepare_continuum_restoration`.
-    products : dict of str to numpy.ndarray
-        The restored Taylor terms, ``"apparent"`` and or
-        ``"primary_beam_corrected"``, in the order ``prepared["image_dims"]``.
-    array_timing : dict
-        The seconds of each product.
-    corrected_spectral_residual, correction_primary_beam : xarray.DataArray or None
-        With a primary-beam corrected product, the corrected residual and the
-        primary beam of the correction; else ``None``.
-    image_data_group_in_residual_name : str
-        The data group of the residual.
-    image_data_group_out_restore_name : str
-        The data group of the restored images.
-    restoration_output : {"apparent", "primary_beam_corrected", "both"}
-        The restored images.
-    restoring_beam : sequence of float or None
-        The target beam, or ``None``.
-
-    Returns
-    -------
-    pandas.DataFrame
-        ``T_restore`` and, with a primary-beam corrected product,
-        ``T_correct_sky_by_primary_beam``.
-    """
-    import pandas as pd
-
-    from astroviper.utils.data_group_tools import (
-        create_data_groups_in_and_out,
-        modify_data_groups_xds,
-    )
-
-    residual_da = prepared["residual_da"]
-    beam_da = prepared["beam_da"]
-    restoration_residual_da = prepared["restoration_residual_da"]
-    residual_ordered = prepared["residual_ordered"]
-    needs_primary_beam = restoration_output in {"primary_beam_corrected", "both"}
-
-    apparent_name = "SKY_RESTORED_FLAT_NOISE"
-    corrected_name = "SKY_RESTORED_FLAT_SKY"
-    sky_name = (
-        corrected_name
-        if restoration_output == "primary_beam_corrected"
-        else apparent_name
-    )
-    _, continuum_restored_group = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_residual_name,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out_modified={"sky": sky_name},
-        overwrite=True,
-    )
-    if restoring_beam is None:
-        # The restore applies the plane zero beam of the first polarization to
-        # every Taylor term and polarization.
-        restored_beams = fill_planes_without_fit(
-            beam_da.isel(
-                {
-                    dim: [0]
-                    for dim in (
-                        "frequency",
-                        "taylor_term",
-                        "psf_taylor_order",
-                        "polarization",
-                    )
-                    if dim in beam_da.dims
-                }
-            ).values,
-            NO_FIT_BEAM,
-        )
-    else:
-        restored_beams = restoring_beam
-    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = _restored_beam_variable(
-        beam_da, restored_beams
-    )
-    continuum_restored_group["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
-
-    apparent_da = None
-    if "apparent" in products:
-        apparent_da = residual_ordered.copy(data=products["apparent"]).transpose(
-            *residual_da.dims
-        )
-        img_xds[apparent_name] = apparent_da
-
-    corrected_da = None
-    if "primary_beam_corrected" in products:
-        corrected_da = residual_ordered.copy(
-            data=products["primary_beam_corrected"]
-        ).transpose(*residual_da.dims)
-        img_xds[corrected_name] = corrected_da
-        if restoration_output == "both":
-            continuum_restored_group["sky_flat_sky"] = corrected_name
-
-    spectral_restored_da = apparent_da
-    spectral_residual_da = restoration_residual_da
-    if corrected_da is not None:
-        # The corrected Taylor stack is the best estimate of the intrinsic sky.
-        spectral_restored_da = corrected_da
-        spectral_residual_da = corrected_spectral_residual
-
-    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
-    flat_noise_restored_zero_da = None
-    if spectral_restored_da is not None:
-        if apparent_da is not None:
-            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
-        elif corrected_da is not None:
-            correction_beam_zero = correction_primary_beam.isel(
-                taylor_term=0, drop=True
-            )
-            # Corrected-only output deliberately avoids constructing another
-            # full restored Taylor stack; only its tt0 flat-noise proxy is
-            # needed for the spectral-product validity mask.
-            flat_noise_restored_zero_da = (
-                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
-            )
-    spectral_products = (
-        _restored_spectral_products(
-            spectral_restored_da,
-            spectral_residual_da,
-            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
-            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
-        )
-        if spectral_restored_da is not None
-        else {}
-    )
-    for product_name, product in spectral_products.items():
-        img_xds[product_name] = product
-    if "ALPHA" in spectral_products:
-        continuum_restored_group["alpha"] = "ALPHA"
-        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
-    if "BETA" in spectral_products:
-        continuum_restored_group["beta"] = "BETA"
-
-    description = (
-        "Continuum Taylor images restored with the shared clean-beam and "
-        "primary-beam implementation."
-    )
-    if restoring_beam is not None:
-        description += f" Restored to the beam {list(map(float, restoring_beam))} rad."
-    modify_data_groups_xds(
-        img_xds,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out=continuum_restored_group,
-        description=description,
-    )
-    timing = {"T_restore": [float(array_timing["apparent"])]}
-    if needs_primary_beam:
-        timing["T_correct_sky_by_primary_beam"] = [
-            float(array_timing["primary_beam_corrected"])
-        ]
-    return pd.DataFrame(timing)
-
-
-def restore_continuum_single_field(
-    img_xds,
-    continuum_mode,
-    restore_primary_beam_corrected,
-    *,
-    image_data_group_in_residual_name,
-    image_data_group_in_model_name,
-    image_data_group_out_restore_name,
-    processing_function_threads,
-    primary_beam_limit,
-    deconvolver,
-    restoration_output,
-    restoring_beam,
-    fft_backend,
-):
-    """The restore of a continuum imager, whose configuration is checked.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        The image to restore. Changed in place: its restored products are added.
-    continuum_mode : {"mfs", "mvc"}
-        The mode of the imager; the metadata of the image must name it.
-    restore_primary_beam_corrected : callable
-        The restore with the imager's correction for the primary beam, called
-        when ``restoration_output`` asks for a corrected image (see
-        :mod:`~astroviper.processing_functions.imaging.imaging_conclude.restore_primary_beam_corrected`).
-    image_data_group_in_residual_name, image_data_group_in_model_name, image_data_group_out_restore_name, processing_function_threads, primary_beam_limit, deconvolver, restoration_output, restoring_beam, fft_backend
-        As for :func:`restore_continuum_image`.
-
-    Returns
-    -------
-    timing_df : pandas.DataFrame
-        The timing of :func:`write_continuum_restoration`.
-    """
-    residual_name, model_name = resolve_continuum_restoration_products(
-        img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
-    )
-    resolve_restoration_continuum_mode(img_xds, img_xds[residual_name], continuum_mode)
-    prepared = prepare_continuum_restoration(
-        img_xds,
-        residual_name,
-        model_name,
-        image_data_group_in_residual_name,
-        deconvolver,
-    )
-    if restoration_output == "apparent":
-        products, array_timing = restore_taylor_terms(
-            prepared["residual_ordered"],
-            prepared["model_ordered"],
-            prepared["beam_taylor"],
-            prepared["pixel_size"],
-            processing_function_threads=processing_function_threads,
-            primary_beam=None,
-            primary_beam_limit=primary_beam_limit,
-            restoration_output=restoration_output,
-            restoring_beam=restoring_beam,
-            fft_backend=fft_backend,
-        )
-        corrected_spectral_residual = correction_primary_beam = None
-    else:
-        (
-            products,
-            array_timing,
-            corrected_spectral_residual,
-            correction_primary_beam,
-        ) = restore_primary_beam_corrected(
-            img_xds,
-            prepared,
-            image_data_group_in_residual_name=image_data_group_in_residual_name,
-            primary_beam_limit=primary_beam_limit,
-            restoration_output=restoration_output,
-            restoring_beam=restoring_beam,
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-        )
-    return write_continuum_restoration(
-        img_xds,
-        prepared,
-        products,
-        array_timing,
-        corrected_spectral_residual,
-        correction_primary_beam,
-        image_data_group_in_residual_name,
-        image_data_group_out_restore_name,
-        restoration_output,
-        restoring_beam,
-    )
-
-
 @shares_param_docs
 def restore_continuum_image(
     img_xds,
@@ -2281,106 +1689,63 @@ def restore_continuum_image(
     primary_beam_limit=0.2,
     primary_beam_key="primary_beam",
     deconvolver="hogbom",
-    restoration_output="apparent",
+    restoration_output="primary_beam_corrected",
     restoring_beam=None,
     continuum_mode=None,
     input_checked=False,
     fft_backend="scipy",
 ):
-    """Restore the continuum image.
-
-    Taylor planes are passed directly to the same array-level restoration core
-    used by cube imaging. No temporary frequency cube is constructed. The
-    caller may request the apparent restored stack, the intrinsic
-    primary-beam-corrected stack, or both. These are stored as
-    ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``, respectively.
-
-    Every Taylor coefficient is restored independently with the same fitted
-    clean beam. MFS first divides the apparent model and residual Taylor
-    polynomials by ``PRIMARY_BEAM_TAYLOR``; MVC retains its common-primary-beam
-    correction. Spectral-product values use the primary-beam-corrected Taylor
-    stack whenever it is calculated, because that stack represents the
-    inferred on-sky emission; their validity mask remains in the flat-noise
-    convention so primary-beam-amplified edge noise cannot set its threshold.
-    Invalid pixels are represented by NaN rather than a CASA lattice mask.
+    """Finalize and restore continuum coefficients using the public flat-sky contract.
 
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Continuum image dataset containing the residual image, sky model,
-        point-spread function, and fitted restoring-beam parameters. Changed
-        in place: the requested restored Taylor product or products are added.
-        For at least two Taylor terms it also gains ``ALPHA`` and
-        ``ALPHA_ERROR``; for at least three terms ``BETA`` as well. It also
-        gains ``BEAM_FIT_PARAMS_SKY_RESTORED`` (role ``beam_fit_params_sky``),
-        the beam the restore applied: the target, or without one the
-        Taylor-zero PSF beam of the first polarization (Stokes I), in every
-        polarization. Without a target a plane without a fit holds the beam
-        ``tclean`` gives it, the first beam of largest area of the planes with
-        a fit, or a circle of 1e-6 arcsec when no plane has one.
-
-    image_data_group_in_residual_name : str, optional
-        Name of the residual image data group.
-
-    image_data_group_in_model_name : str, optional
-        Name of the sky-model data group.
-
+        Internal or finalized continuum model, residual, PSF and primary beam.
+        Changed in place. Published Taylor coefficients use frequency_polynomial.
+    image_data_group_in_residual_name, image_data_group_in_model_name : str, optional
+        Groups identifying the input model and residual.
     image_data_group_out_restore_name : str, optional
-        Name under which the restored image is registered.
-
+        Group for the requested restored product.
     processing_function_threads : int, optional
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels. A distributed application resolves ``0`` (auto) once, before
-        its checks, to the CPUs per Dask worker thread of the host with the
-        fewest, at least 1 (1 where these are not known, as under MPI), and
-        warns when a host's worker threads times the count exceed its CPUs
-        (see
-        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
-        Node tasks and processing functions do not resolve ``0``; those that
-        check the count refuse it. Given a count below 1, a C++ kernel and the
-        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
-        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
-        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
-        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
-        thread.
-
+        Thread count for the restoration FFTs. Pass a positive integer
+        (default 1). The SciPy and pyFFTW backends use this count. The
+        NumPy backend runs these transforms with one thread.
     primary_beam_limit : float, optional
-        Primary-beam cutoff below which the corrected image is blanked.
-
+        Valid-sky primary-beam cutoff.
     primary_beam_key : str, optional
-        Role key of the primary beam in the residual data group.
-
-    deconvolver : {"hogbom", "asp", "mtmfs"}, optional
-        Deconvolver that produced the model. MT-MFS restoration applies the
-        Taylor Hessian's principal solution to a private copy of every residual
-        Taylor term before restoration. The stored residual remains unchanged.
-
-    restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "apparent"
-        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
-        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
-        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
-        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
-        Cube corrects the model and residual by the channel power primary beam
-        before convolution. MFS divides their Taylor polynomials; MVC divides
-        by its common power primary beam. Corrected pixels below
-        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
-        selector only when ``restore=True``.
-
-    restoring_beam : list of float, optional
+        Primary-beam role. The public contract uses primary_beam.
+    deconvolver : str, optional
+        Deconvolver that produced the internal model. MT-MFS finalization applies
+        the Taylor Hessian inverse to the normal-equation residual before primary-
+        beam correction. The public residual is this flat-sky principal residual;
+        the input cycle-control residual is unchanged.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
+        Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
+        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
+        ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
+        before convolution: channel-wise division for cubes, coupled triangular
+        polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
+        apparent coefficients using the frequency-dependent beam polynomial.
+        Only requested restored products are allocated. Spectral diagnostics require
+        the separate ``spectral_products`` analysis tool.
+    restoring_beam : array_like or None, optional
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
         in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
         since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
         target beam, and the residual with the Gaussian that takes the plane's
         PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
+        Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. With
+        primary-beam correction a restore cutoff below 1e-3 is
         refused (``primary_beam_limit``; in cube imaging that of
         ``cycle_control_params``, where 0 restores at 0.2): in the transform to
         the target, the float32 rounding of the residual divided by the primary
@@ -2388,51 +1753,28 @@ def restore_continuum_image(
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
-
     continuum_mode : {"mfs", "mvc"} or None, optional
         Continuum construction convention. When omitted, infer it from the
         residual or image metadata. An explicit value must agree with any
         stored metadata. MFS corrects the Taylor polynomial as a whole; MVC
         divides each coefficient by its already-constructed common primary
         beam.
-
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
-        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
-        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
-        kernels' FFTs do not use it.
+
+    fft_backend : {"numpy", "scipy", "pyfftw"}, optional
+        FFT library for the restoring convolution: ``"scipy"`` (default),
+        ``"numpy"`` or ``"pyfftw"``.
 
     Returns
     -------
-    None
-
-    timing_df : pandas.DataFrame
-        Timing information returned by the shared restoration core.
-
-    Notes
-    -----
-    Primary-beam correction is not a post-restoration division: the apparent
-    model and residual coefficients are corrected before clean-beam
-    convolution. When corrected Taylor images are available, ``ALPHA`` and
-    ``BETA`` are therefore formed from those images, and ``ALPHA_ERROR`` uses
-    the corresponding corrected residual coefficients. ``ALPHA_ERROR`` is a
-    CASA-style pixel-residual diagnostic, not a statistically calibrated
-    one-sigma uncertainty. Validity is determined per time/polarization plane
-    from the absolute flat-noise Taylor-zero image and one tenth of the peak
-    absolute flat-noise principal Taylor-zero residual.
-
-    With ``restoring_beam`` every Taylor term takes the Taylor-zero correction
-    of its residual, as CASA restores every term with the Taylor-zero beam. For
-    MFS with primary-beam correction it acts on the Taylor-divided residual
-    terms, zero outside the cutoff, after the division,
-    ``TaylorDivide(M) * B_T + TaylorDivide(R) * K``: the residual is divided
-    before it is convolved, as the model is. ``ALPHA_ERROR`` and the validity
-    threshold keep the unconvolved residuals, as CASA's ``calculateAlphaBeta``
-    does."""
+    pandas.DataFrame
+        One-row restoration timing frame.
+        Spectral diagnostics are calculated only by the separate analysis tool.
+    """
 
     if not input_checked:
         check_continuum_restore_configuration(locals(), img_xds)
@@ -2447,8 +1789,8 @@ def restore_continuum_image(
 
     # The residual and the model are checked before the mode is resolved from
     # their metadata; the imager's imaging_conclude holds the restore.
-    residual_name, _ = resolve_continuum_restoration_products(
-        img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
+    residual_name = resolve_restoration_product(
+        img_xds, image_data_group_in_residual_name, "sky"
     )
     continuum_mode = resolve_restoration_continuum_mode(
         img_xds,

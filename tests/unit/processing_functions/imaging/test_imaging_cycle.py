@@ -97,3 +97,25 @@ def test_an_imager_of_another_mode_or_unknown_is_refused(monkeypatch, imager):
     with pytest.raises(ValueError) as error:
         imaging_cycle(imager, None, None, IMAGE_PARAMS, None, None)
     assert str(error.value) == "imager must be one of ('cube_single_field',)."
+
+
+def test_unattainable_target_stops_cube_imaging_after_psf_fit(monkeypatch):
+    monkeypatch.setitem(IMAGERS, "recording", _RecordingImager)
+    CALLS.clear()
+    image = _empty_image(IMAGE_PARAMS["image_size"][0])
+    with pytest.raises(ValueError, match="cannot be achieved"):
+        imaging_cycle(
+            "recording",
+            _processing_set(),
+            image,
+            IMAGE_PARAMS,
+            {"weighting": "natural"},
+            dict(CONTROLS),
+            processing_set_data_group_name="base",
+            restore=True,
+            primary_beam_params={"telescope": "alma"},
+            restoring_beam=[1e-9, 1e-9, 0.0],
+        )
+    assert CALLS == ["imaging_setup"]
+    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in image
+    assert "restored" not in image.attrs["data_groups"]

@@ -20,6 +20,10 @@ from astroviper.distributed_applications.imaging import (
     image_cube_single_field,
 )
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    celestial_coord_to_sin_pixel,
+)
+from astroviper.processing_functions.image_analysis import spectral_products
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
@@ -200,26 +204,17 @@ def _dirty_continuum_image(
     return result["image"]
 
 
-def _source_taylor_coefficients(image):
-    """Solve the two-term dirty normal equations at their source peak."""
-    residual = image.SKY_RESIDUAL.isel(time=0, polarization=0)
-    psf = image.POINT_SPREAD_FUNCTION.isel(time=0, polarization=0)
-    source_pixel = np.unravel_index(
-        np.nanargmax(np.abs(residual.isel(taylor_term=0).values)),
-        tuple(residual.sizes[axis] for axis in ("l", "m")),
-    )
-    psf_peak = np.unravel_index(
-        np.nanargmax(np.abs(psf.isel(psf_taylor_order=0).values)),
-        tuple(psf.sizes[axis] for axis in ("l", "m")),
-    )
-    hessian = np.array(
-        [
-            [psf.values[0, *psf_peak], psf.values[1, *psf_peak]],
-            [psf.values[1, *psf_peak], psf.values[2, *psf_peak]],
-        ]
-    )
-    dirty_terms = residual.values[:, *source_pixel]
-    return np.linalg.solve(hessian, dirty_terms), source_pixel
+def _source_taylor_coefficients(image, position):
+    """Read the flat-sky coefficients and beam at the injected source position."""
+    # PB correction can amplify sidelobes, so the highest pixel need not be
+    # the source. Public MT-MFS residuals are already in coefficient space.
+    l_pixel, m_pixel = np.rint(
+        celestial_coord_to_sin_pixel(PHASE_CENTER, IMAGE_SIZE, CELL_SIZE, position)
+    ).astype(int)
+    pixel = {"time": 0, "polarization": 0, "l": l_pixel, "m": m_pixel}
+    coefficients = image.SKY_RESIDUAL.isel(pixel).transpose("frequency_polynomial")
+    primary_beam = image.PRIMARY_BEAM.isel({**pixel, "frequency_polynomial": 0})
+    return coefficients.values, primary_beam.values.item()
 
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
@@ -229,13 +224,11 @@ def test_phase_center_spectral_index_matches_known_truth(
     """MFS and MVC recover the harness source's flux and spectral index."""
     case = known_truth_processing_sets["phase_center"]
     image = _dirty_continuum_image(tmp_path, case, continuum_mode)
-    coefficients, source_pixel = _source_taylor_coefficients(image)
+    coefficients, primary_beam = _source_taylor_coefficients(image, case["position"])
     spectral_index = coefficients[1] / coefficients[0]
-    primary_beam = image.PRIMARY_BEAM.isel(time=0, frequency=0, polarization=0).values[
-        source_pixel
-    ]
 
-    assert coefficients[0] / primary_beam == pytest.approx(1.0, rel=0.03)
+    assert primary_beam == pytest.approx(1.0)
+    assert coefficients[0] == pytest.approx(1.0, rel=0.03)
     assert spectral_index == pytest.approx(case["spectral_index"], abs=0.06)
 
 
@@ -244,16 +237,12 @@ def test_off_axis_primary_beam_corrected_flux_matches_known_truth(
     tmp_path, known_truth_processing_sets, continuum_mode
 ):
     """The harness's single-field off-axis source recovers one Jy after PB correction."""
-    image = _dirty_continuum_image(
-        tmp_path, known_truth_processing_sets["off_axis"], continuum_mode
-    )
-    coefficients, source_pixel = _source_taylor_coefficients(image)
-    primary_beam = image.PRIMARY_BEAM.isel(time=0, frequency=0, polarization=0).values[
-        source_pixel
-    ]
+    case = known_truth_processing_sets["off_axis"]
+    image = _dirty_continuum_image(tmp_path, case, continuum_mode)
+    coefficients, primary_beam = _source_taylor_coefficients(image, case["position"])
 
     assert 0.1 < primary_beam < 0.95
-    assert coefficients[0] / primary_beam == pytest.approx(1.0, rel=0.05)
+    assert coefficients[0] == pytest.approx(1.0, rel=0.05)
 
 
 def test_off_axis_mvc_default_local_beam_moments_recovers_known_spectral_index(
@@ -262,13 +251,10 @@ def test_off_axis_mvc_default_local_beam_moments_recovers_known_spectral_index(
     """The default MVC local-beam operator recovers the off-axis flat spectrum."""
     case = known_truth_processing_sets["off_axis"]
     image = _dirty_continuum_image(tmp_path, case, "mvc")
-    coefficients, source_pixel = _source_taylor_coefficients(image)
-    primary_beam = image.PRIMARY_BEAM.isel(time=0, frequency=0, polarization=0).values[
-        source_pixel
-    ]
+    coefficients, primary_beam = _source_taylor_coefficients(image, case["position"])
 
     assert 0.1 < primary_beam < 0.95
-    assert coefficients[0] / primary_beam == pytest.approx(1.0, rel=0.05)
+    assert coefficients[0] == pytest.approx(1.0, rel=0.05)
     assert coefficients[1] / coefficients[0] == pytest.approx(
         case["spectral_index"], abs=0.03
     )
@@ -327,13 +313,19 @@ def test_restored_off_axis_continuum_source_has_its_flux_and_spectral_index(
             n_mapping_parallelism={"frequency": 1},
             overwrite=True,
             **options,
-        )["image"].isel(time=0, polarization=0)
+        )["image"]
+    alpha = spectral_products(
+        image,
+        image_data_group_in_name="primary_beam_corrected_restored",
+        products=("ALPHA",),
+    ).ALPHA.isel(time=0, frequency=0, polarization=0)
+    image = image.isel(time=0, polarization=0)
     peak = _assert_corrected_source(
-        image.SKY_RESTORED_FLAT_SKY.values[0],
-        image.SKY_RESTORED_FLAT_NOISE.values[0],
-        image.PRIMARY_BEAM.values[0],
+        image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(frequency_polynomial=0).values,
+        image.SKY_RESTORED.isel(frequency_polynomial=0).values,
+        image.PRIMARY_BEAM.isel(frequency_polynomial=0).values,
     )
-    assert image.ALPHA.values[peak] == pytest.approx(0.0, abs=0.03)
+    assert alpha.values[peak] == pytest.approx(0.0, abs=0.03)
 
 
 def test_restored_off_axis_cube_source_has_its_flux(
@@ -363,7 +355,7 @@ def test_restored_off_axis_cube_source_has_its_flux(
     image = xr.open_zarr(store).isel(time=0, polarization=0)
     for channel in range(len(FREQUENCIES)):
         _assert_corrected_source(
-            image.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values[channel],
+            image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[channel],
             image.SKY_RESTORED.values[channel],
             image.PRIMARY_BEAM.values[channel],
         )

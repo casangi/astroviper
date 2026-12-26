@@ -36,8 +36,8 @@ Layout of each FITS file (conforming to what
 * The restored images of a run with a ``restoring_beam`` instead carry that
   one beam as ``BMAJ``, ``BMIN`` and ``BPA`` cards (degrees) of the primary
   header, as ``tclean`` writes a restored image, and no ``BEAMS`` table.
-  Without one, the beams the restore applied fill the ``BEAMS`` table of the
-  restored image, and the primary beam corrected image has no beam.
+  Without a target beam, both the apparent and primary-beam-corrected restored
+  images use per-plane beams when beam-fit parameters are kept.
 
 Unwritten planes of a sparse data area read back as 0.0 (filesystem holes),
 not NaN -- unlike the NaN-filled empty Zarr store. Every channel is written by
@@ -93,7 +93,7 @@ _BEAM_CARRYING_VARIABLES = frozenset(
         "sky_residual",
         "sky_model",
         "sky_restored",
-        "sky_restored_flat_noise",
+        "sky_primary_beam_corrected_restored",
         "sky_deconvolved",
         "point_spread_function",
     }
@@ -103,9 +103,7 @@ _BEAM_CARRYING_VARIABLES = frozenset(
 RESTORED_VARIABLES = frozenset(
     {
         "sky_restored",
-        "sky_restored_primary_beam_corrected",
-        "sky_restored_flat_noise",
-        "sky_restored_flat_sky",
+        "sky_primary_beam_corrected_restored",
     }
 )
 
@@ -152,19 +150,24 @@ def beams_table_variable(image_variable, beam_variables):
     str or None
         ``None`` for an image variable not in ``_BEAM_CARRYING_VARIABLES`` (such
         as a mask or a primary beam, whose file has no ``BEAMS`` table).
-        Otherwise, for ``"sky_restored"`` and ``"sky_restored_flat_noise"``,
-        ``"beam_fit_params_sky_restored"`` when it is in ``beam_variables``;
-        else ``"beam_fit_params_point_spread_function"`` when it is in
-        ``beam_variables``, else the first of ``beam_variables`` that is not
-        ``"beam_fit_params_sky_restored"``, else ``None``.
+        Both ``"sky_restored"`` and ``"sky_primary_beam_corrected_restored"``
+        use ``"beam_fit_params_sky_restored"`` when available. The residual
+        uses ``"beam_fit_params_sky_residual"`` when available. The fallback
+        is the PSF fit, then the first other fit excluding the restored fit.
+        Returns ``None`` when no eligible fit is kept.
     """
     if image_variable not in _BEAM_CARRYING_VARIABLES:
         return None
     if (
-        image_variable in ("sky_restored", "sky_restored_flat_noise")
+        image_variable in RESTORED_VARIABLES
         and "beam_fit_params_sky_restored" in beam_variables
     ):
         return "beam_fit_params_sky_restored"
+    if (
+        image_variable == "sky_residual"
+        and "beam_fit_params_sky_residual" in beam_variables
+    ):
+        return "beam_fit_params_sky_residual"
     others = [dv for dv in beam_variables if dv != "beam_fit_params_sky_restored"]
     if "beam_fit_params_point_spread_function" in others:
         return "beam_fit_params_point_spread_function"

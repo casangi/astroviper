@@ -509,6 +509,11 @@ def accumulation_arrays(
             leading_dims,
             np.zeros(leading_shape, dtype=np.float64),
         )
+        if uv_sampling and plane_dim == "psf_taylor_order":
+            img_xds["MFS_WEIGHT_MOMENTS"] = (
+                leading_dims,
+                np.zeros(leading_shape, dtype=np.float64),
+            )
         modify_data_groups_xds(
             img_xds,
             image_data_group_out_name,
@@ -559,6 +564,8 @@ def add_taylor_grid_single_field(
     ``((frequency - reference_frequency) / reference_frequency) ** t``. The
     normalization of every plane is that of plane 0, the sum of the imaging
     weights: the sum of an odd term has both signs and can be near zero.
+    The sampling pass also retains each signed sum in ``MFS_WEIGHT_MOMENTS``
+    for the public visibility normalization.
 
     Parameters
     ----------
@@ -630,6 +637,7 @@ def add_taylor_grid_single_field(
     # Every channel goes to the one plane of the view of its Taylor term.
     frequency_map = np.zeros(frequency.size, dtype=np.int64)
     taylor_weight = np.empty_like(weight_imaging) if n_planes > 1 else None
+    moments = img_xds["MFS_WEIGHT_MOMENTS"].values if uv_sampling else None
     for taylor_term in range(n_planes):
         if taylor_term == 0:
             weights = weight_imaging
@@ -655,6 +663,8 @@ def add_taylor_grid_single_field(
         )
         if taylor_term == 0:
             normalization += plane_normalization
+        if moments is not None:
+            moments[:, taylor_term] += plane_normalization[:, 0]
 
 
 def add_visibility_grid_continuum_single_field(

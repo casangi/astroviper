@@ -82,11 +82,38 @@ def _add_task_execution_metadata(timing_df, task_start):
         timing_df[key] = value
 
 
-def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
-    """Write task-local imaging weights into the output-store cache."""
+def _write_continuum_weights_in_place(
+    ps_xdt, image_store, io_engine, persisted_imaging_weights=None
+):
+    """Write task-local weights into the output cache or staged Processing Set."""
     import os
 
     import numpy as np
+
+    if persisted_imaging_weights:
+        from astroviper.utils.imaging_weight_persistence import (
+            require_staged_weight_io,
+            weight_region_selection,
+        )
+
+        xradio = require_staged_weight_io()
+        for name, child in ps_xdt.items():
+            transaction = persisted_imaging_weights[name]
+            weight_name = next(
+                group["weight_imaging"]
+                for group in child.dataset.attrs["data_groups"].values()
+                if group.get("weight_imaging") in child.dataset
+            )
+            weight = child.dataset[weight_name].transpose(*transaction["dimensions"])
+            xradio.write_data_variable_region(
+                transaction["store"],
+                group_path=name,
+                variable_name="WEIGHT_IMAGING",
+                selection=weight_region_selection(child.dataset, transaction),
+                data=weight.values,
+                transaction=transaction,
+            )
+        return
 
     from astroviper.utils.io.continuum_cache import (
         stored_coordinate_indexer,
@@ -165,11 +192,46 @@ def _load_continuum_weights_in_place(
     ps_xdt,
     image_store,
     processing_set_data_group_name,
+    persisted_imaging_weights=None,
 ):
-    """Load only this task's imaging-weight partition from the output cache
-    and attach it to ``ps_xdt``, in place."""
+    """Load this task's weight partition from the cache or staged Processing Set."""
     import numpy as np
     import xarray as xr
+
+    if persisted_imaging_weights:
+        from astroviper.utils.imaging_weight_persistence import (
+            require_staged_weight_io,
+            weight_region_selection,
+        )
+
+        xradio = require_staged_weight_io()
+        weights = {}
+        for name, child in ps_xdt.items():
+            transaction = persisted_imaging_weights[name]
+            dims = transaction["dimensions"]
+            values = xradio.read_data_variable_region(
+                transaction["store"],
+                group_path=name,
+                variable_name="WEIGHT_IMAGING",
+                selection=weight_region_selection(child.dataset, transaction),
+                transaction=transaction,
+            )
+            weights[name] = xr.Dataset(
+                {
+                    "WEIGHT_IMAGING": xr.DataArray(
+                        values,
+                        dims=dims,
+                        coords={dim: child.dataset[dim] for dim in dims},
+                    )
+                },
+                attrs={"weight_imaging_name": "WEIGHT_IMAGING"},
+            )
+        return _attach_imaging_weights_continuum(
+            ps_xdt,
+            weights,
+            processing_set_data_group_name=processing_set_data_group_name,
+            weight_imaging_name="WEIGHT_IMAGING",
+        )
 
     from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
 
@@ -549,11 +611,11 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
 
 def _recompute_wideband_primary_beam(
     img_xds,
-    image_params,
+    primary_beam_params,
     single_precision_image,
     task_id,
 ):
-    """Re-evaluate the analytic MVC primary beam for one task's channels."""
+    """Re-evaluate the shared primary beam for one MVC task's channels."""
     import copy
 
     import numpy as np
@@ -573,7 +635,7 @@ def _recompute_wideband_primary_beam(
     )
     make_continuum_primary_beam_single_field(
         pb_img_xds,
-        image_params,
+        primary_beam_params=primary_beam_params,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
         float_dtype=(np.float32 if single_precision_image else np.float64),
@@ -716,13 +778,12 @@ def _install_static_continuum_products(
         "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
     ]
 
-    # Requested MFS sampling grids are static PSF products too. Ordinary
-    # runs omit them, avoiding additional persistent grid-sized buffers.
+    # A requested normalization can be cached without the full MFS sampling grid.
     sampling_products = ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
     present_sampling = [name for name in sampling_products if name in static_xds]
-    if present_sampling and len(present_sampling) != len(sampling_products):
+    if "UV_SAMPLING" in static_xds and "UV_SAMPLING_NORMALIZATION" not in static_xds:
         raise KeyError(
-            "Static MFS sampling grid and normalization must be supplied together."
+            "The static MFS sampling grid requires UV_SAMPLING_NORMALIZATION."
         )
     static_variable_names.extend(present_sampling)
 
@@ -767,31 +828,8 @@ def _install_static_continuum_products(
     set_data_group_roles_xds(
         img_xds,
         image_data_group_name,
-        {
-            "point_spread_function": "POINT_SPREAD_FUNCTION",
-            "primary_beam": "PRIMARY_BEAM",
-            "beam_fit_params_point_spread_function": (
-                "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
-            ),
-            "max_sidelobe_point_spread_function": (
-                "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
-            ),
-        },
+        {name.lower(): name for name in static_variable_names},
     )
-
-    if "UV_SAMPLING" in static_xds:
-        from astroviper.utils.data_group_tools import modify_data_groups_xds
-
-        modify_data_groups_xds(
-            img_xds,
-            data_group_out_name=image_data_group_name,
-            data_group_out={
-                **img_xds.attrs["data_groups"][image_data_group_name],
-                "uv_sampling": "UV_SAMPLING",
-                "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
-            },
-            description="Reinstalled requested static MFS sampling grid.",
-        )
 
 
 def _attach_imaging_weights_continuum(
@@ -969,6 +1007,7 @@ def residual_update_continuum_single_field(
     image_data_variables_keep=None,
     memory_mode="in_memory",
     weight_memory_mode="in_place",
+    persisted_imaging_weights=None,
     visibility_memory_mode="recompute",
     wideband_primary_beam_memory_mode="recompute",
     io_engine="chunk",
@@ -987,6 +1026,7 @@ def residual_update_continuum_single_field(
     observed_visibility_grid_xds=None,
     gridding_kernel_params=None,
     *,
+    primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
     calculate_auto_sensitivity: bool = False,
@@ -1030,6 +1070,38 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction. ``None`` is the textbook obscured
+        Airy disk of the antennas of the data, without a cut: their dish and
+        blockage diameters are looked up with
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+        ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+        these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+        1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Aperture (Zernike) models are not supported: they are not azimuthally
+        symmetric and turn on the sky with the parallactic angle.
     imager : str
         Registry name of the continuum imager (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
@@ -1043,10 +1115,10 @@ def residual_update_continuum_single_field(
         ``node_task_data_mapping`` to avoid copying every task's weights into
         every map-node parameter dictionary.
     weight_cache_is_active : bool, optional
-        ``True`` when this run's in-place imaging weights are already
-        registered in the Processing Set (global weighting with
-        ``weight_memory_mode="in_place"``); the first imaging cycle then uses
-        them. Otherwise it uses ``weight_datasets`` or calculates the
+        ``True`` when this run's imaging weights are already written to the
+        disposable cache or staged Processing Set targets (global weighting with
+        ``weight_memory_mode="in_place"`` or ``"in_processing_set"``); the first
+        imaging cycle then uses them. Otherwise it uses ``weight_datasets`` or calculates the
         imaging weights: weights that an earlier run or another tool
         registered are not used.
     primary_beam_xds : xarray.Dataset, optional
@@ -1073,15 +1145,7 @@ def residual_update_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). A diameter that is left out is that of the
-        antennas of the data
-        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
 
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
@@ -1156,18 +1220,18 @@ def residual_update_continuum_single_field(
     memory_mode : str, optional
         Currently only ``"in_memory"`` is supported.
 
-    weight_memory_mode : {"in_memory", "in_place"}, optional
-        Storage policy for calculated continuum imaging weights.
-        ``"in_memory"``
-        returns task-local weights to the driver and embeds them in subsequent
-        graphs. ``"in_place"`` writes each task's weights into a temporary group
-        in the output image store and reloads only the required partition during
-        each imaging cycle. It is the default because it bounds scheduler and
-        worker memory without modifying the input Processing Set. The temporary
-        group is removed when the run ends, also after an error. A completed cache
-        is copied into the input only when ``write_imaging_weights_to_ps=True``.
-        This option remains separate from ``memory_mode`` for now; the policies
-        may be unified later.
+    weight_memory_mode : {"in_memory", "in_place", "in_processing_set"}, optional
+        Storage policy for calculated continuum imaging weights. ``"in_memory"``
+        retains task-local weights in RAM for subsequent graphs. ``"in_place"``
+        uses a disposable output-store cache and is the default. ``"in_processing_set"``
+        writes and reloads task-local regions in staged Processing Set arrays.
+        Only after imaging succeeds are WEIGHT_IMAGING and its provenance registered
+        and retained in the input Processing Set; failed runs remove their staging
+        targets. Existing persisted weights are protected against replacement.
+        Every run calculates its own weights; retained weights are not reused
+        automatically. No completed full-array cache is copied. If XRADIO lacks
+        the staged Processing Set weight API (#661), the run raises
+        ``NotImplementedError`` before it opens input or creates output.
 
     visibility_memory_mode : {"in_memory", "in_place", "recompute"}, optional
         Continuum residual-update storage policy for observed visibility grids.
@@ -1179,13 +1243,12 @@ def residual_update_continuum_single_field(
         cycle. MFS caches the globally reduced Taylor UV grid; MVC caches each
         map task's exclusively owned frequency-resolved UV planes.
 
-    wideband_primary_beam_memory_mode : {"in_memory", "in_place", "recompute"}, optional
-        MVC-only storage policy for the frequency-dependent primary beam.
-        ``"in_place"`` stores it temporarily in the image Zarr store and reads
-        only task-local channels. The default ``"recompute"`` regenerates the
-        analytic beam inside every later map, and ``"in_memory"`` retains it at
-        the driver but passes each map only its local beam. The setting is ignored
-        for MFS.
+    wideband_primary_beam_memory_mode : {"recompute"}, optional
+        Must be ``"recompute"``. Continuum imaging regenerates frequency-dependent
+        channel beams for each residual update and retains only the fitted
+        ``PRIMARY_BEAM`` polynomial when primary_beam is requested for output.
+        That request also retains MVC's frequency-independent COMMON_PRIMARY_BEAM.
+        Channel-beam cache policies are disabled.
 
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
@@ -1346,6 +1409,10 @@ def residual_update_continuum_single_field(
 
         check_driver_workflow(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
+    from astroviper.utils.imaging_weight_persistence import check_weight_storage_targets
+
+    check_weight_storage_targets(weight_memory_mode, persisted_imaging_weights)
+
     import time
 
     import numpy as np
@@ -1423,6 +1490,7 @@ def residual_update_continuum_single_field(
             ps_xdt,
             image_store,
             processing_set_data_group_name,
+            persisted_imaging_weights,
         )
 
     elif is_first_cycle and not weight_cache_is_active:
@@ -1458,7 +1526,7 @@ def residual_update_continuum_single_field(
         elif wideband_primary_beam_memory_mode == "recompute":
             primary_beam_xds = _recompute_wideband_primary_beam(
                 img_xds,
-                image_params,
+                primary_beam_params,
                 single_precision_image,
                 task_id,
             )
@@ -1560,6 +1628,7 @@ def residual_update_continuum_single_field(
         primary_beam_limit=primary_beam_limit,
         imager_params=imager_params,
         gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params=primary_beam_params,
         kernels=kernels,
         input_checked=input_checked,
         gridder=gridder,
@@ -1651,9 +1720,11 @@ def residual_update_continuum_single_field(
                 },
             )
 
-        if weight_memory_mode == "in_place":
+        if weight_memory_mode in ("in_place", "in_processing_set"):
             start = time.time()
-            _write_continuum_weights_in_place(ps_xdt, image_store, io_engine)
+            _write_continuum_weights_in_place(
+                ps_xdt, image_store, io_engine, persisted_imaging_weights
+            )
             T_write_imaging_weights = time.time() - start
             return_weight_datasets = {}
 
@@ -1791,15 +1862,7 @@ def grid_imaging_weight_density_continuum_node(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). A diameter that is left out is that of the
-        antennas of the data
-        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -2050,6 +2113,7 @@ def degrid_imaging_weights_continuum_node(
     instrument_polarization_basis="linear",
     processing_function_threads=1,
     weight_memory_mode="in_place",
+    persisted_imaging_weights=None,
     io_engine="chunk",
     data_group=None,
     input_data=None,
@@ -2065,8 +2129,8 @@ def degrid_imaging_weights_continuum_node(
     corresponding planes from the globally reduced weight-density products,
     degrids the global Briggs weighting solution onto the local visibility
     samples, and either returns the weights or writes them to the temporary
-    output-image cache according to ``weight_memory_mode``, together with
-    timing metadata.
+    output-image cache or staged Processing Set targets according to
+    ``weight_memory_mode``, together with timing metadata.
 
     No density gridding or Briggs-factor calculation is performed here.
 
@@ -2090,15 +2154,7 @@ def degrid_imaging_weights_continuum_node(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). A diameter that is left out is that of the
-        antennas of the data
-        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -2146,18 +2202,18 @@ def degrid_imaging_weights_continuum_node(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
-    weight_memory_mode : {"in_memory", "in_place"}, optional
-        Storage policy for calculated continuum imaging weights.
-        ``"in_memory"``
-        returns task-local weights to the driver and embeds them in subsequent
-        graphs. ``"in_place"`` writes each task's weights into a temporary group
-        in the output image store and reloads only the required partition during
-        each imaging cycle. It is the default because it bounds scheduler and
-        worker memory without modifying the input Processing Set. The temporary
-        group is removed when the run ends, also after an error. A completed cache
-        is copied into the input only when ``write_imaging_weights_to_ps=True``.
-        This option remains separate from ``memory_mode`` for now; the policies
-        may be unified later.
+    weight_memory_mode : {"in_memory", "in_place", "in_processing_set"}, optional
+        Storage policy for calculated continuum imaging weights. ``"in_memory"``
+        retains task-local weights in RAM for subsequent graphs. ``"in_place"``
+        uses a disposable output-store cache and is the default. ``"in_processing_set"``
+        writes and reloads task-local regions in staged Processing Set arrays.
+        Only after imaging succeeds are WEIGHT_IMAGING and its provenance registered
+        and retained in the input Processing Set; failed runs remove their staging
+        targets. Existing persisted weights are protected against replacement.
+        Every run calculates its own weights; retained weights are not reused
+        automatically. No completed full-array cache is copied. If XRADIO lacks
+        the staged Processing Set weight API (#661), the run raises
+        ``NotImplementedError`` before it opens input or creates output.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
@@ -2225,6 +2281,10 @@ def degrid_imaging_weights_continuum_node(
 
         check_weight_density_method(imaging_weights_params)
         check_driver_workflow(locals(), mode=CONTINUUM_SINGLE_FIELD)
+
+    from astroviper.utils.imaging_weight_persistence import check_weight_storage_targets
+
+    check_weight_storage_targets(weight_memory_mode, persisted_imaging_weights)
 
     import time
 
@@ -2348,9 +2408,11 @@ def degrid_imaging_weights_continuum_node(
     T_write_imaging_weights = 0.0
     n_processing_set_children = len(weight_datasets)
 
-    if weight_memory_mode == "in_place":
+    if weight_memory_mode in ("in_place", "in_processing_set"):
         start = time.time()
-        _write_continuum_weights_in_place(ps_xdt, image_store, io_engine)
+        _write_continuum_weights_in_place(
+            ps_xdt, image_store, io_engine, persisted_imaging_weights
+        )
         T_write_imaging_weights = time.time() - start
         weight_datasets = {}
 
@@ -3425,42 +3487,38 @@ def continuum_finalize_node(
 
     T_primary_beam_taylor = time.time() - beam_fit_start
 
-    # restore
-    if input_params.get("restore", False):
-        restoration_output = input_params.get("restoration_output", "apparent")
-        restore_timing_df = imager.imaging_conclude(
-            img_xds,
-            image_data_group_in_residual_name=(
-                input_params.get(
-                    "image_data_group_in_name",
-                    "residual",
-                )
-            ),
-            image_data_group_in_model_name="model",
-            image_data_group_out_restore_name="restored",
-            processing_function_threads=input_params.get(
-                "processing_function_threads",
-                1,
-            ),
-            primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
-            deconvolver=input_params.get("deconvolver", "hogbom"),
-            restoration_output=restoration_output,
-            restoring_beam=input_params.get("restoring_beam"),
-            input_checked=checked,
-            fft_backend=input_params.get("fft_backend", "scipy"),
-        )
-
-        input_data["timing_restore"] = restore_timing_df.reset_index(drop=True)
-
-    else:
-        input_data["timing_restore"] = None
-
+    img_xds.attrs["continuum_bandwidth"] = input_params.get(
+        "continuum_bandwidth", img_xds.attrs.get("continuum_bandwidth", 0.0)
+    )
+    if "public_frequency_attrs" in input_params:
+        img_xds.frequency.attrs = dict(input_params["public_frequency_attrs"])
+    restore_timing_df = imager.imaging_conclude(
+        img_xds,
+        restore=input_params.get("restore", False),
+        restoration_output=input_params.get(
+            "restoration_output", "primary_beam_corrected"
+        ),
+        restoring_beam=input_params.get("restoring_beam"),
+        image_data_group_in_residual_name=input_params.get(
+            "image_data_group_in_name", "residual"
+        ),
+        primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
+        deconvolver=input_params.get("deconvolver", "hogbom"),
+        processing_function_threads=input_params.get("processing_function_threads", 1),
+        fft_backend=input_params.get("fft_backend", "scipy"),
+        input_checked=checked,
+    )
+    input_data["timing_restore"] = (
+        restore_timing_df.reset_index(drop=True)
+        if restore_timing_df is not None
+        else None
+    )
     input_data["image"] = img_xds
     input_data.pop("static_xds", None)
 
     # Preserve the final accumulated model as a separate driver-visible
     # state object as well as installing it in the output image.
-    input_data["model_xds"] = model_xds
+    input_data["model_xds"] = img_xds[["SKY_MODEL"]]
 
     finalization_timing = pd.DataFrame(
         {

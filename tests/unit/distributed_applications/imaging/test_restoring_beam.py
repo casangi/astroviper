@@ -141,14 +141,10 @@ def _image_continuum(processing_set, image_store, **kwargs):
     return xr.open_zarr(str(image_store)).load()
 
 
-def test_a_cube_target_equal_to_the_psf_beam_restores_bit_for_bit(
+def test_a_cube_target_matching_one_channel_must_still_contain_the_others(
     processing_set, tmp_path, monkeypatch
 ):
-    """Channel 0 is restored to its own PSF beam as without a target; the
-    target is kept although the caller's list (left unchanged) does not have
-    it, the PSF beams not (only a report keeps them), and every task gets the
-    target as three floats. Without a target the restored beam is the PSF
-    beam of Stokes I, which the restore applies to Stokes Q too."""
+    """Matching one channel's beam is insufficient when another cannot reach it."""
     reference = _image_cube(
         processing_set,
         tmp_path / "none.img.zarr",
@@ -173,26 +169,13 @@ def test_a_cube_target_equal_to_the_psf_beam_restores_bit_for_bit(
         node_tasks.imaging, "image_cube_single_field", recording_node_task
     )
     keep = ["sky_residual", "sky_model"]
-    image = _image_cube(
-        processing_set, tmp_path / "target.img.zarr", keep, restoring_beam=target
-    )
-
+    with pytest.raises(ValueError, match="cannot be achieved"):
+        _image_cube(
+            processing_set, tmp_path / "target.img.zarr", keep, restoring_beam=target
+        )
     assert keep == ["sky_residual", "sky_model"]
     assert received == [list(target)]
     assert all(type(value) is float for value in received[0])
-    channel = {"frequency": 0}
-    for name in ("SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"):
-        np.testing.assert_array_equal(
-            image[name].isel(channel).values, reference[name].isel(channel).values
-        )
-    for name in ("SKY_RESIDUAL", "SKY_MODEL"):
-        np.testing.assert_array_equal(image[name].values, reference[name].values)
-    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" not in image
-    restored_beam = image.BEAM_FIT_PARAMS_SKY_RESTORED.values
-    assert restored_beam.shape == reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.shape
-    np.testing.assert_array_equal(
-        restored_beam.reshape(-1, 3), np.tile(target, (restored_beam.size // 3, 1))
-    )
 
 
 @pytest.fixture(scope="module")
@@ -237,7 +220,7 @@ def test_fits_rows_without_a_fit_hold_the_tclean_beam(flagged_processing_set, tm
     """FITS output: after the run the BEAMS rows of the flagged channel hold the
     beam of largest area, channel 0's, in the restored image (the beams the
     restore applied, those of Stokes I) as in the residual image (the PSF
-    beams); the primary beam corrected image has no beam."""
+    beams); both restored conventions carry their restored-beam tables."""
     from astropy.io import fits
 
     image_store = tmp_path / "none_fits"
@@ -259,18 +242,18 @@ def test_fits_rows_without_a_fit_hold_the_tclean_beam(flagged_processing_set, tm
             io_engine="chunk",
             output_image_format="fits",
         )
-    for name in ("SKY_RESTORED", "SKY_RESIDUAL"):
+    for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED", "SKY_RESIDUAL"):
         with fits.open(image_store / f"{name}.fits") as hdulist:
             beams = hdulist["BEAMS"].data
             rows = np.stack([beams[column] for column in ("BMAJ", "BMIN", "BPA")], -1)
         rows = rows.reshape(2, 2, 3)  # (channel, Stokes I and Q)
         assert np.all(rows[:, :, :2] > 0), name
         np.testing.assert_array_equal(rows[1], rows[0], err_msg=name)
-        if name == "SKY_RESTORED":
+        if name != "SKY_RESIDUAL":
             np.testing.assert_array_equal(rows[:, 1], rows[:, 0])
-    with fits.open(image_store / "SKY_RESTORED_PRIMARY_BEAM_CORRECTED.fits") as hdulist:
-        assert len(hdulist) == 1
-        assert "CASAMBM" not in hdulist[0].header
+    with fits.open(image_store / "SKY_PRIMARY_BEAM_CORRECTED_RESTORED.fits") as hdulist:
+        assert len(hdulist) == 2
+        assert hdulist[0].header["CASAMBM"]
         assert "BMAJ" not in hdulist[0].header
 
 
@@ -378,6 +361,51 @@ def test_fits_rows_are_filled_before_the_report(
     assert report_without_times(later) == made
 
 
+def test_target_with_missing_fit_on_usable_data_raises_before_model_update(
+    processing_set, tmp_path, monkeypatch
+):
+    """A failed fit with positive sampling weight is not an empty channel."""
+    module = importlib.import_module(
+        "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit"
+    )
+    fit = module.point_spread_function_gaussian_fit
+
+    def failed_fit(image, **kwargs):
+        fit(image, **kwargs)
+        assert (image.UV_SAMPLING_NORMALIZATION.sel(polarization="I") > 0).all()
+        image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = np.nan
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A failed fit with usable data must stop at PSF setup")
+
+    monkeypatch.setattr(module, "point_spread_function_gaussian_fit", failed_fit)
+    record_imager_method(
+        monkeypatch, "cube_single_field", "residual_update", unexpected
+    )
+    monkeypatch.setattr(
+        "astroviper.distributed_applications.reports.report.make_report", unexpected
+    )
+    with (
+        dask.config.set(scheduler="synchronous"),
+        pytest.raises(ValueError, match="Without a PSF fit"),
+    ):
+        image_cube_single_field(
+            ps_store=processing_set,
+            image_store=str(tmp_path / "target_fits"),
+            image_params=_image_params(processing_set),
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params=CYCLE_CONTROL_PARAMS,
+            image_data_variables_keep=["sky_residual", "point_spread_function"],
+            processing_set_data_group_name="base",
+            n_mapping_parallelism={"frequency": 2},
+            restore=True,
+            restoring_beam=[300 * ARCSEC, 300 * ARCSEC, 0.0],
+            io_engine="chunk",
+            output_image_format="fits",
+            report="html",
+        )
+
+
 @pytest.mark.parametrize(
     ("continuum_mode", "imager"),
     [("mvc", "continuum_mvc_single_field"), ("mfs", "continuum_single_field")],
@@ -425,7 +453,7 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     assert keep == ["sky_residual"]
     assert received == [list(target)]
     assert all(type(value) is float for value in received[0])
-    for name in ("SKY_RESTORED_FLAT_NOISE", "SKY_RESTORED_FLAT_SKY", "SKY_RESIDUAL"):
+    for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED", "SKY_RESIDUAL"):
         np.testing.assert_array_equal(image[name].values, reference[name].values)
     np.testing.assert_array_equal(
         image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values,
@@ -471,3 +499,85 @@ def test_a_continuum_target_that_does_not_contain_the_psf_beam_is_refused_before
             restoring_beam=[ARCSEC, ARCSEC, 0.0],
         )
     assert [str(error) for error in refusals] == [str(refusal.value)]
+
+
+@pytest.fixture(scope="module")
+def entirely_flagged_processing_set(processing_set, tmp_path_factory):
+    import shutil
+
+    import zarr
+
+    store = tmp_path_factory.mktemp("entirely_flagged") / "point.ps.zarr"
+    shutil.copytree(processing_set, store)
+    for name in open_processing_set(str(store)):
+        zarr.open_array(f"{store}/{name}/FLAG", mode="r+")[:] = True
+    return str(store)
+
+
+@pytest.mark.parametrize("output_format", ["zarr", "fits"])
+@pytest.mark.parametrize("n_tasks", [1, 2])
+def test_entirely_empty_cube_gets_artificial_beam_only_after_assembly(
+    entirely_flagged_processing_set, tmp_path, monkeypatch, output_format, n_tasks
+):
+    from astroviper.utils.io.planes_without_fit import NO_FIT_BEAM
+
+    finalizer = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
+    )
+    restore = finalizer.restore_finalized_image
+    per_channel_beams = []
+
+    def record(*args, **kwargs):
+        result, timing = restore(*args, **kwargs)
+        per_channel_beams.append(result.BEAM_FIT_PARAMS_SKY_RESTORED.values.copy())
+        return result, timing
+
+    monkeypatch.setattr(finalizer, "restore_finalized_image", record)
+    store = tmp_path / ("empty.img.zarr" if output_format == "zarr" else "empty_fits")
+    with dask.config.set(scheduler="synchronous"):
+        image_cube_single_field(
+            ps_store=entirely_flagged_processing_set,
+            image_store=str(store),
+            image_params=_image_params(entirely_flagged_processing_set),
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params={
+                **CYCLE_CONTROL_PARAMS,
+                "max_iter": 0,
+                "max_cycles": 0,
+            },
+            image_data_variables_keep=[
+                "sky_model",
+                "sky_residual",
+                "beam_fit_params_point_spread_function",
+            ],
+            processing_set_data_group_name="base",
+            n_mapping_parallelism={"frequency": n_tasks},
+            restore=True,
+            restoration_output="both",
+            output_image_format=output_format,
+            io_engine="chunk",
+        )
+    assert len(per_channel_beams) == 2
+    assert all(not beam.any() for beam in per_channel_beams)
+    if output_format == "zarr":
+        image = xr.open_zarr(store).load()
+        np.testing.assert_array_equal(image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION, 0.0)
+        beams = image.BEAM_FIT_PARAMS_SKY_RESTORED.values
+        np.testing.assert_array_equal(beams, np.broadcast_to(NO_FIT_BEAM, beams.shape))
+        assert not np.nan_to_num(image.SKY_MODEL.values).any()
+    else:
+        from astropy.io import fits
+
+        for name in (
+            "SKY_RESTORED",
+            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+            "SKY_RESIDUAL",
+        ):
+            with fits.open(store / f"{name}.fits") as hdus:
+                rows = hdus["BEAMS"].data
+                beams = np.stack(
+                    [rows[column] for column in ("BMAJ", "BMIN", "BPA")], -1
+                )
+            np.testing.assert_allclose(
+                beams, np.broadcast_to(NO_FIT_BEAM, beams.shape), rtol=1e-6
+            )

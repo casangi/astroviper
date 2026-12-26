@@ -19,15 +19,15 @@ Paths below are relative to `tests/`.
 | Stopping | Dirty-only imaging; iteration/cycle controls; refreshed-residual verification before restoration | Complete runs enforce two imaging cycles, nonzero model, matching iteration totals across cache/reduction variants, and model support inside the supplied mask |
 | Shared imaging functions | Weighting, FFTs, deconvolver, PSF fitting, ALMA/VLA PB prescriptions | Reused by the continuum tests; existing shared tests remain necessary |
 
-## New test modules
+## Tests by module
 
 - `unit/processing_functions/imaging/imaging_setup/test_mfs_beam_streaming.py`: dense-sum
-  equivalence for both Airy prescriptions, float32/64 beams, 1–4 Taylor terms,
+  equivalence for the ALMA Airy, explicit CASA Airy and VLA EVLA prescriptions, float32/64 beams, 1–4 Taylor terms,
   multiple times/polarizations, and zero-weight channels. It checks exact beam
   samples and that each channel allocation is released before the next one.
 - `unit/processing_functions/imaging/test_continuum_contracts.py`: numerical
   oracles and model/cache/PB input contracts.
-- `unit/node_tasks/imaging/test_continuum_cache_contracts.py`: real Zarr cache
+- `unit/distributed_applications/imaging/test_continuum_cache_contracts.py`: real Zarr cache
   operations and channel ownership.
 - `unit/distributed_applications/imaging/test_continuum_reduction_contracts.py`:
   reducer consistency, validation and task-local cache ownership.
@@ -55,37 +55,29 @@ Paths below are relative to `tests/`.
   flux): every plane stops on its threshold, both imagers take the same
   iterations and agree in model, residual and restored image to 1e-12, and
   the errors against the truth stay within margins of their measured values.
+  The test compares the internal primary beams at model update and the public
+  beams on their common support. Visibility comparisons convert the published
+  flat-sky model and residual back to apparent sky.
 
-The component comparisons are within each algorithm configuration. They do
-**not** require MFS and MVC, local and global weighting, or native and CASA
-weighting to produce identical images. They protect equivalence of execution
-and storage choices. Independent numerical unit-test oracles complement these
-comparisons, which alone could miss a defect shared by both execution paths.
+The component comparisons hold the algorithm configuration fixed while varying execution and storage. Independent numerical oracles check the expected result for each mode.
 
-### Taylor-coefficient convention
+### Internal imaging state and public image products
 
-The MFS and MVC tests intentionally use different primary-beam conventions.
-MFS fits the apparent sky, `A_nu * I_nu`, so `SKY_MODEL` `tt1 / tt0` contains
-the intrinsic source spectral index plus the primary-beam spectral index. MVC
-fits the intrinsic spectrum under its common-beam convention by predicting
-`M_nu * A_nu / Abar`, so its `tt1 / tt0` excludes the primary-beam spectral
-index. This matches CASA's standard-gridder MT-MFS and MVC behavior. Tests that
-compare recovered Taylor coefficients must therefore use the expected
-convention for the selected mode rather than requiring off-axis MFS and MVC
-coefficients to be equal.
+The registry selects `ImagerContinuumSingleField` for MFS and `ImagerContinuumMvcSingleField` for MVC. MFS grids Taylor-weighted visibilities and solves for the apparent sky. MVC combines channel images at a common primary beam. Tests of these intermediate stages use their respective internal bases. Finalization divides MFS coefficients by the physical beam polynomial and MVC coefficients by the common beam. Both imagers publish flat-sky model and residual coefficients, even with `restore=False`.
 
-The component matrix uses 64×64 images, three frequency tasks, one kernel
-thread and two imaging cycles. The controller's iteration total sums the two
-polarization planes; `max_iter` is a per-plane budget. Product comparisons use
-`rtol=1e-6` with a peak-scaled `1e-8` absolute floor (minimum `1e-14`) to allow
-floating-point reduction order changes near zero. Reopened products must also
-match the in-memory return. The restored reference-frequency image is a single
-`(time, polarization, l, m)` product without a Taylor axis: higher Taylor terms
-describe spectral coefficients, not additional restored images. Its values are
-checked against the Taylor-zero model convolved with the fitted clean beam plus
-the Taylor-zero residual. PB correction uses the model-first convention
-`convolve(model / PB, clean_beam) + residual / PB`. Unit tests verify these
-values; component tests verify that pixels below the PB cutoff are NaN.
+| Public variable | Continuum axis | What the tests check |
+| --- | --- | --- |
+| `SKY_MODEL`, `SKY_RESIDUAL` | `frequency_polynomial` | Intrinsic model and coefficient-space residual. Outside beam support the model is zero and the residual is NaN. |
+| `PRIMARY_BEAM` | `frequency_polynomial` | Physical beam coefficients. The internal `PRIMARY_BEAM_TAYLOR` name stays out of the saved image. |
+| `POINT_SPREAD_FUNCTION` | `frequency_polynomial_moment` | A two-term model has three PSF moments. |
+| `VISIBILITY_NORMALIZATION` (MFS) | `frequency_polynomial_moment` | For `n` Taylor terms, the saved image contains the `2n-1` signed moments of the gridded imaging weights in the output Stokes basis. |
+| `UV_SAMPLING_NORMALIZATION` (MFS) | `frequency` | All Taylor PSFs use the same zeroth-order weight sum. Requesting this product saves one plane at the reference frequency across imaging cycles. |
+| `SKY_PRIMARY_BEAM_CORRECTED_RESTORED` | `frequency_polynomial` | Default restored product. Each term equals the reported model convolved with the clean beam plus the reported residual. Term zero is the reference-frequency image. |
+| `SKY_RESTORED` | `frequency_polynomial` | Flat-noise apparent restoration requested by `restoration_output="apparent"` or `"both"`. |
+
+`unit/processing_functions/imaging/test_public_image_conventions.py` checks the algebra and schema. `unit/distributed_applications/imaging/test_public_image_workflow.py` checks the public products through the driver. The configuration tests reopen the written images and explicitly call `spectral_products` to check `ALPHA` and `ALPHA_ERROR`.
+
+The component matrix uses 64×64 images, two Taylor terms, three frequency tasks, one kernel thread and two imaging cycles. The cycle-control state sums iterations over the two polarization planes, while `max_iter` applies per plane. Execution variants are compared with `rtol=1e-6` and a peak-scaled absolute tolerance of `1e-8` (minimum `1e-14`).
 
 ## Additional boundary coverage
 
@@ -138,7 +130,7 @@ Additional modules cover execution variants and lifecycle contracts:
 | Module | Contracts |
 | --- | --- |
 | `unit/processing_functions/imaging/test_continuum_variants.py` | PSF and beam layouts through the real restoration backend; missing backend output; invalid layouts; exact PB cutoffs; zero/extreme weights and single-channel/single-Taylor inputs |
-| `unit/node_tasks/imaging/test_continuum_lifecycle.py` | Direct versus already-prepared finalization, exactly-once restoration, immutable accumulated model, cache replacement and repeated cleanup in Zarr v2/v3 |
+| `unit/distributed_applications/imaging/test_continuum_lifecycle.py` | Direct versus already-prepared finalization, exactly-once restoration, immutable accumulated model, cache replacement and repeated cleanup in Zarr v2/v3 |
 | `unit/distributed_applications/imaging/test_continuum_variants.py` | Uneven frequency partitions, reordered inputs, unbalanced trees, zero-contribution leaves, corrupt upstream graph results, remaining geometry/metadata exceptions |
 
 `tests/utils/continuum_images.py` generates the small images in memory. Disk
@@ -158,18 +150,7 @@ Their four former expected-failure cases now run as ordinary regression tests.
    Creating or replacing a cache subgroup therefore cannot introduce v3 root
    metadata into a v2 store and hide existing public arrays. The tests check
    the root format and public array after each write, then repeat cleanup.
-2. **Imaging-weight cache metadata (fresh/interrupted-run cases).** Cache
-   creation, writing, activation and removal open each processing-set child
-   directly with consolidation disabled, avoiding stale child metadata even
-   when root consolidation is disabled. The driver refreshes child metadata
-   before root metadata after each structural or registration change. Workers
-   only write disjoint array regions; they do not consolidate metadata.
-   Tests verify cache replacement, activation, repeated cleanup and preserved
-   input weights through both direct and consolidated root/child reads, in
-   Zarr v2 and v3.
-
-The changes are confined to continuum cache I/O. They do not change imaging
-mathematics or the cube workflow, and require no new stored data or downloads.
+2. **Imaging-weight storage.** The `in_place` mode uses a disposable cache and `in_memory` holds temporary weights in RAM. Retained `in_processing_set` weights use XRADIO’s staged Processing Set API. The workflow tests exercise activation and cleanup when that API is available and check the unsupported request when it is unavailable.
 
 ## Running the tests
 
@@ -180,8 +161,13 @@ python -m pytest tests/unit/processing_functions/imaging/test_continuum*.py \
   tests/unit/processing_functions/imaging/imaging_setup/imaging_weighting/test_continuum_weight_density_products.py \
   tests/unit/node_tasks/imaging/test_continuum*.py \
   tests/unit/distributed_applications/imaging/test_continuum*.py \
-  tests/unit/utils/test_continuum_cache.py \
-  tests/component/test_continuum_configurations.py -q
+  tests/unit/utils/io/test_continuum_cache.py \
+  tests/unit/processing_functions/imaging/test_public_image_conventions.py \
+  tests/unit/distributed_applications/imaging/test_public_image_workflow.py \
+  tests/unit/processing_functions/imaging/imaging_setup/test_mfs_beam_streaming.py \
+  tests/component/test_continuum_configurations.py \
+  tests/component/test_continuum_known_truth.py \
+  tests/component/test_single_channel_imaging_consistency.py -q
 
 python -m pytest tests/unit tests/component/test_continuum_configurations.py \
   --cov=astroviper --cov-branch --cov-report=term-missing
@@ -194,7 +180,7 @@ are unchanged.
 ## Scope and limits
 
 Coverage is not exhaustive. The eight-case matrix uses linear parallel hands,
-double precision and the current Högbom continuum path. Existing tests cover
+double precision and the two-term MT-MFS deconvolver. Existing tests cover
 additional precision and scheduling paths separately; this is not the full
 Cartesian product of telescope, polarization, precision, cache mode, scheduler,
 weighting and Taylor order. No distributed multi-host or MPI guarantee follows
@@ -251,10 +237,10 @@ not deployment-cluster performance guarantees.
 First-cycle MFS map tasks stream their frequency channels into additive Taylor
 numerators and spectral moments. The reducer sums these products, and the first
 append node fits the beam polynomial, parallel to MVC. The fitted polynomial is
-held as restoration-only state and stays outside later iterative graphs and the
+held for finalization and stays outside later iterative graphs and the
 static cache.
 
-The driver holds restoration-only state outside the imaging-cycle graphs.
+The driver keeps the fitted beam outside subsequent imaging-cycle graphs and passes it to finalization, including when restoration is disabled.
 `static_xds` returns from the first append only. A separate finalization graph
 runs after residual verification and records its own task timing, without an
 extra residual update or model update. Tests cover a stop in the first cycle
@@ -264,5 +250,5 @@ MVC channel counts stay integer and additive through all reduce levels. The
 global append then stores `MVC_RESIDUAL_BEAM_SUPPORTED = count >= n_taylor_terms`
 as a Boolean array. Later cycles retain the exact same support, scalar fallback,
 and primary-beam exclusions while using one byte per pixel instead of eight.
-Dense/streamed beam-fit comparisons cover 2–4 Taylor terms, both Airy models,
+Dense/streamed tests of MFS beam moments cover 1–4 Taylor terms, the ALMA Airy, CASA Airy and EVLA prescriptions,
 both precisions, multiple times/polarizations, and different frequency partitions.

@@ -33,7 +33,7 @@ pass. The outputs stay the reference's bits at every thread count.
 
 Every whole call runs through ``_with_force`` (the counts) at each thread count,
 and through ``impl("asp", entry, "fast", isa=<--kernels-isa>, _force=...)`` at
-the first: the same bits. Small planes (at most 384^2), but T12u's 1024^2.
+the first: the same bits. T12u checks snapshot storage directly on three 128^2 planes.
 """
 
 import json
@@ -80,6 +80,8 @@ STATS = (
     "certified_planes",
     "byte_mask_planes",
     "snapshots",
+    "live_snapshot_bytes",
+    "peak_snapshot_bytes",
     "box_passes",
     "cached_searches",
     "restores",
@@ -195,6 +197,9 @@ def _check(inputs, entry="clean", force=None, threads=THREADS, **options):
     for n in threads:
         got, stats = _forced(force or {}, entry, inputs, n, options)
         fast_suite._assert_same(got, expected, f"{entry} at {n} threads")
+        assert stats["live_snapshot_bytes"] == 0
+        # The peak depends on how many workers held snapshots concurrently.
+        stats.pop("peak_snapshot_bytes")
         assert counts is None or stats == counts, (n, stats, counts)
         counts = stats
     got = fast_suite._call(_bound(entry, force), inputs, threads[0], options)
@@ -955,108 +960,32 @@ def test_the_floating_point_control_bits_are_the_device_routes():
 
 
 # ---------------------------------------------------------------- T12u
-MEMORY = """
-import ctypes, json
-# glibc: every block of 128 KiB or more is a mapping of its own, from its malloc to its
-# free (M_MMAP_THRESHOLD = -3, set: no dynamic raise of the threshold); 1 = done
-MALLOPT = ctypes.CDLL(None).mallopt(-3, 128 * 1024)
-import numpy as np
-from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as ext
-
-N = 1024
-
-
-def status_kib(key):
-    with open("/proc/self/status") as f:
-        for line in f:
-            if line.startswith(key + ":"):
-                return int(line.split()[1])
-    raise KeyError(key)
-
-
-def reset_peak():
-    ctypes.CDLL(None).malloc_trim(0)
-    with open("/proc/self/clear_refs", "w") as f:
-        f.write("5")
-    return status_kib("VmRSS")
-
-
-y, x = np.mgrid[0:N, 0:N] - N // 2
-psf = np.exp(-0.5 * (x**2 + y**2) / 4.0)
-kernel = np.fft.rfft2(np.fft.ifftshift(psf))
-planes = []
-for seed in range(3):
-    rng = np.random.default_rng(seed)
-    sky = np.zeros((N, N))
-    ys, xs = rng.integers(N // 5, N - N // 5, (2, 24))
-    np.add.at(sky, (ys, xs), rng.uniform(2e-3, 1e-2, 24))
-    noise = np.fft.irfft2(np.fft.rfft2(rng.standard_normal((N, N))) * kernel, (N, N))
-    planes.append(np.fft.irfft2(np.fft.rfft2(sky) * kernel, (N, N)) + 2e-5 * noise / noise.std())
-mask = (np.hypot(x, y) < 0.4 * N).astype(np.float64)
-fused = 2.0 * max(float(np.abs(p[mask > 0.99]).max()) for p in planes)
-cube = dict(residual=np.stack(planes).reshape(1, 1, 3, N, N), psf=psf.reshape(1, 1, 1, N, N),
-            model=np.zeros((1, 1, 3, N, N)), mask=np.stack([mask] * 3).reshape(1, 1, 3, N, N),
-            threshold_per_cycle=np.full((1, 1, 3), 1e-7), max_iter_per_cycle_updated=np.full((1, 1, 3), 30, np.intc))
-
-
-def call(threads, divergence):
-    arguments = dict(cube, residual=cube["residual"].copy(), model=cube["model"].copy())
-    rss = reset_peak()
-    _, stats = ext._with_force({}, "clean_cube", **arguments, processing_function_threads=threads, gain=0.3,
-                               asp_fused_threshold=fused, max_iter_divergence=divergence,
-                               divergence_rms_factor=1.3, divergence_peak_factor=float("inf"))
-    return (status_kib("VmHWM") - rss) * 1024, stats
-
-
-for t in (1, 6):  # warm-up: the pools, the plans
-    call(t, 1), call(t, -1)
-out = {"mallopt": MALLOPT}
-for t in (1, 3, 6, 0, -1):
-    rows = [call(t, d) for d in (1, -1, 1, -1)]
-    out[t] = {"on": [r[0] for r in rows[0::2]], "off": [r[0] for r in rows[1::2]],
-              "snapshots": rows[0][1]["snapshots"], "certified": rows[0][1]["certified_planes"],
-              "snapshots_off": rows[1][1]["snapshots"]}
-print("RESULT", json.dumps(out))
-"""
-
-
-@pytest.mark.skipif(
-    not Path("/proc/self/clear_refs").exists(), reason="Linux /proc/self/clear_refs"
-)
-def test_the_snapshots_are_one_per_plane_cleaned_at_once(run_python):
-    """T12u: a cube of three 1024^2 float64 planes at threads 1, 3, 6, 0 and
-    -1 (one, three, three, one and one planes cleaned at once): the host peak
-    with the divergence test on (a snapshot of residual and model per
-    certified plane, 2 b N = 16 MiB) exceeds the peak with it off (no
-    snapshot) by at least one snapshot and at most one per plane cleaned at
-    once, within 10 %: never more snapshots than running workers.
-
-    The bounds, derived. The child fixes glibc's mmap threshold at 128 KiB
-    (``mallopt``), so every large block is a mapping of its own, resident from
-    its first write to its free, and the resident memory is at each instant
-    the live large blocks plus the small heap; the peak reset trims the heap.
-    The two calls run the same code, but for the snapshot. Every large block
-    of the call is a plane's (the cube driver's own are per-plane scalars),
-    so the call without the test peaks while some plane runs; in the call
-    with it, that plane holds its snapshot from its start to its end, so its
-    peak is at least one snapshot higher. At no instant are more snapshots
-    live than planes cleaned at once. So one snapshot <= extra <= at_once
-    snapshots, within the small heap (the 10 %). Without the fixed threshold
-    the lower bound does not follow: glibc raises its threshold at each free
-    of a mapped block, and a later 8 MiB block (b N, half a snapshot) then
-    lands in a new mapping or in heap memory freed earlier in the call; the
-    peak without the test moved by one such block from run to run (131.6 or
-    140.0 MB against 148.4 MB with it, so extra was 16.8 or 8.4 MB:
-    eval/phase4/impl/u1/fixr1_t12u_*.log, NOTES_u1 "§1.5 conversion")."""
-    out = json.loads(run_python("-c", MEMORY, timeout=600).rpartition("RESULT ")[2])
-    assert out.pop("mallopt") == 1, "glibc's mallopt(M_MMAP_THRESHOLD) refused"
-    plane = 2 * 8 * 1024 * 1024
-    for t, at_once in (("1", 1), ("3", 3), ("6", 3), ("0", 1), ("-1", 1)):
-        row = out[t]
-        assert row["certified"] == 3 and row["snapshots"] == 3, (t, row)
-        assert row["snapshots_off"] == 0, (t, row)
-        extra = min(row["on"]) - min(row["off"])
-        assert 0.9 * plane <= extra <= 1.1 * at_once * plane, (t, row, extra)
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("divergence", [1, -1], ids=["snapshots_on", "snapshots_off"])
+def test_the_snapshots_are_one_per_plane_cleaned_at_once(workers, divergence):
+    cube, fused = _cube(n=128, planes=3, max_iter=30)
+    _, stats = ext._with_force(
+        {},
+        "clean_cube",
+        **cube,
+        processing_function_threads=workers,
+        gain=0.3,
+        asp_fused_threshold=fused,
+        max_iter_divergence=divergence,
+        divergence_rms_factor=1.3,
+        divergence_peak_factor=float("inf"),
+    )
+    assert stats["certified_planes"] == 3
+    assert stats["live_snapshot_bytes"] == 0
+    if divergence < 0:
+        assert stats["snapshots"] == stats["peak_snapshot_bytes"] == 0
+    else:
+        assert stats["snapshots"] == 3
+        snapshot_bytes = 2 * cube["residual"][0, 0, 0].nbytes
+        # Two workers need not overlap; each live snapshot holds one residual and one model.
+        assert stats["peak_snapshot_bytes"] in [
+            n * snapshot_bytes for n in range(1, workers + 1)
+        ]
 
 
 # ---------------------------------------------------------------- T1u

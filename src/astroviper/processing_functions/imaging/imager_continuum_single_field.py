@@ -5,9 +5,6 @@ import numpy as np
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
 )
-from astroviper.processing_functions.imaging.imaging_conclude.restore_primary_beam_corrected import (
-    restore_mfs_primary_beam_corrected,
-)
 from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
     finalize_reference_primary_beam,
     fit_mfs_primary_beam_taylor,
@@ -48,6 +45,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         make_primary_beam_taylor=True,
         gridding_kernel_params=None,
         *,
+        primary_beam_params=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -79,10 +77,14 @@ class ImagerContinuumSingleField(ImagerContinuum):
         from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
             make_point_spread_function_continuum_single_field,
         )
+        from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+            complete_primary_beam_params,
+        )
 
         if image_data_variables_keep is None:
             image_data_variables_keep = []
 
+        primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)
         float_dtype = np.float32 if single_precision_image else np.float64
         complex_dtype = np.complex64 if single_precision_image else np.complex128
 
@@ -133,7 +135,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             )
         convert_primary_beam_to_reference_frequency(
             img_xds,
-            image_params=image_params,
+            primary_beam_params=primary_beam_params,
             reference_frequency=reference_frequency,
             n_taylor_terms=n_taylor_terms,
             float_dtype=float_dtype,
@@ -337,15 +339,20 @@ class ImagerContinuumSingleField(ImagerContinuum):
         primary_beam_limit=0.2,
         primary_beam_key="primary_beam",
         deconvolver="hogbom",
-        restoration_output="apparent",
+        restoration_output="primary_beam_corrected",
         restoring_beam=None,
         input_checked=False,
         fft_backend="scipy",
+        *,
+        restore=True,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are divided by the primary-beam Taylor polynomial before they are restored."""
+        """Finalize this imager's sky coefficients and optionally restore them."""
+        from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
+            conclude_image,
+            prepare_mfs_sky,
+        )
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             check_continuum_restore_configuration,
-            restore_continuum_single_field,
         )
 
         if not input_checked:
@@ -356,15 +363,17 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 },
                 img_xds,
             )
-        return restore_continuum_single_field(
+        return conclude_image(
             img_xds,
-            ImagerContinuumSingleField.continuum_mode,
-            restore_mfs_primary_beam_corrected,
+            continuum_mode=ImagerContinuumSingleField.continuum_mode,
+            restore=restore,
+            prepare_sky=prepare_mfs_sky,
             image_data_group_in_residual_name=image_data_group_in_residual_name,
             image_data_group_in_model_name=image_data_group_in_model_name,
             image_data_group_out_restore_name=image_data_group_out_restore_name,
             processing_function_threads=processing_function_threads,
             primary_beam_limit=primary_beam_limit,
+            primary_beam_key=primary_beam_key,
             deconvolver=deconvolver,
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
@@ -444,6 +453,9 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 gcf_xds=gcf_xds,
                 kernels=config["kernels"],
             )
+        elif "VISIBILITY_NORMALIZATION" in static_xds:
+            # uv_to_image has consumed this cycle's residual grid normalization.
+            img_xds["VISIBILITY_NORMALIZATION"] = static_xds["VISIBILITY_NORMALIZATION"]
 
     @staticmethod
     def static_products(img_xds, config, static_image_variable_names):
@@ -456,6 +468,14 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
         if "uv_sampling" in config["image_data_variables_keep"]:
             static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
+        elif "uv_sampling_normalization" in config["image_data_variables_keep"]:
+            static_image_variable_names += ("UV_SAMPLING_NORMALIZATION",)
+        if "MFS_WEIGHT_MOMENTS" in img_xds:
+            # Both grid normalizations have now been applied. Keep the signed
+            # PSF weight moments for publication and reuse on subsequent cycles.
+            img_xds["VISIBILITY_NORMALIZATION"] = img_xds["MFS_WEIGHT_MOMENTS"]
+            del img_xds["MFS_WEIGHT_MOMENTS"]
+            static_image_variable_names += ("VISIBILITY_NORMALIZATION",)
         static_variable_names = static_image_variable_names
         return static_image_variable_names, static_variable_names
 
@@ -498,7 +518,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
 
     @staticmethod
     def additive_variables(gridder, is_first_cycle, restore, imager_params):
-        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.additive_variables`: what the gridder accumulates, in the first cycle with its sampling and with ``restore`` the primary-beam fit sums."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.additive_variables`: what the gridder accumulates, in the first cycle with its sampling and the primary-beam fit sums for finalization."""
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
@@ -515,10 +535,11 @@ class ImagerContinuumSingleField(ImagerContinuum):
             )
             + (
                 (
+                    "MFS_WEIGHT_MOMENTS",
                     "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
                     "MFS_PRIMARY_BEAM_FIT_MOMENTS",
                 )
-                if is_first_cycle and restore
+                if is_first_cycle
                 else ()
             )
         )

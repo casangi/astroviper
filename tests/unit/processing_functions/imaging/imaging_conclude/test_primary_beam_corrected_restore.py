@@ -90,6 +90,9 @@ def _image(axis, values, model_planes, beam_frequencies, beam_taylor=None):
     if beam_taylor is not None:
         img_xds["PRIMARY_BEAM_TAYLOR"] = planes, beam_taylor[None, :, None]
         residual["primary_beam_taylor"] = "PRIMARY_BEAM_TAYLOR"
+    if beam_taylor is not None:
+        img_xds = img_xds.assign_coords(frequency=beam_frequencies)
+        img_xds.attrs["reference_frequency"] = beam_frequencies[0]
     img_xds.attrs["data_groups"] = {
         "residual": residual,
         "model": {"sky": "SKY_MODEL"},
@@ -116,7 +119,7 @@ def test_the_corrected_cube_is_the_sky_convolved_with_the_beam(target):
     sky = _sky(target or CLEAN_BEAM)
     for channel, (flux, beam) in enumerate(zip(spectrum, beams, strict=True)):
         inside = beam >= LIMIT
-        corrected = img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values[0, channel, 0]
+        corrected = img_xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0, channel, 0]
         np.testing.assert_allclose(corrected[inside], flux * sky[inside], atol=1e-12)
         assert np.isnan(corrected[~inside]).all()
         # a division after the convolution is wrong beside each source
@@ -130,7 +133,7 @@ def test_the_corrected_continuum_is_the_sky_and_its_spectrum(continuum_mode, tar
     beam = _primary_beam(1.0)
     if continuum_mode == "mvc":
         # the common primary beam scales each Taylor term
-        beam_taylor = None
+        beam_taylor = np.stack([beam, 2 * beam * np.log(beam)])
         model = [beam, ALPHA * beam]
     else:
         # the Taylor polynomial of the beam times that of the sky, with
@@ -147,11 +150,16 @@ def test_the_corrected_continuum_is_the_sky_and_its_spectrum(continuum_mode, tar
     )
     sky = _sky(target or CLEAN_BEAM)
     inside = beam >= LIMIT
-    corrected = img_xds.SKY_RESTORED_FLAT_SKY.values[0, :, 0]
+    corrected = img_xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0, :, 0]
     np.testing.assert_allclose(corrected[0][inside], sky[inside], atol=1e-12)
     np.testing.assert_allclose(corrected[1][inside], ALPHA * sky[inside], atol=1e-12)
     assert np.isnan(corrected[:, ~inside]).all()
     bright = inside & (sky > 0.01)
-    np.testing.assert_allclose(img_xds.ALPHA.values[0, 0][bright], ALPHA, rtol=1e-9)
-    divided = img_xds.SKY_RESTORED_FLAT_NOISE.values[0, 0, 0] / beam
+    from astroviper.processing_functions.image_analysis import spectral_products
+
+    analyzed = spectral_products(
+        img_xds, "primary_beam_corrected_restored", products=("ALPHA",)
+    )
+    np.testing.assert_allclose(analyzed.ALPHA.values[0, 0, 0][bright], ALPHA, rtol=1e-9)
+    divided = img_xds.SKY_RESTORED.values[0, 0, 0] / beam
     assert np.abs(divided - sky)[inside].max() > 0.02
