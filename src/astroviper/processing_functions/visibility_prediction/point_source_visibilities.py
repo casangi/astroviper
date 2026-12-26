@@ -47,7 +47,9 @@ antenna response can have more of a real measurement
   The baselines are given with the scale of
   :func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`,
   which is taken out again, because these directions have it. ``frequency_factor`` times
-  the frequency of a channel is the one that the antennas receive: it is that of the beams.
+  the frequency of a channel is the one that the antennas receive. It sets the size of the
+  beams. The coefficients of a beam model stay those at the frequency of the channel,
+  which is up to 2e-4 away.
 * ``channel_width`` ``B`` and ``uvw_rotation`` ``r``: a visibility is the mean over the channel
   and over the integration, with the fringes stopped at the phase centre. This makes that of a
   source weaker by ``sinc(B p / c) sinc(nu q / c)``, with

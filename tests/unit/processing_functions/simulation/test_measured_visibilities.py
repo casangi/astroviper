@@ -6,7 +6,7 @@ import astropy.units as u
 import numpy as np
 import pytest
 import xarray as xr
-from astropy.coordinates import EarthLocation
+from astropy.coordinates import EarthLocation, SkyCoord, SpectralCoord
 from astropy.time import Time
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
@@ -89,12 +89,15 @@ def _simulate(
     scale=1.0,
     channel_width=CHANNEL_WIDTH,
     integration_time=INTEGRATION_TIME,
+    frequency=FREQUENCY,
+    observer="TOPO",
+    models=MODELS,
     n_more=0,
     **options,
 ):
     """The dataset and the resolved effects, with ``n_more`` points in each mean than these
     ask for."""
-    beam_models = [as_dataset(model, CORRELATIONS) for model in MODELS]
+    beam_models = [as_dataset(model, CORRELATIONS) for model in models]
     antenna_position = _antenna_position(scale)
     components = normalize_sky_components(
         _points(center) if components is None else components
@@ -102,13 +105,13 @@ def _simulate(
     params = resolve_data_effects_params(
         data_effects,
         TIME,
-        FREQUENCY,
+        frequency,
         channel_width,
         integration_time,
-        "TOPO",
+        observer,
         antenna_position,
         antenna_position,
-        pack_beam_models(beam_models, FREQUENCY),
+        pack_beam_models(beam_models, frequency),
         center[None],
         pointing,
         "icrs",
@@ -119,7 +122,7 @@ def _simulate(
         params["n_point"] = [n + n_more * (n > 1) for n in params["n_point"]]
     xds, _ = simulate_processing_set(
         TIME,
-        FREQUENCY,
+        frequency,
         CORRELATIONS,
         antenna_position,
         VLA_POSITION,
@@ -215,6 +218,47 @@ def test_each_effect_is_exact(data_effects, step, tolerance):
     np.testing.assert_allclose(xds.VISIBILITY, expected, rtol=0, atol=tolerance)
 
 
+@pytest.mark.filterwarnings("ignore:No velocity defined on frame")
+def test_the_frequencies_can_be_for_another_observer():
+    """Against data at the frequencies that the array itself measures, from astropy. The beam
+    models have the same coefficients at all frequencies: a prediction takes those at the
+    frequencies of the data."""
+    models = [
+        model
+        | {
+            name: np.repeat(model[name][:, :1], 3, axis=1)
+            for name in ("coefficients", "radius", "axis_ratio")
+        }
+        for model in MODELS
+    ]
+    source = SkyCoord(
+        *CENTER * u.rad,
+        distance=1.0 * u.Mpc,
+        radial_velocity=0.0 * u.km / u.s,
+        pm_ra_cosdec=0.0 * u.mas / u.yr,
+        pm_dec=0.0 * u.mas / u.yr,
+    )
+    vla = EarthLocation.from_geocentric(*VLA_POSITION, unit=u.m)
+    array = vla.get_itrs(Time(TIME[0], format="unix", scale="utc"))
+    converted = (
+        SpectralCoord(FREQUENCY * u.Hz, observer=array, target=source)
+        .with_observer_stationary_relative_to("lsrk")
+        .to_value(u.Hz)
+    )
+    found, of_array, expected = (
+        _simulate(
+            ["aberration"], frequency=frequency, observer=observer, models=models
+        )[0].VISIBILITY.values[0]
+        for frequency, observer in (
+            (converted, "lsrk"),
+            (converted, "TOPO"),
+            (FREQUENCY, "TOPO"),
+        )
+    )
+    assert np.abs(of_array - expected).max() > 1e-3
+    np.testing.assert_allclose(found, expected, rtol=0, atol=1e-7)
+
+
 @pytest.mark.parametrize("phase", [0.0, 0.3, 2.0, 9.0, 70.0])
 def test_the_number_of_points_is_enough(phase):
     n_point = measured_visibilities._number_of_points(phase)
@@ -229,9 +273,10 @@ def test_the_number_of_points_is_enough(phase):
     assert (n_point == 1) == (phase == 0.0)
 
 
-def test_the_samples_are_enough_for_a_component_and_near_the_zenith():
-    """A ring of 20 arcmin in diameter about the phase centre, and points in the turning
-    beams of antennas on short baselines at one degree from the zenith."""
+def test_the_samples_are_enough():
+    """For a ring of 20 arcmin in diameter about the phase centre, for baselines of 3 km that
+    turn by half a degree, and for points in the turning beams of antennas on short baselines
+    at one degree from the zenith."""
     ring = {
         "kind": "gaussian_ring",
         "flux": [1.0, 0.0, 0.0, 1.0],
@@ -245,6 +290,11 @@ def test_the_samples_are_enough_for_a_component_and_near_the_zenith():
     zenith = np.array([np.arctan2(toward[1], toward[0]), np.arcsin(toward[2])])
     for options in (
         {"data_effects": ["channel_width"], "components": [ring]},
+        {
+            "data_effects": ["integration_time"],
+            "scale": 1.5,
+            "integration_time": 120.0,
+        },
         {
             "data_effects": ["integration_time"],
             "center": zenith - [0.0, np.radians(1.0)],

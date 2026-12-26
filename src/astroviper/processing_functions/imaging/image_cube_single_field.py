@@ -1004,8 +1004,10 @@ def image_cube_single_field(
         leave 2e-5 of a source in the residual, and two very different models 5e-5. The PSF
         of a field and the primary beam do not have these means, because the cycles correct
         it. Not corrected are the bending of the light by the Sun (up to 2.5e-7 of a
-        distance), refraction, and a phase centre that was moved after the observation with
-        baselines without the scale (up to 1e-4 of the move).
+        distance), refraction, a phase centre that was moved after the observation with
+        baselines without the scale (up to 1e-4 of the move), and with converted frequencies
+        the coefficients of an aperture model: they are those at the converted frequency, not
+        at the measured one (3e-5 of the power beam for the models of the VLA).
 
         The node task calls
         :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`

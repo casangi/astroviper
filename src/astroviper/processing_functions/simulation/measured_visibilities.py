@@ -4,18 +4,18 @@
 gives the visibility at one frequency and at one moment. A measured one is the mean over an
 integration, in which the Earth turns and the antennas may move while the correlator stops the
 fringes at the phase centre, and in averaged channels also the mean over the channel. Here this
-mean is a weighted sum of exact visibilities at the points
-of Gauss and Legendre in the channel and in the integration (:func:`make_samples`). There are so
-many of them that the sum is right to 1e-10 of the flux of each source
-(:func:`resolve_data_effects_params`), as long as the beams change smoothly. They do not where a
-beam model ends, at the frequencies of an aperture model, between which it is interpolated, and
-closer to the zenith than the sky moves in an integration.
+mean is a weighted sum of exact visibilities at the points of Gauss and Legendre in the channel
+and in the integration (:func:`make_samples`). There are so many of them that the sum is right to
+1e-10 of the flux of each source (:func:`resolve_data_effects_params`), as long as the beams
+change smoothly. They do not where a beam model ends, at the frequencies of an aperture model,
+between which it is interpolated, and closer to the zenith than the sky moves in an integration.
 
 So the simulated data do not have the approximations of the imagers, which calculate the same
 effects (:mod:`~astroviper.processing_functions.visibility_prediction.data_effects`) in one call
 of the kernel. What this leaves out: the flux of a source is the same in the whole channel, all
-antennas move by the same way in an integration, and the velocity of the array is that of its
-middle.
+antennas move by the same way in an integration, the velocity of the array is that of its middle,
+and an aperture model has its coefficients at the frequencies of the data, also where the array
+measures others.
 """
 
 from __future__ import annotations
