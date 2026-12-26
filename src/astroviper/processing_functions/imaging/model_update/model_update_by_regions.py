@@ -54,7 +54,8 @@ def model_update_by_regions(
     cleans the whole window, because a source beside the square has side lobes in it. Only
     the components inside the square are kept. So a source at the border goes into its own
     pixels, and the model has it once. The response to the components that are kept is
-    subtracted as far as the PSF of the region goes.
+    subtracted as far as the PSF of the region goes. Hogbom reads nothing outside the mask,
+    so its window ends with the mask.
 
     A deconvolver that takes a PSF of the size of its image (``subtracts_double_size_psf``
     is false) gets a window with a border outside the mask, twice as wide as the window on
@@ -267,18 +268,19 @@ def _clean_plane(
         n_to_clean = max(1, np.count_nonzero(largest > threshold))
         n_iter = min(n_left, max(_SMALLEST_N_ITER, n_left // n_to_clean))
         psf = region_psf[region_of_square[square]]
-        limits = _limits_of_window(
+        start, stop, border = _limits_of_window(
             first[square], last[square], residual.shape, with_border
         )
+        if mask is not None and not with_border:
+            start, stop = _box_of_mask(mask, start, stop)
         found, components = _clean_window(
-            clean, residual, mask, limits, psf, n_iter, threshold
+            clean, residual, mask, (start, stop, border), psf, n_iter, threshold
         )
-        start = limits[0] - limits[2]
-        components = components[_slices(first[square] - start, last[square] - start)]
-        model[_slices(first[square], last[square])] += components
-        _subtract_response(
-            residual, components, first[square], psf, processing_function_threads
-        )
+        # What the window has of the square.
+        here, end = np.clip([first[square], last[square]], start, stop)
+        components = components[_slices(here - start + border, end - start + border)]
+        model[_slices(here, end)] += components
+        _subtract_response(residual, components, here, psf, processing_function_threads)
         codes[square] = _stop_code(found)
         for name, value in found.items():
             if name != "stop_code":
@@ -308,6 +310,16 @@ def _clean_plane(
     return total
 
 
+def _box_of_mask(mask, start, stop):
+    """The smallest part of a window that has all of its pixels in the mask: its first pixel
+    and the one after its last. A window without such a pixel stays as it is."""
+    is_inside = mask[_slices(start, stop)] != 0
+    rows, columns = (np.flatnonzero(is_inside.any(axis=axis)) for axis in (1, 0))
+    if not len(rows):
+        return start, stop
+    return start + [rows[0], columns[0]], start + [rows[-1] + 1, columns[-1] + 1]
+
+
 def _stop_code(found):
     """The stop code of one run of the deconvolver. Asp has none for a limit of iterations
     that its first components spend."""
@@ -319,7 +331,7 @@ def _stop_code(found):
 
 
 def _clean_window(clean, residual, mask, limits, psf, n_iter, threshold):
-    """Clean the window with the ``limits`` from :func:`_limits_of_window`, and leave the
+    """Clean the window with the ``limits`` that :func:`_window` takes, and leave the
     residual as it is. Returns the counts and the stop code, and the components with those
     in the border.
 
@@ -352,6 +364,9 @@ def _window(residual, mask, start, stop, border):
     noise. The rest of it is 0.
     """
     window, inside = _slices(start, stop), _slices(border, border + stop - start)
+    if not np.any(border):
+        part = residual[window].copy()
+        return part, np.ones(part.shape, bool) if mask is None else mask[window].copy()
     shape = stop - start + 2 * border
     part = np.zeros(shape, residual.dtype)
     part_mask = np.zeros(shape, bool if mask is None else mask.dtype)
