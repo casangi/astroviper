@@ -86,12 +86,12 @@ def measurement_set(frequency, n_time, n_baseline, dtype, phase_center=(CENTER,)
     )
 
 
-def image(frequency=(2e9, 3e9)):
-    """50 x 60 arcmin."""
+def image(frequency=(2e9, 3e9), n_per_cell=1):
+    """50 x 60 arcmin, with ``n_per_cell`` pixels for ``CELL`` on each axis."""
     return make_empty_sky_image(
         phase_center=CENTER,
-        image_size=[100, 120],
-        cell_size=np.array([-CELL, CELL]),
+        image_size=[100 * n_per_cell, 120 * n_per_cell],
+        cell_size=np.array([-CELL, CELL]) / n_per_cell,
         frequency_coords=np.array(frequency),
         pol_coords=list("IQUV"),
         time_coords=[0],
@@ -226,6 +226,35 @@ def test_the_model_update_of_one_field():
         assert needed_without_beam_models(**options) == ({}, larger)
     no_updates = {"max_iter": 0, "max_cycles": 0}
     assert needed_without_beam_models(cycle_control_params=no_updates) == ({}, 0)
+
+
+def test_the_automatic_mask_with_beam_models():
+    """By default it has features of both signs, because Q, U and V have such sources. pyFFTW
+    needs more memory for them, and with Hogbom the mask needs more than the deconvolver."""
+    ps_xdt, img_xds = {"ms_0": measurement_set([2e9], 1, 1, "c8")}, image(n_per_cell=10)
+    of_both_signs, of_one_sign = (
+        auto_mask_bytes(
+            (1, 1, 4, 1000, 1200),
+            np.float32,
+            {"negative_threshold": threshold},
+            fft_backend="pyfftw",
+        )
+        for threshold in (None, 0.0)
+    )
+    assert of_deconvolver("hogbom", shape=(1000, 1200)) < of_one_sign < of_both_signs
+    kept = 2 * 4 * 1000 * 12  # two sky models: 8 + 4 bytes for a pixel in four planes
+    for params, of_mask in (
+        ({}, of_both_signs),
+        ({"negative_threshold": 0.0}, of_one_sign),
+    ):
+        arguments = config(
+            deconvolver="hogbom",
+            cycle_control_params=CLEANED,
+            auto_mask_params=params,
+            fft_backend="pyfftw",
+        )
+        needs = memory_beside_images(ps_xdt, img_xds, arguments, CUBE_SINGLE_FIELD)
+        assert needs["deconvolver_bytes"] == of_mask + kept
 
 
 def test_the_start_of_the_graphics_card_counts_once():
