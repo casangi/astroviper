@@ -3,9 +3,14 @@
 import numpy as np
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 
-# For more components FFTs are faster than to subtract the PSF at each of them.
-_LARGEST_N_DIRECT = 4
+# Up to this many components for each pixel of the width of a PSF it is faster to subtract the
+# PSF at each of them than with FFTs. Measured with PSFs of 360 to 2160 pixels in 1 and in 4
+# threads: 15 to 110 components.
+_N_DIRECT_PER_PIXEL = 0.05
+# Pixels of the image that a thread changes at a time.
+_BLOCK_PIXELS = 1 << 18
 
 
 def slices(first, last):
@@ -74,10 +79,14 @@ def subtract_response(
     for plane, (image, of_plane) in enumerate(zip(residual, components, strict=True)):
         number = plane % len(psfs)
         pixels = np.argwhere(of_plane)
-        if len(pixels) <= _LARGEST_N_DIRECT:
-            for pixel in pixels:
-                response = of_plane[tuple(pixel)] * psfs[number]
-                _subtract(image, response, first_of_psf + pixel)
+        if len(pixels) <= _N_DIRECT_PER_PIXEL * max(psfs.shape[1:]):
+            _subtract_psfs(
+                image,
+                of_plane[tuple(pixels.T)],
+                first_of_psf + pixels,
+                psfs[number],
+                processing_function_threads,
+            )
             continue
         if transformed != number:
             psf = psfs[number].astype(image.dtype, copy=False)
@@ -89,6 +98,31 @@ def subtract_response(
             transform, overwrite_x=True, fft_backend=fft_backend, **options
         )
         _subtract(image, response[slices((0, 0), n_response)], first_of_psf)
+
+
+def _subtract_psfs(image, flux, first, psf, processing_function_threads):
+    """Subtract the PSF times each value of ``flux [n]``, with the pixel ``[0, 0]`` of the
+    PSF at the pixels ``first [n, 2]`` of ``image``."""
+    if not len(flux):
+        return
+    n_l, n_m = psf.shape
+    first_row = max(first[:, 0].min(), 0)
+    n_row = min(first[:, 0].max() + n_l, image.shape[0]) - first_row
+
+    def subtract(rows):
+        """All of them in some rows, which count from ``first_row``."""
+        start, stop = first_row + rows.start, first_row + min(rows.stop, n_row)
+        response = np.empty((stop - start, n_m), np.result_type(flux, psf))
+        for value, (row, column) in zip(flux, first.tolist(), strict=True):
+            top, bottom = max(row, start), min(row + n_l, stop)
+            left, right = max(column, 0), min(column + n_m, image.shape[1])
+            if top < bottom and left < right:
+                part = psf[top - row : bottom - row, left - column : right - column]
+                image[top:bottom, left:right] -= np.multiply(
+                    part, value, out=response[: bottom - top, : right - left]
+                )
+
+    for_row_blocks(subtract, (n_row, n_m), processing_function_threads, _BLOCK_PIXELS)
 
 
 def _subtract(image, part, first):

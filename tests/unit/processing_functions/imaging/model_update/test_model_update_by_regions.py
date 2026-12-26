@@ -179,7 +179,7 @@ def test_every_call_of_a_kernel_gets_the_limit_of_the_planes(
 def test_the_window_of_hogbom_ends_with_the_mask(monkeypatch):
     """It has fewer pixels then, and the model update has the same bits: without FFTs, which
     would have another size. The mask has a part of each of the four squares."""
-    monkeypatch.setattr(subtract_response, "_LARGEST_N_DIRECT", 1000)
+    monkeypatch.setattr(subtract_response, "_N_DIRECT_PER_PIXEL", 1000)
     shapes, hogbom = [], DECONVOLVERS["hogbom"].deconvolve
 
     class WithShapes:
@@ -498,14 +498,14 @@ def test_the_divergence_limit_of_a_small_mask_around_one_source():
 
 
 @pytest.mark.parametrize(
-    "deconvolver, largest_n_direct", [("hogbom", 4), ("hogbom", 0), ("asp", 4)]
+    "deconvolver, n_direct_per_pixel", [("hogbom", 1), ("hogbom", 0), ("asp", 1)]
 )
 def test_a_window_has_the_whole_response_to_its_components(
-    deconvolver, largest_n_direct, monkeypatch
+    deconvolver, n_direct_per_pixel, monkeypatch
 ):
     """The source is at one end of its square, and its side lobe at the other end: farther
     away than half of the window. With 0 the response comes from FFTs."""
-    monkeypatch.setattr(subtract_response, "_LARGEST_N_DIRECT", largest_n_direct)
+    monkeypatch.setattr(subtract_response, "_N_DIRECT_PER_PIXEL", n_direct_per_pixel)
     psf = _point_psfs()
     psf[:, 20, [24 - 10, 24 + 10]] = 0.4
     sky = {(3, 1): 1.0, (3, 11): 0.4}

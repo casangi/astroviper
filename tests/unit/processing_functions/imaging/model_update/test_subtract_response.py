@@ -1,5 +1,5 @@
 """The response of a residual image to a change of the sky model: against sums over the
-pixels."""
+components."""
 
 import numpy as np
 import pytest
@@ -18,16 +18,14 @@ PSF = (9, 12)
 FIRST = np.array([-2, 15])
 
 
-def _response(components, psf):
-    """The image of the components, one pixel after the other."""
-    image = np.zeros(IMAGE)
+def _response(components, psf, first):
+    """The image of the components, one after the other."""
+    beside = 30
+    image = np.zeros(np.array(IMAGE) + 2 * beside)
     for component in np.argwhere(components):
-        peak = FIRST + component
-        for pixel in np.ndindex(IMAGE):
-            of_psf = pixel - peak + np.array(PSF) // 2
-            if np.all(of_psf >= 0) and np.all(of_psf < PSF):
-                image[pixel] += components[tuple(component)] * psf[tuple(of_psf)]
-    return image
+        l, m = first + component - np.array(PSF) // 2 + beside
+        image[l : l + PSF[0], m : m + PSF[1]] += components[tuple(component)] * psf
+    return image[beside:-beside, beside:-beside]
 
 
 def _planes(dtype=np.float64):
@@ -41,27 +39,34 @@ def _planes(dtype=np.float64):
 
 
 @pytest.mark.parametrize("dtype, atol", [(np.float64, 1e-12), (np.float32, 2e-5)])
-@pytest.mark.parametrize("largest_n_direct", [0, 4, 100])
+@pytest.mark.parametrize("n_direct_per_pixel", [0, 0.5, 100])
 @pytest.mark.parametrize("n_psf", [1, 4])
 def test_every_plane_gets_its_response(
-    n_psf, largest_n_direct, dtype, atol, monkeypatch
+    n_psf, n_direct_per_pixel, dtype, atol, monkeypatch
 ):
-    monkeypatch.setattr(module, "_LARGEST_N_DIRECT", largest_n_direct)
+    """At each corner of the image. With 0 it comes from FFTs, and with 100 the PSFs are
+    subtracted one after the other, here in three rows of the image at a time."""
+    monkeypatch.setattr(module, "_N_DIRECT_PER_PIXEL", n_direct_per_pixel)
+    monkeypatch.setattr(module, "_BLOCK_PIXELS", 3 * PSF[1])
     residual, components, psfs = _planes(dtype)
     psfs = psfs[:n_psf]
-    expected = [
-        plane - _response(of_plane, psfs[number % n_psf])
-        for number, (plane, of_plane) in enumerate(
-            zip(residual, components, strict=True)
+    for first in np.array([(-2, -3), (-2, 15), (14, -3), (14, 15)]):
+        expected = [
+            plane - _response(of_plane, psfs[number % n_psf], first)
+            for number, (plane, of_plane) in enumerate(
+                zip(residual, components, strict=True)
+            )
+        ]
+        subtract_response(
+            residual, components, first, psfs, processing_function_threads=2
         )
-    ]
-    subtract_response(residual, components, FIRST, psfs, processing_function_threads=2)
-    np.testing.assert_allclose(residual, expected, rtol=0, atol=atol)
+        np.testing.assert_allclose(residual, expected, rtol=0, atol=atol)
 
 
 @pytest.mark.parametrize("n_psf, n_transforms", [(1, 1 + 2), (4, 2 + 2)])
 def test_one_psf_is_transformed_once_for_all_planes(n_psf, n_transforms, monkeypatch):
     """Two planes have so many components that their response comes from FFTs."""
+    monkeypatch.setattr(module, "_N_DIRECT_PER_PIXEL", 0.5)
     rfft2, calls = module.fft.rfft2, []
     monkeypatch.setattr(
         module.fft, "rfft2", lambda *args, **kw: calls.append(1) or rfft2(*args, **kw)
@@ -72,11 +77,11 @@ def test_one_psf_is_transformed_once_for_all_planes(n_psf, n_transforms, monkeyp
 
 
 @pytest.mark.parametrize("first", [(-40, 3), (3, 60)])
-@pytest.mark.parametrize("largest_n_direct", [0, 100])
+@pytest.mark.parametrize("n_direct_per_pixel", [0, 100])
 def test_components_far_beside_the_image_change_nothing(
-    largest_n_direct, first, monkeypatch
+    n_direct_per_pixel, first, monkeypatch
 ):
-    monkeypatch.setattr(module, "_LARGEST_N_DIRECT", largest_n_direct)
+    monkeypatch.setattr(module, "_N_DIRECT_PER_PIXEL", n_direct_per_pixel)
     residual, components, psfs = _planes()
     before = residual.copy()
     subtract_response(residual, components, np.array(first), psfs)
