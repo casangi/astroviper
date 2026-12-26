@@ -20,6 +20,7 @@ from astroviper.distributed_applications.simulation.simulate_processing_set impo
     DISTRIBUTED_APPLICATION_TIMING_PHASES,
 )
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
+from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
     calculate_zenith_directions,
 )
@@ -34,6 +35,12 @@ from astroviper.processing_functions.simulation import (
 )
 from astroviper.processing_functions.simulation.calculate_noise import (
     DEFAULT_NOISE_PARAMS,
+)
+from astroviper.processing_functions.simulation.measured_visibilities import (
+    resolve_data_effects_params,
+)
+from astroviper.processing_functions.simulation.sky_components import (
+    normalize_sky_components,
 )
 from astroviper.processing_functions.simulation.telescope_layout import (
     make_antenna_xds,
@@ -425,6 +432,83 @@ def test_channels_and_elevations_outside_of_a_model_are_reported(tmp_path, monke
         assert len(messages) == len(expected), messages
         for message, text in zip(messages, expected, strict=True):
             assert text in message
+
+
+def test_effects_of_measured_data_do_not_depend_on_the_chunking(tmp_path):
+    """Two phase centres, and antennas that move over the first one and stand still at the
+    second one. The chunks cut the scan, whose motion comes from the neighbours in time."""
+    names = ["aberration", "channel_width", "integration_time", "beam_motion"]
+    phase_centers = np.repeat(np.concatenate([PC, PC + [[2e-3, 5e-3]]]), 3, axis=0)
+    pointing = phase_centers[:, None].copy()
+    pointing[:3, 0, 0] += [-2e-3, 0.0, 2e-3]
+    data = {}
+    for case, n_time_chunks, n_frequency_chunks, data_effects in [
+        ("whole", 1, 1, names),
+        ("cut", 3, 3, names[::-1]),
+        ("automatic", None, None, names),
+        ("without", 1, 1, None),
+    ]:
+        result, kwargs = run(
+            tmp_path,
+            time_params={**TIME_PARAMS, "time_delta": 10.0, "n_samples": 6},
+            phase_center_ra_dec=phase_centers,
+            pointing_ra_dec=pointing,
+            data_effects=data_effects,
+            n_time_chunks=n_time_chunks,
+            n_frequency_chunks=n_frequency_chunks,
+        )
+        data[case] = load_processing_set(result["ps_store"])[result["ms_name"]].dataset
+    whole = data["whole"]
+    for case in ("cut", "automatic"):
+        np.testing.assert_allclose(
+            data[case].VISIBILITY, whole.VISIBILITY, rtol=0, atol=1e-14
+        )
+        np.testing.assert_array_equal(data[case].UVW, whole.UVW)
+    assert np.abs(data["without"].VISIBILITY - whole.VISIBILITY).max() > 1e-3
+    description = (
+        "as measured: aberration, channel_width, integration_time, beam_motion"
+    )
+    assert description in whole.attrs["data_groups"]["base"]["description"]
+
+    params = resolve_data_effects_params(
+        names,
+        whole.time.values,
+        whole.frequency.values,
+        1e7,
+        10.0,
+        "lsrk",
+        kwargs["antenna_xds"].ANTENNA_POSITION.values,
+        np.tile(observatory_position("VLA"), (8, 1)),
+        pack_beam_models(kwargs["beam_models"], whole.frequency.values),
+        phase_centers,
+        pointing,
+        "icrs",
+        normalize_sky_components(
+            [{"kind": "point", "flux": [1.0, 0, 0, 1.0], "ra_dec": SRC[0, 0]}]
+        ),
+    )
+    way = np.array([[2e-3 * np.cos(PC[0, 1]), 0.0]] * 3 + [[0.0, 0.0]] * 3)
+    np.testing.assert_allclose(params["pointing_motion"], way, rtol=0, atol=3e-6)
+    expected, _ = simulate_processing_set_pf(
+        whole.time.values,
+        whole.frequency.values,
+        ["RR", "LL"],
+        kwargs["antenna_xds"].ANTENNA_POSITION.values,
+        observatory_position("VLA"),
+        kwargs["point_source_flux"],
+        SRC,
+        phase_centers,
+        kwargs["beam_models"],
+        kwargs["beam_model_map"],
+        pointing_ra_dec=pointing,
+        azimuth_axis_position=np.tile(observatory_position("VLA"), (8, 1)),
+        channel_width=1e7,
+        integration_time=10.0,
+        data_effects_params=params,
+    )
+    np.testing.assert_allclose(
+        whole.VISIBILITY, expected.VISIBILITY, rtol=0, atol=1e-14
+    )
 
 
 def test_noise_collecting_area_is_the_antenna_dish_diameter(tmp_path):
@@ -1077,6 +1161,16 @@ def test_a_refused_call_writes_nothing(tmp_path):
           "overwrite": True}, ValueError, "inside the processing set"),
         ({"ms_v2_path": str(new_ps), "overwrite": True}, ValueError, "another output"),
         ({"ms_v2_path": str(new_image), "overwrite": True}, ValueError, "another output"),
+        ({"data_effects": ["aberation"]}, ValueError, "aberation"),
+        ({"data_effects": ["channel_width"], "uvw_params": {"w_term": False}}, ValueError,
+         "w_term"),
+        ({"data_effects": ["integration_time"], "time_params": {**TIME_PARAMS,
+         "time_delta": 0.0}, "noise_params": None}, ValueError, "above 0, got 0.0"),
+        ({"data_effects": ["aberration"], "frequency_params": {**FREQ_PARAMS, "observer":
+         "GALACTO"}}, ValueError, "GALACTO"),
+        ({"data_effects": ["beam_motion"]}, ValueError, "pointing_ra_dec"),
+        ({"data_effects": ["beam_motion"], "pointing_ra_dec": PC[None]}, ValueError,
+         "at each time"),
     ]:  # fmt: skip
         with pytest.raises(error, match=match):
             run(

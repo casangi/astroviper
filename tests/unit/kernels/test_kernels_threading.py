@@ -225,6 +225,7 @@ CHAIN = {
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
     (f"{SIM}/calculate_visibilities.py", "calculate_visibilities"): KEYWORD,
     (f"{SIM}/calculate_visibilities.py", "calculate_visibilities.kernel"): CLOSURE,
+    (f"{SIM}/measured_visibilities.py", "sum_of_samples"): KEYWORD,
     (f"{SIM}/subtract_sky_components.py", "subtract_sky_components"): KEYWORD,
     (
         f"{IM}/residual_update/predict_sky_model.py",
@@ -1985,11 +1986,9 @@ MUTANTS = {
     "a partial without kernels": (
         "forwards",
         f"{SIM}/simulate_processing_set.py",
-        "        implementation=implementation,\n        kernels=kernels,\n    )\n"
-        "    visibility = visibilities_of(",
-        "        implementation=implementation,\n    )\n"
-        "    visibility = visibilities_of(",
-        "simulate_processing_set -> calculate_visibilities: handed to partial() "
+        '        "kernels": kernels,\n    }\n',
+        "    }\n",
+        "simulate_processing_set -> sum_of_samples: handed to partial() "
         "without kernels",
     ),
     "the parameters file without kernels": (

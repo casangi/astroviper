@@ -200,6 +200,39 @@ SIMULATION_PARAM_DOCS = {
         "Frame of the directions that are returned, that of the image. Directions\n"
         "in the other frame are converted."
     ),
+    "simulate_processing_set.data_effects": (
+        "Effects of measured data that the visibilities have. ``None`` (default): none, and\n"
+        "each visibility is that of the middle of its integration and channel, for an array\n"
+        "at rest. With them it is a weighted sum of exact visibilities\n"
+        "(:mod:`~astroviper.processing_functions.simulation.measured_visibilities`) at places in\n"
+        "the channel and at moments of the integration, 3 to 6 of each in most observations, so\n"
+        "a run takes up to 36 times as long. The imagers correct these effects with their\n"
+        "parameter ``data_effects``. A list of these names:\n"
+        "\n"
+        '- ``"aberration"``: the array moves with the Earth and sees the sources in other\n'
+        "  directions, for the phases as for the beams. As in the data of the VLA and of ALMA\n"
+        "  ``UVW`` has no scale for this. The array measures the channels as they are for the\n"
+        '  ``observer`` ``"TOPO"`` of ``frequency_params``. For ``"BARY"``, ``"lsrk"`` (the\n'
+        '  default) and ``"lsrd"`` it measures the frequencies that become these channels\n'
+        "  when they are converted, up to 1.7e-4 higher or lower. Another observer is refused.\n"
+        '- ``"channel_width"``: the mean over the ``channel_width`` of ``frequency_params``, as\n'
+        "  in channels that were averaged. A correlator that measures delays has channels\n"
+        "  with another response. The flux of a source is that of the middle of the channel.\n"
+        '- ``"integration_time"``: the mean over the ``time_delta`` of ``time_params``, in\n'
+        "  which the Earth turns the baselines and the antennas, while the fringes are stopped\n"
+        "  at the phase centre.\n"
+        '- ``"beam_motion"``: the mean over the way of the antennas in an integration, the\n'
+        "  median of the steps of all antennas to the neighbouring integrations in\n"
+        "  ``pointing_ra_dec``. Where there is no neighbour without a gap they do not move.\n"
+        "\n"
+        'Each of them needs the ``"w_term"`` of ``uvw_params``.'
+    ),
+    "simulate_processing_set.data_effects_params": (
+        "``data_effects``, as\n"
+        ":func:`~astroviper.processing_functions.simulation.measured_visibilities.resolve_data_effects_params`\n"
+        "gives them for the whole observation: the same for every chunk, apart from\n"
+        "``pointing_motion``, which has the times of the chunk. ``None`` (default): none."
+    ),
     "implementation": (
         'Visibility kernel implementation: ``"cpp"`` (multithreaded C++, default) or\n'
         '``"numpy"`` (vectorised NumPy reference).  ``vis`` in ``kernels`` applies to\n'

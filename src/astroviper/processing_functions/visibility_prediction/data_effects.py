@@ -233,7 +233,7 @@ def _check_metadata(ms_name, ms_xdt, data_effects):
     reasons = []
     if "aberration" in data_effects:
         try:
-            check_frequency_observer(ms_xdt)
+            check_frequency_observer(ms_xdt.frequency.attrs.get("observer"))
         except ValueError as error:
             reasons.append(str(error))
     for coordinate, width, effects in (

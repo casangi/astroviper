@@ -9,9 +9,9 @@ predict it, and :func:`resolve_sky_image_prediction` chooses between them:
   for any beams and directions of the antennas;
 * :func:`sky_image_visibilities` calls the imager's own prediction functions. It
   holds when every antenna has the same symmetric beam and points at the centre
-  of the image, which is also the phase centre, and no element of the Mueller
-  matrix is left out: the image times the power beam is then the apparent sky of
-  every baseline. It predicts ``"dft"`` with
+  of the image, which is also the phase centre, no element of the Mueller matrix
+  is left out, and the visibilities have no effects of measured data: the image
+  times the power beam is then the apparent sky of every baseline. It predicts ``"dft"`` with
   :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`
   and the gridder ``"direct_fourier_transform"`` (exact, the w term included when
   the ``uvw`` hold it), and ``"gridded"`` with the anti-aliasing kernel of
@@ -59,6 +59,7 @@ def resolve_sky_image_prediction(
     mueller_selection: np.ndarray,
     direction_frame: str,
     w_term: bool,
+    data_effects: list[str] | None = None,
 ) -> dict:
     """Check a sky image and choose the function that predicts its visibilities.
 
@@ -88,6 +89,8 @@ def resolve_sky_image_prediction(
         Frame of the directions of the simulation.
     w_term : bool
         Whether the visibilities have the w term.
+    data_effects : list of str or None, optional
+        The effects of measured data that they have.
 
     Returns
     -------
@@ -185,12 +188,14 @@ def resolve_sky_image_prediction(
         "mueller_selection leaves out an element that is not zero": not np.all(
             np.isin(elements, mueller_selection)
         ),
+        f"data_effects has {data_effects}": bool(data_effects),
     }
     reasons = [reason for reason, applies in obstacles.items() if applies]
     if predict == "gridded" and reasons:
         raise NotImplementedError(
             'sky_model_image_predict "gridded" needs one symmetric beam model for all '
-            "antennas, which point at the centre of the image, the phase centre, but "
+            "antennas, which point at the centre of the image, the phase centre, and no "
+            "effects of measured data, but "
             f"{' and '.join(reasons)}."
         )
     n_pixel = sky_image.sizes["l"] * sky_image.sizes["m"]

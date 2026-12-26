@@ -85,10 +85,12 @@ def inverse_sin_project(ra_dec_center: np.ndarray, lm: np.ndarray) -> np.ndarray
 
     Parameters
     ----------
-    ra_dec_center : np.ndarray, [2], radians
-        Right ascension and declination of the projection (image) centre.
+    ra_dec_center : np.ndarray, [..., 2], radians
+        Right ascension and declination of the projection (image) centre, one or,
+        for example, one per antenna.
     lm : np.ndarray, [..., 2]
-        Direction cosines ``(l, m)`` on the image plane.
+        Direction cosines ``(l, m)`` on the image plane; the leading dimensions broadcast
+        with those of ``ra_dec_center``.
 
     Returns
     -------
@@ -96,7 +98,8 @@ def inverse_sin_project(ra_dec_center: np.ndarray, lm: np.ndarray) -> np.ndarray
         Right ascension and declination.
     """
     lm = np.asarray(lm, dtype=np.float64)
-    ra_o, dec_o = float(ra_dec_center[0]), float(ra_dec_center[1])
+    ra_dec_center = np.asarray(ra_dec_center, dtype=np.float64)
+    ra_o, dec_o = ra_dec_center[..., 0], ra_dec_center[..., 1]
     l, m = lm[..., 0], lm[..., 1]  # noqa: E741
     n = np.sqrt(1.0 - l**2 - m**2)
     # Components of the direction at right angles to the axis of the poles, and along it.

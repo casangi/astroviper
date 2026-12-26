@@ -110,7 +110,11 @@ def make_frequency_coordinate(frequency_params: dict) -> dict:
     -----
     The simulator evaluates visibilities at the given channel frequencies without
     any Doppler tracking, so the spectral frame defaults to ``"lsrk"`` purely as a
-    label (the value XRADIO/AstroVIPER imaging expects).
+    label (the value XRADIO/AstroVIPER imaging expects). With the effect
+    ``"aberration"`` of :mod:`~astroviper.processing_functions.simulation.measured_visibilities`
+    the label counts: the array measures the frequencies that this observer sees as those
+    of the channels, at another place in each integration, as in data that were
+    converted. ``"TOPO"`` is for channels as the array has measured them.
     """
     n_channels = int(frequency_params["n_channels"])
     freq_start = float(frequency_params["freq_start"])

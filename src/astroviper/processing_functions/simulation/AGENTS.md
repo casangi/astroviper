@@ -24,6 +24,13 @@ fills its part of `time` and `frequency`.
   components are here: `calculate_visibilities.py` multiplies the visibility of a
   point source by that of the profile. It sums each group of points and each
   component in an array of its own: the order of the additions gives the last bits.
+- **Measured data** (`data_effects`, `measured_visibilities.py`): an array that moves
+  with the Earth, and the mean over a channel and over an integration, in which the
+  baselines and the antennas turn and the antennas can move. A visibility is then a
+  weighted sum of exact ones, at places in the channel and in the integration. Do not
+  use the faster means of the imagers here (`visibility_prediction/data_effects.py`):
+  they are approximations that this data must be able to test. The driver resolves the
+  parameter once for the whole observation, so that the chunks do not change the result.
 - **Known sources:** the imager takes strong sources outside of the image out of
   the data before it starts (`subtract_sky_components.py`). Their visibilities are
   those of `calculate_visibilities`; the geometry, the beams and their defaults
@@ -41,10 +48,8 @@ fills its part of `time` and `frequency`.
   and U of the sky refer to north at the source.
 - **Known truth:** `exact_interferometer.py` in the tests makes the
   visibilities from vectors and integrals, without a function or a formula of
-  this package. A change of the geometry or the polarization must agree with it. It
-  also has what measured data have and the simulator does not: an array that moves
-  with the Earth, and the mean over the width of a channel and over an integration,
-  in which the sky turns and the antennas can move.
+  this package. A change of the geometry, the polarization or the effects of measured
+  data must agree with it.
 - **uvw** is `position of antenna 1 - position of antenna 2`, as in Measurement
   Set v4.
 - **Noise** depends on the absolute time and channel, not on the task, so the

@@ -54,6 +54,7 @@ def simulate_processing_set(
     io_engine: str = "chunk",
     fft_backend: str = "scipy",
     *,
+    data_effects_params: dict | None = None,
     kernels: str | dict | None = None,
 ):
     """Simulate the visibilities of one time/frequency chunk and write them to disk.
@@ -221,9 +222,9 @@ def simulate_processing_set(
         the seed and the indices of its time and channel, not on the chunking);
         ``None`` disables noise (unit weights).
     channel_width : float, Hz, optional
-        Channel width used for the noise level.
+        Channel width used for the noise level and for ``data_effects_params``.
     integration_time : float, s, optional
-        Integration time used for the noise level.
+        Integration time used for the noise level and for ``data_effects_params``.
     antenna_dish_diameter : np.ndarray, [n_antenna], metres, optional
         Diameter of the main reflector of each antenna
         (``antenna_xds.ANTENNA_DISH_DIAMETER``); it sets the effective area of the
@@ -267,6 +268,11 @@ def simulate_processing_set(
     graph_mode : bool
         If ``False`` the simulated chunk dataset is returned instead of being
         written to ``ms_path`` (testing / interactive use).
+    data_effects_params : dict, optional
+        ``data_effects``, as
+        :func:`~astroviper.processing_functions.simulation.measured_visibilities.resolve_data_effects_params`
+        gives them for the whole observation: the same for every chunk, apart from
+        ``pointing_motion``, which has the times of the chunk. ``None`` (default): none.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -379,6 +385,7 @@ def simulate_processing_set(
         sky_model_image=model_image,
         sky_model_image_predict=sky_model_image_predict,
         fft_backend=fft_backend,
+        data_effects_params=data_effects_params,
         kernels=kernels,
     )
     if not graph_mode:

@@ -7,6 +7,9 @@ import astropy.units as u
 import numpy as np
 from astropy.time import Time
 
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    sky_frames,
+)
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     baseline_antenna_pairs,
 )
@@ -24,6 +27,7 @@ def calculate_antenna_uvw(
     time: np.ndarray,
     phase_center_ra_dec: np.ndarray,
     direction_frame: str = "icrs",
+    velocity: np.ndarray | None = None,
 ) -> np.ndarray:
     """Per-antenna ``(u, v, w)`` (metres) for each time.
 
@@ -44,6 +48,14 @@ def calculate_antenna_uvw(
         Phase centre(s); one per time or a single one.
     direction_frame : str
         Astropy frame of ``phase_center_ra_dec`` (``"icrs"`` or ``"fk5"``).
+    velocity : np.ndarray, [n_time, 3], optional
+        Velocity of the array in units of the speed of light, along the axes of ICRS. With
+        it east and north are those of the catalogue, carried on a great circle to the place
+        where the array sees the phase centre
+        (:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.sky_frames`),
+        as the effect ``"aberration"`` needs it. ``None``: they are those at this place,
+        which are turned against the others by up to 1e-4 rad times the tangent of the
+        declination.
 
     Returns
     -------
@@ -72,6 +84,14 @@ def calculate_antenna_uvw(
         y=antenna_position[:, 1] * u.m,
         z=antenna_position[:, 2] * u.m,
     )
+
+    if velocity is not None:
+        # The axes of GCRS are those of ICRS.
+        position = antenna_location.get_gcrs_posvel(astropy_time[:, None])[0]
+        position = coord.SkyCoord(position, frame="icrs").transform_to(direction_frame)
+        position = np.moveaxis(position.cartesian.xyz.to_value(u.m), 0, -1)
+        toward_east_north = sky_frames(phase_center_per_time, velocity)
+        return position @ toward_east_north[:, [1, 2, 0]].mT
 
     antenna_uvw = np.empty((n_time, n_antenna, 3), dtype=np.float64)
     # one astropy transform per distinct phase centre (vectorised over its times)
@@ -105,6 +125,7 @@ def calculate_uvw(
     phase_center_ra_dec: np.ndarray,
     auto_correlations: bool = False,
     direction_frame: str = "icrs",
+    velocity: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Baseline ``uvw`` coordinates (metres) for every time.
 
@@ -128,6 +149,8 @@ def calculate_uvw(
         Include autocorrelation baselines.
     direction_frame : str
         Astropy frame of ``phase_center_ra_dec``.
+    velocity : np.ndarray, [n_time, 3], optional
+        As for :func:`calculate_antenna_uvw`.
 
     Returns
     -------
@@ -147,7 +170,12 @@ def calculate_uvw(
         np.shape(antenna_position)[0], auto_correlations
     )
     antenna_uvw = calculate_antenna_uvw(
-        antenna_position, site_position, time, phase_center_ra_dec, direction_frame
+        antenna_position,
+        site_position,
+        time,
+        phase_center_ra_dec,
+        direction_frame,
+        velocity,
     )
     uvw = antenna_uvw[:, antenna1, :] - antenna_uvw[:, antenna2, :]
     return np.ascontiguousarray(uvw), antenna1, antenna2

@@ -771,26 +771,25 @@ def calculate_pointing_motion(
     return np.ma.median(np.ma.masked_array(way, unknown), axis=1).filled(np.nan)
 
 
-def check_frequency_observer(ms_xdt: xr.DataTree) -> str:
+def check_frequency_observer(observer: str | None) -> str:
     """The observer of the frequencies of an MSv4, whose velocity must be known for the
-    aberration (:func:`scale_uvw_by_aberration`).
+    aberration (:func:`array_motion`).
 
     Parameters
     ----------
-    ms_xdt : xr.DataTree
-        One Measurement Set v4.
+    observer : str or None
+        The attribute ``observer`` of ``frequency``, ``None`` if there is none.
 
     Returns
     -------
     {"TOPO", "BARY", "lsrk", "lsrd"}
-        The attribute ``observer`` of ``frequency``.
+        ``observer``.
 
     Raises
     ------
     ValueError
-        For another one, or if there is none.
+        For another one.
     """
-    observer = ms_xdt.frequency.attrs.get("observer")
     if observer not in _FREQUENCY_OBSERVERS:
         raise ValueError(
             "The aberration needs the observer of the frequencies: the attribute observer "
@@ -810,7 +809,7 @@ def _motion_of_array(ms_xdt, ms_data_group_in_name):
     geometry_xds = ms_xdt["observation_geometry_xds"].dataset
     if "ARRAY_VELOCITY" in geometry_xds:
         return None
-    observer = check_frequency_observer(ms_xdt)
+    observer = check_frequency_observer(ms_xdt.frequency.attrs.get("observer"))
     _check_time(ms_xdt.time, "time")
     antenna_xds = ms_xdt["antenna_xds"].dataset
     position = antenna_xds.ANTENNA_POSITION.transpose("antenna_name", ...).values

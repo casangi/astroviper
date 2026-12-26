@@ -110,6 +110,7 @@ def calculate_visibilities(
     sky_components: list | None = None,
     *,
     measurement_effects: dict | None = None,
+    corrected_angle: np.ndarray | None = None,
     kernels: str | dict | None = None,
 ) -> np.ndarray:
     """Simulate the visibilities of point sources and analytic extended components for one in-memory chunk.
@@ -198,6 +199,9 @@ def calculate_visibilities(
         :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`
         takes them. The means over a channel and an integration are those of a point source
         at the centre of an extended component. ``None``: none.
+    corrected_angle : np.ndarray, [n_time, n_antenna], radians, optional
+        Position angle of the receptors at the phase centre for which the data are
+        corrected. ``None``: that of ``zenith_direction``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -251,6 +255,15 @@ def calculate_visibilities(
         antenna_receptor_angle,
         measurement_effects,
     )
+    if corrected_angle is not None:
+        require_shape(
+            "corrected_angle",
+            corrected_angle,
+            "n_time, n_antenna",
+            n_time=n_time,
+            n_antenna=np.size(beam_model_map),
+        )
+        antenna_response["corrected_angle"] = np.asarray(corrected_angle, np.float64)
     visibility_shape = (n_time, uvw.shape[1], n_frequency, len(polarization))
 
     def kernel(flux, ra_dec):

@@ -36,6 +36,12 @@
         "ms_name": { "type": ["str"], "nullable": true },
         "n_time_chunks": { "type": ["int"], "nullable": true, "min": 1 },
         "n_frequency_chunks": { "type": ["int"], "nullable": true, "min": 1 },
+        "data_effects": {
+            "type": ["list"],
+            "struct type": ["str"],
+            "allowed": ["aberration", "channel_width", "integration_time", "beam_motion"],
+            "nullable": true
+        },
         "kernels": { "type": ["str", "dict"], "nullable": true },
         "processing_function_threads": { "type": ["int"] },
         "implementation": { "type": ["str"], "allowed": ["numpy", "cpp"] },

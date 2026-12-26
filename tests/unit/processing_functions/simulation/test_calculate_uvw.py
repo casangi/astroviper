@@ -6,6 +6,7 @@ import textwrap
 
 import numpy as np
 import pytest
+from astropy.coordinates import SkyCoord
 
 from astroviper.processing_functions.simulation.calculate_uvw import (
     calculate_antenna_uvw,
@@ -76,6 +77,29 @@ def test_antenna_uvw_w_points_to_phase_center():
         f["phase_center_ra_dec"],
     )
     np.testing.assert_allclose(ant_uvw[0, a1] - ant_uvw[0, a2], uvw[0], atol=1e-9)
+
+
+def test_uvw_of_a_moving_array_do_not_depend_on_the_frame():
+    """A phase centre in ICRS and in FK5. The two have other norths, so only w is the same."""
+    f = load_legacy("vla_airy")
+    center = SkyCoord(1.3, 0.6, unit="rad", frame="icrs")
+    fk5 = center.transform_to("fk5")
+    in_icrs, in_fk5 = (
+        calculate_antenna_uvw(
+            f["antenna_position"],
+            f["site_position"],
+            f["time"][:2],
+            np.array([ra_dec]),
+            frame,
+            velocity=np.full((2, 3), 5e-5),
+        )
+        for ra_dec, frame in (
+            ([center.ra.rad, center.dec.rad], "icrs"),
+            ([fk5.ra.rad, fk5.dec.rad], "fk5"),
+        )
+    )
+    # Vectors from the centre of the Earth: FK5 taken as ICRS changes them by 0.3 m.
+    np.testing.assert_allclose(in_fk5[..., 2], in_icrs[..., 2], rtol=0, atol=1e-4)
 
 
 def test_threads_computing_the_first_uvw_at_once_get_the_serial_uvw():

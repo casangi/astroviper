@@ -105,6 +105,11 @@ def test_sin_project_broadcasts_over_the_centres():
         sin_project(centres, source),
         np.stack([sin_project(centre, source) for centre in centres]),
     )
+    offset = np.array([3e-3, -2e-3])
+    np.testing.assert_array_equal(
+        inverse_sin_project(centres, offset),
+        np.stack([inverse_sin_project(centre, offset) for centre in centres]),
+    )
 
 
 def test_sin_project_legacy_value(phase_center_and_source):

@@ -25,6 +25,10 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     direction_offset,
 )
+from astroviper.processing_functions.coordinates.observation_geometry import (
+    apparent_uvw_scale,
+    array_motion,
+)
 from astroviper.processing_functions.simulation.calculate_noise import (
     calculate_noise,
     resolve_noise_params,
@@ -32,6 +36,10 @@ from astroviper.processing_functions.simulation.calculate_noise import (
 from astroviper.processing_functions.simulation.calculate_uvw import calculate_uvw
 from astroviper.processing_functions.simulation.calculate_visibilities import (
     calculate_visibilities,
+)
+from astroviper.processing_functions.simulation.measured_visibilities import (
+    make_samples,
+    sum_of_samples,
 )
 from astroviper.processing_functions.simulation.sky_image_visibilities import (
     resolve_sky_image_prediction,
@@ -67,7 +75,9 @@ def _sky_image_visibilities(
     prediction : dict
         From :func:`~astroviper.processing_functions.simulation.sky_image_visibilities.resolve_sky_image_prediction`.
     point_source_visibilities : callable
-        :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`
+        :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`,
+        or with effects of measured data
+        :func:`~astroviper.processing_functions.simulation.measured_visibilities.sum_of_samples`,
         for the ``point_source_flux`` and ``point_source_ra_dec`` given to it.
     beam_model : dict or xarray.Dataset
         The symmetric beam model of all antennas, for the functions that need one.
@@ -172,6 +182,7 @@ def simulate_processing_set(
     sky_model_image_predict: dict | None = None,
     fft_backend: str = "scipy",
     *,
+    data_effects_params: dict | None = None,
     kernels: str | dict | None = None,
 ) -> tuple[xr.Dataset, dict]:
     """Simulate the visibilities of a sky of analytic components for a block of times and channels.
@@ -190,7 +201,8 @@ def simulate_processing_set(
     Parameters
     ----------
     time : np.ndarray, [n_time]
-        UTC times of the chunk as unix seconds (MSv4 ``time`` coordinate) or ISO strings.
+        UTC times of the chunk as unix seconds (MSv4 ``time`` coordinate) or ISO strings;
+        only unix seconds with ``data_effects_params``.
     frequency : np.ndarray, [n_frequency], Hz
         Channel frequencies of the chunk.
     polarization : list of str
@@ -312,9 +324,11 @@ def simulate_processing_set(
         the seed and the indices of its time and channel, not on the chunking);
         ``None`` disables noise (unit weights).
     channel_width : float, Hz, optional
-        Channel width used for the noise level; defaults to the channel spacing.
+        Channel width used for the noise level, where it defaults to the channel spacing,
+        and for ``data_effects_params``.
     integration_time : float, s, optional
-        Integration time used for the noise level; defaults to the time spacing.
+        Integration time used for the noise level, where it defaults to the time spacing,
+        and for ``data_effects_params``.
     antenna_dish_diameter : np.ndarray, [n_antenna], metres, optional
         Diameter of the main reflector of each antenna
         (``antenna_xds.ANTENNA_DISH_DIAMETER``); it sets the effective area of the
@@ -379,6 +393,11 @@ def simulate_processing_set(
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    data_effects_params : dict, optional
+        ``data_effects``, as
+        :func:`~astroviper.processing_functions.simulation.measured_visibilities.resolve_data_effects_params`
+        gives them for the whole observation: the same for every chunk, apart from
+        ``pointing_motion``, which has the times of the chunk. ``None`` (default): none.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -444,51 +463,99 @@ def simulate_processing_set(
     timing = {}
 
     start = _time.time()
-    uvw, antenna1, antenna2 = calculate_uvw(
+    velocity = None
+    if data_effects_params and "aberration" in data_effects_params["data_effects"]:
+        velocity, frequency_factor = array_motion(
+            time,
+            site_position,
+            np.reshape(phase_center_ra_dec, (-1, 2)),
+            data_effects_params["frequency_observer"],
+        )
+    uvw_at = partial(
+        calculate_uvw,
         antenna_position,
         site_position,
-        time,
-        phase_center_ra_dec,
+        phase_center_ra_dec=phase_center_ra_dec,
         auto_correlations=uvw_params["auto_correlations"],
         direction_frame=direction_frame,
+        velocity=velocity,
     )
+    uvw, antenna1, antenna2 = uvw_at(time)
     if not uvw_params["w_term"]:
         uvw[..., 2] = 0.0
     timing["T_uvw"] = _time.time() - start
 
     start = _time.time()
-    packed_models = pack_beam_models(
+    beams_at = partial(
+        pack_beam_models,
         beam_models,
-        frequency,
-        params["frequency_interpolation"],
-        params["beyond_valid_radius"],
+        frequency_interpolation=params["frequency_interpolation"],
+        beyond_valid_radius=params["beyond_valid_radius"],
     )
-    zenith_direction = calculate_zenith_directions(
-        time,
-        antenna_position if azimuth_axis_position is None else azimuth_axis_position,
-        direction_frame,
+    zenith_at = partial(
+        calculate_zenith_directions,
+        antenna_position=antenna_position
+        if azimuth_axis_position is None
+        else azimuth_axis_position,
+        direction_frame=direction_frame,
     )
+    packed_models = beams_at(frequency)
+    zenith_direction = zenith_at(time)
     timing["T_beams"] = _time.time() - start
 
     start = _time.time()
-    visibilities_of = partial(
-        calculate_visibilities,
-        uvw,
-        antenna1,
-        antenna2,
-        frequency,
-        polarization,
-        phase_center_ra_dec=phase_center_ra_dec,
-        pointing_ra_dec=pointing_ra_dec,
-        beam_model_map=beam_model_map,
-        packed_beam_models=packed_models,
-        zenith_direction=zenith_direction,
-        mueller_selection=params["mueller_selection"],
-        antenna_receptor_angle=antenna_receptor_angle,
-        processing_function_threads=processing_function_threads,
-        implementation=implementation,
-        kernels=kernels,
-    )
+    arguments = {
+        "antenna1": antenna1,
+        "antenna2": antenna2,
+        "polarization": polarization,
+        "phase_center_ra_dec": phase_center_ra_dec,
+        "beam_model_map": beam_model_map,
+        "mueller_selection": params["mueller_selection"],
+        "antenna_receptor_angle": antenna_receptor_angle,
+        "processing_function_threads": processing_function_threads,
+        "implementation": implementation,
+        "kernels": kernels,
+    }
+    if data_effects_params is None:
+        visibilities_of = partial(
+            calculate_visibilities,
+            uvw=uvw,
+            frequency=frequency,
+            pointing_ra_dec=pointing_ra_dec,
+            packed_beam_models=packed_models,
+            zenith_direction=zenith_direction,
+            **arguments,
+        )
+    else:
+        scale = 1.0
+        if velocity is not None:
+            phase_centers = np.reshape(phase_center_ra_dec, (-1, 2))
+            scale = apparent_uvw_scale(velocity, phase_centers, frequency_factor)
+            scale = scale[:, None]
+            arguments["measurement_effects"] = {
+                "array_velocity": velocity,
+                "frequency_factor": frequency_factor,
+            }
+        samples = make_samples(
+            time,
+            frequency,
+            pointing_ra_dec,
+            channel_width,
+            integration_time,
+            data_effects_params,
+            uvw_at=lambda time: scale * uvw_at(time)[0],
+            zenith_at=zenith_at,
+            beams_at=beams_at,
+        )
+        # The data are corrected for the angles in the middle of the integrations.
+        angle = calculate_parallactic_angles(
+            zenith_direction, np.reshape(phase_center_ra_dec, (-1, 1, 2)), velocity
+        )
+        if antenna_receptor_angle is not None:
+            angle = angle + antenna_receptor_angle
+        visibilities_of = partial(
+            sum_of_samples, samples, corrected_angle=angle, **arguments
+        )
     visibility = visibilities_of(
         point_source_flux=point_source_flux,
         point_source_ra_dec=point_source_ra_dec,
@@ -520,6 +587,7 @@ def simulate_processing_set(
             params["mueller_selection"],
             direction_frame,
             uvw_params["w_term"],
+            data_effects_params and data_effects_params["data_effects"],
         )
         visibility += _sky_image_visibilities(
             sky_model_image,

@@ -401,6 +401,18 @@ def component_uv_response(component, u, v, w=0.0):
         ) from error
 
 
+def component_radius(component):
+    """Radius (rad) about its centre that holds the flux of a normalised component."""
+    kind = COMPONENT_KINDS[component["kind"]]
+    if kind.flux_profile is None:
+        return 0.0
+    # As narrow as it is: the scale of a pixel of 0.2 micro-arcseconds.
+    profiles = _resolve(kind.flux_profile)(
+        **_shape_parameters(component), smallest=1e-12
+    )
+    return max(profile.support + np.hypot(*profile.centre) for profile in profiles)
+
+
 def component_image(component, l, m):  # noqa: E741
     """Unit-flux surface brightness of a (normalised) extended component, per ``dl dm``.
 

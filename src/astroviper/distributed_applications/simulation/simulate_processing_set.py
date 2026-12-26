@@ -119,6 +119,7 @@ def simulate_processing_set(
     report: str | None = None,
     fft_backend: str = "scipy",
     *,
+    data_effects: list[str] | None = None,
     kernels: str | dict | None = None,
 ) -> dict:
     """Simulate the visibilities of a sky of analytic components and write them as an MSv4 processing set.
@@ -135,8 +136,8 @@ def simulate_processing_set(
     receptors at the phase centre: a source there, seen by antennas that point at
     it, has the visibility of its flux in receptors at position angle 0
     (:mod:`~astroviper.processing_functions.simulation.calculate_visibilities`).
-    They are those of the middle of each integration and channel, without time
-    and bandwidth smearing.
+    Without ``data_effects`` they are those of the middle of each integration and
+    channel, without time and bandwidth smearing.
 
     Parameters
     ----------
@@ -422,6 +423,32 @@ def simulate_processing_set(
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    data_effects : list of str, optional
+        Effects of measured data that the visibilities have. ``None`` (default): none, and
+        each visibility is that of the middle of its integration and channel, for an array
+        at rest. With them it is a weighted sum of exact visibilities
+        (:mod:`~astroviper.processing_functions.simulation.measured_visibilities`) at places in
+        the channel and at moments of the integration, 3 to 6 of each in most observations, so
+        a run takes up to 36 times as long. The imagers correct these effects with their
+        parameter ``data_effects``. A list of these names:
+
+        - ``"aberration"``: the array moves with the Earth and sees the sources in other
+          directions, for the phases as for the beams. As in the data of the VLA and of ALMA
+          ``UVW`` has no scale for this. The array measures the channels as they are for the
+          ``observer`` ``"TOPO"`` of ``frequency_params``. For ``"BARY"``, ``"lsrk"`` (the
+          default) and ``"lsrd"`` it measures the frequencies that become these channels
+          when they are converted, up to 1.7e-4 higher or lower. Another observer is refused.
+        - ``"channel_width"``: the mean over the ``channel_width`` of ``frequency_params``, as
+          in channels that were averaged. A correlator that measures delays has channels
+          with another response. The flux of a source is that of the middle of the channel.
+        - ``"integration_time"``: the mean over the ``time_delta`` of ``time_params``, in
+          which the Earth turns the baselines and the antennas, while the fringes are stopped
+          at the phase centre.
+        - ``"beam_motion"``: the mean over the way of the antennas in an integration, the
+          median of the steps of all antennas to the neighbouring integrations in
+          ``pointing_ra_dec``. Where there is no neighbour without a gap they do not move.
+
+        Each of them needs the ``"w_term"`` of ``uvw_params``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -531,6 +558,9 @@ def simulate_processing_set(
     )
     from astroviper.processing_functions.simulation.calculate_noise import (
         calculate_noise_sigma,
+    )
+    from astroviper.processing_functions.simulation.measured_visibilities import (
+        resolve_data_effects_params,
     )
     from astroviper.processing_functions.simulation.measurement_set_layout import (
         make_empty_visibility_xds,
@@ -689,6 +719,9 @@ def simulate_processing_set(
         packed_beam_models,
         beam_model_map,
     )
+    azimuth_axis_position = azimuth_axis_positions(
+        antenna_position, site_position, parallactic_angle_site, mount
+    )
     channel_width = float(frequency_coord["attrs"]["channel_width"]["data"])
     integration_time = float(time_params["time_delta"])
     antenna_dish_diameter = None
@@ -725,10 +758,13 @@ def simulate_processing_set(
             "no sources: give sky_components, sky_model_image and/or "
             "point_source_flux / point_source_ra_dec."
         )
-    sky_image_memory = 0
+    model_image, sky_image_memory = None, 0
     if sky_model_image is not None:
+        from xradio.image import open_image
+
+        model_image = open_image(sky_model_image)
         sky_image_memory = _check_sky_model_image(
-            sky_model_image,
+            model_image,
             antenna_position,
             site_position,
             np.asarray(time_coord["data"]),
@@ -742,10 +778,28 @@ def simulate_processing_set(
             beam_params["mueller_selection"],
             direction_frame,
             uvw_params,
+            data_effects,
         )
     check_kernels(kernels)
     normalized_components = normalize_sky_components(
         all_components, n_time, n_frequency, direction_frame
+    )
+    data_effects_params = resolve_data_effects_params(
+        data_effects,
+        time_coord["data"],
+        frequency_coord["data"],
+        channel_width,
+        integration_time,
+        frequency_coord["attrs"]["observer"],
+        antenna_position,
+        azimuth_axis_position,
+        packed_beam_models,
+        phase_center_ra_dec,
+        pointing_ra_dec,
+        direction_frame,
+        normalized_components,
+        model_image,
+        uvw_params["w_term"],
     )
     described = ", ".join(
         filter(
@@ -756,6 +810,16 @@ def simulate_processing_set(
             ],
         )
     )
+    n_in_channel = n_in_integration = 0
+    if data_effects_params:
+        n_in_channel, n_in_integration = data_effects_params["n_point"]
+        effects = ", ".join(data_effects_params["data_effects"])
+        described += f" (as measured: {effects})"
+        logger.info(
+            f"simulate_processing_set: with {effects} each visibility is a sum over "
+            f"{n_in_channel} places in its channel and {n_in_integration} moments of its "
+            "integration."
+        )
     sky_image = _resolve_sky_image_params(
         sky_image_params, phase_center_ra_dec, polarization, n_time
     )
@@ -815,17 +879,22 @@ def simulate_processing_set(
         # memory of a (1 time, 1 channel) chunk: vis + weight + flag + uvw plus the
         # NumPy kernel temporaries (Mueller-scaled flux, fringes), the matrices of
         # the antennas for one source, the coefficients of the aperture models and
-        # the fluxes of the sources (complex in the kernel)
+        # the fluxes of the sources (complex in the kernel); with data_effects also the
+        # baselines, the directions and the coefficients of all samples, and the
+        # visibilities of one
         bytes_singleton = n_baseline * n_polarization * (16 + 8 + 1) + n_baseline * 24
         bytes_singleton += (
             6 * n_baseline * 16 * 4
         )  # kernel temporaries [n_baseline, 4] complex
         bytes_singleton += n_antenna * (4 + 2 * n_polarization) * 16
-        bytes_singleton += sum(
+        bytes_singleton += (1 + n_in_channel) * sum(
             model["coefficients"].nbytes / 2  # packed at two channels
             for model in packed_beam_models
             if model["kind"] == "aperture"
         )
+        if data_effects_params:
+            bytes_singleton += n_in_integration * (n_baseline * 24 + n_antenna * 40)
+            bytes_singleton += 2 * n_baseline * n_polarization * 16
         bytes_singleton += sum(16 * c["flux"].size for c in normalized_components) / (
             n_time * n_frequency
         )
@@ -923,9 +992,7 @@ def simulate_processing_set(
         "beam_params": beam_params,
         "pointing_ra_dec": pointing_ra_dec,
         "antenna_receptor_angle": antenna_receptor_angle,
-        "azimuth_axis_position": azimuth_axis_positions(
-            antenna_position, site_position, parallactic_angle_site, mount
-        ),
+        "azimuth_axis_position": azimuth_axis_position,
         "uvw_params": uvw_params,
         "noise_params": noise_params,
         "channel_width": channel_width,
@@ -935,6 +1002,7 @@ def simulate_processing_set(
         "processing_function_threads": processing_function_threads,
         "implementation": implementation,
         "fft_backend": fft_backend,
+        "data_effects_params": data_effects_params,
         "kernels": kernels,
     }
     # The graph copies its parameters for every task: each gets only its own times and
@@ -951,6 +1019,12 @@ def simulate_processing_set(
             task[ra_dec] = slice_axis(input_params[ra_dec], 0, times)
         for name in ("phase_center_ra_dec", "pointing_ra_dec"):
             task[name] = slice_axis(input_params[name], 0, times)
+        if data_effects_params:
+            motion = slice_axis(data_effects_params["pointing_motion"], 0, times)
+            task["data_effects_params"] = {
+                **data_effects_params,
+                "pointing_motion": motion,
+            }
     if report is not None:
         from astroviper.distributed_applications.reports.report import report_kernels
 
@@ -1189,7 +1263,7 @@ def _check_image_store(image_store, ps_store, sky_model_image):
 
 
 def _check_sky_model_image(
-    sky_model_image,
+    image,
     antenna_position,
     site_position,
     time,
@@ -1203,6 +1277,7 @@ def _check_sky_model_image(
     mueller_selection,
     direction_frame,
     uvw_params,
+    data_effects,
 ):
     """Refuse a sky model image the node tasks cannot simulate, before anything is written.
 
@@ -1211,7 +1286,6 @@ def _check_sky_model_image(
     every node task needs for the image and its prediction.
     """
     import toolviper.utils.logger as logger
-    from xradio.image import open_image
 
     from astroviper.processing_functions.simulation.calculate_uvw import calculate_uvw
     from astroviper.processing_functions.simulation.sky_image_visibilities import (
@@ -1220,7 +1294,6 @@ def _check_sky_model_image(
         resolve_sky_image_prediction,
     )
 
-    image = open_image(sky_model_image)
     prediction = resolve_sky_image_prediction(
         image,
         sky_model_image_predict,
@@ -1233,6 +1306,7 @@ def _check_sky_model_image(
         mueller_selection,
         direction_frame,
         uvw_params["w_term"],
+        data_effects,
     )
     check_sky_pixels(image)
     if prediction["function"] == "gridded":
