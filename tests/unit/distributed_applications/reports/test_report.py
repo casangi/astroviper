@@ -104,6 +104,23 @@ def test_unknown_report_format_is_refused(tmp_path):
         Report("title", "html")
 
 
+@pytest.mark.parametrize("report_format", ["html", "pdf"])
+def test_table_in_a_fold(tmp_path, report_format):
+    """In the HTML the table and its caption open by a click on the title."""
+    path = str(tmp_path / "x_report")
+    frame = pd.DataFrame({"value": [1.5]}, index=["first"])
+    with Report("title", report_format, path) as document:
+        document.table(frame, caption="Seldom read.", fold="More numbers")
+        document.text("After the table.")
+    if report_format == "html":
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        fold = text[text.index("<details>") : text.index("</details>")]
+        assert fold.startswith("<details><summary>More numbers</summary>\n<table>")
+        assert "1.5" in fold and "Seldom read." in fold
+        assert "After the table." not in fold
+
+
 def test_html_report_is_one_self_contained_file(tmp_path):
     path = str(tmp_path / "sub" / "run_report.html")
     with Report("A <title>", "html", path, subtitle="subtitle") as document:

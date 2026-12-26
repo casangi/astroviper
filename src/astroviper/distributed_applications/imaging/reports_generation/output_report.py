@@ -74,7 +74,7 @@ def add_output_image(document, image_store, output_image_format, available):
             document.note(
                 "XRADIO opens the file of each Taylor term as an image of its own: the "
                 "dimensions, the data groups and the check against the image schema are "
-                "told for a Zarr store only."
+                "given for a Zarr store only."
             )
             return
         files = {

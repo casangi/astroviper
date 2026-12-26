@@ -296,8 +296,8 @@ class RunImages:
         return f"_{name}_{channel}" if self.n_channels > 1 else ""
 
     def in_channel(self, channel):
-        """``" in channel 3 (of 0 to 11), 3.05 GHz"`` or ``" at 3.05 GHz"``, to follow what
-        is told."""
+        """``" in channel 3 (of 0 to 11), 3.05 GHz"`` or ``" at 3.05 GHz"``, to follow a
+        value or a name."""
         if self.n_channels > 1:
             return f" in {self.channel_text(channel)}"
         article = "the " if self.axis == "taylor_term" else ""

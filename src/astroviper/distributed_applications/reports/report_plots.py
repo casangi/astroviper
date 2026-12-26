@@ -508,7 +508,10 @@ def _draw_panel(
     has_beam = beam is not None and draw_beam(ax, beam, frame, width)
     if color_bar:
         label = panel.get("quantity", "Brightness") + label
-        add_color_bar(figure, image, ax, label, bar_height or height)
+        bar = add_color_bar(figure, image, ax, label, bar_height or height)
+        # An image with nothing but 0 has no scale. The place of the color bar stays free,
+        # so that all images have the same size.
+        bar.ax.set_visible(largest > 0)
     for values, levels, dash in panel.get("contours", ()):
         _draw_contour(ax, reduce_plane(values, width, height)[0], levels, dash, signed)
     n_lines = 0
@@ -1052,6 +1055,7 @@ def plot_known_sky_comparison(
     blank="Grey: not compared.",
     marks=(),
     circles=(),
+    one_scale=True,
 ):
     """The known sky with the restoring beam, the restored image and the error of the
     image side by side, one row for each quantity.
@@ -1061,12 +1065,10 @@ def plot_known_sky_comparison(
     rows : list of dict
         ``"name"``, as ``"Total intensity"``; ``"known_sky"`` and ``"restored"``,
         ``[n_l, n_m]`` in Jy/beam, drawn on the same scale; ``"error"``, the difference of
-        the two as a part of the peak, on one scale for all rows; and optionally
-        ``"signed"``, ``"stretch"`` and ``"noise"`` as in a panel of
-        :func:`plot_sky_images`, ``"at_least"``, a value that the scale reaches also if the
-        images do not, and ``"electric_field"``, that entry of a panel for each of the two
-        images. All rows with ``"signed"`` have one scale: a plane with nothing but noise
-        looks faint beside the others.
+        the two as a part of the peak; and optionally ``"signed"``, ``"stretch"`` and
+        ``"noise"`` as in a panel of :func:`plot_sky_images`, ``"at_least"``, a value that
+        the scale reaches also if the images do not, and ``"electric_field"``, that entry
+        of a panel for each of the two images.
     l, m : array_like
         Coordinates of the pixels in radians.
     title, subtitle, explanation, beam
@@ -1078,6 +1080,11 @@ def plot_known_sky_comparison(
         and a letter or a number. ``explanation`` tells what they are.
     circles : array_like, [n, 2], optional
         ``l`` and ``m`` of circles without a name there.
+    one_scale : bool, optional
+        True (default): the errors of all rows have one scale, and so have the images of
+        all rows with ``"signed"``, for quantities that a reader compares with each other,
+        such as the Stokes parameters: a plane with nothing but noise looks faint beside
+        the others. False: each row has scales of its own.
 
     Returns
     -------
@@ -1091,7 +1098,6 @@ def plot_known_sky_comparison(
     )
     errors = [np.asarray(row["error"]) for row in rows]
     largest = [float(np.nanmax(np.abs(error), initial=0.0)) for error in errors]
-    error_factor, error_unit = part_unit(max(largest))
     pairs = [
         [np.asarray(row[key]) for key in ("known_sky", "restored")] for row in rows
     ]
@@ -1105,7 +1111,7 @@ def plot_known_sky_comparison(
         )
         for row, pair in zip(rows, pairs, strict=True)
     ]
-    # One scale for all planes with a sign, that of the brightest of them.
+    # That of the brightest plane with a sign.
     of_signed = max(
         (scale for scale, row in zip(scales, rows, strict=True) if row.get("signed")),
         key=lambda scale: scale[0],
@@ -1115,7 +1121,9 @@ def plot_known_sky_comparison(
     for row_axes, row, pair, scale, error, largest_error in zip(
         axes, rows, pairs, scales, errors, largest, strict=True
     ):
-        limit, noise = of_signed if row.get("signed") else scale
+        limit, noise = of_signed if one_scale and row.get("signed") else scale
+        error_limit = max(largest) if one_scale else largest_error
+        error_factor, error_unit = part_unit(error_limit)
         fields = row.get("electric_field") or (None, None)
         shown = [
             {
@@ -1137,7 +1145,7 @@ def plot_known_sky_comparison(
                 "quantity": "F",
                 "unit": error_unit,
                 "signed": True,
-                "limit": max(largest) * error_factor,
+                "limit": error_limit * error_factor,
                 "note": f"largest |F| {part_text(largest_error)}",
             }
         )
@@ -1152,9 +1160,10 @@ def plot_known_sky_comparison(
             )
         panels += shown
         _, unit = brightness_unit(limit, "Jy/beam")
-        add_color_bar(
+        bar = add_color_bar(
             figure, row_axes[1].images[0], row_axes[:2], f"Brightness ({unit})", height
         )
+        bar.ax.set_visible(limit > 0)
     names = ("True sky with the beam", "Restored image", "F = difference / peak")
     if text_width(names[0], TEXT_SIZE, "bold") > width + 0.08:
         names = ("True sky\nwith the beam", names[1], "F = difference\n/ peak")
@@ -3762,7 +3771,8 @@ def plot_residual_histograms(
     planes : list of dict
         For each image ``"title"``; ``"residual"``, its pixels (NaN values are left out);
         ``"noise"``, the noise of the image, and ``"calculated"``, the noise that the
-        weights of the visibilities give, or ``None``.
+        weights of the visibilities give, or ``None``. A Gaussian with this noise that lies
+        outside of the plot, for data without noise, is left out and has a sentence.
     title, subtitle, explanation : str, optional
         For :func:`~astroviper.distributed_applications.reports.figure_style.finish_figure`.
     unit : str, optional
@@ -3781,6 +3791,8 @@ def plot_residual_histograms(
     of_image = {"color": INK, "linestyle": (0, (5, 2)), "linewidth": 1.1, "marker": ""}
     of_weights = {**of_image, "color": COLORS[1], "linestyle": "-", "linewidth": 1.1}
     has_calculated = False
+    # The images whose calculated noise is much smaller or larger than their own noise.
+    outside = []
     shown = []
     for plane in planes:
         values = np.asarray(plane["residual"]).ravel()
@@ -3809,8 +3821,14 @@ def plot_residual_histograms(
         for look, width in ((of_image, noise), (of_weights, plane.get("calculated"))):
             if width is None or not (np.isfinite(width) and width > 0):
                 continue
-            has_calculated |= look is of_weights
             expected = values.size * _HISTOGRAM_STEP * noise / width
+            if look is of_weights:
+                # A line at 0 much narrower than a bin, or below the lowest number.
+                highest = expected * _normal_density(0.0)
+                if width < 0.2 * _HISTOGRAM_STEP * noise or highest <= 0.5:
+                    outside.append((plane["title"], width))
+                    continue
+                has_calculated = True
             ax.plot(
                 fine * factor,
                 expected * _normal_density(fine / width),
@@ -3835,6 +3853,19 @@ def plot_residual_histograms(
     if has_calculated:
         handles.append(
             _line_handle(of_weights, "Gaussian with the noise that the weights give")
+        )
+    if outside:
+        factor, name = brightness_unit(max(width for _, width in outside), unit)
+        values = ", ".join(
+            f"{number_text(width * factor, 2)} in {of_plane}"
+            for of_plane, width in outside
+        )
+        explanation = " ".join(
+            [
+                *([explanation] if explanation else []),
+                "Not drawn, because it lies outside of the plot: the Gaussian with the "
+                f"noise that the weights give ({name}: {values}).",
+            ]
         )
     finish_figure(figure, title, subtitle, explanation, handles)
     return figure

@@ -209,8 +209,8 @@ def add_input(document, run_input, images):
     document.text(
         f"The run read {run_input.ps_store}: {n_sets} Measurement "
         f"Set{'s' if n_sets > 1 else ''} of the data group {run_input.data_group!r}, "
-        f"selected with scan_intents = {run_input.scan_intents!r}. This is what "
-        "ps_xdt.xr_ps.summary() tells."
+        f"selected with scan_intents = {run_input.scan_intents!r}. This is the table of "
+        "ps_xdt.xr_ps.summary()."
     )
     document.table(
         pd.DataFrame(

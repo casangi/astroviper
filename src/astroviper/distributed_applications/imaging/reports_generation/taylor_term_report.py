@@ -19,7 +19,7 @@ from astroviper.distributed_applications.imaging.reports_generation.taylor_image
     SpectralIndex,
 )
 
-# What the spectral index is and where it is told, for the texts and the figures.
+# What the spectral index is and where it is given, for the texts and the figures.
 _WHERE = (
     f"where Taylor term 0 is brighter than {INDEX_TIMES_NOISE:g} times its noise and the "
     f"error of the index is not above {LARGEST_INDEX_ERROR:g}"
@@ -58,7 +58,7 @@ def add_spectral_index(document, images, sources):
     document.subsection("Spectral index")
     document.text(
         "The spectral index is Taylor term 1 divided by Taylor term 0 of the restored "
-        f"image. It is told {_WHERE}. Its error is one standard deviation from the noise "
+        f"image. It is given {_WHERE}. Its error is one standard deviation from the noise "
         "of the image alone, without those of the calibration and of the primary beam."
     )
     if sources is None or not len(sources.places):
@@ -91,7 +91,7 @@ def add_spectral_index(document, images, sources):
             shown,
             "The spectral index of the brightest sources",
             f"{plane_name(label)}. {images.restored_name}.",
-            f"The spectral index is told {_WHERE}. This error is that of the noise alone."
+            f"The spectral index is given {_WHERE}. This error is that of the noise alone."
             + (f" {n_more} more sources are in the table." if n_more > 0 else ""),
             beam=images.beam(0),
         ),
@@ -155,7 +155,7 @@ def add_known_taylor_terms(document, comparison, views, sources):
     document.subsection("The spectral index against the true one")
     document.text(
         "The true spectral index is Taylor term 1 divided by Taylor term 0 of the true "
-        f"sky with the beam. Both indices are told {_WHERE}."
+        f"sky with the beam. Both indices are given {_WHERE}."
     )
     why_unknown = []
     width = comparison.beam_width(0) / comparison.cell_size
@@ -239,9 +239,11 @@ def _draw_known_terms(comparison, view, terms, title):
         "Taylor term 1 is the brightness at the reference frequency times the spectral "
         "index. F = (restored image \N{MINUS SIGN} true sky with the beam) / peak; the "
         "peak is the largest value of the true sky with the beam in Taylor term 0"
-        f"{where}, {number_text(peak * factor, 3)} {unit}.",
+        f"{where}, {number_text(peak * factor, 3)} {unit}."
+        + (" Each row has scales of its own." if len(rows) > 1 else ""),
         comparison.beam(0),
         f"Grey: not compared, the primary beam is below {comparison.primary_beam_limit:g}.",
+        one_scale=False,
     )
 
 
@@ -343,7 +345,7 @@ def _add_known_index(document, comparison, view, terms):
             "The spectral index against the true one"
             + (f": {view.title[0].lower()}{view.title[1:]}" if view.name else ""),
             f"{plane_name(label)}. {comparison.restored_name}.",
-            f"The index is told {_WHERE}. The rms of the difference is "
+            f"The index is given {_WHERE}. The rms of the difference is "
             f"{number_text(rms(difference), 2)}, and {number_text(expected, 2)} times the "
             "error from the noise.",
             comparison.beam(0),
@@ -384,9 +386,9 @@ def _add_index_of_sources(document, comparison, places, at_sources):
     )
     if index.why_unknown:
         return index.why_unknown
-    told = np.isfinite(index.value)
-    true, flux = known[1, told] / known[0, told], known[0, told]
-    value, error, places = index.value[told], index.error[told], places[told]
+    given = np.isfinite(index.value)
+    true, flux = known[1, given] / known[0, given], known[0, given]
+    value, error, places = index.value[given], index.error[given], places[given]
     subtitle = f"{plane_name(label)}. {comparison.restored_name}."
     if len(places) >= 3:
         document.figure(

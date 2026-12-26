@@ -43,7 +43,7 @@ _IMAGES_WITH_STATISTICS = (
 # The radii at which the primary beams of the channels are calculated; between them they
 # are interpolated.
 _N_RADII = 4096
-# The spectral index is told where Taylor term 0 is brighter than so many times its noise,
+# The spectral index is given where Taylor term 0 is brighter than so many times its noise,
 # and where the error of the index is not larger than this: channels that lie close together
 # say nothing about it.
 INDEX_TIMES_NOISE = 10.0

@@ -17,7 +17,7 @@ from astroviper.distributed_applications.imaging.reports_generation.run_images i
 
 # The angle of the linear polarization is compared where the known sky with the beam is
 # brighter than so many times the noise, and the channel with the largest error is sought
-# among those with such a peak: F of a fainter channel tells only the noise.
+# among those with such a peak: F of a fainter channel shows only the noise.
 BRIGHT_TIMES_NOISE = 10.0
 # An image that is wider than so many beams gets pictures of its parts.
 MAX_BEAMS_IN_IMAGE = 80
@@ -349,7 +349,7 @@ class KnownSkyComparison(RunImages):
         if faint.any():
             self.notes.append(
                 f"The true sky of channel {ranges_text(channels[faint])} is fainter than "
-                f"{BRIGHT_TIMES_NOISE:g} times the noise: F tells only the noise there, "
+                f"{BRIGHT_TIMES_NOISE:g} times the noise: F shows only the noise there, "
                 "and the largest error is sought in the other channels."
             )
 
@@ -471,7 +471,7 @@ class _Errors(NamedTuple):
 
 def _errors(comparison):
     """The errors over the channels that are bright enough, or those of each Taylor term,
-    a list of :class:`_Errors`. The terms from 1 on are told for the total intensity."""
+    a list of :class:`_Errors`. Those of the terms from 1 on are of the total intensity."""
     axis = comparison.axis
     statistics = comparison.statistics.sel(polarization=comparison.stokes)
     statistics = statistics.isel({axis: np.flatnonzero(comparison.bright)})

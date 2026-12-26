@@ -352,9 +352,13 @@ class Report:
         if self._pdf is not None:
             self._pdf.text(text, size=7, family="monospace")
 
-    def table(self, frame, caption=None, float_format="{:.4g}"):
-        """Add a :class:`pandas.DataFrame` as a table, its index as the first column."""
+    def table(self, frame, caption=None, float_format="{:.4g}", fold=None):
+        """Add a :class:`pandas.DataFrame` as a table, its index as the first column. With
+        ``fold``, a title, it opens in the HTML by a click on this title, for numbers that
+        few readers need."""
         columns = _table_columns(frame, float_format.format)
+        if fold:
+            self._html.append(f"<details><summary>{html.escape(fold)}</summary>")
         self._html.append(_html_table(columns))
         if self._pdf is not None:
             self._pdf.text(
@@ -365,6 +369,8 @@ class Report:
             )
         if caption:
             self._caption(caption)
+        if fold:
+            self._html.append("</details>")
 
     def figure(self, figure, name, caption=None):
         """Add a figure: it is drawn now and then closed.
@@ -1742,6 +1748,7 @@ def add_processing_section(
             )
             + ": every column but the series of the resource monitor.",
             float_format="{:.6g}",
+            fold="The times of every task",
         )
 
     document.subsection("Task stream")

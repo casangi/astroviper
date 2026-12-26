@@ -900,7 +900,7 @@ def _add_mask(document, parameters, images, channel):
         automatic = (parameters or {}).get("auto_mask_params") is not None
         document.note(
             "The automatic mask was not kept: image_data_variables_keep with 'mask' "
-            "writes that of the last cycle. The number of its pixels is told above."
+            "writes that of the last cycle. The number of its pixels is given above."
             if automatic
             else "No clean mask: the deconvolver sought the emission where the primary "
             "beam is at or above primary_beam_limit."

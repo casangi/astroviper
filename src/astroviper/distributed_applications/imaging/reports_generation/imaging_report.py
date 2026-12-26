@@ -32,7 +32,7 @@ MAX_BEAM_ROWS = 32
 # the image, at least so many beams wide, and holds what is above this part of the peak.
 MAX_PART_OF_REGION = 0.25
 _LEVEL_OF_EMISSION = 0.01
-# The polarization of a source is told where the linear polarization is above so many
+# The polarization of a source is given where the linear polarization is above so many
 # times its noise.
 POLARIZED_TIMES_NOISE = 5.0
 # The cut-out of a source: at least this many beams on either side of its middle, at least
@@ -1104,7 +1104,7 @@ def _add_source_tables(document, images, channel, sources):
     if {"Q", "U"} <= set(images.stokes):
         columns |= _polarization_columns(images, brightness, noise)
         caption += (
-            " The linear polarization is told where it is above "
+            " The linear polarization is given where it is above "
             f"{POLARIZED_TIMES_NOISE:g} times its noise; else 3 times the noise is its "
             "limit. The angle is that of the electric field from north through east."
         )
@@ -1751,8 +1751,8 @@ def _pixels_of_a_beam(images, name):
 
 
 def _statistics_of(name):
-    """The names of the statistics that are told of an image. Most pixels of a model are
-    empty: its median and its robust rms tell nothing."""
+    """The names of the statistics of an image that are given. Most pixels of a model are
+    empty: its median and its robust rms mean nothing."""
     of_noise = ("mad_sigma", "median") if name == "sky_model" else ()
     return [statistic for statistic in _STATISTICS if statistic not in of_noise]
 

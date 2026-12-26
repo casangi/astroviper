@@ -306,8 +306,11 @@ def test_sky_images_with_everything(shape):
         "Lines: contours.",
         beam=[4 * 60 * ARCSEC, 3 * 60 * ARCSEC, 0.5],
     )
-    _check(figure, 8)
+    # An image with nothing but 0 or without a value has no color bar.
+    _check(figure, 6)
     drawn = _panels(figure)
+    widths = [ax.get_position().width for ax in drawn.values()]
+    np.testing.assert_allclose(widths, widths[0], rtol=0.01)
     assert drawn["Difference"].images[0].get_clim() == pytest.approx((-2.0, 2.0))
     notes = [" ".join(t.get_text().split()) for ax in drawn.values() for t in ax.texts]
     assert {"rms 1 nJy per beam", "0 in all pixels", "no finite value"} <= set(notes)
@@ -477,10 +480,46 @@ def test_residual_histograms(n_planes):
     assert "0.2 % beyond" in [text.get_text() for text in ax.texts]
     legend = figure_texts(figure)[3:]
     assert ("Gaussian with the noise that the weights give" in legend) == (n_planes > 1)
+    assert "Not drawn" not in figure_texts(figure)[2]
     if n_planes > 1:
         assert [text.get_text() for text in figure.axes[n_planes - 1].texts] == [
             "0 in all pixels"
         ]
+
+
+def test_residual_histograms_of_data_without_noise():
+    """A Gaussian that is much too narrow or too low for the plot is left out, with its
+    entry of the legend, and the text gives its noise."""
+    noise = 1e-3
+    residual = noise * np.random.default_rng(4).normal(size=20_000)
+    planes = [
+        {
+            "title": f"Stokes {label}",
+            "residual": residual,
+            "noise": noise,
+            "calculated": calculated,
+        }
+        for label, calculated in (("I", 3.6e-10), ("Q", 3.2e-10), ("V", 20.0))
+    ]
+    title = "Against noise"
+    figure = plot_residual_histograms(planes[:2], title, explanation="Bins.")
+    _check(figure, 2)
+    _, explanation, *legend = figure_texts(figure)
+    assert legend == ["Pixels of the residual", "Gaussian with the noise of the image"]
+    assert explanation == (
+        "Bins. Not drawn, because it lies outside of the plot: the Gaussian with the "
+        "noise that the weights give (pJy per beam: 360 in Stokes I, 320 in Stokes Q)."
+    )
+    for ax in figure.axes:
+        curves = [line for line in ax.lines if len(line.get_ydata()) > 100]
+        assert len(curves) == 1
+    figure = plot_residual_histograms(
+        [*planes[2:], {**planes[0], "calculated": noise}], title
+    )
+    _check(figure, 2)
+    _, explanation, *legend = figure_texts(figure)
+    assert explanation.endswith("(Jy per beam: 20 in Stokes V).")
+    assert legend[-1] == "Gaussian with the noise that the weights give"
 
 
 def test_sources_and_mask():
@@ -612,6 +651,44 @@ def test_known_sky_comparison(shape, n_rows, corner):
         "The middle is 15 arcmin east and 23.3 arcmin south of the centre of the image"
     )
     assert (away in explanation) == (corner[0] != 0)
+
+
+def test_known_sky_comparison_with_scales_of_each_row():
+    """Taylor terms are not compared with each other: the errors of a faint one are seen
+    beside those of a bright one. A row with nothing but 0 has no color bars."""
+    rng = np.random.default_rng(5)
+    shape = (40, 34)
+    l, m = _axis(shape[0], -ARCSEC), _axis(shape[1], ARCSEC)
+    rows = []
+    for name, brightness, error in (
+        ("Taylor term 1", 1.0, 0.06),
+        ("Taylor term 2", 1e-3, 3e-6),
+        ("Nothing", 0.0, 0.0),
+    ):
+        plane = brightness * rng.uniform(-1.0, 1.0, size=shape)
+        errors = error * rng.uniform(-1.0, 1.0, size=shape)
+        plane[4, 5], errors[7, 8] = brightness, error
+        rows.append(
+            {
+                "name": name,
+                "known_sky": plane,
+                "restored": plane,
+                "error": errors,
+                "signed": True,
+            }
+        )
+    figure = plot_known_sky_comparison(rows, l, m, "Terms", one_scale=False)
+    bars = [ax for ax in figure.axes if ax.get_label() == "<colorbar>"]
+    images = [ax for ax in figure.axes if ax.images and ax not in bars]
+    _check(figure, len(images) + 4)
+    assert [bar.get_ylabel() for bar in bars if bar.get_visible()] == [
+        "F (%)",
+        "Brightness (Jy/beam)",
+        "F (10\N{SUPERSCRIPT MINUS}\N{SUPERSCRIPT SIX})",
+        "Brightness (mJy/beam)",
+    ]
+    ends = [ax.images[0].get_clim()[1] for ax in images[:6]]
+    np.testing.assert_allclose(ends, [1.0, 1.0, 6.0, 1.0, 1.0, 3.0])
 
 
 @pytest.mark.parametrize("n_channel, stokes", [(3, "IQUV"), (60, "I"), (400, "IQUV")])

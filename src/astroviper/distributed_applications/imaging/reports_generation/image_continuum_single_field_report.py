@@ -24,7 +24,7 @@ def image_continuum_single_field_report(
     It has the sections of the report of a cube
     (:func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`)
     in the same order, with the Taylor terms in the place of the channels: the summary and
-    all that is told once are of Taylor term 0. A continuum image also has:
+    all that a report has once are of Taylor term 0. A continuum image also has:
 
     - with at least two Taylor terms and a restored image, the spectral index of the
       brightest sources with its error from the noise
