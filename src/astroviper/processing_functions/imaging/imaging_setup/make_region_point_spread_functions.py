@@ -46,8 +46,10 @@ from astroviper.utils.polarization_labels import polarization_index
 
 # The window of a PSF is this many regions wide. The components that a model update keeps
 # lie in the region, and the deconvolver cleans half a region more on each side. What a
-# source leaves farther away is far below the level of a model update: the next residual
-# update finds it.
+# source leaves farther away waits for the next residual update. In the tests a wider window
+# saved no cycle for point sources and for extended emission inside the image, with model
+# updates down to half of the peak. Far below that, what bright extended emission beside the
+# image leaves there adds up, and a window can diverge.
 _WINDOW_REGIONS = 3
 # It reaches at least this many major axes of the clean beam to each side of the peak. This
 # counts for regions of a few beams: their sources are near each other, and the strongest side

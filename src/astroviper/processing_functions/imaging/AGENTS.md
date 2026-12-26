@@ -254,8 +254,11 @@ FFTs and the factor of the layer.
   Only the cross-hands are left out: they double the time, and all that they bring back into
   Stokes I is the square of the leakage. The source is at the mean place of the pixels that
   a beam reaches. Its window is three regions wide, so the PSFs of a channel take about the
-  memory of nine image planes. A wider one saved no cycle: what a source leaves farther away
-  is below the level of a model update.
+  memory of nine image planes. A wider one saved no cycle for point sources and for extended
+  emission inside the image, with levels of at least half of the peak. What a source leaves
+  farther away waits for the next residual update. With half of the flux in extended emission
+  beside the image and levels down to 0.05 of the peak, windows diverged in 6 of 19 tests, and
+  with four regions or more in none.
 - `model_update_by_regions.py` cleans the regions one after the other, each in a window
   that is half a region larger on each side. Three rules keep the errors small, and the
   tests at the corner of four regions need them. The deconvolver cleans the whole window,
