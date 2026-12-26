@@ -32,6 +32,7 @@ def test_one_warning_of_each_kind_for_all_planes():
     for chan, residual in ((2, 0.3), (5, -0.6)):
         record[Key(0, 1, chan)] |= {
             "uncleaned_residual": residual,
+            "uncleaned_is_first_residual": True,
             "uncleaned_ra": 1.0,
             "uncleaned_dec": 0.2,
             "uncleaned_primary_beam": 0.0312,
@@ -46,8 +47,9 @@ def test_one_warning_of_each_kind_for_all_planes():
     assert uncleaned.startswith("In 2 of 24 image planes ")
     assert "primary_beam_limit=0.05 there" in uncleaned
     assert (
-        "-0.6 Jy/beam in Stokes Q of image channel 5, near ra_dec=[1.00000000, "
-        "0.20000000] rad, where PRIMARY_BEAM is 0.031."
+        "The strongest one had -0.6 Jy/beam in the residual image before the first model "
+        "update, in Stokes Q of image channel 5, near ra_dec=[1.00000000, 0.20000000] "
+        "rad, where PRIMARY_BEAM is 0.031."
     ) in uncleaned
 
 

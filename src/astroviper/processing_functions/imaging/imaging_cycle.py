@@ -1002,6 +1002,11 @@ def imaging_cycle(
             SMALLEST_PRIMARY_BEAM_LIMIT,
             check_wide_field_data,
         )
+        from astroviper.processing_functions.imaging.utils.wide_field_record import (
+            add_wide_field_record,
+            strongest_residuals_below,
+            wide_field_warnings,
+        )
 
         img_xds.attrs["measurement_equation"] = check_wide_field_data(
             ps_xdt, img_xds, locals(), log_warnings=log_warnings, mode=mode
@@ -1114,6 +1119,10 @@ def imaging_cycle(
             install_clean_mask(
                 img_xds, clean_mask, smallest_primary_beam=smallest_primary_beam
             )
+            if beam_models is not None:
+                first_residuals = strongest_residuals_below(
+                    img_xds, cycle_control_params["primary_beam_limit"]
+                )
         if auto_mask_params is not None:
             start = time.time()
             threshold_reached = None
@@ -1285,17 +1294,13 @@ def imaging_cycle(
             break
 
     if beam_models is not None:
-        from astroviper.processing_functions.imaging.utils.wide_field_record import (
-            add_wide_field_record,
-            wide_field_warnings,
-        )
-
         add_wide_field_record(
             combined_imaging_dict,
             img_xds,
             setup_products["normalization_xds"],
             clean_mask,
             cycle_control_params,
+            first_residuals,
         )
         if log_warnings:
             for message in wide_field_warnings(

@@ -395,7 +395,8 @@ def test_a_sample_that_is_not_finite_counts_as_flagged():
 
 
 def test_a_strong_source_that_is_not_cleaned(monkeypatch):
-    """``PRIMARY_BEAM`` is 0.15 at its pixel."""
+    """``PRIMARY_BEAM`` is 0.15 at its pixel. False sources in its sidelobes take over a part
+    of its flux, so the last residual is smaller than the flux times ``PRIMARY_BEAM``."""
     messages = []
     monkeypatch.setattr(logger, "warning", messages.append)
     pixel = (3, 61)
@@ -414,8 +415,9 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
     assert message.startswith("In 2 of 4 image planes ")
     in_i, in_q = record.pop((0, 0, 0)), record.pop((0, 1, 0))
     assert not any("uncleaned_residual" in others for others in record.values())
-    assert residual == in_i["uncleaned_residual"] > 0.5 > 0 > in_q["uncleaned_residual"]
-    for fields in (in_i, in_q):
+    assert 0.5 < residual < 1.0
+    for fields, flux in ((in_i, 20.0), (in_q, -12.0)):
+        assert fields["uncleaned_residual"] == pytest.approx(0.153 * flux, rel=0.01)
         place = [fields["uncleaned_ra"], fields["uncleaned_dec"]]
         np.testing.assert_allclose(
             place,
@@ -437,6 +439,45 @@ def test_a_strong_source_that_is_not_cleaned(monkeypatch):
     for limit in ("max_iter", "max_cycles"):
         assert cycles({**not_cleaned, limit: 0})[2] == []
     assert cycles(not_cleaned, log_warnings=False)[2] == []
+
+
+def test_the_residual_that_tells_of_a_source_that_is_not_cleaned(monkeypatch):
+    """The larger one of the first and the last residual, the first one only if it was the
+    strongest at the same place."""
+    messages = []
+    monkeypatch.setattr(logger, "warning", messages.append)
+
+    def stokes_i(*sources, threshold):
+        messages.clear()
+        _, _, record = field.image(
+            [field.observe(sources=[*field.SOURCES, *sources])],
+            cycle_controls={"primary_beam_limit": 0.2, "threshold": threshold},
+            restore=False,
+        )
+        texts = [text for text in messages if "sky_components" in text]
+        return record[(0, 0, 0)], texts
+
+    # Before the first model update the other one of the two was the strongest.
+    fields, (message,) = stokes_i(
+        ((3, 61), (20.0, 0.0, 0.0, 0.0)),
+        ((45, 61), (20.0, 0.0, 0.0, 0.0)),
+        threshold=1e-7,
+    )
+    residual = fields["peakres_nomask"][-1]
+    assert residual < 0.3 * 0.153 * 20.0
+    assert fields["uncleaned_residual"] == residual
+    assert not fields["uncleaned_is_first_residual"]
+    assert f"one has {residual:.3g} Jy/beam in the residual image after the" in message
+
+    # The cycles go on below the noise until false sources have most of the flux.
+    fields, (message,) = stokes_i(((3, 61), (8.0, 0.0, 0.0, 0.0)), threshold=0.0)
+    assert fields["peakres_nomask"][-1] < 10 * fields["sensitivity"]
+    assert fields["uncleaned_residual"] == pytest.approx(0.153 * 8.0, rel=0.02)
+    assert fields["uncleaned_is_first_residual"]
+    assert "one had 1.21 Jy/beam in the residual image before the first" in message
+
+    fields, texts = stokes_i(threshold=0.0)
+    assert texts == [] and "uncleaned_residual" not in fields
 
 
 @pytest.mark.parametrize("noise_threshold", [5.0, 8.0])
