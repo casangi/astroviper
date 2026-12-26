@@ -25,6 +25,8 @@ from astroviper.processing_functions.imaging.gridders.w_projection.gridder_w_pro
 )
 from tests.unit.kernels import aw_cases as aw
 from tests.unit.kernels.conftest import patch_device
+from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.processing_functions.imaging import exact_small_mosaic
 from tests.unit.processing_functions.imaging.gridders import (
     layered_gridder_cases as layered,
 )
@@ -299,6 +301,49 @@ def test_the_gridders_run_it(device, name, tmp_path):
     assert {(line["entry"], line.get("path")) for line in lines} == {
         (entry, "gpu") for entry in ENTRIES[kernel]
     }
+
+
+@pytest.mark.parametrize(
+    "basis, declination, jones_matrices, limit",
+    [
+        ("circular", -20.0, False, 1e-6),
+        # The degridder predicts the faintest of the five sources, to its tolerance.
+        ("linear", 75.0, True, 1e-3),
+    ],
+)
+def test_the_mosaic_imager(device, basis, declination, jones_matrices, limit, tmp_path):
+    """The small mosaic of ``test_image_cube_mosaic.py``, whose images are the true sky."""
+    center, models = (1.0, np.radians(declination)), field.FIXED_BEAM_MODELS
+    options, entries = {}, ENTRIES["aw_image"][:1]
+    if jones_matrices:
+        entries = ENTRIES["aw_image"]
+        options = {
+            "gridding_kernel_params": {"mueller_selection": list(range(16))},
+            "visibility_prediction_params": {
+                "n_dft_pixels": 4,
+                "convolution_function_tolerance": limit,
+            },
+        }
+    img_xds, _, _ = exact_small_mosaic.image(
+        [exact_small_mosaic.observe(basis, center=center, models=models)],
+        basis,
+        center,
+        gridder="aw_projection",
+        beam_models=[field.beam_dataset(model, basis) for model in models],
+        kernels={
+            "selection": "fast,aw_image=gpu",
+            "gpu_min_size": {"aw_image": 0},
+            "trace": str(tmp_path),
+        },
+        **options,
+    )
+    error = field.errors(img_xds, exact_small_mosaic.SOURCES)
+    assert max(values.max() for values in error.values()) < limit, error
+    (trace,) = tmp_path.iterdir()
+    lines = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert {
+        (line["entry"], line["path"]) for line in lines if line["kernel"] == "aw_image"
+    } == {(entry, "gpu") for entry in entries}
 
 
 # ----------------------------------------------------------------- memory and errors
