@@ -94,6 +94,8 @@ struct CertifiedStats {
     std::atomic<std::int64_t> planes{0};             // planes the fast cleaner ran
     std::atomic<std::int64_t> certified_planes{0};   // of them, with the box pass
     std::atomic<std::int64_t> snapshots{0};          // replay snapshots taken
+    std::atomic<std::size_t> live_snapshot_bytes{0};  // of those that are there now: 0 after a call
+    std::atomic<std::size_t> peak_snapshot_bytes{0};  // the most at a time, of all planes cleaned at once
     std::atomic<std::int64_t> box_passes{0};         // box passes made
     std::atomic<std::int64_t> cached_searches{0};    // scale-0 searches served by a box pass
     std::atomic<std::int64_t> restores{0};           // serial loops run again to make the sums exact (all)

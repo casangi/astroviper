@@ -2717,7 +2717,8 @@ AspResult clean_plane(T* residual, T* model, const T* psf, const CleanMask<T>& m
         if (call) (call->stats.*counter).fetch_add(1, std::memory_order_relaxed);
     };
     count(&CertifiedStats::planes);
-    Snapshot<T> snapshot(residual, model, n);
+    Snapshot<T> snapshot(residual, model, n, call ? &call->stats.live_snapshot_bytes : nullptr,
+                         call ? &call->stats.peak_snapshot_bytes : nullptr);
     try {
         new_cleaner();
         const bool open = divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0);

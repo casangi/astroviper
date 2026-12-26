@@ -2007,6 +2007,8 @@ inline py::tuple with_force(const py::module_& m, const py::dict& force, const s
     stats["planes"] = s.planes.load();
     stats["certified_planes"] = s.certified_planes.load();
     stats["snapshots"] = s.snapshots.load();
+    stats["live_snapshot_bytes"] = s.live_snapshot_bytes.load();
+    stats["peak_snapshot_bytes"] = s.peak_snapshot_bytes.load();
     stats["box_passes"] = s.box_passes.load();
     stats["cached_searches"] = s.cached_searches.load();
     stats["restores"] = s.restores.load();
