@@ -16,6 +16,10 @@ from astroviper.processing_functions.imaging.config_check.wide_field import (
 from astroviper.processing_functions.imaging.find_continuum_ultra.numerics import (
     ranges_of_channels,
 )
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    IMAGING_THRESHOLD,
+    IMAGING_ZERO_MASK,
+)
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
@@ -165,9 +169,10 @@ def wide_field_warnings(imaging_dict, primary_beam_limit, frequency):
     Returns
     -------
     list of str
-        At most one text of each kind: channels that have diverged, channels that end with a
-        larger residual than they had before, channels without a valid sample, pixels of the
-        clean mask that are left out, and sources that the cycles cannot clean.
+        At most one text of each kind: channels that have diverged, windows of a mosaic in
+        which the deconvolver diverged, channels that end with a larger residual than they
+        had before, channels without a valid sample, pixels of the clean mask that are left
+        out, and sources that the cycles cannot clean.
     """
     messages = _divergence_warnings(imaging_dict)
     empty = sorted(
@@ -243,14 +248,25 @@ def _in_ghz(*frequency):
 
 
 def _divergence_warnings(imaging_dict):
-    """At most one text on the channels that got their best sky model back, and one on those
-    that end with a larger residual than they had before. In a run that converges the peak
-    can grow from one residual image to the next while the sky model gets better, so the
-    second text needs a larger chi squared, too."""
-    n_updates, peaks, chi_squared = {}, {}, {}
+    """At most one text on each of these:
+
+    - the channels that got their best sky model back,
+    - the windows of a mosaic in which the deconvolver diverged. This does no harm in a plane
+      that comes down to its threshold all the same,
+    - the channels that end with a larger residual than they had before. In a run that
+      converges the peak can grow from one residual image to the next while the sky model
+      gets better, so this text needs a larger chi squared, too.
+    """
+    n_updates, n_windows, peaks, chi_squared = {}, {}, {}, {}
     for key, fields in sorted(imaging_dict.items()):
         if "n_model_updates_kept" in fields:
             n_updates[key.chan] = fields["n_model_updates_kept"]
+        n_diverged = sum(fields.get("n_diverged_windows", []))
+        if n_diverged and fields["stop_code"].imaging not in (
+            IMAGING_THRESHOLD,
+            IMAGING_ZERO_MASK,
+        ):
+            n_windows[key.chan] = n_windows.get(key.chan, 0) + n_diverged
         # After each residual update, for each polarization.
         peaks.setdefault(key.chan, []).append(
             [*fields.get("start_peakres_nomask", []), fields["peakres_nomask"][-1]]
@@ -264,6 +280,17 @@ def _divergence_warnings(imaging_dict):
             "visibilities got larger in two model updates one after the other. These "
             "channels have stopped, with the best sky model that they had: "
             f"{_joined(texts)}."
+        )
+    if n_windows:
+        texts = [
+            f"{n} window{'s' * (n > 1)} in channel {c}" for c, n in n_windows.items()
+        ]
+        messages.append(
+            "The deconvolver has diverged in windows of the mosaic, in planes that end "
+            f"above their threshold: {_joined(texts)}, all model updates together. Only "
+            "the components up to the smallest residual of such a window are in the sky "
+            "model. With a larger psf_sidelobe_factor or min_psf_fraction a model update "
+            "ends before that."
         )
     texts = []
     for channel, of_planes in peaks.items():

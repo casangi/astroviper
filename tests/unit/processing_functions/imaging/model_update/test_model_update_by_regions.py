@@ -218,10 +218,8 @@ def test_a_region_that_diverges_does_not_stop_the_others(monkeypatch):
     is in the last row, where this does no harm, and the second one is not. So the residual
     of the window is smallest after the first iteration, and only this one counts. In the
     second plane there is no first source: nothing goes into the model."""
-    messages = []
-    monkeypatch.setattr(
-        logger, "warning", lambda message, **_: messages.append(message)
-    )
+    warnings = []
+    monkeypatch.setattr(logger, "warning", warnings.append)
     psf = _point_psfs()
     psf[2, 20 + 2, 24] = 2.5
     first = (19, 8)
@@ -236,8 +234,8 @@ def test_a_region_that_diverges_does_not_stop_the_others(monkeypatch):
         assert abs(sky[pixel] - model[(0, *pixel)]) < 0.1
     assert model[(0, *first)] == pytest.approx(0.45)
     assert np.count_nonzero(model[0, 10:, :12]) == 1
-    (message,) = messages
-    assert "'hogbom' diverged" in message and "1 in the plane (0, 0, 0)" in message
+    # The record of a run gives one for all of its model updates.
+    assert warnings == []
 
     _, model, results = _clean(psf, [1000], sky={B: 0.7})
     assert results["stop_code"] == [MODEL_UPDATE_DIVERGENCE]

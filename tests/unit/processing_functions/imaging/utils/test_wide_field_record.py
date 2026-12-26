@@ -4,6 +4,12 @@ is tested with images
 
 import numpy as np
 
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    IMAGING_MAX_CYCLES,
+    IMAGING_THRESHOLD,
+    IMAGING_ZERO_MASK,
+    StopCode,
+)
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from astroviper.processing_functions.imaging.utils.wide_field_record import (
     wide_field_warnings,
@@ -104,3 +110,30 @@ def test_the_channels_whose_fit_or_residual_got_worse():
         assert text.startswith("1 of 4 ")
     only_8 = {key: fields for key, fields in record.items() if key.chan == 8}
     assert wide_field_warnings(only_8, 0.05, FREQUENCY) == []
+
+
+def test_windows_that_diverged_matter_only_above_the_threshold():
+    """The number of them in each model update, and the stop code of the plane."""
+    of_planes = {
+        (0, 0): ([0, 0, 0], IMAGING_MAX_CYCLES),
+        (0, 1): ([2, 1, 1], IMAGING_THRESHOLD),
+        (4, 0): ([0, 1, 0], IMAGING_MAX_CYCLES),
+        (7, 0): ([2, 0, 3], IMAGING_MAX_CYCLES),
+        (7, 1): ([0, 4, 0], IMAGING_MAX_CYCLES),
+        (9, 0): ([5, 5, 5], IMAGING_ZERO_MASK),
+    }
+    record = {
+        Key(0, pol, chan): {
+            "sensitivity": 1e-3,
+            "peakres_nomask": [1e-3],
+            "chi_squared": [1.0],
+            "n_diverged_windows": n_diverged,
+            "stop_code": StopCode(code, 0),
+        }
+        for (chan, pol), (n_diverged, code) in of_planes.items()
+    }
+    (message,) = wide_field_warnings(record, 0.05, FREQUENCY)
+    assert (
+        "above their threshold: 1 window in channel 4; 9 windows in channel 7, all"
+        in (message)
+    )

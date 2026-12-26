@@ -168,15 +168,15 @@ def model_update_by_regions(
             results.setdefault(name, np.zeros(planes, np.int64))[plane] = value
     n_diverged = results["n_diverged_windows"]
     if n_diverged.any():
-        logger.warning(
+        # The caller sees one part of the image, and only this model update. A warning for
+        # the whole run comes from its record (wide_field_warnings).
+        logger.debug(
             f"The deconvolver {deconvolver!r} diverged in windows of a mosaic: "
             + ", ".join(
                 f"{n_diverged[plane]} in the plane {plane}"
                 for plane in map(tuple, np.argwhere(n_diverged).tolist())
             )
-            + " (time, channel, polarization). Only their components up to the smallest "
-            "residual are in the model. With a larger psf_sidelobe_factor or "
-            "min_psf_fraction a model update ends before that."
+            + " (time, channel, polarization)."
         )
     results["diverged"] = results["stop_code"] == MODEL_UPDATE_DIVERGENCE
     return results
