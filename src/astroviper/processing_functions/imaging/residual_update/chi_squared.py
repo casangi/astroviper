@@ -25,6 +25,7 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
 from astroviper.processing_functions.imaging.weight_statistics import valid_sample_mask
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
 # Samples for which the sum is made at once: 30 MB of temporary arrays.
 _BLOCK_SAMPLES = 1 << 20
@@ -86,10 +87,13 @@ def add_chi_squared(
             of_channels = np.sum(squared, axis=(0, 1, 3), where=valid)
             np.add.at(chi_squared, image_channel, of_channels)
             np.add.at(n_valid, image_channel, np.sum(valid, axis=(0, 1, 3)))
-    data_group = img_xds.attrs["data_groups"][image_data_group_out_name]
-    for role, values in (("chi_squared", chi_squared), ("n_valid", n_valid)):
-        img_xds[role.upper()] = (("time", "frequency"), values[None])
-        data_group[role] = role.upper()
+    img_xds["CHI_SQUARED"] = (("time", "frequency"), chi_squared[None])
+    img_xds["N_VALID"] = (("time", "frequency"), n_valid[None])
+    set_data_group_roles_xds(
+        img_xds,
+        image_data_group_out_name,
+        {"chi_squared": "CHI_SQUARED", "n_valid": "N_VALID"},
+    )
 
 
 def remember_best_model(

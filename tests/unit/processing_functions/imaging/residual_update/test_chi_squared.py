@@ -57,8 +57,10 @@ def test_the_sum_over_the_samples_that_enter_the_image(monkeypatch):
 
     img_xds = field.empty_image(field.CORRELATIONS["circular"], frequency=channels)
     img_xds.attrs["data_groups"] = {"residual": {}}
+    with_the_same_groups = img_xds.copy()
     chi_squared.add_chi_squared(measurement_sets, img_xds, "base")
 
+    assert with_the_same_groups.attrs["data_groups"] == {"residual": {}}
     group = img_xds.attrs["data_groups"]["residual"]
     for i, role in enumerate(("chi_squared", "n_valid")):
         found = img_xds[group[role]]
