@@ -115,6 +115,7 @@ lower it), and the traced peak of a first-round task does not grow from 16 to
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
 import ctypes
@@ -134,7 +135,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
-from zarr.core.sync import cleanup_resources
+from zarr.core.sync import cleanup_resources, sync
 
 import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging as node_tasks_imaging
@@ -1138,6 +1139,23 @@ def image(work_dir, ps_store, image_params, io_engine, restoring_beam):
     return image_store
 
 
+async def leave_room_for_small_blocks():
+    """Leave 1 MB of free memory inside of the heaps of both threads of zarr-python (the
+    event loop, and the thread that reads and decodes).
+
+    malloc takes a small block from the smallest free place that is large enough. Without
+    this room that can be the place of the flags of the last run, when a block that
+    zarr-python keeps lies behind it. The flags of the next run then do not fit in, and
+    the heap grows by their size, once."""
+
+    def make_room():
+        # Below 128 KiB malloc never maps a block by itself. The last block stays, so that
+        # the place of the others does not become a part of the end of the heap.
+        return [bytearray(b"1") * 100_000 for _ in range(11)][-1]
+
+    return make_room(), await asyncio.to_thread(make_room)
+
+
 @pytest.fixture
 def one_zarr_thread():
     """zarr-python with one thread, so that every run decodes in the same one.
@@ -1148,7 +1166,9 @@ def one_zarr_thread():
     all threads have one: up to 28 on a computer with 24 cores."""
     cleanup_resources()
     with zarr.config.set({"threading.max_workers": 1}):
+        kept = sync(leave_room_for_small_blocks())
         yield
+        del kept
         cleanup_resources()
 
 
