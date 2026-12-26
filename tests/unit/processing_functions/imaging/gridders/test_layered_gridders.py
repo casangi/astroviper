@@ -17,6 +17,9 @@ from astroviper.processing_functions.imaging.gridders.gridder_base import (
     LayeredGridder,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+    degrid_measurement_sets,
+)
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     grid_point_spread_function_single_field,
 )
@@ -426,6 +429,35 @@ def test_the_imagers_give_a_gridder_all_measurement_sets(
         _assert_same(predicted["first times"], visibilities[:2])
         _assert_same(predicted["low channels"], visibilities[2:, :, :2][..., order])
         _assert_same(predicted["last channel"], visibilities[2:, :, 2:])
+
+
+@pytest.mark.parametrize("gridder", ["w_projection", "direct_fourier_transform"])
+def test_all_taylor_terms_go_into_a_new_array(gridder):
+    """The terms have the visibilities of their sum. A gridder without layers gets one after
+    the other, and does not take the array of the first for one from before the call."""
+    case = layered_case("w_projection")
+    model = random_model(case)
+    maps = [
+        {name: np.zeros(ms.sizes[dim], int) for name, ms in case.parts.items()}
+        for dim in ("time", "frequency")
+    ]
+    maps.append(dict.fromkeys(case.parts, np.arange(4)))
+
+    def predict(model, factor):
+        ps_xdt = {name: ms.copy(deep=True) for name, ms in case.parts.items()}
+        channel_factor = factor and {
+            name: np.outer(factor, np.ones(ms.sizes["frequency"]))
+            for name, ms in ps_xdt.items()
+        }
+        degrid_measurement_sets(
+            gridder, ps_xdt, case.img_xds, case.gcf_xds, model, *maps, case.group, "model",
+            None, False, 1.2, THREADS, "", channel_factor=channel_factor,
+        )  # fmt: skip
+        return [ms.VISIBILITY_MODEL.values for ms in ps_xdt.values()]
+
+    expected = predict(model[:, :1] - 0.3 * model[:, 1:], None)
+    for one, reference in zip(predict(model, [1.0, -0.3]), expected, strict=True):
+        _assert_same(one, reference)
 
 
 # --------------------------------------------------------------------------

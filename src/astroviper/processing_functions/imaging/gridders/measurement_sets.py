@@ -188,7 +188,8 @@ def degrid_measurement_sets(
                 ms_data_group_in_name=ms_data_group_in_name,
                 ms_data_group_out_name=ms_data_group_out_name,
                 ms_data_group_out_modified=ms_data_group_out_modified,
-                overwrite=overwrite,
+                # The gridder writes the visibilities of each plane into the same array.
+                overwrite=overwrite or plane > 0,
                 fft_padding=fft_padding,
                 processing_function_threads=processing_function_threads,
                 description=description,
@@ -197,7 +198,6 @@ def degrid_measurement_sets(
             )
             if factor is None:
                 continue
-            # The gridder writes the visibilities of each plane into the same array.
             visibility = ms_xdt[roles["correlated_data"]].values
             if np.any(factor != 1.0):
                 visibility *= factor[:, None]
