@@ -93,6 +93,8 @@ def test_the_best_part_of_a_change_stays(is_first_update):
     img_xds.SKY_MODEL.values[:] = new.reshape(shape)
     img_xds.SKY_RESIDUAL.values[:] = new_residual.reshape(shape)
 
+    has_changed = take_model_step.find_changed_planes(img_xds, previous)
+    assert has_changed.ravel().tolist() == [True, True, False, True, True, True]
     part, excess = take_model_step.take_model_step(img_xds, previous)
 
     np.testing.assert_allclose(part.reshape(6), expected_part, rtol=1e-12)

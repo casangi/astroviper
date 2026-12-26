@@ -405,9 +405,12 @@ def imaging_cycle(
         an all-zero plane cannot keep its channel cycling. With a
         ``polarization_threshold_fraction`` above 0, model updates that subtract
         nothing from a plane count instead, but not while it waits for a
-        brighter polarization plane. The polarization planes of a time and
-        channel that still go on are all stopped at once, before another model
-        update, when none of them has a peak above its ``threshold_per_cycle``.
+        brighter polarization plane. With ``beam_models`` those that leave the
+        sky model of a plane as it was count, too, for example with components
+        smaller than the rounding of its pixels. The polarization planes of a
+        time and channel that still go on are all stopped at once, before
+        another model update, when none of them has a peak above its
+        ``threshold_per_cycle``.
 
         Derived per plane before each model update (not set by the caller):
         ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,
@@ -971,6 +974,7 @@ def imaging_cycle(
         return_to_best_model,
     )
     from astroviper.processing_functions.imaging.residual_update.take_model_step import (
+        find_changed_planes,
         remember_model_step,
         take_model_step,
     )
@@ -1292,7 +1296,12 @@ def imaging_cycle(
             # test after the next residual update.
             start = time.time()
             update_counts(cycle_control_state, imaging_dict)
-            record_model_update(cycle_control_state, imaging_dict)
+            has_changed = None
+            if beam_models is not None:
+                has_changed = find_changed_planes(img_xds, before_model_update)
+            record_model_update(
+                cycle_control_state, imaging_dict, has_changed=has_changed
+            )
         else:
             # The record ends with the stop test that ended the loop.
             start = time.time()

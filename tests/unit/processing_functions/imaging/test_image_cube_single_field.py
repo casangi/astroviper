@@ -483,6 +483,30 @@ def test_the_residual_that_tells_of_a_source_that_is_not_cleaned(monkeypatch):
     assert texts == [] and "uncleaned_residual" not in fields
 
 
+def test_the_cycles_end_where_the_model_can_not_change_any_more():
+    """In single precision, without a threshold: the components of the last model update are
+    smaller than the rounding of the pixels of the sky model."""
+    ms_xdt = field.observe()
+
+    def image(max_cycles):
+        img_xds, timing_df, record = field.image(
+            [ms_xdt],
+            cycle_controls={"threshold": 0.0, "max_cycles": max_cycles},
+            single_precision_image=True,
+            restore=False,
+        )
+        return img_xds, timing_df.n_cycles.item(), record
+
+    img_xds, n_cycles, record = image(40)
+    assert 10 < n_cycles < 20
+    for fields in record.values():
+        assert fields["stop_code"].imaging == 4  # no progress
+        assert abs(fields["peakres"][-1]) < 1e-7
+    assert record[(0, 0, 0)]["iter_done"][-2] > 0
+    before_the_last, _, _ = image(n_cycles - 1)
+    assert np.array_equal(img_xds.SKY_MODEL, before_the_last.SKY_MODEL)
+
+
 @pytest.mark.parametrize("noise_threshold, flux", [(5.0, 0.004), (8.0, -0.004)])
 def test_the_automatic_mask_of_a_faint_polarization_plane(noise_threshold, flux):
     """In the first residual the beams bring five times the flux of the source in Stokes V

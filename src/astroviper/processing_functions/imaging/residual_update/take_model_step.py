@@ -55,6 +55,37 @@ def remember_model_step(
     return {"residual": residual.copy(), "model": pixels_and_values}
 
 
+def find_changed_planes(img_xds, previous, image_data_group_model_name="model"):
+    """Which planes of the sky model a model update has changed.
+
+    A deconvolver can find components and change nothing: a component that is smaller than
+    the rounding of its pixel is lost.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image directly after the model update.
+    previous : dict
+        From :func:`remember_model_step`, before it.
+    image_data_group_model_name : str, optional
+        Data group whose ``sky`` is the sky model.
+
+    Returns
+    -------
+    numpy.ndarray of bool, [n_time, n_frequency, n_polarization]
+    """
+    data_group = img_xds.attrs["data_groups"][image_data_group_model_name]
+    models = image_planes(img_xds, data_group)
+    has_changed = np.ones(models.shape[:3], dtype=bool)
+    for plane, (old_pixels, old_values) in previous["model"].items():
+        pixels = np.flatnonzero(models[plane])
+        has_changed[plane] = not (
+            np.array_equal(pixels, old_pixels)
+            and np.array_equal(models[plane].flat[pixels], old_values)
+        )
+    return has_changed
+
+
 def take_model_step(
     img_xds,
     previous,

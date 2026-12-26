@@ -1206,12 +1206,13 @@ def _was_cleaned(cycle_control_state, fields):
     )
 
 
-def _waiting_planes(cycle_control_state, imaging_dict):
+def _waiting_planes(cycle_control_state, imaging_dict, cleaned):
     """The planes that wait for a brighter polarization plane.
 
-    ``imaging_dict`` is the record of a model update. The planes that wait are
-    defined in :func:`record_model_update`; with a
-    ``polarization_threshold_fraction`` of 0 no plane waits.
+    ``imaging_dict`` is the record of a model update, and ``cleaned`` are the
+    planes that it cleaned. The planes that wait are defined in
+    :func:`record_model_update`; with a ``polarization_threshold_fraction`` of
+    0 no plane waits.
 
     Returns
     -------
@@ -1219,11 +1220,6 @@ def _waiting_planes(cycle_control_state, imaging_dict):
     """
     if cycle_control_state["polarization_threshold_fraction"] == 0:
         return set()
-    cleaned = {
-        key
-        for key, fields in imaging_dict.items()
-        if _was_cleaned(cycle_control_state, fields)
-    }
     cleaned_groups = {(key.time, key.chan) for key in cleaned}
     waiting = set()
     for key, fields in imaging_dict.items():
@@ -1751,14 +1747,14 @@ def check_convergence(
        (:func:`resolve_max_cycles`).
     7. No progress (stopcode 4): the plane's last
        ``NO_PROGRESS_MODEL_UPDATES`` model updates made no progress: they
-       subtracted nothing from it, and it did not wait for a brighter
-       polarization plane (:func:`record_model_update`). Such a plane
-       cannot change its residual, so without this stop it would cycle for
-       ever whenever ``threshold`` is 0 and ``max_cycles`` is -1 (for
-       example an all-zero Stokes plane). With a
-       ``polarization_threshold_fraction`` above 0 the stop also comes
-       before a further model update, for all planes of a time and channel
-       that are left, once none of them has a peak above its
+       subtracted nothing from it, or nothing that changed its sky model, and
+       it did not wait for a brighter polarization plane
+       (:func:`record_model_update`). Such a plane cannot change its
+       residual, so without this stop it would cycle for ever whenever
+       ``threshold`` is 0 and ``max_cycles`` is -1 (for example an all-zero
+       Stokes plane). With a ``polarization_threshold_fraction`` above 0 the
+       stop also comes before a further model update, for all planes of a time
+       and channel that are left, once none of them has a peak above its
        ``threshold_per_cycle``: the model update would subtract nothing.
 
     Model update Stopping Criteria:
@@ -1956,6 +1952,7 @@ def record_model_update(
     time: int | None = None,
     pol: int | None = None,
     chan: int | None = None,
+    has_changed=None,
 ) -> None:
     """Book one model update for the stop test after the next residual update.
 
@@ -1976,7 +1973,9 @@ def record_model_update(
     A model update without an iteration makes no progress in a plane. With a
     ``polarization_threshold_fraction`` above 0 this is a model update that
     subtracted no component from the plane: the one iteration Asp reports for a
-    plane that starts below its ``threshold_per_cycle`` does not count.
+    plane that starts below its ``threshold_per_cycle`` does not count. Nor does
+    a model update that left the sky model of the plane as it was
+    (``has_changed``), whatever the deconvolver has counted.
 
     With a fraction above 0 a plane can also wait for a brighter one. It waits
     when nothing was subtracted from it, a component was subtracted from
@@ -2003,6 +2002,10 @@ def record_model_update(
         also ``n_diverged_windows``, ``start_peakres`` and ``peakres``.
     time, pol, chan : int, optional
         Restrict the booking to a selection (otherwise all planes).
+    has_changed : numpy.ndarray of bool, [n_time, n_frequency, n_polarization], optional
+        Whether the sky model of each plane is another one after the model update
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.find_changed_planes`).
+        By default only the counts in ``imaging_dict`` tell.
 
     Raises
     ------
@@ -2011,7 +2014,13 @@ def record_model_update(
         ``MODEL_UPDATE_STOP_DESCRIPTIONS``.
     """
     _ensure_state(cycle_control_state, imaging_dict)
-    waiting = _waiting_planes(cycle_control_state, imaging_dict)
+    cleaned = {
+        key
+        for key, fields in imaging_dict.items()
+        if _was_cleaned(cycle_control_state, fields)
+        and (has_changed is None or has_changed[_key_index(key)])
+    }
+    waiting = _waiting_planes(cycle_control_state, imaging_dict, cleaned)
     for key, fields in imaging_dict.items():
         if not matches(key, time, pol, chan):
             continue
@@ -2019,7 +2028,7 @@ def record_model_update(
         if key in waiting:
             cycle_control_state["zero_iter_model_updates"][idx] = 0
             cycle_control_state["max_entropy"][idx] = np.nan
-        elif _was_cleaned(cycle_control_state, fields):
+        elif key in cleaned:
             cycle_control_state["zero_iter_model_updates"][idx] = 0
         else:
             cycle_control_state["zero_iter_model_updates"][idx] += 1

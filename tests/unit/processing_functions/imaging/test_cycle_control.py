@@ -3908,6 +3908,33 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
                     [codes, [IMAGING_CONTINUE] * 2],
                 )
 
+    def test_a_model_update_that_changes_no_pixel(self):
+        """Stokes I has components, but its sky model stays the same. This is no
+        progress of I, and Q has nothing to wait for."""
+        controller = make_cycle_control_state(
+            max_iter=1000,
+            psf_sidelobe_factor=1.0,
+            polarization_threshold_fraction=0.1,
+        )
+        peaks = np.array([[[1.0, 0.09]]])
+        record = self._record(
+            peaks,
+            start_peakres=peaks,
+            threshold_per_cycle=np.array([0.3, 0.1]),
+            iter_done=np.array([5, 0]),
+            n_point_components=np.array([5, 0]),
+        )
+        for i_has_changed, expected in ((False, 1), (True, 0), (False, 1), (False, 2)):
+            has_changed = np.array([[[i_has_changed, False]]])
+            record_model_update(controller, record, has_changed=has_changed)
+            self.assertEqual(
+                controller["zero_iter_model_updates"][0, 0].tolist(), [expected] * 2
+            )
+        check_convergence(controller, self._record(peaks))
+        self.assertEqual(
+            controller["stop_code_imaging"][0, 0].tolist(), [IMAGING_NO_PROGRESS] * 2
+        )
+
     def test_the_entropy_of_a_waiting_plane_is_not_followed(self):
         """In single precision the residual of a waiting plane changes by
         rounding, and its entropy with it. A fall of the entropy stops Stokes Q

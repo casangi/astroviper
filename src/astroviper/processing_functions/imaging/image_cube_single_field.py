@@ -393,9 +393,12 @@ def image_cube_single_field(
         an all-zero plane cannot keep its channel cycling. With a
         ``polarization_threshold_fraction`` above 0, model updates that subtract
         nothing from a plane count instead, but not while it waits for a
-        brighter polarization plane. The polarization planes of a time and
-        channel that still go on are all stopped at once, before another model
-        update, when none of them has a peak above its ``threshold_per_cycle``.
+        brighter polarization plane. With ``beam_models`` those that leave the
+        sky model of a plane as it was count, too, for example with components
+        smaller than the rounding of its pixels. The polarization planes of a
+        time and channel that still go on are all stopped at once, before
+        another model update, when none of them has a peak above its
+        ``threshold_per_cycle``.
 
         Derived per plane before each model update (not set by the caller):
         ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,
