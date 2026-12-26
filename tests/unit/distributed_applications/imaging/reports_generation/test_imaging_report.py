@@ -174,16 +174,7 @@ def test_many_channels_show_the_values_farthest_from_0():
     run = report_of(xds)
     document = RecordedReport()
     run.add_summary(document)
-    found = {}
-
-    def extremes():
-        for name in ("SKY_RESTORED_PRIMARY_BEAM_CORRECTED", "SKY_RESIDUAL"):
-            image = xds[name].isel(time=0)
-            largest, smallest = image.max("frequency"), image.min("frequency")
-            found[name] = largest.where(largest > -smallest, smallest)
-        return found, "The maps are kept."
-
-    run.add_images(document, extremes)
+    run.add_images(document)
     figures = figures_of(document)
     assert list(figures) == [
         "summary",

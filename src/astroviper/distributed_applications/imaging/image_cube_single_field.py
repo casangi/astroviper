@@ -2413,7 +2413,7 @@ def run_cube_imaging(
 
     # What a report of the run reads besides this dict, with or without
     # report: the keyword arguments of the report function but return_dict,
-    # report and thread_info. The defaults are read here, as only CHAIN
+    # report and figure_formats. The defaults are read here, as only CHAIN
     # functions may read this function's signature (test_kernels_threading).
     kernel_selection = None
     if kernels is not None:
@@ -2453,7 +2453,6 @@ def run_cube_imaging(
                 make_mosaic_report if is_mosaic else make_report,
                 imaging_dict,
                 report=report,
-                thread_info=thread_info,
             )
         )
     return imaging_dict
@@ -2464,7 +2463,6 @@ def run_cube_imaging(
 def make_report(
     return_dict: dict,
     report: str = "html",
-    thread_info: dict | None = None,
     known_sky_image: str | None = None,
     figure_formats: tuple[str, ...] = ("png",),
 ) -> str | None:
@@ -2494,13 +2492,6 @@ def make_report(
         ``"pdf"``, written where a run of the application with this
         ``report`` writes it, or ``"notebook"``, displayed in the calling
         Jupyter notebook.
-    thread_info : dict, optional
-        Thread information for the largest and the smallest value over the channels,
-        which the report of a cube with more than 4 channels makes with
-        :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
-        as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
-        it. ``None`` (default): ``moments`` queries the cluster. The run
-        passes its own ``thread_info``.
     known_sky_image : str, optional
         An image of the known sky in Jy/pixel, as for ``report_known_sky_image`` of the
         application. ``None`` (default): the ``report_known_sky_image`` of the run.
@@ -2516,7 +2507,7 @@ def make_report(
         The path of the report written, ``<name>_report.html`` or
         ``<name>_report.pdf`` next to the image store (``cube.img.zarr``
         gives ``cube.img_report.html``), replacing a report there; its figures as
-        files, and the maps that it makes, are in ``<name>_report_files``.
+        files are in ``<name>_report_files``.
         ``None`` for ``"notebook"``.
 
     Raises
@@ -2524,11 +2515,10 @@ def make_report(
     toolviper.utils.parameter.ParameterError
         A ``ValueError``, from the ``"make_report"`` block of the module's
         schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``,
-        ``thread_info`` is not a dict or ``None``, ``known_sky_image`` is not a
-        str or ``None``, ``figure_formats`` holds something else than ``"png"`` and
-        ``"pdf"``, or ``return_dict`` is not a dict holding ``"report_arguments"`` (not
-        a return dict of the application, or one of an AstroVIPER without this
-        function).
+        ``known_sky_image`` is not a str or ``None``, ``figure_formats`` holds something
+        else than ``"png"`` and ``"pdf"``, or ``return_dict`` is not a dict holding
+        ``"report_arguments"`` (not a return dict of the application, or one of an
+        AstroVIPER without this function).
 
     See Also
     --------
@@ -2594,7 +2584,6 @@ def make_report(
     return image_cube_single_field_report(
         return_dict,
         report=report,
-        thread_info=thread_info,
         figure_formats=figure_formats,
         **arguments,
     )

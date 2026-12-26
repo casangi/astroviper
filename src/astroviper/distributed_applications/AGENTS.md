@@ -109,9 +109,11 @@ There are two levels: the tasks of the graph, and the threads of one task.
   a comparison in a script.
 - An image can be larger than the memory. A section takes the planes of one channel
   through `RunImages` (`planes`, `image_of`), which reads the other channels of the same
-  chunk of the file with it and keeps them for the next section. Do not copy a plane to
-  change its unit, to leave out pixels or to take the difference of two: a figure takes a
-  `figure_style.py::CalculatedPlane`, which is calculated some rows at a time.
+  chunk of the file with it and keeps them for the next section. What needs all channels
+  takes one of the `blocks_of_channels` after the other, so that each chunk is read once.
+  Do not copy a plane to change its unit, to leave out pixels or to take the difference of
+  two: a figure takes a `figure_style.py::CalculatedPlane`, which is calculated some rows at
+  a time.
 - A figure of a report is also a picture for a memo. A reader who sees only this
   picture must understand it. Thus:
   - Make it with `page_figure` and `finish_figure`. It is 7 inches wide, with

@@ -765,6 +765,41 @@ class RunImages:
         ends = np.cumsum(sizes).tolist()
         return [slice(end - size, end) for end, size in zip(ends, sizes, strict=True)]
 
+    def farthest_from_zero(self, name):
+        """The value of each pixel of an image that is farthest from 0 over the channels,
+        with its sign.
+
+        Each chunk of the file is read once and its channels are taken one after the other:
+        the memory holds the channels of one chunk, twice while they are read, and two
+        images.
+
+        Parameters
+        ----------
+        name : str
+            Of the variable.
+
+        Returns
+        -------
+        xarray.DataArray, (polarization, l, m)
+            In memory; NaN where no channel has a value.
+        """
+        image = self.images[name].transpose(self.axis, ..., "l", "m")
+        extremes = []
+
+        def take(channels):
+            for planes in channels:
+                if not extremes:
+                    extremes.extend([planes.copy(), planes.copy()])
+                    continue
+                for extreme, farther in zip(extremes, (np.fmax, np.fmin), strict=True):
+                    farther(extreme, planes, out=extreme)
+
+        for block in self.blocks_of_channels(name):
+            take(image.isel({self.axis: block}).values)
+        for largest, smallest in zip(*extremes, strict=True):
+            np.copyto(largest, smallest, where=-smallest > largest)
+        return image.isel({self.axis: 0}, drop=True).copy(data=extremes[0])
+
     def beam(self, channel):
         """The restoring beam of a channel, ``[major, minor, position angle]`` in rad.
 

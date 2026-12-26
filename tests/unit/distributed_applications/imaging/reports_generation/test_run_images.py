@@ -1,9 +1,12 @@
 """Unit tests for the images of a run as the sections of its report take them
 (astroviper.distributed_applications.imaging.reports_generation.run_images)."""
 
+import tracemalloc
+
 import numpy as np
 import pytest
 import xarray as xr
+from dask.array import map_blocks
 from scipy.stats import norm
 
 from astroviper.distributed_applications.imaging.reports_generation import run_images
@@ -82,6 +85,47 @@ def test_blocks_of_channels_are_the_chunks_of_the_image():
     assert blocks == [slice(0, 2), slice(2, 4), slice(4, 5)]
     channels = images.blocks_of_channels("SKY_MODEL")
     assert channels == [slice(channel, channel + 1) for channel in range(5)]
+
+
+def test_values_farthest_from_0_over_the_channels():
+    """With their sign, and without the pixels that have no value. Each chunk is read once,
+    and the memory never holds more than two images and one chunk, twice while it is
+    read."""
+    rng = np.random.default_rng(8)
+    n_channel, shape = 7, (2, 400, 300)
+    values = rng.normal(size=(1, n_channel, *shape)).astype(np.float32)
+    values[0, [0, 3], 0, 5, 7], values[0, 2, 1, 8, 9] = np.nan, -9.0
+    values[0, :, 1, 1, 1] = np.nan
+    reads = []
+
+    def read(block_info=None):
+        (_, (start, stop), *_) = block_info[None]["array-location"]
+        reads.append((start, stop))
+        return values[:, start:stop].copy()
+
+    chunks = [(1,), (3, 3, 1), *((size,) for size in shape)]
+    image = map_blocks(
+        read, chunks=chunks, dtype=values.dtype, meta=np.empty((0,) * 5, values.dtype)
+    )
+    coords = {
+        "frequency": 3e9 + 1e7 * np.arange(n_channel),
+        "polarization": ["I", "V"],
+        "l": -ARCSEC * np.arange(shape[1]),
+        "m": ARCSEC * np.arange(shape[2]),
+    }
+    xds = xr.Dataset({"SKY_RESIDUAL": (DIMS, image)}, coords)
+    images = RunImages(xds, primary_beam_limit=LIMIT)
+    tracemalloc.start()
+    found = images.farthest_from_zero("SKY_RESIDUAL")
+    _, most = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert found.dims == ("polarization", "l", "m") and found.dtype == values.dtype
+    place = np.nan_to_num(np.abs(values[0])).argmax(axis=0)
+    expected = np.take_along_axis(values[0], place[None], axis=0)[0]
+    np.testing.assert_array_equal(found, expected)
+    assert np.isnan(found[1, 1, 1]) and found[1, 8, 9] == -9.0
+    assert sorted(reads) == [(0, 3), (3, 6), (6, 7)]
+    assert most < 1.05 * (2 + 2 * 3) * found.nbytes
 
 
 @pytest.mark.parametrize("n_kept, is_kept", [(3, False), (4, True)])

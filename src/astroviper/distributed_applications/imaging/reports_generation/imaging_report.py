@@ -537,10 +537,10 @@ def statistic_of(statistics, image, name, channel):
 # --------------------------------------------------------------------------------------
 
 
-def add_images(document, images, channel, sources, extremes=None):
+def add_images(document, images, channel, sources):
     """The images of each Stokes plane: in each channel of an image with at most
-    :data:`MAX_CHANNELS_WITH_IMAGES`, else in the channel with the most flux and the
-    largest values over the channels; and the primary beam.
+    :data:`MAX_CHANNELS_WITH_IMAGES`, else in the channel with the most flux and, of each
+    pixel, the value that is farthest from 0 over the channels; and the primary beam.
 
     Parameters
     ----------
@@ -550,9 +550,6 @@ def add_images(document, images, channel, sources, extremes=None):
         The channel with the most flux, which the summary shows.
     sources : Sources or None
         Those of this channel.
-    extremes : tuple of dict and str, optional
-        ``{name: planes (polarization, l, m)}``: of each image the value that is farthest
-        from 0 over the channels, with its sign; and a caption for the figure.
     """
     from astroviper.distributed_applications.reports.report import guarded
 
@@ -568,7 +565,8 @@ def add_images(document, images, channel, sources, extremes=None):
     if missing:
         document.note(f"The run did not keep {and_text(missing)}.")
     channels = [channel]
-    if images.n_channels <= MAX_CHANNELS_WITH_IMAGES:
+    has_all = images.n_channels <= MAX_CHANNELS_WITH_IMAGES
+    if has_all:
         channels = list(range(images.n_channels))
     if not shown_images(images):
         channels = []
@@ -589,14 +587,13 @@ def add_images(document, images, channel, sources, extremes=None):
             shown,
             shown != channel,
         )
-    if extremes:
+    if channels and not has_all and images.axis == "frequency":
         guarded(
             document,
             "The figure of the largest values over the channels",
-            _add_extremes,
+            _add_largest_over_the_channels,
             images,
             channel,
-            *extremes,
         )
     if images.phase_centers is not None:
         from astroviper.distributed_applications.imaging.reports_generation.mosaic_report import (
@@ -691,27 +688,29 @@ def _add_images_of_channel(document, images, channel, with_sky):
         )
 
 
-def _add_extremes(document, images, channel, extremes, caption):
+def _add_largest_over_the_channels(document, images, channel):
     """The figure of the values that are farthest from 0 over the channels."""
+    from astroviper.distributed_applications.reports.figure_style import count_text
+
+    names = shown_images(images)
     # The primary beam is narrowest at the highest frequency.
     frequency = images.without_empty_channels(images.frequency)
     document.figure(
         draw_planes(
-            extremes,
+            {name: images.farthest_from_zero(name) for name in names},
             images,
             channel,
             "The largest value over the channels",
             subtitle_of(
                 images,
                 "The value of each pixel that is farthest from 0 in "
-                f"{images.n_channels} channels, with its sign",
-                extremes,
+                f"{count_text(images.n_channels, 'channels')}, with its sign",
+                names,
             ),
             _beam_or_none(images, channel) if images.beams_are_the_same else None,
             beam_channel=int(np.nanargmax(frequency)),
         ),
         "largest_value_over_the_channels",
-        caption=caption,
     )
 
 

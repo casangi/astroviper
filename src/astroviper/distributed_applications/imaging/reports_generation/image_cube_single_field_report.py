@@ -4,15 +4,6 @@ from __future__ import annotations
 
 import os
 
-# The value of these images that is farthest from 0 over the channels is drawn for an image
-# with many channels. The apparent restored image takes the place of the corrected one when
-# only it was kept.
-_IMAGES_OVER_THE_CHANNELS = (
-    ("sky_restored_primary_beam_corrected", "sky_restored"),
-    ("sky_residual",),
-    ("sky_model",),
-)
-
 
 def image_cube_single_field_report(
     return_dict,
@@ -20,7 +11,6 @@ def image_cube_single_field_report(
     report="html",
     output_image_format="zarr",
     image_data_variables_keep=None,
-    thread_info=None,
     restoring_beam=None,
     planes_without_fit=None,
     parameters=None,
@@ -82,8 +72,6 @@ def image_cube_single_field_report(
         variable: the restoring beams are those in the file of the restored
         image, and the fits of the point spread function are found in its own
         file or with the list.
-    thread_info : dict, optional
-        Passed to ``moments``.
     restoring_beam : list of float, optional
         The run's ``restoring_beam``; ``None`` (default) for a run without one,
         whose channels were each restored with their own PSF fit.
@@ -137,9 +125,7 @@ def image_cube_single_field_report(
     -------
     str or None
         The path of the report written (``<name>_report.html`` or ``.pdf``
-        next to ``image_store``); ``None`` for ``"notebook"``. The moment maps
-        of a cube with many channels are kept in ``<name>_report_files`` next to
-        ``image_store``.
+        next to ``image_store``); ``None`` for ``"notebook"``.
     """
     import datetime
 
@@ -157,7 +143,6 @@ def image_cube_single_field_report(
         add_report_time,
         file_name,
         guarded,
-        report_files_directory,
         report_path,
     )
 
@@ -178,15 +163,6 @@ def image_cube_single_field_report(
         run.compare_with(known_sky_image, fft_backend, processing_function_threads)
     run.read_input()
 
-    def extremes():
-        return _extremes_over_the_channels(
-            image_store,
-            output_image_format,
-            available,
-            report_files_directory(image_store),
-            thread_info,
-        )
-
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     with Report(
         run.title,
@@ -198,7 +174,7 @@ def image_cube_single_field_report(
     ) as document:
         run.add_summary(document)
         run.add_comparison(document)
-        run.add_images(document, extremes)
+        run.add_images(document)
         run.add_quality(document)
         run.add_convergence(document)
         run.add_method(document, kernels, parameter_defaults, kernel_selection)
@@ -256,72 +232,6 @@ def _available_variables(image_store, output_image_format, image_data_variables_
     import xarray as xr
 
     return {str(name).lower() for name in xr.open_zarr(image_store).data_vars}
-
-
-def _moment_input(image_store, output_image_format, key):
-    """``(input_image_store, image_data_group_in_name, image_data_group_in_role)``
-    of ``moments`` for the image variable ``key``."""
-    if output_image_format == "fits":
-        return os.path.join(image_store, key.upper() + ".fits"), "base", "sky"
-    from astroviper.utils.io.image_store import imaging_data_variable_data_group_roles
-
-    group, role = imaging_data_variable_data_group_roles[key]
-    return image_store, group, role
-
-
-def _extremes_over_the_channels(
-    image_store, output_image_format, available, files_directory, thread_info
-):
-    """The value of each pixel that is farthest from 0 over the channels, with its sign.
-
-    :func:`~astroviper.distributed_applications.image_analysis.moments.moments` makes the
-    maps of the largest and of the smallest value, which are kept in ``files_directory``.
-
-    Returns
-    -------
-    extremes : dict
-        ``{image variable: planes (polarization, l, m)}``.
-    caption : str
-        Where the maps are.
-    """
-    import xarray as xr
-
-    from astroviper.distributed_applications.image_analysis.moments import moments
-    from astroviper.distributed_applications.reports.report import file_name
-
-    extremes, stores = {}, []
-    for keys in _IMAGES_OVER_THE_CHANNELS:
-        key = next((key for key in keys if key in available), None)
-        if key is None:
-            continue
-        input_image_store, group, role = _moment_input(
-            image_store, output_image_format, key
-        )
-        # A store name ending in .img.zarr is the store written.
-        store = os.path.join(files_directory, f"extremes_of_{key}.img.zarr")
-        moments(
-            input_image_store=input_image_store,
-            moments_image_store=store,
-            moments=["maximum", "minimum"],
-            moment_axis="frequency",
-            image_data_group_in_name=group,
-            image_data_group_in_role=role,
-            thread_info=thread_info,
-            overwrite=True,
-        )
-        maps = xr.open_zarr(store).isel(time=0, frequency=0, drop=True)
-        largest = maps["SKY_MOMENT_MAXIMUM"].load()
-        smallest = maps["SKY_MOMENT_MINIMUM"].load()
-        extremes[key.upper()] = xr.where(-smallest > largest, smallest, largest)
-        stores.append(os.path.join(file_name(files_directory), file_name(store)))
-    if not extremes:
-        return None
-    return (
-        {name: planes.transpose(..., "l", "m") for name, planes in extremes.items()},
-        "The maps of the largest and of the smallest value over the channels are kept in "
-        + ", ".join(stores)
-        + ".",
-    )
 
 
 def _open_images(image_store, output_image_format, available, planes_without_fit=None):

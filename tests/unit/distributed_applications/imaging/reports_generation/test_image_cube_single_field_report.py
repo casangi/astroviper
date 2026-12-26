@@ -243,7 +243,7 @@ def test_html_report_of_a_monitored_single_task_run(
 def test_report_of_a_cube_of_many_channels(processing_set, tmp_path, report_figures):
     """More channels than pictures: the channel with the most flux, the values that are
     farthest from 0 over the channels, and curves against the frequency. The model is not
-    kept, and the maps of the extremes stay beside the report."""
+    kept."""
     image_store = str(tmp_path / "cube.img.zarr")
     result = _image(
         processing_set,
@@ -274,21 +274,6 @@ def test_report_of_a_cube_of_many_channels(processing_set, tmp_path, report_figu
     assert "in 6 channels, with its sign" in " ".join(
         report_figures["largest_value_over_the_channels"][1].split()
     )
-    stored = xr.open_zarr(image_store).isel(time=0)
-    for name in ("SKY_RESIDUAL", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"):
-        maps = xr.open_zarr(
-            tmp_path / f"cube.img_report_files/extremes_of_{name.lower()}.img.zarr"
-        )
-        np.testing.assert_allclose(
-            maps["SKY_MOMENT_MAXIMUM"].values[0, 0],
-            stored[name].max("frequency").values,
-            rtol=1e-6,
-        )
-        np.testing.assert_allclose(
-            maps["SKY_MOMENT_MINIMUM"].values[0, 0],
-            stored[name].min("frequency").values,
-            rtol=1e-6,
-        )
 
 
 def test_no_report(processing_set, tmp_path):
@@ -415,7 +400,7 @@ def test_report_after_the_run(processing_set, tmp_path):
     # for a mosaic
     assert set(result["report_arguments"]) == set(
         signature(image_cube_single_field_report).parameters
-    ) - {"return_dict", "report", "thread_info", "application_name", "figure_formats"}
+    ) - {"return_dict", "report", "application_name", "figure_formats"}
     copied = pickle.loads(pickle.dumps(result))
     path = make_report(copied)
     assert copied.keys() == result.keys() and copied["report"] is None  # not modified

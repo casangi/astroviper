@@ -295,27 +295,15 @@ class RunReport:
             self.sources,
         )
 
-    def add_images(self, document, extremes=None):
+    def add_images(self, document):
         """The images and the brightest sources.
-
-        ``extremes`` is a function without arguments that makes the values farthest from 0
-        over the channels
-        (:func:`~astroviper.distributed_applications.imaging.reports_generation.imaging_report.add_images`)
-        with a sentence on them; it is called for an image with many channels.
 
         Parameters
         ----------
         document : Report
-        extremes : callable, optional
         """
         images = self.images
-        many = images.n_channels > imaging_report.MAX_CHANNELS_WITH_IMAGES
-        found = None
-        if many and extremes is not None:
-            found = guarded(
-                document, "The largest values over the channels", lambda _: extremes()
-            )
-        imaging_report.add_images(document, images, self.channel, self.sources, found)
+        imaging_report.add_images(document, images, self.channel, self.sources)
         if "phase centres" in self._problems:
             document.note(self._problems["phase centres"])
         if (

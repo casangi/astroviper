@@ -1344,7 +1344,6 @@ def image_cube_mosaic(
 def make_report(
     return_dict: dict,
     report: str = "html",
-    thread_info: dict | None = None,
     known_sky_image: str | None = None,
     figure_formats: tuple[str, ...] = ("png",),
 ) -> str | None:
@@ -1365,13 +1364,6 @@ def make_report(
         ``"pdf"``, written where a run of the application with this
         ``report`` writes it, or ``"notebook"``, displayed in the calling
         Jupyter notebook.
-    thread_info : dict, optional
-        Thread information for the largest and the smallest value over the channels,
-        which the report of a cube with more than 4 channels makes with
-        :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
-        as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
-        it. ``None`` (default): ``moments`` queries the cluster. The run
-        passes its own ``thread_info``.
     known_sky_image : str, optional
         An image of the known sky in Jy/pixel, as for ``report_known_sky_image`` of the
         application. ``None`` (default): the ``report_known_sky_image`` of the run.
@@ -1398,7 +1390,6 @@ def make_report(
     return image_cube_single_field_report(
         return_dict,
         report=report,
-        thread_info=thread_info,
         figure_formats=figure_formats,
         application_name="image_cube_mosaic",
         **arguments,
