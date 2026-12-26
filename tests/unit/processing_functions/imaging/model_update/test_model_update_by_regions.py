@@ -254,6 +254,52 @@ def test_a_region_that_diverges_does_not_stop_the_others():
     assert results["iterations_performed"] == [0] and not model.any()
 
 
+@pytest.mark.parametrize("rms, n_best", [((0.07, 0.05, 0.2), 2), ((0.08, 0.1), 0)])
+def test_only_a_window_that_diverges_has_a_history(rms, n_best, monkeypatch):
+    """The stand-in changes all that it gets, and in the window of the first source it
+    diverges. There the RMS is 0.074 before the first iteration."""
+    calls = []
+
+    class Deconvolver:
+        subtracts_double_size_psf = False
+
+        @staticmethod
+        def deconvolve(residual_cube, model_cube, mask_cube, deconvolve_params, **_):
+            limit = deconvolve_params["max_iter_per_cycle_updated"]
+            with_history = deconvolve_params["record_iteration_history"]
+            peak = np.unravel_index(np.argmax(residual_cube), residual_cube.shape)
+            largest, n_masked = residual_cube[peak], np.count_nonzero(mask_cube)
+            calls.append((largest, n_masked, model_cube.max(), limit, with_history))
+            diverges = largest == 1.0
+            n_iter = min(limit, len(rms) if diverges else 1)
+            residual_cube[:], model_cube[:], mask_cube[:] = 0.0, 0.0, False
+            model_cube[peak] = 0.01 * n_iter
+            shape = residual_cube.shape[:3]
+            return {
+                "iterations_performed": np.full(shape, n_iter),
+                "stop_code": np.full(shape, 4 if diverges else 2),
+                "n_point_components": np.full(shape, n_iter),
+                "iteration_residual_rms": [[[rms]]],
+            }
+
+    monkeypatch.setitem(DECONVOLVERS, "changes_all", Deconvolver)
+    sky = {A: 1.0, C: 0.6}
+    _, model, results = _clean(_point_psfs(), [400], "changes_all", sky=sky)
+    n_pixel = 15 * 18
+    assert calls == [
+        (1.0, n_pixel, 0.0, 200, False),
+        (1.0, n_pixel, 0.0, 200, True),
+        (1.0, n_pixel, 0.0, n_best, False),
+        (pytest.approx(0.6), n_pixel, 0.0, 400 - n_best, False),
+    ]
+    assert model[(0, *A)] == pytest.approx(0.01 * n_best)
+    assert model[(0, *C)] == pytest.approx(0.01)
+    assert results["iterations_performed"] == [n_best + 1]
+    assert results["n_point_components"] == [n_best + 1]
+    assert results["stop_code"] == [MODEL_UPDATE_DIVERGENCE]
+    assert results["n_diverged_windows"] == [1]
+
+
 def _deconvolve(residual, model, monkeypatch, **levels):
     """One model update of an image with the squares, whose third one has the PSF that
     diverges. ``residual`` and ``model`` are the fluxes of single pixels. Returns the
@@ -434,28 +480,31 @@ def test_no_square_takes_the_iterations_of_the_others(
     ],
 )
 def test_the_stop_code_of_a_plane(of_squares, of_plane, monkeypatch):
-    calls = iter(of_squares)
+    calls, of_square = iter(of_squares), []
 
     class Deconvolver:
         subtracts_double_size_psf = False
 
         @staticmethod
         def deconvolve(residual_cube, deconvolve_params, **_):
-            # A window that diverged is cleaned again, without a history.
-            is_first = deconvolve_params["record_iteration_history"]
-            n_iter, code = next(calls) if is_first else (1, 1)
+            # A window that diverges is cleaned again with a history, and then up to the
+            # smallest RMS, here that before the first iteration.
+            limit = deconvolve_params["max_iter_per_cycle_updated"]
+            if limit > 0 and not deconvolve_params["record_iteration_history"]:
+                of_square[:] = next(calls)
+            n_iter, code = min(limit, of_square[0]), of_square[1]
             shape = residual_cube.shape[:3]
             return {
                 "iterations_performed": np.full(shape, n_iter),
                 "stop_code": np.full(shape, code),
-                "n_point_components": np.full(shape, n_iter - 1),
+                "n_point_components": np.full(shape, 2 * n_iter),
                 "iteration_residual_rms": [[[np.ones(n_iter)]]],
             }
 
     monkeypatch.setitem(DECONVOLVERS, "of_squares", Deconvolver)
     _, _, results = _clean(_point_psfs(), [100], deconvolver="of_squares")
     assert list(calls) == [], "each of these squares must be cleaned once"
-    n_iter = sum(1 if code == MODEL_UPDATE_DIVERGENCE else n for n, code in of_squares)
+    n_iter = sum(n for n, code in of_squares if code != MODEL_UPDATE_DIVERGENCE)
     assert results["stop_code"] == [of_plane]
     assert results["iterations_performed"] == [n_iter]
-    assert results["n_point_components"] == [n_iter - len(of_squares)]
+    assert results["n_point_components"] == [2 * n_iter]

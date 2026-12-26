@@ -476,6 +476,27 @@ class TestDeconvolve:
             )
             assert np.all(history["iteration_component_scale"] >= -1)
 
+    def test_recording_changes_no_result_of_asp(self):
+        """A region of a mosaic that diverges is cleaned again up to the best
+        iteration of its history (model_update_by_regions.py)."""
+        images = []
+        for record in (False, True):
+            xds = _image_dataset()
+            deconvolve(
+                img_xds=xds,
+                deconvolver="asp",
+                deconvolve_params={
+                    "gain": GAIN,
+                    "max_iter": 40,
+                    "record_iteration_history": record,
+                },
+            )
+            images.append(
+                np.stack([xds[n].values for n in ("SKY_MODEL", "SKY_RESIDUAL")])
+            )
+        assert np.any(images[0][0])
+        np.testing.assert_array_equal(*images)
+
     def test_asp_clean_records_the_history(self):
         cube = _residual()[None, None, None]
         result = asp_clean(

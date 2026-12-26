@@ -58,8 +58,8 @@ def model_update_by_regions(
     each axis. Without it, a component away from the centre would keep its side lobes at the
     far side of the window, where they would be cleaned as sources.
 
-    A window in which the deconvolver diverges is cleaned once more, up to the iteration
-    that left the smallest RMS of the residual inside the mask. Only this second run counts.
+    A window in which the deconvolver diverges is cleaned again, up to the iteration that
+    left the smallest RMS of the residual inside the mask. The counts are those of this run.
 
     Parameters
     ----------
@@ -113,8 +113,12 @@ def model_update_by_regions(
     def clean(
         params, residual, psf, model, mask, max_iter, threshold, with_history=False
     ):
-        """The counts and the stop code, and the RMS inside the mask after each iteration."""
+        """The counts and the stop code, and with a history the RMS inside the mask before
+        the first iteration and after each of them."""
         shape = (2 if has_double_size_psf else 1) * np.array(residual.shape)
+        rms = []
+        if with_history:
+            rms.append(np.sqrt(np.mean(residual[mask > 0.99] ** 2, dtype=float)))
         results = DECONVOLVERS[deconvolver].deconvolve(
             residual_cube=residual[None, None, None],
             psf_cube=cut_psf(psf, shape).astype(residual.dtype)[None, None, None],
@@ -135,7 +139,8 @@ def model_update_by_regions(
             for name in ("iterations_performed", "stop_code", *COMPONENT_COUNT_FIELDS)
             if name in results
         }
-        rms = results["iteration_residual_rms"][0][0][0] if with_history else ()
+        if with_history:
+            rms.extend(results["iteration_residual_rms"][0][0][0])
         return counts, rms
 
     planes = residual_cube.shape[:3]
@@ -269,23 +274,15 @@ def _clean_plane(
         if len(squares) == 1:
             found, _ = clean(residual, psf, model, mask, n_iter, threshold)
         else:
-            start, stop, border = _limits_of_window(
+            limits = _limits_of_window(
                 first[square], last[square], residual.shape, with_border
             )
-            part, part_mask = _window(residual, mask, start, stop, border)
-            components = np.zeros_like(part)
-            found, rms = clean(
-                part, psf, components, part_mask, n_iter, threshold, True
+            found, components = _clean_window(
+                clean, residual, mask, limits, psf, n_iter, threshold
             )
             if found["stop_code"] == MODEL_UPDATE_DIVERGENCE:
-                part, part_mask = _window(residual, mask, start, stop, border)
-                components[:] = 0.0
-                rms_before = np.sqrt(np.mean(part[part_mask > 0.99] ** 2, dtype=float))
-                n_iter = np.nanargmin([rms_before, *rms])
-                kept, _ = clean(part, psf, components, part_mask, n_iter, threshold)
-                found = {**kept, "stop_code": found["stop_code"]}
                 total["n_diverged_windows"] += 1
-            start = start - border
+            start = limits[0] - limits[2]
             components = components[
                 _slices(first[square] - start, last[square] - start)
             ]
@@ -323,6 +320,31 @@ def _clean_plane(
         is_same = len(set(codes)) == 1
         total["stop_code"] = codes[0] if is_same else MODEL_UPDATE_ALGORITHM
     return total
+
+
+def _clean_window(clean, residual, mask, limits, psf, n_iter, threshold):
+    """Clean the window with the ``limits`` from :func:`_limits_of_window`, and leave the
+    residual as it is. Returns the counts and the stop code, and the components with those
+    in the border.
+
+    Only a window that diverges is cleaned with a history of the iterations: the kernel for
+    the graphics card records none.
+    """
+
+    def run(n_iter, with_history=False):
+        part, part_mask = _window(residual, mask, *limits)
+        components = np.zeros_like(part)
+        found, rms = clean(
+            part, psf, components, part_mask, n_iter, threshold, with_history
+        )
+        return found, components, rms
+
+    found, components, _ = run(n_iter)
+    if found["stop_code"] == MODEL_UPDATE_DIVERGENCE:
+        *_, rms = run(n_iter, with_history=True)
+        found, components, _ = run(int(np.nanargmin(rms)))
+        found["stop_code"] = MODEL_UPDATE_DIVERGENCE
+    return found, components
 
 
 def _window(residual, mask, start, stop, border):
