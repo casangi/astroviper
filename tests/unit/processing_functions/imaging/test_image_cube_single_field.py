@@ -851,22 +851,27 @@ def test_a_degridder_predicts_the_faint_pixels(basis, gridder, jones_matrices):
 
 def test_the_automatic_mask_has_the_sources_of_both_signs():
     """Each of Q, U and V has positive and negative sources. With a mask of the positive
-    ones the model misses the others."""
+    ones the model misses the others, but the strongest positive one keeps its flux."""
     default, without_negative = (
-        field.errors(
-            field.image(
-                [_observation("circular")],
-                gridder="direct_fourier_transform",
-                auto_mask_params=auto_mask_params,
-            )[0]
-        )
+        field.image(
+            [_observation("circular")],
+            gridder="direct_fourier_transform",
+            auto_mask_params=auto_mask_params,
+        )[0]
         for auto_mask_params in ({}, {"negative_threshold": 0.0})
     )
-    assert max(_largest(default).values()) < 1e-6, default
-    strongest_negative = -np.min([flux for _, flux in field.SOURCES], axis=0)[1:]
-    np.testing.assert_allclose(
-        without_negative["model"][0, 1:], strongest_negative, rtol=1e-3
+    error = _largest(field.errors(default))
+    assert max(error.values()) < 1e-6, error
+    pixels, fluxes = zip(*field.SOURCES, strict=True)
+    fluxes = np.array(fluxes)
+    right, found = (
+        np.array([img_xds.SKY_MODEL.values[0, 0, :, *pixel] for pixel in pixels])
+        for img_xds in (default, without_negative)
     )
+    np.testing.assert_allclose(found[fluxes < 0.0], 0.0, atol=1e-4)
+    for polarization in (1, 2, 3):
+        strongest = np.argmax(fluxes[:, polarization]), polarization
+        assert found[strongest] == pytest.approx(right[strongest], rel=0.1)
 
 
 def _around(sources):

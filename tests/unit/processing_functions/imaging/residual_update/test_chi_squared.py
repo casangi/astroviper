@@ -216,8 +216,8 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
 ):
     """Nine equal antennas follow a field through the zenith for 14 minutes. Their beams make
     half a turn there, and the uv coverage is thin. The images do not tell that the sky model
-    gets worse. With one level of the cleaning every change of it is taken as a whole, and
-    with two levels the last one of Stokes I is shortened."""
+    gets worse. With one level of the cleaning the best one comes from a change that was taken
+    as a whole, and with two levels from one that was shortened."""
     center = (1.0, 0.6)
     ms_xdt = field.observe(
         beam_model_map=(0,) * 9,
@@ -240,20 +240,21 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
 
     img_xds, timing_df, record = image(40)
     fields = record[0, 0, 0]
-    n_best = fields["n_model_updates_kept"]
-    assert 10 < n_best and timing_df.n_cycles.item() == n_best + 2
+    n_best, n_cycles = fields["n_model_updates_kept"], timing_df.n_cycles.item()
+    assert 5 < n_best <= n_cycles - 2 < 38
     # One value for the residual update before each model update, and one for the last.
     values = fields["chi_squared"]
-    assert fields["n_valid"] == [ms_xdt.VISIBILITY.size] * (n_best + 3)
-    assert np.argmin(values[:-1]) == n_best and values[-1] == values[n_best]
-    assert values[n_best] < largest_part * values[0]
-    steps = [of_plane["model_step"] for of_plane in record.values()]
-    assert (steps[0] == 1.0) == (refinement_fraction is None) and steps[1:] == [1.0] * 3
+    assert fields["n_valid"] == [ms_xdt.VISIBILITY.size] * (n_cycles + 1)
+    assert np.argmin(fields["chi_squared_kept"][:-1]) == n_best
+    assert values[-1] < largest_part * values[0]
     for key, of_plane in record.items():
         assert of_plane["stop_code"].imaging == 5, key
         assert of_plane["chi_squared"] == values
 
     best_xds, _, best_record = image(n_best)
     assert "n_model_updates_kept" not in best_record[0, 0, 0]
+    assert best_record[0, 0, 0]["chi_squared"][-1] == values[-1]
+    steps = [of_plane["model_step"] for of_plane in best_record.values()]
+    assert (min(steps) == 1.0) == (refinement_fraction is None)
     for name in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED"):
         np.testing.assert_array_equal(img_xds[name], best_xds[name])

@@ -1124,8 +1124,12 @@ def image_cube_single_field(
           cycles go on (see ``max_cycles_divergence``). In a mosaic with regions
           (``psf_region_size``) the test is made for each of them, a region that
           diverges keeps only the components up to its lowest RMS, and the
-          others are cleaned as before. Default 1, the first
-          such iteration; ``-1`` disables the two limits.
+          others are cleaned as before. Default 1, the first such iteration, and
+          10 with ``beam_models``: in the small mask around one strong source
+          between pixels the RMS can rise in the first iteration although the
+          clean converges. With 10 a model update can spend more iterations on
+          the sidelobes of sources that the clean mask misses; a smaller value,
+          2 or 3, stops it earlier. ``-1`` disables the two limits.
         - ``max_cycles_divergence`` : Divergence stop of the cycle control. A
           plane whose last ``max_cycles_divergence`` model updates all ended
           diverged (see ``max_iter_divergence``) gets no more iterations and

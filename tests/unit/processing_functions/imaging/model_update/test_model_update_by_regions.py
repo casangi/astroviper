@@ -29,6 +29,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_DIVERGENCE,
     MODEL_UPDATE_MAX_ITER_PER_CYCLE,
     MODEL_UPDATE_THRESHOLD_PER_CYCLE,
+    complete_cycle_control_params,
 )
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
@@ -407,6 +408,52 @@ def test_a_step_at_known_sources_that_diverges_in_one_square(monkeypatch):
     assert residual[12, 5] == pytest.approx(0.28) and abs(residual[A]) <= 0.1
     assert fields["model_update_stop_code"] == [MODEL_UPDATE_THRESHOLD_PER_CYCLE]
     assert fields["n_diverged_windows"] == [0] and messages == []
+
+
+def test_the_divergence_limit_of_a_small_mask_around_one_source():
+    """The source lies at the corner of four pixels, and the sky model has 5 % too much of it
+    in these four. This leaves residuals of both signs side by side. In the mask of 197
+    pixels their RMS rises by 4 % in the first iteration, although the clean converges. With
+    the limit 1 nothing is cleaned, in this and in every later model update. With the
+    default of the beam models the region reaches its level. The default still ends a region
+    where each iteration makes the peak 0.5 % larger: it diverges."""
+    l, m = np.arange(-24, 24)[:, None], np.arange(-30, 30)  # noqa: E741
+
+    def response(l_0, m_0):
+        """To a source of 1 Jy: a main lobe of 3 pixels on a wide foot of 12 pixels."""
+        exponent = -4 * np.log(2) * ((l - l_0) ** 2 + (m - m_0) ** 2)
+        return 0.7 * np.exp(exponent / 3**2) + 0.3 * np.exp(exponent / 12**2)
+
+    four = sum(response(*pixel) for pixel in ((0, 0), (0, 1), (1, 0), (1, 1)))
+    left = response(0.5, 0.5) - 1.05 / 4 * four
+    point = np.where((l == 0) & (m == 0), 1.0, 0.0)
+    wrong_sidelobe = point - 10.05 * np.where((l == 0) & (m == 1), 1.0, 0.0)
+    level = 0.5 * abs(left).max()
+
+    def clean(psf, sky, **controls):
+        """The sky is in the first of two regions."""
+        residual, mask = np.zeros((48, 30), np.float32), np.zeros((48, 30), bool)
+        residual[:24] = sky[12:-12, 15:-15]
+        mask[:24] = (l**2 + m**2 <= 8**2)[12:-12, 15:-15]
+        model = np.zeros_like(residual)
+        results = model_update_by_regions(
+            "hogbom",
+            _region_psfs([psf, psf], [(0, 24, 0, 30), (24, 48, 0, 30)]),
+            *(array[None, None, None] for array in (residual, model, mask)),
+            np.full((1, 1, 1), 1000),
+            np.full((1, 1, 1), level),
+            complete_cycle_control_params({"gain": 0.1, **controls}, wide_field=True),
+        )
+        return abs(residual[mask]).max(), model.any(), results["stop_code"].item()
+
+    peak, has_model, stop_code = clean(response(0, 0), left, max_iter_divergence=1)
+    assert stop_code == MODEL_UPDATE_DIVERGENCE and not has_model
+    assert peak == pytest.approx(2 * level)
+    peak, has_model, stop_code = clean(response(0, 0), left)
+    assert stop_code == MODEL_UPDATE_THRESHOLD_PER_CYCLE and has_model
+    assert peak <= level
+    _, has_model, stop_code = clean(wrong_sidelobe, point)
+    assert stop_code == MODEL_UPDATE_DIVERGENCE and not has_model
 
 
 @pytest.mark.parametrize(

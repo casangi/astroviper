@@ -108,6 +108,18 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # median of 26 fields the largest error was then 0.7 times that with one level, and the rms
     # error 0.9 times.
     "refinement_fraction": 0.1,
+    # The clean mask of a region can be small and hold one strong source between pixels, whose
+    # residuals of both signs stand side by side. The first iteration takes a part of one sign
+    # away and makes the other one stronger: the RMS rises, although the clean converges. A
+    # limit of 1 then ends every model update of this region before it changes anything.
+    # Measured on four mosaics with noise and 40 sources between pixels, up to 5 Jy: with 1
+    # one source of one mosaic kept 7 and 15 mJy in the residual of Q and U, with 10 and -1
+    # less than 1 mJy. In the 2079 regions that reached their level with -1 the RMS was above
+    # the limit of the test for one iteration at most. In a test with one to eight equally
+    # bright sources in tiny masks it was above it for up to 3 and 5 iterations in a row, and
+    # once for 13. The price of 10 is up to 15 times more iterations where a mask misses
+    # sources: the model update goes on with their sidelobes.
+    "max_iter_divergence": 10,
     # Only Stokes I. Asp starts with wide components that have the shape of the residual. In
     # a plane with both signs they add false flux, on the scales that no baseline measures,
     # if only the positive part gets them. Measured without noise on a nebula with structure

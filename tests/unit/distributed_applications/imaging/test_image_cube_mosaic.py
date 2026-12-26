@@ -21,6 +21,9 @@ from astroviper.distributed_applications.imaging.image_cube_mosaic import make_r
 from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
+)
 from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
@@ -180,6 +183,26 @@ def test_the_bits_are_those_of_the_processing_function(run, small_mosaic):
         pf.imaging.image_cube_mosaic(*arguments, **options)
         for name, image in run[0].isel(frequency=[channel]).data_vars.items():
             np.testing.assert_array_equal(image, arguments[1][name], err_msg=name)
+
+
+def test_the_divergence_limit_of_the_deconvolver(small_mosaic, tmp_path, monkeypatch):
+    """The default of the beam models."""
+    limits = []
+
+    class Deconvolver(DECONVOLVERS["hogbom"]):
+        @staticmethod
+        def deconvolve(deconvolve_params, **_):
+            limits.append(deconvolve_params["max_iter_divergence"])
+            raise InterruptedError
+
+    monkeypatch.setitem(DECONVOLVERS, "hogbom", Deconvolver)
+    with pytest.raises(InterruptedError):
+        image(
+            small_mosaic,
+            tmp_path / "none.img.zarr",
+            n_mapping_parallelism={"frequency": 1},
+        )
+    assert limits == [10]
 
 
 def test_one_task_that_reads_with_xradio(run, small_mosaic, tmp_path):

@@ -31,6 +31,9 @@ from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_data_group,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
+)
 from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     samples_on_uv_grid,
     uv_grid_of_image,
@@ -339,6 +342,31 @@ def test_options_lead_to_the_same_sky():
     for fields in record.values():
         history = fields["iteration_peak_residual"]
         assert [len(cycle) for cycle in history] == list(fields["iter_done"])
+
+
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+def test_the_divergence_limit_of_the_deconvolver(
+    deconvolver, region_psfs_made_once, monkeypatch
+):
+    """The default of the beam models, and the value of a user."""
+    limits = []
+
+    class Deconvolver(DECONVOLVERS[deconvolver]):
+        @staticmethod
+        def deconvolve(deconvolve_params, **_):
+            limits.append(deconvolve_params["max_iter_divergence"])
+            raise InterruptedError
+
+    monkeypatch.setitem(DECONVOLVERS, deconvolver, Deconvolver)
+    for controls in ({}, {"max_iter_divergence": 2}):
+        with pytest.raises(InterruptedError):
+            mosaic.image(
+                [_observation("circular")],
+                center=CENTERS["circular"],
+                cycle_controls=controls,
+                deconvolver=deconvolver,
+            )
+    assert limits == [10, 2]
 
 
 def test_the_automatic_mask_of_an_image_with_regions(region_psfs_made_once):

@@ -4140,6 +4140,7 @@ def test_defaults_with_beam_models():
         "polarization_threshold_fraction": 0.5,
         "min_psf_fraction": 0.5,
         "refinement_fraction": 0.1,
+        "max_iter_divergence": 10,
         "asp_residual_component_positive_only": None,
     }
     assert complete_cycle_control_params(given, wide_field=False) == given
