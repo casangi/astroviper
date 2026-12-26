@@ -47,7 +47,7 @@ def test_the_blocks_have_every_pixel_once(monkeypatch, image_shape, threads):
     np.testing.assert_array_equal(n_visits, 1)
     expected = remove_padding(ifft_uv_to_lm(uv), image_shape)
     np.testing.assert_allclose(sign * image, expected, rtol=0, atol=1e-16)
-    assert threading.get_ident() not in names and len(names) <= max(1, threads)
+    assert len(names) <= max(1, threads)
 
 
 def test_planes_are_cleared(monkeypatch):

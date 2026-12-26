@@ -6,10 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 _BLOCK_PIXELS = 1 << 16
 
 
-def for_row_blocks(
-    function, shape, processing_function_threads=1, block_pixels=_BLOCK_PIXELS
-):
+def for_row_blocks(function, shape, processing_function_threads=1, block_pixels=None):
     """Call a function with all rows of an image, some of them at a time, in threads.
+
+    With one thread, or with at most two blocks, the calling thread runs the function: to
+    start other threads takes about as long as a block.
 
     Parameters
     ----------
@@ -20,18 +21,20 @@ def for_row_blocks(
     processing_function_threads : int, optional
         Number of threads. A number below 1 gives one thread.
     block_pixels : int, optional
-        Pixels of a block; it has at least one row. A function with many calls of NumPy for
-        each block needs larger ones, because the threads run what is between them one at a
-        time.
+        Pixels of a block, by default 65536; it has at least one row. A function with many
+        calls of NumPy for each block needs larger ones, because the threads run what is
+        between them one at a time.
 
     Raises
     ------
     Exception
         The first error of ``function``.
     """
+    if block_pixels is None:
+        block_pixels = _BLOCK_PIXELS
     n_rows = max(1, block_pixels // shape[1])
     blocks = [slice(row, row + n_rows) for row in range(0, shape[0], n_rows)]
-    if len(blocks) <= 1 or processing_function_threads <= 1:
+    if len(blocks) <= 2 or processing_function_threads <= 1:
         for block in blocks:
             function(block)
         return
