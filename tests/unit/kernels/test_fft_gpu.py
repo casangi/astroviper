@@ -924,8 +924,16 @@ def test_the_modules_callers_run_the_gpu_entries_and_feather_holds_its_own(
     assert callers == ("astroviper.processing_functions.imaging.feather",)
 
 
-def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device):
+def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device, monkeypatch):
+    dtypes, run = [], fft._Convolution.run
+
+    def convolution(call, *args):
+        dtypes.append(call.kind)
+        run(call, *args)
+
+    monkeypatch.setattr(fft._Convolution, "run", convolution)
     assert prewarm.prewarm("fft=gpu")["kernels"] == ["fft"]
+    assert dtypes == [np.float32, np.float64]
     assert ("fft_shift", fft._KERNELS, False) in device._modules
     assert {(64, 64, np.dtype(np.complex128)), (63, 65, np.dtype(np.complex64))} <= set(
         fft._plans

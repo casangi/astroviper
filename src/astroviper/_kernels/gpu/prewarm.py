@@ -8,11 +8,12 @@ creates the CUDA context, compiles the kernels (or loads them from CuPy's
 cache, ``CUPY_CACHE_DIR``) of the GPU implementations that it selects (when
 it selects none, every one whose module is available, :func:`prewarm_kernels`)
 and runs them once, within its ``gpu_memory_limit``: each Hogbom entry for
-each image dtype, on a small cube, each FFT entry for each complex dtype, on
-small planes of even and odd sizes (which loads cuFFT), Asp's ``clean_cube``
-for each image dtype, on a two-plane cube of 64 x 64 that cleans in one long
-Hogbom run on the device (its floor at 0), each gridder entry in each
-production signature, on a small grid (``grid._prewarm_calls``), the DFT's
+each image dtype, on a small cube, each FFT for each complex dtype, on
+small planes of even and odd sizes (which loads cuFFT), a small convolution for
+images of each dtype, Asp's ``clean_cube`` for each image dtype, on a two-plane
+cube of 64 x 64 that cleans in one long Hogbom run on the device (its floor at
+0), each gridder entry in each production signature, on a small grid
+(``grid._prewarm_calls``), the DFT's
 ``dft_predict`` at each cos/sin variant that its "auto" rule can choose on the
 device, for a real and a complex model of 64 x 64 pixels with w != 0
 (``dft.prewarm_call``), each imaging-weight entry for each density-grid dtype
@@ -54,6 +55,7 @@ from astroviper._kernels._switch import (
     parse_kernels,
 )
 from astroviper._kernels.gpu import (
+    _layers,
     _runtime,
     aspclean,
     aw_image,
@@ -190,6 +192,21 @@ def prewarm(kernels=None):
                     call = fft._bind(entry, reference, args, kwargs)
                     # _DoesNotFit: a RuntimeError
                     fft._run(_bound(call, "fft", entry), limit=limit)
+        # The PSFs of a mosaic are in single precision, whatever its images are.
+        psf = np.ones((24, 24), np.float32)
+        convolutions = [
+            fft._Convolution(
+                [np.zeros((64, 64), dtype)],
+                [np.ones((8, 8), dtype)],
+                psf,
+                first=np.zeros(2, int),
+                processing_function_threads=1,
+                fft_backend="scipy",
+            )
+            for dtype in (np.float32, np.float64)
+        ]
+        # RuntimeError unless on the GPU
+        _layers.prewarm(convolutions, "fft", limit)
     if "asp" in kernels:
         for dtype in (np.float32, np.float64):
             # RuntimeError unless on the GPU
