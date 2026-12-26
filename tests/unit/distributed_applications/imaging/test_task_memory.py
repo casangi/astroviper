@@ -326,28 +326,34 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
 
 
 def test_the_degridder_counts_if_the_model_can_have_enough_pixels():
+    """In each of four polarizations Hogbom changes one pixel in each of its 1000 iterations,
+    and Asp can change all 12000."""
     ps_xdt = {"ms_0": measurement_set([2e9], 1, 1, "c8")}
 
-    def needed(**options):
-        return memory_beside_images(
-            ps_xdt,
-            image(),
-            config(deconvolver="hogbom", **options),
-            CUBE_SINGLE_FIELD,
-        )["degridder_bytes"]
+    def needed(deconvolver, prediction, controls=CLEANED, clean_mask=None):
+        arguments = config(
+            deconvolver=deconvolver,
+            visibility_prediction_params=prediction,
+            cycle_control_params=controls,
+            clean_mask=clean_mask,
+        )
+        needs = memory_beside_images(ps_xdt, image(), arguments, CUBE_SINGLE_FIELD)
+        return needs["degridder_bytes"]
 
-    few = {"n_dft_pixels": 100}
-    many = needed(cycle_control_params=CLEANED, visibility_prediction_params=few)
-    kept = 2 * 4 * 1000 * 12
-    assert many > kept + 4 * 100 * 120 * 8
+    def kept(n_pixels):
+        return 2 * 4 * n_pixels * 12
+
+    of_degridder = needed("hogbom", {"n_dft_pixels": 3999}) - kept(1000)
+    assert of_degridder > 4 * 100 * 120 * 8
+    assert needed("hogbom", {"n_dft_pixels": 4000}) == kept(1000)
+    assert needed("asp", {"n_dft_pixels": 11999}) == of_degridder + kept(12000)
+    assert needed("asp", {"n_dft_pixels": 12000}) == kept(12000)
+    assert needed("asp", {"predict": "dft"}) == kept(12000)
     mask = np.arange(100 * 120).reshape(100, 120) < 100
-    for options in (
-        {"clean_mask": mask, "visibility_prediction_params": few},
-        {"visibility_prediction_params": {"predict": "dft"}},
-    ):
-        n_pixels = 100 if "clean_mask" in options else 1000
-        assert needed(cycle_control_params=CLEANED, **options) == 2 * 4 * n_pixels * 12
-    assert needed(visibility_prediction_params=few) == 0
+    for deconvolver in ("hogbom", "asp"):
+        few = {"n_dft_pixels": 100}
+        assert needed(deconvolver, few, clean_mask=mask) == kept(100)
+        assert needed(deconvolver, few, {"max_iter": 0, "max_cycles": -1}) == 0
 
 
 @pytest.mark.parametrize(

@@ -61,10 +61,6 @@ DIRECT_STAGE_IMPORTS = {
     ): "the memory of the deconvolver with the PSFs of the regions, for that of a task",
     (
         "distributed_applications/imaging/task_memory.py",
-        "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry",
-    ): "the constants that the deconvolver classes declare, for the memory estimate of a task",
-    (
-        "distributed_applications/imaging/task_memory.py",
         "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes",
     ): "the memory of the deconvolver, for the memory estimate of a task",
     (

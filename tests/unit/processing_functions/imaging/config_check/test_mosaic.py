@@ -197,8 +197,10 @@ def check(
         {
             "beam_models": [AIRY, AIRY],
             "gridder": "pointing_images",
+            "deconvolver": "asp",
             "image_params": field.image_params(),
             "cycle_control_params": {
+                "max_iter": 1000,
                 "primary_beam_limit": primary_beam_limit,
                 "polarization_threshold_fraction": 0.5,
             },

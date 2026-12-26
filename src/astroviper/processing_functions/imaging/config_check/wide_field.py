@@ -595,8 +595,8 @@ def check_wide_field_data(
     config : mapping
         The parameters of the caller: ``beam_models`` in memory, ``beam_params``,
         ``visibility_prediction_params``, ``gridder``, ``gridding_kernel_params``,
-        ``image_params``, ``instrument_polarization_basis``, ``clean_mask`` (an array or
-        ``None``), ``sky_components``, ``processing_set_data_group_name``,
+        ``image_params``, ``instrument_polarization_basis``, ``deconvolver``, ``clean_mask``
+        (an array or ``None``), ``sky_components``, ``processing_set_data_group_name``,
         ``processing_function_threads``, and ``cycle_control_params`` with the defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     largest_w : dict of float, optional
@@ -777,9 +777,9 @@ def check_wide_field_data(
         frequency,
         img_xds,
         phase_center_lm,
-        np.prod(img_xds.l.shape + img_xds.m.shape)
-        if clean_mask is None
-        else np.count_nonzero(clean_mask),
+        most_model_pixels(
+            img_xds, clean_mask, config["deconvolver"], controls["max_iter"]
+        ),
     )
     sky_components, distance = _known_sources(
         config.get("sky_components"), ps_xdt, img_xds, centers
@@ -1330,6 +1330,41 @@ def _check_beams_of_gridder(config, ps_xdt, antenna_responses, frequency, img_xd
         name,
         config.get("processing_function_threads", 1),
     )
+
+
+def most_model_pixels(img_xds, clean_mask, deconvolver, max_iter):
+    """The most pixels that the sky model of an image channel can have.
+
+    A pixel counts once if it has flux in one or more polarizations, as for
+    ``n_dft_pixels`` of ``visibility_prediction_params``.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The image. Its sizes are read.
+    clean_mask : numpy.ndarray or None
+        Bool ``(l, m)`` plane, the clean mask of the user.
+    deconvolver : str
+    max_iter : int
+        That of ``cycle_control_params``, for each polarization: a deconvolver with
+        ``changes_one_pixel_per_iteration`` cannot change more pixels.
+
+    Returns
+    -------
+    int
+    """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    n_pixels = (
+        img_xds.sizes["l"] * img_xds.sizes["m"]
+        if clean_mask is None
+        else np.count_nonzero(clean_mask)
+    )
+    if DECONVOLVERS[deconvolver].changes_one_pixel_per_iteration:
+        n_pixels = min(n_pixels, img_xds.sizes["polarization"] * max_iter)
+    return int(n_pixels)
 
 
 def _prediction_of_model(

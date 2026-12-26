@@ -186,8 +186,8 @@ prediction of the sky model. The degridder needs a table of the Jones matrices, 
 gridder with `mueller_selection`: `predict="gridded"` is refused where there can be
 none, and `None` takes the exact sum there. The second check also computes how large
 the table would be, with the beams at the lowest frequency of the image. If the model
-can have more than `n_dft_pixels` and there can be no table, a warning says why. The
-record says which prediction it is (`prediction`).
+can have more than `n_dft_pixels` (`most_model_pixels`) and there can be no table, a
+warning says why. The record says which prediction it is (`prediction`).
 
 A mosaic (`mosaic.py`, called from the two parts) has other rules:
 

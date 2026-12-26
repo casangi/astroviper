@@ -96,7 +96,10 @@ def preflight(
             "gridder": "w_projection",
             "processing_set_data_group_name": "base",
             "image_params": field.image_params(center, frequency),
-            "cycle_control_params": complete_cycle_control_params({}, wide_field=True),
+            "deconvolver": "asp",
+            "cycle_control_params": complete_cycle_control_params(
+                {"max_iter": 1000}, wide_field=True
+            ),
             **config,
         },
         mode=mode,

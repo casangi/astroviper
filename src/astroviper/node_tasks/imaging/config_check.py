@@ -185,7 +185,8 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         ``beam_params``, ``pointing``, ``parallactic_angle_site``, ``gridder``,
         ``gridding_kernel_params``, ``visibility_prediction_params``, ``image_params``,
         ``processing_function_threads``, ``processing_set_data_group_name``,
-        ``clean_mask`` as an array, and ``cycle_control_params`` with the defaults of
+        ``deconvolver``, ``clean_mask`` as an array, and ``cycle_control_params`` with the
+        defaults of
         :func:`~astroviper.processing_functions.imaging.utils.cycle_control.complete_cycle_control_params`.
     mode : ImagingMode
         One field or a mosaic.

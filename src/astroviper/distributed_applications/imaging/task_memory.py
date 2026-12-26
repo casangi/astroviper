@@ -80,26 +80,26 @@ def _has_model_updates(cycle_control_params):
     return bool(cycle_control_params["max_iter"] and cycle_control_params["max_cycles"])
 
 
-def _n_pixels_of_model(img_xds, clean_mask):
-    """The largest number of the pixels of the sky model in a plane."""
-    if clean_mask is not None:
-        return np.count_nonzero(clean_mask)
-    return img_xds.sizes["l"] * img_xds.sizes["m"]
+def _most_model_pixels(img_xds, config):
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        most_model_pixels,
+    )
+
+    return most_model_pixels(
+        img_xds,
+        config["clean_mask"],
+        config["deconvolver"],
+        config["cycle_control_params"]["max_iter"],
+    )
 
 
 def _kept_models_bytes(img_xds, config):
     """Largest size of the two sky models that the imaging cycles with beam models keep: the
     best one, and the one before the last model update. Of each pixel that is not zero they
     have the position, 8 bytes, and the value."""
-    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
-        DECONVOLVERS,
-    )
-
-    n_pixels = _n_pixels_of_model(img_xds, config["clean_mask"])
-    if DECONVOLVERS[config["deconvolver"]].changes_one_pixel_per_iteration:
-        n_pixels = min(n_pixels, config["cycle_control_params"]["max_iter"])
+    of_plane = _most_model_pixels(img_xds.isel(polarization=[0]), config)
     of_pixel = 8 + (4 if config["single_precision_image"] else 8)
-    return 2 * img_xds.sizes["polarization"] * int(n_pixels) * of_pixel
+    return 2 * img_xds.sizes["polarization"] * of_plane * of_pixel
 
 
 def _model_update_bytes(img_xds, config, of_regions):
@@ -299,7 +299,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
     pointing_lm = _phase_center_lm(
         ps_xdt, img_xds, config["processing_set_data_group_name"]
     )
-    n_pixels = _n_pixels_of_model(img_xds, config["clean_mask"])
+    n_pixels = _most_model_pixels(img_xds, config)
     of_gridder = tables = of_degridder = region_psfs = 0
     model_update = None
     try:

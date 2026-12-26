@@ -177,10 +177,11 @@ def check(observed):
                 "beam_models": [AIRY, AIRY],
                 "image_params": field.image_params(),
                 "cycle_control_params": complete_cycle_control_params(
-                    cycle_control_params or {}, wide_field=True
+                    {"max_iter": 1000, **(cycle_control_params or {})}, wide_field=True
                 ),
                 "processing_set_data_group_name": "base",
                 "gridder": "w_projection",
+                "deconvolver": "asp",
                 **config,
             },
             largest_w=None if largest_w is None else {"ms_0": largest_w},
@@ -271,6 +272,20 @@ def test_the_record_tells_how_the_sky_model_is_predicted(
         clean_mask = np.zeros(field.IMAGE_SIZE, dtype=bool)
         clean_mask[24, 32] = True
         check(beam_models=models, clean_mask=clean_mask, **predict_with(n_dft_pixels=1))
+        # Hogbom changes one pixel in each iteration for one of the four polarizations.
+        by_deconvolver = [
+            check(
+                beam_models=beams,
+                deconvolver=deconvolver,
+                cycle_control_params={"max_iter": max_iter},
+                **predict_with(n_dft_pixels=100),
+            )["prediction"]
+            for beams, deconvolver, max_iter in (
+                (models, "hogbom", 25),
+                (fixed, "hogbom", 26),
+                (fixed, "asp", 25),
+            )
+        ]
     assert not messages
     assert gridded["prediction"] == (
         "direct sum over the 100 brightest pixels of the sky model, degridder with a "
@@ -279,6 +294,11 @@ def test_the_record_tells_how_the_sky_model_is_predicted(
     assert summed["prediction"] == "direct sum over the pixels of the sky model"
     # The image has fewer pixels than the default number.
     assert by_default["prediction"] == summed["prediction"]
+    assert by_deconvolver == [
+        summed["prediction"],
+        gridded["prediction"],
+        gridded["prediction"],
+    ]
     with diagnostic_warnings(match=f"predicts all pixels .* up to 3072, .*{why}"):
         record = check(beam_models=models, **predict_with(n_dft_pixels=3071))
     assert record["prediction"] == summed["prediction"]
