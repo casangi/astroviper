@@ -199,7 +199,10 @@ def image_cube_mosaic(
           they are cleaned below this pattern. A plane whose peak is not above the
           raised value waits until the brighter plane is cleaned further. If that
           plane is finished first, the waiting plane ends above its ``threshold``,
-          with the no progress stop code (4). Default 0, with ``beam_models`` 0.5
+          with the no progress stop code (4). With ``beam_models`` a plane with an
+          empty clean mask counts, too, with its largest residual inside
+          ``primary_beam_limit``: it is never cleaned, and its pattern stays in the
+          other planes. Default 0, with ``beam_models`` 0.5
           (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
           No CASA equivalent.

@@ -110,6 +110,7 @@ FIELD_SINGLE_VALUE = {
     "max_iter",  # Max iterations requested (parameter, not measurement)
     "threshold",  # Threshold used (parameter, not measurement)
     "max_cycles_auto",  # Imaging cycles max_cycles="auto" gives the plane
+    "peakres_empty_mask",  # Peak residual at the end if the clean mask is empty (Jy, beam_models)
     "gridded_prediction_error",  # Error of the degridder in its last use (part of 1)
     "model_step",  # Part of its last change that the sky model has kept (beam_models)
     "n_model_updates_kept",  # Model updates in the sky model that came back (beam_models)

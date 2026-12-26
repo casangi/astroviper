@@ -1092,19 +1092,19 @@ def _psf_fraction(cycle_control_state, max_psf_sidelobe):
     )
 
 
-def _plane_level(cycle_control_state, fields):
+def _plane_level(cycle_control_state, fields, peak="peakres"):
     """The level one model update cleans a plane down to by itself (Jy).
 
-    The PSF fraction of the plane times the absolute peak of its residual, from
-    its imaging_dict entry ``fields``. In the statistics of a residual
-    (:func:`build_residual_imaging_dict`) a plane with an empty clean mask or
-    without data has a peak, and so a level, of 0; a peak or a PSF sidelobe
-    that is not a number gives NaN.
+    The PSF fraction of the plane times the absolute peak of its residual, the
+    field ``peak`` of its imaging_dict entry ``fields``. In the statistics of a
+    residual (:func:`build_residual_imaging_dict`) a plane with an empty clean
+    mask or without data has a peak, and so a level, of 0; a peak or a PSF
+    sidelobe that is not a number gives NaN.
     """
     psf_fraction = _psf_fraction(
         cycle_control_state, _latest(fields, "max_psf_sidelobe", 0.2)
     )
-    return psf_fraction * abs(_latest(fields, "peakres", 0.0))
+    return psf_fraction * abs(_latest(fields, peak, 0.0))
 
 
 def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
@@ -1113,9 +1113,12 @@ def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
     ``polarization_threshold_fraction`` times the highest level
     (:func:`_plane_level`) of the polarization planes in ``imaging_dict``. The
     planes that are not cleaned any more count too: their residual still makes
-    false emission in the others. A level that is not finite does not count: a
-    pixel that is not a number, in the clean mask of a cube plane, makes its
-    peak NaN. The peak of a continuum plane is that of its finite pixels.
+    false emission in the others. So does that of a plane with an empty clean
+    mask. With beam models it counts with its peak without the mask
+    (:func:`record_peaks_without_mask`). A level that is not finite does not
+    count: a pixel that is not a number, in the clean mask of a cube plane,
+    makes its peak NaN. The peak of a continuum plane is that of its finite
+    pixels.
 
     Returns
     -------
@@ -1130,7 +1133,8 @@ def _shared_levels(cycle_control_state, imaging_dict, time=None, chan=None):
     for key, fields in imaging_dict.items():
         if not matches(key, time, None, chan):
             continue
-        level = _plane_level(cycle_control_state, fields)
+        peak = "peakres_empty_mask" if "peakres_empty_mask" in fields else "peakres"
+        level = _plane_level(cycle_control_state, fields, peak)
         if np.isfinite(level):
             group = (key.time, key.chan)
             shared_levels[group] = max(shared_levels.get(group, 0.0), fraction * level)
@@ -1520,8 +1524,10 @@ def per_plane_threshold_per_cycle(
 
     ``max_q`` goes over all polarization planes of the time and channel in
     ``imaging_dict``, whatever ``pol`` selects, also over those that are not
-    cleaned any more. A plane with an empty clean mask or without data has a
-    peak of 0 and raises nothing, and a level that is not finite does not
+    cleaned any more. A plane without data has a peak of 0 and raises nothing.
+    Nor does one with an empty clean mask, but with beam models it counts with
+    its largest residual inside ``primary_beam_limit``
+    (:func:`record_peaks_without_mask`). A level that is not finite does not
     count.
 
     A plane uses only the peaks of its own time and channel, whose
@@ -2724,7 +2730,7 @@ def print_imaging_dict(combined_imaging_dict, float_format="{:.6g}"):
     print(format_imaging_dict(combined_imaging_dict, float_format=float_format))
 
 
-def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit):
+def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit, use_mask=True):
     """The clean mask of a residual data group as a bool cube, or ``None``.
 
     The mask of the data group or, before the first model update has made
@@ -2734,9 +2740,10 @@ def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit):
     ``primary_beam_limit`` times its peak over the cube), made without a
     float copy of the primary beam and without touching ``img_xds``.
     ``None`` when the data group has neither a mask nor a primary beam.
+    Without ``use_mask`` always the one of the primary beam.
     """
     data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
-    mask_name = data_group.get("mask", None)
+    mask_name = data_group.get("mask", None) if use_mask else None
     if mask_name is not None and mask_name in img_xds:
         return img_xds[mask_name].values.astype(bool, copy=False)
     primary_beam_name = data_group.get("primary_beam", None)
@@ -2924,6 +2931,44 @@ def record_gridded_prediction(imaging_dict, setup_products):
         ]
         if error is not None:
             fields["gridded_prediction_error"] = float(error[key.chan])
+
+
+def record_peaks_without_mask(
+    imaging_dict, img_xds, image_data_group_in_name, primary_beam_limit
+):
+    """Record the largest residual of the planes whose clean mask is empty.
+
+    With beam models the emission of such a plane is in the residual of the other
+    polarization planes, too, and no model update takes it out. So these must not be
+    cleaned below it (``polarization_threshold_fraction``).
+
+    Parameters
+    ----------
+    imaging_dict : dict
+        Statistics of the residual images (:func:`build_residual_imaging_dict`).
+        Modified in place: the planes with a ``masksum`` of 0 get
+        ``peakres_empty_mask``, the absolute peak inside ``primary_beam_limit`` (Jy).
+    img_xds : xarray.Dataset
+        The image, with a primary beam.
+    image_data_group_in_name : str
+        Data group with the residual image as ``sky``.
+    primary_beam_limit : float
+        That of ``cycle_control_params``.
+    """
+    empty = [
+        key for key, fields in imaging_dict.items() if _latest(fields, "masksum") == 0
+    ]
+    if not empty:
+        return
+    sky = img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
+    residual = img_xds[sky].values
+    inside = _clean_mask(
+        img_xds, image_data_group_in_name, primary_beam_limit, use_mask=False
+    )
+    for key in empty:
+        plane = _key_index(key)
+        peak = imgstats.plane_abs_max(residual[plane], inside[plane])
+        imaging_dict[key]["peakres_empty_mask"] = float(peak)
 
 
 def record_model_step(cycle_control_state, imaging_dict, part, chi_squared_excess):

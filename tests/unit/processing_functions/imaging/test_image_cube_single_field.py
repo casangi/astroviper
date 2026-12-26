@@ -483,6 +483,26 @@ def test_the_residual_that_tells_of_a_source_that_is_not_cleaned(monkeypatch):
     assert texts == [] and "uncleaned_residual" not in fields
 
 
+def test_no_polarization_is_cleaned_beside_a_bright_stokes_i_with_an_empty_mask():
+    """This ``sidelobe_threshold`` leaves the unresolved source of 1 Jy out of the mask, but
+    not the polarized blob. The leakage of the source stays in the residual of Q, and the
+    blob is weaker than the level of I. So the run ends before the first model update."""
+    blob = [
+        ((36 + 2 * i, 20 + 2 * j), (0.012, 0.01, 0.0, 0.0))
+        for i in (-1, 0, 1)
+        for j in (-1, 0, 1)
+    ]
+    _, timing_df, record = field.image(
+        [field.observe(sources=[((21, 38), (1.0, 0.0, 0.0, 0.0)), *blob])],
+        auto_mask_params={"sidelobe_threshold": 3.6},
+        restore=False,
+    )
+    of_i, of_q = record[(0, 0, 0)], record[(0, 1, 0)]
+    assert of_i["masksum"] == [0] and of_q["masksum"][0] > 0
+    assert timing_df.n_cycles.item() == 0
+    assert of_q["stop_code"].imaging == 4  # no progress
+
+
 def test_the_cycles_end_where_the_model_can_not_change_any_more():
     """In single precision, without a threshold: the components of the last model update are
     smaller than the rounding of the pixels of the sky model."""

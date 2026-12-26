@@ -201,7 +201,10 @@ def imaging_cycle(
           they are cleaned below this pattern. A plane whose peak is not above the
           raised value waits until the brighter plane is cleaned further. If that
           plane is finished first, the waiting plane ends above its ``threshold``,
-          with the no progress stop code (4). Default 0, with ``beam_models`` 0.5
+          with the no progress stop code (4). With ``beam_models`` a plane with an
+          empty clean mask counts, too, with its largest residual inside
+          ``primary_beam_limit``: it is never cleaned, and its pattern stays in the
+          other planes. Default 0, with ``beam_models`` 0.5
           (``POLARIZATION_THRESHOLD_FRACTION`` and ``WIDE_FIELD_CYCLE_CONTROL`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
           No CASA equivalent.
@@ -998,6 +1001,7 @@ def imaging_cycle(
         record_gridded_prediction,
         record_model_step,
         record_model_update,
+        record_peaks_without_mask,
         resolve_auto_max_cycles,
         update_counts,
     )
@@ -1207,6 +1211,12 @@ def imaging_cycle(
                 chi_squared_excess,
             )
             record_best_model(cycle_control_state, residual_imaging_dict, best_models)
+            record_peaks_without_mask(
+                residual_imaging_dict,
+                img_xds,
+                "residual",
+                cycle_control_params["primary_beam_limit"],
+            )
         # max_cycles="auto" becomes a number from the dirty image, the
         # residual of the first cycle, and for a plane with threshold 0 from
         # the sensitivity of the imaging weights (a no-op afterwards, and for

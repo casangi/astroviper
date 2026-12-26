@@ -57,6 +57,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (  # Sto
     per_plane_threshold_per_cycle,
     plot_convergence_history,
     record_model_update,
+    record_peaks_without_mask,
     reset,
     reset_stopcode,
     resolve_max_cycles,
@@ -430,6 +431,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "gridded_prediction_error",
             "model_step",
             "n_model_updates_kept",
+            "peakres_empty_mask",
         }
         self.assertEqual(FIELD_SINGLE_VALUE, expected_fields)
 
@@ -485,6 +487,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
                 "gridded_prediction_error": 1e-4,
                 "model_step": 0.4,
                 "n_model_updates_kept": 5,
+                "peakres_empty_mask": 0.3,
             },
             time=0,
             pol=0,
@@ -3935,6 +3938,27 @@ class TestPolarizationThresholdFraction(unittest.TestCase):
             controller["stop_code_imaging"][0, 0].tolist(), [IMAGING_NO_PROGRESS] * 2
         )
 
+    def test_a_bright_plane_with_an_empty_mask(self):
+        """Stokes I is never cleaned. With its peak in the record Q waits for it, and
+        the cycles end at once. Without it Q is cleaned down to its own level."""
+        record = self._record(np.array([[[0.0, 0.1]]]))
+        for peak_i, threshold_q, codes in (
+            (None, 0.03, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
+            (1.0, 0.15, [IMAGING_ZERO_MASK, IMAGING_NO_PROGRESS]),
+            (np.nan, 0.03, [IMAGING_ZERO_MASK, IMAGING_CONTINUE]),
+        ):
+            controller = make_cycle_control_state(
+                max_iter=1000,
+                psf_sidelobe_factor=1.0,
+                polarization_threshold_fraction=0.5,
+            )
+            if peak_i is not None:
+                record[Key(0, 0, 0)]["peakres_empty_mask"] = peak_i
+            _, threshold_per_cycle = get_per_cycle_limits(controller, record)
+            self.assertAlmostEqual(threshold_per_cycle[0, 0, 1], threshold_q)
+            check_convergence(controller, record)
+            self.assertEqual(controller["stop_code_imaging"][0, 0].tolist(), codes)
+
     def test_the_entropy_of_a_waiting_plane_is_not_followed(self):
         """In single precision the residual of a waiting plane changes by
         rounding, and its entropy with it. A fall of the entropy stops Stokes Q
@@ -4063,6 +4087,29 @@ def test_defaults_with_beam_models():
     for deconvolver, n_of_others in (("asp", 0), ("hogbom", 1)):
         completed = complete_cycle_control_params(given, True, deconvolver)
         assert len(completed) == len(given | others) - n_of_others
+
+
+def test_the_peak_of_a_plane_with_an_empty_mask():
+    """It counts only where the primary beam is at least the limit times its peak. A plane
+    with a mask has no such field."""
+    primary_beam = np.zeros((1, 1, 2, 3, 4))
+    primary_beam[..., 0, :], primary_beam[..., 1, :] = 0.9, 0.3
+    residual = np.zeros_like(primary_beam)
+    residual[..., 0, 1], residual[..., 1, 2], residual[..., 2, 3] = -2.0, 8.0, 50.0
+    mask = np.zeros_like(primary_beam, dtype=bool)
+    mask[0, 0, 1, 0, 1] = True
+    dims = ("time", "frequency", "polarization", "l", "m")
+    arrays = {"sky": residual, "primary_beam": primary_beam, "mask": mask}
+    img_xds = xr.Dataset({name: (dims, values) for name, values in arrays.items()})
+    img_xds["sidelobe"] = (dims[:3], np.full((1, 1, 2), 0.1))
+    data_group = {name: name for name in arrays}
+    data_group["max_sidelobe_point_spread_function"] = "sidelobe"
+    img_xds.attrs["data_groups"] = {"residual": data_group}
+    for limit, peak in ((0.5, 2.0), (0.2, 8.0)):
+        record = build_residual_imaging_dict(img_xds, "residual", {"gain": 0.1})
+        record_peaks_without_mask(record, img_xds, "residual", limit)
+        assert record[Key(time=0, pol=0, chan=0)]["peakres_empty_mask"] == peak
+        assert "peakres_empty_mask" not in record[Key(time=0, pol=1, chan=0)]
 
 
 def test_plot_convergence_history_of_two_cycles():
