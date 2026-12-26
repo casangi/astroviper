@@ -372,7 +372,8 @@ def test_flags_and_a_channel_without_data():
         assert np.isfinite(fields["sensitivity"]) == (plane.chan == 0)
 
 
-def test_a_sample_that_is_not_finite_counts_as_flagged():
+@pytest.mark.parametrize("gridder", ("w_projection", "aw_projection"))
+def test_a_sample_that_is_not_finite_counts_as_flagged(gridder):
     """The images, the weights and the beams are sums over the same samples."""
     without_flags = _observation("circular").copy(deep=True)
     without_flags.VISIBILITY.values[1, 4, 0, 2] = complex(0.0, np.nan)
@@ -385,6 +386,7 @@ def test_a_sample_that_is_not_finite_counts_as_flagged():
     first, second = (
         field.image(
             [ms_xdt],
+            gridder=gridder,
             cycle_controls={"max_cycles": 1},
             image_data_variables_keep=["sky_residual", "point_spread_function"],
         )[0]
