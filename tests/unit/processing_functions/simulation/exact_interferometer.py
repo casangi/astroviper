@@ -7,6 +7,11 @@ carries them along the great circle to a source. The polarization is that of
 field vectors, and the voltage pattern of an aperture is the numerical integral
 of its illumination. There is no parallactic angle, no spherical trigonometry and
 no Bessel function. It is slow, and good to about 1e-13.
+
+An array that moves sees all directions displaced: the wave vector of the light goes through
+a Lorentz transformation. The mean over a channel and over an integration is a sum over
+frequencies and times, between which the baselines and the antennas turn with the Earth and
+the antennas can point to other places.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from math import factorial, isqrt
 import numpy as np
 
 SPEED_OF_LIGHT = 299792458.0
+TURN_OF_THE_EARTH = 7.292115e-5  # rad/s, about the axis z
 LINEAR_TO_CIRCULAR = np.array([[1, 1j], [1, -1j]]) / np.sqrt(2)
 
 
@@ -60,6 +66,35 @@ def carried(vector, start, end):
     return vector + cross @ vector + cross @ cross @ vector / (1.0 + start @ end)
 
 
+def apparent(direction, velocity):
+    """The direction in which an observer sees a source.
+
+    ``velocity`` is that of the observer, in units of the speed of light, for an observer at
+    rest who sees the source in ``direction``. The wave vector of its light, with the
+    frequency 1, gets a Lorentz transformation.
+    """
+    gamma = 1.0 / np.sqrt(1.0 - velocity @ velocity)
+    along = -direction @ velocity
+    wave = -direction + (gamma**2 / (1.0 + gamma) * along - gamma) * velocity
+    return -wave / (gamma * (1.0 - along))
+
+
+def seen(direction, velocity):
+    """The apparent direction, and the vectors to north and east at the true direction,
+    carried there. The field of a wave keeps its angle to them."""
+    there = apparent(direction, velocity)
+    return there, [
+        carried(axis, direction, there) for axis in north_and_east(direction)
+    ]
+
+
+def turned(vector, time):
+    """Vectors ``[..., 3]`` that turn with the Earth, some time (s) later."""
+    angle = TURN_OF_THE_EARTH * time
+    c, s = np.cos(angle), np.sin(angle)
+    return vector @ np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
 def receptor_vectors(direction, zenith, receptor_angle):
     """Unit vectors of the receptors X and Y of an antenna that points to a direction.
 
@@ -71,9 +106,12 @@ def receptor_vectors(direction, zenith, receptor_angle):
     return c * elevation - s * azimuth, -s * elevation - c * azimuth
 
 
-def field_to_receptors(receptors, direction, circular):
-    """``[2, 2]`` from the field towards north and east at a direction to the receptors."""
-    axes = np.stack(north_and_east(direction), axis=-1)
+def field_to_receptors(receptors, direction, circular, axes=None):
+    """``[2, 2]`` from the field towards north and east at a direction to the receptors.
+
+    ``axes`` are the vectors to north and east if they are not those of the direction.
+    """
+    axes = np.stack(axes or north_and_east(direction), axis=-1)
     matrix = np.stack(receptors) @ axes
     return LINEAR_TO_CIRCULAR @ matrix if circular else matrix
 
@@ -165,13 +203,13 @@ def jones_matrix(model, l, m, frequency, elevation):  # noqa: E741
 # visibilities
 # ----------------------------------------------------------------------------
 def antenna_matrix(
-    model, pointing, zenith, receptor_angle, phase_center, source, frequency, circular
+    model, pointing, zenith, receptor_angle, source, axes, frequency, circular
 ):
-    """``[2, 2]`` from the polarization of a source to the corrected data of an antenna.
+    """``[2, 2]`` from the field of a source to the receptors of an antenna.
 
-    The product of the correction at the phase centre, the voltage pattern and
-    the orientation of the receptors at the source. All directions are vectors.
-    The polarization is in the basis of receptors at position angle 0.
+    The product of the voltage pattern and the orientation of the receptors at the source.
+    All directions are vectors, those that the antenna sees. ``axes`` are the vectors to
+    which the field refers.
     """
     azimuth, elevation = azimuth_and_elevation(pointing, zenith)
     pattern = jones_matrix(
@@ -182,14 +220,17 @@ def antenna_matrix(
         np.arcsin(pointing @ zenith),
     )
     receptors = receptor_vectors(pointing, zenith, receptor_angle)
-    at_source = field_to_receptors(
-        [carried(vector, pointing, source) for vector in receptors], source, circular
-    )
-    at_center = field_to_receptors(
-        receptor_vectors(phase_center, zenith, receptor_angle), phase_center, circular
-    )
-    at_zero = LINEAR_TO_CIRCULAR if circular else np.eye(2)
-    return at_zero @ np.linalg.inv(at_center) @ pattern @ at_source @ at_zero.conj().T
+    receptors = [carried(vector, pointing, source) for vector in receptors]
+    return pattern @ field_to_receptors(receptors, source, circular, axes)
+
+
+def mean_over(width, n_point):
+    """Offsets from the middle of an interval and weights, for the mean over it. With 6
+    points the error is 1e-11 if a phase changes by 0.4 turns in the interval."""
+    if width == 0.0:
+        return [(0.0, 1.0)]
+    node, weight = np.polynomial.legendre.leggauss(n_point)
+    return list(zip(width * node / 2.0, weight / 2.0, strict=True))
 
 
 def mueller_terms(
@@ -206,12 +247,19 @@ def mueller_terms(
     receptor_angle,
     models,
     beam_model_map,
+    *,
+    velocity=None,
+    channel_width=0.0,
+    integration_time=0.0,
+    pointing_rate=None,
+    n_point=6,
 ):
     """The part of each Mueller element in the visibilities of point sources.
 
     Parameters
     ----------
     uvw : [n_time, n_baseline, 3], m
+        In the middle of each integration.
     flux : [n_source, 4], Jy
         In the four correlations of receptors at position angle 0.
     source_ra_dec, phase_center_ra_dec, pointing_ra_dec :
@@ -220,6 +268,21 @@ def mueller_terms(
     receptor_angle, beam_model_map : [n_antenna]
     models : list of dict
         See :func:`jones_matrix`.
+    velocity : [n_time, 3], optional
+        Velocity of the array in units of the speed of light. All directions above are those
+        of an observer at rest; the array sees them displaced (:func:`apparent`) and measures
+        ``frequency``. ``uvw`` are along the axes east, north and to the source of the phase
+        centre after they are carried to its apparent place.
+    channel_width : float, Hz
+        The visibilities are the mean over a channel of this width.
+    integration_time : float or [n_time], s
+        They are the mean over this time, in which the baselines and the antennas turn with
+        the Earth. The fringes are stopped at the phase centre at all times. The correction
+        for the parallactic angle is that of the middle.
+    pointing_rate : [n_time, n_antenna, 2], rad/s, optional
+        Change of the right ascension and declination of the pointings in an integration.
+    n_point : int
+        Number of the frequencies and of the times in the two means (:func:`mean_over`).
 
     Returns
     -------
@@ -228,33 +291,70 @@ def mueller_terms(
         The sum over ``q`` is the visibility.
     """
     n_time, n_baseline, _ = uvw.shape
+    antennas = range(len(beam_model_map))
     out = np.zeros((n_time, n_baseline, len(frequency), 4, 4), complex)
-    sources = unit_vector(source_ra_dec)
+    at_zero = LINEAR_TO_CIRCULAR if circular else np.eye(2)
+    if velocity is None:
+        velocity = np.zeros((n_time, 3))
+    if pointing_rate is None:
+        pointing_rate = np.zeros(np.shape(pointing_ra_dec))
+    integration_time = np.broadcast_to(integration_time, n_time)
     for t in range(n_time):
-        center = unit_vector(phase_center_ra_dec[t])
-        north, east = north_and_east(center)
-        for s, source in enumerate(sources):
-            offset = np.array(
-                [source @ east, source @ north, -((source - center) @ (source - center)) / 2]
-            )  # fmt: skip
-            for f, nu in enumerate(frequency):
-                matrices = [
-                    antenna_matrix(
-                        models[beam_model_map[a]],
-                        unit_vector(pointing_ra_dec[t, a]),
-                        zenith[t, a],
-                        receptor_angle[a],
-                        center,
-                        source,
-                        nu,
-                        circular,
-                    )
-                    for a in range(len(beam_model_map))
-                ]
-                for b, (a1, a2) in enumerate(zip(antenna1, antenna2, strict=True)):
-                    # K1 S K2^H as a matrix that acts on the four elements of S
-                    mueller = np.kron(matrices[a1], matrices[a2].conj())
-                    turns = uvw[t, b] @ offset * nu / SPEED_OF_LIGHT
-                    fringe = np.exp(2j * np.pi * turns)
-                    out[t, b, f] += mueller * flux[s] * fringe
+        center, (north, east) = seen(unit_vector(phase_center_ra_dec[t]), velocity[t])
+        frame = np.stack([east, north, center])
+        vertical = np.stack([apparent(zenith[t, a], velocity[t]) for a in antennas])
+        corrections = [
+            np.linalg.inv(
+                field_to_receptors(
+                    receptor_vectors(center, vertical[a], receptor_angle[a]),
+                    center,
+                    circular,
+                    [north, east],
+                )
+            )
+            for a in antennas
+        ]
+        sources = [seen(source, velocity[t]) for source in unit_vector(source_ra_dec)]
+        for later, part_of_time in mean_over(integration_time[t], n_point):
+            uvw_now = turned(uvw[t] @ frame, later) @ frame.T
+            up = turned(vertical, later)
+            pointing = [
+                apparent(
+                    unit_vector(pointing_ra_dec[t, a] + later * pointing_rate[t, a]),
+                    velocity[t],
+                )
+                for a in antennas
+            ]
+            for s, (source, axes) in enumerate(sources):
+                offset = np.array(
+                    [source @ east, source @ north, -((source - center) @ (source - center)) / 2]
+                )  # fmt: skip
+                for f, middle in enumerate(frequency):
+                    for above, part_of_channel in mean_over(channel_width, n_point):
+                        nu = middle + above
+                        matrices = [
+                            at_zero
+                            @ corrections[a]
+                            @ antenna_matrix(
+                                models[beam_model_map[a]],
+                                pointing[a],
+                                up[a],
+                                receptor_angle[a],
+                                source,
+                                axes,
+                                nu,
+                                circular,
+                            )
+                            @ at_zero.conj().T
+                            for a in antennas
+                        ]
+                        for b, (a1, a2) in enumerate(
+                            zip(antenna1, antenna2, strict=True)
+                        ):
+                            # K1 S K2^H as a matrix that acts on the four elements of S
+                            mueller = np.kron(matrices[a1], matrices[a2].conj())
+                            turns = uvw_now[b] @ offset * nu / SPEED_OF_LIGHT
+                            fringe = np.exp(2j * np.pi * turns)
+                            part = part_of_time * part_of_channel
+                            out[t, b, f] += mueller * flux[s] * (part * fringe)
     return out

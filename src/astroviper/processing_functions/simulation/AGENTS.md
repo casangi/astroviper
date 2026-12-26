@@ -41,7 +41,10 @@ fills its part of `time` and `frequency`.
   and U of the sky refer to north at the source.
 - **Known truth:** `exact_interferometer.py` in the tests makes the
   visibilities from vectors and integrals, without a function or a formula of
-  this package. A change of the geometry or the polarization must agree with it.
+  this package. A change of the geometry or the polarization must agree with it. It
+  also has what measured data have and the simulator does not: an array that moves
+  with the Earth, and the mean over the width of a channel and over an integration,
+  in which the sky turns and the antennas can move.
 - **uvw** is `position of antenna 1 - position of antenna 2`, as in Measurement
   Set v4.
 - **Noise** depends on the absolute time and channel, not on the task, so the
