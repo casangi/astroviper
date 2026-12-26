@@ -584,6 +584,8 @@ class _Convolution:
             a.dtype not in (np.float32, np.float64) for a in arrays
         ):
             raise _layers.Declined
+        if type(fft_backend) is not str or not _backend_available(fft_backend):
+            raise _layers.Declined
         self.kind = kinds.pop()
         from astroviper.processing_functions import fft
         from astroviper.processing_functions.imaging.normalization import (

@@ -1198,6 +1198,15 @@ def test_a_convolution_that_the_reference_subtracts(device, monkeypatch, case):
     assert paths[-1] == (("declined",) if reason is None else ("routed", reason))
 
 
+def test_a_convolution_with_an_unknown_backend_is_the_error_of_the_reference():
+    """The GPU does not use it, but the images must not change either."""
+    inputs, before = _convolution_inputs(np.float32), _convolution_inputs(np.float32)
+    subtract = impl("fft", "subtract_convolution", "gpu", gpu_min_size=0)
+    with pytest.raises(ValueError, match="Unknown FFT backend 'fftw'"):
+        subtract(**inputs, fft_backend="fftw")
+    np.testing.assert_array_equal(inputs["images"], before["images"])
+
+
 @pytest.mark.parametrize("first", [(-2, -3), (-2, 50), (41, -3), (41, 50)], ids=str)
 def test_the_response_of_a_residual_is_that_of_the_cpu(
     device, tmp_path, monkeypatch, first
