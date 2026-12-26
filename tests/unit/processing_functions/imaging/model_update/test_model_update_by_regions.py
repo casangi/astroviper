@@ -2,6 +2,7 @@
 planes calculated by hand."""
 
 import re
+import threading
 
 import numpy as np
 import pytest
@@ -310,6 +311,46 @@ def test_the_iterations_and_stop_codes_of_a_plane():
             of_model[pixel] = flux - of_residual[pixel]
         np.testing.assert_allclose(model[plane], of_model, rtol=0, atol=1e-6)
         np.testing.assert_allclose(residual[plane], of_residual, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("flip", [1, -1])
+@pytest.mark.parametrize("n_pixel_for_threads", [0, 1 << 20])
+def test_the_regions_that_a_psf_reaches_are_searched_again(
+    n_pixel_for_threads, flip, monkeypatch
+):
+    """The source is at the edge of the third of five rows and of the third of six columns of
+    regions, and the side lobes at the ends of its PSF are in the first row and in the fifth
+    column. There nothing is above the threshold before the source is cleaned. With -1 all
+    this is turned by 180 degrees."""
+    monkeypatch.setattr(
+        by_regions, "_SMALLEST_N_PIXEL_FOR_THREADS", n_pixel_for_threads
+    )
+    threads, plane_abs_max = [], by_regions.plane_abs_max
+
+    def search(*of_square):
+        threads.append(threading.get_ident())
+        return plane_abs_max(*of_square)
+
+    monkeypatch.setattr(by_regions, "plane_abs_max", search)
+    squares = [(i, i + 4, j, j + 4) for i in range(0, 20, 4) for j in range(0, 24, 4)]
+    psf = np.zeros((11, 11))
+    psf[5, 5], psf[0, 5], psf[5, 10] = 1.0, -0.2, -0.2
+    source = (8, 11) if flip == 1 else (19 - 8, 23 - 11)
+    residual, model, _ = _clean(
+        np.tile(psf[::flip, ::flip], (30, 1, 1)),
+        [100],
+        sky={source: 1.0},
+        squares=squares,
+    )
+    # A gain of one half, down to 0.1.
+    expected = np.zeros((20, 24))
+    expected[8, 11] = 1 - 0.5**4
+    expected[3, 11] = expected[8, 16] = 0.5 * 0.2 * expected[8, 11]
+    np.testing.assert_allclose(model[0, ::flip, ::flip], expected, rtol=0, atol=1e-7)
+    assert np.abs(residual).max() < 0.1
+    # All 30, and those that wait and are at most 5 pixels away from each of the three.
+    assert len(threads) <= 30 + (5 * 5 - 1) + (3 * 5 - 2) + (5 * 4 - 3)
+    assert (threading.get_ident() in threads) == (n_pixel_for_threads > 0)
 
 
 def _psfs_that_diverge():

@@ -29,6 +29,8 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
 
 # A square can have this many iterations, however many squares there are.
 _SMALLEST_N_ITER = 100
+# Fewer pixels than these have their largest residual before other threads would start.
+_SMALLEST_N_PIXEL_FOR_THREADS = 1 << 20
 
 
 def model_update_by_regions(
@@ -249,13 +251,17 @@ def _clean_plane(
         found, _ = clean(residual, psf, model, mask, max_iter, threshold)
         return {**total, **found, "stop_code": _stop_code(found)}
     first, last = squares[:, ::2], squares[:, 1::2]
+    n_pixel = np.prod(last - first, axis=1)
 
     def largest_residual(square):
         pixels = slices(first[square], last[square])
         return plane_abs_max(residual[pixels], None if mask is None else mask[pixels])
 
     def largest_residuals(of_squares):
-        with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
+        is_small = n_pixel[of_squares].sum() < _SMALLEST_N_PIXEL_FOR_THREADS
+        if is_small or processing_function_threads <= 1:
+            return [largest_residual(square) for square in of_squares]
+        with ThreadPoolExecutor(processing_function_threads) as pool:
             return list(pool.map(largest_residual, of_squares))
 
     # The largest residuals of the squares that wait for their turn, and -1 for the others.
