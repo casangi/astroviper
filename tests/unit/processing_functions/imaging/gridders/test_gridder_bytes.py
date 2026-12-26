@@ -1,10 +1,5 @@
 """The estimate of the memory of the gridders with layers in w, against the peak of the
-resident memory of the process, which also counts the arrays of the C++ kernels."""
-
-import ctypes
-import gc
-import sys
-from pathlib import Path
+resident memory of a new process, which also counts the arrays of the C++ kernels."""
 
 import numpy as np
 import pytest
@@ -17,6 +12,11 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import (
 )
 from tests.unit.processing_functions.imaging.gridders.layered_gridder_cases import (
     layered_case,
+)
+from tests.unit.processing_functions.imaging.model_update.deconvolvers.test_deconvolver_bytes import (
+    in_a_new_process,
+    largest_memory,
+    needs_peak,
 )
 
 THREADS = 2
@@ -34,59 +34,10 @@ def with_pixels(img_xds, n_pixels):
     return img_xds.drop_dims(["l", "m"]).assign_coords(axes)
 
 
-def resident_peak(function):
-    """Bytes at the peak of the resident memory during a call, above those before it."""
-
-    def status(name):
-        lines = Path("/proc/self/status").read_text().splitlines()
-        return 1024 * next(int(x.split()[1]) for x in lines if x.startswith(name))
-
-    gc.collect()
-    ctypes.CDLL(None).malloc_trim(0)
-    # The peak begins here again.
-    Path("/proc/self/clear_refs").write_text("5")
-    before = status("VmRSS")
-    function()
-    return status("VmHWM") - before
-
-
-@pytest.mark.skipif(
-    sys.platform != "linux" or not hasattr(ctypes.CDLL(None), "malloc_trim"),
-    reason="reads the memory of the process from Linux and glibc",
-)
-@pytest.mark.parametrize(
-    "name, n_pixels, dtype, n_polarization, options",
-    [
-        ("w_projection", 600, np.complex128, 4, {}),
-        ("w_projection", 2400, np.complex64, 1, {"model_dtype": np.complex64}),
-        ("round beam", 600, np.complex64, 4, {"n_time": 10_000, "kernels": "aw=fast"}),
-        ("round beam", 2400, np.complex128, 2, {"n_term": 2}),
-        ("Jones matrices", 600, np.complex128, 1, {}),
-        ("Jones matrices", 1500, np.complex64, 4, {"kernels": "aw=fast"}),
-        ("w_projection", 2400, np.complex128, 1, {"kernels": "w_image=gpu"}),
-        (
-            "w_projection", 1200, np.complex64, 4,
-            {"n_time": 5000, "model_dtype": np.complex64, "kernels": "w_image=gpu"},
-        ),
-        (
-            "Jones matrices", 1500, np.complex64, 4,
-            {"n_time": 20_000, "kernels": "aw_image=gpu"},
-        ),
-    ],
-)  # fmt: skip
-def test_the_estimate_is_an_upper_limit_near_the_peak(
-    name, n_pixels, dtype, n_polarization, options
-):
+def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
+    """The peaks of an image and of a prediction, and their estimates, in bytes."""
     options = {"n_time": 2, "n_term": 1, "model_dtype": np.complex128, **options}
     kernels, n_term = options.get("kernels"), options["n_term"]
-    on_device = kernels is not None and kernels.endswith("=gpu")
-    if on_device:
-        try:
-            device = _runtime.require_device()
-        except RuntimeError as error:
-            pytest.skip(str(error))
-    elif kernels is not None:
-        pytest.importorskip("astroviper._kernels.fast.aw._aw_fast_ext")
     case = layered_case(name)
     img_xds = with_pixels(case.img_xds, n_pixels)
     ms_xds = case.parts["low channels"].isel(
@@ -143,12 +94,53 @@ def test_the_estimate_is_an_upper_limit_near_the_peak(
         processing_function_threads=THREADS,
         kernels=kernels,
     )
-    for call, estimate in zip((grid_images, predict), estimates, strict=True):
-        if on_device:
+    peaks = []
+    for call in (grid_images, predict):
+        if kernels is not None and kernels.endswith("=gpu"):
             # The numbers do not have the start of the device and of its kernels.
             call()
-            device.reclaim()
-        peak = resident_peak(call)
+            _runtime.require_device().reclaim()
+        peaks.append(largest_memory(call))
+    return peaks, estimates
+
+
+@needs_peak
+@pytest.mark.parametrize(
+    "name, n_pixels, dtype, n_polarization, options",
+    [
+        ("w_projection", 600, np.complex128, 4, {}),
+        ("w_projection", 2400, np.complex64, 1, {"model_dtype": np.complex64}),
+        ("round beam", 600, np.complex64, 4, {"n_time": 10_000, "kernels": "aw=fast"}),
+        ("round beam", 2400, np.complex128, 2, {"n_term": 2}),
+        ("Jones matrices", 600, np.complex128, 1, {}),
+        ("Jones matrices", 1500, np.complex64, 4, {"kernels": "aw=fast"}),
+        ("w_projection", 2400, np.complex128, 1, {"kernels": "w_image=gpu"}),
+        (
+            "w_projection", 1200, np.complex64, 4,
+            {"n_time": 5000, "model_dtype": np.complex64, "kernels": "w_image=gpu"},
+        ),
+        (
+            "Jones matrices", 1500, np.complex64, 4,
+            {"n_time": 20_000, "kernels": "aw_image=gpu"},
+        ),
+    ],
+)  # fmt: skip
+def test_the_estimate_is_an_upper_limit_near_the_peak(
+    name, n_pixels, dtype, n_polarization, options
+):
+    kernels = options.get("kernels")
+    on_device = kernels is not None and kernels.endswith("=gpu")
+    if on_device:
+        try:
+            _runtime.require_device()
+        except RuntimeError as error:
+            pytest.skip(str(error))
+    elif kernels is not None:
+        pytest.importorskip("astroviper._kernels.fast.aw._aw_fast_ext")
+    peaks, estimates = in_a_new_process(
+        measured_and_estimated, name, n_pixels, dtype, n_polarization, options
+    )
+    for peak, estimate in zip(peaks, estimates, strict=True):
         assert peak <= estimate
         is_small = n_pixels < 1000 or on_device
         assert estimate <= (peak + 150e6 if is_small else 1.3 * peak)
