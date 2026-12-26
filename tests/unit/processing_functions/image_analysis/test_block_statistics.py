@@ -92,7 +92,10 @@ class TestAbsMaxAndSum:
         plane[2099, 599] = np.nan
         mask[2099, 599] = True  # selected, in the last block
         assert np.isnan(imgstats.plane_abs_max(plane, mask))
-        assert imgstats.plane_abs_max(plane, np.zeros_like(mask)) == 0.0
+        few = np.zeros_like(mask)
+        assert imgstats.plane_abs_max(plane, few) == 0.0
+        few[[700, 1200], [1, 2]] = True  # no pixel in most of the blocks
+        assert imgstats.plane_abs_max(plane, few) == np.abs(plane[few]).max()
 
     def test_abs_sum(self, plane):
         assert imgstats.plane_abs_sum(plane) == pytest.approx(

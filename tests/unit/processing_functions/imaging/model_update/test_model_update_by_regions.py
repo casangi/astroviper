@@ -271,6 +271,7 @@ def _clean(
         np.reshape(max_iter, (1, 1, n_plane)),
         np.full((1, 1, n_plane), 0.1),
         {"gain": 0.5, "max_iter_divergence": 5, **deconvolve_params},
+        processing_function_threads=2,
     )
     return (
         residual[0, 0],

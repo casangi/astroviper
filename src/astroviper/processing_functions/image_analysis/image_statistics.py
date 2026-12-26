@@ -314,12 +314,19 @@ def plane_abs_max(plane, mask=None):
         ``np.abs(plane).max()``, or ``np.where(mask, np.abs(plane), 0).max()``
         with a mask, computed block by block.
     """
-    rows = _rows_per_block(plane)
-    best = np.float64(-np.inf)
+    # Half a block: the system gives memory for larger arrays page by page, each time anew.
+    rows = max(1, _rows_per_block(plane) // 2)
+    best = np.float64(-np.inf if mask is None else 0.0)
     for start in range(0, plane.shape[0], rows):
-        block = np.abs(plane[start : start + rows])
-        if mask is not None:
-            block[mask[start : start + rows] == 0] = 0.0
+        block = plane[start : start + rows]
+        if mask is None:
+            block = np.abs(block)
+        else:
+            is_outside = mask[start : start + rows] == 0
+            if is_outside.all():
+                continue
+            block = np.abs(block)
+            block[is_outside] = 0.0
         best = np.maximum(best, block.max())
     return float(best)
 

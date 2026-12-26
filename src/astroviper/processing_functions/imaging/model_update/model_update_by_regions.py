@@ -1,6 +1,7 @@
 """Clean the planes of a mosaic region by region, each region with its own PSF."""
 
 import functools
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -243,8 +244,12 @@ def _clean_plane(
         pixels = slices(first[square], last[square])
         return plane_abs_max(residual[pixels], None if mask is None else mask[pixels])
 
+    def largest_residuals(of_squares):
+        with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
+            return list(pool.map(largest_residual, of_squares))
+
     # The largest residuals of the squares that wait for their turn, and -1 for the others.
-    largest = np.array([largest_residual(square) for square in range(len(squares))])
+    largest = np.array(largest_residuals(range(len(squares))))
     # The stop code of each square that was cleaned, from its last turn.
     codes = {}
 
@@ -297,11 +302,9 @@ def _clean_plane(
         if codes[square] == MODEL_UPDATE_CONTINUE:
             break
         reach = np.array(psf.shape) // 2
-        for other in np.flatnonzero(largest >= 0.0):
-            if np.all(first[other] < last[square] + reach) and np.all(
-                last[other] > first[square] - reach
-            ):
-                largest[other] = largest_residual(other)
+        is_near = np.all((first < end + reach) & (last > here - reach), axis=1)
+        others = np.flatnonzero(is_near & (largest >= 0.0))
+        largest[others] = largest_residuals(others)
 
     let_unfinished_wait()
     of_squares = list(codes.values())
