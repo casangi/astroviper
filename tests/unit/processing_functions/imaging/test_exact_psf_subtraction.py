@@ -296,6 +296,42 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
     assert np.array_equal(psf[0, 0, 0], psf[0, 0, 1]) == (gridded == 1)
 
 
+def test_one_uv_grid_of_sets_with_other_orders_of_the_correlations():
+    """The one uv grid takes the same correlation of every measurement set, also
+    where a set has it at another place."""
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        imaging_setup_single_field,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+        make_subtraction_point_spread_function_single_field,
+    )
+
+    psfs = []
+    for order in ([0, 1], [1, 0]):
+        ps_xdt = {f"ms_{i}": _processing_set(seed=i)["ms_0"] for i in range(2)}
+        ps_xdt["ms_1"].dataset = ps_xdt["ms_1"].dataset.isel(polarization=order)
+        img_xds = _empty_image(IMAGE_PARAMS["image_size"][0])
+        imaging_setup_single_field(
+            ps_xdt,
+            img_xds,
+            IMAGE_PARAMS,
+            {"weighting": "natural"},
+            processing_set_data_group_name="base",
+            fft_backend="scipy",
+            primary_beam_params={"telescope": "alma"},
+        )
+        psf, _ = make_subtraction_point_spread_function_single_field(
+            ps_xdt,
+            img_xds,
+            IMAGE_PARAMS,
+            ["XX", "YY"],
+            ms_data_group_in_name="base",
+            fft_backend="scipy",
+        )
+        psfs.append(psf)
+    assert np.array_equal(*psfs)
+
+
 # ---------------------------------------------------------------------------
 # The imaging cycle loop
 # ---------------------------------------------------------------------------

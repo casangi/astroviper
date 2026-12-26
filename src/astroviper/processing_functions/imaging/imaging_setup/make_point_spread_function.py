@@ -447,7 +447,7 @@ def make_point_spread_function_single_field(
         for ms_xdt in ps_xdt.values():
             drop_auto_correlations(ms_xdt)
         if _correlation_weights_equal(ps_xdt, ms_data_group_in_name):
-            ps_xdt = _first_correlation(ps_xdt, ms_data_group_in_name)
+            ps_xdt = _first_correlation(ps_xdt, img_xds, ms_data_group_in_name)
             image_of_all = img_xds
             img_xds = img_xds.drop_vars(img_xds.data_vars).isel(
                 polarization=slice(0, 1)
@@ -854,10 +854,6 @@ def make_subtraction_point_spread_function_single_field(
     made_once = n_correlation > 1 and _correlation_weights_equal(
         ps_xdt, ms_data_group_in_name
     )
-    if made_once:
-        ps_xdt = _first_correlation(ps_xdt, ms_data_group_in_name)
-        correlation_coords = correlation_coords[:1]
-
     image_size = [2 * img_xds.sizes["l"], 2 * img_xds.sizes["m"]]
     psf_xds = make_empty_sky_image(
         phase_center=image_params["phase_direction"],
@@ -868,6 +864,9 @@ def make_subtraction_point_spread_function_single_field(
         time_coords=image_params["time_coords"],
         do_sky_coords=False,
     )
+    if made_once:
+        ps_xdt = _first_correlation(ps_xdt, psf_xds, ms_data_group_in_name)
+        psf_xds = psf_xds.isel(polarization=slice(0, 1))
     psf_xds.frequency.attrs.update(img_xds.frequency.attrs)
     psf_xds.attrs["type"] = "image_dataset"
     psf_xds.xr_img.add_data_group(
@@ -907,14 +906,20 @@ def _correlation_weights_equal(ps_xdt, ms_data_group_in_name):
     return True
 
 
-def _first_correlation(ps_xdt, ms_data_group_in_name):
+def _first_correlation(ps_xdt, img_xds, ms_data_group_in_name):
     """``{ms_name: measurement set}`` of ``ps_xdt`` (a processing set or, as
-    the node task hands it over, a dict of measurement sets) with the first
-    correlation alone: views of its arrays, except the imaging weights, a
-    C-contiguous copy for the gridders."""
+    the node task hands it over, a dict of measurement sets) with the correlation
+    of the first plane of ``img_xds`` alone: views of its arrays, except the
+    imaging weights, a C-contiguous copy for the gridders. Each measurement set
+    can have its correlations in another order."""
+    from astroviper.processing_functions.imaging.utils.plane_mapping import (
+        get_polarization_map,
+    )
+
     first = {}
     for ms_name, ms_xdt in ps_xdt.items():
-        ms_first = ms_xdt.isel(polarization=slice(0, 1))
+        position = get_polarization_map(img_xds, ms_xdt).tolist().index(0)
+        ms_first = ms_xdt.isel(polarization=slice(position, position + 1))
         # The PSF needs no sub-datasets: their links to ``ms_first`` would keep its
         # weights in memory until a full garbage collection.
         release_data_tree(ms_first)
