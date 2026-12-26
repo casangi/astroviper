@@ -170,6 +170,12 @@ CHANGES = {
     "channels of the image": lambda ms_xdt: ms_xdt.frequency.attrs.update(
         image_frequency_boundaries=[1.0]
     ),
+    "observer of the frequencies": lambda ms_xdt: ms_xdt.frequency.attrs.update(
+        observer="TOPO"
+    ),
+    "width of the channels": lambda ms_xdt: ms_xdt.frequency.attrs.update(
+        channel_width={**ms_xdt.frequency.attrs["channel_width"], "data": 2e6}
+    ),
     "polarizations": of_dataset(lambda xds: xds.isel(polarization=[1, 0])),
     "variables": of_dataset(lambda xds: xds.drop_vars("WEIGHT")),
     "precision": of_dataset(lambda xds: xds.assign(WEIGHT=xds.WEIGHT.astype("f8"))),
@@ -190,6 +196,12 @@ def test_what_is_different_stays_apart(whole, changed):
     # With all of its sub-datasets, and without a copy of its data.
     xr.testing.assert_identical(joined["ms_1"], before)
     assert np.shares_memory(joined["ms_1"].VISIBILITY, parts["ms_1"].VISIBILITY)
+
+
+def test_the_name_of_the_spectral_window_does_not_matter(whole):
+    parts = in_parts(whole)
+    parts["ms_1"].frequency.attrs["spectral_window_name"] = "EVLA_S#A0C0#18"
+    assert list(join_measurement_sets(parts)) == ["ms_0"]
 
 
 def test_joined_and_single_sets_have_the_same_data_groups(whole):

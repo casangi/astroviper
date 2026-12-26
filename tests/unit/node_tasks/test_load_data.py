@@ -255,6 +255,9 @@ def test_sub_datasets_give_the_geometry_of_the_observation(
     }
     assert ms_xdt["field_and_source_base_xds"].sizes["field_name"] == 2
     assert ms_xdt["pointing_xds"].POINTING_BEAM.shape == POINTING.shape
+    of_channels = ms_xdt.frequency.attrs
+    assert of_channels["observer"] == "lsrk"
+    assert of_channels["channel_width"]["data"] == 1e6
 
     times = selection.get("time", slice(None))
     baselines = selection.get("baseline_id", slice(None))

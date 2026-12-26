@@ -5,6 +5,10 @@ import copy
 import numpy as np
 import xarray as xr
 
+# What the imaging reads from the attributes of the channels: the observer of their
+# frequencies, their width, and the image channel that each one belongs to.
+_CHANNEL_ATTRIBUTES = ("observer", "channel_width", "image_frequency_boundaries")
+
 
 def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.DataTree:
     """Join the Measurement Sets that differ only in their times.
@@ -26,12 +30,14 @@ def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.Da
         A new processing set. Those Measurement Sets are joined that have the same antennas
         at the same positions, the same baselines in the same order, the same integration
         time, channels, polarizations, variables and data groups, and the same geometry
-        apart from what changes with the time. The result is sorted by time and has the
-        name and the attributes of the first of them. Its sub-datasets are
-        ``antenna_xds`` and ``observation_geometry_xds``, which has the phase centre of
-        each time. So it has no dataset of the fields. Every other Measurement Set is the
-        one of ``ps_xdt``, without a copy of its variables. No data group names a dataset of
-        the fields, because the imager needs the same data groups in all Measurement Sets.
+        apart from what changes with the time. The channels must also have the same width
+        and the same observer; the name of their spectral window can differ. The result is
+        sorted by time and has the name and the attributes of the first of them. Its
+        sub-datasets are ``antenna_xds`` and ``observation_geometry_xds``, which has the
+        phase centre of each time. So it has no dataset of the fields. Every other
+        Measurement Set is the one of ``ps_xdt``, without a copy of its variables. No data
+        group names a dataset of the fields, because the imager needs the same data groups
+        in all Measurement Sets.
 
     Raises
     ------
@@ -71,8 +77,7 @@ def _differ_only_in_time(first, second):
     for the second one, too."""
     of_first, of_second = _without_times(first), _without_times(second)
     return (
-        # The attributes of the channels can tell which image channel each one belongs to.
-        first.frequency.identical(second.frequency)
+        _channels(first).identical(_channels(second))
         # Those of the times are their scale, their format and the integration time.
         and first.time.variable[:0].identical(second.time.variable[:0])
         and _data_groups(first) == _data_groups(second)
@@ -88,6 +93,18 @@ def _differ_only_in_time(first, second):
             _without_times(second["observation_geometry_xds"])
         )
     )
+
+
+def _channels(ms_xdt):
+    """The frequencies with the attributes that count. Others can differ, such as the name of
+    the spectral window, which has a number from the execution."""
+    frequency = ms_xdt.frequency.variable.copy(deep=False)
+    frequency.attrs = {
+        name: frequency.attrs[name]
+        for name in _CHANNEL_ATTRIBUTES
+        if name in frequency.attrs
+    }
+    return frequency
 
 
 def _without_times(node):

@@ -15,7 +15,8 @@ The distributed application creates the stores.
   (`_prepare_wide_field`). In the task of a mosaic the integrations whose beams do not
   reach the image are left out before that, and those that a channel does not use before
   the channel is imaged. After the subtraction the Measurement Sets that differ only in
-  their times are joined.
+  their times are joined. `load_sub_datasets=True` also brings the stored attributes of
+  `time` and `frequency`.
 - `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
   (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
   the same output.

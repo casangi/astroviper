@@ -239,7 +239,8 @@ def attach_sub_datasets(
         The main dataset, as a node task loaded it. Changed in place: the
         datasets of :func:`observation_sub_dataset_names` become its children
         (:func:`add_sub_dataset`), and it gets the coordinate ``field_name`` and
-        the attributes of ``time``.
+        the stored attributes of ``time`` and ``frequency``, such as the integration
+        time, the width of the channels and the observer of the frequencies.
     ms_path : str
         Path of the stored MSv4.
     data_group_name : str
@@ -270,11 +271,13 @@ def attach_sub_datasets(
 
     names = retry_transient_io(f"groups of {ms_path}", sub_dataset_names)
     main_xds = retry_transient_io(
-        f"times of {ms_path}", lambda: load(variables=["time", "field_name"])
+        f"times and frequencies of {ms_path}",
+        lambda: load(variables=["time", "frequency", "field_name"]),
     )
     of_times = {"time": selection["time"]} if "time" in (selection or {}) else {}
     ms_xdt.coords["field_name"] = main_xds["field_name"].variable.isel(of_times)
-    ms_xdt["time"].attrs = dict(main_xds["time"].attrs)
+    for name in ("time", "frequency"):
+        ms_xdt[name].attrs = {**main_xds[name].attrs, **ms_xdt[name].attrs}
     for name in names:
         sub_xds = retry_transient_io(
             f"{name} of {ms_path}", lambda name=name: load(group=name)
