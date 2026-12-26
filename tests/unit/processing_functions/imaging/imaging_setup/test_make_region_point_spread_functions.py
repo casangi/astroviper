@@ -96,7 +96,9 @@ def _setup(measurement_sets, image_size=IMAGE_SIZE, **controls):
 
 def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
     # Less than the window, and more than the main lobe.
-    monkeypatch.setattr(region_psfs, "_MAIN_LOBE_PIXELS", 72)
+    monkeypatch.setattr(region_psfs, "_MAIN_LOBE_PIXELS", 64)
+    # Three regions reach 6.4 major axes of the clean beam.
+    monkeypatch.setattr(region_psfs, "_WINDOW_MAJOR_AXES", 6)
     img_xds, products, timing_df, residual_image = _setup(_measurement_sets((0, 0)))
     psf_xds = products["deconvolve_params"]["region_psf_xds"]
     assert timing_df.T_region_psf.item() > 0.0
@@ -113,13 +115,15 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
         np.repeat(side_lobe.max("region").values[..., None], 4, axis=-1),
     )
 
-    # An application counts their size before the run. The beam is wider in the first channel.
-    beam = products["gcf_xds"].ROUND_BEAM.isel(frequency=0)
+    # An application counts their bytes before the run: three regions, or the reach of a
+    # wider clean beam, but no two pixels of the image are 60 apart.
+    assert psf_xds.POINT_SPREAD_FUNCTION.shape == (1, 2, 4, 3 * 24, 3 * 28)
+    beam_radius = products["gcf_xds"].radius.values[-1]
     pointing_lm = (PIXELS - np.array(IMAGE_SIZE) // 2) * [-field.CELL, field.CELL]
-    arguments = REGION_SIZE, beam.radius.values, beam.values, pointing_lm
-    n_bytes, window = region_psfs.region_psf_bytes(img_xds, *arguments)
-    assert len(img_xds.frequency) * n_bytes == psf_xds.POINT_SPREAD_FUNCTION.nbytes
-    assert window == psf_xds.POINT_SPREAD_FUNCTION.shape[-2:]
+    for major, window in ((6.0, (72, 84)), (6.5, (78, 84)), (10.0, (96, 112))):
+        arguments = REGION_SIZE, beam_radius, pointing_lm, major
+        n_bytes = 4 * np.prod(window) * 4  # four regions, single precision
+        assert region_psfs.region_psf_bytes(img_xds, *arguments) == (n_bytes, window)
 
     # The fit sees a square there, which gives other lobes than the whole window.
     names = {"region": "polarization", "l_window": "l", "m_window": "m"}
@@ -152,7 +156,7 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
         psf = psf_xds.POINT_SPREAD_FUNCTION.values[0, channel, region]
         first = place + n_beside - half
         pixels = np.argwhere(psf != 0.0)
-        assert len(pixels) > 5000
+        assert len(pixels) > 4000
         np.testing.assert_allclose(
             psf[tuple(pixels.T)], image[tuple((pixels + first).T)], rtol=0, atol=1e-6
         )
@@ -192,8 +196,13 @@ def test_the_places_of_the_sources_and_the_squares_without_a_beam(monkeypatch):
         region_psfs, "make_region_point_spread_functions", with_this_beam
     )
     ms_xdt = _measurement_sets((0, 0))
-    _, products, _, _ = _setup(ms_xdt, psf_region_size=5.4 * field.ARCMIN)
+    img_xds, products, _, _ = _setup(ms_xdt, psf_region_size=5.4 * field.ARCMIN)
     psf_xds = products["deconvolve_params"]["region_psf_xds"]
+    # Three regions reach 24 x 21 pixels, and the PSF 8 major axes of the wider clean beam.
+    major = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0, :, 0, 0].max()
+    for axis in ("l_window", "m_window"):
+        reach = abs(psf_xds[axis].values[0])
+        assert 24 * field.CELL < 8 * major <= reach < 8 * major + field.CELL
     np.testing.assert_array_equal(
         psf_xds.REGION_CENTER_PIXEL, [[(4, 6), (30, 16)], [(10, 6), (-1, -1)]]
     )

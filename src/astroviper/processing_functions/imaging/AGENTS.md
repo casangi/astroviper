@@ -251,7 +251,10 @@ FFTs and the factor of the layer.
 - The PSF of a region is the image of a source in it
   (`make_region_point_spread_functions.py`): predicted like the sky model, and gridded by
   `make_residual_image`, as in a residual update. So it has all that the residual image
-  has. The source is at the mean place of the pixels that a beam reaches.
+  has. The source is at the mean place of the pixels that a beam reaches. Its window is
+  three regions wide, so the PSFs of a channel take about the memory of nine image planes. A
+  wider one saved no cycle: what a source leaves farther away is below the level of a model
+  update.
 - `model_update_by_regions.py` cleans the regions one after the other, each in a window
   that is half a region larger on each side. Three rules keep the errors small, and the
   tests at the corner of four regions need them. The deconvolver cleans the whole window,

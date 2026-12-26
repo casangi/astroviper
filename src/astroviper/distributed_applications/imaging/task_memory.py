@@ -401,9 +401,7 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
     size = controls.get("psf_region_size", region_size_of_beam(radius, power_beam[-1]))
     if size is None or not _has_model_updates(controls):
         return 0, None
-    of_psfs, psf_shape = region_psf_bytes(
-        img_xds, size, radius, power_beam[0], pointing_lm
-    )
+    of_psfs, psf_shape = region_psf_bytes(img_xds, size, radius[-1], pointing_lm)
     of_update = model_update_by_regions_bytes(
         config["deconvolver"],
         region_squares(img_xds, size),

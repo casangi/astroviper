@@ -787,6 +787,53 @@ def apply_flat_noise_matrix(
         If the image has other Stokes parameters or frequencies, or is larger than the
         raster.
     """
+    image = _values_of_image(img_xds, normalization_xds, image_data_group_name)
+    _multiply_by_flat_noise_matrix(
+        image, image, img_xds, normalization_xds, processing_function_threads
+    )
+
+
+def flat_noise_stokes_i(
+    img_xds,
+    normalization_xds,
+    image_data_group_name="residual",
+    processing_function_threads=1,
+):
+    """Stokes I of the flat noise image of :func:`apply_flat_noise_matrix`.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        As for :func:`apply_flat_noise_matrix`. It stays as it is.
+    normalization_xds : xarray.Dataset
+        From :func:`make_normalization`.
+    image_data_group_name : str, optional
+        Data group of the image.
+    processing_function_threads : int, optional
+        Number of threads, each of which calculates another block of rows. A count
+        below 1 runs one thread.
+
+    Returns
+    -------
+    numpy.ndarray, [time, frequency, l, m]
+        In the dtype of the image.
+
+    Raises
+    ------
+    ValueError
+        As :func:`apply_flat_noise_matrix`.
+    """
+    image = _values_of_image(img_xds, normalization_xds, image_data_group_name)
+    stokes_i = np.empty((*image.shape[:2], 1, *image.shape[3:]), image.dtype)
+    _multiply_by_flat_noise_matrix(
+        stokes_i, image, img_xds, normalization_xds, processing_function_threads
+    )
+    return stokes_i[:, :, 0]
+
+
+def _values_of_image(img_xds, normalization_xds, image_data_group_name):
+    """The values ``[time, frequency, polarization, l, m]`` of the role ``sky`` of a data
+    group, which must have the Stokes parameters of ``normalization_xds``."""
     stokes = normalization_xds.stokes.values.tolist()
     if img_xds.polarization.values.tolist() != stokes:
         raise ValueError(
@@ -794,18 +841,26 @@ def apply_flat_noise_matrix(
             f"{img_xds.polarization.values.tolist()}."
         )
     sky = img_xds[img_xds.attrs["data_groups"][image_data_group_name]["sky"]]
-    image = sky.transpose("time", "frequency", "polarization", "l", "m").values
+    return sky.transpose("time", "frequency", "polarization", "l", "m").values
+
+
+def _multiply_by_flat_noise_matrix(
+    product, image, img_xds, normalization_xds, processing_function_threads
+):
+    """Write the first Stokes parameters of ``F`` times ``image``, as many as ``product``
+    has, to ``product``. It can be ``image`` itself."""
     l_splines, along_m = _splines_at_pixels(
         normalization_xds, "FLAT_NOISE_MATRIX", img_xds, image.dtype
     )
+    along_m = along_m[:, :, : product.shape[2]]
 
     # No dense matrix product here: OpenBLAS built with OpenMP returns wrong products when
     # threads of one process call it at once.
-    def change(rows):
+    def multiply(rows):
         splines = l_splines[rows]
         for time, frequency in np.ndindex(image.shape[:2]):
             block = image[time, frequency, :, rows]
-            block[:] = [
+            product[time, frequency, :, rows] = [
                 sum(
                     (splines @ element) * plane
                     for element, plane in zip(row_of_matrix, block, strict=True)
@@ -818,7 +873,7 @@ def apply_flat_noise_matrix(
     blocks = [slice(row, row + n_rows) for row in range(0, n_l, n_rows)]
     with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
         # The list raises the error of a block here.
-        list(pool.map(change, blocks))
+        list(pool.map(multiply, blocks))
 
 
 def _reference_direction(img_xds):

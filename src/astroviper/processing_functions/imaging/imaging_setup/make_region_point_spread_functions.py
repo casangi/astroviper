@@ -24,14 +24,11 @@ from astroviper.processing_functions.image_analysis.point_spread_function_gaussi
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
     check_region_size,
 )
-from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
-    round_beam_width,
-)
 from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
     cut_psf,
 )
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
-    apply_flat_noise_matrix,
+    flat_noise_stokes_i,
 )
 from astroviper.processing_functions.imaging.residual_update.make_residual_image import (
     make_residual_image,
@@ -46,10 +43,15 @@ from astroviper.processing_functions.visibility_prediction.point_source_visibili
     add_point_source_visibilities,
 )
 
-# The window of a PSF is this many widths (FWHM) of the round beam wide, ...
-_WINDOW_BEAM_WIDTHS = 2.4
-# ... and at least this many regions: what Hogbom subtracts in the window of a region.
-_WINDOW_REGIONS = 4
+# The window of a PSF is this many regions wide. The components that a model update keeps
+# lie in the region, and the deconvolver cleans half a region more on each side. What a
+# source leaves farther away is far below the level of a model update: the next residual
+# update finds it.
+_WINDOW_REGIONS = 3
+# It reaches at least this many major axes of the clean beam to each side of the peak. This
+# counts for regions of a few beams: their sources are near each other, and the strongest side
+# lobes are near the main lobe.
+_WINDOW_MAJOR_AXES = 8
 # The main lobe is fitted and subtracted in this many pixels.
 _MAIN_LOBE_PIXELS = 256
 
@@ -120,7 +122,9 @@ def region_squares(img_xds, psf_region_size):
     )
 
 
-def region_psf_bytes(img_xds, psf_region_size, radius, power_beam, pointing_lm):
+def region_psf_bytes(
+    img_xds, psf_region_size, beam_radius, pointing_lm, beam_major_pixels=10.0
+):
     """The size of the PSFs of the regions, before they are made. An application needs it for
     the number of its tasks.
 
@@ -129,10 +133,13 @@ def region_psf_bytes(img_xds, psf_region_size, radius, power_beam, pointing_lm):
     img_xds : xarray.Dataset
         Image. Its coordinates ``l`` and ``m`` are read.
     psf_region_size : float, rad
-    radius, power_beam : numpy.ndarray, [n_radius]
-        The round beam of the gridder in the channel, and its radii in rad.
+    beam_radius : float, rad
+        Where the round beam of the gridder ends in the channel.
     pointing_lm : numpy.ndarray, [n_pointing, 2]
         Direction cosines ``(l, m)`` of the pointings about the tangent point.
+    beam_major_pixels : float, optional
+        Major axis (FWHM) of the clean beam in pixels, which is not known before the run. It
+        counts only for regions of a few beams.
 
     Returns
     -------
@@ -149,23 +156,22 @@ def region_psf_bytes(img_xds, psf_region_size, radius, power_beam, pointing_lm):
     middle = [axis[0] for axis in axes] + 0.5 * (first + last - 1) * cell
     beyond = np.abs(pointing_lm[:, None] - middle) - 0.5 * (last - first) * abs(cell)
     distance = np.hypot(*np.moveaxis(np.maximum(beyond, 0.0), -1, 0))
-    n_region = np.count_nonzero((distance < radius[-1]).any(axis=0))
-    n_half = _half_window(axes, squares, round_beam_width(radius, power_beam))
-    psf_shape = tuple(2 * n_half)
+    n_region = np.count_nonzero((distance < beam_radius).any(axis=0))
+    psf_shape = tuple(2 * _half_window(squares, beam_major_pixels))
     n_bytes = n_region * np.prod(psf_shape) * np.dtype(np.float32).itemsize
     return int(n_bytes), psf_shape
 
 
-def _half_window(axes, squares, beam_width):
-    """``[2]`` half of the pixels of the window of a PSF along ``l`` and ``m``, for a round
-    beam of the width (FWHM) ``beam_width`` (rad)."""
-    n_side = np.max(squares[:, 1::2] - squares[:, ::2], axis=0)
-    cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
-    n_window = np.maximum(
-        _WINDOW_BEAM_WIDTHS * beam_width / cell, _WINDOW_REGIONS * n_side
+def _half_window(squares, beam_major_pixels):
+    """``[2]`` half of the pixels of the window of a PSF along ``l`` and ``m``. The major axis
+    (FWHM) of the clean beam in pixels is one number, or one for each axis."""
+    first, last = squares[:, ::2], squares[:, 1::2]
+    n_half = np.maximum(
+        0.5 * _WINDOW_REGIONS * np.max(last - first, axis=0),
+        _WINDOW_MAJOR_AXES * beam_major_pixels,
     )
     # No two pixels of the image are farther from each other.
-    return np.minimum(np.ceil(n_window / 2), [axis.size for axis in axes]).astype(int)
+    return np.minimum(np.ceil(n_half), np.max(last, axis=0)).astype(int)
 
 
 def make_region_point_spread_functions(
@@ -204,7 +210,7 @@ def make_region_point_spread_functions(
         Measurement Sets ``{name: node}`` as they are imaged, with the imaging weights and
         ``tangent_plane_geometry_xds``. They stay as they are.
     img_xds : xarray.Dataset
-        Image with one time and ``PRIMARY_BEAM``. It stays as it is.
+        Image with one time, ``PRIMARY_BEAM`` and the clean beam. It stays as it is.
     image_params : dict
         ``fft_padding`` for the gridder.
     setup_products : dict
@@ -225,7 +231,7 @@ def make_region_point_spread_functions(
         One that applies a beam: only these make images that do not have ``l = m = 0`` in
         their middle.
     image_data_group_name : str, optional
-        Data group of the image with the primary beam.
+        Data group of the image with the primary beam and the clean beam.
     psf_fitting_method : str, optional
         How the main lobes are fitted, before the largest side lobe is searched:
         ``fitting_method`` of
@@ -239,9 +245,9 @@ def make_region_point_spread_functions(
     xarray.Dataset
         - ``POINT_SPREAD_FUNCTION`` ``(time, frequency, region, l_window, m_window)``,
           float32: 1 at its peak, the pixel ``n // 2`` of both axes. The coordinates
-          ``l_window`` and ``m_window`` are the offsets from it in rad. It is 0 beyond 2.4
-          widths of the round beam or 4 regions, and where no source in the region needs it
-          for a pixel of the image.
+          ``l_window`` and ``m_window`` are the offsets from it in rad. The window is three
+          regions wide, or 16 major axes of the clean beam if that is more. The PSF is 0
+          where no source in the region needs it for a pixel of the image.
         - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` ``(time, frequency, region)``, a part of
           the peak.
         - ``REGION_CENTER_PIXEL`` ``(frequency, region, 2)``: the pixel of the source along
@@ -271,14 +277,12 @@ def make_region_point_spread_functions(
 
     # An even number of pixels for each channel; the array has the largest one.
     n_pixel = np.array([axis.size for axis in axes])
-    gcf_xds = setup_products["gcf_xds"]
+    cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
+    clean_beam = img_xds[data_group["beam_fit_params_point_spread_function"]].values
+    # Without data it is not a number.
+    major = np.nan_to_num(clean_beam[0, :, :, 0]).max(axis=1)
     n_half = np.array(
-        [
-            _half_window(
-                axes, squares, round_beam_width(gcf_xds.radius.values, power_beam)
-            )
-            for power_beam in gcf_xds.ROUND_BEAM.values
-        ]
+        [_half_window(squares, of_channel / cell) for of_channel in major]
     )
     n_l, n_m = n_center = n_half.max(axis=0)
     psf = np.zeros((1, n_channel, n_region, 2 * n_l, 2 * n_m), np.float32)
@@ -531,20 +535,22 @@ def _image_of_source(
         slice(start, stop)
         for start, stop in zip(first_inside - first, last_inside - first, strict=True)
     ]
-    image_xds = window_xds.isel(l=inside[0], m=inside[1]).copy(deep=True)
     found = []
     for xds, name, first_pixel in (
         (window_xds, "normalization_with_margin_xds", first),
-        (image_xds, "normalization_xds", first_inside),
+        (
+            window_xds.isel(l=inside[0], m=inside[1]),
+            "normalization_xds",
+            first_inside,
+        ),
     ):
-        apply_flat_noise_matrix(
+        image = flat_noise_stokes_i(
             xds,
             setup_products[name].isel(frequency=[channel]),
             processing_function_threads=processing_function_threads,
-        )
-        image = xds.SKY_RESIDUAL.isel(time=0, frequency=0).sel(polarization="I")
-        image = image.transpose("l", "m").values
-        found.append(image / image[tuple(place - first_pixel)])
+        )[0, 0]
+        image /= image[tuple(place - first_pixel)]
+        found.append(image)
     found[0][tuple(inside)] = found[1]
     return found[0]
 

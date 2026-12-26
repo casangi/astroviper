@@ -31,6 +31,7 @@ from astroviper.processing_functions.imaging.normalization.weight_matrix import 
     apply_flat_noise_matrix,
     cut_primary_beam,
     effective_primary_beam,
+    flat_noise_stokes_i,
     make_normalization,
     make_weight_sums,
 )
@@ -408,7 +409,9 @@ def test_a_source_gets_its_flux_times_the_primary_beam(
         img_xds["SKY_RESIDUAL"] = img_xds.SKY_RESIDUAL.astype(np.float32)
         expected = primary_beam[i, j] * np.array(stokes)[planes]
         before = img_xds.SKY_RESIDUAL.values[0, 0, :, i, j].copy()
+        stokes_i = flat_noise_stokes_i(img_xds, normalization)
         apply_flat_noise_matrix(img_xds, normalization, processing_function_threads=2)
+        np.testing.assert_array_equal(stokes_i, img_xds.SKY_RESIDUAL.values[:, :, 0])
         after = img_xds.SKY_RESIDUAL.values[0, 0, :, i, j]
         assert after.dtype == np.float32
         assert np.abs(before - expected).max() > 2e-3

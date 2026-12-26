@@ -289,8 +289,9 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
         return memory_beside_images(ps_xdt, image(), arguments, CUBE_MOSAIC)
 
     of_regions, of_one_psf = needed(25.0 * ARCMIN), needed(None)
-    # The window of a PSF has 4 squares, which is more than 2.4 widths of the beam.
-    psf_shape = (4 * 50, 4 * 40)
+    # The window of a PSF: three squares are 150 x 120 pixels, less than 16 major axes of a
+    # clean beam of 10 pixels.
+    psf_shape = (160, 160)
     psfs = 6 * np.prod(psf_shape) * 4
     squares = [
         (l, l + 50, m, m + 40)  # noqa: E741
