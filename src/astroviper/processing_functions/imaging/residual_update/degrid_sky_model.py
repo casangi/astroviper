@@ -5,9 +5,9 @@ gives the pixels to these functions that do not go through the direct sum.
 
 The tables of the beams
 (:func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`)
-take up to 2 GiB. So they are made, used and dropped for one channel of the image after the
-other. Where the channels of the data need tables at more frequencies than fit into this
-memory, there is one group of them after the other.
+take up to 2 GiB, and one alone can take more. So they are made, used and dropped for one
+channel of the image after the other. Where the channels of the data need tables at more
+frequencies than fit into 2 GiB, there is one group of them after the other.
 
 Each time the error is measured, the degridder against the direct sum, for a small part of
 the data:
@@ -252,7 +252,8 @@ def degridder_bytes(
         is a time and a baseline.
     n_table_frequency : int, optional
         Largest number of tables for a channel of the image. With a tolerance of 1e-4 each
-        channel of the data needs its own. Those in memory at a time have at most 2 GiB.
+        channel of the data needs its own. Those in memory at a time have at most 2 GiB,
+        unless one alone has more.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels.
@@ -300,7 +301,8 @@ def degridder_bytes(
         processing_function_threads=processing_function_threads,
         kernels=kernels,
     )
-    of_tables = min(n_table_frequency * table, MAX_TABLE_SIZE)
+    # One table can be larger than the limit, which does not know how far w widens it.
+    of_tables = max(table, min(n_table_frequency * table, MAX_TABLE_SIZE))
     of_visibilities = math.prod(visibility_shape) * np.dtype(np.complex128).itemsize
     return of_gridder + of_tables + math.prod(planes) * _PIXEL_SIZE + of_visibilities
 

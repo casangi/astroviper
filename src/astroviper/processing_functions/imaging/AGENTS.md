@@ -135,8 +135,8 @@ and parallactic angle.
   comes from the mean pointing and the mean parallactic angle that the degridder
   takes for two antennas.
 - These tables are large. They are made, used and dropped for one channel of the
-  image after the other, and at most 2 GiB of them are in the memory
-  (`groups_of_tables`).
+  image after the other, and at most 2 GiB of them are in the memory, unless one
+  alone has more (`groups_of_tables`).
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.

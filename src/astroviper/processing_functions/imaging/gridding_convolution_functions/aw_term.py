@@ -98,7 +98,9 @@ _RASTER_STEPS = 6
 _ROUND_RANGE = 20
 _ROUND_MAX_SUPPORT = 18
 # Largest size of the tables of a channel of the image, in bytes, for all pairs of beam
-# models. A pair of beams without an edge needs up to 800 MB for a tolerance of 1e-4.
+# models. A pair of beams without an edge needs up to 800 MB for a tolerance of 1e-4. The
+# limit gives the number of the values of w', for the support at w' = 0. The w term widens
+# the support, so that one table alone can have more: 1.6 times as much in a test.
 MAX_TABLE_SIZE = 2 << 30
 # The bytes of a value of a table, which is complex64.
 _VALUE_SIZE = 8
@@ -168,8 +170,8 @@ def make_aw_term(
         Number of w layers for the data with the largest ``|w|``. It changes the time and
         the memory, not the result. ``None`` (default): the smallest number for which the
         w term makes ``SUPPORT`` at most 4 cells of the uv grid larger, the table has at
-        most 17 values of ``w'``, and a channel of the image at most 2 GiB. For the round
-        beam these are 16 cells and 257 values.
+        most 17 values of ``w'``, and a channel of the image at most 2 GiB with the support
+        at ``w' = 0``. For the round beam these are 16 cells and 257 values.
     w_term : bool, optional
         ``False`` leaves the w term out of the table: one value, ``w' = 0``, and one layer
         for all data.
@@ -927,7 +929,7 @@ def groups_of_tables(
     -------
     list of numpy.ndarray, [n_frequency], Hz
         ``table_frequency`` for one call of :func:`make_aw_term` each. The tables of a call
-        have at most 2 GiB.
+        have at most 2 GiB, unless one alone has more.
 
     Raises
     ------

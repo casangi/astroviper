@@ -1887,7 +1887,7 @@ def image_cube_single_field(
         One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
         GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
         of the image after the other, and has at most 2 GiB of them in the memory at a
-        time.
+        time, unless one alone has more.
 
         The degridder takes the mean of the pointings and of the parallactic angles of
         two antennas. If they differ, its error is larger than the tolerance: for the

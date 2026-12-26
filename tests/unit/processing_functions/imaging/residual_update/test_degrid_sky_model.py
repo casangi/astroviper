@@ -226,10 +226,14 @@ def test_a_beam_without_a_table_goes_through_the_direct_sum(
         predict(observation, tolerance=tolerance, predict="gridded")
 
 
-def test_the_memory_is_known_before_the_data(observe, monkeypatch):
+@pytest.mark.parametrize("limit", [aw_term.MAX_TABLE_SIZE, 2_400_000])
+def test_the_memory_is_known_before_the_data(observe, limit, monkeypatch):
     """The largest arrays: uv planes, tables, images of the correlations and visibilities.
     The tables are for any ``w``, and these data have a large one. 9 MB are for a thread and
-    the plans of the FFTs."""
+    the plans of the FFTs. With the second limit for the tables one alone is 1.6 times as
+    large, because ``w`` widens its support."""
+    for module in (aw_term, degrid_sky_model):
+        monkeypatch.setattr(module, "MAX_TABLE_SIZE", limit)
     ps_xdt, img_xds, products = observation = observe(largest_w=3000.0)
     allocated = {}
 
@@ -258,5 +262,6 @@ def test_the_memory_is_known_before_the_data(observe, monkeypatch):
         (n_time * n_baseline, *n_visibility),
     )
     assert len(allocated) == 4
+    assert (allocated["make_aw_term"] > 1.5 * limit) == (limit == 2_400_000)
     size = sum(allocated.values())
     assert size <= known - 9e6 <= 5 * size, allocated
