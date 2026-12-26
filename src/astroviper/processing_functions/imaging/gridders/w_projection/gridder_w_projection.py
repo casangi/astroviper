@@ -804,6 +804,7 @@ def _samples_of_measurement_set(
     planes that it has. The images are in the order of :func:`_planes`."""
     uvw = np.asarray(ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64)
     frequency = np.asarray(ms_xds.frequency.values, dtype=np.float64)
+    n_plane = n_time * len(channel_factor)
     sample_sets = []
     for time_plane in np.unique(time_map):
         in_plane = time_map == time_plane
@@ -817,7 +818,7 @@ def _samples_of_measurement_set(
                 if in_plane.all()
                 else np.where(in_plane[:, None, None], uvw, np.nan),
                 frequency,
-                factor.reshape(-1, frequency.size).repeat(
+                factor.reshape(n_plane, frequency.size).repeat(
                     ms_xds.sizes["polarization"], axis=0
                 ),
             )

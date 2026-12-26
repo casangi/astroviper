@@ -133,7 +133,7 @@ def aw_projection_image(
     sample_sets : sequence of AWSamples
         A channel between the frequencies of two tables can be in two sets, each with the
         weight of its table in ``channel_factor``. This costs two calls of the kernel, and no
-        FFT.
+        FFT. A set without times, baselines or channels is left out.
     img_xds : xarray.Dataset
         Image dataset; its ``l`` and ``m`` coordinates give the pixels.
     gcf_xds : xarray.Dataset
@@ -163,6 +163,9 @@ def aw_projection_image(
         from astroviper._kernels import resolve
 
         ifft_uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
+    sample_sets = not_empty(sample_sets)
+    if not sample_sets:
+        return
     arguments = kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
     fft_options = _fft_options(
         sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
@@ -237,9 +240,10 @@ def aw_projection_predict(
         from astroviper._kernels import resolve
 
         fft_lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
+    sample_sets = not_empty(sample_sets)
     arguments = kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
     with_flux = [plane for plane, image in enumerate(images) if image.any()]
-    if not with_flux:
+    if not (sample_sets and with_flux):
         return
     fft_options = _fft_options(
         sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
@@ -662,12 +666,14 @@ def _parts_of_data(
 
     ``is_used``, ``[n_time, n_baseline, n_frequency]`` bool, is ``False`` for visibilities to
     leave out. Those whose baseline is not finite, or with an antenna without a direction,
-    are always left out.
+    are always left out. A Measurement Set without times, baselines or channels has no part.
     """
     geometry = ms_xds["tangent_plane_geometry_xds"]
-    antenna1, antenna2 = baseline_antennas(ms_xds)
     uvw = ms_xds[ms_data_group_in["uvw"]].values
     frequency = ms_xds.frequency.values
+    if not (uvw.size and frequency.size):
+        return
+    antenna1, antenna2 = baseline_antennas(ms_xds)
     phase_center_lm = geometry.PHASE_CENTER_LM.values
     of_antennas = {
         name: geometry[name].values
@@ -809,6 +815,15 @@ def _images_with_data(parts_of_data, n_term, polarizations):
 def _largest(sizes):
     """The largest size along each axis."""
     return tuple(int(max(along_axis)) for along_axis in zip(*sizes, strict=True))
+
+
+def not_empty(sample_sets):
+    """The sets that have times, baselines and channels."""
+    return [
+        samples
+        for samples in sample_sets
+        if samples.uvw.size and samples.frequency.size
+    ]
 
 
 def _all_w_layers(sample_sets):

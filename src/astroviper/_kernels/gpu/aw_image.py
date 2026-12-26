@@ -176,9 +176,10 @@ class _BeamCall(_layers.LayeredCall):
     ):  # fmt: skip
         from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
             kernel_arguments,
+            not_empty,
         )
 
-        images = list(images)
+        images, sample_sets = list(images), not_empty(sample_sets)
         if not images or not sample_sets:
             raise Routed("empty")
         self.arguments = kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.imaging.gridders.aw_projection import (
     aw_projection_image as images_with_beams,
@@ -145,6 +146,31 @@ def test_the_point_spread_function_of_several_measurement_sets(name, n_fft):
         grid_images(case, case.parts, **options), expected, strict=True
     ):
         _assert_same(actual, reference)
+
+
+@pytest.mark.parametrize("axis", ["time", "baseline_id", "frequency"])
+@pytest.mark.parametrize("name", CASES)
+def test_a_measurement_set_without_data(name, axis):
+    """It has no times, no baselines or no channels. Beside another set it changes nothing, and
+    alone it gives images of zeros."""
+    case = layered_case(name)
+    full, model = case.together, random_model(case)
+
+    def without_data(dataset):
+        return dataset.isel({axis: slice(0)}, missing_dims="ignore")
+
+    if name == "w_projection":
+        empty = {"empty": without_data(full["all"])}
+    else:
+        empty = {"empty": xr.map_over_datasets(without_data, full["all"])}
+    actual, expected = grid_images(case, empty | full), grid_images(case, full)
+    for one, other in zip(actual, expected, strict=True):
+        _assert_same(one, other)
+    predicted = degrid_model(case, empty | full, model)
+    _assert_same(predicted["all"], degrid_model(case, full, model)["all"])
+    assert not any(array.any() for array in grid_images(case, empty))
+    for visibility in (predicted["empty"], degrid_model(case, empty, model)["empty"]):
+        assert visibility.shape == empty["empty"].VISIBILITY.shape
 
 
 @pytest.mark.parametrize("name", CASES)

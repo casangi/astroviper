@@ -47,6 +47,9 @@ ENTRIES = {
 #: The fields of a set of samples that have times.
 ALONG_TIME = {"visibility", "weight", "uvw", "phase_center_lm", "pointing_lm"}
 ALONG_TIME |= {"antenna_axes", "receptor_angle", "corrected_angle"}
+#: The fields that have baselines or channels, and the number of this axis.
+ALONG_BASELINE = {"visibility": 1, "weight": 1, "uvw": 1, "antenna1": 0, "antenna2": 0}
+ALONG_CHANNEL = {"visibility": 2, "weight": 2, "frequency": 0, "channel_factor": 1}
 #: Largest and rms difference from the reference, relative to the largest value: in single
 #: precision, and in double precision for each kernel.
 SINGLE = (5e-6, 1e-6)
@@ -115,8 +118,8 @@ def results(call, image_entry, predict_entry, threads=2):
         for s in call.sets
     ]
     predict_entry(predicted, model, call.planes, *call.last, threads)
-    visibility = np.concatenate([s.visibility for s in predicted])
-    return np.stack(images), normalization, visibility
+    visibility = [s.visibility for s in predicted if s.visibility.size]
+    return np.stack(images), normalization, np.concatenate(visibility or [np.zeros(0)])
 
 
 def reference(call):
@@ -218,6 +221,31 @@ def test_the_prediction_is_the_adjoint_of_the_images(device, name):
         np.vdot(visibility[is_used] - 0.1, data[is_used]).real,
         rtol=1e-6,  # the data are in single precision
     )
+
+
+@pytest.mark.parametrize("run", [reference, on_gpu])
+@pytest.mark.parametrize(
+    "axis_of", [dict.fromkeys(ALONG_TIME, 0), ALONG_BASELINE, ALONG_CHANNEL]
+)
+@pytest.mark.parametrize("name", [W, JONES, ROUND])
+def test_a_set_without_samples(request, name, axis_of, run):
+    """It changes nothing, beside other sets and alone."""
+    if run is on_gpu:
+        request.getfixturevalue("device")
+    call = make_call(name)
+    expected, one_set = run(call), call.sets[0]
+    empty = one_set._replace(
+        **{
+            key: np.take(getattr(one_set, key), [], axis)
+            for key, axis in axis_of.items()
+            if key in one_set._fields
+        }
+    )
+    call.sets = [empty, *call.sets]
+    assert_agrees(run(call), expected, DOUBLE[call.kernel])
+    call.sets = [empty]
+    images, normalization, _ = run(call)
+    assert_same_bits((images, normalization), (call.images, np.zeros(len(images))))
 
 
 @pytest.mark.parametrize("basis", ["circular", "linear"])
