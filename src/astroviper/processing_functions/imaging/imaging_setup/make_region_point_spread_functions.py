@@ -55,6 +55,11 @@ _WINDOW_REGIONS = 3
 # counts for regions of a few beams: their sources are near each other, and the strongest side
 # lobes are near the main lobe.
 _WINDOW_MAJOR_AXES = 8
+# A small mosaic keeps the whole PSFs: up to this many pixels in one channel, 32 MB. To cut
+# them saves nothing there. And with few antennas and integrations the side lobes far from a
+# source can be as strong as its main lobe: a model update that cleans below them takes them
+# for sources if the window does not hold them.
+_WHOLE_PSF_PIXELS = 2**23
 # The main lobe is fitted and subtracted in this many pixels.
 _MAIN_LOBE_PIXELS = 256
 
@@ -169,12 +174,15 @@ def _half_window(squares, beam_major_pixels):
     """``[2]`` half of the pixels of the window of a PSF along ``l`` and ``m``. The major axis
     (FWHM) of the clean beam in pixels is one number, or one for each axis."""
     first, last = squares[:, ::2], squares[:, 1::2]
+    # No two pixels of the image are farther from each other.
+    whole = np.max(last, axis=0)
+    if len(squares) * np.prod(2 * whole) <= _WHOLE_PSF_PIXELS:
+        return whole
     n_half = np.maximum(
         0.5 * _WINDOW_REGIONS * np.max(last - first, axis=0),
         _WINDOW_MAJOR_AXES * beam_major_pixels,
     )
-    # No two pixels of the image are farther from each other.
-    return np.minimum(np.ceil(n_half), np.max(last, axis=0)).astype(int)
+    return np.minimum(np.ceil(n_half), whole).astype(int)
 
 
 def make_region_point_spread_functions(
@@ -250,8 +258,10 @@ def make_region_point_spread_functions(
         - ``POINT_SPREAD_FUNCTION`` ``(time, frequency, region, l_window, m_window)``,
           float32: 1 at its peak, the pixel ``n // 2`` of both axes. The coordinates
           ``l_window`` and ``m_window`` are the offsets from it in rad. The window is three
-          regions wide, or 16 major axes of the clean beam if that is more. The PSF is 0
-          where no source in the region needs it for a pixel of the image.
+          regions wide, or 16 major axes of the clean beam if that is more. If the whole
+          PSFs, twice as long as the image, have at most 2**23 pixels in a channel, they
+          are not cut. The PSF is 0 where no source in the region needs it for a pixel of
+          the image.
         - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` ``(time, frequency, region)``, a part of
           the peak.
         - ``REGION_CENTER_PIXEL`` ``(frequency, region, 2)``: the pixel of the source along

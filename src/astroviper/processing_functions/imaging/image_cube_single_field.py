@@ -377,11 +377,13 @@ def image_cube_single_field(
           it. A model update cleans the squares one after the other, down to one
           ``threshold_per_cycle`` with the largest sidelobe of all these PSFs.
           Smaller squares need fewer cycles for extended emission, but more
-          time for the PSFs, which take about the memory of nine image planes
-          together. Without this key it is half the width (FWHM) of the beam at
-          the highest frequency of the image. ``None``: one PSF for the whole
-          image, which ``clean_box`` and ``record_iteration_history`` need. No
-          CASA equivalent.
+          time for the PSFs. A PSF is three squares wide, so that all take
+          about the memory of nine image planes. If the whole PSFs, twice as
+          long as the image, have at most 2**23 pixels (32 MB) in a channel,
+          they are not cut. Without this key the side is half the width (FWHM)
+          of the beam at the highest frequency of the image. ``None``: one PSF
+          for the whole image, which ``clean_box`` and
+          ``record_iteration_history`` need. No CASA equivalent.
         - ``exact_psf_subtraction`` : If ``True``, a Hogbom model update
           subtracts the PSF of every component it finds from the whole residual
           image, with a PSF of twice the image size made once per channel from

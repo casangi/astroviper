@@ -258,7 +258,10 @@ FFTs and the factor of the layer.
   emission inside the image, with levels of at least half of the peak. What a source leaves
   farther away waits for the next residual update. With half of the flux in extended emission
   beside the image and levels down to 0.05 of the peak, windows diverged in 6 of 19 tests, and
-  with four regions or more in none.
+  with four regions or more in none. A mosaic whose whole PSFs need at most 32 MB for a channel
+  keeps them whole. In a test with six antennas and three integrations the side lobes far from a
+  source had 0.9 of the peak: with windows of three regions the first model update made chi
+  squared larger, with whole PSFs four times smaller.
 - `model_update_by_regions.py` cleans the regions one after the other, each in a window
   that is half a region larger on each side. Three rules keep the errors small, and the
   tests at the corner of four regions need them. The deconvolver cleans the whole window,

@@ -102,6 +102,8 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(basis, atol, monkeypatch):
     monkeypatch.setattr(region_psfs, "_MAIN_LOBE_PIXELS", 64)
     # Three regions reach 6.4 major axes of the clean beam.
     monkeypatch.setattr(region_psfs, "_WINDOW_MAJOR_AXES", 6)
+    # The PSFs are cut as in a large mosaic.
+    monkeypatch.setattr(region_psfs, "_WHOLE_PSF_PIXELS", 0)
     img_xds, products, timing_df, residual_image = _setup(
         _measurement_sets((0, 0), basis), basis=basis
     )
@@ -129,6 +131,13 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(basis, atol, monkeypatch):
         arguments = REGION_SIZE, beam_radius, pointing_lm, major
         n_bytes = 4 * np.prod(window) * 4  # four regions, single precision
         assert region_psfs.region_psf_bytes(img_xds, *arguments) == (n_bytes, window)
+    # A small mosaic keeps the whole PSFs, whatever its clean beam.
+    monkeypatch.setattr(region_psfs, "_WHOLE_PSF_PIXELS", 4 * 96 * 112)
+    arguments = REGION_SIZE, beam_radius, pointing_lm, 6.0
+    whole = 4 * 96 * 112 * 4, (96, 112)
+    assert region_psfs.region_psf_bytes(img_xds, *arguments) == whole
+    monkeypatch.setattr(region_psfs, "_WHOLE_PSF_PIXELS", 4 * 96 * 112 - 1)
+    assert region_psfs.region_psf_bytes(img_xds, *arguments)[1] == (72, 84)
 
     # The fit sees a square there, which gives other lobes than the whole window.
     names = {"region": "polarization", "l_window": "l", "m_window": "m"}
@@ -197,6 +206,7 @@ def test_the_places_of_the_sources_and_the_squares_without_a_beam(monkeypatch):
     primary_beam[0, 27, 17] = 0.04
     primary_beam[1, 8:13, 3:10] = 0.6
     make_psfs = region_psfs.make_region_point_spread_functions
+    monkeypatch.setattr(region_psfs, "_WHOLE_PSF_PIXELS", 0)
 
     def with_this_beam(ps_xdt, img_xds, *args, **kwargs):
         img_xds = img_xds.copy()

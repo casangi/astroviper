@@ -289,9 +289,8 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
         return memory_beside_images(ps_xdt, image(), arguments, CUBE_MOSAIC)
 
     of_regions, of_one_psf = needed(25.0 * ARCMIN), needed(None)
-    # The window of a PSF: three squares are 150 x 120 pixels, less than 16 major axes of a
-    # clean beam of 10 pixels.
-    psf_shape = (160, 160)
+    # A small mosaic keeps the whole PSFs, twice as long as the image.
+    psf_shape = (200, 240)
     psfs = 6 * np.prod(psf_shape) * 4
     squares = [
         (l, l + 50, m, m + 40)  # noqa: E741
@@ -308,8 +307,7 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
         2,
     )
     of_planes = of_deconvolver(deconvolver, shape=(100, 120))
-    # With Hogbom both are the statistics of whole planes.
-    assert (of_windows == of_planes) == (deconvolver != "asp")
+    assert of_windows != of_planes
     assert of_regions["bytes_beside_images"]["PSFs of the regions"] == (0, psfs)
     assert of_one_psf["bytes_beside_images"]["PSFs of the regions"] == (0, 0)
     # Two sky models: 8 + 4 bytes for a pixel in each of four planes.

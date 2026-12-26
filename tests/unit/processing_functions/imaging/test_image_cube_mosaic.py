@@ -89,7 +89,7 @@ def _largest(errors):
     ],
 )
 def test_the_model_and_the_images_are_the_true_sky(
-    gridder, mueller_selection, basis, controls, n_region, request
+    gridder, mueller_selection, basis, controls, n_region, request, monkeypatch
 ):
     ms_xdt, models = _observation(basis), field.BEAM_MODELS
     options = {}
@@ -102,6 +102,8 @@ def test_the_model_and_the_images_are_the_true_sky(
         options["gridding_kernel_params"] = {
             "mueller_selection": list(mueller_selection)
         }
+        # The PSFs are cut as in a large mosaic.
+        monkeypatch.setattr(region_psfs, "_WHOLE_PSF_PIXELS", 0)
     img_xds, timing_df, _ = mosaic.image(
         [ms_xdt],
         basis,
