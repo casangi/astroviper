@@ -129,7 +129,6 @@ _THREADS = 256  # threads per block of the shift kernels
 _GRID_ROWS = 65535  # the most blocks along y (rows) of a launch
 _INT_MAX = 2**31 - 1
 _FORWARD, _INVERSE = -1, 1  # CUFFT_FORWARD, CUFFT_INVERSE
-_CUFFT_ALLOC_FAILED = 2  # the result code of cuFFT's CuFFTError
 _C64, _C128 = np.dtype(np.complex64), np.dtype(np.complex128)
 #: The input dtypes the GPU takes, and the result's dtype for each (NumPy's).
 _COMPLEX = {
@@ -483,7 +482,7 @@ class _Transform:
                     buffers = [cp.empty(shape, call.dtype) for _ in range(count)]
                     return buffers, self._plan(buffers[0])
             except Exception as e:
-                if not self._out_of_memory(e):
+                if not device.is_out_of_memory(e):
                     raise
                 buffers = None
             # Drop the kept plans (their work areas), then try again.
@@ -500,16 +499,6 @@ class _Transform:
             f"a call on planes of {self.n0} x {self.n1} {call.dtype} needs {needed} "
             f"bytes of device memory and a cuFFT plan ({planes} for its planes, "
             f"{area}), {available} bytes are available ({_runtime.limit_text(cap)})"
-        )
-
-    def _out_of_memory(self, error):
-        """Whether ``error`` is device memory running out: CuPy's pool's, or a
-        cuFFT plan that cannot be allocated (``CUFFT_ALLOC_FAILED``)."""
-        if isinstance(error, self.cp.cuda.memory.OutOfMemoryError):
-            return True
-        return (
-            isinstance(error, self.device.fft_errors)
-            and getattr(error, "result", None) == _CUFFT_ALLOC_FAILED
         )
 
     def _plan(self, buffer):
