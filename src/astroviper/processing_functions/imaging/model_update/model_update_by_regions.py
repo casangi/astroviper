@@ -126,7 +126,7 @@ def model_update_by_regions(
             rms.append(np.sqrt(np.mean(residual[mask > 0.99] ** 2, dtype=float)))
         results = DECONVOLVERS[deconvolver].deconvolve(
             residual_cube=residual[None, None, None],
-            psf_cube=cut_psf(psf, shape).astype(residual.dtype)[None, None, None],
+            psf_cube=cut_psf(psf, shape, residual.dtype)[None, None, None],
             model_cube=model[None, None, None],
             deconvolve_params={
                 **params,
@@ -201,35 +201,6 @@ def diverged_windows_message(deconvolver, n_diverged_windows):
         )
         + " (time, channel, polarization)."
     )
-
-
-def largest_window(deconvolver, squares, shape):
-    """The largest image that the deconvolver cleans at a time. An application needs it for
-    the memory of a task.
-
-    Parameters
-    ----------
-    deconvolver : str
-        Name of a deconvolver of pixels.
-    squares : numpy.ndarray, [n_square, 4]
-        ``SQUARE_PIXELS`` of the PSFs of the regions.
-    shape : sequence of int, [2]
-        Pixels of the image along ``l`` and ``m``.
-
-    Returns
-    -------
-    int
-        Number of its pixels, with the border.
-    """
-    if len(squares) == 1:
-        return int(np.prod(shape))
-    start, stop, border = _limits_of_window(
-        squares[:, ::2],
-        squares[:, 1::2],
-        shape,
-        not DECONVOLVERS[deconvolver].subtracts_double_size_psf,
-    )
-    return int(np.prod(stop - start + 2 * border, axis=-1).max())
 
 
 def _limits_of_window(first, last, shape, with_border):
@@ -366,7 +337,8 @@ def _clean_window(clean, residual, mask, limits, psf, n_iter, threshold):
 
     found, components, _ = run(n_iter)
     if found["stop_code"] == MODEL_UPDATE_DIVERGENCE:
-        *_, rms = run(n_iter, with_history=True)
+        del components
+        rms = run(n_iter, with_history=True)[-1]
         found, components, _ = run(int(np.nanargmin(rms)))
         found["stop_code"] = MODEL_UPDATE_DIVERGENCE
     return found, components
@@ -397,14 +369,16 @@ def _slices(first, last):
     return tuple(slice(start, stop) for start, stop in zip(first, last, strict=True))
 
 
-def cut_psf(psf, shape):
-    """A PSF with another number of pixels.
+def cut_psf(psf, shape, dtype=None):
+    """A copy of a PSF with another number of pixels.
 
     Parameters
     ----------
     psf : numpy.ndarray, [l, m]
         With its peak at the pixel ``n // 2`` of each axis.
     shape : sequence of int
+    dtype : numpy.dtype, optional
+        That of the copy; default: that of ``psf``.
 
     Returns
     -------
@@ -414,7 +388,7 @@ def cut_psf(psf, shape):
     n_psf, shape = np.array(psf.shape), np.array(shape)
     before = np.minimum(n_psf // 2, shape // 2)
     behind = np.minimum(n_psf - n_psf // 2, shape - shape // 2)
-    cut = np.zeros(shape, psf.dtype)
+    cut = np.zeros(shape, psf.dtype if dtype is None else dtype)
     cut[_slices(shape // 2 - before, shape // 2 + behind)] = psf[
         _slices(n_psf // 2 - before, n_psf // 2 + behind)
     ]

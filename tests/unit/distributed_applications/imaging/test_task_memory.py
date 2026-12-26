@@ -1,4 +1,6 @@
-"""What a task needs beside its images: against measured peaks and sizes by hand."""
+"""What a task needs beside its images: against measured peaks and sizes by hand. The
+functions for the parts of a model update and for the gridder have tests of their own against
+measured peaks."""
 
 import re
 from types import SimpleNamespace
@@ -9,18 +11,26 @@ import xarray as xr
 from xradio.image import make_empty_sky_image
 
 from astroviper.distributed_applications.imaging.task_memory import (
-    deconvolver_bytes,
     memory_beside_images,
     wide_field_bytes,
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     inverse_sin_project,
 )
+from astroviper.processing_functions.image_analysis.make_auto_mask import (
+    auto_mask_bytes,
+)
 from astroviper.processing_functions.imaging.config_check import (
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridder_bytes
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
+    deconvolver_bytes,
+)
+from astroviper.processing_functions.imaging.model_update.model_update_by_regions_bytes import (
+    model_update_by_regions_bytes,
+)
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     make_field_and_source_xds,
 )
@@ -31,25 +41,6 @@ CENTER = (1.0, 0.2)  # rad
 CELL = ARCMIN / 2
 # The Airy disk of a dish of 25 m has its first minimum at 50.3 arcmin at 1 GHz.
 AIRY = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": None}
-
-
-@pytest.mark.parametrize(
-    "deconvolver, n_planes, threads, on_card, peak",
-    [
-        # Peaks above the images, measured with 1024 x 1024 pixels and a mask over them.
-        ("asp", 1, 4, False, 411),
-        ("asp", 4, 1, False, 407),
-        ("asp", 4, 4, False, 1580),
-        ("asp", 1, 1, True, 462),
-        ("asp", 4, 4, True, 1283),
-        ("hogbom", 4, 4, False, 0),
-    ],
-)
-def test_a_deconvolver_needs_at_most_its_estimate(
-    deconvolver, n_planes, threads, on_card, peak
-):
-    needed = deconvolver_bytes(1024**2, n_planes, deconvolver, threads, on_card)
-    assert peak * 1024**2 <= needed <= 1.5 * peak * 1024**2
 
 
 def measurement_set(frequency, n_time, n_baseline, dtype, phase_center=(CENTER,)):
@@ -119,6 +110,8 @@ def config(**options):
         "deconvolver": "asp",
         "cycle_control_params": {"max_iter": 0, "max_cycles": 0},
         "clean_mask": None,
+        "auto_mask_params": None,
+        "fft_backend": "scipy",
         "processing_set_data_group_name": "base",
         "correlation_coords": ["XX", "XY", "YX", "YY"],
         "instrument_polarization_basis": "linear",
@@ -171,7 +164,7 @@ def test_the_pointings_that_reach_the_image_size_the_grid(gridder, single, dtype
     pointing = [(0.0, 0.0), (0.0, 45.0), (52.0, 0.0)]
     ps_xdt = {"ms_0": measurement_set([2e9], 6, 1, "c8", around(pointing))}
     options = {"gridder": gridder, "single_precision_image": single}
-    estimate, degridder, window = wide_field_bytes(
+    estimate, degridder, of_regions = wide_field_bytes(
         ps_xdt, image(), config(**options), CUBE_MOSAIC
     )
     # No copy of a beam reaches the image: half of it, the pointing and the beam. The sizes
@@ -182,24 +175,81 @@ def test_the_pointings_that_reach_the_image_size_the_grid(gridder, single, dtype
     of_image, _ = gridder_bytes(gridder, *shapes, processing_function_threads=2)
     assert estimate["gridder"] == (0, of_image)
     assert estimate["tables of the beams"] == estimate["PSFs of the regions"] == (0, 0)
-    assert (degridder, window) == (0, None)
+    assert (degridder, of_regions) == (0, None)
 
 
 CLEANED = {"max_iter": 1000, "max_cycles": -1}
 
 
+# An image without beam models: only its sizes are read.
+LARGE = {"time": 1, "frequency": 3, "polarization": 4, "l": 2000, "m": 2400}
+
+
+def of_deconvolver(deconvolver="asp", mask_box=None, kernels=None, shape=(2000, 2400)):
+    """The deconvolver at four planes, with the threads of ``config()``."""
+    return deconvolver_bytes(
+        deconvolver,
+        (1, 1, 4, *shape),
+        np.float32,
+        CLEANED,
+        mask_box=mask_box,
+        processing_function_threads=2,
+        kernels=kernels,
+    )
+
+
+def needed_without_beam_models(**options):
+    options = {"beam_models": None, "cycle_control_params": CLEANED, **options}
+    img_xds = SimpleNamespace(sizes=LARGE)
+    needs = memory_beside_images({}, img_xds, config(**options), CUBE_SINGLE_FIELD)
+    assert needs["degridder_bytes"] == 0
+    return needs["bytes_beside_images"], needs["deconvolver_bytes"]
+
+
+def test_the_model_update_of_one_field():
+    assert needed_without_beam_models() == ({}, of_deconvolver())
+    # Asp has arrays of the size of the box around the mask.
+    mask = np.zeros((2000, 2400), bool)
+    assert needed_without_beam_models(clean_mask=mask)[1] == of_deconvolver(
+        mask_box=(0, 0)
+    )
+    mask[[300, 700, 1100], [2000, 900, 800]] = True
+    assert needed_without_beam_models(clean_mask=mask)[1] == of_deconvolver(
+        mask_box=(801, 1201)
+    )
+    # An automatic mask is ready before the deconvolver starts: the larger one counts.
+    params = {"fast_noise": False}
+    of_mask = auto_mask_bytes((1, 1, 4, 2000, 2400), np.float32, params)
+    assert of_deconvolver("hogbom") < of_mask < of_deconvolver("asp")
+    for deconvolver, larger in (("asp", of_deconvolver()), ("hogbom", of_mask)):
+        options = {"deconvolver": deconvolver, "auto_mask_params": params}
+        assert needed_without_beam_models(**options) == ({}, larger)
+    no_updates = {"max_iter": 0, "max_cycles": 0}
+    assert needed_without_beam_models(cycle_control_params=no_updates) == ({}, 0)
+
+
+def test_the_start_of_the_graphics_card_counts_once():
+    """Whichever kernel uses it: the bytes of the kernels do not have it."""
+    for kernels, parts in (
+        ("fast", {}),
+        ("fast,asp=gpu", {"start of the graphics card": (0, GIB // 2)}),
+        ("fast,asp=gpu,fft=gpu", {"start of the graphics card": (0, GIB // 2)}),
+        ("fast,fft=gpu", {"start of the graphics card": (0, GIB // 2)}),
+    ):
+        expected = parts, of_deconvolver(kernels=kernels)
+        assert needed_without_beam_models(kernels=kernels) == expected
+
+
 @pytest.mark.parametrize(
-    "deconvolver, n_pixels, of_model",
+    "deconvolver, of_model",
     [
-        # The window of a square and its half on each side is 75 x 80 pixels. Asp has half
-        # of the window as a border, where it measures the noise.
-        ("asp", 149 * 160, 100 * 120),
+        ("asp", 100 * 120),
         # They have one pixel for each iteration.
-        ("hogbom", 75 * 80, 1000),
-        ("hogbom_many_threads", 75 * 80, 1000),
+        ("hogbom", 1000),
+        ("hogbom_many_threads", 1000),
     ],
 )
-def test_the_regions_of_a_mosaic(deconvolver, n_pixels, of_model):
+def test_the_regions_of_a_mosaic(deconvolver, of_model):
     """2 x 3 squares of 25 x 20 arcmin. A task cleans one after the other."""
     ps_xdt = {"ms_0": measurement_set([2e9], 1, 1, "c8")}
     options = {"gridder": "aw_projection", "deconvolver": deconvolver}
@@ -211,16 +261,23 @@ def test_the_regions_of_a_mosaic(deconvolver, n_pixels, of_model):
 
     of_regions, of_one_psf = needed(25.0 * ARCMIN), needed(None)
     # The window of a PSF has 4 squares, which is more than 2.4 widths of the beam.
-    psfs = 6 * (4 * 50) * (4 * 40) * 4
+    psf_shape = (4 * 50, 4 * 40)
+    psfs = 6 * np.prod(psf_shape) * 4
+    squares = [
+        (l, l + 50, m, m + 40)  # noqa: E741
+        for l in (0, 50)  # noqa: E741
+        for m in (0, 40, 80)
+    ]
+    of_windows = model_update_by_regions_bytes(
+        deconvolver, np.array(squares), psf_shape, (100, 120), np.float32, CLEANED, 2
+    )
+    of_planes = of_deconvolver(deconvolver, shape=(100, 120))
+    assert of_windows != of_planes
     assert of_regions["bytes_beside_images"]["PSFs of the regions"] == (0, psfs)
     assert of_one_psf["bytes_beside_images"]["PSFs of the regions"] == (0, 0)
     # Two sky models: 8 + 4 bytes for a pixel in each of four planes.
     kept = 2 * 4 * of_model * 12
-    for needs, window, at_a_time in (
-        (of_regions, n_pixels, 1),
-        (of_one_psf, 100 * 120, 2),
-    ):
-        cleaning = deconvolver_bytes(window, at_a_time, deconvolver, 2)
+    for needs, cleaning in ((of_regions, of_windows), (of_one_psf, of_planes)):
         assert needs["deconvolver_bytes"] == cleaning + kept
         residual = needs["bytes_beside_images"]["residual before a model update"]
         assert residual == (0, 4 * 100 * 120 * 4)
@@ -235,6 +292,7 @@ def test_the_regions_of_a_mosaic(deconvolver, n_pixels, of_model):
     # A mask of 10 pixels.
     mask = np.arange(100 * 120).reshape(100, 120) < 10
     of_mask = needed(None, clean_mask=mask)["deconvolver_bytes"]
+    cleaning = of_deconvolver(deconvolver, (1, 10), shape=(100, 120))
     assert of_mask == cleaning + 2 * 4 * 10 * 12
 
 

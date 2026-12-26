@@ -117,8 +117,9 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
     beam = products["gcf_xds"].ROUND_BEAM.isel(frequency=0)
     pointing_lm = (PIXELS - np.array(IMAGE_SIZE) // 2) * [-field.CELL, field.CELL]
     arguments = REGION_SIZE, beam.radius.values, beam.values, pointing_lm
-    size = region_psfs.region_psf_bytes(img_xds, *arguments)
-    assert len(img_xds.frequency) * size == psf_xds.POINT_SPREAD_FUNCTION.nbytes
+    n_bytes, window = region_psfs.region_psf_bytes(img_xds, *arguments)
+    assert len(img_xds.frequency) * n_bytes == psf_xds.POINT_SPREAD_FUNCTION.nbytes
+    assert window == psf_xds.POINT_SPREAD_FUNCTION.shape[-2:]
 
     # The fit sees a square there, which gives other lobes than the whole window.
     names = {"region": "polarization", "l_window": "l", "m_window": "m"}

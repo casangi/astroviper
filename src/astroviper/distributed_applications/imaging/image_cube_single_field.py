@@ -1825,15 +1825,8 @@ def run_cube_imaging(
     )
     memory_of_task = {}
     if n_frequency_chunks is None:
-        asp_on_card = False
-        if kernels is not None:
-            from astroviper._kernels import parse_kernels
-
-            asp_on_card = parse_kernels(kernels).selection["asp"] == "gpu"
         config = {**locals(), "clean_mask": clean_mask_array, "kernels": kernels}
-        memory_of_task = memory_beside_images(
-            ps_xdt, img_xds, config, mode, asp_on_card
-        )
+        memory_of_task = memory_beside_images(ps_xdt, img_xds, config, mode)
     n_frequency_chunks = int(
         calculate_mapping_parallelism_for_cube_imaging(
             img_xds,
@@ -3046,14 +3039,14 @@ def calculate_mapping_parallelism_for_cube_imaging(
         (``"w_projection"``) also holds a double precision plane of the padded
         grid. Default ``"anti_alias"``.
     bytes_beside_images : dict, optional
-        What a task with beam models needs beside its images, ``{name: (for each of
-        its channels, once)}``
-        (:func:`~astroviper.distributed_applications.imaging.task_memory.wide_field_bytes`).
+        What a task needs beside its images, ``{name: (for each of its channels,
+        once)}``
+        (:func:`~astroviper.distributed_applications.imaging.task_memory.memory_beside_images`).
         ``None`` (default): not counted.
     deconvolver_bytes : int, optional
-        What its model update needs at most, once
-        (:func:`~astroviper.distributed_applications.imaging.task_memory.deconvolver_bytes`).
-        The size of the clean mask sets the true value. Default 0.
+        What its model update needs at most, once, with an automatic mask, which is made
+        before the deconvolver starts. The size of the clean mask sets the true value.
+        Default 0.
     degridder_bytes : int, optional
         What the degridder for the faint pixels of a sky model needs at most, once. It is
         used only if the sky model gets many pixels. Default 0. The deconvolver and the
@@ -3146,11 +3139,11 @@ def calculate_mapping_parallelism_for_cube_imaging(
             constant_memory += once / 1024**3
             parts[name] = (each + once) / 1024**3
         steps = {
-            "deconvolver": (
+            "model update": (
                 deconvolver_bytes / 1024**3,
                 "the clean mask grows to the whole image",
-                "With fewer processing_function_threads the deconvolver cleans fewer "
-                "polarizations at a time and needs less.",
+                "With fewer processing_function_threads Asp cleans fewer polarizations at "
+                "a time and needs less.",
             ),
             "degridder": (
                 degridder_bytes / 1024**3,
@@ -3165,11 +3158,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
             "Memory required for a single frequency channel: "
             + str(memory_singleton_chunk + constant_memory)
             + " GiB"
-            + (
-                f", and up to {step_memory} GiB for the {step} of its sky model"
-                if step_memory
-                else ""
-            )
+            + (f", and up to {step_memory} GiB for the {step}" if step_memory else "")
         )
 
         chunking_dims_sizes = {

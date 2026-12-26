@@ -75,8 +75,10 @@ CHAIN = {
     (f"{DA}/imaging/image_cube_mosaic.py", "image_cube_mosaic"): KEYWORD,
     # the memory of a task, for the number of tasks
     (f"{DA}/imaging/task_memory.py", "memory_beside_images"): _dict("config"),
+    (f"{DA}/imaging/task_memory.py", "_model_update_bytes"): _dict("config"),
     (f"{DA}/imaging/task_memory.py", "wide_field_bytes"): _dict("config"),
     (f"{DA}/imaging/task_memory.py", "_beam_bytes"): _dict("config"),
+    (f"{DA}/imaging/task_memory.py", "_region_bytes"): _dict("config"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
@@ -238,8 +240,12 @@ CHAIN = {
     ): KEYWORD,
     (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"): KEYWORD,
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): KEYWORD,
-    # reads the selection: the memory of a model update depends on it
+    # the memory of a model update, which depends on the selection
     (f"{DC}/deconvolver_bytes.py", "deconvolver_bytes"): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions_bytes.py",
+        "model_update_by_regions_bytes",
+    ): KEYWORD,
     # the imagers: the interfaces of the families and their implementations
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"): KEYWORD,
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"): KEYWORD,
@@ -785,7 +791,6 @@ ROOTS = {
             ),
         )
     ),
-    (f"{DC}/deconvolver_bytes.py", "deconvolver_bytes"),
 }
 
 POINTER = [

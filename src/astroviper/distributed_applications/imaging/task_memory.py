@@ -2,20 +2,17 @@
 
 The applications choose the number of their tasks with it
 (:func:`~astroviper.distributed_applications.imaging.image_cube_single_field.calculate_mapping_parallelism_for_cube_imaging`).
-The bytes of the deconvolvers and of the visibilities are measured peaks of the resident
-memory, rounded up. Those of the gridder and of the degridder follow from the sizes of their
-arrays.
+The bytes of the visibilities are measured peaks of the resident memory, rounded up. Those of
+the model update, of the gridder and of the degridder come from functions beside their code.
 """
 
 import numpy as np
 
 _GIB = 1024**3
-# Asp, for each pixel of a plane that it cleans: 389 bytes with images in single and 411 in
-# double precision, the reference and the fast kernel. Beside the card 225 bytes, and the
-# start of the card takes 0.4 GiB once.
-_ASP_BYTES = 420
-_ASP_BYTES_BESIDE_CARD = 230
-_CARD_START_BYTES = int(0.4 * _GIB)
+# The start of the graphics card with its kernels, once in a process: measured up to 500 MB
+# when the kernels are compiled for the first time, and 190 to 290 MB later. The bytes of the
+# kernels do not have it.
+_CARD_START_BYTES = int(0.5 * _GIB)
 # The visibilities of a task with beam models over their size in the store: the arrays of all
 # its channels and the chunks that they are read from, and the work copies of the one channel
 # that it images at a time. Measured with one to eight channels, for one field and a mosaic,
@@ -31,7 +28,7 @@ _JONES_WORK_BYTES = int(0.1 * _GIB)
 _ALL_OF_TABLES = 1.2
 
 
-def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
+def memory_beside_images(ps_xdt, img_xds, config, mode):
     """What a node task of a cube application needs beside its images.
 
     Parameters
@@ -47,8 +44,6 @@ def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
         and ``correlation_coords``, the correlations that a task loads.
     mode : ImagingMode
         One field or a mosaic.
-    asp_on_card : bool, optional
-        Whether Asp runs on the graphics card. Default ``False``.
 
     Returns
     -------
@@ -57,29 +52,19 @@ def memory_beside_images(ps_xdt, img_xds, config, mode, asp_on_card=False):
         ``degridder_bytes`` of
         :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.calculate_mapping_parallelism_for_cube_imaging`.
     """
-    beside_images, of_degridder, of_deconvolver = None, 0, 0
-    n_pixels = img_xds.sizes["l"] * img_xds.sizes["m"]
-    n_planes = img_xds.sizes["polarization"]
-    # What the deconvolver cleans at a time.
-    window = n_pixels, n_planes
+    beside_images, of_degridder, of_deconvolver, of_regions = {}, 0, 0, None
     if config["beam_models"] is not None:
-        beside_images, of_degridder, window_of_region = wide_field_bytes(
+        beside_images, of_degridder, of_regions = wide_field_bytes(
             ps_xdt, img_xds, config, mode
         )
-        if window_of_region is not None:
-            window = window_of_region, 1
+    kernels = config["kernels"]
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        if "gpu" in parse_kernels(kernels).selection.values():
+            beside_images["start of the graphics card"] = (0, _CARD_START_BYTES)
     if _has_model_updates(config["cycle_control_params"]):
-        of_deconvolver = deconvolver_bytes(
-            *window,
-            config["deconvolver"],
-            config["processing_function_threads"],
-            asp_on_card,
-        )
-        if config["cycle_control_params"].get("refinement_fraction") is not None:
-            # One byte for each pixel: where a step of a model update may place a component.
-            # One more for the mask inside a clean box.
-            has_box = config["cycle_control_params"].get("clean_box") is not None
-            of_deconvolver += (1 + has_box) * n_pixels * n_planes
+        of_deconvolver = _model_update_bytes(img_xds, config, of_regions)
         if config["beam_models"] is not None:
             of_models = _kept_models_bytes(img_xds, config)
             of_deconvolver += of_models
@@ -117,41 +102,60 @@ def _kept_models_bytes(img_xds, config):
     return 2 * img_xds.sizes["polarization"] * int(n_pixels) * of_pixel
 
 
-def deconvolver_bytes(
-    n_pixels, n_planes, deconvolver, processing_function_threads, on_card=False
-):
-    """Largest memory of a model update beside the images of its channel.
+def _model_update_bytes(img_xds, config, of_regions):
+    """Largest memory of a model update beside the images of its channel. ``of_regions`` is
+    that of the deconvolver with the PSFs of the regions of a mosaic, ``None`` without."""
+    from astroviper.processing_functions.image_analysis.make_auto_mask import (
+        auto_mask_bytes,
+    )
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
+        deconvolver_bytes,
+    )
 
-    Asp cleans as many planes at a time as it has threads, and each of them has work arrays
-    of the size of the box around its mask. This is their memory for a mask over the whole
-    image. Hogbom works in the images.
+    shape = tuple(
+        1 if axis == "frequency" else img_xds.sizes[axis]
+        for axis in ("time", "frequency", "polarization", "l", "m")
+    )
+    dtype = _image_dtype(config)
+    controls = config["cycle_control_params"]
+    n_bytes = of_regions
+    if of_regions is None:
+        n_bytes = deconvolver_bytes(
+            config["deconvolver"],
+            shape,
+            dtype,
+            controls,
+            mask_box=_mask_box(config["clean_mask"]),
+            processing_function_threads=config["processing_function_threads"],
+            kernels=config["kernels"],
+        )
+    if controls.get("refinement_fraction") is not None:
+        # One byte for each pixel: where a step of a model update may place a component.
+        # One more for the mask inside a clean box.
+        has_box = controls.get("clean_box") is not None
+        n_bytes += (1 + has_box) * int(np.prod(shape))
+    if config["auto_mask_params"] is not None:
+        # The mask is ready before the deconvolver starts.
+        of_mask = auto_mask_bytes(
+            shape,
+            dtype,
+            config["auto_mask_params"],
+            fft_backend=config["fft_backend"],
+        )
+        n_bytes = max(n_bytes, of_mask)
+    return n_bytes
 
-    Parameters
-    ----------
-    n_pixels : int
-        Pixels of a plane. For the regions of a mosaic those of their largest window.
-    n_planes : int
-        Planes of an image channel, one for each polarization. The regions of a mosaic are
-        cleaned one after the other: 1.
-    deconvolver : str
-        Name of the deconvolver.
-    processing_function_threads : int
-        Threads of the task.
-    on_card : bool, optional
-        Whether Asp runs on the graphics card, which holds a part of its work arrays. This
-        is the memory beside the card. Default ``False``.
 
-    Returns
-    -------
-    int
-        Bytes.
-    """
-    if deconvolver != "asp":
-        return 0
-    n_at_a_time = min(n_planes, max(1, processing_function_threads))
-    if on_card:
-        return _CARD_START_BYTES + n_at_a_time * n_pixels * _ASP_BYTES_BESIDE_CARD
-    return n_at_a_time * n_pixels * _ASP_BYTES
+def _image_dtype(config):
+    return np.float32 if config["single_precision_image"] else np.float64
+
+
+def _mask_box(clean_mask):
+    """Rows and columns of the smallest box around the pixels of a clean mask."""
+    if clean_mask is None:
+        return None
+    pixels = [np.flatnonzero(clean_mask.any(axis=axis)) for axis in (1, 0)]
+    return [int(np.ptp(places)) + 1 if places.size else 0 for places in pixels]
 
 
 def wide_field_bytes(ps_xdt, img_xds, config, mode):
@@ -185,9 +189,9 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
     degridder : int
         What the degridder of the sky model needs more. It is 0 if the sky model cannot get
         enough pixels for it.
-    window : int or None
-        Pixels of the largest window in which the deconvolver cleans a region of a mosaic,
-        ``None`` without regions.
+    model_update : int or None
+        What the deconvolver needs with the PSFs of the regions of a mosaic, ``None`` without
+        regions.
     """
     visibilities, visibility_shape = _visibility_bytes(
         ps_xdt,
@@ -195,13 +199,13 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         config["processing_set_data_group_name"],
         len(config["correlation_coords"]),
     )
-    gridder, tables, degridder, region_psfs, window = _beam_bytes(
+    gridder, tables, degridder, region_psfs, model_update = _beam_bytes(
         ps_xdt, img_xds, config, mode, visibility_shape
     )
     residual = 0
     if _has_model_updates(config["cycle_control_params"]):
         n_pixels = np.prod([img_xds.sizes[axis] for axis in ("polarization", "l", "m")])
-        residual = int(n_pixels) * (4 if config["single_precision_image"] else 8)
+        residual = int(n_pixels) * np.dtype(_image_dtype(config)).itemsize
     beside_images = {
         "visibilities": visibilities,
         "gridder": (0, gridder),
@@ -210,7 +214,7 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         "residual before a model update": (0, residual),
         "libraries": (0, _WIDE_FIELD_BYTES),
     }
-    return beside_images, degridder, window
+    return beside_images, degridder, model_update
 
 
 def _visibility_bytes(ps_xdt, img_xds, group_name, n_correlations):
@@ -248,7 +252,7 @@ def _visibility_bytes(ps_xdt, img_xds, group_name, n_correlations):
 def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
     """What depends on the beams of the antennas: bytes of the gridder and of its tables, 0 for
     one without these beams, what the degridder of the sky model needs more, bytes of the PSFs
-    of the regions, and the pixels of the largest window for them."""
+    of the regions, and those of a model update with them."""
     from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
 
     from astroviper.processing_functions.antenna_beams.jones_beams import (
@@ -296,7 +300,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
     )
     n_pixels = _n_pixels_of_model(img_xds, config["clean_mask"])
     of_gridder = tables = of_degridder = region_psfs = 0
-    window = None
+    model_update = None
     try:
         if GRIDDERS[config["gridder"]].applies_beam:
             # The elevation changes the radius of a beam by little.
@@ -327,7 +331,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
                 kernels=config["kernels"],
             )
             if mode.field_layout == "mosaic":
-                region_psfs, window = _region_bytes(
+                region_psfs, model_update = _region_bytes(
                     img_xds, config, radius, power_beam, pointing_lm
                 )
         prediction = resolve_visibility_prediction_params(
@@ -373,15 +377,14 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
         # The gridder has no uv planes while the degridder works.
         max(0, of_degridder - of_gridder),
         region_psfs,
-        window,
+        model_update,
     )
 
 
 def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
-    """Bytes of the PSFs of the regions of a mosaic at its lowest frequency, and the pixels of
-    the largest window in which the deconvolver cleans a region; ``(0, None)`` without
-    regions. ``power_beam`` is the round beam of the gridder at the lowest and at the highest
-    frequency."""
+    """Bytes of the PSFs of the regions of a mosaic at its lowest frequency, and what the
+    deconvolver needs with them; ``(0, None)`` without regions. ``power_beam`` is the round
+    beam of the gridder at the lowest and at the highest frequency."""
     from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
         region_psf_bytes,
         region_squares,
@@ -389,20 +392,28 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
     from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
         region_size_of_beam,
     )
-    from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
-        largest_window,
+    from astroviper.processing_functions.imaging.model_update.model_update_by_regions_bytes import (
+        model_update_by_regions_bytes,
     )
 
     controls = config["cycle_control_params"]
     size = controls.get("psf_region_size", region_size_of_beam(radius, power_beam[-1]))
     if size is None or not _has_model_updates(controls):
         return 0, None
-    window = largest_window(
+    of_psfs, psf_shape = region_psf_bytes(
+        img_xds, size, radius, power_beam[0], pointing_lm
+    )
+    of_update = model_update_by_regions_bytes(
         config["deconvolver"],
         region_squares(img_xds, size),
+        psf_shape,
         (img_xds.sizes["l"], img_xds.sizes["m"]),
+        _image_dtype(config),
+        controls,
+        config["processing_function_threads"],
+        kernels=config["kernels"],
     )
-    return region_psf_bytes(img_xds, size, radius, power_beam[0], pointing_lm), window
+    return of_psfs, of_update
 
 
 def _phase_center_lm(ps_xdt, img_xds, group_name):

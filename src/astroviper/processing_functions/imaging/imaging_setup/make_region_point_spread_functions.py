@@ -136,9 +136,11 @@ def region_psf_bytes(img_xds, psf_region_size, radius, power_beam, pointing_lm):
 
     Returns
     -------
-    int
+    n_bytes : int
         Bytes for one channel, with a PSF for each square that a beam reaches. The limit of
         the primary beam can leave out some of them.
+    psf_shape : tuple of int
+        Pixels of the window of a PSF along ``l`` and ``m``.
     """
     squares = region_squares(img_xds, psf_region_size)
     first, last = squares[:, ::2], squares[:, 1::2]
@@ -149,7 +151,9 @@ def region_psf_bytes(img_xds, psf_region_size, radius, power_beam, pointing_lm):
     distance = np.hypot(*np.moveaxis(np.maximum(beyond, 0.0), -1, 0))
     n_region = np.count_nonzero((distance < radius[-1]).any(axis=0))
     n_half = _half_window(axes, squares, round_beam_width(radius, power_beam))
-    return int(n_region * np.prod(2 * n_half) * np.dtype(np.float32).itemsize)
+    psf_shape = tuple(2 * n_half)
+    n_bytes = n_region * np.prod(psf_shape) * np.dtype(np.float32).itemsize
+    return int(n_bytes), psf_shape
 
 
 def _half_window(axes, squares, beam_width):

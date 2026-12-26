@@ -256,10 +256,10 @@ FFTs and the factor of the layer.
   this side lobe: the automatic mask, which takes that of the PSF of the image, would
   leave out sources.
 - Asp takes a PSF with as many pixels as its image. So its window has a border outside
-  the mask and is twice as long on each axis, 16 regions in all, with about 215 bytes of
-  memory for each pixel. Without the border the side lobes of a component at one end of the
-  window stay at the other end. Asp cleans them as sources, and the model update can
-  diverge.
+  the mask and is twice as long on each axis, 16 regions in all, with about 55 bytes of
+  memory for each pixel in single precision and 80 in double. Without the border the side
+  lobes of a component at one end of the window stay at the other end. Asp cleans them as
+  sources, and the model update can diverge.
 - A window that diverges is cleaned again up to its smallest residual. If its components
   were all dropped, the next model update would do the same. If they were all kept, the
   whole image could diverge. The record has the number of these windows
@@ -323,8 +323,10 @@ FFTs and the factor of the layer.
 - An application needs the memory of a task before it reads the data
   (`distributed_applications/imaging/task_memory.py`). `aw_projection_sizes` gives the
   size of the uv grid, for `gridder_bytes`, and that of the tables; `degridder_bytes`
-  all that the degridder needs. `region_psf_bytes` and `largest_window` are for the
-  regions of a mosaic.
+  all that the degridder needs. `region_psf_bytes` and `model_update_by_regions_bytes`
+  are for the regions of a mosaic, `deconvolver_bytes` for another model update, and
+  `auto_mask_bytes` for an automatic mask. When one of these steps gets a new array,
+  count it there, too: the tests compare the numbers with measured peaks.
 - `aw_projection_grid` and `aw_projection_degrid` call the kernel `aw` of `kernels`:
   the C++ reference, or its fast version, which is 3 to 7 times as fast.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the oracle of the C++ one:

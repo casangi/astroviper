@@ -92,10 +92,11 @@ There are two levels: the tasks of the graph, and the threads of one task.
   observed, and how many of its integrations each image channel uses.
 - `calculate_mapping_parallelism_for_cube_imaging` chooses the number of tasks from
   the memory of one task. `imaging/task_memory.py` has what a task needs beside its
-  images: the deconvolver and, with `beam_models`, the visibilities, the gridder, the
+  images: the model update and, with `beam_models`, the visibilities, the gridder, the
   tables of the beams, the PSFs of the regions of a mosaic and the sky models that the
-  cycles keep. The numbers of the deconvolver and of the visibilities are measured, the
-  others follow from the sizes of the arrays. Measure again after a change of a stage.
+  cycles keep. Functions beside the code tell the memory of the model update, of the
+  gridder and of the degridder. The numbers of the visibilities are measured: measure
+  again after a change of a stage. The others follow from the sizes of the arrays.
   The tasks that a worker has at a time share its memory (`share_memory_of_workers`): a
   cube with one channel can use all that one worker has.
 - `imaging/find_continuum/findContinuum.py` is a copy of ALMA pipeline code. Keep
