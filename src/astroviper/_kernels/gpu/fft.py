@@ -42,13 +42,13 @@ guarantee: cuFFT transforms sizes with large prime factors by Bluestein's
 algorithm, which Higham's analysis does not cover. That holds for finite
 planes whose transform does not overflow; elsewhere both give non-finite
 values, not necessarily in the same places. The GPU's results are
-deterministic: the same call gives the same bits. One plane is on the device
-at a time; each call ends by freeing the cached blocks of CuPy's memory pool,
-and the cuFFT plans of the last ``PLAN_CACHE`` plane shapes are kept with
-their work areas (none for most powers of two, up to about four planes for
-sizes with a large prime factor), for all threads. A call of
-``fft=gpu`` or ``hogbom=gpu`` that would not fit in device memory drops them
-first (``_runtime.Device.reclaim``).
+deterministic: the same call gives the same bits. The two transforms have one
+plane on the device at a time; each call ends by freeing the cached blocks of
+CuPy's memory pool, and the cuFFT plans of the last ``PLAN_CACHE`` plane shapes
+of the transforms are kept with their work areas (none for most powers of two,
+up to about four planes for sizes with a large prime factor), for all threads.
+A call of ``fft=gpu`` or ``hogbom=gpu`` that would not fit in device memory
+drops them first (``_runtime.Device.reclaim``).
 
 Each call takes one path, reported to the kernel switch for its trace line:
 
@@ -60,15 +60,19 @@ Each call takes one path, reported to the kernel switch for its trace line:
     (the input's conversion on the host when its dtype is not the result's,
     then per plane the upload, the shifts, the transform and the download,
     which the host waits for; not the allocation of the buffers and the
-    plan), and ``versions``, those of the CUDA driver, runtime and NVRTC.
+    plan), and ``versions``, those of the CUDA driver, runtime and NVRTC. For
+    ``subtract_convolution`` ``init_s`` has only the context and CuPy's import, and
+    ``device_s`` all that follows, with the buffers, the plan and the subtraction from
+    the images.
 ``"routed"``
     The reference ran it, as given, because the GPU would not win or cannot
     hold it: its planes have fewer than ``gpu_min_size`` pixels (the option
     of :func:`bind`, ``kernels["gpu_min_size"]["fft"]``; default
     ``DEFAULT_MIN_SIZE``), an axis of one pixel or more pixels
-    than a cuFFT plan takes (2**31 - 1), or its device buffers and the work
-    area of its cuFFT plan (cuFFT's size of it, found before the plan is
-    made; a kept plan of the call's shape already holds its own) do not fit
+    than a cuFFT plan takes (2**31 - 1), its convolution has no pixel in the
+    images, or its device buffers and the work area of its cuFFT plan (cuFFT's
+    size of it, found before the plan is made; a kept plan of the call's shape
+    already holds its own) do not fit
     in the device memory that is free and that its ``gpu_memory_limit`` (and
     CuPy's pool limit) allows, once the kept plans are dropped (a plan that
     cuFFT cannot allocate, ``CUFFT_ALLOC_FAILED``, does not fit; logged

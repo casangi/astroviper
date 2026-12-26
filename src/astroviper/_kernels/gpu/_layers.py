@@ -1,8 +1,10 @@
 """
 What ``aw_image=gpu`` and ``w_image=gpu`` have in common: images and visibilities
-through uv grids with layers in w, calculated by ``cuda/layers.cu``.
+through uv grids with layers in w, calculated by ``cuda/layers.cu``. ``fft=gpu`` runs its
+``subtract_convolution`` with the functions for the start of a call, the device memory and the
+copies (:func:`run`, :func:`check_fit`, :func:`upload` and :class:`Adder`).
 
-How a call works:
+How a call with layers works:
 
 * One image, and one plane with the uv grid of one of its layers, are on the device at
   a time, with the work area of the FFT. An image gets all its layers there. Then it is

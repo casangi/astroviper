@@ -89,7 +89,8 @@ is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. See
 The imaging, point spread function, feather and simulation drivers take an
 optional `kernels` parameter. It selects other implementations of eleven
 compute kernels: the DFT prediction (`dft`), the Hogbom and Asp model updates
-(`hogbom`, `asp`), the uv <-> lm FFTs (`fft`), the gridder (`grid`), the
+(`hogbom`, `asp`), the uv <-> lm FFTs, and in the model update of a mosaic the
+subtraction of many components by FFTs (`fft`), the gridder (`grid`), the
 imaging-weight gridder (`weights`), the DFT imaging (`dft_image`), the
 visibilities of point sources with the beam of each antenna (`vis`), the
 gridder with the beams of the antennas (`aw`), and the functions of the gridders

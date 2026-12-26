@@ -20,7 +20,8 @@ def make_residual_image(
     """Grid visibilities, and turn the grid into the image that a model update cleans.
 
     These are the last steps of each residual update. The setup of a mosaic uses them for
-    the image of a source, so that its PSF has all that the residual image has.
+    the image of a source, so that its PSF has what the residual image has. Only the
+    cross-hands of the source are left out there.
 
     Parameters
     ----------

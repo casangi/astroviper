@@ -750,8 +750,9 @@ def image_cube_single_field(
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
-        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
-        (``grid``), the gridder with the beams of the antennas (``aw``), the
+        (``hogbom``, ``asp``), the uv <-> lm FFTs, and in the model update of
+        a mosaic the subtraction of many components by FFTs (``fft``), the
+        gridder (``grid``), the gridder with the beams of the antennas (``aw``), the
         gridders with w layers as a whole (``aw_image``, ``w_image``), the
         imaging-weight gridder (``weights``) and the visibilities
         of point sources with the beam of each antenna (``vis``). It does not

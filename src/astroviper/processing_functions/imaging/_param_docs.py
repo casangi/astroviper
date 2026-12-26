@@ -1704,8 +1704,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "kernels": (
         "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
         "the DFT imaging (``dft_image``), the Hogbom and Asp model updates\n"
-        "(``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder\n"
-        "(``grid``), the gridder with the beams of the antennas (``aw``), the\n"
+        "(``hogbom``, ``asp``), the uv <-> lm FFTs, and in the model update of\n"
+        "a mosaic the subtraction of many components by FFTs (``fft``), the\n"
+        "gridder (``grid``), the gridder with the beams of the antennas (``aw``), the\n"
         "gridders with w layers as a whole (``aw_image``, ``w_image``), the\n"
         "imaging-weight gridder (``weights``) and the visibilities\n"
         "of point sources with the beam of each antenna (``vis``). It does not\n"
