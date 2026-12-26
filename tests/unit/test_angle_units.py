@@ -36,6 +36,9 @@ EXCEPTIONS = {
     "processing_functions/imaging/residual_update/degrid_sky_model.py": (
         "gives the pointings and the angles of the antennas in its warning in arcsec and degrees"
     ),
+    "processing_functions/imaging/utils/data_effect_rows.py": (
+        "gives the angles in the text of a report in arcmin or arcsec"
+    ),
     "utils/io/chunk_io/fits_blocks.py": "FITS headers are in degrees",
 }
 
