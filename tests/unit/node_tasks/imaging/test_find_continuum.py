@@ -230,6 +230,22 @@ def test_primary_beam_limit_reads_the_primary_beam(cube_store):
     assert output["reductions"][0]["npts"] == (beam >= 0.9999).sum()
 
 
+def test_flat_sky_reduction_needs_beam_even_without_cutoff(cube_store):
+    store, image = cube_store
+    image["SKY_RESIDUAL"].attrs["sky_convention"] = "flat_sky"
+    write_image(image, imagename=store, out_format="zarr", overwrite=True)
+    request = dict(
+        kind="statistics", image="cube", mask="", channels=None, per_channel=False
+    )
+    output = find_continuum_cube_reductions(
+        store, {"cube": "SKY_RESIDUAL"}, {}, [request], primary_beam="PRIMARY_BEAM"
+    )
+    expected = image.SKY_RESIDUAL.values * image.PRIMARY_BEAM.values
+    assert output["reductions"][0]["sum"] == pytest.approx(
+        expected.sum(dtype=np.float64), rel=1e-12
+    )
+
+
 def test_whole_store_without_selection(cube_store):
     store, _ = cube_store
     request = {

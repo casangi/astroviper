@@ -34,6 +34,10 @@ import time
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+    flat_noise_needs_beam,
+)
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import (
     execution_identity,
@@ -1298,8 +1302,12 @@ def _stream_batches(
 
     from astroviper.utils.io.chunk_io import read_array_region
 
-    arrays = {role: _open_array(paths[role]) for role in role_tiles}
+    arrays = {role: _open_array(path) for role, path in paths.items()}
     cube = arrays["sky"]
+    attrs = dict(cube.attrs)
+    if flat_noise_needs_beam(attrs) and make_masks is None:
+        # Every sky tile needs its beam, including tiles outside the MAD region.
+        role_tiles = dict(role_tiles, primary_beam=role_tiles["sky"])
     n_time, _, _, n_l, n_m = cube.shape
     unit = cube.chunks[1]
     shard = (cube.shards or cube.chunks)[1]
@@ -1394,6 +1402,9 @@ def _stream_batches(
                 concurrency=1,
             )[0]
             counters[role]["planes"] += channels.size
+        flat_noise_image(
+            data["sky"], data.get("primary_beam"), sky_attrs=attrs, out=data["sky"]
+        )
         reader_seconds["T_read"] += time.perf_counter() - start - masks_seconds
         reader_seconds["T_read_masks"] += masks_seconds
         return data
@@ -1419,6 +1430,10 @@ def _open_cube(input_image_store, variables, roles):
         raise ValueError(
             f"{paths['sky']} has dimensions {cube.metadata.dimension_names} and "
             f"shape {cube.shape}, not one time of {_IMAGE_DIMS}"
+        )
+    if flat_noise_needs_beam(cube.attrs):
+        paths["primary_beam"] = os.path.join(
+            input_image_store, variables["primary_beam"]
         )
     return paths, cube
 

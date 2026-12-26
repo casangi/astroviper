@@ -200,6 +200,10 @@ def cube(request, tmp_path_factory):
         image_chunking={"polarization": request.param, "l": TILE[0], "m": TILE[1]},
         image_sharding={"frequency": SHARD},
     )
+    # This fixture writes synthetic apparent-sky samples directly into the store.
+    zarr.open_array(os.path.join(store, "SKY_RESIDUAL"), mode="r+").attrs.update(
+        sky_convention="flat_noise", primary_beam_convention="flat_noise"
+    )
     for channel in range(N_CHANNELS):
         write_zarr_sharded(
             store,

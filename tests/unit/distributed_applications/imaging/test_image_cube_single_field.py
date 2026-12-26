@@ -72,9 +72,9 @@ PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
 N_ANTENNA = 8
 
 
-def _simulate_point_source(tmp_path, n_channels=2):
+def _simulate_point_source(tmp_path, n_channels=2, freq_delta=0.4e9):
     """1 Jy unpolarised point source at the phase centre, 8 VLA antennas,
-    ``n_channels`` channels 0.4 GHz apart from 3 GHz."""
+    ``n_channels`` channels separated by ``freq_delta`` Hz starting at 3 GHz."""
     result = distributed_applications.simulation.simulate_processing_set(
         ps_store=str(tmp_path / "point.ps.zarr"),
         antenna_xds=read_telescope_layout(
@@ -87,7 +87,7 @@ def _simulate_point_source(tmp_path, n_channels=2):
         },
         frequency_params={
             "freq_start": 3e9,
-            "freq_delta": 0.4e9,
+            "freq_delta": freq_delta,
             "n_channels": n_channels,
             "channel_width": 1e7,
         },
@@ -932,7 +932,12 @@ def threaded_dask():
 
 
 def _image_first_round(
-    tmp_path, n_channels=3, offset=SECOND_WINDOW_OFFSET, n_tasks=3, **kwargs
+    tmp_path,
+    n_channels=3,
+    offset=SECOND_WINDOW_OFFSET,
+    n_tasks=3,
+    freq_delta=0.4e9,
+    **kwargs,
 ):
     """The dirty cube of the point source in two spectral windows of
     ``n_channels`` channels (the second ``offset`` Hz above the first and
@@ -940,7 +945,9 @@ def _image_first_round(
     node tasks (by default three, the second straddling the windows), a chunk
     per channel, tiles of 32 px and the primary beam below its limit in the
     corners."""
-    ps_store = _simulate_point_source(tmp_path, n_channels=n_channels)
+    ps_store = _simulate_point_source(
+        tmp_path, n_channels=n_channels, freq_delta=freq_delta
+    )
     frequencies = _add_shifted_execution_block(ps_store, offset)
     return distributed_applications.imaging.image_cube_single_field(
         ps_store=ps_store,
@@ -1054,6 +1061,10 @@ def test_find_continuum_first_round(
     planes = slice(stokes_i, stokes_i + 1)
     sky = img_xds[group["sky"]].values[:, :, planes]
     beam = img_xds[group["primary_beam"]].values[:, :, planes]
+    assert img_xds[group["sky"]].attrs["sky_convention"] == "flat_sky"
+    flat_sky = sky
+    sky = flat_sky * beam
+    assert not np.allclose(flat_sky, sky, equal_nan=True)
     limit_mask, spectrum_mask = primary_beam_masks(beam, 0.2)
     assert not limit_mask.all() and spectrum_mask.any()
     assert (spectrum_mask != limit_mask).any()
@@ -1111,6 +1122,78 @@ def test_find_continuum_first_round(
         assert np.isfinite(integral).any() and np.isnan(integral).any()
         np.testing.assert_array_equal(maps[1][window], maximum)
         np.testing.assert_allclose(maps[0][window], integral, rtol=1e-12)
+
+
+def test_continuum_selection_on_published_cube(tmp_path, threaded_dask):
+    """All three selection paths see the apparent residual at every channel."""
+    from astroviper.distributed_applications.imaging import (
+        find_continuum,
+        find_continuum_ultra,
+    )
+
+    n_channels = 24
+    imaged = _image_first_round(tmp_path, n_channels=n_channels, freq_delta=1e6)
+    _assert_imaged(imaged)
+    original = tmp_path / "cube.img.zarr"
+    reference = tmp_path / "reference.img.zarr"
+    shutil.copytree(original, reference)
+    store = zarr.open_group(reference, mode="r+", use_consolidated=False)
+    roles = store.attrs["data_groups"]["residual"]
+    sky = store[roles["sky"]]
+    assert sky.attrs["sky_convention"] == "flat_sky"
+    published = sky[:]
+    apparent = published * store[roles["primary_beam"]][:]
+    assert not np.allclose(apparent, published, equal_nan=True)
+    sky[:] = apparent
+    sky.attrs.update(sky_convention="flat_noise", primary_beam_convention="flat_noise")
+    zarr.consolidate_metadata(reference)
+    params = dict(
+        channel_range=[0, n_channels],
+        atmospheric_transmission=np.full(n_channels, 0.92),
+        atmospheric_sky_temperature=np.full(n_channels, 27.0),
+        n_mapping_parallelism={"frequency": 2},
+    )
+    classic = find_continuum(
+        input_image_store=str(reference),
+        work_directory=str(tmp_path / "classic_reference"),
+        **params,
+    )
+    actual = find_continuum(
+        input_image_store=str(original),
+        work_directory=str(tmp_path / "classic"),
+        **params,
+    )
+    assert actual["channel_selection"] == classic["channel_selection"]
+    assert actual["moment_difference_snr"] == classic["moment_difference_snr"]
+
+    def ultra(cube, directory, **options):
+        return find_continuum_ultra(
+            input_image_store=str(cube),
+            work_directory=str(tmp_path / directory),
+            **params,
+            **options,
+        )
+
+    expected = ultra(reference, "ultra_reference")
+    for result in (
+        ultra(original, "streamed"),
+        ultra(
+            original,
+            "cached",
+            first_round_store=imaged["find_continuum_first_round"]["store"],
+        ),
+    ):
+        np.testing.assert_array_equal(
+            result["continuum_channel_ranges"], expected["continuum_channel_ranges"]
+        )
+        np.testing.assert_allclose(
+            result["diagnostics"]["mean_spectrum"],
+            expected["diagnostics"]["mean_spectrum"],
+            rtol=1e-12,
+        )
+    np.testing.assert_array_equal(
+        zarr.open_group(original, mode="r")[roles["sky"]][:], published
+    )
 
 
 def test_find_continuum_first_round_shard_waves_one_window_at_a_time(

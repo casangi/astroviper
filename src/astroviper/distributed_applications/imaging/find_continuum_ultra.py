@@ -162,7 +162,8 @@ def find_continuum_ultra(
 ) -> dict:
     """Find the continuum channels of one spectral window of a dirty cube, as
     the ALMA pipeline's hif_findcont does, in streamed passes over the image
-    store.
+    store. Selection uses flat-noise pixels, multiplying flat-sky input by
+    the primary beam. Untagged cubes use the historical flat-noise convention.
 
     The results equal those of
     :func:`~astroviper.distributed_applications.imaging.find_continuum.find_continuum.find_continuum`
@@ -450,7 +451,7 @@ def find_continuum_ultra(
                 1,
                 np.dtype(layout.value_dtypes["sky"]).itemsize,
                 np.dtype(layout.value_dtypes["primary_beam"]).itemsize,
-                store_inputs is None,
+                store_inputs is None or layout.flat_sky,
                 0,
                 True,
                 0.0,

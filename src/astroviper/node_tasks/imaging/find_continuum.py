@@ -13,6 +13,9 @@ import time
 
 import numpy as np
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_needs_beam,
+)
 from astroviper.utils.task_records import (
     execution_identity,
     gather_timing,
@@ -141,11 +144,11 @@ def find_continuum_cube_reductions(
     requests : list of dict
         See :func:`astroviper.processing_functions.imaging.find_continuum.find_continuum_cube_reductions`.
     primary_beam : str, optional
-        Data variable of the primary beam, read with the chunk when
+        Data variable of the primary beam, read for flat-sky input or when
         ``primary_beam_limit`` is given.
     primary_beam_limit : float, optional
         Pixels where the primary beam is below this level are masked in every
-        cube. ``None`` (default): the cubes as they are.
+        cube. ``None`` (default) applies no additional mask.
     channel_offset : int, default 0
         Channel of the store that is channel 0 of the requests: the first
         channel of the spectral window findContinuum sees.
@@ -172,7 +175,13 @@ def find_continuum_cube_reductions(
     selection = (data_selection or {"img": {}})["img"]
     lazy_xds = xr.open_zarr(input_image_store, chunks=None)
     names = set(variables.values())
-    if primary_beam_limit is not None:
+    if primary_beam_limit is not None or any(
+        flat_noise_needs_beam(lazy_xds[name].attrs) for name in names
+    ):
+        if primary_beam is None:
+            raise ValueError(
+                "A primary beam variable is required for masking or flat-sky input"
+            )
         names.add(primary_beam)
     img_xds = lazy_xds[sorted(names)].isel(selection).sel(polarization=["I"]).load()
     frequency_selection = selection.get("frequency", slice(None))
