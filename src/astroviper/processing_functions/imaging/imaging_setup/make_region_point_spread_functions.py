@@ -42,6 +42,7 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
     add_point_source_visibilities,
 )
+from astroviper.utils.polarization_labels import polarization_index
 
 # The window of a PSF is this many regions wide. The components that a model update keeps
 # lie in the region, and the deconvolver cleans half a region more on each side. What a
@@ -196,7 +197,8 @@ def make_region_point_spread_functions(
     Each source of a mosaic has its own PSF: other pointings see it, each through another
     part of its beam. The PSF of a region is the image of a source in Stokes I at one place
     in it. The source is seen through the beams of the antennas like the sky, and imaged
-    like the data, so this PSF has all that the residual image has.
+    like the data, so this PSF has what the residual image has. Only what the beams take from
+    Stokes I into the cross-hands and back is not in it: the square of the leakage.
 
     The image is divided into squares. A square in which ``PRIMARY_BEAM`` reaches
     ``primary_beam_limit`` is a region with its own PSF, and its source is at the pixel
@@ -288,6 +290,15 @@ def make_region_point_spread_functions(
     psf = np.zeros((1, n_channel, n_region, 2 * n_l, 2 * n_m), np.float32)
     side_lobe = np.zeros((1, n_channel, n_region))
 
+    # Without the cross-hands the gridder makes two real images in place of four complex ones.
+    ps_xdt = {name: _parallel_hands(ms_xdt) for name, ms_xdt in ps_xdt.items()}
+    antenna_responses = {
+        name: {
+            **setup_products["antenna_responses"][name],
+            "correlation_index": polarization_index(ms_xdt.polarization.values),
+        }
+        for name, ms_xdt in ps_xdt.items()
+    }
     reference_direction, _ = image_reference_direction(img_xds)
     frequency_maps = {
         name: get_frequency_map(img_xds, ms_xdt) for name, ms_xdt in ps_xdt.items()
@@ -304,7 +315,7 @@ def make_region_point_spread_functions(
             ps_xdt,
             frequency_maps,
             inverse_sin_project(reference_direction, lm),
-            setup_products["antenna_responses"],
+            antenna_responses,
             ms_data_group_in_name,
             processing_function_threads,
             kernels=kernels,
@@ -370,6 +381,13 @@ def make_region_point_spread_functions(
             "m_window": (axes[1][1] - axes[1][0]) * np.arange(-n_m, n_m),
         },
     )
+
+
+def _parallel_hands(ms_xdt):
+    """A view of the data of a Measurement Set in RR and LL, or in XX and YY."""
+    index = polarization_index(ms_xdt.polarization.values)
+    first, last = np.flatnonzero((index == 0) | (index == 3))
+    return ms_xdt.isel(polarization=slice(first, last + 1, last - first))
 
 
 def _source_pixels(primary_beam, squares, primary_beam_limit):
@@ -527,32 +545,19 @@ def _image_of_source(
         gridder=gridder,
         kernels=kernels,
     )
-    # The pixels of the image get its own normalization, so that they have the values of
-    # its residual image. That with the margin is for the places beside it.
-    first_inside = np.maximum(first, 0)
-    last_inside = np.minimum(last, [img_xds.sizes["l"], img_xds.sizes["m"]])
-    inside = [
-        slice(start, stop)
-        for start, stop in zip(first_inside - first, last_inside - first, strict=True)
-    ]
-    found = []
-    for xds, name, first_pixel in (
-        (window_xds, "normalization_with_margin_xds", first),
-        (
-            window_xds.isel(l=inside[0], m=inside[1]),
-            "normalization_xds",
-            first_inside,
-        ),
-    ):
-        image = flat_noise_stokes_i(
-            xds,
-            setup_products[name].isel(frequency=[channel]),
-            processing_function_threads=processing_function_threads,
-        )[0, 0]
-        image /= image[tuple(place - first_pixel)]
-        found.append(image)
-    found[0][tuple(inside)] = found[1]
-    return found[0]
+    # That of the residual image ends at the edge of the image. Inside, only the ends of its
+    # splines are different.
+    stokes = window_xds.polarization.values
+    normalization_xds = setup_products["normalization_with_margin_xds"]
+    normalization_xds = normalization_xds.isel(frequency=[channel])
+    normalization_xds = normalization_xds.sel(stokes=stokes, stokes_in=stokes)
+    image = flat_noise_stokes_i(
+        window_xds,
+        normalization_xds,
+        processing_function_threads=processing_function_threads,
+    )[0, 0]
+    image /= image[tuple(place - first)]
+    return image
 
 
 def _largest_side_lobe(psf, cell, psf_fitting_method):

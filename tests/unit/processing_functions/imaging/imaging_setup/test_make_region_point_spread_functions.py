@@ -145,13 +145,17 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
     for channel, region in ((0, 0), (1, 3)):
         place = psf_xds.REGION_CENTER_PIXEL.values[channel, region]
         data = _measurement_sets(place)
+        whole = residual_image(data)[channel]
+        whole /= whole[tuple(place)]
+        # The PSF has no part of the cross-hands: here they are the leakage of the beams.
+        for ms_xdt in data:
+            ms_xdt.VISIBILITY[..., 1:3] = 0.0
         image = of_larger_image(data)[channel]
-        # The splines of the primary beam end elsewhere: from the image itself its pixels.
-        inside = (slice(n_beside, -n_beside),) * 2
-        larger_peak, image[inside] = image[tuple(place + n_beside)], 0.0
-        image /= larger_peak
-        of_image = residual_image(data)[channel]
-        image[inside] = of_image / of_image[tuple(place)]
+        image /= image[tuple(place + n_beside)]
+        # They add the square of a leakage of 6 %. At the edge of the first image also the
+        # splines of its primary beam are different.
+        inside = image[n_beside:-n_beside, n_beside:-n_beside]
+        assert 1e-4 < np.abs(whole - inside).max() < 2e-3
 
         psf = psf_xds.POINT_SPREAD_FUNCTION.values[0, channel, region]
         first = place + n_beside - half
