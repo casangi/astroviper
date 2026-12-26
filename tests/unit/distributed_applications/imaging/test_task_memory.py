@@ -299,10 +299,17 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
         for m in (0, 40, 80)
     ]
     of_windows = model_update_by_regions_bytes(
-        deconvolver, np.array(squares), psf_shape, (100, 120), np.float32, CLEANED, 2
+        deconvolver,
+        np.array(squares),
+        psf_shape,
+        (1, 1, 4, 100, 120),
+        np.float32,
+        CLEANED,
+        2,
     )
     of_planes = of_deconvolver(deconvolver, shape=(100, 120))
-    assert of_windows != of_planes
+    # With Hogbom both are the statistics of whole planes.
+    assert (of_windows == of_planes) == (deconvolver != "asp")
     assert of_regions["bytes_beside_images"]["PSFs of the regions"] == (0, psfs)
     assert of_one_psf["bytes_beside_images"]["PSFs of the regions"] == (0, 0)
     # Two sky models: 8 + 4 bytes for a pixel in each of four planes.

@@ -6,7 +6,9 @@ from collections.abc import Sequence
 import numpy as np
 
 from astroviper.processing_functions import fft
-from astroviper.processing_functions.image_analysis.image_statistics import MAD_SAMPLES
+from astroviper.processing_functions.image_analysis.image_statistics import (
+    residual_statistics_bytes,
+)
 
 # What does not grow with the image: the libraries that the first model update of a
 # process loads, the stacks of the threads of the FFTs, the plans of the transforms, small
@@ -200,14 +202,17 @@ def _asp_bytes(shape, itemsize, params, box, threads, planes, kernel, placement)
     if on_device:
         plane += _DEVICE_STAGING_BYTES
     longest = np.maximum(padded, box_grid).tolist()
-    return planes * plane + _fft_buffers(threads, longest)
+    # The statistics of the residual at the end are for as many planes at once as threads.
+    return max(
+        planes * plane + _fft_buffers(threads, longest),
+        residual_statistics_bytes(shape, threads),
+    )
 
 
 def _hogbom_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):
     """The images are cleaned in place. The statistics of the residual at the end take
-    more: four arrays of the pixels of the median (plane_residual_statistics)."""
-    step = math.ceil(math.sqrt(math.prod(shape[-2:]) / MAD_SAMPLES))
-    return 32 * math.prod(math.ceil(n / step) for n in shape[-2:])
+    more."""
+    return residual_statistics_bytes(shape, threads)
 
 
 def _mtmfs_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):

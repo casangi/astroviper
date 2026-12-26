@@ -40,7 +40,9 @@ CASES = {
     # Four planes at once with one PSF and masks that need different grids.
     "asp-boxes": ("asp", None, None, SHAPE, {"widths": [0.98, 0.96, 0.94, 0.92]}),
     "asp-fits": ("asp", "asp=fast", 1, (1500, 1458), FITS),
-    "hogbom": ("hogbom", None, None, SHAPE, {"widths": [0.5] * 2}),
+    # The statistics of four planes at once, each from a million pixels.
+    "asp-statistics": ("asp", None, 1, (1000, 1000), {"widths": [0.1] * 4}),
+    "hogbom": ("hogbom", None, None, (1000, 1000), {"widths": [0.5] * 4}),
     "mtmfs": ("mtmfs", None, None, SHAPE, {}),
     "mtmfs-half": ("mtmfs", None, None, SHAPE, {"dtype": "f8", "widths": [0.5] * 2}),
     "mtmfs-window": ("mtmfs", None, None, SHAPE, {"widths": [0.05]}),

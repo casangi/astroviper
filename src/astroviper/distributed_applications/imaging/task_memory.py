@@ -113,10 +113,7 @@ def _model_update_bytes(img_xds, config, of_regions):
         deconvolver_bytes,
     )
 
-    shape = tuple(
-        1 if axis == "frequency" else img_xds.sizes[axis]
-        for axis in ("time", "frequency", "polarization", "l", "m")
-    )
+    shape = _residual_shape(img_xds)
     dtype = _image_dtype(config)
     controls = config["cycle_control_params"]
     n_bytes = of_regions
@@ -145,6 +142,14 @@ def _model_update_bytes(img_xds, config, of_regions):
         )
         n_bytes = max(n_bytes, of_mask)
     return n_bytes
+
+
+def _residual_shape(img_xds):
+    """Shape of the residual of one channel."""
+    return tuple(
+        1 if axis == "frequency" else img_xds.sizes[axis]
+        for axis in ("time", "frequency", "polarization", "l", "m")
+    )
 
 
 def _image_dtype(config):
@@ -406,7 +411,7 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
         config["deconvolver"],
         region_squares(img_xds, size),
         psf_shape,
-        (img_xds.sizes["l"], img_xds.sizes["m"]),
+        _residual_shape(img_xds),
         _image_dtype(config),
         controls,
         config["processing_function_threads"],

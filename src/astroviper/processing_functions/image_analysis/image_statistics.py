@@ -3,6 +3,7 @@ Methods and utilities for computing statistics on image data, cubes and single
 plane images.
 """
 
+import math
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -412,6 +413,11 @@ RESIDUAL_STATISTICS = (
 MAD_SAMPLES = 1_000_000
 
 
+def _mad_step(n_pixels):
+    """Every how many rows and columns the subsample of a plane has a pixel."""
+    return max(1, math.ceil(math.sqrt(n_pixels / MAD_SAMPLES)))
+
+
 def plane_residual_statistics(plane, mask=None):
     """
     Statistics of a residual plane inside and outside a mask, without a copy
@@ -467,7 +473,7 @@ def plane_residual_statistics(plane, mask=None):
             d2 = d * d
             central += (d2.sum(), (d2 * d).sum(), (d2 * d2).sum())
     m2, m3, m4 = central / n if n else (np.nan,) * 3
-    step = max(1, int(np.ceil(np.sqrt(plane.size / MAD_SAMPLES))))
+    step = _mad_step(plane.size)
     sample = np.asarray(plane[::step, ::step], dtype=np.float64)
     outside = np.isfinite(sample)
     outside &= False if mask is None else ~(mask[::step, ::step] > 0.5)
@@ -522,6 +528,33 @@ def cube_residual_statistics(cube, mask=None, processing_function_threads=1):
 
     for_planes(of_plane, cube, processing_function_threads)
     return result
+
+
+def residual_statistics_bytes(cube_shape, processing_function_threads=1):
+    """
+    Largest memory that :func:`cube_residual_statistics` takes.
+
+    Parameters
+    ----------
+    cube_shape : sequence of int
+        Shape of the cube; the last two axes are the image plane.
+    processing_function_threads : int, optional
+        Number of planes at a time.
+
+    Returns
+    -------
+    int
+        Bytes.
+    """
+    plane = cube_shape[-2:]
+    step = _mad_step(math.prod(plane))
+    # Of a plane four arrays of its subsample, or five of a block of its rows.
+    of_plane = max(
+        4 * math.prod(math.ceil(n / step) for n in plane),
+        5 * min(math.prod(plane), SCAN_BLOCK_ELEMENTS),
+    )
+    planes = min(max(1, processing_function_threads), math.prod(cube_shape[:-2]))
+    return 8 * planes * of_plane
 
 
 def cube_flux_by_sign(cube, processing_function_threads=1):
