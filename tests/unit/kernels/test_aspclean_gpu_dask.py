@@ -42,9 +42,7 @@ the host).
 
 The driver runs with one BLAS thread, as Dask's nanny starts its workers
 (``distributed.nanny.pre-spawn-environ``, whose BLAS settings the driver
-reports): ``deconvolve``'s residual statistics sum squares with ``np.dot``,
-whose last bit depends on the BLAS thread count (``rms_in_mask`` one ulp apart
-otherwise, with the residual and the model the same bits).
+reports): the last bit of a BLAS sum depends on the number of its threads.
 """
 
 import json

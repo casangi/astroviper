@@ -455,7 +455,9 @@ def plane_residual_statistics(plane, mask=None):
         for region, selected in ((True, inside), (False, finite & ~inside)):
             values = block[selected]
             count[region] += values.size
-            squares[region] += float(np.dot(values, values))
+            # No np.dot here: OpenBLAS built with OpenMP returns wrong products when threads
+            # of one process call it at once.
+            squares[region] += float(np.square(values).sum())
             if region and values.size:
                 total += float(values.sum())
                 largest = max(largest, float(values.max()))
