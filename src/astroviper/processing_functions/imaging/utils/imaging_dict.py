@@ -116,6 +116,7 @@ FIELD_SINGLE_VALUE = {
     "gridded_prediction_error",  # Error of the degridder in its last use (part of 1)
     "model_step",  # Part of its last change that the sky model has kept (beam_models)
     "n_model_updates_kept",  # Model updates in the sky model that came back (beam_models)
+    "one_level_after",  # Model updates with two levels before the channel got one (beam_models)
 }
 
 

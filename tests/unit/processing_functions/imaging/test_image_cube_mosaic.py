@@ -400,6 +400,42 @@ def test_the_automatic_mask_of_a_snapshot():
     assert error["residual"] < 1e-3 and error["restored"] < 2e-3, error
 
 
+def test_an_image_with_regions_goes_on_with_one_level_when_its_fit_gets_worse():
+    """Few baselines, and antennas whose beams differ very much: the second model update with
+    two levels makes the fit worse. From its best sky model one level gets further."""
+    center, models = (1.0, 0.6), field.models_that_differ_much(5.0)
+    ms_xdt = mosaic.observe(
+        center=center,
+        n_time=14,
+        models=models,
+        beam_model_map=(0, 1, 0, 1),
+        pointing_error=0.0,
+    )
+    img_xds, _, record = mosaic.image(
+        [ms_xdt],
+        center=center,
+        cycle_controls={
+            **TWO_BY_TWO_REGIONS,
+            "min_psf_fraction": 0.5,
+            "max_psf_fraction": 0.8,
+            "max_cycles": 16,
+        },
+        beam_models=[field.beam_dataset(model, "circular") for model in models],
+        auto_mask_params={},
+        restore=False,
+    )
+    assert img_xds.attrs["measurement_equation"]["n_psf_region"] == 4
+    for fields in record.values():
+        n_two, values = fields["one_level_after"], fields["chi_squared_kept"]
+        assert min(values[n_two:]) < 0.8 * min(values[:n_two])
+        upper, lower = (
+            np.array(fields[name])
+            for name in ("threshold_per_cycle", "refinement_threshold_per_cycle")
+        )
+        assert np.all(lower[:n_two] < upper[:n_two])
+        np.testing.assert_array_equal(lower[n_two:], upper[n_two:])
+
+
 def _setup(imager, measurement_sets, *args, gridder="aw_projection", **kwargs):
     """The setup of an imager, with the arguments of :func:`field.image_arguments`.
 

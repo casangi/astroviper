@@ -950,9 +950,10 @@ def imaging_setup_single_field(
         emission is extended. Of such a change only the best part stays
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         If the residual visibilities of a channel grow all the same, in two model
-        updates one after the other, the channel stops with the sky model that fits
-        the data best. A channel that ends without reaching its ``threshold``, for
-        example by ``max_cycles``, has this one, too
+        updates one after the other, the channel gets the sky model back that fits the
+        data best. It goes on with one level of the cleaning if it had two
+        (``refinement_fraction``), else it stops. A channel that ends without reaching
+        its ``threshold``, for example by ``max_cycles``, has the best one, too
         (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),

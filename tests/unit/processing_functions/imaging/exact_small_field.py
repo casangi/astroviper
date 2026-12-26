@@ -111,6 +111,17 @@ def at_one_frequency_without_leakage(model):
     return {**model, **of_frequency, "frequency": model["frequency"][1:2]}
 
 
+def models_that_differ_much(factor):
+    """:data:`FIXED_BEAM_MODELS` with higher terms that are ``factor`` times as large."""
+    models = [
+        {**model, "coefficients": np.array(model["coefficients"])}
+        for model in FIXED_BEAM_MODELS
+    ]
+    for model in models:
+        model["coefficients"][..., 1:] *= factor
+    return models
+
+
 # The parameters with which the imager uses :data:`BEAM_MODELS` as those models.
 SIMPLER_BEAMS = {
     "frequency_interpolation": "nearest",

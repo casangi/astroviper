@@ -434,6 +434,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "gridded_prediction_error",
             "model_step",
             "n_model_updates_kept",
+            "one_level_after",
             "peakres_empty_mask",
         }
         self.assertEqual(FIELD_SINGLE_VALUE, expected_fields)
@@ -490,6 +491,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
                 "gridded_prediction_error": 1e-4,
                 "model_step": 0.4,
                 "n_model_updates_kept": 5,
+                "one_level_after": 4,
                 "peakres_empty_mask": 0.3,
             },
             time=0,

@@ -14,6 +14,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     ensure_planes,
     get_per_cycle_limits,
     make_cycle_control_state,
+    refinement_threshold_per_cycle,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from tests.unit.processing_functions.imaging import exact_small_field as field
@@ -175,6 +176,75 @@ def test_a_channel_gets_its_best_sky_model_back():
             assert fields.get("n_model_updates_kept") == best
 
 
+def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
+    """Chi squared of the first channel grows twice, and then twice again. That of the second
+    one falls all the time."""
+    # The number of model updates and chi squared of both channels after a residual update. If
+    # the number is the same as before, the first channel has got its best sky model back.
+    updates = (
+        (0, 100, 100),
+        (1, 5, 5),
+        (2, 6, 4),
+        (3, 7, 3),
+        (3, 5, 3),
+        (4, 4, 2),
+        (5, 4.5, 1),
+        (6, 5, 0.9),
+        (6, 4, 0.9),
+    )
+    models = np.random.default_rng(3).random((7, 1, 2, 1, 5, 4)).astype(np.float32)
+    models[0] = 0.0
+    img_xds = xr.Dataset(
+        {
+            "CHI_SQUARED": (("time", "frequency"), np.zeros((1, 2))),
+            "SKY_RESIDUAL": (DIMS, np.zeros_like(models[0])),
+            "SKY_MODEL": (DIMS, models[0].copy()),
+        }
+    )
+    residual = {"sky": "SKY_RESIDUAL", "chi_squared": "CHI_SQUARED"}
+    img_xds.attrs["data_groups"] = {"residual": residual, "model": {"sky": "SKY_MODEL"}}
+    state = make_cycle_control_state(threshold=1e-3, refinement_fraction=0.1)
+    ensure_planes(state, 1, 2, 1)
+    record = {
+        Key(0, 0, channel): {"peakres": 1.0, "masksum": 1, "max_psf_sidelobe": 0.2}
+        for channel in range(2)
+    }
+    # What the state has followed until now, and the iterations that are left.
+    state["max_entropy"][...] = 3.0
+    state["zero_iter_model_updates"][...] = 1
+    state["max_iter_remaining"][...] = 700
+    history, previous, best = {}, None, iter((1, 4))
+    n_before = -1
+    for n, *values in updates:
+        if n > n_before:
+            img_xds.SKY_MODEL.values[...] = models[n]
+        img_xds.CHI_SQUARED.values[0] = values
+        chi_squared.remember_best_model(img_xds, history, n, np.zeros((1, 2)), previous)
+        has_returned = chi_squared.return_to_best_model(
+            img_xds, history, has_two_levels=True
+        )
+        assert has_returned == (n in (3, 6) and n > n_before), n
+        previous, n_before = None if has_returned else remember_model_step(img_xds), n
+        if has_returned:
+            found = img_xds.SKY_MODEL.values[0]
+            np.testing.assert_array_equal(found[0], models[next(best), 0, 0])
+            np.testing.assert_array_equal(found[1], models[n, 0, 1])
+            continue
+        chi_squared.record_best_model(state, record, history)
+        upper = get_per_cycle_limits(state, record)[1][0, :, 0]
+        lower = refinement_threshold_per_cycle(state, record, upper[None, :, None])
+        assert lower[0, 1, 0] < upper[1]
+        assert (lower[0, 0, 0] == upper[0]) == (n >= 3), n
+        assert np.isnan(state["max_entropy"][0, 0, 0]) == (n >= 3), n
+    assert state["stop_code_of_channel"][0, :, 0].tolist() == [5, 0]
+    assert state["zero_iter_model_updates"][0, :, 0].tolist() == [0, 1]
+    assert state["max_entropy"][0, 1, 0] == 3.0
+    assert state["max_iter_remaining"][0, :, 0].tolist() == [700, 700]
+    first, second = record.values()
+    assert first["one_level_after"] == 3 and first["n_model_updates_kept"] == 4
+    assert not {"one_level_after", "n_model_updates_kept"} & set(second)
+
+
 @pytest.mark.parametrize("threshold, stop_code", [(0.0, 9), (1e-3, 2)])
 def test_a_run_whose_last_model_update_is_worse(threshold, stop_code, monkeypatch):
     """Chi squared is made larger by hand after the last model update. The sky model of the
@@ -216,8 +286,7 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
 ):
     """Nine equal antennas follow a field through the zenith for 14 minutes. Their beams make
     half a turn there, and the uv coverage is thin. The images do not tell that the sky model
-    gets worse. With one level of the cleaning the best one comes from a change that was taken
-    as a whole, and with two levels from one that was shortened."""
+    gets worse. A run with two levels of the cleaning goes on with one before it stops."""
     center = (1.0, 0.6)
     ms_xdt = field.observe(
         beam_model_map=(0,) * 9,
@@ -242,6 +311,7 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
     fields = record[0, 0, 0]
     n_best, n_cycles = fields["n_model_updates_kept"], timing_df.n_cycles.item()
     assert 5 < n_best <= n_cycles - 2 < 38
+    assert ("one_level_after" in fields) == (refinement_fraction is not None)
     # One value for the residual update before each model update, and one for the last.
     values = fields["chi_squared"]
     assert fields["n_valid"] == [ms_xdt.VISIBILITY.size] * (n_cycles + 1)
@@ -254,38 +324,65 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
     best_xds, _, best_record = image(n_best)
     assert "n_model_updates_kept" not in best_record[0, 0, 0]
     assert best_record[0, 0, 0]["chi_squared"][-1] == values[-1]
-    steps = [of_plane["model_step"] for of_plane in best_record.values()]
-    assert (min(steps) == 1.0) == (refinement_fraction is None)
     for name in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED"):
         np.testing.assert_array_equal(img_xds[name], best_xds[name])
 
 
-def test_a_run_whose_shortened_changes_explode_ends_with_its_best_model():
-    """Four antennas with beams that differ very much. Nearly every change of the sky model is
-    shortened, so chi squared of the sky model is only estimated."""
-    models = [
-        {**model, "coefficients": np.array(model["coefficients"])}
-        for model in field.FIXED_BEAM_MODELS
-    ]
-    for model in models:
-        model["coefficients"][..., 1:] *= 2.5
+def image_with_four_antennas(factor, n_time, cycle_controls):
+    """One source, seen by four antennas with two kinds of beams
+    (:func:`exact_small_field.models_that_differ_much`)."""
+    models = field.models_that_differ_much(factor)
     ms_xdt = field.observe(
         sources=[((9, 26), (1.0, 0.1, -0.06, 0.02))],
         models=models,
         beam_model_map=(0, 1, 0, 1),
-        n_time=4,
+        n_time=n_time,
         pointing_error=0.0,
     )
-    _, timing_df, record = field.image(
+    return field.image(
         [ms_xdt],
         beam_models=[field.beam_dataset(model, "circular") for model in models],
         clean_mask=np.ones(field.IMAGE_SIZE, dtype=bool),
-        cycle_controls={"max_cycles": 12, "gain": 0.2, "min_psf_fraction": 0.33},
+        cycle_controls=cycle_controls,
         restore=False,
+    )
+
+
+def test_a_run_goes_on_with_one_level_when_its_fit_gets_worse():
+    """If the run ends there, it has its best sky model, and the record says so."""
+
+    def image(max_cycles):
+        controls = {"min_psf_fraction": 0.5, "max_psf_fraction": 0.8}
+        return image_with_four_antennas(2.0, 2, {**controls, "max_cycles": max_cycles})
+
+    _, _, record = image(16)
+    fields = record[0, 0, 0]
+    n_two, values = fields["one_level_after"], fields["chi_squared_kept"]
+    assert values[-1] < 0.1 * min(values[: n_two + 1])
+    n_best = np.argmin(values[:n_two])
+    of_end, _, record_of_end = image(n_two)
+    np.testing.assert_array_equal(of_end.SKY_MODEL, image(n_best)[0].SKY_MODEL)
+    for key, of_plane in record.items():
+        assert record_of_end[key]["n_model_updates_kept"] == n_best < n_two
+        assert "n_model_updates_kept" not in of_plane
+        upper, lower = (
+            np.array(of_plane[name])
+            for name in ("threshold_per_cycle", "refinement_threshold_per_cycle")
+        )
+        assert lower[0] < upper[0]
+        np.testing.assert_array_equal(lower[n_two:], upper[n_two:])
+
+
+def test_a_run_whose_shortened_changes_explode_ends_with_its_best_model():
+    """Nearly every change of the sky model is shortened, so chi squared of the sky model is
+    only estimated. The best one is that of the first model update. The run gets it back twice,
+    and its chi squared is exact then."""
+    _, timing_df, record = image_with_four_antennas(
+        2.5, 4, {"max_cycles": 12, "gain": 0.2, "min_psf_fraction": 0.33}
     )
     assert timing_df.n_cycles.item() < 12
     for key, of_plane in record.items():
-        *values, last = of_plane["chi_squared_kept"]
-        assert of_plane["n_model_updates_kept"] == np.argmin(values)
-        assert last < 0.5 * values[0]
+        n_two, values = of_plane["one_level_after"], of_plane["chi_squared_kept"]
+        assert of_plane["n_model_updates_kept"] == np.argmin(values[:n_two]) == 1
+        assert values[n_two] == values[-1] == min(values) < 0.5 * values[1]
         assert of_plane["stop_code"].imaging == 5, key

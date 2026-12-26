@@ -2744,6 +2744,8 @@ def image_continuum_single_field(
           at several of them, and keeps an error. In four mosaics with such
           sources and noise the largest error was 0.4 to 1 times that with one
           level, and the rms error away from the sources 0.3 to 1.2 times.
+          A channel whose fit gets worse goes on without this level, from the
+          best sky model that it had (``beam_models``).
           ``None`` cleans everything down to ``threshold_per_cycle``. It can be
           better for sources in neighbouring pixels, for sources wider than the
           clean beam, for a mask as narrow as a source, for thin uv coverage

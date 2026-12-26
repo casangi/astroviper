@@ -1,4 +1,4 @@
-"""How well the sky model fits the data, and the end of a channel whose fit gets worse.
+"""How well the sky model fits the data, and what happens to a channel whose fit gets worse.
 
 :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`
 judges a change of the sky model by the residual images. This is exact only if all samples
@@ -20,6 +20,7 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ENTROPY,
     IMAGING_THRESHOLD,
     IMAGING_ZERO_MASK,
+    go_on_with_one_level,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
@@ -34,7 +35,8 @@ _BLOCK_SAMPLES = 1 << 20
 _SMALLEST_GROWTH = 1e-6
 # and larger than this part of its value without a sky model. Below that it is rounding.
 _ROUNDING = 1e-12
-# After so many model updates one after the other in which it has grown a channel stops.
+# After so many model updates one after the other in which it has grown a channel gets its
+# best sky model back.
 _N_GROWN = 2
 # The stop codes of a plane that has reached what it was cleaned for.
 _REACHED = (IMAGING_ZERO_MASK, IMAGING_THRESHOLD, IMAGING_ENTROPY)
@@ -150,6 +152,7 @@ def remember_best_model(
                 "smallest": np.inf,
                 "n_best": None,
                 "n_grown": 0,
+                "one_level_after": None,
                 "stop_code": None,
             },
         )
@@ -168,16 +171,22 @@ def remember_best_model(
 
 
 def return_to_best_model(
-    img_xds, history, stop_codes=None, image_data_group_model_name="model"
+    img_xds,
+    history,
+    stop_codes=None,
+    has_two_levels=False,
+    image_data_group_model_name="model",
 ):
     """Give a channel its best sky model back when chi squared grows, or when a run ends.
 
     To be called after :func:`remember_best_model`. A channel in which chi squared has grown
-    in two residual updates one after the other gets its best sky model back. So does a
-    channel at the end of a run if its last sky model is not the best one, but only if a
-    limit or a model update without progress has ended one of its planes. If all of them
-    have reached their threshold, their highest entropy or an empty mask, the last sky model
-    stays.
+    in two residual updates one after the other gets its best sky model back. If its model
+    updates had two levels until then, they went deeper than the point spread function is
+    right for all sources: it goes on with one level, and stops when chi squared grows twice
+    again. A channel also gets its best sky model back at the end of a run if its last one is
+    not the best, but only if a limit or a model update without progress has ended one of its
+    planes. If all of them have reached their threshold, their highest entropy or an empty
+    mask, the last sky model stays.
 
     Parameters
     ----------
@@ -190,6 +199,9 @@ def return_to_best_model(
     stop_codes : numpy.ndarray of int, [n_time, n_frequency, n_polarization], optional
         At the end of a run, when chi squared is exact: the stop code of each plane
         (:func:`~astroviper.processing_functions.imaging.utils.cycle_control.check_convergence`).
+    has_two_levels : bool, optional
+        Whether the run cleans known point sources deeper than the rest
+        (``refinement_fraction``).
     image_data_group_model_name : str, optional
 
     Returns
@@ -197,7 +209,7 @@ def return_to_best_model(
     bool
         Whether a channel got its best sky model back. Its residual image belongs to the one
         before, so another residual update must follow. :func:`record_best_model` stops the
-        channel.
+        channel or takes its second level away.
     """
     has_returned = False
     for channel, kept in history.items():
@@ -215,7 +227,15 @@ def return_to_best_model(
             planes[...] = 0.0
             for plane, (pixels, values) in zip(planes, kept["model"], strict=False):
                 plane.flat[pixels] = values
-            kept["stop_code"] = max(codes)
+            if (
+                has_two_levels
+                and stop_codes is None
+                and kept["one_level_after"] is None
+            ):
+                kept.update(one_level_after=kept["n_last"], n_grown=0)
+                kept.update(last=kept["smallest"], n_last=kept["n_best"])
+            else:
+                kept["stop_code"] = max(codes)
             has_returned = True
     return has_returned
 
@@ -242,23 +262,32 @@ def _has_changed(model, previous, channel):
 
 
 def record_best_model(cycle_control_state, imaging_dict, history):
-    """Stop the channels that got their best sky model back, and record which one it is.
+    """Stop the channels that got their best sky model back, or let them go on with one level.
 
     Parameters
     ----------
     cycle_control_state : dict
         Cycle control state with the arrays of its planes. Changed in place: the planes of
         these channels are stopped (``stop_code_of_channel``), as diverged if chi squared has
-        grown twice, and else with the stop code that had ended the channel.
+        grown twice, and else with the stop code that had ended the channel. The others go on
+        (:func:`~astroviper.processing_functions.imaging.utils.cycle_control.go_on_with_one_level`).
     imaging_dict : dict
-        Statistics of the residual images. Changed in place: the planes of these channels
-        get ``n_model_updates_kept``, the number of the model updates that are in their sky
-        model.
+        Statistics of the residual images. Changed in place: the planes of a channel that
+        has its best sky model back get ``n_model_updates_kept``, after how many model
+        updates it had this model. A channel that goes on has this number until its sky
+        model changes again, and from then on only ``one_level_after``, the number of its
+        model updates with two levels.
     history : dict
         From :func:`remember_best_model` and :func:`return_to_best_model`.
     """
     for key, fields in imaging_dict.items():
         kept = history[key.time, key.chan]
+        if kept["one_level_after"] is not None:
+            fields["one_level_after"] = kept["one_level_after"]
+            if not cycle_control_state["has_one_level"][key.time, key.chan].all():
+                go_on_with_one_level(cycle_control_state, key.time, key.chan)
+            if kept["n_last"] < kept["one_level_after"]:
+                fields["n_model_updates_kept"] = kept["n_last"]
         if kept["stop_code"] is not None:
             stop_codes = cycle_control_state["stop_code_of_channel"]
             stop_codes[key.time, key.chan] = kept["stop_code"]

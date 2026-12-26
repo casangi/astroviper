@@ -181,11 +181,12 @@ and parallactic angle.
 - With beams that turn fast on the sky the images do not see that a change is wrong.
   So each residual update writes chi squared of the visibilities into the image, for
   each channel, and the record has it. A channel in which it grows in two model
-  updates one after the other stops with the best model that it had
-  (`return_to_best_model` in `chi_squared.py`). After a shortened change it is chi
-  squared of the whole change; the part that is left has a smaller one, which the two
-  residual images tell to some per cent. A run that ends without reaching its
-  threshold also gives the best model back.
+  updates one after the other gets the best model back that it had
+  (`return_to_best_model` in `chi_squared.py`). Two levels of a model update go deeper
+  than one, so a channel that has them goes on with one; else it stops. After a
+  shortened change it is chi squared of the whole change; the part that is left has a
+  smaller one, which the two residual images tell to some per cent. A run that ends
+  without reaching its threshold also gives the best model back.
 - `config_check/wide_field.py` compares the data with the image, the beam models
   and the gridder before anything changes. The attribute `measurement_equation`
   of the image has its result: what was assumed and how far the beams were used.

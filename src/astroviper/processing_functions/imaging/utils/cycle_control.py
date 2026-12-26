@@ -933,6 +933,7 @@ def make_cycle_control_state(
         ``diverged_model_updates``                int array      Model updates in a row that ended diverged
         ``divergence_stopped``                    bool array     The divergence stop has ended the plane
         ``stop_code_of_channel``                  int array      Stop code of a channel that got its best sky model back, else 0
+        ``has_one_level``                         bool array     The channel goes on without ``refinement_fraction``, because its fit got worse
         ``previous_refreshed_peak_residual``      float array    Residual peak after the preceding residual update
         ``refreshed_residual_divergence_stopped`` bool array     The refreshed residual peak grew by more than the given factor
         ``max_cycles``                            int or str     Imaging cycles left (-1: no limit, ``"auto"``: not resolved yet)
@@ -1028,6 +1029,7 @@ def make_cycle_control_state(
     cycle_control_state["diverged_model_updates"] = None
     cycle_control_state["divergence_stopped"] = None
     cycle_control_state["stop_code_of_channel"] = None
+    cycle_control_state["has_one_level"] = None
     cycle_control_state["previous_refreshed_peak_residual"] = None
     cycle_control_state["refreshed_residual_divergence_stopped"] = None
     cycle_control_state["max_cycles"] = validate_max_cycles(
@@ -1121,6 +1123,7 @@ _PLANE_ARRAYS = (
     ("diverged_model_updates", 0, int),
     ("divergence_stopped", False, bool),
     ("stop_code_of_channel", IMAGING_CONTINUE, int),
+    ("has_one_level", False, bool),
     ("channel_level", np.inf, float),
     ("updates_since_channel_level_fell", 0, int),
 )
@@ -1699,7 +1702,9 @@ def refinement_threshold_per_cycle(
 
     It is ``threshold_per_cycle`` (:func:`per_plane_threshold_per_cycle`) with
     ``refinement_fraction`` as the PSF fraction, if this is lower. So ``threshold`` and
-    ``polarization_threshold_fraction`` limit it, too.
+    ``polarization_threshold_fraction`` limit it, too. In a channel that goes on with one
+    level it is ``threshold_per_cycle``
+    (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.record_best_model`).
 
     Parameters
     ----------
@@ -1721,9 +1726,10 @@ def refinement_threshold_per_cycle(
     if fraction is None:
         return None
     controls = {"min_psf_fraction": fraction, "max_psf_fraction": fraction}
-    return np.minimum(
-        threshold_per_cycle,
-        per_plane_threshold_per_cycle(cycle_control_state | controls, imaging_dict),
+    level = per_plane_threshold_per_cycle(cycle_control_state | controls, imaging_dict)
+    has_one_level = cycle_control_state["has_one_level"]
+    return np.where(
+        has_one_level, threshold_per_cycle, np.minimum(threshold_per_cycle, level)
     )
 
 
@@ -2521,12 +2527,29 @@ def reset_stopcode(cycle_control_state) -> None:
         imaging=IMAGING_CONTINUE, model_update=MODEL_UPDATE_CONTINUE
     )
     cycle_control_state["stopdescription"] = IMAGING_STOP_DESCRIPTIONS[IMAGING_CONTINUE]
-    if cycle_control_state["stop_code_imaging"] is not None:
-        for attr, fill, _ in _PLANE_ARRAYS:
-            cycle_control_state[attr][...] = fill
-        if cycle_control_state["previous_refreshed_peak_residual"] is not None:
-            for attr, fill, _ in _REFRESHED_ARRAYS:
-                cycle_control_state[attr][...] = fill
+    _start_planes_again(cycle_control_state, ...)
+
+
+def go_on_with_one_level(cycle_control_state, time, chan) -> None:
+    """Let a channel go on from an earlier sky model with one level of the cleaning.
+
+    Its planes have the iterations that are left. All that is followed from one residual
+    update to the next starts again, as the highest entropy, the levels and the model
+    updates without progress: it belongs to the sky models that came after this one.
+    """
+    _start_planes_again(cycle_control_state, (time, chan))
+    cycle_control_state["has_one_level"][time, chan] = True
+
+
+def _start_planes_again(cycle_control_state, planes):
+    """Set the per-plane arrays, but not the iterations left, to the values of new planes.
+
+    ``planes`` is an index of these arrays.
+    """
+    for arrays in (_PLANE_ARRAYS, _REFRESHED_ARRAYS):
+        for attr, fill, _ in arrays:
+            if cycle_control_state[attr] is not None:
+                cycle_control_state[attr][planes] = fill
 
 
 def get_state(cycle_control_state) -> dict[str, Any]:

@@ -216,9 +216,10 @@ _MODEL_STEP_DOC = (
     "emission is extended. Of such a change only the best part stays\n"
     "(:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).\n"
     "If the residual visibilities of a channel grow all the same, in two model\n"
-    "updates one after the other, the channel stops with the sky model that fits\n"
-    "the data best. A channel that ends without reaching its ``threshold``, for\n"
-    "example by ``max_cycles``, has this one, too\n"
+    "updates one after the other, the channel gets the sky model back that fits the\n"
+    "data best. It goes on with one level of the cleaning if it had two\n"
+    "(``refinement_fraction``), else it stops. A channel that ends without reaching\n"
+    "its ``threshold``, for example by ``max_cycles``, has the best one, too\n"
     "(:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).\n"
 )
 _IMAGER_BEAM_MODELS_DOC = (
@@ -1371,6 +1372,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "  at several of them, and keeps an error. In four mosaics with such\n"
         "  sources and noise the largest error was 0.4 to 1 times that with one\n"
         "  level, and the rms error away from the sources 0.3 to 1.2 times.\n"
+        "  A channel whose fit gets worse goes on without this level, from the\n"
+        "  best sky model that it had (``beam_models``).\n"
         "  ``None`` cleans everything down to ``threshold_per_cycle``. It can be\n"
         "  better for sources in neighbouring pixels, for sources wider than the\n"
         "  clean beam, for a mask as narrow as a source, for thin uv coverage\n"

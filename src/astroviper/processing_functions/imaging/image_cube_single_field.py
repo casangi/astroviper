@@ -287,6 +287,8 @@ def image_cube_single_field(
           at several of them, and keeps an error. In four mosaics with such
           sources and noise the largest error was 0.4 to 1 times that with one
           level, and the rms error away from the sources 0.3 to 1.2 times.
+          A channel whose fit gets worse goes on without this level, from the
+          best sky model that it had (``beam_models``).
           ``None`` cleans everything down to ``threshold_per_cycle``. It can be
           better for sources in neighbouring pixels, for sources wider than the
           clean beam, for a mask as narrow as a source, for thin uv coverage
@@ -845,9 +847,10 @@ def image_cube_single_field(
         emission is extended. Of such a change only the best part stays
         (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
         If the residual visibilities of a channel grow all the same, in two model
-        updates one after the other, the channel stops with the sky model that fits
-        the data best. A channel that ends without reaching its ``threshold``, for
-        example by ``max_cycles``, has this one, too
+        updates one after the other, the channel gets the sky model back that fits the
+        data best. It goes on with one level of the cleaning if it had two
+        (``refinement_fraction``), else it stops. A channel that ends without reaching
+        its ``threshold``, for example by ``max_cycles``, has the best one, too
         (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_model`).
         ``PRIMARY_BEAM`` is then the effective primary beam
         (:mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix`),
@@ -999,11 +1002,14 @@ def image_cube_single_field(
         ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that stays far above
         this means that the beams, the calibration or the sky model do not fit
         the data; the largest residual alone does not show it. If the sum grows
-        in two model updates one after the other, the channel stops as diverged
-        and gets its best sky model back. A channel that ends without reaching
-        its ``threshold`` gets it back, too, if the last one is worse, but
-        keeps its stop code. ``n_model_updates_kept`` then tells how many model
-        updates the sky model has.
+        in two model updates one after the other, the channel gets its best sky
+        model back. If its model updates had two levels
+        (``refinement_fraction``) it goes on with one, and ``one_level_after``
+        tells after how many of them; else it stops as diverged. A channel that
+        ends without reaching its ``threshold`` gets the best one back, too, if
+        the last one is worse, but keeps its stop code.
+        ``n_model_updates_kept`` then tells after how many model updates the
+        channel had this sky model.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
