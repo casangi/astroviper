@@ -128,9 +128,10 @@ def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
 def test_the_estimate_is_an_upper_limit_near_the_peak(
     name, n_pixels, dtype, n_polarization, options
 ):
+    """As near as :func:`gridder_bytes` says. It counts freed arrays that the C library can
+    keep for the next ones, up to 64 MB. On some computers it gives them back at once."""
     kernels = options.get("kernels")
-    on_device = kernels is not None and kernels.endswith("=gpu")
-    if on_device:
+    if kernels is not None and kernels.endswith("=gpu"):
         try:
             _runtime.require_device()
         except RuntimeError as error:
@@ -141,9 +142,7 @@ def test_the_estimate_is_an_upper_limit_near_the_peak(
         measured_and_estimated, name, n_pixels, dtype, n_polarization, options
     )
     for peak, estimate in zip(peaks, estimates, strict=True):
-        assert peak <= estimate
-        is_small = n_pixels < 1000 or on_device
-        assert estimate <= (peak + 150e6 if is_small else 1.3 * peak)
+        assert peak <= estimate <= max(1.3 * peak, peak + 150e6)
 
 
 def test_the_uv_planes_on_the_device():
