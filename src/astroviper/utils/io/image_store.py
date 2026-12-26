@@ -5,6 +5,8 @@ full_dims_uv = ["time", "frequency", "polarization", "u", "v"]
 norm_dims = ["time", "frequency", "polarization"]
 beam_params_dims = ["time", "frequency", "polarization", "beam_params_label"]
 continuum_spectral_product_dims = ["time", "polarization", "l", "m"]
+point_source_flux_dims = ["time", "frequency", "polarization", "point_source"]
+point_source_ra_dec_dims = ["time", "frequency", "point_source", "sky_dir_label"]
 
 # Main-dataset variables of a Measurement Set v4 that the simulator writes by chunk.
 visibility_dims = ["time", "baseline_id", "frequency", "polarization"]
@@ -129,6 +131,20 @@ imaging_data_variables_and_dims_double_precision = {
         "name": "BEAM_FIT_PARAMS_SKY_RESTORED",
         "attrs": {"type": "beam_fit_params_sky", "units": "rad"},
     },
+    # The point sources of a sky model between the pixels
+    # (processing_functions/visibility_prediction/point_source_list.py).
+    "point_source_flux": {
+        "dims": point_source_flux_dims,
+        "dtype": "<f8",
+        "name": "POINT_SOURCE_FLUX",
+        "attrs": {"type": "point_source_flux", "units": "Jy"},
+    },
+    "point_source_ra_dec": {
+        "dims": point_source_ra_dec_dims,
+        "dtype": "<f8",
+        "name": "POINT_SOURCE_RA_DEC",
+        "attrs": {"type": "sky_coord", "units": "rad"},
+    },
 }
 
 # The attribute sky_convention of the images of a cube with beam models: "flat_noise", the
@@ -144,13 +160,21 @@ SKY_CONVENTIONS = {
 def _single_precision(definitions):
     """The definitions with float32 and complex64 for the large arrays.
 
-    Normalizations, UVW coordinates and beam fits stay in double precision: they
-    are small, and float32 copies of beam fits can change their common beam.
+    Normalizations, UVW coordinates, beam fits and lists of point sources stay in
+    double precision: they are small, float32 copies of beam fits can change their
+    common beam, and a direction in float32 can be wrong by 0.05 arcsec.
     """
     single = {"<f8": "<f4", "<c16": "<c8"}
+    small = (
+        norm_dims,
+        uvw_dims,
+        beam_params_dims,
+        point_source_flux_dims,
+        point_source_ra_dec_dims,
+    )
     return {
         key: definition
-        if definition["dims"] in (norm_dims, uvw_dims, beam_params_dims)
+        if definition["dims"] in small
         else {
             **definition,
             "dtype": single.get(definition["dtype"], definition["dtype"]),
@@ -186,6 +210,8 @@ imaging_data_variable_data_group_roles = {
         "beam_fit_params_point_spread_function",
     ),
     "sky_model": ("model", "sky"),
+    "point_source_flux": ("model", "point_source_flux"),
+    "point_source_ra_dec": ("model", "point_source_ra_dec"),
     "sky_restored": ("restored", "sky"),
     "sky_restored_primary_beam_corrected": (
         "restored",

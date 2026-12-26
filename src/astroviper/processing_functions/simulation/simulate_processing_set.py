@@ -42,6 +42,7 @@ from astroviper.processing_functions.simulation.measured_visibilities import (
     sum_of_samples,
 )
 from astroviper.processing_functions.simulation.sky_image_visibilities import (
+    part_point_sources,
     resolve_sky_image_prediction,
     sky_image_point_sources,
     sky_image_visibilities,
@@ -374,8 +375,9 @@ def simulate_processing_set(
         about the reference direction of the image, in the frame that the image
         names, or about the phase centre if the image has no reference direction.
         Every channel takes the image channel in which it lies, and an image
-        of one channel holds for all. The image is not part of the sky image
-        written with ``sky_image_params``.
+        of one channel holds for all. The point sources that an image written with
+        ``sky_image_params`` lists are at their exact places, not in its pixels.
+        The image is not part of the sky image written with ``sky_image_params``.
     sky_model_image_predict : dict, optional
         How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),
         the exact direct Fourier transform over the non-zero pixels, the w term
@@ -575,6 +577,11 @@ def simulate_processing_set(
 
     if sky_model_image is not None:
         start = _time.time()
+        sky_model_image, listed_sources = part_point_sources(
+            sky_model_image, frequency, polarization, direction_frame
+        )
+        if listed_sources:
+            visibility += visibilities_of(**listed_sources)
         prediction = resolve_sky_image_prediction(
             sky_model_image,
             sky_model_image_predict,

@@ -4,6 +4,7 @@ run, on images whose Taylor terms and whose noise are known."""
 import numpy as np
 import pytest
 import xarray as xr
+from xradio.image import make_empty_sky_image
 
 from astroviper.distributed_applications.imaging.reports_generation.taylor_images import (
     INDEX_TIMES_NOISE,
@@ -20,6 +21,13 @@ from astroviper.distributed_applications.imaging.reports_generation.taylor_image
 )
 from astroviper.distributed_applications.imaging.reports_generation.taylor_term_report import (
     index_columns,
+)
+from astroviper.distributed_applications.reports.figure_style import part_text
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    add_simulated_point_sources,
 )
 from astroviper.utils.io.image_store import write_zarr_image_store
 
@@ -285,9 +293,8 @@ def test_statistics_of_the_terms_and_of_the_deconvolution(noise_terms):
 def test_known_sky_of_one_plane_with_other_pixels(tmp_path, size):
     """A true sky with one plane for all frequencies, and more or fewer pixels than the
     image: its term 0 is the sky, its term 1 is 0. The errors that are put into the image
-    are found, both as parts of the peak of term 0."""
-    from xradio.image import make_empty_sky_image
-
+    are found, both as parts of the peak of term 0, and nothing beside a pixel that is not
+    finite."""
     beam, sources = 6 * CELL, {(0, 0): 1.0, (20, -30): 0.5, (-35, 10): 0.25}
     known = make_empty_sky_image(
         phase_center=np.array([1.0, 0.2]),
@@ -307,6 +314,9 @@ def test_known_sky_of_one_plane_with_other_pixels(tmp_path, size):
         distance = np.hypot(L[:, None] - L[pixel[0]], M - M[pixel[1]]) / beam
         shape = np.exp(-4 * np.log(2) * distance**2)
         terms[0, 0] += flux * primary_beam[pixel] * shape
+    # Beside the second source, whose own flux is known.
+    unknown = np.array([-24, -30])
+    sky[(0, 0, 1, *(np.array(size) // 2 + unknown))] = np.nan
     known["SKY"] = (("time", "frequency", *TERMS[2:]), sky)
     path = write_zarr_image_store(known, str(tmp_path / "sky.img.zarr"))
     terms[0, 0, 70, 60] += 0.01
@@ -332,11 +342,93 @@ def test_known_sky_of_one_plane_with_other_pixels(tmp_path, size):
     )
     compared = comparison.compare(0)["COMPARED"].values.sum()
     inside = primary_beam >= LIMIT
+    l_pixel, m_pixel = np.indices(inside.shape)
+    distance = np.hypot(
+        l_pixel - N_L // 2 - unknown[0], m_pixel - N_M // 2 - unknown[1]
+    )
+    inside &= distance > beam / CELL * (1 + 1e-9)
     if size[0] < N_L:
         inside[: N_L // 2 - size[0] // 2] = inside[N_L // 2 + size[0] // 2 :] = False
         inside[:, : N_M // 2 - size[1] // 2] = False
         inside[:, N_M // 2 + size[1] // 2 :] = False
     assert compared == inside.sum()
+
+
+@pytest.mark.parametrize("mode", ["mvc", "mfs"])
+def test_known_point_sources_between_the_pixels(tmp_path, mode):
+    """Their terms are fitted at their exact places, with the primary beams of the channels
+    there: a perfect image of them has no error, and the note tells what two terms leave of
+    a power law."""
+    offsets = np.array([[0.5, 0.5], [31.4, -20.7], [-28.0, 40.2]])
+    flux, beam = np.array([1.0, 0.5, 0.25]), 6 * CELL
+    spectrum = (FREQUENCY / NU0) ** -0.7
+    known = make_empty_sky_image(
+        phase_center=np.array([1.0, 0.2]),
+        image_size=[N_L, N_M],
+        cell_size=np.array([-CELL, CELL]),
+        frequency_coords=FREQUENCY,
+        pol_coords=["I", "V"],
+        time_coords=[0],
+        do_sky_coords=False,
+    )
+    listed = np.zeros((len(FREQUENCY), 2, len(flux)))
+    listed[:, 0] = np.outer(spectrum, flux)
+    sky = np.zeros((1, len(FREQUENCY), 2, N_L, N_M))
+    primary_beam = 0.5 ** ((L[:, None] ** 2 + M**2) / (45 * CELL) ** 2)
+    terms, first_terms, left = np.zeros((2, 2, N_L, N_M)), [], []
+    channels = _channels(mode)
+    beams = channels.primary_beam(CELL * np.hypot(*offsets.T))
+    for k, (east, north) in enumerate(offsets * CELL):
+        pixel = np.array([N_L // 2 - east / CELL, N_M // 2 + north / CELL])
+        # The first one of two pixels at the same distance.
+        l_pixel, m_pixel = np.ceil(np.round(pixel, 6) - 0.5).astype(int)
+        sky[0, :, :, l_pixel, m_pixel] = listed[..., k]
+        # MVC fits the sky with the weights of the primary beams, and its image has one
+        # primary beam; MFS fits the sky times the primary beams.
+        weights, values, level = WEIGHTS * beams[:, k] ** 2, spectrum, 1.0
+        if mode == "mfs":
+            weights, values = WEIGHTS, spectrum * beams[:, k]
+        else:
+            level = 0.5 ** ((east**2 + north**2) / (45 * CELL) ** 2)
+        of_source = np.polyfit(X, values, 1, w=np.sqrt(weights))[::-1]
+        rest = values - of_source[0] - of_source[1] * X
+        left.append(flux[k] * np.sqrt(np.average(rest**2, weights=weights)))
+        shape = np.exp(
+            -4 * np.log(2) * ((L[:, None] - east) ** 2 + (M - north) ** 2) / beam**2
+        )
+        terms[:, 0] += flux[k] * level * np.multiply.outer(of_source, shape)
+        first_terms.append(flux[k] * of_source[0])
+    known["SKY"] = (("time", "frequency", *TERMS[2:]), sky)
+    known.attrs["data_groups"] = {"base": {"sky": "SKY"}}
+    places = inverse_sin_project(np.array([1.0, 0.2]), offsets * CELL)
+    add_simulated_point_sources(known, listed, places)
+    image = _image(np.zeros_like(terms), primary_beam)
+    image["SKY_RESTORED_FLAT_NOISE"] = (TERMS, terms[None])
+    image["BEAM_FIT_PARAMS_SKY_RESTORED"] = (
+        ("time", "polarization", "beam_params_label"),
+        np.broadcast_to([beam, beam, 0.0], (1, 2, 3)).copy(),
+    )
+
+    def comparison_with(known, name):
+        return KnownTaylorTerms(
+            taylor_images(image, "hogbom", LIMIT, mode),
+            write_zarr_image_store(known, str(tmp_path / name)),
+            channels,
+            primary_beam_limit=LIMIT,
+            fft_backend="scipy",
+            processing_function_threads=1,
+        )
+
+    comparison = comparison_with(known, "sky.img.zarr")
+    assert comparison.statistics["LARGEST_ERROR"].max() < 1e-6
+    part = max(left) / max(first_terms)
+    (note,) = comparison.notes
+    assert f"leave at most {part_text(part)} of its brightest pixel" in note
+    known["POINT_SOURCE_RA_DEC"][0, 3, 1, 1] += CELL
+    comparison = comparison_with(known, "moving.img.zarr")
+    assert comparison.statistics is None
+    (note,) = comparison.notes
+    assert "sources of the true sky have other places in other channels" in note
 
 
 def test_spectral_index_and_where_it_is_told(noise_terms):

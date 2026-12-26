@@ -8,6 +8,8 @@ from xradio.image import make_empty_sky_image
 
 from astroviper.processing_functions.image_analysis.known_sky_comparison import (
     LINEAR_POLARIZATION,
+    KnownPointSources,
+    add_to_pixels,
     brightest_compact_sources,
     brightest_extended_source,
     check_known_sky_grid,
@@ -15,6 +17,7 @@ from astroviper.processing_functions.image_analysis.known_sky_comparison import 
     comparison_of_region,
     convolve_with_restoring_beam,
     invented_flux,
+    known_point_sources,
     known_sky_error_statistics,
     known_sky_on_image,
     linear_polarization,
@@ -23,6 +26,13 @@ from astroviper.processing_functions.image_analysis.known_sky_comparison import 
     rms_at_angular_scales,
     shared_pixels,
     without_compact_sources,
+)
+from astroviper.processing_functions.simulation import stokes_sky_model_cube
+from astroviper.processing_functions.simulation.sky_components import (
+    drawn_point_sources,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    add_simulated_point_sources,
 )
 
 CELL = np.radians(0.5 / 3600)
@@ -85,7 +95,7 @@ def primary_beam():
     return level_of((east, north))
 
 
-def expected_sky(corrected):
+def expected_sky(corrected, sources=SOURCES):
     """The known sky with the beams as a sum over the sources, Jy/beam."""
     return np.stack(
         [
@@ -93,7 +103,7 @@ def expected_sky(corrected):
                 factor
                 * (1.0 if corrected else level_of(offset))
                 * np.multiply.outer(flux, beam_at(offset, beam))
-                for offset, flux in SOURCES
+                for offset, flux in sources
             )
             for factor, beam in zip(SPECTRUM, BEAMS, strict=True)
         ]
@@ -184,33 +194,56 @@ def test_errors_that_were_put_into_the_image(corrected, size):
             )
 
 
-def axis_m_from_north(img_xds):
-    """The angle from north at each pixel through east to the axis m of the image, which goes
-    along the great circle from the centre to the pixel."""
-    center = img_xds.attrs["coordinate_system_info"]["reference_direction"]["data"]
-    center = SkyCoord(*center, unit="rad")
-    pixels = SkyCoord(img_xds.right_ascension, img_xds.declination, unit="rad")
-    ahead = pixels.position_angle(center).rad + np.pi
-    return ahead - center.position_angle(pixels).rad
+def direction_of(offset, center=CENTER):
+    """Right ascension and declination of an offset from the centre in pixels."""
+    ra, dec = center
+    east = np.array([-np.sin(ra), np.cos(ra), 0.0])
+    north = np.array(
+        [-np.sin(dec) * np.cos(ra), -np.sin(dec) * np.sin(ra), np.cos(dec)]
+    )
+    l, m = np.array(offset) * CELL  # noqa: E741
+    x, y, z = l * east + m * north
+    x, y, z = np.array([x, y, z]) + np.sqrt(1 - l**2 - m**2) * np.cross(east, north)
+    return np.arctan2(y, x), np.arcsin(z)
 
 
+def axis_m_from_north(center, ra, dec):
+    """The angle from north at some directions through east to the axis m of an image, which
+    goes along the great circle from its centre to them."""
+    center, places = SkyCoord(*center, unit="rad"), SkyCoord(ra, dec, unit="rad")
+    ahead = places.position_angle(center).rad + np.pi
+    return ahead - center.position_angle(places).rad
+
+
+@pytest.mark.parametrize("listed", [False, True])
 @pytest.mark.parametrize("turned_to_north", [False, True])
-def test_source_near_an_edge_and_the_pole(turned_to_north):
+def test_source_near_an_edge_and_the_pole(turned_to_north, listed):
     """The beam of a source near the northern edge does not come back at the southern one. An
     imager with beam models takes it relative to the axis m of the image and turns Q and U to
-    north at each pixel afterwards. The pole is 2 pixels away from the source."""
+    north at each pixel afterwards. The pole is 2 pixels away from the source, which lies at
+    the centre of a pixel, or between the pixels and then in the list of the known sky."""
     pixel = SIZE[0] // 2 + 2, SIZE[1] - 3
-    offset = SIZE[0] // 2 - pixel[0], pixel[1] - SIZE[1] // 2
-    pole = np.array([1.0, 0.5 * np.pi - (offset[1] - 1) * CELL])
-    img_xds = empty_sky(center=pole, do_sky_coords=True)
-    flux = SOURCES[0][1]
-    sky = np.zeros((1, 2, 4, *SIZE))
-    sky[(..., *pixel)] = flux
+    offset = np.array([SIZE[0] // 2 - pixel[0], pixel[1] - SIZE[1] // 2])
+    center = np.array([1.0, 0.5 * np.pi - (offset[1] - 1) * CELL])
+    img_xds = empty_sky(center=center, do_sky_coords=True)
+    flux = np.array(SOURCES[0][1])
+    model = np.zeros((1, 2, 4, *SIZE))
+    sources = None
+    if listed:
+        offset = offset + [0.3, -0.4]
+        sources = KnownPointSources(
+            np.broadcast_to(flux[:, None], (1, 2, 4, 1)),
+            np.broadcast_to(offset * CELL, (1, 2, 1, 2)),
+            np.broadcast_to(pixel, (1, 2, 1, 2)),
+        )
+    else:
+        model[(..., *pixel)] = flux
     linear = np.full(SIZE, complex(*flux[1:3]))
     if turned_to_north:
-        angle = axis_m_from_north(img_xds)
-        linear *= np.exp(2j * (angle - angle[pixel]))
-    restored = np.empty_like(sky)
+        angle = axis_m_from_north(center, img_xds.right_ascension, img_xds.declination)
+        at_source = axis_m_from_north(center, *direction_of(offset, center))
+        linear *= np.exp(2j * (angle - at_source))
+    restored = np.empty_like(model)
     for channel, beam in enumerate(BEAMS):
         planes = [
             np.full(SIZE, flux[0]),
@@ -221,18 +254,140 @@ def test_source_near_an_edge_and_the_pole(turned_to_north):
         restored[0, channel] = planes * beam_at(offset, beam)
     dims = ("time", "frequency", "polarization", "l", "m")
     beams = np.repeat(BEAMS[None, :, None], 4, axis=2) * [CELL, CELL, 1.0]
-    img_xds["SKY_RESTORED"], img_xds["SKY_MODEL"] = (dims, restored), (dims, sky)
+    img_xds["SKY_RESTORED"], img_xds["SKY_MODEL"] = (dims, restored), (dims, model)
     img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = (*dims[:3], "beam_params_label"), beams
 
     def errors(turned_to_north):
-        comparison = compare_with_known_sky(
-            img_xds, img_xds["SKY_MODEL"], turned_to_north=turned_to_north, **FFT
+        found = compare_with_known_sky(
+            img_xds,
+            img_xds["SKY_MODEL"],
+            sources,
+            turned_to_north=turned_to_north,
+            **FFT,
         )
-        assert not comparison["MODEL_ERROR"].any()
-        return np.abs(comparison["ERROR"]).max(("time", "frequency", "l", "m")).values
+        # The model is the known sky without the list.
+        missing = found["KNOWN_SKY"] / found["PEAK"] if listed else 0.0
+        np.testing.assert_allclose(found["MODEL_ERROR"] + missing, 0.0, atol=1e-12)
+        return np.abs(found["ERROR"]).max(("time", "frequency", "l", "m")).values
 
     np.testing.assert_allclose(errors(turned_to_north), 0.0, atol=1e-10)
     assert errors(not turned_to_north)[1:3].min() > 0.02
+
+
+# In the middle of four pixels, two in one pixel, and at the centre of a pixel.
+BETWEEN = (
+    ((0.5, -0.5), (1.0, 0.1, -0.05, 0.02)),
+    ((20.3, -12.2), (0.6, -0.1, 0.08, 0.0)),
+    ((19.8, -11.7), (0.2, 0.0, 0.0, 0.03)),
+    ((-14, 22), (0.4, 0.0, 0.0, 0.0)),
+)
+
+
+def simulated_sky(size, sources):
+    """The image of point sources as the simulator makes it, with its list."""
+    xds = empty_sky(size)
+    drawing = {
+        "components": [
+            {
+                "kind": "point",
+                "flux": np.outer(SPECTRUM, [i + q, u + 1j * v, u - 1j * v, i - q]),
+                "ra_dec": direction_of(offset),
+            }
+            for offset, (i, q, u, v) in sources
+        ],
+        "l_axis": xds["l"].values,
+        "m_axis": xds["m"].values,
+        "phase_center_ra_dec": CENTER,
+        "polarization_basis": "linear",
+        "stokes": list("IQUV"),
+        "n_frequency": 2,
+    }
+    dims = ("time", "frequency", "polarization", "l", "m")
+    xds["SKY"] = (dims, stokes_sky_model_cube(**drawing)[None])
+    add_simulated_point_sources(xds, *drawn_point_sources(**drawing))
+    return xds
+
+
+def parted(sky_xds, img_xds, channel):
+    """The pixels of a channel without the listed sources, and these sources."""
+    sky = known_sky_on_image(sky_xds["SKY"][0, channel], img_xds)
+    sources = known_point_sources(sky_xds, (0, channel), "base", img_xds)
+    add_to_pixels(sky.values, sources, -1.0)
+    return sky, sources
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+@pytest.mark.parametrize("size", [SIZE, (120, 130), (60, 58)])
+def test_point_sources_between_the_pixels(corrected, size):
+    """An exact image of them has no error, although the known sky has them in pixels."""
+    img_xds, sky_xds = images(corrected), simulated_sky(size, BETWEEN)
+    exact = expected_sky(corrected, BETWEEN)
+    img_xds["SKY_RESTORED"][:] = np.where(
+        np.isfinite(img_xds["SKY_RESTORED"]), exact, np.nan
+    )
+    # A model with each source in the nearest pixel, times the primary beam there.
+    in_pixels = [
+        ((0, 0), BETWEEN[0][1]),
+        ((20, -12), np.add(BETWEEN[1][1], BETWEEN[2][1])),
+    ]
+    in_pixels.append(BETWEEN[3])
+    img_xds["SKY_MODEL"][:] = 0.0
+    for (east, north), flux in in_pixels:
+        pixel = (SIZE[0] // 2 - east, SIZE[1] // 2 + north)
+        img_xds["SKY_MODEL"][(0, slice(None), slice(None), *pixel)] = np.outer(
+            SPECTRUM * level_of((east, north)), flux
+        )
+    of_model = expected_sky(corrected, in_pixels) - exact
+    options = {
+        "primary_beam_corrected": corrected,
+        "primary_beam_limit": 0.3,
+        **FFT,
+    }
+    for channel in range(2):
+        planes = img_xds.isel(time=0, frequency=channel)
+        sky, sources = parted(sky_xds, img_xds, channel)
+        assert np.abs(sky).max() < 1e-15
+        comparison = compare_with_known_sky(planes, sky, sources, **options)
+        compared = comparison["COMPARED"].values
+        peak = float(comparison["PEAK"])
+        assert np.abs(comparison["ERROR"].values[:, compared]).max() < 1e-9
+        np.testing.assert_allclose(
+            comparison["MODEL_ERROR"].values[:, compared],
+            of_model[0, channel][:, compared] / peak,
+            rtol=0,
+            atol=1e-9,
+        )
+        # From the pixels alone, the same image would look wrong.
+        add_to_pixels(sky.values, sources)
+        alone = compare_with_known_sky(planes, sky, **options)
+        assert np.nanmax(np.abs(alone["ERROR"])) > 0.15
+
+
+def test_listed_sources_at_the_centres_of_pixels():
+    """They give the same image as their pixels, also beside the edges of the image and in
+    single precision; those outside of the image and unused places of the list do not
+    count."""
+    sources = (
+        *SOURCES,
+        ((48, -40), (0.3, 0.0, 0.1, 0.0)),  # the first pixels of both axes
+        ((-47, 38), (0.7, 0.0, 0.0, 0.1)),
+        ((50, 3), (5.0, 0.0, 0.0, 0.0)),
+    )
+    sky_xds = simulated_sky((120, 130), sources)
+    assert sky_xds.sizes["point_source"] == len(sources)
+    sky_xds = sky_xds.pad(point_source=(0, 1))
+    img_xds = images(False).astype(np.float32)
+    # Other planes in another order.
+    img_xds = img_xds.isel(polarization=[3, 0, 2], time=0, frequency=1)
+    whole = known_sky_on_image(sky_xds["SKY"][0, 1], img_xds)
+    assert np.count_nonzero(whole.sel(polarization="I")) == len(sources) - 1
+    expected = compare_with_known_sky(img_xds, whole, **FFT)
+    sky, listed = parted(sky_xds, img_xds, 1)
+    assert not sky.any() and listed.flux.shape == (3, len(sources) - 1)
+    found = compare_with_known_sky(img_xds, sky, listed, **FFT)
+    for name in ("KNOWN_SKY", "ERROR", "MODEL_ERROR"):
+        assert found[name].dtype == np.float32
+        np.testing.assert_allclose(found[name], expected[name], rtol=0, atol=6e-7)
 
 
 def test_largest_error_as_a_multiple_of_the_noise():
@@ -434,8 +589,9 @@ def test_planes_that_only_the_image_has():
 
 def test_pixels_of_the_known_sky_that_are_not_finite():
     """They are counted, in the channel that has the most of them, and the pixels up to a
-    distance are left out with them in all planes; the edge of a known sky that is smaller
-    than the image is no such pixel."""
+    distance are not compared; the edge of a known sky that is smaller than the image is no
+    such pixel. The flux of the pixels up to this distance counts: an exact image has no
+    error."""
     sky = known_sky((60, 58))["SKY"]
     sky[0, 0, 1, 20, 30] = np.nan
     sky[0, 1, 0, 40:42, 10] = [np.inf, np.nan]
@@ -446,13 +602,28 @@ def test_pixels_of_the_known_sky_that_are_not_finite():
     assert np.isfinite(alone.values[0, 0, 0][~outside]).all()
     wide = known_sky_on_image(sky, empty_sky(), margin=4.0)
     assert wide.attrs == alone.attrs
+    np.testing.assert_array_equal(wide.values, alone.values)
     l_pixel, m_pixel = np.indices(SIZE)
     for channel, places in enumerate(([(38, 41)], [(58, 21), (59, 21)])):
         distance = np.min(
             [np.hypot(l_pixel - at[0], m_pixel - at[1]) for at in places], axis=0
         )
-        for plane in wide.values[0, channel]:
-            np.testing.assert_array_equal(np.isnan(plane), outside | (distance <= 4.0))
+        for on_image, margin in ((alone, 0.0), (wide, 4.0)):
+            np.testing.assert_array_equal(
+                on_image["is_known"].values[0, channel], ~outside & (distance > margin)
+            )
+
+    img_xds, sky = images(False), known_sky()["SKY"]
+    img_xds["SKY_RESTORED"][:] = expected_sky(False)
+    pixel = tuple(np.argwhere(sky.values[0, 0, 0])[0] + [2, 3])
+    sky[(0, slice(None), 0, *pixel)] = np.nan
+    compared = compare_with_known_sky(
+        img_xds, known_sky_on_image(sky, img_xds, margin=5.0), **FFT
+    )
+    distance = np.hypot(l_pixel - pixel[0], m_pixel - pixel[1])
+    for channel in range(2):
+        np.testing.assert_array_equal(compared.COMPARED[0, channel], distance > 5.0)
+    assert np.nanmax(np.abs(compared.ERROR)) < 1e-9
 
 
 def test_grids_that_do_not_match():

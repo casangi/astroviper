@@ -142,8 +142,9 @@ def simulate_processing_set(
         about the reference direction of the image, in the frame that the image
         names, or about the phase centre if the image has no reference direction.
         Every channel takes the image channel in which it lies, and an image
-        of one channel holds for all. The image is not part of the sky image
-        written with ``sky_image_params``.
+        of one channel holds for all. The point sources that an image written with
+        ``sky_image_params`` lists are at their exact places, not in its pixels.
+        The image is not part of the sky image written with ``sky_image_params``.
     sky_model_image_predict : dict, optional
         How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),
         the exact direct Fourier transform over the non-zero pixels, the w term

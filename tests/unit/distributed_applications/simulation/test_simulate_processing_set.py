@@ -48,6 +48,10 @@ from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
 from astroviper.processing_functions.visibility_prediction import visibility_kernel_cpp
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    pixels_hold_point_sources,
+    point_sources_of_channel,
+)
 from astroviper.utils.data_partitioning import check_compute_resources
 from astroviper.utils.polarization_labels import polarization_basis
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
@@ -936,6 +940,12 @@ def test_sky_image_output(tmp_path):
         celestial_coord_to_sin_pixel(PC[0], image_size, cell_size, SRC[0, 0])
     ).astype(int)
     np.testing.assert_allclose(sky[:, :, i, j], [[2.0, 0.4, 0.0, 1.0]] * 3, atol=1e-12)
+    # its exact place is listed beside the pixels, and that of the Gaussian is not
+    assert pixels_hold_point_sources(img, "base")
+    for channel in range(3):
+        flux, ra_dec = point_sources_of_channel(img, (0, channel), "base")
+        np.testing.assert_array_equal(ra_dec, SRC[0])
+        np.testing.assert_allclose(flux, [[2.0, 0.4, 0.0, 1.0]], atol=1e-12)
     # the (unpolarised) Gaussian integrates to its flux in Stokes I only
     rest = sky.copy()
     rest[:, :, i, j] = 0.0
@@ -954,6 +964,39 @@ def test_sky_image_output(tmp_path):
         run(tmp_path, sky_image_params={**sky_image_params, "cellsize": 1.0})
     with pytest.raises(ValueError, match="time_index"):
         run(tmp_path, sky_image_params={**sky_image_params, "time_index": 99})
+
+
+def test_a_written_sky_image_simulates_the_same_point_sources(tmp_path):
+    """Between its pixels, two of them in the same one, in the frame of the simulation."""
+    cell = np.pi / (180 * 360)
+    offsets = np.array([[3.5, -2.5], [-7.2, 4.4], [-6.8, 4.3]])
+    spectra = np.random.default_rng(7).normal(size=(3, 3, 4))
+    spectra[..., 2] = spectra[..., 1]
+    components = [
+        {"kind": "point", "flux": flux, "ra_dec": inverse_sin_project(PC[0], offset)}
+        for flux, offset in zip(spectra, offsets * cell, strict=True)
+    ]
+    nothing = {"point_source_flux": None, "point_source_ra_dec": None}
+    options = {"polarization": ["RR", "RL", "LR", "LL"], "direction_frame": "fk5"}
+    store = str(tmp_path / "sky.img.zarr")
+    sky_image_params = {
+        "image_store": store,
+        "image_size": [32, 24],
+        "cell_size": [-cell, cell],
+    }
+    result, _ = run(
+        tmp_path,
+        **nothing,
+        **options,
+        sky_components=components,
+        sky_image_params=sky_image_params,
+    )
+    visibilities = load_processing_set(result["ps_store"])["VLA_SBand"].VISIBILITY
+    expected = visibilities.values
+    result, _ = run(tmp_path, **nothing, **options, sky_model_image=store)
+    visibilities = load_processing_set(result["ps_store"])["VLA_SBand"].VISIBILITY
+    np.testing.assert_allclose(visibilities.values, expected, rtol=0, atol=1e-10)
+    assert np.abs(expected).max() > 1.0
 
 
 def test_sky_image_and_report_of_a_moving_source(tmp_path, report_figures):

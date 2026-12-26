@@ -631,6 +631,9 @@ MFS can publish its Taylor UV grids; an explicitly requested sampling grid
 remains in the static cache for final publication after cleaning. Ordinary runs
 retain no extra grid buffers. Cube and MVC reject UV-grid disk requests before
 creating output. MVC does not silently omit requested channel grids.
+No imager makes a list of point sources in its sky model
+(`visibility_prediction/point_source_list.py`), so all of them refuse to keep
+`point_source_flux` and `point_source_ra_dec`.
 
 Continuum automatic cycle limits are resolved from the first dirty Taylor-zero
 image before convergence is checked. Positive thresholds require no extra

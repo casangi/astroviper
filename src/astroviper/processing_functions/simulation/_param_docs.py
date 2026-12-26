@@ -30,8 +30,9 @@ SIMULATION_PARAM_DOCS = {
         "about the reference direction of the image, in the frame that the image\n"
         "names, or about the phase centre if the image has no reference direction.\n"
         "Every channel takes the image channel in which it lies, and an image\n"
-        "of one channel holds for all. The image is not part of the sky image\n"
-        "written with ``sky_image_params``."
+        "of one channel holds for all. The point sources that an image written with\n"
+        "``sky_image_params`` lists are at their exact places, not in its pixels.\n"
+        "The image is not part of the sky image written with ``sky_image_params``."
     ),
     "sky_model_image_predict": (
         'How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),\n'

@@ -924,7 +924,8 @@ def image_cube_mosaic(
         then compares the restored image with this sky, convolved with the restoring
         beam. Its cells must have the size and the places of those of the image, their
         number may differ; a run checks this before the imaging. Each frequency of the
-        image takes the plane of the sky that is nearest to it. ``None`` (default): no comparison.
+        image takes the plane of the sky that is nearest to it. The point sources that
+        ``sky_image_params`` lists beside the pixels are compared at their exact places. ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Must be ``False``: the first round is not implemented for a mosaic.
     parameters_file : str, optional

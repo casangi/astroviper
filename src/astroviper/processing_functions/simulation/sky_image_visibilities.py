@@ -18,6 +18,11 @@ predict it, and :func:`resolve_sky_image_prediction` chooses between them:
   ``gridding_kernel_params``
   (:func:`~astroviper.processing_functions.imaging.normalization.normalize_image.fft_norm_img_xds`
   and the gridder ``"anti_alias"``), which is two dimensional: it has no w term.
+
+The image of a simulated sky has a list of its point sources beside its pixels
+(:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`).
+:func:`part_point_sources` takes them out of the pixels: the kernel of the components
+predicts them at their exact places.
 """
 
 from __future__ import annotations
@@ -346,6 +351,99 @@ def check_uv_grid(
             f"{longest.tolist()} wavelengths, and the grid ends at {limit}. The sky "
             "image needs smaller cells."
         )
+
+
+def part_point_sources(
+    sky_image: xr.Dataset,
+    frequency: np.ndarray,
+    polarization: list,
+    direction_frame: str,
+) -> tuple[xr.Dataset, dict]:
+    """Part a sky image into its pixels and its listed point sources.
+
+    Parameters
+    ----------
+    sky_image : xarray.Dataset
+        As for :func:`resolve_sky_image_prediction`; not modified.
+    frequency : numpy.ndarray
+        ``[n_frequency]`` channel frequencies in Hz.
+    polarization : list of str
+        Simulated correlations, which tell the kind of the receptors.
+    direction_frame : {"icrs", "fk5"}
+        Frame of the directions of the simulation.
+
+    Returns
+    -------
+    sky_image : xarray.Dataset
+        The image without the sources in its pixels: a new dataset, or the given one if
+        its pixels do not hold them.
+    point_sources : dict
+        ``point_source_flux``, ``[n_source, 1, n_frequency, 4]`` in Jy in the four
+        correlations, and ``point_source_ra_dec``, ``[1, n_source, 2]`` in radians, for
+        :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`.
+        Empty for an image without a list.
+    """
+    from astropy.coordinates import SkyCoord
+
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        select_transform_matrix,
+    )
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        data_group_of_point_sources,
+        nearest_pixels,
+        pixels_hold_point_sources,
+        point_sources_of_channel,
+    )
+
+    data_group = data_group_of_point_sources(sky_image)
+    if data_group is None:
+        return sky_image, {}
+    used, channel = np.unique(_image_channel(sky_image, frequency), return_inverse=True)
+    of_channels = [
+        point_sources_of_channel(sky_image, (0, i), data_group) for i in used
+    ]
+    direction, frame = image_reference_direction(sky_image)
+    if pixels_hold_point_sources(sky_image, data_group):
+        sky = sky_image.SKY.transpose("time", "frequency", "polarization", "l", "m")
+        sky = sky.copy(deep=True)
+        stokes = [STOKES.index(x) for x in stokes_labels(sky.polarization.values)]
+        for i, sources in zip(used, of_channels, strict=True):
+            pixels, _ = nearest_pixels(
+                sky.l.values, sky.m.values, sin_project(direction, sources.ra_dec)
+            )
+            np.subtract.at(
+                sky.values[0, i], (slice(None), *pixels.T), sources.flux[:, stokes].T
+            )
+        sky_image = sky_image.assign(SKY=sky)
+
+    # Each source once, also if the channels have other sources.
+    ra_dec, source = np.unique(
+        np.concatenate([sources.ra_dec for sources in of_channels]),
+        axis=0,
+        return_inverse=True,
+    )
+    in_stokes = np.zeros((len(ra_dec), len(used), len(STOKES)))
+    np.add.at(
+        in_stokes,
+        (
+            source.ravel(),
+            np.repeat(np.arange(len(used)), [len(s.flux) for s in of_channels]),
+        ),
+        np.concatenate([sources.flux for sources in of_channels]),
+    )
+    basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
+    matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
+    if frame != direction_frame:
+        converted = SkyCoord(*ra_dec.T, unit="rad", frame=frame)
+        converted = converted.transform_to(direction_frame)
+        ra_dec = np.stack([converted.ra.rad, converted.dec.rad], axis=-1)
+    return sky_image, {
+        "point_source_flux": (in_stokes[:, channel] @ matrix.T)[:, None],
+        "point_source_ra_dec": ra_dec[None],
+    }
 
 
 def _sky_planes(sky_image):

@@ -13,6 +13,7 @@ from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     inverse_sin_project,
+    sin_project,
 )
 from astroviper.processing_functions.simulation.simulate_processing_set import (
     simulate_processing_set,
@@ -25,6 +26,10 @@ from astroviper.processing_functions.simulation.sky_image_visibilities import (
 )
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    add_simulated_point_sources,
+    point_sources_of_channel,
 )
 from tests.unit.processing_functions.simulation.synthetic_beam_models import (
     aperture_model,
@@ -433,6 +438,59 @@ def test_image_in_the_other_frame():
         sources[1][1][0], np.stack([icrs.ra.rad, icrs.dec.rad], axis=-1), atol=1e-15
     )
     assert np.abs(sources[1][1] - fk5).max() > 1e-8
+
+
+def test_listed_point_sources_are_at_their_exact_places():
+    """Other ones in each channel of an fk5 image, beside a pixel with flux, for a
+    simulation in icrs whose channels lie in the second and the first one."""
+    from astropy.coordinates import SkyCoord
+
+    image = _wide_image(CENTER, "fk5", frequency=(7.0e9, 8.0e9))
+    pixels = image.SKY.values.copy()
+    image.attrs["data_groups"] = {"base": {"sky": "SKY"}}
+    rng = np.random.default_rng(6)
+    flux = rng.normal(size=(2, 4, 3))  # [channel, Stokes, source]
+    places = np.radians(0.1) * np.array([[1.4, -2.3], [-3.5, 5.5], [2.2, 0.1]])
+    add_simulated_point_sources(image, flux, inverse_sin_project(CENTER, places))
+    # The second place is not used in the second channel, and the third one is another.
+    image.POINT_SOURCE_FLUX.values[0, 1, :, 1] = np.nan
+    image.POINT_SOURCE_RA_DEC.values[0, 1, 1] = np.nan
+    image.POINT_SOURCE_RA_DEC.values[0, 1, 2] += 1e-3
+    sources = [point_sources_of_channel(image, (0, i), "base") for i in (0, 1)]
+    for i, (of_channel, ra_dec) in enumerate(sources):
+        for stokes, (l, m) in zip(of_channel, sin_project(CENTER, ra_dec), strict=True):  # noqa: E741
+            # The first one of two pixels at the same distance.
+            pixel = 8.0 + np.array([-l, m]) / np.radians(0.1)
+            pixel = np.ceil(np.round(pixel, 6) - 0.5).astype(int)
+            image.SKY.values[(0, i, slice(None), *pixel)] += stokes
+    before = image.copy(deep=True)
+    polarization = ["XX", "XY", "YX", "YY"]
+    kwargs = {
+        **_pf_kwargs(),
+        "frequency": np.array([8.1e9, 7.1e9]),
+        "polarization": polarization,
+    }
+    found, _ = simulate_processing_set(**NO_SOURCE, sky_model_image=image, **kwargs)
+    assert image.identical(before)
+
+    alone = image.drop_vars(["POINT_SOURCE_FLUX", "POINT_SOURCE_RA_DEC"])
+    alone["SKY"] = (image.SKY.dims, pixels)
+    alone.attrs = {**image.attrs, "data_groups": {"base": {"sky": "SKY"}}}
+    expected, _ = simulate_processing_set(**NO_SOURCE, sky_model_image=alone, **kwargs)
+    expected = expected.VISIBILITY.values
+    for i, (of_channel, ra_dec) in zip((1, 0), sources, strict=True):
+        i_s, q, u, v = of_channel.T
+        icrs = SkyCoord(*ra_dec.T, unit="rad", frame="fk5").icrs
+        points, _ = simulate_processing_set(
+            point_source_flux=np.stack([i_s + q, u + 1j * v, u - 1j * v, i_s - q], -1)[
+                :, None, None
+            ],
+            point_source_ra_dec=np.stack([icrs.ra.rad, icrs.dec.rad], -1)[None],
+            **kwargs,
+        )
+        expected[:, :, i] += points.VISIBILITY.values[:, :, i]
+    assert np.abs(expected).max() > 1.0
+    np.testing.assert_allclose(found.VISIBILITY.values, expected, rtol=0, atol=1e-10)
 
 
 def test_every_channel_takes_the_image_channel_in_which_it_lies():

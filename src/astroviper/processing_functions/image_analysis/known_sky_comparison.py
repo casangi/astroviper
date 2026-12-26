@@ -10,24 +10,41 @@ with ``peak``, the largest absolute value of the known sky with the beam in Stok
 all Stokes planes for an image without I). One peak for all Stokes planes makes their
 errors comparable: a false Q of a source that has none is a part of its total intensity.
 
+A point source lies between the pixels, and a pixel of the known sky holds its flux up to
+half a pixel beside its place: with the beam this looks like an error of up to a third of
+its brightness. The known sky of the simulator therefore has a list of its point sources
+(:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`). They are
+taken out of their pixels, and each gets the restoring beam at its exact place.
+
 ``IMAGE_QUALITY_METRICS.md`` at the repository root lists the numbers.
 """
 
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.image_analysis.bright_sources import pixels_near
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    gaussian_2d,
+    sigma_from_fwhm,
+)
+from astroviper.processing_functions.image_analysis.image_values_at import (
+    image_values_at,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 #: The name of the linear polarization beside those of the Stokes planes.
 LINEAR_POLARIZATION = "linear polarization"
 
 _PLANE = ("polarization", "l", "m")
+# Half the width of a restored source, in widths (FWHM) of the restoring beam: the beam is
+# below 1e-16 of its peak from there on.
+_BEAM_REACH = 3.7
 
 
 # --------------------------------------------------------------------------------------
@@ -154,9 +171,9 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3, margin=None):
     tolerance : float, optional
         As for :func:`shared_pixels`.
     margin : float, optional
-        Pixels, for example the width of the restoring beam. What is at most so far away
-        from a pixel of the known sky that is not finite is NaN, too: with the beam it
-        would hold a part of a flux that is not known. ``None`` (default): only the pixel.
+        Pixels, for example the width of the restoring beam. A pixel that is at most so far
+        away from one that is not finite is not compared: with the beam it holds a part of
+        a flux that is not known. ``None`` (default): only the pixel itself.
 
     Returns
     -------
@@ -164,9 +181,11 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3, margin=None):
         Dims ``(..., polarization, l, m)`` with the coordinates of ``img_xds``. A pixel
         that the known sky does not have is NaN, a Stokes plane that it does not have is
         0, as in :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`.
-        Its attributes are ``n_shared_pixels``, the number of the pixels that the two
-        have in common, and ``n_unknown_pixels``, how many of these are not finite in a
-        plane of the known sky, before the ``margin``.
+        The coordinate ``is_known`` ``(..., l, m)`` is false at the pixels that are not
+        compared, those within the ``margin``, too: their own flux is known, and with the
+        beam a part of it lies in pixels that are compared. The attributes are
+        ``n_shared_pixels``, the number of the pixels that the two have in common, and
+        ``n_unknown_pixels``, how many of these are not finite in a plane of the known sky.
     """
     known_sky = known_sky.transpose(..., *_PLANE)
     pixels = {
@@ -183,6 +202,8 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3, margin=None):
     )
     on_image = (..., pixels["l"][0], pixels["m"][0])
     planes[on_image] = 0
+    is_known = np.zeros((*known_sky.shape[:-3], *shape[1:]), dtype=bool)
+    is_known[on_image] = True
     shared = [label for label in stokes if label in known_stokes]
     n_unknown = 0
     if shared:
@@ -197,15 +218,132 @@ def known_sky_on_image(known_sky, img_xds, tolerance=1e-3, margin=None):
         n_unknown = int(unknown.sum(axis=(-2, -1)).max())
         if n_unknown and margin is not None:
             for index in np.ndindex(unknown.shape[:-2]):
-                near = pixels_near(unknown[index], margin)
-                planes[(*index, slice(None), *on_image[1:])][:, near] = np.nan
+                unknown[index] = pixels_near(unknown[index], margin)
+        is_known[on_image] = ~unknown
     n_shared = np.prod([axis[0].stop - axis[0].start for axis in pixels.values()])
     return xr.DataArray(
         planes,
         dims=known_sky.dims,
-        coords={axis: img_xds[axis].values for axis in _PLANE},
+        coords={
+            **{axis: img_xds[axis].values for axis in _PLANE},
+            "is_known": ((*known_sky.dims[:-3], "l", "m"), is_known),
+        },
         attrs={"n_shared_pixels": int(n_shared), "n_unknown_pixels": n_unknown},
     )
+
+
+class KnownPointSources(NamedTuple):
+    """The point sources of a known sky that lie on an image, at their exact places."""
+
+    #: ``[..., n_stokes, n_source]``, Jy, in the Stokes planes of the image.
+    flux: np.ndarray
+    #: ``[..., n_source, 2]``, ``l`` and ``m``.
+    places: np.ndarray
+    #: ``[..., n_source, 2]`` of int, the pixels of the image that are nearest to them.
+    pixels: np.ndarray
+
+    def of_channel(self, index):
+        """Those at an ``index`` of the leading dimensions, a tuple."""
+        return KnownPointSources(*(values[index] for values in self))
+
+
+def known_point_sources(
+    known_sky_xds, channel, image_data_group_name, img_xds, tolerance=1e-3
+):
+    """The listed point sources of a channel of a known sky that lie on an image.
+
+    Parameters
+    ----------
+    known_sky_xds : xarray.Dataset
+        With a list of point sources
+        (:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`).
+    channel : tuple of int
+        The numbers of its time and of its frequency.
+    image_data_group_name : str
+        Data group of the known sky that has the list.
+    img_xds : xarray.Dataset
+        The image, with the coordinates ``polarization``, ``l`` and ``m``.
+    tolerance : float, optional
+        As for :func:`shared_pixels`.
+
+    Returns
+    -------
+    KnownPointSources
+        Without leading dimensions. Those whose nearest pixel is one of the pixels that the
+        two images share.
+    """
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        sin_project,
+    )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        STOKES,
+        image_reference_direction,
+        stokes_labels,
+    )
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        nearest_pixels,
+        point_sources_of_channel,
+    )
+
+    sources = point_sources_of_channel(known_sky_xds, channel, image_data_group_name)
+    direction, _ = image_reference_direction(known_sky_xds)
+    places = sin_project(direction, sources.ra_dec)
+    known = [known_sky_xds[axis].values for axis in ("l", "m")]
+    pixels, is_shared = nearest_pixels(*known, places)
+    for k, axis in enumerate(("l", "m")):
+        of_image, of_known = shared_pixels(img_xds[axis].values, known[k], tolerance)
+        is_shared &= (pixels[:, k] >= of_known.start) & (pixels[:, k] < of_known.stop)
+        pixels[:, k] += of_image.start - of_known.start
+    planes = [
+        STOKES.index(label) for label in stokes_labels(img_xds["polarization"].values)
+    ]
+    return KnownPointSources(
+        sources.flux[is_shared][:, planes].T, places[is_shared], pixels[is_shared]
+    )
+
+
+def add_to_pixels(planes, point_sources, factor=1.0):
+    """Add the flux of point sources to the pixels that are nearest to them.
+
+    Parameters
+    ----------
+    planes : numpy.ndarray, [n_stokes, n_l, n_m]
+        In Jy/pixel. Changed in place.
+    point_sources : KnownPointSources
+        Without leading dimensions.
+    factor : float, optional
+        Of the flux: -1 takes the sources out of pixels that hold them.
+    """
+    pixels = (slice(None), *point_sources.pixels.T)
+    np.add.at(planes, pixels, factor * point_sources.flux)
+
+
+def values_at_places(planes, places, l, m):  # noqa: E741
+    """The values of images between their pixels.
+
+    Parameters
+    ----------
+    planes : numpy.ndarray, [..., n_l, n_m]
+    places : numpy.ndarray, [n_place, 2]
+        ``l`` and ``m`` of the places, at most half a pixel outside of the centres of the
+        pixels.
+    l, m : numpy.ndarray, [n_l], [n_m]
+        Coordinates of the pixels.
+
+    Returns
+    -------
+    numpy.ndarray, [..., n_place] float64
+        Those of
+        :func:`~astroviper.processing_functions.image_analysis.image_values_at.image_values_at`,
+        and where a pixel around the place is not finite the value of the nearest pixel.
+    """
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        nearest_pixels,
+    )
+
+    pixels, _ = nearest_pixels(l, m, places)
+    values = np.moveaxis(image_values_at(planes, l, m, places), 0, -1)
+    return np.where(np.isfinite(values), values, planes[(..., *pixels.T)])
 
 
 # --------------------------------------------------------------------------------------
@@ -279,10 +417,50 @@ def convolve_with_restoring_beam(
     return sky
 
 
+def _add_with_beam(planes, point_sources, beam, l, m, factor=1.0):  # noqa: E741
+    """Add point sources with the restoring beam at their exact places to an image.
+
+    What goes over one side of the image is lost, as in the convolution of the restore.
+
+    Parameters
+    ----------
+    planes : numpy.ndarray, [n_stokes, n_l, n_m]
+        In Jy/beam. Changed in place.
+    point_sources : KnownPointSources
+        Without leading dimensions.
+    beam : array_like, [3]
+        ``[major, minor, position angle]`` in radians.
+    l, m : numpy.ndarray, [n_l], [n_m]
+        Coordinates of the pixels, which are square.
+    factor : float, optional
+        Of the flux.
+    """
+    axes = l, m
+    steps = [axis[1] - axis[0] for axis in axes]
+    major, minor, angle = np.asarray(beam, dtype=np.float64)
+    sigma = sigma_from_fwhm(np.array([major, minor]) / abs(steps[0]))
+    reach = int(np.ceil(_BEAM_REACH * major / abs(steps[0])))
+    for flux, place, pixel in zip(
+        point_sources.flux.T, point_sources.places, point_sources.pixels, strict=True
+    ):
+        near = tuple(slice(max(at - reach, 0), at + reach + 1) for at in pixel)
+        # The distances of the pixels from the source along both axes, in pixels.
+        along_l, along_m = (
+            (axis[part] - center) / step
+            for axis, part, center, step in zip(axes, near, place, steps, strict=True)
+        )
+        # The major axis of the restoring beam lies along (sin(angle), -cos(angle)) there.
+        with_beam = gaussian_2d(
+            along_l[:, None], along_m, 1.0, 0.0, 0.0, *sigma, angle - 0.5 * np.pi
+        )
+        planes[:, *near] += factor * flux[:, None, None] * with_beam
+
+
 @shares_param_docs
 def compare_with_known_sky(
     img_xds,
     known_sky,
+    point_sources=None,
     restored="SKY_RESTORED",
     model="SKY_MODEL",
     residual="SKY_RESIDUAL",
@@ -307,7 +485,13 @@ def compare_with_known_sky(
     known_sky : xarray.DataArray
         The known sky in Jy/pixel at the pixels of the images
         (:func:`known_sky_on_image`), with the same dimensions. A pixel that is NaN
-        belongs to no part of the known sky and is not compared.
+        belongs to no part of the known sky and is not compared, nor is one where the
+        coordinate ``is_known`` is false.
+    point_sources : KnownPointSources, optional
+        Point sources of the known sky that the pixels of ``known_sky`` do not hold, with
+        the leading dimensions of ``known_sky``. Each gets the primary beam and the
+        restoring beam at its exact place. Those that the pixels hold are taken out of them
+        before (:func:`add_to_pixels`).
     restored, model, residual, primary_beam, beam_fit_params : str, optional
         Names of the variables: the restored image, the model (Jy/pixel) and the residual
         (both times the primary beam), the primary beam, and the restoring beams with the
@@ -393,18 +577,20 @@ def compare_with_known_sky(
         values = img_xds[name].transpose(*leading, *_PLANE).values
         return values if dtype is None else values.astype(dtype)
 
+    l, m = (known_sky[axis].values for axis in ("l", "m"))  # noqa: E741
     dtype = np.result_type(img_xds[restored if has[restored] else residual], np.float32)
     beams = img_xds[beam_fit_params].transpose(..., "polarization", "beam_params_label")
     stokes = [str(label) for label in known_sky["polarization"].values]
-    cell_size = abs(float(known_sky["l"].values[1] - known_sky["l"].values[0]))
     convolution = {
-        "cell_size": cell_size,
+        "cell_size": abs(float(l[1] - l[0])),
         "fft_backend": fft_backend,
         "processing_function_threads": processing_function_threads,
     }
 
     known = np.isfinite(known_sky.values)
     compared = known.all(axis=-3)
+    if "is_known" in known_sky.coords:
+        compared &= known_sky["is_known"].transpose(*leading, "l", "m").values
     sky = np.where(known, known_sky.values, 0.0).astype(dtype)
     del known
     sky_model = planes(model, dtype) if has[model] else None
@@ -416,6 +602,8 @@ def compare_with_known_sky(
             pass
         elif not primary_beam_corrected:
             sky *= np.where(np.isfinite(level), level, 0)
+            if point_sources is not None:
+                point_sources = _times_the_primary_beam(point_sources, level, l, m)
         elif sky_model is not None:
             # As the restore corrects it: 0 where the primary beam is below its limit.
             sky_model = np.divide(
@@ -429,20 +617,30 @@ def compare_with_known_sky(
         parts.append(sky_model)
     turn = None
     if turned_to_north and {"Q", "U"} <= set(stokes):
+        reference_direction, _ = image_reference_direction(img_xds)
         turn = functools.partial(
             turn_linear_polarization,
             parts,
             stokes,
-            known_sky["l"].values,
-            known_sky["m"].values,
-            image_reference_direction(img_xds)[0],
+            l,
+            m,
+            reference_direction,
             processing_function_threads=processing_function_threads,
         )
         turn(to_north=False)
+        if point_sources is not None:
+            point_sources = _turned_to_the_axis_m(
+                point_sources, stokes, reference_direction
+            )
     for index in np.ndindex(sky.shape[:-3]):
         beam = beams.values[index][0]
         for part in parts:
             convolve_with_restoring_beam(part[index], beam, **convolution)
+        if point_sources is not None:
+            sources = point_sources.of_channel(index)
+            # The model has the sources in its pixels: they are a part of its error.
+            for part, factor in zip(parts, (1.0, -1.0), strict=False):
+                _add_with_beam(part[index], sources, beam, l, m, factor)
     if turn is not None:
         turn()
     image = (
@@ -475,6 +673,37 @@ def compare_with_known_sky(
     if sky_model is not None:
         variables["MODEL_ERROR"] = (dims, as_part_of_the_peak(sky_model))
     return xr.Dataset(variables, coords={axis: known_sky[axis] for axis in _PLANE})
+
+
+def _times_the_primary_beam(point_sources, level, l, m):  # noqa: E741
+    """Point sources times the primary beam (..., polarization, l, m) at their places, 0
+    where it is not known."""
+    flux = np.empty_like(point_sources.flux)
+    for index in np.ndindex(level.shape[:-3]):
+        sources = point_sources.of_channel(index)
+        # Each Stokes plane has a primary beam of its own.
+        at_places = values_at_places(level[index], sources.places, l, m)
+        flux[index] = sources.flux * np.nan_to_num(at_places)
+    return point_sources._replace(flux=flux)
+
+
+def _turned_to_the_axis_m(point_sources, stokes, reference_direction):
+    """Point sources with their Q and U, relative to north at their exact places, relative to
+    the axis ``m`` of the image."""
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        inverse_sin_project,
+        meridian_convergence,
+    )
+
+    q, u = (stokes.index(label) for label in ("Q", "U"))
+    turn = meridian_convergence(
+        reference_direction,
+        inverse_sin_project(reference_direction, point_sources.places),
+    )
+    flux = point_sources.flux.copy()
+    turned = (flux[..., q, :] + 1j * flux[..., u, :]) * np.exp(-2j * turn)
+    flux[..., q, :], flux[..., u, :] = turned.real, turned.imag
+    return point_sources._replace(flux=flux)
 
 
 def _peak(known_sky, compared, stokes):

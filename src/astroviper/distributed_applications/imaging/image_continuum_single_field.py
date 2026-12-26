@@ -3323,7 +3323,8 @@ def image_continuum_single_field(
         then compares the restored image with this sky, convolved with the restoring
         beam. Its cells must have the size and the places of those of the image, their
         number may differ; a run checks this before the imaging. Each frequency of the
-        image takes the plane of the sky that is nearest to it. The Taylor terms of the image are compared with
+        image takes the plane of the sky that is nearest to it. The point sources that
+        ``sky_image_params`` lists beside the pixels are compared at their exact places. The Taylor terms of the image are compared with
         those of the polynomial that is nearest to the spectrum of the sky at the
         frequencies of the image channels, with the weights of the imaging. ``None``
         (default): no comparison.

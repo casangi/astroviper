@@ -22,6 +22,7 @@ from astroviper.processing_functions.simulation import (
 )
 from astroviper.processing_functions.simulation.sky_components import (
     describe_sky_components,
+    drawn_point_sources,
     normalize_sky_component,
     slice_sky_components,
     stokes_of_correlations,
@@ -379,6 +380,50 @@ class TestSkyModelImage:
             abs(l_axis[i_peak[0]] - l0) < 12 * ARCSEC
             and abs(m_axis[i_peak[1]] - m0) < 12 * ARCSEC
         )
+
+
+def test_the_point_sources_that_an_image_holds():
+    """At their exact places with the flux of their pixels: no extended source, and none
+    beside the image or behind it."""
+    cell = 0.5 * ARCSEC
+    axes = -cell * (np.arange(60) - 30), cell * (np.arange(50) - 25)
+    rng = np.random.default_rng(4)
+    places = inverse_sin_project(PC[0], cell * rng.uniform(-24, 24, (7, 2)))
+    flux = rng.normal(size=(7, 3, 4))  # [source, channel, correlation]
+    flux[..., 2] = flux[..., 1]
+    components = [
+        {"kind": "point", "flux": f, "ra_dec": place}
+        for f, place in zip(flux, places, strict=True)
+    ]
+    moving = np.stack([places[1], places[0]])
+    components[0] = {
+        "kind": "point",
+        "flux": np.stack([0 * flux[0], flux[0]]),
+        "ra_dec": moving,
+    }
+    components += [
+        {
+            "kind": "gaussian",
+            "flux": 1.0,
+            "ra_dec": PC[0],
+            "major": 3e-6,
+            "minor": 2e-6,
+        },
+        {"kind": "point", "flux": 9.0, "ra_dec": PC[0] + [0.0, 1e-3]},
+        {"kind": "point", "flux": 9.0, "ra_dec": [PC[0, 0] + np.pi, -PC[0, 1]]},
+    ]
+    drawing = (*axes, PC[0], "circular", ["V", "I"], 3)
+    listed, ra_dec = drawn_point_sources(components, *drawing, time_index=1)
+    np.testing.assert_allclose(ra_dec, places, rtol=0, atol=1e-15)
+    rr, ll = flux[..., 0].T, flux[..., 3].T
+    expected = 0.5 * np.stack([rr - ll, rr + ll], axis=1)  # [channel, V and I, source]
+    np.testing.assert_allclose(listed, expected, rtol=0, atol=1e-15)
+    points = [part for part in components if part["kind"] == "point"]
+    cube = stokes_sky_model_cube(points, *drawing, time_index=1)
+    np.testing.assert_allclose(cube.sum(axis=(2, 3)), listed.sum(axis=2), atol=1e-14)
+    assert np.count_nonzero(cube[0, 0]) == 7
+    nothing = drawn_point_sources(components[7:], *drawing)
+    assert [x.shape for x in nothing] == [(3, 2, 0), (0, 2)]
 
 
 class TestKernelInterface:

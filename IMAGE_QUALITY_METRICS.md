@@ -150,6 +150,15 @@ of the model `M` alone is
 `(M - S P) * B / peak`, and `(M / P - S) * B / peak` for a corrected image. It
 tells how well the deconvolution found the sky, without the noise of the residual.
 
+A point source lies between the pixels, and the pixel with its flux is up to half a
+cell beside it along each axis. With a beam of 5 cells even an exact image is then up
+to a third of the brightness of the source away from `S * B`. The sky image that
+`simulate_processing_set` writes therefore lists its point sources with their exact
+places (`visibility_prediction/point_source_list.py`). `known_point_sources` finds
+those on the image, `add_to_pixels` takes them out of their pixels, and
+`compare_with_known_sky` adds the restoring beam at their places, times `P` there for an
+apparent image. A sky image without a list is compared as its pixels are.
+
 - `known_sky_error_statistics`: the peaks, the largest error and the rms of `F`
   of each plane, and the rms error that the noise alone gives, over the same pixels.
   The largest error is the one that is the largest multiple of the noise at its place,
@@ -170,7 +179,8 @@ tells how well the deconvolution found the sky, without the noise of the residua
   divided by that of `T` the part of it that is noise. Missing short baselines give
   errors at the large scales only.
 - `brightest_compact_sources`: the places at which the flux of a compact source is
-  compared, `R` and `T` at its brightest pixel. A source is compact if at least half
+  compared, `R` and `T` at its brightest pixel, or with `values_at_places` at the exact
+  place of a listed point source. A source is compact if at least half
   of its brightness in `T` comes from a square of 3 by 3 pixels that stands out of
   its surroundings, and is compared if it is above 10 times the noise at its place.
 - `without_compact_sources` and `brightest_extended_source`: the region of the
@@ -311,7 +321,9 @@ and `test_chauvenet.py`.
 sky with sums over sources whose restored images are known functions: the known sky
 with the beam agrees to 2e-15 Jy/beam for peaks of 1 to 1.5 Jy/beam, and the errors
 that the test puts into an image to a relative 1e-11 (in float32 to 1e-6 of the
-peak).
+peak). An exact image of listed point sources between the pixels has errors below
+1e-11 of the peak (in float32 below 1e-7), and of 24 to 31 % if only their pixels are
+known.
 
 Performance: on a 2048 x 2048 Stokes I cube of 32 channels with about 445000
 annulus pixels per channel, `calculate_primary_beam_annulus_statistics` measures

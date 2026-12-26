@@ -9,6 +9,8 @@ For the simulator and the imagers. This package imports neither of them.
 * :mod:`.calculate_visibilities_cpp` calls the C++ kernel of
   :mod:`.visibility_kernel_cpp`, or a faster one of :mod:`astroviper._kernels`;
 * :mod:`.image_point_sources` gives the pixels of an image as point sources;
+* :mod:`.point_source_list` is the list of the point sources of a sky model between its
+  pixels;
 * :mod:`.component_flux` checks the flux and the direction of sources;
 * :mod:`.data_effects` gives Measurement Sets what the effects of measured data need.
 """

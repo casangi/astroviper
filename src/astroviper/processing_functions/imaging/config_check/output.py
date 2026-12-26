@@ -86,6 +86,15 @@ def check_kept_variables(
                 f"UV-grid outputs {sorted(grids)} are not supported by this imaging workflow."
             )
 
+        # --- List of point sources ---
+        # No model update of an imager puts sources into such a list.
+        listed = requested & {"point_source_flux", "point_source_ra_dec"}
+        if listed:
+            raise ValueError(
+                f"The imagers do not make the variables {sorted(listed)}: their sky model "
+                "has no list of point sources."
+            )
+
         # --- Restoration-dependent products ---
         # The keep list must not promise images that the disabled step cannot make.
         restored_products = requested & (continuum_products | cube_restored)

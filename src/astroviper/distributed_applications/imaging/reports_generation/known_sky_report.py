@@ -368,6 +368,9 @@ class KnownSkyComparison(RunImages):
         from astroviper.processing_functions.image_analysis.known_sky_comparison import (
             shared_pixels,
         )
+        from astroviper.processing_functions.visibility_prediction.point_source_list import (
+            data_group_of_point_sources,
+        )
 
         try:
             known_sky_xds, frames = open_known_sky(self.known_sky_image, img_xds)
@@ -375,6 +378,8 @@ class KnownSkyComparison(RunImages):
             self.notes.append(f"No comparison with the true sky: {error}")
             return False
         self.known_sky = known_sky_xds["SKY"].isel(time=0)
+        self._known_sky_xds = known_sky_xds
+        self._group_of_sources = data_group_of_point_sources(known_sky_xds)
         labels = [str(label) for label in known_sky_xds["polarization"].values]
         self.planes_left_out = [label for label in self.stokes if label not in labels]
         if self.planes_left_out:
@@ -429,6 +434,11 @@ class KnownSkyComparison(RunImages):
         return not self.corrected and "PRIMARY_BEAM" in self.images
 
     @property
+    def lists_point_sources(self):
+        """Whether the known sky lists its point sources with their exact places."""
+        return self._group_of_sources is not None
+
+    @property
     def flux_name(self):
         """What the fluxes of the known sky are, for the columns of the tables."""
         return "true flux times primary beam" if self.is_apparent else "true flux"
@@ -475,8 +485,8 @@ class KnownSkyComparison(RunImages):
 
     def plane_of_the_known_sky(self, frequency_index, stokes=None, margin=None):
         """The known sky (Jy/pixel) on the pixels of the image, at one of the
-        ``frequency_of_the_channels``; ``margin`` as for
-        :func:`~astroviper.processing_functions.image_analysis.known_sky_comparison.known_sky_on_image`.
+        ``frequency_of_the_channels``, without its listed point sources
+        (:meth:`point_sources_at`).
 
         Parameters
         ----------
@@ -484,6 +494,8 @@ class KnownSkyComparison(RunImages):
         stokes : list of str, optional
             Only these planes.
         margin : float, optional
+            As for
+            :func:`~astroviper.processing_functions.image_analysis.known_sky_comparison.known_sky_on_image`.
 
         Raises
         ------
@@ -491,7 +503,11 @@ class KnownSkyComparison(RunImages):
             If more than half of the pixels are not finite.
         """
         from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+            add_to_pixels,
             known_sky_on_image,
+        )
+        from astroviper.processing_functions.visibility_prediction.point_source_list import (
+            pixels_hold_point_sources,
         )
 
         images = self.images if stokes is None else self.images.sel(polarization=stokes)
@@ -503,7 +519,42 @@ class KnownSkyComparison(RunImages):
             raise ValueError(
                 "More than half of the pixels of the known sky are not finite."
             )
+        point_sources = self.point_sources_at(frequency_index, stokes)
+        if point_sources is not None and pixels_hold_point_sources(
+            self._known_sky_xds, self._group_of_sources
+        ):
+            add_to_pixels(plane.values, point_sources, -1.0)
         return plane
+
+    def point_sources_at(self, frequency_index, stokes=None):
+        """The listed point sources of the known sky that lie on the image, at one of the
+        ``frequency_of_the_channels``.
+
+        Parameters
+        ----------
+        frequency_index : int
+        stokes : list of str, optional
+            Only these planes.
+
+        Returns
+        -------
+        KnownPointSources or None
+            At their exact places
+            (:class:`~astroviper.processing_functions.image_analysis.known_sky_comparison.KnownPointSources`);
+            ``None`` for a known sky without a list.
+        """
+        from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+            known_point_sources,
+        )
+
+        if not self.lists_point_sources:
+            return None
+        return known_point_sources(
+            self._known_sky_xds,
+            (0, int(self.known_plane[frequency_index])),
+            self._group_of_sources,
+            self.images if stokes is None else self.images.sel(polarization=stokes),
+        )
 
     def margin_of_unknown_pixels(self, channel):
         """The distance in pixels up to which a pixel of the known sky that is not finite
@@ -516,7 +567,8 @@ class KnownSkyComparison(RunImages):
         return float(self.beam(channel)[0]) / self.cell_size
 
     def known_sky_plane(self, channel, stokes=None):
-        """What a channel of the image is compared with, before the convolution.
+        """What a channel of the image is compared with, before the convolution, without the
+        listed point sources (:meth:`known_point_sources`).
 
         Parameters
         ----------
@@ -527,6 +579,43 @@ class KnownSkyComparison(RunImages):
         return self.plane_of_the_known_sky(
             channel, stokes, self.margin_of_unknown_pixels(channel)
         )
+
+    def known_point_sources(self, channel, stokes=None):
+        """The listed point sources with which a channel of the image is compared, or
+        ``None``, as :meth:`point_sources_at` gives them.
+
+        Parameters
+        ----------
+        channel : int
+        stokes : list of str, optional
+            Only these planes.
+        """
+        return self.point_sources_at(channel, stokes)
+
+    def exact_places(self, channel, pixels):
+        """The places of compact sources of the known sky.
+
+        Parameters
+        ----------
+        channel : int
+        pixels : numpy.ndarray of int, [n, 2]
+            The brightest pixel ``(l, m)`` of each source.
+
+        Returns
+        -------
+        numpy.ndarray, [n, 2]
+            ``l`` and ``m`` in radians: of the brightest listed point source in the 3 by 3
+            pixels about the pixel, or else of its centre.
+        """
+        places = np.stack([self.l[pixels[:, 0]], self.m[pixels[:, 1]]], axis=1)
+        sources = self.known_point_sources(channel, [self.stokes[self.first_plane]])
+        if sources is not None:
+            flux = np.abs(sources.flux[0])
+            for place, pixel in zip(places, pixels, strict=True):
+                near = np.abs(sources.pixels - pixel).max(axis=1) <= 1
+                if near.any():
+                    place[:] = sources.places[np.argmax(np.where(near, flux, -1.0))]
+        return places
 
     def compare(self, channel, stokes=None, **options):
         """The comparison of one channel, of all planes or of those in the list
@@ -548,6 +637,7 @@ class KnownSkyComparison(RunImages):
         return compare_with_known_sky(
             images.isel({self.axis: channel}, missing_dims="ignore").load(),
             self.known_sky_plane(channel, stokes),
+            self.known_point_sources(channel, stokes),
             restored=self.restored,
             beam_fit_params=self.beams,
             primary_beam_corrected=self.corrected,
@@ -696,7 +786,10 @@ class KnownSkyComparison(RunImages):
             return float(np.sum(values, where=np.isfinite(values) & where, dtype=float))
 
         total = flux_of(plane.isel(polarization=labels.index(stokes)))
-        on_image = self.plane_of_the_known_sky(index, [stokes]).isel(polarization=0)
+        on_image = _in_pixels(
+            self.plane_of_the_known_sky(index, [stokes]),
+            self.point_sources_at(index, [stokes]),
+        ).isel(polarization=0)
         inside = reached = flux_of(on_image)
         if "PRIMARY_BEAM" in self.images:
             level = self.primary_beam(self.brightest).transpose("l", "m").values
@@ -762,6 +855,18 @@ class KnownSkyComparison(RunImages):
                 found.append(reason)
                 left_out = left_out & ~where
         return f"Grey: not compared, because {' or '.join(found)}."
+
+
+def _in_pixels(planes, point_sources):
+    """The planes of a known sky with its listed point sources, or ``None``, in the nearest
+    pixels. Changed in place."""
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        add_to_pixels,
+    )
+
+    if point_sources is not None:
+        add_to_pixels(planes.values, point_sources)
+    return planes
 
 
 def _text_on_unknown_pixels(n_unknown):
@@ -1086,8 +1191,14 @@ def _known_sky_summary(comparison):
             f"This sky has no {planes_text(left_out)}: the {planes} of the image {are} not "
             "compared."
         )
+    texts.append(f"{comparison.restored_name}. {comparison.known_sky_text}")
+    if comparison.lists_point_sources:
+        texts.append(
+            "Each of its point sources has the beam at its exact place, not at the centre "
+            "of a pixel."
+        )
     texts.append(
-        f"{comparison.restored_name}. {comparison.known_sky_text} The error is F = "
+        "The error is F = "
         "(restored image \N{MINUS SIGN} true sky with the beam) / peak, with the "
         f"largest value of the true sky with the beam in {_peak_name(comparison)} as the "
         "peak. The largest error is that with the largest multiple of the noise at its "
@@ -1316,7 +1427,10 @@ def _first_plane_of_the_known_sky(comparison, planes, channel):
     search of its sources: without the sign if it can be negative."""
     stokes = comparison.stokes[comparison.first_plane]
     found = (
-        comparison.known_sky_plane(channel, [stokes]).values[0],
+        _in_pixels(
+            comparison.known_sky_plane(channel, [stokes]),
+            comparison.known_point_sources(channel, [stokes]),
+        ).values[0],
         planes["KNOWN_SKY"].sel(polarization=stokes).values,
     )
     return tuple(map(np.abs, found)) if comparison.first_is_signed else found
@@ -1413,14 +1527,15 @@ def _plates_at_the_source(comparison, planes, channel, place):
     )
 
     pixel = _region(place)
-    error = planes["ERROR"].isel(pixel)
-    stokes = [str(label) for label in error["polarization"].values]
+    (error,), _ = _at_exact_places(comparison, planes, channel, place, ["ERROR"])
+    stokes = [str(label) for label in planes["polarization"].values]
+    error = dict(zip(stokes, error[:, 0], strict=True))
     groups = {label: [label] for label in stokes}
     if {"Q", "U"} <= set(stokes):
         groups[LINEAR_POLARIZATION] = ["Q", "U"]
     plates = {}
     for plane, labels in groups.items():
-        values = error.sel(polarization=labels).values.astype(np.float64)
+        values = [error[label] for label in labels]
         part = values[0] if len(labels) == 1 else np.hypot(*values)
         noise = comparison.noise_of(channel, labels)
         noise = float(noise.isel(pixel)) if np.ndim(noise) else noise
@@ -1930,6 +2045,39 @@ def _errors_of_scales(comparison, part, channel):
     return curves, left_out, plane_of_noise
 
 
+def _at_exact_places(comparison, planes, channel, pixels, names):
+    """The images of a comparison at the exact places of compact sources.
+
+    Parameters
+    ----------
+    comparison : KnownSkyComparison
+    planes : xarray.Dataset
+        The comparison of the ``channel``.
+    channel : int
+    pixels : numpy.ndarray of int, [n, 2]
+        The brightest pixel ``(l, m)`` of each source.
+    names : list of str
+        The variables of ``planes``.
+
+    Returns
+    -------
+    values : list of numpy.ndarray, [n_stokes, n]
+        Of each variable, in the Stokes planes of ``planes``.
+    places : numpy.ndarray, [n, 2]
+        As :meth:`KnownSkyComparison.exact_places` gives them.
+    """
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        values_at_places,
+    )
+
+    places = comparison.exact_places(channel, np.reshape(pixels, (-1, 2)))
+    values = [
+        values_at_places(planes[name].values, places, comparison.l, comparison.m)
+        for name in names
+    ]
+    return values, places
+
+
 def _add_source_fluxes(document, comparison, planes, channel, places, numbers):
     """The fluxes of the brightest compact sources of the known sky at their ``places``,
     the pixels of :func:`_compact_sources`, which have the ``numbers`` of
@@ -1947,15 +2095,16 @@ def _add_source_fluxes(document, comparison, planes, channel, places, numbers):
 
     if not len(places):
         return
-    stokes = comparison.stokes[comparison.first_plane]
-    known, restored = (
-        planes[name].sel(polarization=stokes).values
-        for name in ("KNOWN_SKY", "RESTORED")
-    )
-    pixels = tuple(places.T)
+    first = comparison.first_plane
+    stokes = comparison.stokes[first]
     noise = comparison.noise_of(channel, [stokes])
-    noise = noise.values[pixels] if np.ndim(noise) else np.full(len(places), noise)
-    true, measured = known[pixels].astype(float), restored[pixels].astype(float)
+    noise = (
+        noise.values[tuple(places.T)] if np.ndim(noise) else np.full(len(places), noise)
+    )
+    values, places = _at_exact_places(
+        comparison, planes, channel, places, ["KNOWN_SKY", "RESTORED"]
+    )
+    true, measured = (of_planes[first] for of_planes in values)
     where = comparison.channel_text(channel)
     subtitle = f"{plane_name(stokes)}, {where}. {comparison.restored_name}."
     if len(places) >= 3:
@@ -1993,10 +2142,8 @@ def _add_source_fluxes(document, comparison, planes, channel, places, numbers):
     part_factor, part = part_unit(np.max(np.abs(difference / true)))
     table = pd.DataFrame(
         {
-            f"to the east ({frame.unit})": comparison.l[pixels[0][listed]]
-            * frame.factor,
-            f"to the north ({frame.unit})": comparison.m[pixels[1][listed]]
-            * frame.factor,
+            f"to the east ({frame.unit})": places[listed, 0] * frame.factor,
+            f"to the north ({frame.unit})": places[listed, 1] * frame.factor,
             **columns_in_one_unit(
                 {comparison.flux_name: true, "measured flux": measured}, "Jy"
             ),
@@ -2206,11 +2353,10 @@ def _add_table_of_the_source(document, comparison, planes, channel, view):
     )
 
     pixel = _region(view.place)
-    known, restored = (
-        planes[name].isel(pixel).sel(polarization=comparison.stokes)
-        for name in ("KNOWN_SKY", "RESTORED")
+    values, _ = _at_exact_places(
+        comparison, planes, channel, view.place, ["KNOWN_SKY", "RESTORED"]
     )
-    known, restored = known.values.astype(float), restored.values.astype(float)
+    known, restored = (of_planes[:, 0] for of_planes in values)
     noise = [comparison.noise_of(channel, [label]) for label in comparison.stokes]
     noise = np.array(
         [float(plane.isel(pixel)) if np.ndim(plane) else plane for plane in noise]

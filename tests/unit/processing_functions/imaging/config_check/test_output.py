@@ -188,6 +188,18 @@ def test_distributed_uv_outputs_are_refused_for_workflows_without_them(
     check_kept_variables(config, mode=mode, distributed=False)
 
 
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+def test_a_list_of_point_sources_that_no_imager_makes_is_refused(mode):
+    from astroviper.processing_functions.imaging.config_check.output import (
+        check_kept_variables,
+    )
+
+    config = {"image_data_variables_keep": ["sky_model", "point_source_flux"]}
+    check_kept_variables(config)  # another writer can have one
+    with pytest.raises(ValueError, match=r"do not make .*\['point_source_flux'\]"):
+        check_kept_variables(config, mode=mode)
+
+
 def test_zarr_v2_codec_contract_rejects_unknown_objects(monkeypatch):
     import zarr
     from numcodecs import Blosc

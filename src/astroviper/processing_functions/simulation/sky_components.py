@@ -437,35 +437,43 @@ def _component_tiles(components, l_axis, m_axis, phase_center_ra_dec, time_index
     """
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         calculate_uvw_rotation,
+        sin_project,
     )
     from astroviper.processing_functions.simulation.component_pixel_flux import (
         pixel_flux,
         pixel_sides,
+    )
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        nearest_pixels,
     )
 
     l_axis, m_axis = (np.asarray(a, dtype=np.float64) for a in (l_axis, m_axis))
     phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64).reshape(2)
     check_direction(phase_center, "phase_center_ra_dec")
     sides = pixel_sides(l_axis, "l_axis"), pixel_sides(m_axis, "m_axis")
-    size = np.array([len(l_axis), len(m_axis)])
-    first = np.array([l_axis[0], m_axis[0]])
-    step = np.array([l_axis[1], m_axis[1]]) - first
+    smallest_step = min(abs(axis[1] - axis[0]) for axis in (l_axis, m_axis))
     for component in components:
-        ra_dec = component["ra_dec"]
-        ra_dec = ra_dec[time_index if ra_dec.shape[0] > 1 else 0]
+        ra_dec = _at_time(component["ra_dec"], time_index)
         rotation, _ = calculate_uvw_rotation(phase_center, ra_dec)
         kind = COMPONENT_KINDS[component["kind"]]
         if kind.flux_profile is None:
-            direction = rotation[:, 2]  # (l, m, n) of the source
-            pixel = np.round((direction[:2] - first) / step).astype(int)
-            if direction[2] > 0 and np.all((pixel >= 0) & (pixel < size)):
+            # The direction cosine n of a source that is behind the image is negative.
+            place = sin_project(phase_center, ra_dec)
+            (pixel,), (is_inside,) = nearest_pixels(l_axis, m_axis, place[None])
+            if is_inside and rotation[2, 2] > 0:
                 yield component, tuple(slice(i, i + 1) for i in pixel), np.ones((1, 1))
             continue
         profiles = _resolve(kind.flux_profile)(
-            **_shape_parameters(component), smallest=1e-6 * np.abs(step).min()
+            **_shape_parameters(component), smallest=1e-6 * smallest_step
         )
         for tile, flux in pixel_flux(profiles, rotation, *sides):
             yield component, tile, flux
+
+
+def _at_time(values, time_index):
+    """The part of the flux or the direction of a component at a time; an axis of length 1
+    holds for all."""
+    return values[time_index if values.shape[0] > 1 else 0]
 
 
 def _correlation_row(component, time_index, frequency_index):
@@ -707,8 +715,7 @@ def stokes_sky_model_cube(
         phase_center_ra_dec,
         time_index,
     ):
-        flux = component["flux"]
-        flux = np.real(flux[time_index if flux.shape[0] > 1 else 0] @ matrix.T)
+        flux = np.real(_at_time(component["flux"], time_index) @ matrix.T)
         flux = np.broadcast_to(flux, cube.shape[:2])
         n_block = max(1, 2**18 // share.size)  # channels at a time: 2 MB
         for i in np.flatnonzero(flux.any(axis=0)):
@@ -716,6 +723,56 @@ def stokes_sky_model_cube(
                 block = slice(start, start + n_block)
                 cube[(block, i, *tile)] += flux[block, i, None, None] * share
     return cube
+
+
+def drawn_point_sources(
+    components,
+    l_axis,
+    m_axis,
+    phase_center_ra_dec,
+    polarization_basis,
+    stokes,
+    n_frequency,
+    time_index=0,
+):
+    """The point sources that :func:`stokes_sky_model_cube` adds to pixels, at their exact
+    places.
+
+    Parameters
+    ----------
+    components, l_axis, m_axis, phase_center_ra_dec, time_index
+        As for :func:`sky_model_image`.
+    polarization_basis, stokes
+        As for :func:`stokes_sky_model_images`.
+    n_frequency : int
+        Number of channels; frequency independent fluxes are broadcast.
+
+    Returns
+    -------
+    flux : numpy.ndarray, [n_frequency, n_stokes, n_source], Jy
+        What the pixels have of each source.
+    ra_dec : numpy.ndarray, [n_source, 2], rad
+        Right ascension and declination.
+    """
+    matrix = _stokes_from_correlations(polarization_basis, stokes)
+    points = [
+        component
+        for component in normalize_sky_components(
+            components, n_frequency=n_frequency, polarization_basis=polarization_basis
+        )
+        if component["kind"] == "point"
+    ]
+    drawn = [
+        component
+        for component, _, _ in _component_tiles(
+            points, l_axis, m_axis, phase_center_ra_dec, time_index
+        )
+    ]
+    flux = np.empty((n_frequency, len(matrix), len(drawn)))
+    for index, component in enumerate(drawn):
+        flux[:, :, index] = np.real(_at_time(component["flux"], time_index) @ matrix.T)
+    places = [_at_time(component["ra_dec"], time_index) for component in drawn]
+    return flux, np.reshape(places, (-1, 2))
 
 
 def total_stokes_flux(
@@ -749,8 +806,7 @@ def total_stokes_flux(
     for component in normalize_sky_components(
         components, polarization_basis=polarization_basis
     ):
-        flux = component["flux"]
-        total += np.real(flux[time_index if flux.shape[0] > 1 else 0] @ matrix.T)
+        total += np.real(_at_time(component["flux"], time_index) @ matrix.T)
     return total
 
 

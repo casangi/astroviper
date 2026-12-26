@@ -974,7 +974,8 @@ _KNOWN_SKY_IMAGE_DOC = (
     "then compares the restored image with this sky, convolved with the restoring\n"
     "beam. Its cells must have the size and the places of those of the image, their\n"
     "number may differ; a run checks this before the imaging. Each frequency of the\n"
-    "image takes the plane of the sky that is nearest to it."
+    "image takes the plane of the sky that is nearest to it. The point sources that\n"
+    "``sky_image_params`` lists beside the pixels are compared at their exact places."
 )
 
 IMAGING_PARAM_DOCS = {

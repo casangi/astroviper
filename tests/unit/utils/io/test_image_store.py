@@ -486,7 +486,7 @@ class TestImageOutputDestination:
 
 class TestWriteResultChunk:
     @staticmethod
-    def _image_store(tmp_path, name, image_sharding=None):
+    def _image_store(tmp_path, name, image_sharding=None, kept=("sky_residual",)):
         import zarr
 
         from astroviper.utils.io.image_store import create_empty_data_variables_on_disk
@@ -495,13 +495,15 @@ class TestWriteResultChunk:
         zarr.open_group(store, mode="w")
         create_empty_data_variables_on_disk(
             store,
-            ["sky_residual"],
+            list(kept),
             shape_dict={
                 "time": 1,
                 "frequency": 4,
                 "polarization": 2,
                 "l": 8,
                 "m": 8,
+                "point_source": 3,
+                "sky_dir_label": 2,
             },
             parallel_coords={"frequency": {"data_chunks": [[0], [1], [2], [3]]}},
             compressor=zarr.codecs.BloscCodec(cname="lz4", clevel=5),
@@ -543,6 +545,55 @@ class TestWriteResultChunk:
         back = zarr.open_array(store + "/SKY_RESIDUAL")[:]
         np.testing.assert_array_equal(back[:, 2:3], values.astype("<f4"))
         assert np.isnan(np.delete(back, 2, axis=1)).all()
+
+    @pytest.mark.parametrize(
+        "io_engine, image_sharding",
+        [("xradio", None), ("chunk", None), ("chunk", {"frequency": 2})],
+    )
+    def test_a_list_of_point_sources_keeps_its_bits(
+        self, tmp_path, io_engine, image_sharding
+    ):
+        """In a store of single precision, with an unused place."""
+        import numpy as np
+        import xarray as xr
+        import zarr
+
+        from astroviper.utils.io.image_store import write_result_chunk
+
+        kept = ["sky_model", "point_source_flux", "point_source_ra_dec"]
+        assert image_data_groups_for_kept_variables(kept)["model"] == {
+            "sky": "SKY_MODEL",
+            "point_source_flux": "POINT_SOURCE_FLUX",
+            "point_source_ra_dec": "POINT_SOURCE_RA_DEC",
+        }
+        store = self._image_store(tmp_path, "img.zarr", image_sharding, kept[1:])
+        rng = np.random.default_rng(2)
+        flux, ra_dec = rng.normal(size=(1, 1, 2, 3)), rng.normal(size=(1, 1, 3, 2))
+        flux[..., 2], ra_dec[..., 2, :] = np.nan, np.nan
+        planes = ["time", "frequency"]
+        chunk = xr.Dataset(
+            {
+                "POINT_SOURCE_FLUX": ([*planes, "polarization", "point_source"], flux),
+                "POINT_SOURCE_RA_DEC": (
+                    [*planes, "point_source", "sky_dir_label"],
+                    ra_dec,
+                ),
+            }
+        )
+        write_result_chunk(
+            io_engine,
+            store,
+            kept[1:],
+            {"frequency": {"slice": slice(2, 3)}},
+            chunk,
+            image_sharding=image_sharding,
+        )
+        for name, values in (("FLUX", flux), ("RA_DEC", ra_dec)):
+            stored = zarr.open_array(f"{store}/POINT_SOURCE_{name}")
+            assert stored.dtype == np.float64
+            np.testing.assert_array_equal(stored[:, 2:3], values)
+            assert np.isnan(np.delete(stored[:], 2, axis=1)).all()
+        assert dict(stored.attrs)["units"] == "rad"
 
     @pytest.mark.parametrize(
         "kwargs, match",

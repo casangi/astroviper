@@ -14,7 +14,10 @@ fills its part of `time` and `frequency`.
   brightness over it, in the projection of the visibilities. A test compares the
   Fourier transform of the image of each kind with its visibility. The images
   come from the flux profiles; the brightness functions (`*_image`) are for
-  comparisons and plots.
+  comparisons and plots. A pixel holds the flux of a point source up to half a cell
+  beside its place. The image that the application writes therefore also lists the
+  exact places (`drawn_point_sources`, `visibility_prediction/point_source_list.py`);
+  a simulation from this image and the reports of the imagers use them.
 - **Visibilities:** the direct sum is `add_point_source_visibilities` in
   `processing_functions/visibility_prediction/`. Its C++ kernel
   `visibility_kernel_cpp` and its NumPy version in `point_source_visibilities.py`

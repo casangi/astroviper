@@ -184,8 +184,9 @@ def simulate_processing_set(
         about the reference direction of the image, in the frame that the image
         names, or about the phase centre if the image has no reference direction.
         Every channel takes the image channel in which it lies, and an image
-        of one channel holds for all. The image is not part of the sky image
-        written with ``sky_image_params``.
+        of one channel holds for all. The point sources that an image written with
+        ``sky_image_params`` lists are at their exact places, not in its pixels.
+        The image is not part of the sky image written with ``sky_image_params``.
     sky_model_image_predict : dict, optional
         How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),
         the exact direct Fourier transform over the non-zero pixels, the w term
@@ -271,7 +272,11 @@ def simulate_processing_set(
         simulated correlations hold: all four for four correlations, I and V
         for RR and LL, I and Q for XX and YY, I for one), "time_index": which
         time sample of time-dependent fluxes and positions to draw
-        (default 0)}``.  Point sources are added to the pixel they fall in.
+        (default 0)}``.  Point sources are added to the pixel they fall in,
+        and their exact places are kept beside the pixels
+        (``POINT_SOURCE_FLUX`` and ``POINT_SOURCE_RA_DEC``;
+        :mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`):
+        the comparison of an image with this sky needs them.
         For an extended component the value of a pixel is the integral of the
         brightness over it; the transform of the image is thus the visibility
         for ``w = 0`` times ``sinc(u dl) sinc(v dm)``: simulate from the
@@ -1311,6 +1316,9 @@ def _check_sky_model_image(
         check_uv_grid,
         resolve_sky_image_prediction,
     )
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        data_group_of_point_sources,
+    )
 
     prediction = resolve_sky_image_prediction(
         image,
@@ -1352,7 +1360,9 @@ def _check_sky_model_image(
             "simulate_processing_set: every non-zero pixel of the sky image is a point "
             f"source, because {' and '.join(prediction['reasons'])}."
         )
-    return image.nbytes + prediction["memory"]
+    # Listed point sources are taken out of a copy of the pixels.
+    has_list = data_group_of_point_sources(image) is not None
+    return image.nbytes + prediction["memory"] + has_list * image.SKY.nbytes
 
 
 def _check_input_shapes(
@@ -1491,12 +1501,17 @@ def _write_sky_image(
     sky_image, components, time_coord, frequency_coord, direction_frame, overwrite
 ):
     """Rasterise ``components`` on the imager's grid, write the XRADIO image
-    (``SKY``, Jy/pixel) and return the path of the Zarr store written."""
+    (``SKY``, Jy/pixel, and the list of the point sources) and return the path of the Zarr
+    store written."""
     import xarray as xr
     from xradio.image import make_empty_sky_image
 
     from astroviper.processing_functions.simulation.sky_components import (
+        drawn_point_sources,
         stokes_sky_model_cube,
+    )
+    from astroviper.processing_functions.visibility_prediction.point_source_list import (
+        add_simulated_point_sources,
     )
     from astroviper.utils.data_group_tools import modify_data_groups_xds
     from astroviper.utils.io.image_store import write_zarr_image_store
@@ -1515,19 +1530,18 @@ def _write_sky_image(
         direction_reference=direction_frame,
         do_sky_coords=False,
     )
-    l_axis, m_axis = img_xds.l.values, img_xds.m.values
-    sky = stokes_sky_model_cube(
-        components,
-        l_axis,
-        m_axis,
-        sky_image["phase_direction"],
-        sky_image["polarization_basis"],
-        sky_image["polarization_coords"],
-        n_frequency=img_xds.sizes["frequency"],
-        time_index=time_index,
-    )[None]
+    drawing = {
+        "components": components,
+        "l_axis": img_xds.l.values,
+        "m_axis": img_xds.m.values,
+        "phase_center_ra_dec": sky_image["phase_direction"],
+        "polarization_basis": sky_image["polarization_basis"],
+        "stokes": sky_image["polarization_coords"],
+        "n_frequency": img_xds.sizes["frequency"],
+        "time_index": time_index,
+    }
     img_xds["SKY"] = xr.DataArray(
-        sky,
+        stokes_sky_model_cube(**drawing)[None],
         dims=("time", "frequency", "polarization", "l", "m"),
         attrs={"units": "Jy/pixel"},
     )
@@ -1541,6 +1555,9 @@ def _write_sky_image(
             "written by astroviper.distributed_applications.simulation.simulate_processing_set."
         ),
     )
+    flux, ra_dec = drawn_point_sources(**drawing)
+    if len(ra_dec):
+        add_simulated_point_sources(img_xds, flux, ra_dec)
     return write_zarr_image_store(
         img_xds, sky_image["image_store"], overwrite=overwrite
     )

@@ -606,8 +606,12 @@ class KnownTaylorTerms(KnownSkyComparison):
         self.peak = None
         super().__init__(img_xds, known_sky_image, **options)
         if self.statistics is not None and self.n_channels > 1:
-            left = self.terms.remainder[self.first_plane]
-            brightest = np.abs(self.terms.values[0, self.first_plane]).max(initial=0.0)
+            parts = [terms for terms in self.terms if terms is not None]
+            left = max(terms.remainder[self.first_plane] for terms in parts)
+            brightest = max(
+                np.abs(terms.values[0, self.first_plane]).max(initial=0.0)
+                for terms in parts
+            )
             if left > _LEAST_REMAINDER * brightest:
                 self.notes.append(_what_the_polynomial_leaves(left / brightest))
 
@@ -670,8 +674,43 @@ class KnownTaylorTerms(KnownSkyComparison):
 
     @cached_property
     def terms(self):
-        """The terms of the known sky
-        (:class:`~astroviper.processing_functions.image_analysis.taylor_terms.SkyTaylorTerms`)."""
+        """The terms of the known sky, a tuple of two
+        :class:`~astroviper.processing_functions.image_analysis.taylor_terms.SkyTaylorTerms`:
+        those of its pixels and those of its listed point sources, a list
+        ``[n_stokes, n_source, 1]`` in the place of an image; ``None`` without a list."""
+        margin = self.margin_of_unknown_pixels(0)
+        self._is_known = np.ones((len(self.l), len(self.m)), dtype=bool)
+
+        def planes_of(channel):
+            planes = self.plane_of_the_known_sky(channel, margin=margin)
+            # A term needs all channels.
+            self._is_known &= planes["is_known"].values
+            return planes.values
+
+        of_pixels = self._terms_of(
+            planes_of, lambda pixels: np.hypot(self.l[pixels[0]], self.m[pixels[1]])
+        )
+        first = self.point_sources_at(0)
+        if first is None:
+            return of_pixels, None
+
+        def flux_of(channel):
+            sources = self.point_sources_at(channel)
+            if not np.array_equal(sources.places, first.places):
+                raise ValueError(
+                    "The listed point sources of the known sky have other places in other "
+                    "channels, and no Taylor terms."
+                )
+            return sources.flux[..., None]
+
+        return of_pixels, self._terms_of(
+            flux_of, lambda pixels: np.hypot(*first.places[pixels[0]].T)
+        )
+
+    def _terms_of(self, known_sky_of, distance_of):
+        """The terms of a part of the known sky, which ``known_sky_of(channel)`` gives.
+        ``distance_of(pixels)`` is the distance of its pixels from the centre of the primary
+        beam."""
         from astroviper.processing_functions.image_analysis.taylor_terms import (
             known_sky_taylor_terms,
         )
@@ -680,15 +719,11 @@ class KnownTaylorTerms(KnownSkyComparison):
             0.0, np.hypot(*(np.abs(a).max() for a in (self.l, self.m))), _N_RADII
         )
         beams = self.channels.primary_beam(radii)
-
-        def primary_beam_at(channel, pixels):
-            distance = np.hypot(self.l[pixels[0]], self.m[pixels[1]])
-            return np.interp(distance, radii, beams[channel])
-
-        margin = self.margin_of_unknown_pixels(0)
         return known_sky_taylor_terms(
-            lambda channel: self.plane_of_the_known_sky(channel, margin=margin).values,
-            primary_beam_at,
+            known_sky_of,
+            lambda channel, pixels: np.interp(
+                distance_of(pixels), radii, beams[channel]
+            ),
             self.channels.frequency,
             self.channels.weights,
             reference_frequency=self.channels.reference_frequency,
@@ -700,7 +735,8 @@ class KnownTaylorTerms(KnownSkyComparison):
         )
 
     def known_sky_plane(self, channel, stokes=None):
-        """A Taylor term of the known sky, before the convolution.
+        """A Taylor term of the known sky, before the convolution, without the listed point
+        sources.
 
         Parameters
         ----------
@@ -712,11 +748,33 @@ class KnownTaylorTerms(KnownSkyComparison):
         import xarray as xr
 
         planes = xr.DataArray(
-            self.terms.planes(channel),
+            self.terms[0].planes(channel),
             dims=("polarization", "l", "m"),
-            coords={"polarization": self.stokes, "l": self.l, "m": self.m},
+            coords={
+                "polarization": self.stokes,
+                "l": self.l,
+                "m": self.m,
+                "is_known": (("l", "m"), self._is_known),
+            },
         )
         return planes if stokes is None else planes.sel(polarization=stokes)
+
+    def known_point_sources(self, channel, stokes=None):
+        """The listed point sources of the known sky with the flux of a Taylor term, or
+        ``None``.
+
+        Parameters
+        ----------
+        channel : int
+            The number of the term.
+        stokes : list of str, optional
+            Only these planes.
+        """
+        terms = self.terms[1]
+        if terms is None:
+            return None
+        kept = [self.stokes.index(label) for label in stokes or self.stokes]
+        return self.point_sources_at(0)._replace(flux=terms.planes(channel)[kept, :, 0])
 
     def compare(self, channel, stokes=None, **options):
         """The comparison of one Taylor term.

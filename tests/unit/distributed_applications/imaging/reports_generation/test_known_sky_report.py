@@ -19,6 +19,12 @@ from astroviper.distributed_applications.imaging.reports_generation.run_images i
     Sources,
     channel_text,
 )
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    inverse_sin_project,
+)
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    add_simulated_point_sources,
+)
 from astroviper.utils.io.image_store import write_zarr_image_store
 from tests.utils.figures import figure_texts
 from tests.utils.imaging_runs import in_jansky
@@ -464,6 +470,49 @@ def test_place_and_flux_of_the_brightest_source(tmp_path):
     figure = _figures(document)["true_sky_comparison_brightest_source"]
     plates = [text.get_text() for ax in figure.axes for text in ax.texts]
     assert any("at the source \N{MINUS SIGN}2.2" in text for text in plates)
+
+
+def test_true_sources_between_the_pixels(tmp_path):
+    """An exact image has no error if the true sky lists the places of its sources, and the
+    tables have these places and the whole fluxes. The pixels of the true sky alone, as an
+    image without the list has them, are up to 0.7 pixels beside the sources."""
+    offsets = np.array([[0.5, 0.5], [20.3, -12.4], [-14.2, 22.0], [-30.0, -25.5]])
+    flux = np.array([1.0, 0.7, 0.5, 0.4])
+    stokes = np.array([1.0, 0.1, -0.05, 0.02])
+    img_xds, known = _small_image(), _empty(SIZE, FREQUENCY)
+    in_channels = np.multiply.outer(np.outer(SPECTRUM, stokes), flux)
+    image, sky = np.zeros((2, 1, 2, 4, SIZE, SIZE))
+    for offset, of_source in zip(offsets, np.moveaxis(in_channels, -1, 0), strict=True):
+        shape = _primary_beam(offset) * _gaussian(SIZE, offset, WIDTH)
+        image[0] += np.multiply.outer(of_source, shape)
+        pixel = SIZE // 2 + offset * [-1, 1]
+        # The first one of two pixels at the same distance.
+        l_pixel, m_pixel = np.ceil(pixel - 0.5).astype(int)
+        sky[0, :, :, l_pixel, m_pixel] = of_source
+    img_xds["SKY_RESTORED"] = (DIMS, image)
+    known["SKY"] = (DIMS, sky)
+    pixels_only = write_zarr_image_store(known, str(tmp_path / "pixels.img.zarr"))
+    known.attrs["data_groups"] = {"base": {"sky": "SKY"}}
+    places = inverse_sin_project(CENTER, offsets * CELL)
+    add_simulated_point_sources(known, in_channels, places)
+    path = write_zarr_image_store(known, str(tmp_path / "sky.img.zarr"))
+
+    comparison = _comparison(img_xds, path, NOISE)
+    assert comparison.statistics["LARGEST_ERROR"].max() < 1e-9
+    assert comparison.notes == []
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    assert "point sources has the beam at its exact place" in str(document.calls)
+    (of_sources,) = (table for table in _tables(document) if len(table) == len(flux))
+    apparent = SPECTRUM[1] * flux * _primary_beam(offsets.T)
+    for name in ("true flux", "measured flux"):
+        np.testing.assert_allclose(_column(of_sources, name)[0], apparent, rtol=2e-5)
+    for name, expected in zip(("to the east", "to the north"), offsets.T, strict=True):
+        np.testing.assert_allclose(_column(of_sources, name)[0], expected, atol=1e-6)
+
+    comparison = _comparison(img_xds, pixels_only, NOISE)
+    errors = comparison.statistics["LARGEST_ERROR"].sel(polarization="I")
+    assert errors.min() > 0.1 and not comparison.lists_point_sources
 
 
 def test_faint_extended_source_beside_a_bright_one(tmp_path):
