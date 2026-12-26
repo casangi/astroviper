@@ -4102,8 +4102,8 @@ def test_defaults_with_beam_models():
 
 
 def test_the_peak_of_a_plane_with_an_empty_mask():
-    """It counts only where the primary beam is at least the limit times its peak. A plane
-    with a mask has no such field."""
+    """It counts only where the primary beam, here 0.9 and 0.3, is not below the limit. A
+    plane with a mask has no such field."""
     primary_beam = np.zeros((1, 1, 2, 3, 4))
     primary_beam[..., 0, :], primary_beam[..., 1, :] = 0.9, 0.3
     residual = np.zeros_like(primary_beam)
@@ -4117,7 +4117,7 @@ def test_the_peak_of_a_plane_with_an_empty_mask():
     data_group = {name: name for name in arrays}
     data_group["max_sidelobe_point_spread_function"] = "sidelobe"
     img_xds.attrs["data_groups"] = {"residual": data_group}
-    for limit, peak in ((0.5, 2.0), (0.2, 8.0)):
+    for limit, peak in ((0.32, 2.0), (0.2, 8.0)):
         record = build_residual_imaging_dict(img_xds, "residual", {"gain": 0.1})
         record_peaks_without_mask(record, img_xds, "residual", limit)
         assert record[Key(time=0, pol=0, chan=0)]["peakres_empty_mask"] == peak

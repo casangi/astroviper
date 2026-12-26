@@ -7,6 +7,27 @@ from astroviper.utils.data_group_tools import (
 )
 
 
+def primary_beam_support(primary_beam, primary_beam_limit):
+    """The pixels that a primary beam allows to clean: at or above the limit, and not 0.
+
+    Every mask, peak and statistic of the pixels that may be cleaned takes them from here.
+
+    Parameters
+    ----------
+    primary_beam : numpy.ndarray or xarray.DataArray
+    primary_beam_limit : float
+        The smallest value of the primary beam, not a part of the largest one in the image.
+
+    Returns
+    -------
+    numpy.ndarray or xarray.DataArray of bool, with the shape of ``primary_beam``
+        ``False`` also where the primary beam is not a number.
+    """
+    support = primary_beam >= primary_beam_limit
+    support &= primary_beam != 0
+    return support
+
+
 def make_mask(
     img_xds: xr.Dataset,
     primary_beam_limit: float,
@@ -20,7 +41,7 @@ def make_mask(
 
     The mask is built from the ``primary_beam`` data variable referenced by
     the input data group: pixels whose primary-beam response meets or
-    exceeds ``primary_beam_limit * peak(primary_beam)`` are marked ``True``.  The
+    exceeds ``primary_beam_limit`` are marked ``True``.  The
     result is stored on ``img_xds`` under the data variable named by
     ``image_data_group_out_modified["mask"]`` and the output data group is
     registered (with a UTC timestamp and description) in
@@ -38,10 +59,9 @@ def make_mask(
         group.  Modified in place: the new mask variable is added (or
         overwritten) and ``attrs["data_groups"]`` is updated.
     primary_beam_limit : float
-        Primary-beam cutoff expressed as a fraction of the peak primary-beam
-        value.  Pixels with
-        ``primary_beam >= primary_beam_limit * nanmax(primary_beam)`` fall
-        inside the mask.
+        Primary-beam cutoff.  Pixels with ``primary_beam >= primary_beam_limit``
+        fall inside the mask.  It is the value itself, also when the primary beam
+        is below 1 in the whole image.
     image_data_group_in_name : str, optional
         Key in ``img_xds.attrs["data_groups"]`` identifying the data group
         whose ``primary_beam`` (and, if combining, ``mask``) entries drive
@@ -93,37 +113,19 @@ def make_mask(
         overwrite=overwrite,
     )
 
+    support = primary_beam_support(
+        img_xds[image_data_group_in["primary_beam"]], primary_beam_limit
+    )
     if combine_mask:
         # Union the threshold mask with the existing mask: a pixel ends up
         # True if either it passes the primary-beam cutoff or it was already
-        # True in the input mask.  np.nanmax ignores NaNs so they do not
-        # poison the peak value used for the cutoff.
+        # True in the input mask.
         img_xds[image_data_group_out["mask"]] = np.logical_or(
-            img_xds[image_data_group_in["mask"]],
-            img_xds[image_data_group_in["primary_beam"]]
-            .where(
-                img_xds[image_data_group_in["primary_beam"]]
-                >= primary_beam_limit
-                * np.nanmax(img_xds[image_data_group_in["primary_beam"]].values),
-                False,
-            )
-            .astype(bool),
+            img_xds[image_data_group_in["mask"]], support
         )
         description = f"Mask created with primary_beam_limit {primary_beam_limit}."
     else:
-        # Build the threshold mask from scratch: keep primary-beam values
-        # that meet the cutoff and replace the rest with False, then cast
-        # to bool so the kept (non-zero) pixels become True.
-        img_xds[image_data_group_out["mask"]] = (
-            img_xds[image_data_group_in["primary_beam"]]
-            .where(
-                img_xds[image_data_group_in["primary_beam"]]
-                >= primary_beam_limit
-                * np.nanmax(img_xds[image_data_group_in["primary_beam"]].values),
-                False,
-            )
-            .astype(bool)
-        )
+        img_xds[image_data_group_out["mask"]] = support
         description = f"Updated mask with primary_beam_limit {primary_beam_limit}."
 
     # Register the output data group on img_xds.attrs["data_groups"] and

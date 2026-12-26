@@ -90,7 +90,7 @@ statistics.
 
 The mask must be a clean mask. Without a user or automatic clean mask the cube
 imager's `mask` role names a primary beam mask, true wherever the primary beam
-is above `primary_beam_limit` times its peak, while the pipeline measures the
+is at least `primary_beam_limit` and not 0, while the pipeline measures the
 whole annulus of an image cleaned without a clean mask (`cleanmask` `''` or
 `'pb'`); callers leave the role out for such an image.
 

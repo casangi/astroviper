@@ -15,6 +15,9 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 from astroviper.processing_functions.image_analysis.image_statistics import (
     plane_abs_max,
 )
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
     point_spread_function_gaussian_fit,
 )
@@ -207,7 +210,7 @@ def make_region_point_spread_functions(
     psf_region_size : float, rad
         Largest side of a square, before it is rounded to pixels.
     primary_beam_limit : float
-        Part of the largest ``PRIMARY_BEAM`` of the image, as for the clean mask.
+        The smallest ``PRIMARY_BEAM`` where a pixel can be cleaned, as for the clean mask.
     ms_data_group_in_name : str
         Data group of the Measurement Sets that is imaged.
     processing_function_threads : int, optional
@@ -364,12 +367,11 @@ def make_region_point_spread_functions(
 def _source_pixels(primary_beam, squares, primary_beam_limit):
     """The pixel of the source of each square in each channel, ``[channel, square, 2]``,
     -1 where no pixel of the square is above the limit."""
-    limit = primary_beam_limit * np.nanmax(primary_beam)
     center = np.full((len(primary_beam), len(squares), 2), -1)
     for channel, square in np.ndindex(center.shape[:2]):
         first_l, last_l, first_m, last_m = squares[square]
         part = primary_beam[channel, first_l:last_l, first_m:last_m]
-        pixels = np.argwhere((part >= limit) & (part > 0))
+        pixels = np.argwhere(primary_beam_support(part, primary_beam_limit))
         if len(pixels):
             mean = np.average(pixels, axis=0, weights=part[tuple(pixels.T)])
             nearest = np.argmin(np.sum((pixels - mean) ** 2, axis=1))

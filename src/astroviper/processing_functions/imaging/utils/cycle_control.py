@@ -45,6 +45,9 @@ from typing import Any
 import numpy as np
 
 from astroviper.processing_functions.image_analysis import image_statistics as imgstats
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
 )
@@ -2749,8 +2752,8 @@ def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit, use_mask=
     it, the mask that model update makes
     (:func:`~astroviper.processing_functions.image_analysis.make_mask.make_mask`
     with ``primary_beam_limit``: the nonzero primary beam at or above
-    ``primary_beam_limit`` times its peak over the cube), made without a
-    float copy of the primary beam and without touching ``img_xds``.
+    ``primary_beam_limit``), made without a float copy of the primary beam and
+    without touching ``img_xds``.
     ``None`` when the data group has neither a mask nor a primary beam.
     Without ``use_mask`` always the one of the primary beam.
     """
@@ -2761,10 +2764,7 @@ def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit, use_mask=
     primary_beam_name = data_group.get("primary_beam", None)
     if primary_beam_name is None or primary_beam_name not in img_xds:
         return None
-    primary_beam = img_xds[primary_beam_name].values
-    mask = primary_beam >= primary_beam_limit * np.nanmax(primary_beam)
-    mask &= primary_beam != 0
-    return mask
+    return primary_beam_support(img_xds[primary_beam_name].values, primary_beam_limit)
 
 
 def build_residual_imaging_dict(

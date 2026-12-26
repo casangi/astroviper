@@ -11,6 +11,9 @@ import scipy.ndimage
 import toolviper.utils.logger as logger
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     chauvenet_sample,
 )
@@ -403,8 +406,8 @@ def make_auto_mask(
     auto_mask_params : dict
         Keys of :data:`~astroviper.processing_functions.image_analysis.make_auto_mask.AUTO_MASK_DEFAULTS`; those left out take these defaults.
     primary_beam_limit : float, optional
-        Fraction of the peak primary beam: the pixels below it and where the
-        primary beam is 0 stay outside the statistics and the mask.
+        The pixels whose primary beam is below it and where the primary beam
+        is 0 stay outside the statistics and the mask.
     planes_stopped : numpy.ndarray, optional
         ``(time, frequency, polarization)`` bool, the planes whose masks no
         longer change, as this function returned it after the preceding
@@ -489,7 +492,6 @@ def make_auto_mask(
     primary_beam_name = group.get("primary_beam")
     if primary_beam_name is not None and primary_beam_name in img_xds:
         primary_beam = img_xds[primary_beam_name].values
-        primary_beam_floor = primary_beam_limit * np.nanmax(primary_beam)
 
     mask_name = group.get("mask")
     if mask_name is None or mask_name not in img_xds:
@@ -526,8 +528,7 @@ def make_auto_mask(
                 continue
             support = np.isfinite(residual[index])
             if primary_beam is not None:
-                support &= primary_beam[index] >= primary_beam_floor
-                support &= primary_beam[index] != 0
+                support &= primary_beam_support(primary_beam[index], primary_beam_limit)
             if planes_without_model[index]:
                 mask[index] = False
             mask[index], stop = _update_plane_mask(

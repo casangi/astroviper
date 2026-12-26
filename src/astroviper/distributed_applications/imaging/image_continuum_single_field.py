@@ -2665,9 +2665,11 @@ def image_continuum_single_field(
           ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
           accepted but not yet implemented.
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
-          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
-          Pixels where the primary beam is below this fraction are excluded
-          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
+          mask cutoff, in ``[0, 1]``. Pixels where the primary beam is below
+          it are excluded from cleaning. The primary beam is 1 at the best place
+          of the field, also when this place is outside of the image. With
+          ``beam_models`` it is 1 at the best place in the image or directly beside
+          it. A masking cutoff, distinct from ``threshold``. Cube
           imaging reads this key (default 0). With ``beam_models`` the default is
           0.05 and less than 0.005 is refused: where the beams are weaker, the
           errors and the noise of the image make false sources, which grow in every

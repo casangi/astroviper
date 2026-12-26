@@ -629,10 +629,11 @@ def test_native_mtmfs_cleans_the_support_the_stop_test_measures(
     monkeypatch, params, limit
 ):
     """Without a mask, MT-MFS cleans the pixels where the primary beam is at
-    least primary_beam_limit (default 0) times its peak and not 0, exactly
-    those the stop test measures."""
+    least primary_beam_limit (default 0) and not 0, exactly those the stop test
+    measures. The limit is the value itself: the best place, with a primary beam
+    of 1, is not in this image."""
     image, _ = _native_mtmfs_continuum_image(2, (8, 8), np.float64, "primary_beam")
-    primary_beam = np.linspace(1.0, 0.0, 64).reshape(8, 8)  # ends on 0
+    primary_beam = np.linspace(0.8, 0.0, 64).reshape(8, 8)  # ends on 0
     primary_beam[7, 6] = np.nan
     image["PRIMARY_BEAM"] = (("l", "m"), primary_beam)
     with np.errstate(invalid="ignore"):
@@ -661,7 +662,7 @@ def test_native_mtmfs_cleans_the_support_the_stop_test_measures(
         image, "mtmfs", {"max_iter": 5, "gain": 0.1, "scales": [0.0], **params}
     )
 
-    assert expected.sum() == {0.0: 62, 0.2: 51, 0.5: 32}[limit]
+    assert expected.sum() == {0.0: 62, 0.2: 48, 0.5: 24}[limit]
     assert len(masks) == 4
     for mask in masks:
         np.testing.assert_array_equal(mask, expected)
@@ -674,10 +675,10 @@ def test_cube_deconvolvers_clean_the_support_the_stop_test_measures(
     monkeypatch, deconvolver
 ):
     """With a clean mask, Högbom and Asp clean its pixels where the primary
-    beam is at least primary_beam_limit times its peak, exactly those the
-    stop test measures."""
+    beam is at least primary_beam_limit, exactly those the stop test
+    measures."""
     image, _, _ = make_single_term_continuum_image()
-    primary_beam = np.linspace(1.0, 0.0, 25 * 21).reshape(25, 21)
+    primary_beam = np.linspace(0.8, 0.0, 25 * 21).reshape(25, 21)
     image.PRIMARY_BEAM.values[:] = primary_beam
     image["MASK"] = xr.ones_like(image.SKY_RESIDUAL, dtype=bool)
     image.attrs["data_groups"]["residual"]["mask"] = "MASK"

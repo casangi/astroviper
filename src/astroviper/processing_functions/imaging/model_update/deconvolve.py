@@ -89,7 +89,7 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           controller sets it. Not filled in here; without it the model update
           uses ``threshold``.
         - ``primary_beam_limit`` : float in ``[0, 1]``, primary-beam mask
-          cutoff as a fraction of the peak primary beam (used to build the
+          cutoff: no pixel with a smaller primary beam is cleaned (used to build the
           deconvolution mask, *not* the deconvolver stopping threshold).
           Default 0.0.
         - ``clean_box`` : 4-tuple ``(xmin, xmax, ymin, ymax)`` with exclusive

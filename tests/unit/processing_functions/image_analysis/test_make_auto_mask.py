@@ -294,9 +294,10 @@ class TestMaskOfOnePlane:
         make_auto_mask(xds, {"noise_threshold": 50.0})
         assert not plane_mask(xds).any()
 
-    def test_primary_beam_limit_bounds_mask_and_peak(self):
-        primary_beam = np.ones((N, N))
-        primary_beam[:, 70:] = 0.1
+    @pytest.mark.parametrize("inside, outside", [(1.0, 0.1), (0.5, 0.15)])
+    def test_primary_beam_limit_bounds_mask_and_peak(self, inside, outside):
+        primary_beam = np.full((N, N), inside)
+        primary_beam[:, 70:] = outside
         primary_beam[:, 90:] = 0.0
         # the source outside the limit would set a sidelobe level of 150
         plane = (

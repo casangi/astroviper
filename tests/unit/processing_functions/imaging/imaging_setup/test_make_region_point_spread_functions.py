@@ -169,14 +169,15 @@ def test_the_psf_of_a_region_is_the_image_of_a_source(monkeypatch):
 
 
 def test_the_places_of_the_sources_and_the_squares_without_a_beam(monkeypatch):
-    """With a primary beam made by hand for squares of 16 x 14 pixels."""
+    """With a primary beam made by hand for squares of 16 x 14 pixels. Its best place, where
+    it is 1, is not in the image."""
     primary_beam = np.zeros((2, *IMAGE_SIZE), np.float32)
-    primary_beam[0, 2:7, 3:10] = 1.0
+    primary_beam[0, 2:7, 3:10] = 0.6
     # The mean place, with the primary beam as the weight, is in row 27.
     primary_beam[0, 18, 16], primary_beam[0, 30, 16] = 0.2, 0.6
     # Next to this place, but below the default of primary_beam_limit.
     primary_beam[0, 27, 17] = 0.04
-    primary_beam[1, 8:13, 3:10] = 1.0
+    primary_beam[1, 8:13, 3:10] = 0.6
     make_psfs = region_psfs.make_region_point_spread_functions
 
     def with_this_beam(ps_xdt, img_xds, *args, **kwargs):

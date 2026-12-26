@@ -1301,9 +1301,7 @@ def test_single_field_imaging_max_cycles0(plot_saver, processing_function_thread
     primary_beam_limit = _CONFIGS["max_cycles0"]["cycle_control_params"][
         "primary_beam_limit"
     ]
-    masksums = (primary_beam >= primary_beam_limit * np.nanmax(primary_beam)).sum(
-        axis=(-2, -1)
-    )
+    masksums = (primary_beam >= primary_beam_limit).sum(axis=(-2, -1))
     for key, fields in deconv.items():
         expected_masksum = int(masksums[tuple(key)])
         assert fields["iter_done"] == [0], (
