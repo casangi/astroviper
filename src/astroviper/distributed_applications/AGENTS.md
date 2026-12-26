@@ -96,5 +96,7 @@ There are two levels: the tasks of the graph, and the threads of one task.
   tables of the beams, the PSFs of the regions of a mosaic and the sky models that the
   cycles keep. The numbers of the deconvolver and of the visibilities are measured, the
   others follow from the sizes of the arrays. Measure again after a change of a stage.
+  The tasks that a worker has at a time share its memory (`share_memory_of_workers`): a
+  cube with one channel can use all that one worker has.
 - `imaging/find_continuum/findContinuum.py` is a copy of ALMA pipeline code. Keep
   it near its source; Ruff does not format it.

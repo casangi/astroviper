@@ -1,5 +1,6 @@
 import contextlib
 import contextvars
+import math
 
 import toolviper.utils.logger as logger
 
@@ -34,6 +35,9 @@ def get_thread_info(client=None):
             Total number of worker threads available.
         ``memory_per_thread`` : float
             Memory available per thread in GiB (minimum across all workers).
+        ``workers`` : list of (int, float)
+            Threads and memory in GiB of each worker. The local machine without a
+            distributed scheduler is one worker.
     """
 
     if client is None:
@@ -49,11 +53,13 @@ def get_thread_info(client=None):
             thread_info = {
                 "n_threads": cpu_cores,
                 "memory_per_thread": total_memory / cpu_cores,
+                "workers": [(cpu_cores, total_memory)],
             }
             return thread_info
 
     memory_per_thread = -1
     n_threads = 0
+    workers = []
 
     # client.cluster only exists for LocalCluster
     if client.cluster is None:
@@ -65,12 +71,45 @@ def get_thread_info(client=None):
         temp_memory_per_thread = (worker["memory_limit"] / worker["nthreads"]) / (
             1024**3
         )
+        workers.append((worker["nthreads"], worker["memory_limit"] / 1024**3))
         n_threads = n_threads + worker["nthreads"]
         if (memory_per_thread == -1) or (memory_per_thread > temp_memory_per_thread):
             memory_per_thread = temp_memory_per_thread
 
-    thread_info = {"n_threads": n_threads, "memory_per_thread": memory_per_thread}
+    thread_info = {
+        "n_threads": n_threads,
+        "memory_per_thread": memory_per_thread,
+        "workers": workers,
+    }
     return thread_info
+
+
+def share_memory_of_workers(thread_info, n_tasks):
+    """The thread information for a graph with at most ``n_tasks`` tasks.
+
+    A worker gets at most ``ceil(n_tasks / n_workers)`` of them at a time, and never more
+    than it has threads. They share its memory. With few tasks each one can thus use more
+    than the memory of a thread, but never that of another worker.
+
+    Parameters
+    ----------
+    thread_info : dict
+        As :func:`get_thread_info` returns it.
+    n_tasks : int
+        The largest number of tasks that the graph can have.
+
+    Returns
+    -------
+    dict
+        ``thread_info`` with the memory of a task as ``memory_per_thread``. Without
+        ``workers``, which a user can leave out, it stays as it is.
+    """
+    workers = thread_info.get("workers")
+    if not workers:
+        return thread_info
+    at_a_time = math.ceil(n_tasks / len(workers))
+    memory = min(size / min(n_threads, at_a_time) for n_threads, size in workers)
+    return {**thread_info, "memory_per_thread": memory}
 
 
 #: Keys of a distributed application's ``return_dict["compute_resources"]``.
@@ -579,7 +618,7 @@ def calculate_data_chunking(
     assert thread_info["memory_per_thread"] >= (
         constant_memory + memory_singleton_chunk
     ), (
-        "Not enough cluster memory per thread. Need at least "
+        "Not enough cluster memory for a task. Need at least "
         + str(constant_memory + memory_singleton_chunk)
         + " GiB but only "
         + str(thread_info["memory_per_thread"])
@@ -596,7 +635,7 @@ def calculate_data_chunking(
         )
     )
     assert n_mem_chunks <= n_total_dims, (
-        "Not enough cluster memory per thread. Need at least "
+        "Not enough cluster memory for a task. Need at least "
         + str(memory_singleton_chunk)
         + " GiB but only "
         + str(thread_info["memory_per_thread"])

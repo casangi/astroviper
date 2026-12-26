@@ -2980,6 +2980,9 @@ def calculate_mapping_parallelism_for_cube_imaging(
     Computes the memory required per single-frequency chunk and delegates to
     :func:`~astroviper.utils.data_partitioning.calculate_frequency_chunking` to
     find a chunk count that satisfies both memory and parallelism constraints.
+    The tasks that a worker has at a time share its memory: with fewer channels than
+    threads a task can use more than the memory of a thread
+    (:func:`~astroviper.utils.data_partitioning.share_memory_of_workers`).
     If ``n_frequency_chunks`` is already provided it is returned unchanged.
 
     Parameters
@@ -3024,7 +3027,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
         What the degridder for the faint pixels of a sky model needs at most, once. It is
         used only if the sky model gets many pixels. Default 0. The deconvolver and the
         degridder never work at the same time, so the larger one counts. If only this does
-        not fit into the memory of a thread, that is a warning and no error, and each task
+        not fit into the memory of a task, that is a warning and no error, and each task
         gets one channel.
 
     Returns
@@ -3036,7 +3039,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
     Raises
     ------
     AssertionError
-        If a thread does not have the memory for a task with one channel.
+        If a worker does not have the memory for its tasks with one channel each.
     """
     import toolviper.utils.logger as logger
 
@@ -3144,11 +3147,13 @@ def calculate_mapping_parallelism_for_cube_imaging(
         from astroviper.utils.data_partitioning import (
             calculate_frequency_chunking,
             get_thread_info,
+            share_memory_of_workers,
         )
 
+        if thread_info is None:
+            thread_info = get_thread_info()
+        thread_info = share_memory_of_workers(thread_info, img_xds.sizes["frequency"])
         if step_memory:
-            if thread_info is None:
-                thread_info = get_thread_info()
             memory_left = (
                 thread_info["memory_per_thread"]
                 - memory_singleton_chunk
@@ -3157,7 +3162,7 @@ def calculate_mapping_parallelism_for_cube_imaging(
             if 0 <= memory_left < step_memory:
                 logger.warning(
                     f"The {step} needs up to {step_memory:.3g} GiB, if {condition}, and a "
-                    f"thread has {memory_left:.3g} GiB left for it. Each task gets one "
+                    f"task has {memory_left:.3g} GiB left for it. Each task gets one "
                     f"channel. {advice}"
                 )
                 return img_xds.sizes["frequency"]

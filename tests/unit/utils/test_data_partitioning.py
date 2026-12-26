@@ -22,8 +22,10 @@ from astroviper.utils.data_partitioning import (
     calculate_frequency_chunking,
     check_compute_resources,
     get_compute_resources,
+    get_thread_info,
     processing_function_threads_resolved,
     resolve_processing_function_threads,
+    share_memory_of_workers,
 )
 
 # The simulated observation of tests/component/test_point_source_flux_recovery.py
@@ -144,6 +146,39 @@ def test_calculate_frequency_chunking_keeps_explicit_override(monkeypatch):
         lambda: pytest.fail("explicit chunking must not inspect the cluster"),
     )
     assert calculate_frequency_chunking(12, 0.25, 1.5, 7) == 7
+
+
+@pytest.mark.parametrize(
+    "workers, n_tasks, memory_of_task",
+    [
+        ([(24, 30.0)], 1, 30.0),
+        ([(24, 30.0)], 7, 30.0 / 7),
+        # The tasks get no memory of another worker. Of nine tasks one worker has three.
+        ([(6, 30.0)] * 4, 1, 30.0),
+        ([(6, 30.0)] * 4, 9, 10.0),
+        # As many tasks as threads, or more: the memory of a thread.
+        ([(24, 30.0)], 24, 1.25),
+        ([(6, 30.0)] * 4, 1000, 5.0),
+        # The worker with the least memory for a task counts.
+        ([(2, 8.0), (8, 16.0)], 6, 4.0),
+        ([(2, 8.0), (8, 16.0)], 60, 2.0),
+    ],
+)
+def test_the_tasks_of_a_worker_share_its_memory(workers, n_tasks, memory_of_task):
+    records = {
+        str(i): {"nthreads": n_threads, "memory_limit": size * 1024**3}
+        for i, (n_threads, size) in enumerate(workers)
+    }
+    client = types.SimpleNamespace(
+        cluster=None, scheduler_info=lambda: {"workers": records}
+    )
+    thread_info = get_thread_info(client)
+    shared = share_memory_of_workers(thread_info, n_tasks)
+    assert shared["n_threads"] == sum(n_threads for n_threads, _ in workers)
+    assert shared["memory_per_thread"] == pytest.approx(memory_of_task)
+    # A user can give the two numbers alone.
+    del thread_info["workers"]
+    assert share_memory_of_workers(thread_info, n_tasks) == thread_info
 
 
 def test_compute_resources_of_the_threaded_scheduler():

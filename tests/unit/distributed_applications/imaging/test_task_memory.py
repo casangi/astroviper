@@ -273,6 +273,21 @@ def test_the_tasks_have_room_for_all_of_it(
         assert "0.9 GiB" in messages[0] and "processing_function_threads" in messages[0]
 
 
+def test_few_channels_can_use_the_memory_of_a_worker(monkeypatch):
+    """A task with one channel needs 0.465 GiB, and a thread has 0.125 GiB."""
+    one = {"n_threads": 24, "workers": [(24, 3.0)]}
+    four = {"n_threads": 24, "workers": [(6, 0.75)] * 4}
+    for cluster, n_channels in ((one, 1), (one, 6), (four, 1), (four, 4)):
+        found, messages = tasks(0.0, 0.125, monkeypatch, n_channels, **cluster)
+        assert found == n_channels and not messages
+    # Seven tasks of one worker, or two of a smaller one, have less than they need.
+    for cluster, n_channels in ((one, 7), (four, 5), (one, 40)):
+        with pytest.raises(
+            AssertionError, match="Not enough cluster memory for a task"
+        ):
+            tasks(0.0, 0.125, monkeypatch, n_channels, **cluster)
+
+
 def test_images_and_data_that_do_not_fit_are_an_error(monkeypatch):
     with pytest.raises(AssertionError, match="Not enough cluster memory") as error:
         tasks(0.9, 0.4, monkeypatch)
@@ -284,7 +299,7 @@ def test_images_and_data_that_do_not_fit_are_an_error(monkeypatch):
     )
 
 
-def tasks(deconvolver, memory_per_thread, monkeypatch):
+def tasks(deconvolver, memory_per_thread, monkeypatch, n_channels=40, **cluster):
     import toolviper.utils.logger as logger
 
     from astroviper.distributed_applications.imaging.image_cube_single_field import (
@@ -293,12 +308,12 @@ def tasks(deconvolver, memory_per_thread, monkeypatch):
 
     messages = []
     monkeypatch.setattr(logger, "warning", messages.append)
-    sizes = {"time": 1, "frequency": 40, "polarization": 4, "l": 100, "m": 100}
+    sizes = {"time": 1, "frequency": n_channels, "polarization": 4, "l": 100, "m": 100}
     n_tasks = calculate_mapping_parallelism_for_cube_imaging(
         SimpleNamespace(sizes=sizes),
         True,
         None,
-        {"n_threads": 1, "memory_per_thread": memory_per_thread},
+        {"n_threads": 1, "memory_per_thread": memory_per_thread, **cluster},
         # The images have 0.0016 GiB.
         bytes_beside_images={
             "visibilities": (int(0.263 * GIB), 0),
