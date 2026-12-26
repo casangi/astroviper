@@ -5,7 +5,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.residual_update import take_model_step
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
@@ -13,9 +12,6 @@ from astroviper.processing_functions.imaging.residual_update.take_model_step imp
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
-from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
-    GridderPointingImages,
-)
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
 MOSAIC_CENTER = (1.0, np.radians(-20.0))
@@ -196,7 +192,6 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
     for the whole image. With whole changes the restored image is at its best after two
     updates, and chi squared after three. The last change of the run with the rule is too
     long, too."""
-    monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
     sources = mosaic.blob((38, 37))
     ms_xdt = mosaic.observe(center=MOSAIC_CENTER, n_time=18, sources=sources)
     calls, residual_update = [], IMAGERS["cube_mosaic"].residual_update

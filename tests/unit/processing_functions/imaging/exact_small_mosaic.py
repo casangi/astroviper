@@ -59,8 +59,7 @@ def image(measurement_sets, *args, **kwargs):
     """
     options = {
         "image_size": IMAGE_SIZE,
-        "gridder": "pointing_images",
-        # The direct sum of this gridder takes most of the time of the tests.
+        "gridder": "aw_projection",
         "processing_function_threads": 4,
         **kwargs,
     }

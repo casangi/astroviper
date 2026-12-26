@@ -13,7 +13,6 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
     drop_times_outside_image,
 )
-from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.image_cube_mosaic import image_cube_mosaic
 from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
@@ -38,19 +37,10 @@ from astroviper.processing_functions.visibility_manipulation import (
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
-from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
-    GridderPointingImages,
-)
 
 CENTERS = {"circular": (1.0, np.radians(-20.0)), "linear": (1.0, np.radians(75.0))}
 # The default is half the width of the beam, 7 arcmin: 4 x 4 regions of 18 x 20 pixels.
 TWO_BY_TWO_REGIONS = {"psf_region_size": 13.5 * field.ARCMIN}
-
-
-@pytest.fixture(autouse=True)
-def gridder_with_a_beam(monkeypatch):
-    """``pointing_images`` applies a round beam to the data; it exists for tests only."""
-    monkeypatch.setitem(GRIDDERS, "pointing_images", GridderPointingImages)
 
 
 @cache
@@ -60,20 +50,19 @@ def _observation(basis):
 
 @pytest.fixture(scope="module")
 def made_region_psfs():
-    return {}
+    return []
 
 
 @pytest.fixture
 def region_psfs_made_once(made_region_psfs, monkeypatch):
     """The first test makes the PSFs of the regions for all tests that image
-    ``_observation(basis)``, or other sources with the same baselines and weights."""
+    ``_observation("circular")``, or other sources with the same baselines and weights."""
     make = region_psfs.make_region_point_spread_functions
 
-    def make_once(ps_xdt, *args, **kwargs):
-        basis = ps_xdt["ms_0"].polarization.values[0]
-        if basis not in made_region_psfs:
-            made_region_psfs[basis] = make(ps_xdt, *args, **kwargs)
-        return made_region_psfs[basis]
+    def make_once(*args, **kwargs):
+        if not made_region_psfs:
+            made_region_psfs.append(make(*args, **kwargs))
+        return made_region_psfs[0]
 
     monkeypatch.setattr(region_psfs, "make_region_point_spread_functions", make_once)
 
@@ -83,14 +72,35 @@ def _largest(errors):
 
 
 @pytest.mark.parametrize(
-    "basis, controls, n_region",
-    [("circular", {}, 16), ("linear", TWO_BY_TWO_REGIONS, 4)],
+    "gridder, mueller_selection, basis, controls, n_region",
+    [
+        ("aw_projection", None, "circular", {}, 16),
+        ("aw_projection", range(16), "linear", TWO_BY_TWO_REGIONS, 4),
+        ("a_projection", None, "linear", {"psf_region_size": None}, None),
+    ],
 )
 def test_the_model_and_the_images_are_the_true_sky(
-    basis, controls, n_region, region_psfs_made_once
+    gridder, mueller_selection, basis, controls, n_region, request
 ):
+    ms_xdt, models = _observation(basis), field.BEAM_MODELS
+    options = {}
+    if mueller_selection is None:
+        # Its regions are those of the other tests.
+        request.getfixturevalue("region_psfs_made_once")
+    else:
+        models = field.FIXED_BEAM_MODELS
+        ms_xdt = mosaic.observe(basis, center=CENTERS[basis], models=models)
+        options["gridding_kernel_params"] = {
+            "mueller_selection": list(mueller_selection)
+        }
     img_xds, timing_df, _ = mosaic.image(
-        [_observation(basis)], basis, CENTERS[basis], cycle_controls=controls
+        [ms_xdt],
+        basis,
+        CENTERS[basis],
+        cycle_controls=controls,
+        gridder=gridder,
+        beam_models=[field.beam_dataset(model, basis) for model in models],
+        **options,
     )
     error = _largest(field.errors(img_xds, mosaic.SOURCES))
     assert max(error.values()) < 1e-6, error
@@ -98,9 +108,10 @@ def test_the_model_and_the_images_are_the_true_sky(
     record = img_xds.attrs["measurement_equation"]
     assert record["tangent_point_ra_dec"] == pytest.approx(CENTERS[basis], abs=1e-15)
     assert record["n_phase_center"] == 9 and record["n_time_outside_image"] == 0
-    size = controls.get("psf_region_size", 7.0 * field.ARCMIN)
-    assert record["psf_region_size"] == pytest.approx(size, rel=0.1)
-    assert record["n_psf_region"] == n_region
+    assert record.get("n_psf_region") == n_region
+    if n_region is not None:
+        size = controls.get("psf_region_size", 7.0 * field.ARCMIN)
+        assert record["psf_region_size"] == pytest.approx(size, rel=0.1)
 
 
 def test_extended_emission_at_the_corner_of_four_regions(region_psfs_made_once):
@@ -163,6 +174,9 @@ def test_the_images_do_not_depend_on_the_division_of_the_data():
                 "sky_residual",
                 "sky_model",
             ],
+            # More threads add their sums in the order in which they end, which changes the
+            # last digits from run to run.
+            processing_function_threads=1,
         )[0]
         for measurement_sets in (parts, [joined])
     )
@@ -189,7 +203,7 @@ def test_an_image_of_the_residual_visibilities():
         center=center,
         cycle_controls={"max_cycles": 1, "psf_region_size": None},
         image_size=mosaic.IMAGE_SIZE,
-        gridder="pointing_images",
+        gridder="aw_projection",
         processing_function_threads=4,
     )
     ps_xdt, img_xds, *parameters, controls = arguments
@@ -344,13 +358,13 @@ def _setup(imager, measurement_sets, *args, **kwargs):
     that makes the residual image of the data, ``[frequency, polarization, l, m]``.
     """
     arguments, options = field.image_arguments(
-        measurement_sets, *args, gridder="pointing_images", **kwargs
+        measurement_sets, *args, gridder="aw_projection", **kwargs
     )
     ps_xdt, img_xds, image_params, weighting, _ = arguments
     shared = {
         "processing_set_data_group_name": "base",
         "single_precision_image": False,
-        "gridder": "pointing_images",
+        "gridder": "aw_projection",
     }
     _, products = IMAGERS[imager].imaging_setup(
         ps_xdt,
