@@ -66,12 +66,16 @@ __all__ = [
     "draw_beam",
     "draw_electric_field",
     "draw_image",
+    "duration_text",
     "finish_figure",
     "frequency_axis",
     "has_bar_below",
     "image_layout",
+    "image_title",
+    "image_titles",
     "in_report_style",
     "keep_on_page",
+    "keep_together",
     "label_sky_axes",
     "label_width",
     "limit_text",
@@ -109,6 +113,15 @@ TEXT_SIZE = 8.0  # points
 TITLE_SIZE = 9.0  # points
 DISTANCE_OF_FIELD_LINES = 0.09  # inches between the lines of draw_electric_field
 LOWEST_BAR = 0.6  # inches: a color bar beside a lower image has no room for its numbers
+# Units of a duration: their names, seconds, and the smallest number that is written in
+# them.
+_DURATIONS = (
+    ("years", 365.25 * 86400.0, 2.0),
+    ("days", 86400.0, 2.0),
+    ("hours", 3600.0, 1.0),
+    ("minutes", 60.0, 1.0),
+    ("seconds", 1.0, 0.0),
+)
 
 SEQUENTIAL_MAP = "inferno"
 SIGNED_MAP = "RdBu_r"
@@ -151,7 +164,7 @@ _EDGE = 0.08
 _GAP = 0.05
 _LINE_SPACING = 1.25
 # The spaces at which no line ends.
-_TOGETHER = re.compile(r"(?<=Stokes) (?=[IQUV]\b)|(?<=\d) (?=×)|(?<=×) (?=\S)")
+_TOGETHER = re.compile(r"(?<=Stokes) (?=[IQUV]\b)|(?<=\d) (?=[×±])|(?<=[×±]) (?=\S)")
 # Inches of a beam that is still seen beside an image.
 _SMALLEST_BEAM = 0.025
 # The least width of the linear part of an asinh scale, as a part of its end.
@@ -248,9 +261,26 @@ def count_text(n, nouns):
     ----------
     n : int or str
     nouns : str
+        ``""`` for the number alone.
     """
     number = f"{n:,}" if isinstance(n, (int, np.integer)) and n >= 10_000 else str(n)
-    return f"{number} {nouns[:-1] if number == '1' else nouns}"
+    return f"{number} {nouns[:-1] if number == '1' else nouns}".rstrip()
+
+
+def duration_text(seconds):
+    """``"30 seconds"``, ``"22.3 minutes"``, ``"6.04 hours"``, ``"12.5 days"`` or ``"5.31
+    years"``.
+
+    Parameters
+    ----------
+    seconds : float
+    """
+    unit, length = next(
+        (unit, length)
+        for unit, length, fewest in _DURATIONS
+        if seconds >= fewest * length
+    )
+    return count_text(number_text(seconds / length, 3), unit)
 
 
 def power_text(value, plain=(1e-3, 1e5), digits=3):
@@ -326,6 +356,17 @@ def text_width(text, size=TEXT_SIZE, weight="normal"):
     return width / 72.0
 
 
+def keep_together(text):
+    """``text`` with no-break spaces inside of "Stokes I", "3 × 4" and "1.2 ± 0.1": a line
+    does not end there.
+
+    Parameters
+    ----------
+    text : str
+    """
+    return _TOGETHER.sub("\N{NO-BREAK SPACE}", str(text))
+
+
 def longest_word_width(text, size=TEXT_SIZE, weight="normal"):
     """The width in inches of the longest part of ``text`` in which :func:`wrap_text` begins
     a new line only if it must.
@@ -337,15 +378,15 @@ def longest_word_width(text, size=TEXT_SIZE, weight="normal"):
         In points.
     weight : str, optional
     """
-    words = set(re.split("[ \n]", _TOGETHER.sub("\N{NO-BREAK SPACE}", str(text))))
+    words = set(re.split("[ \n]", keep_together(text)))
     return max(text_width(word, size, weight) for word in words)
 
 
 def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
     """``text`` with line breaks, so that each line fits into ``width`` inches.
 
-    A line is broken at a space, but not inside of "Stokes I" or "3 × 4", and inside of a
-    word only if the word alone is too long (the path of a file, for example).
+    A line is broken at a space, but inside of what :func:`keep_together` joins, and inside
+    of a word (the path of a file, for example), only if they alone are too long.
 
     Parameters
     ----------
@@ -361,7 +402,7 @@ def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
         return 1.04 * text_width(line, size, weight) <= width
 
     lines = []
-    for paragraph in _TOGETHER.sub("\N{NO-BREAK SPACE}", str(text)).split("\n"):
+    for paragraph in keep_together(text).split("\n"):
         line = ""
         for word in paragraph.split(" "):
             joined = f"{line} {word}" if line else word
@@ -374,8 +415,9 @@ def wrap_text(text, width, size=TEXT_SIZE, weight="normal"):
                 n = next(
                     n for n in range(len(word) - 1, 0, -1) if n == 1 or fits(word[:n])
                 )
-                lines.append(word[:n])
-                word = word[n:]
+                space = word.rfind("\N{NO-BREAK SPACE}", 1, n + 1)
+                lines.append(word[:space] if space > 0 else word[:n])
+                word = word[space + 1 :] if space > 0 else word[n:]
             line = word
         lines.append(line)
     return "\n".join(lines).replace("\N{NO-BREAK SPACE}", " ")
@@ -451,7 +493,7 @@ def style_axes(ax):
         axis.get_offset_text().set_size(TEXT_SIZE)
 
 
-def panel_title(ax, text, width=None, weight="normal"):
+def panel_title(ax, text, width=None, weight="normal", pad=None):
     """Write the title of one panel; ``width`` inches wrap it.
 
     Parameters
@@ -461,10 +503,45 @@ def panel_title(ax, text, width=None, weight="normal"):
     text : str
     width : float, optional
     weight : str, optional
+    pad : float, optional
+        Points between the panel and the title.
     """
     if width is not None:
         text = wrap_text(text, width, weight=weight)
-    ax.set_title(text, fontsize=TEXT_SIZE, fontweight=weight)
+    ax.set_title(text, fontsize=TEXT_SIZE, fontweight=weight, pad=pad)
+
+
+def image_title(ax, text, width):
+    """Write the title of an image of ``width`` inches that has its color bar at its side,
+    as :func:`image_titles`."""
+    image_titles([ax], [text], width, beside=0.6)
+
+
+def image_titles(axes, texts, width, beside=0.0, weight="normal"):
+    """Write the titles of images beside each other. If one of them is wider than its
+    image, all stand above the highest numbers of the axes and of the color bar.
+
+    Parameters
+    ----------
+    axes : sequence of matplotlib.axes.Axes
+        Changed in place.
+    texts : sequence of str
+        Those without an axes are left out.
+    width : float
+        Of an image in inches.
+    beside : float, optional
+        Inches beside an image that its title may take, too.
+    weight : str, optional
+    """
+    room = max(width + beside, 0.9)
+    lines = [
+        line
+        for text in texts
+        for line in wrap_text(text, room, weight=weight).split("\n")
+    ]
+    is_wide = max(text_width(line, weight=weight) for line in lines) > width + 0.05
+    for ax, text in zip(axes, texts, strict=False):
+        panel_title(ax, text, room, weight, pad=TEXT_SIZE if is_wide else None)
 
 
 def finish_figure(figure, title, subtitle=None, explanation=None, handles=None):
@@ -537,7 +614,9 @@ def _height_of_the_panels(figure, renderer):
     """Inches that the panels take. Images that fill the width of the figure may be lower
     than the room that they were given."""
     figure.get_layout_engine().execute(figure)
-    if _break_labels_of_images(figure):
+    for _ in range(2):  # a label with more lines can make the images smaller again
+        if not _break_labels_of_images(figure):
+            break
         figure.get_layout_engine().execute(figure)
     boxes = [ax.get_tightbbox(renderer) for ax in figure.axes if ax.get_visible()]
     top, bottom = max(box.y1 for box in boxes), min(box.y0 for box in boxes)
@@ -545,18 +624,25 @@ def _height_of_the_panels(figure, renderer):
 
 
 def _break_labels_of_images(figure):
-    """Break the labels below images that the layout made narrower than planned: labels
-    beside each other must not touch. Returns whether one was broken."""
-    is_broken = False
+    """Break the labels of the axes of images that the layout made smaller than planned:
+    labels of images beside or below each other must not touch. Returns whether one was
+    changed."""
+    width, height = figure.get_size_inches()
+    is_changed = False
     for ax in figure.axes:
-        if ax.get_aspect() == "auto" or not ax.get_xlabel():
+        if ax.get_aspect() == "auto":
             continue
         ax.apply_aspect()
-        width = ax.get_position().width * figure.get_size_inches()[0]
-        label = wrap_text(ax.get_xlabel(), label_width(width))
-        is_broken |= label != ax.get_xlabel()
-        ax.set_xlabel(label)
-    return is_broken
+        box = ax.get_position()
+        for axis, room in (
+            (ax.xaxis, label_width(box.width * width)),
+            (ax.yaxis, _label_height(box.height * height)),
+        ):
+            old = axis.get_label_text()
+            new = wrap_text(old.replace("\n", " "), room)
+            is_changed |= new != old
+            axis.set_label_text(new)
+    return is_changed
 
 
 def keep_on_page(figure, texts):
@@ -673,8 +759,10 @@ def brightness_unit(largest, unit="Jy/beam"):
     name = unit.replace("/", " per ").replace(".", " \N{MULTIPLICATION SIGN} ")
     if not unit.startswith("Jy") or not np.isfinite(largest) or largest <= 0:
         return 1.0, name
+    # 1 but for the rounding of a FFT in single precision is 1.
     prefix, factor = next(
-        (entry for entry in _PREFIXES if largest * entry[1] >= 1.0), _PREFIXES[-1]
+        (entry for entry in _PREFIXES if largest * entry[1] >= 1.0 - 1e-6),
+        _PREFIXES[-1],
     )
     if factor < 1.0 and name.endswith(" Hz"):  # the integral over a line
         return factor, f"{name[:-2]}{prefix}Hz"
@@ -699,9 +787,9 @@ def columns_in_one_unit(columns, unit="Jy/beam"):
     be compared.
 
     It is the unit of the largest value (:func:`brightness_unit`), or a smaller one in which
-    no value is below 0.1. If the largest value has more than five digits before the point
-    in it, it is the smallest one in which this value has four. The columns whose values are
-    all more than a thousand times smaller than the largest one get a unit of their own.
+    no value is below 0.1, but none in which the largest value has more than four digits
+    before the point. The columns whose values are all more than 100,000 times smaller than
+    the largest one get a unit of their own.
 
     Parameters
     ----------
@@ -724,7 +812,7 @@ def columns_in_one_unit(columns, unit="Jy/beam"):
             return factor, name
         factors = [factor for _, factor in _PREFIXES]
         factor = next(x for x in (*factors, np.inf) if sizes.min() * x >= 0.1)
-        if largest * factor >= 1e5:
+        if largest * factor >= 1e4:
             factor = next((x for x in factors[::-1] if largest * x < 1e4), factors[0])
         return brightness_unit(1.0 / factor, unit)  # that of a value which is 1 in it
 
@@ -739,7 +827,7 @@ def columns_in_one_unit(columns, unit="Jy/beam"):
     units, left = {}, list(columns)
     while left:
         # A column of zeros goes with any other.
-        limit = 1e-3 * max(largest_of[title] for title in left)
+        limit = 1e-5 * max(largest_of[title] for title in left)
         together = [x for x in left if largest_of[x] >= limit or not largest_of[x]]
         found = unit_of(np.concatenate([sizes[title] for title in together]))
         units |= dict.fromkeys(together, found)
@@ -764,10 +852,10 @@ def part_unit(largest):
     factor : float
         Multiply a part with it.
     name : str
-        ``"%"``, or for parts below 0.01 % a power of ten as ``"10⁻⁶"``, with which the
+        ``"%"``, or for parts below 0.001 % a power of ten as ``"10⁻⁶"``, with which the
         number is from 0.1 to 100.
     """
-    if not np.isfinite(largest) or largest <= 0 or largest >= 1e-4:
+    if not np.isfinite(largest) or largest <= 0 or largest >= 1e-5:
         return 1e2, "%"
     exponent = 3 * int(np.ceil((-np.log10(largest) - 1.0) / 3.0 - 1e-9))
     return 10.0**exponent, "10" + str(-exponent).translate(_SUPERSCRIPTS)
@@ -906,6 +994,10 @@ def place_text(l, m, frame=None):  # noqa: E741
     return f"{text} of the centre" if text else "at the centre"
 
 
+# An offset in radians that is the rounding of 0: far below the pixels of any image.
+_NO_OFFSET = 1e-14
+
+
 def offset_text(l, m, frame=None):  # noqa: E741
     """An offset on the sky in words, as ``"4 arcsec east and 12 arcsec south"``, with the
     arguments of :func:`place_text`; ``""`` for none.
@@ -921,7 +1013,7 @@ def offset_text(l, m, frame=None):  # noqa: E741
     return " and ".join(
         f"{number_text(abs(offset) * factor, 3)} {unit} {below if offset < 0 else above}"
         for offset, above, below in ((l, "east", "west"), (m, "north", "south"))
-        if offset != 0
+        if abs(offset) > _NO_OFFSET
     )
 
 
@@ -1215,7 +1307,7 @@ def _image_aspect(frame):
     first_l, last_l, first_m, last_m = frame.extent
     ratio = abs(last_l - first_l) / abs(last_m - first_m)
     stretch = min(max(ratio, 1.0 / ratio) / _LONG, _MOST_STRETCH)
-    if stretch <= 1.0:
+    if stretch < 1.05:  # not to be seen
         return 1.0
     return stretch if ratio > 1.0 else 1.0 / stretch
 
@@ -1502,9 +1594,9 @@ def label_sky_axes(axes, frame, size):
             below = [other for other in axes[row + 1 :, column] if other.get_visible()]
             lowest, first = not below, column == 0
             ax.tick_params(labelbottom=lowest, labelleft=first)
-            for shown, write, direction, length in (
-                (lowest, ax.set_xlabel, "east", size[0]),
-                (first, ax.set_ylabel, "north", size[1]),
+            for shown, write, direction, width in (
+                (lowest, ax.set_xlabel, "east", label_width(size[0])),
+                (first, ax.set_ylabel, "north", _label_height(size[1])),
             ):
                 if shown:
                     label = (
@@ -1512,7 +1604,7 @@ def label_sky_axes(axes, frame, size):
                         if frame.origin == (0.0, 0.0)
                         else f"{direction.capitalize()} of the middle"
                     )
-                    write(wrap_text(f"{label} ({frame.unit})", label_width(length)))
+                    write(wrap_text(f"{label} ({frame.unit})", width))
 
 
 def label_width(length):
@@ -1525,6 +1617,12 @@ def label_width(length):
     length : float
     """
     return max(length + 0.08, 0.9)
+
+
+def _label_height(length):
+    """:func:`label_width` of a vertical axis. The next row may begin at the end of a low
+    image: the label beside it has three lines."""
+    return max(length + 0.08, 0.62)
 
 
 def draw_beam(ax, beam, frame, width):

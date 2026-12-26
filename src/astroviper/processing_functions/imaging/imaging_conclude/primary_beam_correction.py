@@ -1,5 +1,7 @@
 """Primary beam correction of the restored sky image."""
 
+from astroviper.utils.param_docs import shares_param_docs
+
 
 def correct_sky_by_primary_beam(
     img_xds,
@@ -187,3 +189,115 @@ def correct_sky_by_primary_beam(
     )
 
     return pd.DataFrame({"T_correct_sky_by_primary_beam": [time.time() - start]})
+
+
+@shares_param_docs
+def correct_restored_image(
+    restored,
+    primary_beam,
+    primary_beam_limit,
+    model=None,
+    beam_fit_params=None,
+    cell_size=None,
+    *,
+    fft_backend,
+    processing_function_threads,
+):
+    """The primary beam corrected image from the restored one that a run kept.
+
+    With ``P`` the (power) primary beam, ``M`` the model and ``B`` the restoring beam it is::
+
+        (M / P) * B + (restored - M * B) / P
+
+    The second term is the residual in the form in which the restoration has added it, also
+    after a change to a given restoring beam. Where the primary beam changes across the
+    restoring beam this is not the restored image divided by the primary beam: for a source
+    at half of the beam of an antenna of 25 m at 3 GHz the two differ by up to 0.3 % of its
+    peak with a restoring beam of 3 arcsec.
+
+    Parameters
+    ----------
+    restored : numpy.ndarray, [..., n_l, n_m]
+        In Jy/beam.
+    primary_beam : numpy.ndarray
+        With a shape that can be broadcast to that of the restored image.
+    primary_beam_limit : float
+        The corrected image is NaN where the primary beam is below it.
+    model : numpy.ndarray, optional
+        In Jy/pixel, with a shape as the primary beam. ``None`` (default): it is not known,
+        and the restored image is divided by the primary beam. Q and U of the model and of
+        the restored image must refer to the axes with which the image was restored: those
+        of a run with beam models are turned to north at each pixel afterwards
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north.turn_linear_polarization`
+        turns them back).
+    beam_fit_params : numpy.ndarray, [..., 3], optional
+        ``[major, minor, position angle]`` of the restoring beams in radians, needed with a
+        model. NaN for a plane without a beam, whose restored image is the residual alone.
+    cell_size : float, optional
+        Of a pixel in radians, needed with a model.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+    processing_function_threads : int
+        Number of threads handed to the FFTs.
+
+    Returns
+    -------
+    numpy.ndarray, [..., n_l, n_m]
+        In Jy/beam, with the dtype of the restored image.
+
+    See Also
+    --------
+    correct_sky_by_primary_beam : The corrected image from the model and the residual.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        clean_beam_grid,
+        clean_beam_kernel_ft,
+        convolve_with_clean_beam,
+        primary_beam_corrected_plane,
+    )
+
+    leading, plane_shape = restored.shape[:-2], restored.shape[-2:]
+    primary_beam = np.broadcast_to(primary_beam, restored.shape)
+    no_model = np.zeros(1, restored.dtype)
+    if model is not None:
+        model = np.broadcast_to(model, restored.shape)
+        beam_fit_params = np.broadcast_to(beam_fit_params, (*leading, 3))
+    corrected = np.empty(restored.shape, restored.dtype)
+    # {beam: its transform}, the last one: the planes of a channel have the same beam.
+    kernels = {}
+    for index in np.ndindex(leading):
+        residual, model_plane, kernel_ft = restored[index], no_model, None
+        if model is not None and model[index].any():
+            beam = tuple(beam_fit_params[index])
+            if beam not in kernels:
+                kernels = {
+                    beam: clean_beam_kernel_ft(
+                        beam,
+                        *clean_beam_grid(beam, plane_shape, cell_size, model),
+                        cell_size,
+                        restored.dtype,
+                        processing_function_threads,
+                        fft_backend,
+                    )
+                }
+            kernel_ft = kernels[beam]
+        if kernel_ft is not None:
+            model_plane = model[index].astype(restored.dtype, copy=False)
+            residual = residual - convolve_with_clean_beam(
+                model_plane, kernel_ft, processing_function_threads, fft_backend
+            )
+        primary_beam_corrected_plane(
+            primary_beam[index],
+            primary_beam_limit,
+            model_plane,
+            residual,
+            kernel_ft,
+            processing_function_threads,
+            corrected[index],
+            fft_backend,
+        )
+    return corrected

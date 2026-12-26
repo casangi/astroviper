@@ -12,6 +12,7 @@ from tests.utils.imaging_runs import (
     images_of_a_run,
     report_of,
     summary_of,
+    table_with,
 )
 from tests.utils.reports import RecordedReport
 
@@ -51,6 +52,7 @@ from tests.utils.reports import RecordedReport
             [
                 "summary",
                 "images_channel_2",
+                "largest_value_over_the_channels",
                 "residual_against_noise",
                 "statistics_of_the_residual",
             ],
@@ -105,14 +107,20 @@ def test_images_that_a_run_may_leave_out(options, without, figures):
     assert summary["Deconvolution"].startswith("none")
 
 
-def test_channels_without_data():
+@pytest.mark.parametrize("given_beam", [None, np.array([1e-4, 1e-4, 0.0])])
+def test_channels_without_data(given_beam):
     """The summary names them with their frequencies, they get no figure, and every curve
-    over the channels has a gap there."""
+    over the channels has a gap there, which the figure tells. Their restoring beam, which
+    is that of another channel, is not shown as a fit."""
     xds = images_of_a_run(n_channels=4)
     for name in ("SKY_RESIDUAL", "SKY_RESTORED", "SKY_MODEL"):
         xds[name][:, 1:3] = 0.0
+    xds["BEAM_FIT_PARAMS_SKY_RESTORED"][:, 3] *= 0.8
+    left_out = ["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"]
+    if given_beam is None:
+        left_out.append("BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION")
     document, notes = all_sections(
-        report_of(xds.drop_vars("SKY_RESTORED_PRIMARY_BEAM_CORRECTED"))
+        report_of(xds.drop_vars(left_out), given_beam=given_beam)
     )
     summary = summary_of(document)
     assert (
@@ -122,16 +130,27 @@ def test_channels_without_data():
     figures = figures_of(document)
     shown = [name for name in figures if name.startswith("images_channel")]
     assert shown == ["images_channel_0", "images_channel_3"]
-    for name in ("spectra_of_the_sources", "statistics_of_the_residual"):
+    for name in (
+        "spectra_of_the_sources",
+        "statistics_of_the_residual",
+        "beams_of_the_channels",
+    ):
+        texts = " ".join(figure_texts(figures[name]))
+        assert "Channels 1 to 2 (3.1 to 3.2 GHz) have no data." in texts, name
         curves = [
             np.ma.filled(np.ma.masked_invalid(line.get_ydata()), np.nan)
             for ax in figures[name].axes
             for line in ax.lines
             if len(line.get_ydata()) == 4
         ]
-        assert len(curves) >= 4
+        assert len(curves) >= 3
         for curve in curves:
             assert np.isfinite(curve).tolist() == [True, False, False, True], name
+    table = table_with(document, "major axis")
+    assert table["major axis (arcsec)"].isna().tolist() == [False, True, True, False]
+    if given_beam is not None:
+        texts = " ".join(text for (text,) in document.arguments("text"))
+        assert "contains the fitted beam of every channel with data." in texts
 
 
 def test_a_section_that_fails_leaves_the_others():

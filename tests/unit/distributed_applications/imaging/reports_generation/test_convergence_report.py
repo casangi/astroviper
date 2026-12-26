@@ -1,6 +1,8 @@
 """Unit tests for the sections on the deconvolution
 (astroviper.distributed_applications.imaging.reports_generation.convergence_report)."""
 
+import types
+
 import numpy as np
 import pytest
 
@@ -9,11 +11,14 @@ from astroviper.distributed_applications.imaging.reports_generation import (
 )
 from tests.utils.figures import figure_texts
 from tests.utils.imaging_runs import (
+    ARCSEC,
     NOISE,
+    RESTORED,
     SIZE,
     SOURCES,
     SPECTRUM,
     WIDTH,
+    column_with,
     deconvolution_record,
     figures_of,
     images_of_a_run,
@@ -140,7 +145,7 @@ def test_problems_and_the_end_of_the_deconvolution_in_words():
     times_noise = round(1.0 / 4**3 / NOISE, -1)
     assert words(problem) == (
         "Stokes Q of all 3 channels and Stokes I of 1 of the 3 channels stopped at the "
-        "limit of the iterations; the largest residual in the mask is still "
+        "limit of the iterations; the largest residual in the cleaned area is still "
         f"{times_noise:.0f} × the noise."
     )
     text = convergence_report.deconvolution_sentence(
@@ -151,11 +156,53 @@ def test_problems_and_the_end_of_the_deconvolution_in_words():
         "because: threshold reached (I in 2 of 3 channels), limit of the iterations "
         "reached (Q; I in 1 of 3 channels)."
     )
+    # In the 500 pixels of three masks noise alone hardly passes 5 times itself, in the
+    # 16,384 pixels of three images 5.2 times. A limit that leaves only noise is no problem.
+    for n_pixels, code, end in (
+        (500, 1, "is still 5.1 × the noise."),
+        (SIZE**2, 1, ""),
+        (SIZE**2, 5, "is 5.1 × the noise, which noise alone can reach."),
+    ):
+        record = deconvolution_record(
+            3,
+            "I",
+            stop_code_imaging=lambda *_, code=code: code,
+            peakres=lambda *_: [1.0, 0.1, 5.1 * NOISE],
+            masksum=lambda *_, n_pixels=n_pixels: [n_pixels] * 3,
+        )
+        problem = convergence_report.open_planes_problem(
+            {"deconvolution": record}, images
+        )
+        assert words(problem).endswith(end) and bool(problem) == bool(end)
     done = deconvolution_record(3, "IQ", stop_code_imaging=lambda *_: 2)
     assert convergence_report.open_planes_problem({"deconvolution": done}, images) == ""
     assert "without a deconvolution" in convergence_report.deconvolution_sentence(
         {}, None, images
     )
+
+
+def test_a_mask_without_a_pixel_has_no_statistics():
+    """The record has 0 for the statistics of its pixels: the tables have no value."""
+    record = deconvolution_record(
+        stokes="IQ",
+        n_cycles=2,
+        masksum=lambda pol, channel: [0, 0] if pol else [40, 50],
+        start_peakres=lambda pol, channel: [0.0, 0.0] if pol else [1.0, 0.1],
+        peakres=lambda pol, channel: [0.0, 0.0] if pol else [0.1, 2e-3],
+        start_rms_outside_mask=lambda *_: [1e-3, 1e-3],
+    )
+    run = report_of(images_of_a_run(1, "IQ"), {"deconvolution": record})
+    document = RecordedReport()
+    run.add_convergence(document)
+    for column, of_i in (
+        ("largest residual, start", 1.0),
+        ("at the end (", 2e-3),
+        ("dirty image, peak", 1.0),
+    ):
+        values, factor = column_with(document, column)
+        np.testing.assert_allclose(factor * values, [of_i, np.nan])
+    values, factor = column_with(document, "rms outside")
+    np.testing.assert_allclose(factor * values, 1e-3)
 
 
 def test_mask_without_a_pixel_has_no_picture():
@@ -172,6 +219,31 @@ def test_mask_without_a_pixel_has_no_picture():
         )
         assert is_told == (not chosen.any())
         assert ("clean_mask" in figures_of(document)) == bool(chosen.any())
+
+
+@pytest.mark.parametrize("beam_was_given", [False, True])
+def test_mask_over_the_residual_of_a_run_without_a_restored_image(beam_was_given):
+    """The ellipse is then the beam of the residual, which a given restoring beam does not
+    change."""
+    xds = images_of_a_run(1)
+    mask = 1.0 * (xds["SKY_RESTORED"] > 0.5)
+    run = report_of(
+        xds.assign(MASK=mask).drop_vars([name for name in RESTORED if name in xds]),
+        {"deconvolution": deconvolution_record()},
+    )
+    name = "restoring beam, 6"
+    if beam_was_given:
+        name = "fitted beam, 5 × 4"
+        run.images.restored_noise = types.SimpleNamespace(
+            beam_of_residual=lambda _: np.array([5 * ARCSEC, 4 * ARCSEC, 0.0])
+        )
+    document = RecordedReport()
+    run.add_convergence(document)
+    assert not document.arguments("note"), document.arguments("note")
+    title, _, explanation, *_ = figure_texts(figures_of(document)["clean_mask"])
+    assert title == "The clean mask over the residual"
+    explanation = explanation.replace("\N{NO-BREAK SPACE}", " ")
+    assert f"Ellipse at the lower left: {name} arcsec" in explanation
 
 
 def test_planes_without_an_iteration():

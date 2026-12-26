@@ -15,12 +15,12 @@ tasks); and at its end the time the report itself took
 in folds (:meth:`Report.fold`); a report as ``"pdf"`` names them only.
 
 The report of an output store ``cube.img.zarr`` is ``cube.img_report.html`` (or
-``.pdf``) next to it, and the products a report makes with other distributed
-applications are kept in ``cube.img_report_files`` (:func:`report_path`,
-:func:`report_files_directory`), with every figure of the report as a PNG file in
-``cube.img_report_files/figures``, for memos and web pages, and also as a PDF file
-if the caller asks for it (:meth:`Report.figure`); a ``"notebook"`` report is
-displayed in the calling Jupyter notebook and writes no file.
+``.pdf``) next to it (:func:`report_path`). Every figure of the report is a PNG file in
+``cube.img_report_files/figures``, for memos and web pages, and also a PDF file if the
+caller asks for it (:meth:`Report.figure`). ``cube.img_report_files``
+(:func:`report_files_directory`) also holds the trace of the kernels of a run
+(:func:`report_kernels`), and what a report makes with other distributed applications. A
+``"notebook"`` report is displayed in the calling Jupyter notebook and writes no file.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from astroviper.distributed_applications.reports.figure_style import (
     FIGURE_WIDTH,
     count_text,
     in_report_style,
+    keep_together,
     number_text,
     power_text,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "REPORT_FORMATS",
     "Report",
     "add_dataset_tables",
+    "add_full_paths",
     "add_kernels_section",
     "add_parameters_section",
     "add_processing_section",
@@ -67,6 +69,7 @@ __all__ = [
     "report_kernels",
     "report_name",
     "report_path",
+    "without_directories",
 ]
 
 REPORT_FORMATS = ("html", "pdf", "notebook")
@@ -126,7 +129,9 @@ _CSS = """
 .astroviper-report .tree {font-size: 12px; margin: 4px 0 8px 0;}
 @media (max-width: 600px) {
 .astroviper-report {padding: 10px;}
-.astroviper-report .words {min-width: 0;}
+.astroviper-report .long {min-width: 7em;}
+.astroviper-report .words {min-width: 9em;}
+.astroviper-report .groups .words {min-width: 0;}
 .astroviper-report .groups, .astroviper-report .groups tbody {display: block;}
 .astroviper-report .groups thead {display: none;}
 .astroviper-report .groups tr {display: flex; flex-wrap: wrap;}
@@ -731,21 +736,19 @@ def _table_columns(frame, number):
 def _html_table(columns, groups=False):
     """The columns of :func:`_table_columns` as an HTML table in its box, numbers to the
     right. The long words of a column with long texts can be broken, but the column keeps
-    some width."""
+    some width, as one with a long name does on a narrow screen."""
     kinds = [
-        ' class="number"'
-        if numeric
-        else ' class="words"'
-        if max(map(len, texts), default=0) > 24
-        else ""
+        "number" if numeric else "words" if max(map(len, texts), default=0) > 24 else ""
         for _, texts, numeric, _ in columns
     ]
 
     def cell(tag, text, kind):
-        return f"<{tag}{kind}>{html.escape(text)}</{tag}>"
+        kind = f' class="{kind}"' if kind else ""
+        return f"<{tag}{kind}>{html.escape(keep_together(text))}</{tag}>"
 
     head = "".join(
-        cell("th", column[0], kind) for column, kind in zip(columns, kinds, strict=True)
+        cell("th", name, f"{kind} long".strip() if len(name) > 36 else kind)
+        for (name, *_), kind in zip(columns, kinds, strict=True)
     )
     rows = (
         "".join(
@@ -1013,17 +1016,43 @@ def _by_value(dictionary):
     return {value: ", ".join(names) for value, names in keys.items()}
 
 
-def _without_directories(value, found):
-    """A parameter value with the :func:`file_name` in the place of each full path, which
-    goes to the list ``found``."""
+def without_directories(value, found):
+    """A parameter value with the :func:`file_name` in the place of each full path: a report
+    that somebody shares has these only where :func:`add_full_paths` writes them.
+
+    Parameters
+    ----------
+    value : object
+    found : list of str
+        The full paths are added to it.
+    """
     if isinstance(value, (str, os.PathLike)) and os.path.isabs(value):
         found.append(str(value))
         return file_name(value)
     if isinstance(value, dict):
-        return {key: _without_directories(item, found) for key, item in value.items()}
+        return {key: without_directories(item, found) for key, item in value.items()}
     if type(value) in (list, tuple):
-        return type(value)(_without_directories(item, found) for item in value)
+        return type(value)(without_directories(item, found) for item in value)
     return value
+
+
+def add_full_paths(document, paths):
+    """Add a fold with the full paths of the files that a report names, if there are any.
+
+    Parameters
+    ----------
+    document : Report
+    paths : iterable of str
+        As :func:`without_directories` finds them.
+    """
+    import pandas as pd
+
+    paths = sorted(set(paths))
+    if not paths:
+        return
+    names = pd.Index(map(file_name, paths), name="name")
+    with document.fold("The full paths of the files"):
+        document.table(pd.DataFrame({"path": paths}, index=names))
 
 
 def _parameters_table(parameters, name):
@@ -1082,7 +1111,7 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
     for name, value in parameters.items():
         default = (defaults or {}).get(name, inspect.Parameter.empty)
         (at_default if _is_default(value, default) else given)[name] = value
-    given = _without_directories(given, paths)
+    given = without_directories(given, paths)
     if given:
         with document.fold("The parameters that the call set", in_pdf=True):
             document.table(_parameters_table(given, "parameter"), groups=True)
@@ -1100,14 +1129,7 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
             document.table(
                 _parameters_table(at_default, "parameter (default)"), groups=True
             )
-    if paths:
-        paths = sorted(set(paths))
-        with document.fold("The full paths of the files"):
-            document.table(
-                pd.DataFrame(
-                    {"path": paths}, index=pd.Index(map(file_name, paths), name="name")
-                )
-            )
+    add_full_paths(document, paths)
 
 
 def _kernel_trace_summary(directory, start=None, end=None):
@@ -1470,16 +1492,29 @@ def _add_dataset_tables(document, dataset, name):
         )
 
 
-def add_schema_check(document, issues, what):
-    """Add the result of an XRADIO schema check (its ``SchemaIssues``): a sentence, and
-    the messages in a fold."""
+def add_schema_check(
+    document, issues, what, meaning="It is complete, and XRADIO can read it."
+):
+    """Add the result of an XRADIO schema check: a sentence if there is nothing to tell, else
+    a fold with what differs from the schema.
+
+    Parameters
+    ----------
+    document : Report
+    issues : xradio.schema.SchemaIssues
+    what : str
+        What was checked, with a capital letter.
+    meaning : str, optional
+        What the differences mean for a reader, a sentence.
+    """
     if not len(issues):
         document.text(f"{what} conforms to its XRADIO schema.")
         return
-    document.text(
-        f"{what} differs from its XRADIO schema at {count_text(len(issues), 'places')}."
-    )
-    with document.fold("The messages of the check against the schema"):
+    with document.fold("The check against the schema of XRADIO"):
+        document.text(
+            f"{what} differs from its XRADIO schema at "
+            f"{count_text(len(issues), 'places')}. {meaning}"
+        )
         document.preformatted(
             "\n".join(repr(issue)[:300] for issue in list(issues)[:50])
             + ("\n..." if len(issues) > 50 else "")
@@ -1492,6 +1527,9 @@ MAX_TIMING_ROWS = 20
 
 # The times of fewer tasks have no distribution that is worth a figure.
 MIN_TASKS_OF_A_DISTRIBUTION = 10
+# The figures of the processing of fewer tasks stand in a fold: the sentences above them say
+# the same.
+MIN_TASKS_WITH_FIGURES = 4
 
 
 def _timing_frame_table(frame):
@@ -1574,6 +1612,7 @@ def add_processing_section(
     (:func:`~astroviper.distributed_applications.reports.resource_plots.plot_cluster_resource_usage`,
     :func:`~astroviper.distributed_applications.reports.resource_plots.plot_core_resource_usage`,
     :func:`~astroviper.distributed_applications.reports.resource_plots.plot_task_resource_usage`).
+    A run with fewer than :data:`MIN_TASKS_WITH_FIGURES` tasks has the figures in a fold.
     Then the numbers in folds: the performance measures
     (:func:`~astroviper.distributed_applications.reports.resource_plots.performance_measures`), the
     compute resources that the run recorded, and the timing of the application's own steps
@@ -1611,15 +1650,9 @@ def add_processing_section(
     from astroviper.distributed_applications.reports.resource_plots import (
         IMAGING_TASK_STREAM_COLUMNS,
         performance_measures,
-        phase_name,
-        plot_task_phase_times,
-        plot_task_stream,
-        plot_task_time_distribution,
     )
     from astroviper.utils.timing import (
         format_timing_summary,
-        node_task_phase_columns,
-        node_task_phase_totals,
         node_task_timing_table,
     )
 
@@ -1644,66 +1677,13 @@ def add_processing_section(
         )
     )
 
-    document.subsection("Task stream")
-    figure, printed = captured(
-        plot_task_stream,
-        return_dict,
-        timing_phases=timing_phases,
-        task_columns=task_columns,
-    )
-    if figure is None:
-        document.note("Task stream: " + (printed or "not recorded."))
-    else:
-        document.figure(figure, "task_stream")
-        if printed:  # nothing with logging.disable
-            with document.fold("The numbers of the task stream"):
-                document.preformatted(printed)
-
-    document.subsection("Task times")
-    figures = []
-    if len(frame) >= MIN_TASKS_OF_A_DISTRIBUTION:
-        figures.append(
-            (
-                "Task time distribution",
-                "task_times",
-                None,
-                captured(
-                    plot_task_time_distribution, return_dict, task_columns=task_columns
-                ),
-            )
+    fold = contextlib.nullcontext()
+    if 0 < len(frame) < MIN_TASKS_WITH_FIGURES:
+        fold = document.fold("The figures of the processing")
+    with fold:
+        _add_processing_figures(
+            document, return_dict, timing_phases, task_columns, node_task_timing_phases
         )
-    phase_columns = caption = None
-    if node_task_timing_phases is not None:
-        # The phases no task spent time in are named, not drawn.
-        totals = node_task_phase_totals(frame, node_task_timing_phases)
-        phase_columns = node_task_phase_columns(frame, node_task_timing_phases)
-        idle = [title for title in phase_columns if not (totals[title] > 0).any()]
-        if len(idle) < len(phase_columns):  # else the plot draws them all
-            phase_columns = {
-                title: column
-                for title, column in phase_columns.items()
-                if title not in idle
-            }
-        if idle:
-            names = ", ".join(map(phase_name, idle))
-            caption = f"Steps in which no task spent time: {names}."
-    phase_times = captured(
-        plot_task_phase_times,
-        return_dict,
-        columns=phase_columns,
-        statistic="median",
-        layout="grouped",
-        task_columns=task_columns,
-    )
-    figures.append(("Task phase times", "task_steps", caption, phase_times))
-    for title, name, caption, (figure, printed) in figures:
-        if figure is None:
-            document.note(f"{title}: " + (printed or "not recorded."))
-        else:
-            document.figure(figure, name, caption=caption)
-
-    document.subsection("Resources")
-    _add_resource_figures(document, return_dict)
 
     document.subsection("The numbers")
     if measures is None:
@@ -1793,6 +1773,84 @@ def add_processing_section(
             + ": every column but the series of the resource monitor.",
             float_format="{:.6g}",
         )
+
+
+def _add_processing_figures(
+    document, return_dict, timing_phases, task_columns, node_task_timing_phases
+):
+    """The figures of :func:`add_processing_section`, which has the same parameters."""
+    from astroviper.distributed_applications.reports.resource_plots import (
+        phase_name,
+        plot_task_phase_times,
+        plot_task_stream,
+        plot_task_time_distribution,
+    )
+    from astroviper.utils.timing import (
+        node_task_phase_columns,
+        node_task_phase_totals,
+    )
+
+    frame = return_dict["timing_node_tasks"]
+    document.subsection("Task stream")
+    figure, printed = captured(
+        plot_task_stream,
+        return_dict,
+        timing_phases=timing_phases,
+        task_columns=task_columns,
+    )
+    if figure is None:
+        document.note("Task stream: " + (printed or "not recorded."))
+    else:
+        document.figure(figure, "task_stream")
+        if printed:  # nothing with logging.disable
+            with document.fold("The numbers of the task stream"):
+                document.preformatted(printed)
+
+    document.subsection("Task times")
+    figures = []
+    if len(frame) >= MIN_TASKS_OF_A_DISTRIBUTION:
+        figures.append(
+            (
+                "Task time distribution",
+                "task_times",
+                None,
+                captured(
+                    plot_task_time_distribution, return_dict, task_columns=task_columns
+                ),
+            )
+        )
+    phase_columns = caption = None
+    if node_task_timing_phases is not None:
+        # The phases no task spent time in are named, not drawn.
+        totals = node_task_phase_totals(frame, node_task_timing_phases)
+        phase_columns = node_task_phase_columns(frame, node_task_timing_phases)
+        idle = [title for title in phase_columns if not (totals[title] > 0).any()]
+        if len(idle) < len(phase_columns):  # else the plot draws them all
+            phase_columns = {
+                title: column
+                for title, column in phase_columns.items()
+                if title not in idle
+            }
+        if idle:
+            names = ", ".join(map(phase_name, idle))
+            caption = f"Steps in which no task spent time: {names}."
+    phase_times = captured(
+        plot_task_phase_times,
+        return_dict,
+        columns=phase_columns,
+        statistic="median",
+        layout="grouped",
+        task_columns=task_columns,
+    )
+    figures.append(("Task phase times", "task_steps", caption, phase_times))
+    for title, name, caption, (figure, printed) in figures:
+        if figure is None:
+            document.note(f"{title}: " + (printed or "not recorded."))
+        else:
+            document.figure(figure, name, caption=caption)
+
+    document.subsection("Resources")
+    _add_resource_figures(document, return_dict)
 
 
 def _processing_text(timing, task_times, task_name, measures, compute_resources):

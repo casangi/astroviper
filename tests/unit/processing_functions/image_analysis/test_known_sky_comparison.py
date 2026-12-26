@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 import xarray as xr
 from astropy.coordinates import SkyCoord
+from scipy.special import erf
 from xradio.image import make_empty_sky_image
 
 from astroviper.processing_functions.image_analysis.known_sky_comparison import (
@@ -13,6 +14,7 @@ from astroviper.processing_functions.image_analysis.known_sky_comparison import 
     brightest_compact_sources,
     brightest_extended_source,
     check_known_sky_grid,
+    compare_with_image,
     compare_with_known_sky,
     comparison_of_region,
     convolve_with_restoring_beam,
@@ -20,10 +22,13 @@ from astroviper.processing_functions.image_analysis.known_sky_comparison import 
     known_point_sources,
     known_sky_error_statistics,
     known_sky_on_image,
+    mean_of_the_point_sources,
     polarization_angle_error,
     region_of_emission,
     rms_at_angular_scales,
     shared_pixels,
+    values_at_places,
+    with_pixels_around,
     without_compact_sources,
 )
 from astroviper.processing_functions.simulation import stokes_sky_model_cube
@@ -362,6 +367,110 @@ def test_point_sources_between_the_pixels(corrected, size):
         assert np.nanmax(np.abs(alone["ERROR"])) > 0.15
 
 
+@pytest.mark.parametrize("corrected", [False, True])
+def test_pixels_that_hold_the_integrals_of_an_extended_source(corrected):
+    """With the beam they give its exact image, though they are the sky smoothed by a pixel.
+    A model that holds its brightness at the centres of the pixels has no error, either."""
+    size, offset, flux = (120, 130), (3.3, -7.8), (2.0, 0.2, 0.0, -0.1)
+    widths = np.array([4.0, 5.0])  # along l and m, in pixels
+    sides = [
+        (np.arange(n + 1) - n // 2 - 0.5 - place) * 2.0 * np.sqrt(np.log(2.0)) / width
+        for n, place, width in zip(size, (-offset[0], offset[1]), widths, strict=True)
+    ]
+    along_l, along_m = (0.5 * np.diff(erf(side)) for side in sides)
+    sky_xds = empty_sky(size)
+    sky_xds["SKY"] = (
+        ("frequency", "polarization", "l", "m"),
+        np.einsum("f,p,l,m->fplm", SPECTRUM, flux, along_l, along_m),
+    )
+    img_xds = images(corrected)
+    img_xds["PRIMARY_BEAM"][:] = 0.5
+    options = {"primary_beam_corrected": corrected, **FFT}
+    for channel, beam in enumerate(BEAMS):
+        of_channel = SPECTRUM[channel] * np.array(flux)[:, None, None]
+        shape, height = image_of_a_gaussian(beam, widths)
+        img_xds["SKY_RESTORED"][0, channel] = (
+            (1.0 if corrected else 0.5) * of_channel * height * beam_at(offset, shape)
+        )
+        at_the_centres = beam_at(offset, (widths[1], widths[0], 0.0))
+        at_the_centres *= 4.0 * np.log(2.0) / np.pi / widths.prod()
+        img_xds["SKY_MODEL"][0, channel] = 0.5 * of_channel * at_the_centres
+        planes = img_xds.isel(time=0, frequency=channel)
+        around = with_pixels_around(planes, sky_xds, beam[0] * CELL)
+        sky = known_sky_on_image(sky_xds["SKY"][channel], around)
+        comparison = compare_with_known_sky(
+            planes, sky, pixels_hold_integrals=True, **options
+        )
+        for name in ("ERROR", "MODEL_ERROR"):
+            assert np.abs(comparison[name]).max() < 1e-8
+        # Taken for point sources they are too faint.
+        alone = compare_with_known_sky(planes, sky, **options)
+        for name in ("ERROR", "MODEL_ERROR"):
+            assert 0.01 < float(alone[name].max()) < 0.02
+
+
+def image_of_a_gaussian(beam, widths):
+    """The shape of a Gaussian source with ``widths`` along l and m in an image with a
+    ``beam``, as :func:`beam_at` takes it, and its height for a source of 1 Jy."""
+    major, minor, angle = beam
+    along = np.array([np.sin(angle), np.cos(angle)])
+    across = np.array([np.cos(angle), -np.sin(angle)])
+    squares, axes = np.linalg.eigh(
+        major**2 * np.outer(along, along)
+        + minor**2 * np.outer(across, across)
+        + np.diag(widths**2)
+    )
+    shape = (*np.sqrt(squares[::-1]), np.arctan2(*axes[:, 1]))
+    return shape, major * minor / np.sqrt(squares.prod())
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_known_sky_beyond_the_edge_of_the_image(corrected):
+    """The restoring beam brings a part of the flux of sources beside the image into it,
+    times the primary beam at the edge, but not over the opposite edge."""
+    beside = (((52, 10), (0.9, 0.2, 0.0, 0.0)), ((-30, -44), (0.7, 0.0, 0.1, 0.0)))
+    img_xds, sky_xds = images(corrected), known_sky((160, 140))
+    for (east, north), flux in beside:
+        pixel = (slice(None), slice(None), 80 - east, 70 + north)
+        sky_xds["SKY"].values[0][pixel] = np.outer(SPECTRUM, flux)
+    level = 1.0 if corrected else 0.5
+    img_xds["PRIMARY_BEAM"][:] = 0.5
+    img_xds["SKY_RESTORED"][:] = level * expected_sky(True, (*SOURCES, *beside))
+    options = {"primary_beam_corrected": corrected, **FFT}
+    for channel, beam in enumerate(BEAMS):
+        planes = img_xds.isel(time=0, frequency=channel)
+        around = with_pixels_around(planes, sky_xds, beam[0] * CELL)
+        assert all(around.sizes[axis] > planes.sizes[axis] for axis in ("l", "m"))
+        sky = known_sky_on_image(sky_xds["SKY"][0, channel], around)
+        comparison = compare_with_known_sky(planes, sky, **options)
+        assert comparison["ERROR"].shape == (4, *SIZE)
+        assert np.abs(comparison["ERROR"]).max() < 1e-9
+        # Without these pixels the image would look wrong at its edge.
+        sky = known_sky_on_image(sky_xds["SKY"][0, channel], planes)
+        alone = compare_with_known_sky(planes, sky, **options)
+        assert np.abs(alone["ERROR"]).max() > 0.05
+    assert with_pixels_around(img_xds, known_sky((60, 58)), 1.0) is img_xds
+
+
+def test_mean_of_point_sources_at_other_places():
+    """Each source counts with its part of the mean if the planes list other places."""
+    img_xds = images(False)
+    first, second = (
+        parted(simulated_sky(SIZE, sources), img_xds, 0)[1]
+        for sources in (BETWEEN[:2], BETWEEN[1:])
+    )
+    mean = mean_of_the_point_sources([first, second])
+    planes = np.zeros((2, 4, *SIZE))
+    add_to_pixels(planes[0], mean)
+    add_to_pixels(planes[1], first, 0.5)
+    add_to_pixels(planes[1], second, 0.5)
+    np.testing.assert_allclose(planes[0], planes[1], atol=1e-15)
+    assert len(mean.places) == 5
+    same = mean_of_the_point_sources([first, first._replace(flux=3 * first.flux)])
+    np.testing.assert_allclose(same.flux, 2 * first.flux)
+    assert same.places is first.places
+
+
 def test_listed_sources_at_the_centres_of_pixels():
     """They give the same image as their pixels, also beside the edges of the image and in
     single precision; those outside of the image and unused places of the list do not
@@ -387,6 +496,51 @@ def test_listed_sources_at_the_centres_of_pixels():
     for name in ("KNOWN_SKY", "ERROR", "MODEL_ERROR"):
         assert found[name].dtype == np.float32
         np.testing.assert_allclose(found[name], expected[name], rtol=0, atol=6e-7)
+
+
+def test_values_near_pixels_that_are_not_finite():
+    """As those of a primary beam that is known only above its limit, here in the first 25
+    rows: a source near the edge gets the value at its place, too."""
+    l, m = CELL * np.arange(40), CELL * np.arange(30)  # noqa: E741
+
+    def beam(l, m):  # noqa: E741
+        return np.exp(-((l / CELL + 300.0) ** 2 + (m / CELL) ** 2) / 500.0**2)
+
+    planes = np.where(np.arange(40) < 25, beam(l[:, None], m).T, np.nan).T[None]
+    places = np.array([(10.5, 12.3), (23.5, 14.5), (24.2, 3.4), (-0.4, 29.3)]) * CELL
+    values = values_at_places(planes, places, l, m)[0]
+    expected = beam(*places.T)
+    # All pixels that the splines take are known, or the four around the place.
+    np.testing.assert_allclose(values[[0, 3]], expected[[0, 3]], rtol=1e-9)
+    np.testing.assert_allclose(values[1], expected[1], rtol=2e-6)
+    assert values[2] == planes[0, 24, 3]
+
+
+def test_fluxes_of_point_sources_between_the_pixels():
+    """A narrow beam loses a part of its height in the interpolation, 5 % at a width of 2
+    pixels: the fluxes are exact. Two sources far apart, two channels, two planes."""
+    l, m = -CELL * np.arange(60), CELL * np.arange(50)  # noqa: E741
+    places = np.array([(-14.5, 12.5), (-40.2, 35.7)]) * CELL
+    fluxes = np.array([[2.0, -0.5], [0.01, 3.0]])  # [stokes, source]
+    beams = np.array([(2.1, 2.0, 0.3), (5.0, 2.5, -1.1)]) * [CELL, CELL, 1.0]
+    distance = (
+        np.stack(np.meshgrid(l, m, indexing="ij"), axis=-1)[..., None, :] - places
+    )
+    planes = np.zeros((2, 2, len(l), len(m)))
+    for channel, (major, minor, angle) in enumerate(beams):
+        # From the north (+m) to the east (+l).
+        along = distance @ [np.sin(angle), np.cos(angle)]
+        across = distance @ [np.cos(angle), -np.sin(angle)]
+        widths = (along / major) ** 2 + (across / minor) ** 2
+        planes[channel] = np.einsum("sk,lmk->slm", fluxes, 0.5 ** (4 * widths))
+    without = values_at_places(planes, places, l, m)
+    assert without[0, 0, 0] / fluxes[0, 0] == pytest.approx(0.955, abs=0.003)
+    found = values_at_places(planes, places, l, m, beams[:, None])
+    np.testing.assert_allclose(found, [fluxes, fluxes], rtol=1e-7)
+    # The edge of the known pixels beside the first source.
+    planes[1, 0, 12] = np.nan
+    found = values_at_places(planes, places, l, m, beams[:, None])
+    np.testing.assert_allclose(found, [fluxes, fluxes], rtol=1e-7)
 
 
 def test_largest_error_as_a_multiple_of_the_noise():
@@ -494,8 +648,10 @@ def test_numbers_of_an_image_of_more_rows_than_a_block(dtype, kind):
             len(stokes) * level, dims=("l", "m"), coords=axes
         ),
     }[kind]
-    numbers = known_sky_error_statistics(comparison, noise)
-    assert numbers["polarization"].values.tolist() == [*"IQUV", LINEAR_POLARIZATION]
+    names = [*"IQUV", LINEAR_POLARIZATION]
+    clear_from = dict(zip(names, [1.0, 2.0, 1.5, 1e3, 2.5], strict=True))
+    numbers = known_sky_error_statistics(comparison, noise, clear_from)
+    assert numbers["polarization"].values.tolist() == names
     for row, group in enumerate(([0], [1], [2], [3], [1, 2])):
         for channel, is_compared in enumerate(compared):
             size = {
@@ -509,23 +665,39 @@ def test_numbers_of_an_image_of_more_rows_than_a_block(dtype, kind):
             has_noise = kind != "none"
             sought = times_noise if has_noise else size["ERROR"]
             place = np.unravel_index(np.nanargmax(sought), shape)
+            # The largest one of those above the limit, which Stokes V does not reach.
+            clear = np.where(times_noise > clear_from[names[row]], size["ERROR"], -1.0)
+            largest = place
+            if has_noise and row != 3:
+                largest = np.unravel_index(np.argmax(clear), shape)
+                assert clear[largest] > size["ERROR"][place] or kind == "number"
             expected = {
+                "N_COMPARED": np.count_nonzero(is_compared),
+                "CLEAREST_ERROR": size["ERROR"][place],
+                "CLEAREST_ERROR_PLACE": [axes["l"][place[0]], axes["m"][place[1]]],
                 "PEAK_KNOWN_SKY": size["KNOWN_SKY"][is_compared].max(),
                 "PEAK_RESTORED": size["RESTORED"][is_compared].max(),
-                "LARGEST_ERROR": size["ERROR"][place],
-                "LARGEST_ERROR_PLACE": [axes["l"][place[0]], axes["m"][place[1]]],
+                "LARGEST_ERROR": size["ERROR"][largest],
+                "LARGEST_ERROR_PLACE": [axes["l"][largest[0]], axes["m"][largest[1]]],
                 "RMS_ERROR": np.sqrt((size["ERROR"][is_compared] ** 2).mean()),
                 "LARGEST_MODEL_ERROR": np.nanmax(size["MODEL_ERROR"]),
                 "RMS_MODEL_ERROR": np.sqrt(np.nanmean(size["MODEL_ERROR"] ** 2)),
             }
             nothing = dict.fromkeys(
-                ("KNOWN_SKY_TIMES_NOISE", "LARGEST_ERROR_TIMES_NOISE", "NOISE"), np.nan
+                (
+                    "KNOWN_SKY_TIMES_NOISE",
+                    "LARGEST_ERROR_TIMES_NOISE",
+                    "CLEAREST_ERROR_TIMES_NOISE",
+                    "NOISE",
+                ),
+                np.nan,
             )
             in_noise = {
                 "KNOWN_SKY_TIMES_NOISE": np.nanmax(size["KNOWN_SKY"] / of_noise)
                 if has_noise
                 else np.nan,
-                "LARGEST_ERROR_TIMES_NOISE": times_noise[place],
+                "LARGEST_ERROR_TIMES_NOISE": times_noise[largest],
+                "CLEAREST_ERROR_TIMES_NOISE": times_noise[place],
                 "NOISE": np.sqrt(len(group)) * np.sqrt(np.nanmean(of_noise**2))
                 if has_noise
                 else np.nan,
@@ -560,7 +732,8 @@ def test_images_that_are_read_when_they_are_needed(corrected):
 
 def test_flux_that_only_the_model_has():
     """What the model holds where the known sky with the beam is fainter than the noise,
-    but not a component that is less than 5 times the noise."""
+    but not a component that is less than 5 times the noise: this counts only for the whole
+    flux in the empty sky of a plane with a clearer one."""
     img_xds, noise = images(False), 0.001
     faint = (80, 12)
     img_xds["SKY_MODEL"][(0, slice(None), 0, *faint)] += 4 * noise
@@ -576,6 +749,10 @@ def test_flux_that_only_the_model_has():
         comparison.isel(channel), img_xds["SKY_MODEL"].isel(channel), lambda _: noise
     )
     np.testing.assert_allclose(found["INVENTED_FLUX"], MODEL_ERROR, atol=1e-12)
+    in_the_empty_sky = MODEL_ERROR + [4 * noise, 0, 0, 0]
+    np.testing.assert_allclose(
+        found["FLUX_IN_THE_EMPTY_SKY"], in_the_empty_sky, atol=1e-12
+    )
     places = found["INVENTED_FLUX_PLACE"].values
     np.testing.assert_allclose(places[0], np.array(MODEL_OFFSET) * CELL)
     np.testing.assert_array_equal(np.isfinite(places[:, 0]), MODEL_ERROR > 0)
@@ -619,6 +796,11 @@ def test_region_with_its_own_peak():
     kept = comparison_of_region(empty, {"l": slice(0, 4), "m": slice(0, 4)})
     np.testing.assert_array_equal(kept["PEAK"].values[0], whole)
     np.testing.assert_array_equal(kept["ERROR"].values, empty["ERROR"].values)
+    # The whole of a large image has the same peak and is not copied.
+    everything = comparison_of_region(comparison, {"l": slice(None), "m": slice(None)})
+    xr.testing.assert_identical(everything, comparison)
+    for name in ("ERROR", "MODEL_ERROR"):
+        assert np.shares_memory(everything[name].values, comparison[name].values)
 
 
 @pytest.mark.parametrize("corrected", [False, True])
@@ -675,6 +857,49 @@ def test_image_that_was_not_restored():
     img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"][:] = np.nan
     with pytest.raises(ValueError, match="no restoring beam"):
         compare_with_known_sky(img_xds, sky, **arguments)
+
+
+def test_image_against_that_of_another_run():
+    """The other image takes the place of the known sky with the beam: the errors are what was
+    put into the image, at the pixels that both have in all planes."""
+    size = (150, 20)  # more rows than a block
+    reference = xr.DataArray(
+        np.random.default_rng(4).normal(size=(2, *size)),
+        dims=("polarization", "l", "m"),
+        coords={
+            "polarization": ["I", "Q"],
+            "l": -CELL * np.arange(size[0]),
+            "m": CELL * np.arange(size[1]),
+            "frequency": 1e9,  # of the channel
+        },
+    )
+    reference[0, 100, 7] = -50.0
+    restored = reference.copy()
+    restored[1, 120, 2] += 5.0
+    reference[1, 3, 4], restored[0, 9, 9] = np.nan, np.inf
+    compared = compare_with_image(
+        restored.transpose("m", "polarization", "l"), reference
+    )
+    assert float(compared["PEAK"]) == 50.0
+    error, both = np.zeros((2, *size)), np.ones(size, dtype=bool)
+    error[1, 120, 2] = 0.1
+    both[[3, 9], [4, 9]] = False
+    np.testing.assert_array_equal(compared["COMPARED"], both)
+    np.testing.assert_allclose(
+        compared["ERROR"], np.where(both, error, np.nan), atol=1e-14
+    )
+    np.testing.assert_array_equal(compared["KNOWN_SKY"], reference)
+    # The coordinates of the pixels, and not those of the channel.
+    assert set(compared.coords) == {"polarization", "l", "m"}
+    assert "MODEL_ERROR" not in compared
+    assert float(compare_with_image(restored, reference, 25.0)["ERROR"].max()) == 0.2
+
+    with pytest.raises(ValueError, match=r"shapes \(2, 149, 20\) and \(2, 150, 20\)"):
+        compare_with_image(restored[:, 1:], reference)
+    with pytest.raises(ValueError, match="reference is 0 wherever"):
+        compare_with_image(restored, 0.0 * reference)
+    with pytest.raises(ValueError, match="No pixel .* with the reference"):
+        compare_with_image(restored, np.nan * reference)
 
 
 def test_planes_that_only_the_image_has():

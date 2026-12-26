@@ -27,7 +27,7 @@ from astroviper.distributed_applications.reports.resource_plots import (
     plot_task_time_drift,
     plot_task_times_per_host,
 )
-from tests.utils.figures import figure_texts
+from tests.utils.figures import figure_texts, text_problems
 
 MOMENTS_COLUMNS = {
     "task": "T_moments_task",
@@ -929,6 +929,29 @@ def test_task_maps_place_tasks_by_their_chunks(tmp_path):
         tasks.iloc[:4], n_mapping_parallelism={"l": 2, "m": 2}, quantities=("cpu",)
     )
     assert len(figure.axes) == 2  # the panel and its colour bar
+
+
+def test_long_titles_of_task_maps():
+    """The title of a narrow grid is wider than it, and stands above the numbers at the end
+    of the color bar."""
+    memory = 2**30 * np.linspace(0.925, 1.0251, 6)
+    tasks = pd.DataFrame(
+        {
+            "task_id": range(6),
+            "T_image_cube_task": 1.0,
+            "time_seconds": [[0.0, 1.0]] * 6,
+            "memory_rss_bytes": [[value, value] for value in memory],
+            "cpu_seconds": [[0.0, 0.8]] * 6,
+            "read_chars": [[0, 2**20]] * 6,
+        }
+    )
+    figure = plot_task_maps(tasks, n_mapping_parallelism={"l": 3, "m": 2})
+    of_bars = [
+        {text.get_text() for text in ax.get_yticklabels()} for ax in figure.axes[4:]
+    ]
+    for numbers, highest in zip(of_bars[1:], ("1.025", "1", "80"), strict=True):
+        assert highest in numbers
+    assert text_problems(figure) == []
 
 
 def test_task_maps_refuse(logged):

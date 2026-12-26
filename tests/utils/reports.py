@@ -50,10 +50,11 @@ def html_tables(path):
     Returns
     -------
     list of dict of str to list of str
-        The texts of the cells of each column by its name.
+        The texts of the cells of each column by its name, with usual spaces.
     """
     with open(path, encoding="utf-8") as file:
-        tables = re.findall(r"<table[^>]*>.*?</table>", file.read(), flags=re.DOTALL)
+        text = file.read().replace("\N{NO-BREAK SPACE}", " ")
+    tables = re.findall(r"<table[^>]*>.*?</table>", text, flags=re.DOTALL)
     texts = [
         [[cell.text or "" for cell in row] for row in table.iter("tr")]
         for table in map(ElementTree.fromstring, tables)

@@ -86,7 +86,12 @@ def add_output_image(document, image_store, output_image_format, available):
         img_xds = xradio.image.open_image(files)
     else:
         img_xds = xradio.image.open_image(image_store)
-    add_schema_check(document, xradio.image.check_image(img_xds), "The image dataset")
+    meaning = "The images are complete, and XRADIO can read them."
+    if "taylor_term" in img_xds.dims:
+        meaning = "The images are complete; XRADIO has no schema for Taylor terms yet."
+    add_schema_check(
+        document, xradio.image.check_image(img_xds), "The image dataset", meaning
+    )
     add_dataset_tables(document, img_xds, "the image dataset")
     with document.fold("The data groups and the attributes of the image dataset"):
         _add_attributes(document, img_xds)

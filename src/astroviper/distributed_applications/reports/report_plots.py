@@ -48,6 +48,8 @@ from astroviper.distributed_applications.reports.figure_style import (
     frequency_axis,
     has_bar_below,
     image_layout,
+    image_title,
+    image_titles,
     in_report_style,
     keep_on_page,
     label_sky_axes,
@@ -87,6 +89,7 @@ __all__ = [
     "plot_cycle_convergence",
     "plot_deconvolution_summary",
     "plot_error_of_angular_scales",
+    "plot_errors_of_runs",
     "plot_fit_of_the_model",
     "plot_image_rows",
     "plot_image_statistics",
@@ -111,9 +114,8 @@ __all__ = [
     "plot_visibility_comparison",
     "point_spread_function_cross_sections",
     "end_of_scale",
+    "small_plane",
 ]
-
-RADIANS_TO_ARCSEC = 180.0 / np.pi * 3600.0
 
 # The kinds of deconvolution component, each with its style: the iteration
 # history gives every component its scale (-1 a residual-shaped component of
@@ -140,14 +142,23 @@ _FIELD_LEVEL = 0.01
 _MUCH_NOISE = 2.0
 # The sentence on pixels without a value.
 _BLANK = "Grey: pixels without a value."
-# So many rows of an image are looked at at a time, without a copy of the image.
-_ROWS_OF_A_BLOCK = 64
+# The largest error at an angular scale that is drawn, a part of the true sky.
+_LARGEST_PART = 10.0
 # The end of the sentence on a beam that is too small to be drawn.
-_SMALL_BEAM = "is too small to be drawn."
+_SMALL_BEAM = "too small to be drawn."
 # Two groups of errors that are so many times as large as each other have two scales.
 _VERY_DIFFERENT = 5.0
-# An image where less than this part of the dots is not 0 has only single points.
+# An image where less than this part of the dots is not 0 has only single points. Each is
+# drawn at least as this part of the longer side of the image wide.
 _SINGLE_POINTS = 0.02
+_WIDTH_OF_A_POINT = 1.0 / 60.0
+# A value looks like 0 up to this part of the way from 0 to the end of the scale of colors.
+_LOOKS_LIKE_ZERO = 0.1
+# Of circles with names that are closer than this, in inches, only the first one is drawn.
+_CIRCLES_TOUCH = 0.14
+# The scale of an image with both signs ends at least at so many times what noise alone
+# gives in most of its dots.
+_TIMES_TYPICAL_NOISE = 2.0
 # A threshold.
 _LEVEL = {"color": INK, "linestyle": (0, (4, 2)), "linewidth": 1.0}
 # Points without a line.
@@ -267,6 +278,7 @@ def plot_sky_images(
     max_columns=2,
     blank=_BLANK,
     tallest=4.2,
+    whole_frame=None,
 ):
     """Images of one region of the sky, each with its own color bar.
 
@@ -290,6 +302,10 @@ def plot_sky_images(
           electric field, where the linear polarization is above 5 times the noise (a
           number or an image; ``None`` if it is not known) and above 1 % of its largest
           value;
+        - ``"has_noise"``, false for an image without noise, such as the true sky, whose
+          ``"noise"`` is that of the image beside it;
+        - ``"noise_name"``, what the noise is for the sentences (default ``"the noise"``),
+          ``"the rms of the residual"`` for data without noise;
         - ``"circles"``, places ``[n, 2]`` (l and m in radians) with a small circle, for
           sources of one pixel in a large image;
         - ``"beam"``, that of this image if it is another one than that of the figure,
@@ -298,7 +314,13 @@ def plot_sky_images(
         - ``"relative_noise"``, an image of the noise at each pixel as a multiple of the
           smallest one, for an image whose noise grows to its edge: a dotted line is drawn
           where it is 2, and the scale ends at the largest value inside of this line;
-        - ``"note"``, a text written over the image in a corner without a mark.
+        - ``"block"``, for a plane that :func:`small_plane` has made: the pixels along each
+          axis that one of its values stands for;
+        - ``"n_planes"``, for a plane that has at each pixel the value farthest from 0 of so
+          many planes, and ``"beam_width"``, the mean width of their beams in radians if
+          none is drawn: for the sentence on the noise in such a plane;
+        - ``"note"``, a text written over the image in a corner without a mark, and
+          ``"free_places"``, other places ``[n, 2]`` (l and m in radians) that it leaves free.
     l, m : array_like
         Coordinates of the pixels in radians.
     title, subtitle, explanation : str, optional
@@ -315,6 +337,11 @@ def plot_sky_images(
     tallest : float, optional
         The largest height of an image in inches
         (:func:`~astroviper.distributed_applications.reports.figure_style.image_layout`).
+    whole_frame : SkyFrame, optional
+        For a figure of a part of an image: that of the whole image
+        (:func:`~astroviper.distributed_applications.reports.figure_style.sky_frame`), whose
+        unit the place of the middle of the part gets. By default it has the unit in which
+        it is a short number.
 
     Returns
     -------
@@ -338,9 +365,9 @@ def plot_sky_images(
     for ax, panel in zip(axes.flat, panels, strict=False):
         size = (width, height, aspect)
         drawn.append(_draw_panel(figure, ax, panel, frame, size, beam))
-        panel_title(ax, panel["title"], width + 0.6)
+        image_title(ax, panel["title"], width)
     label_sky_axes(axes, frame, (width, height))
-    notes = _notes_on_images(drawn, frame, panels, beam, beam_name, blank)
+    notes = _notes_on_images(drawn, frame, panels, beam, beam_name, blank, whole_frame)
     explanation = " ".join([*([explanation] if explanation else []), *notes])
     finish_figure(figure, title, _with_stretch(subtitle, frame), explanation or None)
     return figure
@@ -363,9 +390,12 @@ def plot_image_rows(
     beam=None,
     columns=None,
     blank=_BLANK,
+    one_bar=False,
+    beam_name="restoring beam",
+    whole_frame=None,
 ):
-    """Rows of images, each image with its own color bar: several images of each Stokes
-    plane, or the whole image and a part of it.
+    """Rows of images, each image or each row with its own color bar: several images of each
+    Stokes plane, the whole image and a part of it, or the same images of several runs.
 
     Parameters
     ----------
@@ -373,10 +403,14 @@ def plot_image_rows(
         ``"panels"``, dicts as for :func:`plot_sky_images`, at most three and as many in
         each row; ``"l"`` and ``"m"``, the coordinates of the pixels of the row in
         radians; and optionally ``"name"``, the words at the left of the row.
-    title, subtitle, explanation, beam, blank
+    title, subtitle, explanation, beam, blank, beam_name, whole_frame
         As for :func:`plot_sky_images`.
     columns : list of str, optional
         The titles of the columns. The images have titles of their own without them.
+    one_bar : bool, optional
+        True: one color bar at the right of each row, which leaves more room for the
+        images. The panels of a row then have the same ``"signed"``, ``"stretch"``,
+        ``"noise"``, ``"unit"``, ``"quantity"`` and ``"limit"``, which must be given.
 
     Returns
     -------
@@ -386,17 +420,13 @@ def plot_image_rows(
     frames = [sky_frame(row["l"], row["m"]) for row in rows]
     one_region = all(frame == frames[0] for frame in frames)
     has_names = any(row.get("name") for row in rows)
-    room = (6.85 - 0.2 * has_names) / n_columns
-    height = min(7.4 / len(rows) - (0.12 if one_region else 0.4), 4.4)
-    sizes = [_size_with_bar(frame, room, height) for frame in frames]
-    # The title of the axis, or the color bar below a very low image, takes some room.
-    heights = [max(size[1], 0.95) for size in sizes]
+    sizes = _sizes_in_rows(frames, n_columns, has_names, one_bar)
     figure, axes = page_figure(
-        sum(heights) + (0.12 if one_region else 0.4) * len(rows) + 0.5,
+        _height_of_rows(rows, frames, sizes, columns, one_bar),
         len(rows),
         n_columns,
         compress=True,
-        height_ratios=heights,
+        height_ratios=[size[1] for size in sizes],
     )
     _make_room_for_words(figure, min(size[0] for size in sizes))
     drawn, notes = [], []
@@ -404,32 +434,100 @@ def plot_image_rows(
         for ax in row_axes[len(row["panels"]) :]:
             ax.set_visible(False)
         of_row = [
-            _draw_panel(figure, ax, panel, frame, size, beam)
+            _draw_panel(figure, ax, panel, frame, size, beam, not one_bar)
             for ax, panel in zip(row_axes, row["panels"], strict=False)
         ]
+        if one_bar:
+            _add_bar_of_a_row(figure, row_axes, row["panels"], size)
         for ax, panel in zip(row_axes, row["panels"], strict=False):
             if columns is None and "title" in panel:
-                panel_title(ax, panel["title"], size[0] + 0.6)
+                image_title(ax, panel["title"], size[0])
         if not one_region:
             label_sky_axes(row_axes[None, :], frame, size[:2])
         if row.get("name"):
             _name_row(row_axes[0], row["name"], size[1])
-        # The sentences that are the same for all rows are written once.
-        for note in _notes_on_images(of_row, frame, row["panels"], beam, blank=blank):
-            if note not in notes and not note.startswith("Each dot"):
+        # The sentences that are the same for all rows are written once, and those on
+        # blocks of pixels for all rows together.
+        of_blocks = _block_notes(of_row)
+        for note in _notes_on_images(
+            of_row, frame, row["panels"], beam, beam_name, blank, whole_frame
+        ):
+            if note not in notes and note not in of_blocks:
                 notes.append(note)
         drawn += of_row
     if any(panel.has_beam for panel in drawn):
         notes = [note for note in notes if not note.endswith(_SMALL_BEAM)]
     if one_region:
         label_sky_axes(axes, frames[0], sizes[0][:2])
-    for ax, text in zip(axes[0], columns or (), strict=False):
-        panel_title(ax, text, sizes[0][0] + 0.6, weight="bold")
+    if columns is not None:
+        beside = 0.0 if one_bar else 0.6
+        image_titles(axes[0], columns, sizes[0][0], beside, weight="bold")
     explanation = " ".join(
         [*([explanation] if explanation else []), *notes, *_block_notes(drawn)]
     )
     finish_figure(figure, title, _with_stretch(subtitle, *frames), explanation or None)
     return figure
+
+
+def _sizes_in_rows(frames, n_columns, has_names, one_bar):
+    """The size (:func:`size_in_box`) of the images of each row of
+    :func:`plot_image_rows`. The columns are as wide as the narrowest image."""
+    one_region = all(frame == frames[0] for frame in frames)
+    room = 6.85 - 0.2 * has_names
+    height = min(7.4 / len(frames) - (0.12 if one_region else 0.4), 4.4)
+    if one_bar:
+        width = min((room - 0.78) / n_columns - 0.1, 4.4)
+        sizes = [size_in_box(frame, width, height) for frame in frames]
+    else:
+        sizes = [_size_with_bar(frame, room / n_columns, height) for frame in frames]
+    narrowest = min(size[0] for size in sizes)
+    return [
+        size_in_box(frame, narrowest, size[1])
+        for frame, size in zip(frames, sizes, strict=True)
+    ]
+
+
+def small_plane(plane, l, m, n_rows, n_columns, beam=None):  # noqa: E741
+    """An image with as many values as a figure of :func:`plot_image_rows` shows of it: rows
+    of one region with names, and one color bar for each row. So the images of several runs
+    need not be in memory together.
+
+    Parameters
+    ----------
+    plane : array_like, [n_l, n_m], or CalculatedPlane
+    l, m : array_like
+        Coordinates of the pixels in radians.
+    n_rows, n_columns : int
+        Of the figure.
+    beam : array_like, [3], optional
+        In radians, as for the figure.
+
+    Returns
+    -------
+    dict
+        The entries ``"plane"`` and ``"block"`` of a panel.
+    """
+    frame = sky_frame(l, m)
+    width, height, _ = _sizes_in_rows([frame] * n_rows, n_columns, True, True)[0]
+    plane, block = reduce_plane(plane, width, height, dots_per_inch(beam, frame, width))
+    return {"plane": np.array(plane), "block": block}
+
+
+def _add_bar_of_a_row(figure, row_axes, panels, size):
+    """The color bar at the right of a row of :func:`plot_image_rows` whose images have one
+    scale, or below a very low one."""
+    axes = list(row_axes[: len(panels)])
+    first = panels[0]
+    _, unit = brightness_unit(first["limit"], first.get("unit", "Jy/beam"))
+    label = first.get("quantity", "Brightness") + (f" ({unit})" if unit else "")
+    # The one with the largest value tells whether some lie beyond the scale.
+    image = max(
+        (ax.images[0] for ax in axes),
+        key=lambda image: np.ma.max(np.ma.abs(image.get_array())),
+    )
+    width, height, _ = size
+    bar = add_color_bar(figure, image, axes, label, height, len(axes) * width)
+    bar.ax.set_visible(first["limit"] > 0)
 
 
 def _height_of_images(n_rows, size, titles, frame):
@@ -442,6 +540,29 @@ def _height_of_images(n_rows, size, titles, frame):
     above = max(wrap_text(title, width + 0.6).count("\n") for title in titles)
     label = wrap_text(f"Offset to the east ({frame.unit})", label_width(width))
     return n_rows * (height + 0.2 + 0.14 * above) + 0.35 + 0.14 * label.count("\n")
+
+
+def _height_of_rows(rows, frames, sizes, columns, one_bar):
+    """Inches of the figure of :func:`plot_image_rows` with images of these ``sizes``."""
+    one_region = all(frame == frames[0] for frame in frames)
+    beside = 0.0 if one_bar else 0.6
+    total = 0.5
+    for index, (row, frame, size) in enumerate(zip(rows, frames, sizes, strict=True)):
+        width, height = size[:2]
+        n_panels = len(row["panels"])
+        words = 0.12 if one_region else 0.4
+        if has_bar_below(width * (n_panels if one_bar else 1), height):
+            words += 0.55
+        total += max(height + words, 0.75)  # the label of the vertical axis
+        titles = [panel.get("title", "") for panel in row["panels"]]
+        if columns is not None:
+            titles = columns if index == 0 else []
+        lines = [wrap_text(title, max(width + beside, 0.9)) for title in titles]
+        total += 0.14 * max((text.count("\n") for text in lines), default=0)
+        if not one_region or index == len(rows) - 1:
+            label = f"Offset to the east ({frame.unit})"
+            total += 0.14 * wrap_text(label, label_width(width)).count("\n")
+    return total
 
 
 def _make_room_for_words(figure, width):
@@ -480,74 +601,122 @@ def _name_row(ax, name, height):
 
 
 class _Drawn(NamedTuple):
-    """What :func:`_draw_panel` drew: an image in blocks of so many pixels, pixels without
-    a value, lines along the electric field, the beam, and the line where the noise is
-    :data:`_MUCH_NOISE` times the smallest one."""
+    """What :func:`_draw_panel` drew: an image in blocks of so many pixels, which can be
+    those of single points; pixels without a value, lines along the electric field, the
+    beam, and the line where the noise is :data:`_MUCH_NOISE` times the smallest one; the
+    names of circles that would touch, the first of which is drawn; and the multiple of the
+    noise that noise alone gives in most dots with this noise in words, or ``None``."""
 
     block: int
+    has_points: bool
     has_blank: bool
     n_lines: int
     has_beam: bool
     has_much_noise: bool
+    groups: tuple
+    noise_of_a_dot: tuple | None
 
 
 def _notes_on_images(
-    drawn, frame, panels, beam=None, beam_name="restoring beam", blank=_BLANK
+    drawn,
+    frame,
+    panels,
+    beam=None,
+    beam_name="restoring beam",
+    blank=_BLANK,
+    whole_frame=None,
 ):
     """The sentences that explain what is drawn over the images of a figure.
 
-    ``drawn`` is the list of :class:`_Drawn` of the ``panels``, and ``blank`` the sentence
-    on pixels without a value.
+    ``drawn`` is the list of :class:`_Drawn` of the ``panels``, ``blank`` the sentence on
+    pixels without a value, and ``whole_frame`` the :class:`SkyFrame` whose unit the place of
+    the middle gets.
     """
     notes = []
+    named = (panel["noise_name"] for panel in panels if "noise_name" in panel)
+    noise_name = next(named, "the noise")
     if any(panel.n_lines for panel in drawn):
         noises = [
             panel["electric_field"][2]
             for panel in panels
             if panel.get("electric_field") is not None
         ]
-        above = f"{_FIELD_TIMES_NOISE:g} times the noise and above "
+        above = f"{_FIELD_TIMES_NOISE:g} times {noise_name} and above "
         notes.append(
             "White lines: direction of the electric field, where the linear polarization "
             f"is above {'' if noises[0] is None else above}{100 * _FIELD_LEVEL:g} % of "
             "its largest value; all have the same length."
         )
-    if beam is not None and any(panel.has_beam for panel in drawn):
+    is_drawn = any(panel.has_beam for panel in drawn)
+    if beam is not None and any(panel.get("has_beam", True) for panel in panels):
         beams = {beam_name: beam}
         for panel, look in zip(panels, drawn, strict=True):
-            if panel.get("beam") is not None and look.has_beam:
+            if panel.get("beam") is not None and look.has_beam == is_drawn:
                 beams[panel["beam_name"]] = panel["beam"]
-        names = [f"{name}, {beam_text(shown)}" for name, shown in beams.items()]
-        notes.append(f"Ellipse at the lower left: {'; '.join(names)}.")
-    elif beam is not None and any(panel.get("has_beam", True) for panel in panels):
-        notes.append(f"The {beam_name} ({beam_text(beam)}) {_SMALL_BEAM}")
+        if is_drawn:
+            names = [f"{name}, {beam_text(shown)}" for name, shown in beams.items()]
+            notes.append(f"Ellipse at the lower left: {'; '.join(names)}.")
+        else:
+            names = [f"{name} ({beam_text(shown)})" for name, shown in beams.items()]
+            names = f"{', '.join(names)} {'is' if len(names) == 1 else 'are'}"
+            notes.append(f"The {names} {_SMALL_BEAM}")
     if any(panel.has_much_noise for panel in drawn):
+        side = "outside of it"
+        if frame.origin != (0.0, 0.0):
+            side = "beyond it, away from the centre of the image,"
         notes.append(
-            f"Dotted line: outside of it the noise is more than {_MUCH_NOISE:g} times the "
+            f"Dotted line: {side} {noise_name} is more than {_MUCH_NOISE:g} times the "
             "smallest one, and the values can lie beyond the scale of colors."
         )
     if frame.origin != (0.0, 0.0):
         notes.append(
-            f"The middle is {place_text(*frame.origin)} of the image, east is on the left "
-            "and north is up."
+            f"The middle is {place_text(*frame.origin, whole_frame)} of the image, east is "
+            "on the left and north is up."
         )
     if any(panel.has_blank for panel in drawn):
         notes.append(blank)
+    groups = dict.fromkeys(group for panel in drawn for group in panel.groups)
+    if groups:
+        named = "; ".join(
+            f"{group[0]} for {', '.join(group[:-1])} and {group[-1]}"
+            for group in groups
+        )
+        notes.insert(
+            0, f"Of circles that would touch, only the first one is drawn: {named}."
+        )
     notes += _block_notes(drawn)
     return notes
 
 
 def _block_notes(drawn):
-    """The sentence on images that are drawn in blocks of pixels, if there are any."""
-    blocks = {panel.block for panel in drawn}
-    block = max(blocks)
-    if block == 1:
-        return []
-    return [
-        "Each dot of an image is the value farthest from zero, with its sign, of "
-        f"{'up to ' if len(blocks) > 1 else ''}{block} \N{MULTIPLICATION SIGN} {block} "
-        "pixels."
-    ]
+    """The sentences on images that are drawn in blocks of pixels, if there are any."""
+    notes = []
+    blocks = {panel.block for panel in drawn if not panel.has_points}
+    block = max(blocks, default=1)
+    if block > 1:
+        notes.append(
+            "Each dot of an image is the value farthest from zero, with its sign, of "
+            f"{'up to ' if len(blocks) > 1 else ''}{block} \N{MULTIPLICATION SIGN} "
+            f"{block} pixels."
+        )
+    noises = [panel.noise_of_a_dot for panel in drawn if panel.noise_of_a_dot]
+    if noises:
+        times_noise, noise = (np.array(values) for values in zip(*noises, strict=True))
+        factor, unit = brightness_unit(noise.max())
+        # One number if they are the same.
+        ends = [number_text(factor * end, 3) for end in (noise.min(), noise.max())]
+        notes.append(
+            f"Noise alone gives about \N{PLUS-MINUS SIGN}{times_noise.max():.1f} "
+            f"\N{MULTIPLICATION SIGN} the noise in {'such a dot' if block > 1 else 'a dot'}; "
+            f"the noise is {' to '.join(dict.fromkeys(ends))} {unit}."
+        )
+    points = max((panel.block for panel in drawn if panel.has_points), default=1)
+    if points > 1:
+        notes.append(
+            f"Single pixels with a value are drawn as dots of {points} "
+            f"\N{MULTIPLICATION SIGN} {points} pixels, so that they can be seen."
+        )
+    return notes
 
 
 def _draw_panel(
@@ -578,9 +747,20 @@ def _draw_panel(
     if signed is None:
         lowest = value_range.lowest
         signed = lowest < 0 and -lowest >= panel.get("signed_from", 0.3) * largest
+    drawn, block = reduce_plane(plane, width, height, dots_per_inch(beam, frame, width))
+    # The points of a model get dots that can be seen.
+    has_points = _has_only_points(drawn, signed, panel)
+    if has_points:
+        dots = 1.0 / (_WIDTH_OF_A_POINT * max(width, height))
+        drawn, block = reduce_plane(plane, width, height, min(dots, FIGURE_DPI))
+    block *= panel.get("block", 1)
+    noise = panel.get("noise")
+    times_noise = None if has_points else _noise_of_a_dot(panel, block, beam, frame)
     limit = panel.get("limit")
     if limit is None and value_range.has_much_noise:
         limit = largest or None
+    if signed and times_noise is not None and color_bar:
+        limit = max(limit or largest, _TIMES_TYPICAL_NOISE * times_noise * noise)
     unit = panel.get("unit", "Jy/beam")
     if limit is None and not signed:
         reference, factor, label = value_unit(value_range.ends, unit)
@@ -588,12 +768,7 @@ def _draw_panel(
         reference = 0.0
         factor, name = brightness_unit(limit or largest, unit)
         label = f" ({name})" if name else ""
-    drawn, block = reduce_plane(plane, width, height, dots_per_inch(beam, frame, width))
-    if block > 1 and 0 < np.count_nonzero(drawn) < _SINGLE_POINTS * drawn.size:
-        # The points of a model get dots that can be seen.
-        drawn, block = reduce_plane(plane, width, height, FIGURE_DPI / 3)
     drawn = (drawn - reference) * factor
-    noise = panel.get("noise")
     scale = color_scale(
         drawn,
         signed,
@@ -630,17 +805,30 @@ def _draw_panel(
             (width, height),
         )
     marks = panel.get("marks", ())
-    circles, places = (
+    circles, places, free_places = (
         (np.reshape(points, (-1, 2)) - frame.origin) * frame.factor
-        for points in (panel.get("circles", ()), [mark[:2] for mark in marks])
+        for points in (
+            panel.get("circles", ()),
+            [mark[:2] for mark in marks],
+            panel.get("free_places", ()),
+        )
     )
     circles = circles[_in_image(ax, circles)]
     is_shown = _in_image(ax, places)
     if len(circles):
         _draw_circles(ax, circles, signed, panel.get("circle_size", 8.0))
+    groups = ()
     if is_shown.any():
         places = places[is_shown]
         names = [mark[2] for mark, shown in zip(marks, is_shown, strict=True) if shown]
+        members = _circles_that_touch(_inches(ax, places, (width, height)))
+        groups = tuple(
+            tuple(names[k] for k in group) for group in members if len(group) > 1
+        )
+        places, names = (
+            places[[group[0] for group in members]],
+            [names[group[0]] for group in members],
+        )
         _draw_circles(ax, places, signed)
         _name_circles(ax, places, names, circles, (width, height))
     note = panel.get("note")
@@ -649,11 +837,75 @@ def _draw_panel(
     elif not value_range.has_value:
         note = "0 in all pixels"
     if note:
-        marked = np.concatenate([circles, places])
+        marked = np.concatenate([circles, places, free_places])
         note = wrap_text(note, 0.9 * width)
         plate(ax, note, *_free_corner(ax, marked, has_beam, note, (width, height)))
-    has_blank = value_range.n_finite < np.prod(plane.shape)
-    return _Drawn(block, has_blank, n_lines, has_beam, value_range.has_much_noise)
+    is_known = times_noise is not None and unit == "Jy/beam"
+    return _Drawn(
+        block,
+        has_points,
+        value_range.n_finite < np.prod(plane.shape),
+        n_lines,
+        has_beam,
+        value_range.has_much_noise,
+        groups,
+        (times_noise, float(noise)) if is_known else None,
+    )
+
+
+def _has_only_points(drawn, signed, panel):
+    """Whether an image shows nothing but single points: hardly any dot is not 0 or, in an
+    image without the beam such as a model, looks different from 0 in the scale of colors."""
+    is_seen = drawn
+    if not panel.get("has_beam", True):
+        norm = color_scale(
+            drawn,
+            signed,
+            panel.get("stretch", "linear"),
+            panel.get("limit"),
+            panel.get("noise"),
+        )["norm"]
+        zero, end = norm(0.0), norm(norm.vmax)
+        is_seen = np.abs(norm(drawn) - zero) > _LOOKS_LIKE_ZERO * (end - zero)
+    return 0 < np.count_nonzero(is_seen) < _SINGLE_POINTS * drawn.size
+
+
+def _noise_of_a_dot(panel, block, beam, frame):
+    """The multiple of the noise that noise alone gives in most of the dots of a panel, each
+    the value farthest from zero of ``block`` x ``block`` pixels; ``None`` for an image with
+    a dot for each pixel, or without a noise."""
+    from astroviper.processing_functions.image_analysis.noise_peaks import (
+        typical_noise_of_a_block,
+    )
+
+    noise, n_planes = panel.get("noise"), panel.get("n_planes", 1)
+    if block * n_planes == 1 or not noise or not panel.get("has_noise", True):
+        return None
+    first_l, last_l, _, _ = frame.extent
+    # Of the image, not of a smaller one that small_plane has made.
+    n_pixels = panel["plane"].shape[0] * panel.get("block", 1)
+    pixel = abs(last_l - first_l) / n_pixels
+    width = panel.get("beam_width", np.nan)
+    if beam is not None:
+        width = float(np.sqrt(beam[0] * beam[1]))
+    return typical_noise_of_a_block(block, width * frame.factor / pixel, n_planes)
+
+
+def _circles_that_touch(places):
+    """The circles that one circle stands for, a list of lists of their numbers: those of
+    the ``places`` ``[n, 2]`` in inches that would touch the circle of an earlier place."""
+    groups = []
+    for number, place in enumerate(places):
+        near = [
+            group
+            for group in groups
+            if np.hypot(*(place - places[group[0]])) < _CIRCLES_TOUCH
+        ]
+        if near:
+            near[0].append(number)
+        else:
+            groups.append([number])
+    return groups
 
 
 def end_of_scale(plane, relative_noise=None):
@@ -696,11 +948,14 @@ class _Range(NamedTuple):
 def _range_of(plane, relative_noise=None):
     """The :class:`_Range` of an image in memory or a calculated one, without a copy of
     it."""
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        blocks_of_rows,
+    )
+
     if relative_noise is not None:
         relative_noise = np.asarray(relative_noise)
     n_finite, n_chosen, ends, of_chosen = 0, 0, [], [0.0]
-    for start in range(0, plane.shape[0], _ROWS_OF_A_BLOCK):
-        rows = slice(start, start + _ROWS_OF_A_BLOCK)
+    for rows in blocks_of_rows(plane.shape[0]):
         values = rows_of(plane, rows)
         finite = np.isfinite(values)
         values = values[finite]
@@ -729,14 +984,17 @@ def _is_polarized(stokes_q, stokes_u, noise):
     """The pixels ``[n_l, n_m]`` where the linear polarization is bright enough for a line
     along the electric field: above :data:`_FIELD_LEVEL` of its largest value and, unless
     the ``noise`` is ``None``, :data:`_FIELD_TIMES_NOISE` times this number or plane."""
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        blocks_of_rows,
+    )
+
     polarized = CalculatedPlane(
         stokes_q.shape,
         lambda rows: np.hypot(rows_of(stokes_q, rows), rows_of(stokes_u, rows)),
     )
     level = _FIELD_LEVEL * _range_of(polarized).highest
     is_bright = np.empty(polarized.shape, dtype=bool)
-    for start in range(0, len(is_bright), _ROWS_OF_A_BLOCK):
-        rows = slice(start, start + _ROWS_OF_A_BLOCK)
+    for rows in blocks_of_rows(len(is_bright)):
         least = level
         if noise is not None:
             # No line where the noise is not known.
@@ -780,11 +1038,12 @@ def _in_image(ax, places):
 
 
 def _draw_circles(ax, places, on_white, size=8.0):
-    """Circles with a diameter of ``size`` points about places in the units of the axes,
-    with the colors of :func:`_draw_contour`."""
+    """Circles with a diameter of ``size`` points about places in the units of the axes:
+    dark on a signed image and light on another one, with a rim of the other color, so that
+    they are seen on each color of the image."""
     from matplotlib.patheffects import Normal, Stroke
 
-    rim = [] if on_white else [Stroke(linewidth=1.9, foreground="black"), Normal()]
+    rim = Stroke(linewidth=1.9, foreground="white" if on_white else "black")
     ax.plot(
         places[:, 0],
         places[:, 1],
@@ -794,7 +1053,7 @@ def _draw_circles(ax, places, on_white, size=8.0):
         markerfacecolor="none",
         markeredgecolor=INK if on_white else "white",
         markeredgewidth=0.9,
-        path_effects=rim,
+        path_effects=[rim, Normal()],
         scalex=False,
         scaley=False,
         # That about a place at the edge of the image is drawn whole.
@@ -802,18 +1061,21 @@ def _draw_circles(ax, places, on_white, size=8.0):
     )
 
 
+def _inches(ax, points, size):
+    """Places ``[n, 2]`` in the units of the axes as inches from the lower left corner of
+    an image of ``size`` inches."""
+    low = np.array([ax.get_xlim()[0], ax.get_ylim()[0]])
+    high = np.array([ax.get_xlim()[1], ax.get_ylim()[1]])
+    return (np.reshape(points, (-1, 2)) - low) / (high - low) * size
+
+
 def _name_circles(ax, places, names, others, size):
     """Write short names beside the circles of :func:`_draw_circles` in an image of
     ``size`` inches, away from its edges, from each other and from the ``others``."""
-    low = np.array([ax.get_xlim()[0], ax.get_ylim()[0]])
-    high = np.array([ax.get_xlim()[1], ax.get_ylim()[1]])
-
-    def inches(points):
-        return (np.reshape(points, (-1, 2)) - low) / (high - low) * size
-
-    taken = np.concatenate([inches(places), inches(others)])
+    shown = _inches(ax, places, size)
+    taken = np.concatenate([shown, _inches(ax, others, size)])
     sides = np.array([(1, 0), (-1, 0), (0, 1), (0, -1)])
-    for place, at, name in zip(places, inches(places), names, strict=True):
+    for place, at, name in zip(places, shown, names, strict=True):
         away = taken[np.hypot(*(taken - at).T) > 0.03]
         middles = at + 0.15 * sides
         free = np.minimum(middles, size - middles).min(axis=1)
@@ -951,17 +1213,29 @@ def plot_sources(
     """
     n_columns = max(len(source["panels"]) for source in sources)
     size = min(7.0 / n_columns - 0.85, 2.2)
-    # With room for the heading and the titles of each row, and for the numbers and the
-    # names of the axes below the last one.
-    figure, axes = page_figure(
-        len(sources) * (size + 0.45) + 0.4, len(sources), n_columns, compress=True
-    )
-    drawn, headings = [], []
-    for row, (row_axes, source) in enumerate(zip(axes, sources, strict=True)):
-        frame = sky_frame(
+    frames = [
+        sky_frame(
             np.asarray(source["l"]) - source["centre"][0],
             np.asarray(source["m"]) - source["centre"][1],
         )
+        for source in sources
+    ]
+    # The name of the axes to the east stands below the last of the rows with one unit.
+    is_last_with_unit = [
+        row + 1 == len(frames) or frames[row + 1].unit != frame.unit
+        for row, frame in enumerate(frames)
+    ]
+    # With room for the heading and the titles of each row, and for the numbers and the
+    # names of the axes below the last one.
+    figure, axes = page_figure(
+        len(sources) * (size + 0.45) + 0.23 + 0.17 * sum(is_last_with_unit),
+        len(sources),
+        n_columns,
+        compress=True,
+    )
+    drawn, headings = [], []
+    for row, (row_axes, source) in enumerate(zip(axes, sources, strict=True)):
+        frame = frames[row]
         for ax in row_axes[len(source["panels"]) :]:
             ax.set_visible(False)
         for ax, panel in zip(row_axes, source["panels"], strict=False):
@@ -988,7 +1262,7 @@ def plot_sources(
             )
             headings[-1].set_in_layout(text is not heading)
         row_axes[0].set_ylabel(f"To the north ({frame.unit})")
-        if row + 1 == len(sources):
+        if is_last_with_unit[row]:
             for ax in row_axes[: len(source["panels"])]:
                 ax.set_xlabel(f"To the east ({frame.unit})")
     notes = [explanation] if explanation else []
@@ -1086,7 +1360,7 @@ def plot_phase_centers(
         drawn.append(
             _draw_panel(figure, ax, panel, frame, size, beam, bar_height=height)
         )
-        panel_title(ax, panel["title"], width + 0.6)
+        image_title(ax, panel["title"], width)
         show_region(ax, region, (width, height))
     label_sky_axes(axes, region, (width, height))
     if region != frame:
@@ -1295,6 +1569,7 @@ def plot_mask(
     unit="Jy/beam",
     beam=None,  # noqa: E741
     blank=_BLANK,
+    beam_name="restoring beam",
     **look,
 ):
     """The clean mask as a line over an image.
@@ -1306,7 +1581,7 @@ def plot_mask(
         0 to 1; the line is at 0.5.
     l, m : array_like
         Coordinates of the pixels in radians.
-    title, subtitle, beam, blank
+    title, subtitle, beam, blank, beam_name
         As for :func:`plot_sky_images`.
     unit : str, optional
         Of ``image``.
@@ -1334,7 +1609,7 @@ def plot_mask(
         + ("the whole image." if inside == 1.0 else "no pixel of the image.")
     )
     return plot_sky_images(
-        [panel], l, m, title, subtitle, explanation, beam, blank=blank
+        [panel], l, m, title, subtitle, explanation, beam, beam_name, blank=blank
     )
 
 
@@ -1357,6 +1632,7 @@ def plot_known_sky_comparison(
     circles=(),
     one_scale=True,
     error_unit=None,
+    whole_frame=None,
 ):
     """The known sky with the restoring beam, the restored image and the error of the
     image side by side, one row for each quantity.
@@ -1370,8 +1646,8 @@ def plot_known_sky_comparison(
         :class:`~astroviper.distributed_applications.reports.figure_style.CalculatedPlane`.
         And optionally
 
-        - ``"signed"``, ``"stretch"`` and ``"noise"`` as in a panel of
-          :func:`plot_sky_images`;
+        - ``"signed"``, ``"stretch"``, ``"noise"``, ``"noise_name"`` and ``"has_noise"``,
+          which is for the restored image, as in a panel of :func:`plot_sky_images`;
         - ``"at_least"``, a value that the scale reaches also if the images do not;
         - ``"relative_noise"``, that entry of a panel for all three images;
         - ``"electric_field"``, that entry of a panel for each of the two images;
@@ -1380,7 +1656,7 @@ def plot_known_sky_comparison(
           in radians of a circle there. ``explanation`` tells what it is.
     l, m : array_like
         Coordinates of the pixels in radians.
-    title, subtitle, explanation, beam
+    title, subtitle, explanation, beam, whole_frame
         As for :func:`plot_sky_images`.
     blank : str, optional
         The sentence on pixels without a value.
@@ -1439,6 +1715,8 @@ def plot_known_sky_comparison(
         shown = [
             {
                 "plane": plane,
+                "has_noise": plane is row["restored"] and row.get("has_noise", True),
+                "noise_name": row.get("noise_name", "the noise"),
                 "signed": row.get("signed", False),
                 "stretch": row.get("stretch", "linear"),
                 "noise": noise,
@@ -1494,7 +1772,9 @@ def plot_known_sky_comparison(
     for ax, row in zip(axes[:, 0], rows, strict=True):
         _name_row(ax, row["name"], height)
     notes = [explanation] if explanation else []
-    notes += _notes_on_images(drawn, frame, panels, beam, blank=blank)
+    notes += _notes_on_images(
+        drawn, frame, panels, beam, blank=blank, whole_frame=whole_frame
+    )
     finish_figure(figure, title, _with_stretch(subtitle, frame), " ".join(notes))
     return figure
 
@@ -1547,8 +1827,8 @@ def plot_known_sky_errors(
         The largest error: a multiple of the noise if ``clear_from`` is given, else a part
         of the peak. NaN for a channel that was not compared.
     rms, noise : array_like, [n_frequency, n_stokes]
-        The rms of the error and of the noise of the image as parts of the peak; NaN where
-        they are not known.
+        The rms of the error and of the measured noise of the image as parts of the peak; NaN
+        where they are not known.
     title, subtitle, explanation : str, optional
     noise_of_weights : array_like, [n_frequency, n_stokes], optional
         The noise that the weights of the visibilities give, a part of the peak.
@@ -1564,7 +1844,6 @@ def plot_known_sky_errors(
     from matplotlib.lines import Line2D
 
     shape = (len(frequency), len(stokes))
-    second = _second_look(len(frequency))
     # Without marks, whatever the number of channels.
     dashed = {"color": INK, "linestyle": (0, (4, 2)), "linewidth": 0.8}
     lines = [(largest, "main")]
@@ -1574,12 +1853,12 @@ def plot_known_sky_errors(
     rows = [(name, lines)]
     handles = [Line2D([], [], color=MUTED, linewidth=1.2, label="error")]
     lines = [(rms, "main")]
-    for values, name, look in (
-        (noise, "noise of the image", second),
-        (noise_of_weights, "noise that the weights give", dashed),
+    for values, name, kind, look in (
+        (noise, "measured noise of the image", "second", _second_look(len(frequency))),
+        (noise_of_weights, "noise that the weights give", dashed, dashed),
     ):
         if values is not None and np.isfinite(values).any():
-            lines.append((values, look))
+            lines.append((values, kind))
             handles.append(Line2D([], [], label=name, **look))
     rows.append(("Rms of F", lines))
     panels = []
@@ -1606,6 +1885,125 @@ def plot_known_sky_errors(
     finish_figure(
         figure, title, subtitle, explanation, handles if len(handles) > 1 else None
     )
+    return figure
+
+
+@in_report_style
+def plot_errors_of_runs(
+    runs,
+    planes,
+    largest,
+    rms,
+    noise,
+    title,
+    subtitle=None,
+    explanation=None,
+    name="F",
+    in_noise=None,
+):
+    """The errors of several runs of the same data, in a row for each run.
+
+    Parameters
+    ----------
+    runs : list of str
+        Their names, from top to bottom.
+    planes : list of str
+        As ``"Stokes I"`` or ``"Linear polarization"``.
+    largest, rms, noise : array_like, [n_runs, n_planes]
+        The largest and the rms error, and the noise of the image, all as parts of the peak;
+        NaN where they are not known.
+    title, subtitle, explanation : str, optional
+    name : str, optional
+        What the errors are called at the axis.
+    in_noise : array_like of bool, [n_runs, n_planes], optional
+        Where the largest error can be a peak of the noise: it is not drawn, but "in the
+        noise" stands there. ``explanation`` tells what that means.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    from matplotlib.lines import Line2D
+
+    largest, rms, noise = (
+        np.asarray(values, dtype=np.float64) for values in (largest, rms, noise)
+    )
+    if in_noise is None:
+        in_noise = np.zeros(largest.shape, dtype=bool)
+    largest = np.where(in_noise, np.nan, largest)
+    drawn = np.concatenate([largest, rms, noise])
+    drawn = drawn[drawn > 0]
+    factor, unit = part_unit(drawn.max(initial=0.0))
+    line = 0.14  # inches from plane to plane
+    row = len(planes) * line + 0.1
+    figure, axes = page_figure(row * len(runs) + 0.4)
+    ax = axes[0, 0]
+    low, high = (drawn.min() / 1.3, drawn.max()) if drawn.size else (0.1, 1.0)
+    # The room of the texts beside the largest errors.
+    high *= (high / low) ** (0.18 if np.any(in_noise) else 0.12)
+    filled, open_, stroke = (
+        {"linestyle": "none", "markersize": size} for size in (4.5, 4.5, 9.0)
+    )
+    # Taller than the symbols and above them: the rms error is often that of the noise.
+    stroke |= {"marker": "|", "color": MUTED, "markeredgewidth": 1.3, "zorder": 4}
+    for number in range(len(runs)):
+        if number:
+            ax.axhline(number - 0.5, **GRID)
+        for index, plane in enumerate(planes):
+            style = stokes_style(plane.removeprefix("Stokes "), index)
+            color, marker = style["color"], style["marker"]
+            y = number + (index - 0.5 * (len(planes) - 1)) * line / row
+            values = [v[number, index] * factor for v in (largest, rms, noise)]
+            shown = [value if value > 0 else np.nan for value in values]
+            ax.plot(shown[:2], [y, y], color=color, linewidth=0.8, alpha=0.6)
+            ax.plot(shown[2], y, **stroke)
+            ax.plot(shown[1], y, marker=marker, color=color, mfc="white", **open_)
+            ax.plot(shown[0], y, marker=marker, color=color, **filled)
+            at = shown[0] if values[0] > 0 else low * factor
+            text = f"{number_text(values[0], 2)}\N{NO-BREAK SPACE}{unit}"
+            # As parts of the axis, which is about 5 inches wide.
+            length = (0.1 + 0.07 * len(text)) / 5.0
+            if at < values[2] < at * (high / low) ** length:
+                at = values[2]  # The mark of the noise would lie in the text.
+            if in_noise[number][index]:
+                at = np.nanmax([*shown[1:], low * factor])
+                text = "in the noise"
+            if np.isfinite(values[0]) or in_noise[number][index]:
+                ax.annotate(
+                    text,
+                    (at, y),
+                    (5.0, -0.5),
+                    textcoords="offset points",
+                    va="center",
+                    fontsize=TEXT_SIZE,
+                    color=INK,
+                )
+    ax.set_xlim(low * factor, high * factor)
+    ax.set_ylim(len(runs) - 0.5, -0.5)
+    logarithmic_axis(ax, "x")
+    ax.set_xlabel(f"{name} ({unit})")
+    names = [wrap_text(run, 1.7) for run in runs]
+    ax.set_yticks(range(len(runs)), labels=names)
+    ax.tick_params(axis="y", length=0)
+    ax.grid(axis="x", **GRID)
+    ax.set_axisbelow(True)
+    handles = [
+        Line2D(
+            [], [], label=plane, color=style["color"], marker=style["marker"], **filled
+        )
+        for plane, style in (
+            (plane, stokes_style(plane.removeprefix("Stokes "), index))
+            for index, plane in enumerate(planes)
+        )
+    ]
+    grey = {"color": MUTED, "marker": "o"}
+    handles += [
+        Line2D([], [], label="filled: the largest", **grey, **filled),
+        Line2D([], [], label="open: the rms", mfc="white", **grey, **open_),
+    ]
+    if np.isfinite(noise).any():
+        handles.append(Line2D([], [], label="rms from the noise", **stroke))
+    finish_figure(figure, title, subtitle, explanation, handles)
     return figure
 
 
@@ -1643,24 +2041,29 @@ def plot_error_of_angular_scales(
 
     scales = np.concatenate([curve[1] for curve in curves])
     unit, factor = angle_unit(float(np.sqrt(scales.min() * scales.max())), beam=True)
-    largest = max(ratio.max() for _, _, ratio, _ in curves)
-    part_factor, part_name = part_unit(largest)
+    ratios = np.concatenate([curve[2] for curve in curves])
+    largest = float(ratios.max())
+    limit = _LARGEST_PART if ratios.min() <= _LARGEST_PART else np.inf
+    part_factor, part_name = part_unit(min(largest, limit))
+
+    def shown(ratio):
+        return np.where((ratio > 0) & (ratio <= limit), ratio, np.nan) * part_factor
+
     figure, axes = page_figure(2.5)
     ax = axes[0, 0]
     handles = []
     of_noise = {"linestyle": (0, (1, 1.5)), "linewidth": 1.2}
     for index, (stokes, scale, ratio, noise) in enumerate(curves):
         style = stokes_style(stokes, index)
-        shown = np.where(ratio > 0, ratio, np.nan) * part_factor
-        ax.plot(scale * factor, shown, markersize=3.5, linewidth=1.2, **style)
+        ax.plot(scale * factor, shown(ratio), markersize=3.5, linewidth=1.2, **style)
         handles.append(_line_handle(style, f"Stokes {stokes}"))
         if noise is not None:
-            shown = np.where(noise > 0, noise, np.nan) * part_factor
-            ax.plot(scale * factor, shown, color=style["color"], **of_noise)
-    if any(noise is not None for *_, noise in curves):
-        handles.append(Line2D([], [], color=MUTED, label="noise", **of_noise))
+            ax.plot(scale * factor, shown(noise), color=style["color"], **of_noise)
     low, high = scales.min() * factor, scales.max() * factor
     notes, marks = [explanation] if explanation else [], []
+    if any(noise is not None for *_, noise in curves):
+        handles.append(Line2D([], [], color=MUTED, label="noise", **of_noise))
+        notes.append("A line on the dotted one of its colour is noise alone.")
     if largest > 0.3:
         ax.axhline(part_factor, color=MUTED, linewidth=0.8)
         notes.append("Grey line: an error as large as the true sky, 100 %.")
@@ -1684,6 +2087,11 @@ def plot_error_of_angular_scales(
     logarithmic_axis(ax, "x")
     logarithmic_axis(ax, "y")
     bottom, top = ax.get_ylim()
+    if largest > limit:
+        notes.append(
+            f"What is above {100 * limit:.0f} % is not drawn: the true sky has hardly "
+            "anything at these scales."
+        )
     # Room for the names of the marks above the lines, each in a line of its own.
     ax.set_ylim(bottom, top * (top / bottom) ** (0.03 + 0.11 * len(marks)))
     for index, (scale, name) in enumerate(marks):
@@ -1992,11 +2400,13 @@ def plot_point_spread_function(
         "minor": "Along the minor axis",
         "diagonal": "45\N{DEGREE SIGN} from both axes",
     }
+    # Two images with their numbers and color bars fill the width of the figure.
+    widest = 2.35
     figure, axes = page_figure(
-        4.5,
+        4.42,
         # Two nested rows, each with its own widths.
         mosaic=[[[["field", "core"]]], [[list(names)]]],
-        height_ratios=[2.7, 1.6],
+        height_ratios=[2.62, 1.6],
     )
     drawn, frames = [], []
     for name, n_beams, text in (
@@ -2024,9 +2434,9 @@ def plot_point_spread_function(
         }
         if name == "core":
             panel["contours"] = [(plane, [0.5], "-")]
-        size = size_in_box(frame, 2.5, 2.5)
+        size = size_in_box(frame, widest, widest)
         frames.append(frame)
-        drawn.append(_draw_panel(figure, ax, panel, frame, size, row_height=2.5))
+        drawn.append(_draw_panel(figure, ax, panel, frame, size, row_height=widest))
         ax.set_xlabel(f"Offset to the east ({frame.unit})")
         ax.set_ylabel(f"Offset to the north ({frame.unit})")
         panel_title(ax, text, size[0] + 0.6)
@@ -2531,8 +2941,9 @@ def plot_spectra_of_sources(
     explanation=None,
     noise=None,
 ):
-    """A quantity of several sources against frequency: a panel for each source with a
-    line for each Stokes plane.
+    """A quantity of several sources against frequency: a row for each source, with the
+    first Stokes plane on the left, and with the others, which are often much fainter, in a
+    panel of their own on the right. Images of one plane have two sources in a row.
 
     Parameters
     ----------
@@ -2545,7 +2956,8 @@ def plot_spectra_of_sources(
     title, quantity, unit, subtitle, explanation
         As for :func:`plot_spectra`.
     noise : array_like, [n_source, n_frequency, n_stokes], optional
-        That of the ``values``, for a band about 0 with the largest one of the planes.
+        That of the ``values``, for a band about 0 with the largest one of the planes of a
+        panel. A band that would be narrower than a line is left out.
 
     Returns
     -------
@@ -2554,33 +2966,48 @@ def plot_spectra_of_sources(
     from matplotlib.patches import Patch
 
     values = np.asarray(values, dtype=np.float64)
-    band = None
-    if noise is not None and np.isfinite(noise).any():
-        band = np.max(np.nan_to_num(noise), axis=-1)
-        band[~(band > 0)] = np.nan
-    n_columns = min(2, len(names))
-    n_rows = int(np.ceil(len(names) / n_columns))
-    figure, axes = page_figure(1.6 * n_rows + 0.3, n_rows, n_columns)
-    for ax in axes.flat[len(names) :]:
-        ax.set_visible(False)
+    noise = np.full(values.shape, np.nan) if noise is None else np.asarray(noise)
     looks = {
         label: {**stokes_style(label, index), "linestyle": "-"}
         for index, label in enumerate(stokes)
     }
-    for index, (ax, name) in enumerate(zip(axes.flat, names, strict=False)):
-        largest = np.nanmax(np.abs(values[index]), initial=0.0)
-        factor, unit_name = brightness_unit(largest, unit)
+    panels = [(name, index, [0]) for index, name in enumerate(names)]
+    if len(stokes) > 1:
+        others = list(range(1, len(stokes)))
+        name = (
+            f"Stokes {', '.join(stokes[1:-1])}{' and ' * (len(others) > 1)}{stokes[-1]}"
+        )
+        panels = [
+            panel
+            for of_first in panels
+            for panel in (of_first, (name, of_first[1], others))
+        ]
+    n_columns = min(2, len(panels))
+    n_rows = int(np.ceil(len(panels) / n_columns))
+    figure, axes = page_figure(1.6 * n_rows + 0.3, n_rows, n_columns)
+    for ax in axes.flat[len(panels) :]:
+        ax.set_visible(False)
+    has_band = False
+    for number, (ax, (name, index, planes)) in enumerate(
+        zip(axes.flat, panels, strict=False)
+    ):
+        shown = values[index][:, planes]
+        factor, unit_name = brightness_unit(np.nanmax(np.abs(shown), initial=0.0), unit)
         x = frequency_axis(ax, frequency)
         ax.axhline(0.0, color=GRID["color"], linewidth=0.8, zorder=0)
-        if band is not None:
-            edge = band[index] * factor
-            ax.fill_between(x, -edge, edge, zorder=0.5, **_NOISE_BAND)
-        # Stokes I lies above the others.
-        for number, look in reversed(list(enumerate(looks.values()))):
-            _draw_line(ax, x, values[index, :, number] * factor, look)
+        # The first plane lies above the others.
+        for plane in reversed(planes):
+            look = looks[stokes[plane]]
+            _draw_line(ax, x, values[index, :, plane] * factor, look)
+        edge = np.max(np.nan_to_num(noise[index][:, planes]), axis=1) * factor
+        bottom, top = ax.get_ylim()
+        # A panel is about an inch high, and its lines are about a point wide.
+        if 2.0 * edge.max(initial=0.0) > 2.0 / 72.0 * (top - bottom):
+            ax.fill_between(x, -edge, edge, where=edge > 0, zorder=0.5, **_NOISE_BAND)
+            has_band = True
         panel_title(ax, name, 7.0 / n_columns - 0.7)
         ax.set_ylabel(f"{quantity}\n({unit_name})")
-        if index + n_columns < len(names):
+        if number + n_columns < len(panels):
             ax.set_xlabel("")
         _style_plot(ax)
     handles = [
@@ -2588,7 +3015,7 @@ def plot_spectra_of_sources(
         for label, look in looks.items()
     ]
     handles = handles if len(stokes) > 1 else []
-    if band is not None:
+    if has_band:
         handles.append(Patch(label="\N{PLUS-MINUS SIGN} the noise", **_NOISE_BAND))
     finish_figure(figure, title, subtitle, explanation, handles or None)
     return figure
@@ -4361,7 +4788,12 @@ _HISTOGRAM_STEP = 0.25
 
 @in_report_style
 def plot_residual_histograms(
-    planes, title, subtitle=None, explanation=None, unit="Jy/beam"
+    planes,
+    title,
+    subtitle=None,
+    explanation=None,
+    unit="Jy/beam",
+    noise_name="noise",
 ):
     """The distribution of the pixels of residual images against that of noise.
 
@@ -4376,6 +4808,8 @@ def plot_residual_histograms(
         For :func:`~astroviper.distributed_applications.reports.figure_style.finish_figure`.
     unit : str, optional
         Of the residuals.
+    noise_name : str, optional
+        What the texts call the noise of the residuals, ``"rms"`` for data without noise.
 
     Returns
     -------
@@ -4383,7 +4817,7 @@ def plot_residual_histograms(
     """
     n_columns = min(2, len(planes))
     n_rows = int(np.ceil(len(planes) / n_columns))
-    figure, axes = page_figure(1.75 * n_rows + 0.3, n_rows, n_columns)
+    figure, axes = page_figure(1.9 * n_rows + 0.3, n_rows, n_columns)
     for ax in axes.flat[len(planes) :]:
         ax.set_visible(False)
     pixels = {"color": COLORS[0], "linestyle": "-", "linewidth": 1.4, "marker": ""}
@@ -4450,14 +4884,15 @@ def plot_residual_histograms(
         ax.set_ylabel("Pixels in a bin")
         beyond = values.size - int(counts.sum())
         if beyond:
+            # Not in the plot, where it would hide the histogram.
             part = part_text(beyond / values.size)
             largest = number_text(np.abs(values).max() / noise, 2)
-            text = f"{part} beyond,\nup to {largest} \N{MULTIPLICATION SIGN} the noise"
-            plate(ax, text, 0.98, 0.96, "right")
+            text = f"{part} beyond, up to {largest} \N{MULTIPLICATION SIGN} the {noise_name}"
+            panel_title(ax, f"{plane['title']}\n{text}")
         _style_plot(ax)
     handles = [
         _line_handle(pixels, "Pixels of the residual"),
-        _line_handle(of_residual, "Gaussian with the noise of the residual"),
+        _line_handle(of_residual, f"Gaussian with the {noise_name} of the residual"),
     ]
     if has_calculated:
         handles.append(

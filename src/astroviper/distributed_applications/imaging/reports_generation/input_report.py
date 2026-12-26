@@ -43,8 +43,8 @@ class RunInput(NamedTuple):
     time_on_source : float
         The seconds that these integrations take together.
     n_samples : int
-        The visibilities of all pairs of different antennas, times and channels, also the
-        flagged ones.
+        The visibilities of two different antennas in all channels, also the flagged ones,
+        but not those that a Measurement Set lacks: a time without a baseline.
     spectral_windows : list of tuple
         ``(first channel, last channel, number of channels, width of a channel)`` of the
         different spectral windows, the frequencies in Hz.
@@ -121,7 +121,7 @@ def read_input(parameters):
             time_range=time_range,
             n_integrations=n_integrations,
             time_on_source=time_on_source,
-            n_samples=sum(_n_samples(ms_xdt) for ms_xdt in sets),
+            n_samples=sum(_n_samples(ms_xdt, group) for ms_xdt in sets),
             spectral_windows=sorted({_spectral_window(ms_xdt) for ms_xdt in sets}),
             centre=centre,
             centre_direction=direction,
@@ -151,18 +151,12 @@ def _open(parameters):
 
 def _integrations(sets):
     """The start of the first and the end of the last integration, the number of the
-    integrations and the seconds that they take together. A set has one length for all its
-    integrations; those that are shorter, as the last one of a scan of averaged data, are
-    nearer to their neighbours than this length, and no second counts twice."""
-    times, lengths = [], []
-    for ms_xdt in sets:
-        time = np.asarray(ms_xdt["time"].values, dtype=np.float64)
-        length = ms_xdt["time"].attrs.get("integration_time")
-        length = length.get("data") if isinstance(length, dict) else length
-        if length is None or not np.ravel(length)[0] > 0:
-            length = np.median(np.diff(time)) if time.size > 1 else 0.0
-        times.append(time)
-        lengths.append(np.full(time.size, float(np.ravel(length)[0])))
+    integrations and the seconds that they take together. No second counts twice."""
+    times = [np.asarray(ms_xdt["time"].values, dtype=np.float64) for ms_xdt in sets]
+    lengths = [
+        _lengths_of_the_integrations(ms_xdt, time)
+        for ms_xdt, time in zip(sets, times, strict=True)
+    ]
     time, length = np.concatenate(times), np.concatenate(lengths)
     # The same time in two sets may differ by its rounding.
     n_integrations = len(np.unique(np.round(time, 3)))
@@ -174,13 +168,30 @@ def _integrations(sets):
     return (float(start[0]), float(end[-1])), n_integrations, seconds
 
 
-def _n_samples(ms_xdt):
-    """The visibilities of a set without those of an antenna with itself."""
+def _lengths_of_the_integrations(ms_xdt, time):
+    """The seconds of each integration of a set: the longest one of its baselines, because
+    the last one of a scan of averaged data is shorter than the others. A set that does not
+    tell them has one length for all."""
+    length = ms_xdt["time"].attrs.get("integration_time")
+    length = length.get("data") if isinstance(length, dict) else length
+    if length is None or not np.ravel(length)[0] > 0:
+        length = np.median(np.diff(time)) if time.size > 1 else 0.0
+    lengths = np.full(time.size, float(np.ravel(length)[0]))
+    if "EFFECTIVE_INTEGRATION_TIME" in ms_xdt:
+        longest = ms_xdt["EFFECTIVE_INTEGRATION_TIME"].max("baseline_id").values
+        np.copyto(lengths, longest, where=longest > 0)
+    return lengths
+
+
+def _n_samples(ms_xdt, group):
+    """The visibilities of a set, without those of an antenna with itself and without those
+    of the pairs of a time and a baseline that were not observed, which have no uvw."""
     first, second = (
         ms_xdt[f"baseline_antenna{number}_name"].values for number in (1, 2)
     )
-    n_baselines = int(np.count_nonzero(first != second))
-    return ms_xdt.sizes["time"] * n_baselines * ms_xdt.sizes["frequency"]
+    u = ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]].isel(uvw_label=0)
+    n_times = np.isfinite(u).sum("time").values
+    return int(np.sum(n_times, where=first != second)) * ms_xdt.sizes["frequency"]
 
 
 def _spectral_window(ms_xdt):

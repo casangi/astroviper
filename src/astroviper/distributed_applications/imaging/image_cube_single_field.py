@@ -1130,9 +1130,12 @@ def image_cube_single_field(
         takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
         then compares the restored image with this sky, convolved with the restoring
         beam. Its cells must have the size and the places of those of the image, their
-        number may differ; a run checks this before the imaging. Each frequency of the
-        image takes the plane of the sky that is nearest to it. The point sources that
-        ``sky_image_params`` lists beside the pixels are compared at their exact places.
+        number may differ; a run checks this before the imaging. A channel of the image
+        takes the mean of the planes of the sky inside of it, or the nearest plane. The
+        point sources that ``sky_image_params`` lists beside the pixels are compared at
+        their exact places. The other pixels are point sources at their centres, or, if
+        the attribute ``pixels_hold_integrals`` of ``SKY`` is true, as in the image that
+        ``sky_image_params`` writes, the integrals of the brightness over the pixels.
         Of a cube with more than 64 channels 64 are compared, evenly spread over the
         band, and among them the one with the most flux. ``None`` (default): no
         comparison.
@@ -2542,7 +2545,8 @@ def make_report(
       image, the brightest sources): a run keeps it for a report with
       ``point_spread_function`` or a restore to a ``restoring_beam``, otherwise
       only when ``image_data_variables_keep`` names it or
-      ``find_continuum_first_round`` is set;
+      ``find_continuum_first_round`` is set. Of a run with a ``restoring_beam``
+      that kept its ``point_spread_function``, the report makes these fits;
     - the kernel trace of a ``kernels`` selection without a ``"trace"``: the
       kernels section then shows the selection, not what ran.
 
@@ -2556,6 +2560,12 @@ def make_report(
     ``"report_arguments"`` holds the new ``"image_store"``. The dict that
     :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
     returns works too.
+
+    An image can be larger than the memory: the report reads the channels one
+    after the other, and of large images one Stokes plane after the other. The
+    comparison with the true sky needs the most memory. For a channel of
+    5400 x 5400 pixels with four Stokes planes the whole report took 3.1 GB and
+    70 s with four threads.
 
     Import this function with ``from ... import make_report``, as in the
     Examples: the package ``astroviper.distributed_applications.imaging``
@@ -2586,6 +2596,115 @@ def make_report(
         report=report,
         figure_formats=figure_formats,
         **arguments,
+    )
+
+
+@shares_param_docs
+@toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
+def compare_runs(
+    return_dicts: list[dict],
+    names: list[str],
+    known_sky_image: str | None = None,
+    report: str = "html",
+    path: str | None = None,
+    figure_formats: tuple[str, ...] = ("png",),
+) -> str | None:
+    """Compare several runs of the same data, for example with and without a correction.
+
+    The report shows the same parts of the images of the runs beside each other with one
+    scale of colors. With ``known_sky_image`` the true sky with the restoring beam comes
+    first, and then for each run the restored image and F, its difference from the true sky
+    as a part of the peak: that of Stokes I, the length of that of the linear polarization,
+    and that of Stokes V. Without it there are the restored images, their differences from
+    that of the first run, and the residuals. A figure and a table give the largest and the
+    rms value for each Stokes parameter and run, and tables tell which corrections and
+    parameters are different, and which results and how much work the runs had.
+
+    The brightness on the sky is compared: the restored image of each run is corrected for
+    the primary beam of this run. If a run kept only the image that is not corrected, the
+    corrected one is made from this image, the model and the primary beam.
+
+    Parameters
+    ----------
+    return_dicts : list of dict
+        What :func:`image_cube_single_field` returned for each run, also copies saved with
+        ``pickle``; at least two. Each run kept its restored image, and the images have the
+        same pixels, channels and Stokes planes. The runs may have different restoring
+        beams: each one is compared with the true sky at its own beam. The dicts are not
+        modified.
+    names : list of str
+        A short name of each run, for the columns of the figures and for the tables.
+    known_sky_image : str, optional
+        An image of the known sky in Jy/pixel, as for :func:`make_report`. ``None``
+        (default): the runs are compared with the first one, also if they had a
+        ``report_known_sky_image``.
+    report : str, optional
+        ``"html"`` (default), ``"pdf"`` or ``"notebook"``, displayed in the calling
+        Jupyter notebook.
+    path : str, optional
+        The file to write, replacing one there. ``None`` (default):
+        ``<name>_compared.html`` or ``<name>_compared.pdf`` next to the image store of the
+        first run (``cube.img.zarr`` gives ``cube.img_compared.html``).
+    figure_formats : sequence of {"png", "pdf"}, optional
+        The files that the report writes of each figure into the folder ``figures`` in
+        ``<path without its ending>_files``. Default ``("png",)``. For memos
+        ``("png", "pdf")``: the text and the lines of a PDF file are vectors.
+
+    Returns
+    -------
+    str or None
+        The path of the report, ``None`` for ``"notebook"``.
+
+    Raises
+    ------
+    toolviper.utils.parameter.ParameterError
+        A ``ValueError``, from the ``"compare_runs"`` block of the module's schema: an
+        argument has another type or value.
+    ValueError
+        If there are fewer than two runs, if there is not one name for each run, if two
+        runs have the same name, if the images of the runs do not have the same pixels,
+        channels and Stokes planes, if a run did not keep its restored image, if no channel
+        has data in all runs, or if a run cannot be compared.
+
+    See Also
+    --------
+    make_report : The report of one run.
+    astroviper.distributed_applications.imaging.reports_generation.compare_runs_report.compare_runs_report
+
+    Notes
+    -----
+    The largest error of a plane is the largest one that is no peak of the noise at its place:
+    at the edge of the primary beam the noise of a corrected image can be larger than each
+    error. Runs of the same data with the same restoring beam have one noise for this, the
+    smallest one of theirs: the errors of a run add to the noise that is measured in its own
+    residual. The runs are compared in the same places: in the channels that have data in all
+    of them, in 64 of these if there are more, and at the pixels that each of them has. The
+    figures and the results in the tables are those of one channel: that with the most flux
+    in the true sky, or, without one, in the model of the first run.
+
+    The images of the runs are read one after the other. The time grows with the number of
+    the runs, and hardly the memory. For a channel of 5400 x 5400 pixels with four Stokes
+    planes the comparison of two runs with the true sky took 3.0 GB and 100 s with four
+    threads, that of three runs 2.9 GB and 170 s.
+
+    Examples
+    --------
+    >>> from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    ...     compare_runs,
+    ... )
+    >>> path = compare_runs(
+    ...     [corrected, not_corrected],
+    ...     ["w term corrected", "w term not corrected"],
+    ...     known_sky_image="sky.img.zarr",
+    ... )  # doctest: +SKIP
+    """
+    # Imported here: only this report needs it.
+    from astroviper.distributed_applications.imaging.reports_generation.compare_runs_report import (
+        compare_runs_report,
+    )
+
+    return compare_runs_report(
+        return_dicts, names, known_sky_image, report, path, figure_formats
     )
 
 

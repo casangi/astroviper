@@ -17,7 +17,9 @@ fills its part of `time` and `frequency`.
   comparisons and plots. A pixel holds the flux of a point source up to half a cell
   beside its place. The image that the application writes therefore also lists the
   exact places (`drawn_point_sources`, `visibility_prediction/point_source_list.py`);
-  a simulation from this image and the reports of the imagers use them.
+  a simulation from this image and the reports of the imagers use them. The attribute
+  `pixels_hold_integrals` of its `SKY` tells the reports that a pixel smooths extended
+  components. A simulation from this image does not take this smoothing out.
 - **Visibilities:** the direct sum is `add_point_source_visibilities` in
   `processing_functions/visibility_prediction/`. Its C++ kernel
   `visibility_kernel_cpp` and its NumPy version in `point_source_visibilities.py`

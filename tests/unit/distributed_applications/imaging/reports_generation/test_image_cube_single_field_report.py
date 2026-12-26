@@ -815,7 +815,10 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     )
     (summary, *_) = html_tables(result["report"])
     summary = dict(zip(summary["quantity"], summary["value"], strict=True))
-    assert summary["w term"].endswith("for each baseline and pixel in the prediction")
+    assert (
+        "for each baseline and pixel in the prediction; its largest phase is"
+        in (summary["w term"])
+    )
     assert "one beam model for all antennas (airy, 24.5 m)" in summary["Primary beam"]
     for effect in ("Squint", "Off-axis leakage", "Beam rotation"):
         assert summary[effect] == "not in the beam model"
@@ -866,7 +869,8 @@ def test_report_of_an_asp_run_with_a_clean_mask(
         report="html",
     )
     text = html.unescape(_text(result["report"]))
-    assert ">Clean mask</h3>" in text and ">Asp</h3>" in text
+    assert ">Clean mask</h3>" in text
+    assert "The options of Asp and the components that it subtracted" in text
     (summary, *_) = html_tables(result["report"])
     summary = dict(zip(summary["quantity"], summary["value"], strict=True))
     assert summary["Deconvolver"].startswith("Asp (Coral)")
@@ -932,6 +936,48 @@ if __name__ == "__main__":
     assert f"report: {result['report']}" in done.stdout
     assert _peaks(result["report"])[0] == pytest.approx(0.5, abs=1e-6)
     assert result["report_arguments"]["known_sky_image"] == known
+
+
+def test_comparison_of_two_runs_with_the_known_sky(
+    processing_set, tmp_path, report_figures
+):
+    """The return dicts of two runs are enough. The errors of a run are those of its own
+    report, and those of a run that kept only its apparent image are close to them."""
+    from astroviper.distributed_applications.imaging.image_cube_single_field import (
+        compare_runs,
+        make_report,
+    )
+
+    known = _write_known_sky(tmp_path / "known.img.zarr", 64, 1.0)
+    both = _image(processing_set, str(tmp_path / "both.img.zarr"))
+    apparent = _image(
+        processing_set,
+        str(tmp_path / "apparent.img.zarr"),
+        restoration_output="apparent",
+        gridder="w_projection",
+    )
+    path = compare_runs([both, apparent], ["No w term", "w term"], known)
+    assert path == str(tmp_path / "both.img_compared.html")
+    assert (tmp_path / "both.img_compared_files" / "figures").is_dir()
+    assert {"errors_of_the_runs", "true_sky", "runs"} <= set(report_figures)
+    errors, *tables = html_tables(path)
+    # The known sky has no Stokes Q.
+    assert list(errors) == ["", "run", "Stokes I"]
+    assert errors["run"][:2] == ["No w term", "w term"]
+    largest, other = map(float, errors["Stokes I"][:2])
+    own = next(
+        table
+        for table in html_tables(make_report(both, known_sky_image=known))
+        if "largest error" in " ".join(table)
+    )
+    (name,) = (name for name in own if name.startswith("largest error ("))
+    assert name == errors[""][0]
+    assert largest == pytest.approx(float(own[name][0]), rel=5e-3)
+    assert other == pytest.approx(largest, rel=0.05)
+    different = next(table for table in tables if list(table) == ["", "runs", "value"])
+    row = different[""].index("w term")
+    assert different["runs"][row : row + 2] == ["'No w term'", "'w term'"]
+    assert different["value"][row] == "not corrected"
 
 
 def test_report_without_the_input(processing_set, tmp_path):

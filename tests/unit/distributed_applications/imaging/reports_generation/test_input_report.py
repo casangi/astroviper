@@ -21,13 +21,16 @@ def _set(times, length):
     first, second = np.triu_indices(3)
     names = np.array(["a", "b", "c"])
     attrs = {} if length is None else {"integration_time": {"data": length}}
+    dims = ("time", "baseline_id", "uvw_label")
     return xr.Dataset(
+        {"UVW": (dims, np.zeros((len(times), len(first), 3)))},
+        attrs={"data_groups": {"base": {"uvw": "UVW"}}},
         coords={
             "time": ("time", np.array(times, dtype=float), attrs),
             "frequency": ("frequency", np.arange(4.0)),
             "baseline_antenna1_name": ("baseline_id", names[first]),
             "baseline_antenna2_name": ("baseline_id", names[second]),
-        }
+        },
     )
 
 
@@ -45,14 +48,26 @@ def test_time_on_the_source():
     # The last integration of a scan is shorter: its middle is 3 s after that before it.
     shorter = [_set([100.0, 110.0, 113.0], 10.0)]
     assert input_report._integrations(shorter) == ((95.0, 118.0), 3, 23.0)
+    # Each baseline has its own length: that of the longest one counts, not the 5 s of one
+    # with flagged data, and a time without any gets the length of the set.
+    lengths = np.array([[9.0, 5.0], [3.0, np.nan], [np.nan, np.nan]])
+    of_baselines = _set([100.0, 110.0, 120.0], 10.0).isel(baseline_id=[1, 2])
+    of_baselines["EFFECTIVE_INTEGRATION_TIME"] = ("time", "baseline_id"), lengths
+    ends, _, time_on_source = input_report._integrations([of_baselines])
+    assert ends == (95.5, 125.0) and time_on_source == 9.0 + 3.0 + 10.0
     # Without the length of an integration it is the time between two of them.
     ends, *found = input_report._integrations([_set([100.0, 110.0, 120.0], None)])
     assert ends == (95.0, 125.0) and found == [3, pytest.approx(30.0)]
     assert input_report._integrations([_set([100.0], None)]) == ((100.0, 100.0), 1, 0.0)
 
 
-def test_visibilities_without_those_of_an_antenna_with_itself():
-    assert input_report._n_samples(_set([1.0, 2.0], 1.0)) == 2 * 3 * 4
+def test_visibilities_that_were_observed():
+    """Not those of an antenna with itself, nor of a time without a baseline, which has no
+    uvw."""
+    ms_xdt = _set([1.0, 2.0], 1.0)
+    assert input_report._n_samples(ms_xdt, "base") == 2 * 3 * 4
+    ms_xdt["UVW"][1, [1, 3]] = np.nan  # of the antennas a and b, and of b with itself
+    assert input_report._n_samples(ms_xdt, "base") == (2 * 3 - 1) * 4
 
 
 @pytest.mark.parametrize("most_read", [5_000_000, 100])

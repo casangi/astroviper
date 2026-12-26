@@ -1,5 +1,5 @@
-"""Sections of the reports that the imaging applications share: the summary, the images,
-their brightest sources and their quality.
+"""Sections of the reports that the imaging applications share: the images, their brightest
+sources and their quality.
 
 A section takes the images as
 :class:`~astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages`
@@ -13,6 +13,7 @@ import contextlib
 import numpy as np
 
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+    CLEAR_TIMES_NOISE,
     MAX_SOURCES,
     SOURCE_TIMES_NOISE,
     TIMES_FLUX_OF_BEAM,
@@ -35,7 +36,7 @@ MAX_BEAM_ROWS = 64
 # A region with the emission gets pictures of its own if it is smaller than this part of
 # the image, at least so many beams wide, and holds what is above this part of the peak.
 MAX_PART_OF_REGION = 0.25
-_LEVEL_OF_EMISSION = 0.01
+LEVEL_OF_EMISSION = 0.01
 # The polarization of a source is given where the linear polarization is above so many
 # times its noise.
 POLARIZED_TIMES_NOISE = 5.0
@@ -44,10 +45,20 @@ POLARIZED_TIMES_NOISE = 5.0
 _ZOOM_BEAMS = 3.0
 _ZOOM_PIXELS = 8
 _MAX_ZOOM_BEAMS = 40.0
+# A restoring beam of fewer pixels than this is told on the first screen.
+_FEW_PIXELS = 3.0
+# A brightness between the pixels takes those at most so many pixels away.
+_AROUND_A_PLACE = 10
 # The coverage of the uv plane of Taylor terms is drawn at most at so many frequencies.
 _MAX_UV_CHANNELS = 16
-# The sources of one figure of cut-outs.
+# The sources of one figure of cut-outs, and the panels of one figure of spectra.
 SOURCES_PER_FIGURE = 4
+_SPECTRA_PER_FIGURE = 10
+# For each figure that shows the linear polarization.
+TEXT_ON_THE_NOISE_OF_A_LENGTH = (
+    "The noise makes the linear polarization, the length of a vector, larger than 0 at all "
+    "pixels."
+)
 
 _ARCSEC = 180.0 / np.pi * 3600.0
 
@@ -88,10 +99,13 @@ def _find_emission_region(images, channel):
         return None
     if images.restored not in images.images:
         return None
-    brightness = np.abs(images.apparent(channel))
+    brightness = 0.0
+    for label in images.stokes:
+        plane = np.abs(images.apparent(channel, label).values)
+        brightness = np.fmax(plane, brightness, out=plane)
     if "PRIMARY_BEAM" in images.images:
-        brightness = brightness.where(images.primary_beam(channel) > 0)
-    brightness = brightness.max("polarization").fillna(0.0).values
+        level = images.primary_beam(channel).transpose("l", "m").values
+        brightness[~(level > 0)] = 0.0
     peak = float(brightness.max())
     if not peak > 0:
         return None
@@ -100,7 +114,7 @@ def _find_emission_region(images, channel):
     region = region_of_emission(
         brightness,
         images.beam_width(channel) / images.cell_size,
-        level=min(max(_LEVEL_OF_EMISSION, 5.0 * noise / peak), 0.5),
+        level=min(max(LEVEL_OF_EMISSION, 5.0 * noise / peak), 0.5),
     )
     part = np.prod([axis.stop - axis.start for axis in region]) / brightness.size
     if part >= MAX_PART_OF_REGION:
@@ -119,11 +133,74 @@ def _circles_of(images, sources):
     return marks, "Circles with numbers: the brightest sources."
 
 
+def _brightest_source(images, sources):
+    """The name and the region of the brightest extended source, or without one of the
+    brightest source, with the emission around it; ``None`` if it is not much smaller than
+    the image."""
+    if sources is None or not len(sources.places):
+        return None
+
+    def is_small(region):
+        n_pixels = np.prod([axis.stop - axis.start for axis in region.values()])
+        return n_pixels < MAX_PART_OF_REGION * len(images.l) * len(images.m)
+
+    number = int(np.argmax(sources.is_extended))  # 0 without an extended one
+    if sources.image != "SKY_MODEL":
+        region, found = _emission_around(images, sources, number)
+        if is_small(region):
+            texts = [str(one + 1) for one in found]
+            if len(texts) == 1:
+                return _name_of_a_source(sources, number), region
+            if len(texts) > 2 and found[-1] - found[0] == len(found) - 1:
+                return f"Sources {texts[0]} to {texts[-1]}", region
+            return f"Sources {and_text(texts)}", region
+    region = cut_outs(images, sources.channel, sources)[1][number]
+    return (_name_of_a_source(sources, number), region) if is_small(region) else None
+
+
+def _name_of_a_source(sources, number):
+    """``"Source 6, extended"`` for the index 5."""
+    return f"Source {number + 1}{', extended' if sources.is_extended[number] else ''}"
+
+
+def _emission_around(images, sources, number):
+    """The region of the emission that hangs together with a source above 0.1 % of its peak
+    and 5 times the noise: a radio galaxy has several maxima, each a source of its own.
+
+    Returns
+    -------
+    region : dict
+        ``{"l": slice, "m": slice}``.
+    numbers : numpy.ndarray of int
+        The indices of the sources in this emission, sorted.
+    """
+    from scipy.ndimage import label as label_regions
+
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        region_of_emission,
+    )
+
+    label = images.stokes[images.first_plane]
+    plane = images.apparent(sources.channel, label).values
+    place = tuple(sources.places[number])
+    level = max(1e-3 * abs(plane[place]), 5.0 * sources.noise)
+    parts, _ = label_regions(np.abs(plane) > level)
+    of_sources = parts[tuple(sources.places.T)]
+    region = region_of_emission(
+        parts == parts[place],
+        images.beam_width(sources.channel) / images.cell_size,
+        smallest_beams=2 * _ZOOM_BEAMS,
+    )
+    numbers = np.flatnonzero(of_sources == parts[place])
+    return dict(zip(("l", "m"), region, strict=True)), numbers
+
+
 def draw_sky(images, channel, title, sources=None):
     """The picture of a channel: the total intensity and the linear polarization with the
     direction of the electric field, or, without Stokes Q and U, the restored image and
-    the residual; the whole image, and below it the region with the brightest emission if
-    this is small.
+    the residual. It shows the whole image, and below it the region with the brightest
+    emission if this is small; if emission lies all over the image, its brightest extended
+    source, or else its brightest source.
 
     Parameters
     ----------
@@ -131,7 +208,7 @@ def draw_sky(images, channel, title, sources=None):
     channel : int
     title : str
     sources : Sources, optional
-        For circles with numbers in the whole image.
+        For circles with numbers in the whole image, and for the source below it.
 
     Returns
     -------
@@ -142,8 +219,15 @@ def draw_sky(images, channel, title, sources=None):
     )
 
     region = emission_region(images, channel)
+    part = _brightest_source(images, sources)
+    if region is not None:
+        part = "The brightest emission", region
     marks, explanation = _circles_of(images, sources)
     has_field = {"Q", "U"} <= set(images.stokes) and images.restored in images.images
+    if has_field and not images.is_without_noise:
+        explanation = " ".join(
+            filter(None, [explanation, TEXT_ON_THE_NOISE_OF_A_LENGTH])
+        )
     names = [] if has_field else shown_images(images)[:2]
     panels = (_field_panels if has_field else _first_plane_panels)(images, channel)
     rows = [
@@ -153,11 +237,12 @@ def draw_sky(images, channel, title, sources=None):
             "panels": [{**panels[0], "marks": marks}, *panels[1:]],
         }
     ]
-    if region is not None:
+    if part is not None:
+        name, region = part
         rows[0]["name"] = "The whole image"
         rows.append(
             {
-                "name": "The brightest emission",
+                "name": name,
                 "l": images.l[region["l"]],
                 "m": images.m[region["m"]],
                 "panels": [_part_of_panel(panel, region) for panel in panels],
@@ -170,6 +255,7 @@ def draw_sky(images, channel, title, sources=None):
         explanation,
         _beam_or_none(images, channel),
         blank=images.text_on_blank_pixels,
+        whole_frame=images.frame,
     )
 
 
@@ -233,33 +319,26 @@ def _part_of_panel(panel, region):
 
 def _field_panels(images, channel):
     """The panels of the total intensity and of the linear polarization of a channel."""
-    planes = images.planes(images.restored, channel)
-    first = planes.isel(polarization=images.first_plane)
-    stokes_q, stokes_u = (planes.sel(polarization=label) for label in "QU")
-    noise = images.noise_of_restored(channel, [images.stokes[images.first_plane]])
-    polarized_noise = images.noise_of_restored(channel, ["Q", "U"])
-    at_pixels = images.noise_of(channel, ["Q", "U"])
-    field = (
-        stokes_q,
-        stokes_u,
-        None if not np.isfinite(polarized_noise) else at_pixels,
+    label = images.stokes[images.first_plane]
+    first, stokes_q, stokes_u = (
+        images.planes(images.restored, channel, plane) for plane in (label, "Q", "U")
     )
     of_both = {
         "stretch": "asinh",
-        "electric_field": field,
+        "electric_field": images.field_and_depth(channel, (stokes_q, stokes_u)),
         "relative_noise": images.relative_noise(channel),
     }
     return [
         {
             "plane": first,
             "title": "Total intensity (Stokes I)",
-            "noise": _noise_or_none(noise),
+            **images.noise_of_colors(channel, [label]),
             **of_both,
         },
         {
             "plane": np.hypot(stokes_q, stokes_u),
             "title": "Linear polarization",
-            "noise": _noise_or_none(polarized_noise),
+            **images.noise_of_colors(channel, ["Q", "U"]),
             **of_both,
         },
     ]
@@ -299,9 +378,10 @@ def shown_images(images):
 
 def noise_and_beam(images, name, channel, stokes):
     """What the image ``name`` of :data:`_IMAGES` has for itself, for :func:`image_panel`:
-    ``"noise"`` in Jy/beam, the unit of the scale of colors, ``None`` if it is not known,
-    and for a model; and the ``"beam"`` of a residual that the restoration took to another
-    one.
+    ``"noise"`` in Jy/beam, which the scale of colors begins with, ``None`` if it is not
+    known, and for a model; ``"has_noise"``, whether it is a noise
+    (:meth:`RunImages.noise_of_colors`); and the ``"beam"`` of a residual that the
+    restoration took to another one.
 
     Parameters
     ----------
@@ -314,12 +394,15 @@ def noise_and_beam(images, name, channel, stokes):
     if name == "SKY_MODEL":
         return {}
     if name != "SKY_RESIDUAL":
-        return {"noise": _noise_or_none(images.noise_of_restored(channel, stokes))}
+        return images.noise_of_colors(channel, stokes)
     beam = None
     if images.restored_noise is not None:
         beam = images.restored_noise.beam_of_residual(channel)
-    noise = images.noise_of_residual(channel, stokes)
-    return {"noise": _noise_or_none(noise), "beam": beam}
+    return {
+        "noise": _noise_or_none(images.noise_of_residual(channel, stokes)),
+        "has_noise": not images.is_without_noise,
+        "beam": beam,
+    }
 
 
 def image_panel(name, plane, signed, limit=None, noise=None, beam=None, **more):
@@ -391,7 +474,15 @@ def _first_plane_panels(images, channel):
 
 
 def draw_planes(
-    planes_of, images, channel, title, subtitle, beam, region=None, beam_channel=None
+    planes_of,
+    images,
+    channel,
+    title,
+    subtitle,
+    beam,
+    region=None,
+    beam_channel=None,
+    n_channels=1,
 ):
     """The figure with a row for each Stokes plane: the restored image, the residual and
     the model side by side.
@@ -414,6 +505,8 @@ def draw_planes(
     beam_channel : int, optional
         The channel whose primary beam tells where the restored image has much noise, by
         default ``channel``.
+    n_channels : int, optional
+        The planes hold the values farthest from 0 of so many channels.
 
     Returns
     -------
@@ -465,6 +558,10 @@ def draw_planes(
                     limit,
                     **noise_and_beam(images, name, channel, [of_scale]),
                     relative_noise=noise_of[name],
+                    n_planes=n_channels,
+                    beam_width=images.beam_width(channel)
+                    if images.beams is not None
+                    else np.nan,
                 )
             )
         rows.append(
@@ -695,6 +792,10 @@ def _add_largest_over_the_channels(document, images, channel):
     names = shown_images(images)
     # The primary beam is narrowest at the highest frequency.
     frequency = images.without_empty_channels(images.frequency)
+    n_with_data = np.count_nonzero(np.isfinite(frequency))
+    channels = count_text(n_with_data, "channels")
+    if n_with_data < images.n_channels:
+        channels = f"the {channels} with data"
     document.figure(
         draw_planes(
             {name: images.farthest_from_zero(name) for name in names},
@@ -703,12 +804,13 @@ def _add_largest_over_the_channels(document, images, channel):
             "The largest value over the channels",
             subtitle_of(
                 images,
-                "The value of each pixel that is farthest from 0 in "
-                f"{count_text(images.n_channels, 'channels')}, with its sign",
+                f"The value of each pixel that is farthest from 0 in {channels}, with its "
+                "sign",
                 names,
             ),
             _beam_or_none(images, channel) if images.beams_are_the_same else None,
             beam_channel=int(np.nanargmax(frequency)),
+            n_channels=n_with_data,
         ),
         "largest_value_over_the_channels",
     )
@@ -723,28 +825,29 @@ def _add_primary_beam(document, images, channel):
     if "PRIMARY_BEAM" not in images.images:
         document.note("The primary beam was not kept (primary_beam).")
         return
-    planes = images.planes("PRIMARY_BEAM", channel)
-    different = [0] + [
-        index
-        for index in range(1, len(images.stokes))
-        if not np.array_equal(planes.values[index], planes.values[0], equal_nan=True)
-    ]
+    different = {}
+    for label in images.stokes:
+        plane = images.planes("PRIMARY_BEAM", channel, label)
+        if not any(
+            np.array_equal(plane, other, equal_nan=True) for other in different.values()
+        ):
+            different[label] = plane
     limit = images.primary_beam_limit
     # Half of the sensitivity in a corner only is not seen.
-    has_half = np.mean(planes.values < 0.5) > 0.005
-    has_limit = bool(np.any(planes.values < limit))
+    has_half = any(np.mean(plane.values < 0.5) > 0.005 for plane in different.values())
+    has_limit = any(np.any(plane.values < limit) for plane in different.values())
     panels = [
         {
-            "plane": planes[index],
+            "plane": plane,
             "title": f"All {images.kind_of_plane}s"
             if len(different) == 1 and len(images.stokes) > 1
-            else plane_name(images.stokes[index]),
+            else plane_name(label),
             "quantity": "Primary beam",
             "unit": "",
             "signed": False,
             "limit": 1.0,
             "contours": [
-                (planes[index], (level,), dash)
+                (plane, (level,), dash)
                 for level, dash, is_there in (
                     (0.5, "-", has_half),
                     (limit, "--", has_limit),
@@ -752,7 +855,7 @@ def _add_primary_beam(document, images, channel):
                 if is_there
             ],
         }
-        for index in different
+        for label, plane in different.items()
     ]
     explanation = "Solid line: half of the sensitivity. " if has_half else ""
     explanation += (
@@ -838,14 +941,19 @@ def _add_source_tables(document, images, channel, sources):
     )
 
     pixels = tuple(sources.places.T)
-    planes = images.planes(sources.image, channel)
     level = np.ones(len(sources.places))
     if "PRIMARY_BEAM" in images.images:
         level = images.primary_beam(channel).values[pixels].astype(np.float64)
     # The corrected image holds the brightness on the sky, the others that times the
     # primary beam.
     to_sky = np.ones_like(level) if images.corrected else 1.0 / level
-    brightness = planes.values[(slice(None), *pixels)].T * to_sky[:, None]
+    brightness = np.stack(
+        [
+            images.planes(sources.image, channel, label).values[pixels] * to_sky
+            for label in images.stokes
+        ],
+        axis=1,
+    )
     is_model = sources.image == "SKY_MODEL"
     noise = np.full(brightness.shape, np.nan)
     if not is_model:
@@ -853,12 +961,16 @@ def _add_source_tables(document, images, channel, sources):
             noise[:, index] = images.noise_on_the_sky(channel, label, sources.places)
     width = images.beam_width(channel) / images.cell_size
     first = images.first_plane
-    on_sky = planes.values[first]
+    on_sky = images.planes(sources.image, channel, images.stokes[first]).values
     if not images.corrected and "PRIMARY_BEAM" in images.images:
         # Pixel by pixel: the primary beam is not the same over a large source.
         on_sky = on_sky / images.primary_beam(channel).values
-    sums, _ = flux_of_sources(on_sky, sources.regions, width)
+    sums, n_pixels = flux_of_sources(on_sky, sources.regions, width)
     flux = sums * (1.0 if is_model else images.beams_in_a_pixel(channel))
+    of_flux = np.full(len(flux), np.nan)
+    if not is_model:
+        of_flux = images.noise_of_sum(channel, images.stokes[first], n_pixels) / level
+    fluxes, unit_of_flux = texts_with_noise(flux, of_flux, "Jy")
 
     l, m = images.l[pixels[0]], images.m[pixels[1]]  # noqa: E741
     frame = sky_frame(images.l, images.m)  # that of the figures
@@ -883,12 +995,7 @@ def _add_source_tables(document, images, channel, sources):
             f"north ({frame.unit})": [number_text(x * frame.factor, 4) for x in m],
             "primary beam": [number_text(value, 3) for value in level],
             label + name: by_plane.pop(label + name),
-            **{
-                title: [number_text(value) for value in values]
-                for title, values in columns_in_one_unit(
-                    {f"flux {label}": flux}, "Jy"
-                ).items()
-            },
+            f"flux {label} ({unit_of_flux})": fluxes,
         },
         index=index,
     )
@@ -963,47 +1070,79 @@ def _add_source_tables(document, images, channel, sources):
     divided = ", divided by the primary beam" if has_beam or images.corrected else ""
     caption = f"The polarization of the same sources at the same pixels{divided}."
     if {"Q", "U"} <= set(images.stokes):
-        columns |= _polarization_columns(images, brightness, noise)
-        caption += (
-            " The angle of the linear polarization is that of the electric field from "
-            f"north through east. < : not detected at {POLARIZED_TIMES_NOISE:g} times the "
-            "noise; the limit is the measured value plus 3 times the noise."
-        )
+        polarization, n_limits = _polarization_columns(images, brightness, noise)
+        columns |= polarization
+        if "angle" in polarization:
+            caption += (
+                " The angle of the linear polarization is that of the electric field from "
+                "north through east."
+            )
+        if n_limits:
+            caption += (
+                f" < : not detected at {POLARIZED_TIMES_NOISE:g} times the noise; the limit "
+                "is the measured value plus 3 times the noise."
+            )
     document.table(pd.DataFrame(columns, index=index), caption=caption)
 
 
 def with_noise(value, noise):
-    """``"1.29 ± 0.07"``: a value with the digits that its noise allows.
+    """``"1.29 ± 0.17"``: a value with the digits that its noise allows, or with four if this
+    is not known.
 
     Parameters
     ----------
     value, noise : float
     """
-    from astroviper.distributed_applications.reports.figure_style import (
-        number_text,
-        power_text,
-    )
+    from astroviper.distributed_applications.reports.figure_style import number_text
 
     if not np.isfinite(value):
         return "not known"
     if not (np.isfinite(noise) and noise > 0):
-        return number_text(value, 5)
+        return number_text(value)
     decimals = max(0, 1 - int(np.floor(np.log10(noise))))
-    if decimals > 5:
-        text = (
-            number_text(value, 5) if abs(value) >= 1e-3 else power_text(f"{value:.2g}")
-        )
-        return f"{text} \N{PLUS-MINUS SIGN} {power_text(f'{noise:.2g}')}"
-    text = f"{value + 0.0:.{decimals}f} \N{PLUS-MINUS SIGN} {noise:.{decimals}f}"
+    comma = "," if abs(value) >= 1e4 else ""
+    text = f"{value + 0.0:{comma}.{decimals}f}"
+    text += f" \N{PLUS-MINUS SIGN} {noise:.{decimals}f}"
     return text.replace("-", "\N{MINUS SIGN}")
 
 
+def texts_with_noise(values, noise, unit="Jy/beam"):
+    """Values with their noise (:func:`with_noise`) in one unit, in which the smallest noise
+    needs at most three decimals.
+
+    Parameters
+    ----------
+    values, noise : array_like, [n]
+        In ``unit``; NaN where one is not known.
+    unit : {"Jy/beam", "Jy", "Jy/pixel"}, optional
+
+    Returns
+    -------
+    texts : list of str
+    name : str
+        The unit, as ``"mJy per beam"``.
+    """
+    from astroviper.distributed_applications.reports.figure_style import brightness_unit
+
+    values, noise = (np.asarray(x, dtype=np.float64) for x in (values, noise))
+    factor, name = brightness_unit(np.nanmax(np.abs(values), initial=0.0), unit)
+    is_known = np.isfinite(values) & (noise > 0)
+    smallest = noise.min(where=is_known, initial=np.inf)
+    if is_known.any() and smallest * factor < 0.01:
+        factor, name = brightness_unit(100.0 * smallest, unit)
+    texts = [
+        with_noise(*pair) for pair in zip(values * factor, noise * factor, strict=True)
+    ]
+    return texts, name
+
+
 def _polarization_columns(images, brightness, noise):
-    """The linear polarization of sources and its angle, texts for the table: as a part of
-    the total intensity, or in the unit of the image if this has no Stokes I."""
+    """The linear polarization of sources, and its angle if one of them is polarized, with
+    their errors, as texts for the columns of a table; and the number of the sources with a
+    limit only. The polarization is a part of the total intensity, or in the unit of the
+    image if this has no Stokes I."""
     from astroviper.distributed_applications.reports.figure_style import (
         columns_in_one_unit,
-        number_text,
         power_text,
     )
 
@@ -1014,7 +1153,7 @@ def _polarization_columns(images, brightness, noise):
     clear = ~known | (polarized > POLARIZED_TIMES_NOISE * polarized_noise)
     limit = polarized + 3.0 * np.nan_to_num(polarized_noise)
     name, unit = "linear polarization", ""
-    numbers = np.stack([polarized, limit])
+    numbers = np.stack([polarized, polarized_noise, limit])
     if "I" in images.stokes:
         unit = " %"
         numbers *= 100.0 / brightness[:, images.stokes.index("I")]
@@ -1024,14 +1163,18 @@ def _polarization_columns(images, brightness, noise):
     values, angles = [], []
     for row, is_clear in enumerate(clear):
         if is_clear and polarized[row] > 0:
-            values.append(f"{number_text(numbers[0, row], 3)}{unit}")
-            angles.append(
-                f"{angle[row]:.1f}\N{DEGREE SIGN}".replace("-", "\N{MINUS SIGN}")
-            )
+            values.append(f"{with_noise(*numbers[:2, row])}{unit}")
+            # The noise across the vector (Q, U) turns it by twice the angle.
+            error = np.degrees(0.5 * polarized_noise[row] / polarized[row])
+            angles.append(f"{with_noise(angle[row], error)}\N{DEGREE SIGN}")
         else:
-            values.append(f"< {power_text(f'{numbers[1, row]:.2g}')}{unit}")
+            values.append(f"< {power_text(f'{numbers[2, row]:.2g}')}{unit}")
             angles.append("")
-    return {name: values, "angle": angles}
+    n_limits = angles.count("")
+    columns = {name: values}
+    if n_limits < len(angles):
+        columns["angle"] = angles
+    return columns, n_limits
 
 
 def cut_outs(images, channel, sources):
@@ -1094,24 +1237,21 @@ def _add_cut_outs(document, images, channel, sources):
     # One image in memory at a time.
     for name in shown_images(images):
         wanted = [label, "Q", "U"] if has_field and name == images.restored else [label]
-        planes = images.planes(name, channel, wanted)
+        planes = [images.planes(name, channel, plane) for plane in wanted]
         own = noise_and_beam(images, name, channel, [label])
         if name == images.restored:
             noise = images.noise_of(channel, [label])
-            field_noise = images.noise_of(channel, ["Q", "U"]) if has_field else np.nan
         for cut_out, region in zip(shown, regions, strict=True):
-            part = planes.isel(region).copy()
+            part = [plane.isel(region).copy() for plane in planes]
             if name == images.restored and np.ndim(noise):
                 own["noise"] = _noise_or_none(float(noise.isel(region).median()))
             panel = image_panel(
                 name, part[0], True if name == "SKY_RESIDUAL" else None, **own
             )
             if len(wanted) == 3:
-                level = field_noise
-                if np.ndim(field_noise):
-                    level = field_noise.isel(region).values
-                known = np.any(np.isfinite(level))
-                panel["electric_field"] = (part[1], part[2], level if known else None)
+                panel["electric_field"] = images.field_and_depth(
+                    channel, part[1:], region
+                )
             cut_out["panels"].append(panel)
         planes = None
     for start in range(0, len(shown), SOURCES_PER_FIGURE):
@@ -1137,11 +1277,17 @@ def _fluxes_of_sources(images, sources, is_sum):
 
     A source with ``is_sum`` has the sum over the
     :func:`~astroviper.processing_functions.image_analysis.bright_sources.pixels_of_sources`
-    for the widest beam of all channels; the others, which are not wider than the beam,
-    have the brightness at their maximum. The flux is NaN in a channel that has no value at
-    one of these pixels, because the primary beam is below the limit there."""
+    for the widest beam of all channels. The others, which are not wider than the beam, have
+    the flux of a point source at one place for all channels, that of their maximum between
+    the pixels in the channel in which they were found: at a pixel beside it a beam that gets
+    smaller with the frequency would make a spectrum steeper. The flux is NaN in a channel
+    that has no value there, because the primary beam is below the limit."""
     from astroviper.processing_functions.image_analysis.bright_sources import (
         pixels_of_sources,
+        place_of_maximum,
+    )
+    from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+        values_at_places,
     )
 
     n_channels, stokes = images.n_channels, images.stokes
@@ -1162,21 +1308,46 @@ def _fluxes_of_sources(images, sources, is_sum):
     image = images.images[sources.image].transpose(
         "frequency", "polarization", "l", "m"
     )
-    for block in images.blocks_of_channels(sources.image):
-        planes = image[block].values
+
+    def on_the_sky(channels):
+        """The planes of some channels corrected for the primary beam, and this beam."""
+        planes, beam = image[channels].values, None
         if level is not None:
-            beam = level[block].values
+            beam = level[channels].values
             beam = np.where(beam >= images.primary_beam_limit, beam, np.nan)
-            at_source[:, block, 0] = beam[(slice(None), *sources.places.T)].T
             if is_model or not images.corrected:
                 planes = planes / beam[:, None]
+        return planes, beam
+
+    places = sources.places.astype(np.float64)
+    if not np.all(is_sum):
+        (plane,), _ = on_the_sky([sources.channel])
+        plane = np.abs(plane[images.first_plane])
+        found = np.array([place_of_maximum(plane, place) for place in sources.places])
+        places = np.where(np.isfinite(found), found, places)
+    first = np.array([images.l[0], images.m[0]])
+    places = first + places * ([images.l[1], images.m[1]] - first)
+    for block in images.blocks_of_channels(sources.image):
+        planes, beam = on_the_sky(block)
+        if beam is not None:
+            at_source[:, block, 0] = beam[(slice(None), *sources.places.T)].T
         for number, (box, near) in enumerate(pixels):
             if is_sum[number]:
                 flux[number, block] = planes[(..., *box)].sum(
                     axis=(-2, -1), where=near, dtype=np.float64
                 )
-            else:
-                flux[number, block] = planes[(..., *sources.places[number])]
+                continue
+            rows, columns = (
+                slice(max(0, pixel - _AROUND_A_PLACE), pixel + _AROUND_A_PLACE + 1)
+                for pixel in sources.places[number]
+            )
+            flux[number, block] = values_at_places(
+                planes[..., rows, columns],
+                places[[number]],
+                images.l[rows],
+                images.m[columns],
+                images.beams_of_channels[block, None],
+            )[..., 0]
     n_pixels = np.array([np.count_nonzero(near) for _, near in pixels])
     for channel in range(n_channels):
         if not is_model:
@@ -1190,7 +1361,8 @@ def _fluxes_of_sources(images, sources, is_sum):
 
 
 def add_spectra_of_sources(document, images, sources):
-    """The spectra of the brightest sources, a figure: their flux on the sky.
+    """The spectra of the brightest sources: their flux on the sky in each channel, a table
+    for at most :data:`MAX_CHANNELS_IN_TABLES` channels and figures for more.
 
     Parameters
     ----------
@@ -1211,28 +1383,80 @@ def add_spectra_of_sources(document, images, sources):
     region = "the sum over its region"
     text = f"The flux of each source on the sky, {region}"
     if not is_sum.all():
-        text = "The flux of each source on the sky: the brightness at its maximum"
+        text = (
+            "The flux of each source on the sky: the brightness at one place for all "
+            f"channels, its maximum in channel {sources.channel}"
+        )
         if is_sum.any():
-            text += f", of an extended source {region}"
-    document.figure(
-        plot_spectra_of_sources(
-            images.frequency,
-            images.without_empty_channels(flux, axis=1),
-            [
-                f"{name}{', extended' if is_extended else ''}"
-                for name, is_extended in zip(
-                    _names_of_sources(images, sources), sources.is_extended, strict=True
-                )
-            ],
-            images.stokes,
-            "Spectra of the brightest sources",
-            "Flux",
-            "Jy",
-            subtitle=text,
-            noise=images.without_empty_channels(noise, axis=1),
-        ),
-        "spectra_of_the_sources",
-    )
+            text += f"; of an extended source {region}"
+    # Why a flux is not known
+    missing = [images.text_on_empty_channels] if images.channels_without_data else []
+    of_data = np.delete(flux, images.channels_without_data, axis=1)
+    if "PRIMARY_BEAM" in images.images and np.isnan(of_data).any():
+        missing.append(
+            "A source that reaches beyond the place where the primary beam is "
+            f"{images.primary_beam_limit:g} has no flux in this channel."
+        )
+    flux = images.without_empty_channels(flux, axis=1)
+    noise = images.without_empty_channels(noise, axis=1)
+    if images.n_channels <= MAX_CHANNELS_IN_TABLES:
+        caption = " ".join([f"{text}.", *missing])
+        if np.isfinite(noise).any():
+            caption += (
+                " Stokes planes in which a source has no flux above "
+                f"{CLEAR_TIMES_NOISE:g} times its noise in any channel are left out."
+            )
+        document.table(_table_of_spectra(images, flux, noise), caption=caption)
+        return
+    names = [
+        f"{name}{', extended' if is_extended else ''}"
+        for name, is_extended in zip(
+            _names_of_sources(images, sources), sources.is_extended, strict=True
+        )
+    ]
+    n_shown = _SPECTRA_PER_FIGURE // min(2, len(images.stokes))
+    for start in range(0, len(names), n_shown):
+        shown = slice(start, start + n_shown)
+        document.figure(
+            plot_spectra_of_sources(
+                images.frequency,
+                flux[shown],
+                names[shown],
+                images.stokes,
+                "Spectra of the brightest sources",
+                "Flux",
+                "Jy",
+                subtitle=text,
+                explanation=" ".join(missing),
+                noise=noise[shown],
+            ),
+            f"spectra_of_the_sources{f'_from_{start + 1}' if start else ''}",
+        )
+
+
+def _table_of_spectra(images, flux, noise):
+    """The fluxes ``[n_source, n_channels, n_stokes]`` in Jy with their ``noise``, a row for
+    each source and Stokes plane with flux and a column for each channel."""
+    import pandas as pd
+
+    has_flux = np.abs(np.nan_to_num(flux)) > CLEAR_TIMES_NOISE * np.nan_to_num(noise)
+    has_flux = has_flux.any(axis=1)
+    has_flux[:, images.first_plane] = True
+    texts, unit = texts_with_noise(flux.ravel(), noise.ravel(), "Jy")
+    texts = np.reshape(texts, flux.shape)
+    channels = [
+        f"channel {channel}, {frequency} GHz ({unit})"
+        for channel, frequency in enumerate(
+            frequency_texts(images.frequency, images.frequency)
+        )
+    ]
+    rows = {
+        (source + 1, images.stokes[plane]): texts[source, :, plane]
+        for source, plane in np.argwhere(has_flux)
+    }
+    frame = pd.DataFrame.from_dict(rows, orient="index", columns=channels)
+    frame.index = pd.MultiIndex.from_tuples(rows, names=["source", "Stokes"])
+    return frame
 
 
 # --------------------------------------------------------------------------------------
@@ -1241,7 +1465,8 @@ def add_spectra_of_sources(document, images, sources):
 
 
 def add_residual_histograms(document, images, channel, statistics):
-    """The pixels of the residual of each Stokes plane against Gaussian noise.
+    """The pixels of the residual of each Stokes plane against Gaussian noise, for data
+    without noise against a Gaussian with their rms.
 
     Parameters
     ----------
@@ -1255,7 +1480,7 @@ def add_residual_histograms(document, images, channel, statistics):
         plot_residual_histograms,
     )
 
-    document.subsection("Noise")
+    document.subsection("Residual" if images.is_without_noise else "Noise")
     if "SKY_RESIDUAL" not in images.images:
         document.note(
             images.no_residual_text or "The residual was not kept (sky_residual)."
@@ -1279,6 +1504,23 @@ def add_residual_histograms(document, images, channel, statistics):
         residual = residual.values
     calculated = statistic_of(statistics, "sky_residual", "sensitivity", channel)
     noise = [images.noise_of_residual(channel, [label]) for label in images.stokes]
+    title, noise_name = "The pixels of the residual against noise", "noise"
+    explanation = (
+        "The noise of the residual is its robust rms (from the median of the absolute "
+        "deviations). A bin is a quarter of it wide. Pixels outside of the Gaussian are "
+        "emission or errors that are left in the residual. Where the histogram ends inside "
+        "of it, the deconvolver put noise into the model."
+    )
+    if images.is_without_noise:
+        # The noise that the weights give is not in these data.
+        calculated = None
+        title, noise_name = "The pixels of the residual", "rms"
+        explanation = (
+            f"{images.text_without_noise} The Gaussian has the robust rms of the residual "
+            "(from the median of the absolute deviations). A bin is a quarter of it wide. "
+            "Pixels outside of the Gaussian are emission or errors that the deconvolution "
+            "left at a few places."
+        )
     document.figure(
         plot_residual_histograms(
             [
@@ -1290,15 +1532,15 @@ def add_residual_histograms(document, images, channel, statistics):
                 }
                 for index, label in enumerate(images.stokes)
             ],
-            "The pixels of the residual against noise",
+            title,
             sentence(images.channel_text(channel)),
-            "The noise of the residual is its robust rms (from the median of the "
-            "absolute deviations). A bin is a quarter of it wide. Pixels outside "
-            "of the Gaussian are emission or errors that are left in the residual. Where "
-            f"the histogram ends inside of it, the deconvolver put noise into the model.{changes}",
+            f"{explanation}{changes}",
+            noise_name=noise_name,
         ),
         "residual_against_noise",
     )
+    if images.is_without_noise:
+        return
     if calculated is None or not np.isfinite(calculated).any():
         document.note(
             "The noise that the weights give was not recorded (a run records it for a "
@@ -1369,7 +1611,6 @@ def add_point_spread_function(document, images, channel, given_beam=None):
     given_beam : array_like, [3], optional
         The restoring beam that the caller of the run gave, in radians.
     """
-    from astroviper.distributed_applications.reports.figure_style import number_text
     from astroviper.distributed_applications.reports.report_plots import (
         plot_point_spread_function,
     )
@@ -1404,17 +1645,72 @@ def add_point_spread_function(document, images, channel, given_beam=None):
         ),
         "point_spread_function",
     )
-    across = beam[:2] / images.cell_size
-    document.text(
-        f"The fitted beam is {number_text(across[0], 3)} by {number_text(across[1], 3)} "
-        f"pixels wide (cells of {images.cell_size * _ARCSEC:.4g} arcsec)."
+    text = (
+        f"The fitted beam is {_width_in_pixels(images, beam)} pixels wide (cells of "
+        f"{images.cell_size * _ARCSEC:.4g} arcsec)."
     )
+    smallest = _smallest_beam(beams[:, images.first_plane])
+    if _width_in_pixels(
+        images, beams[smallest, images.first_plane]
+    ) != _width_in_pixels(images, beam):
+        beam = beams[smallest, images.first_plane]
+        text += (
+            f" The smallest one of all channels is {_width_in_pixels(images, beam)} pixels "
+            f"wide, in {images.channel_text(smallest)}."
+        )
+    document.text(text)
     # The number in the text is rounded.
-    if across[1] < 3.95:
+    if beam[1] / images.cell_size < 3.95:
         document.note(
             "Fewer than 4 pixels across the minor axis: the Gaussian is fitted to few "
             "pixels of the main lobe, and the fit changes with the cell."
         )
+
+
+def _smallest_beam(beams):
+    """The number of the smallest one of some beams ``[n, 3]``, at least one of them
+    known."""
+    return int(np.nanargmin(np.prod(beams[:, :2], axis=1)))
+
+
+def _width_in_pixels(images, beam):
+    """The axes of a beam in pixels, in words."""
+    from astroviper.distributed_applications.reports.figure_style import number_text
+
+    major, minor = beam[:2] / images.cell_size
+    return f"{number_text(major, 3)} by {number_text(minor, 3)}"
+
+
+def few_pixels_problem(images):
+    """A sentence on a restoring beam of fewer than :data:`_FEW_PIXELS` pixels, for the first
+    screen of a report: how much of the brightness of a point source its brightest pixel can
+    miss. ``""`` for wider beams.
+
+    Parameters
+    ----------
+    images : RunImages
+    """
+    beams = images.beams_of_channels
+    if images.restored not in images.images or not np.isfinite(beams).any():
+        return ""
+    channel = _smallest_beam(beams)
+    major, minor, angle = beams[channel] / [images.cell_size, images.cell_size, 1.0]
+    if np.sqrt(major * minor) >= _FEW_PIXELS:
+        return ""
+    # A source at each place between four pixels, and the pixels about it. For a round beam
+    # the farthest place is the middle.
+    places = np.stack(np.meshgrid(*2 * [np.linspace(0.0, 1.0, 21)]), axis=-1)
+    pixels = np.stack(np.meshgrid(*2 * [np.arange(-1, 3)]), axis=-1).reshape(-1, 2)
+    distance = places[:, :, None] - pixels
+    along = distance @ [np.sin(angle), -np.cos(angle)]
+    across = distance @ [np.cos(angle), np.sin(angle)]
+    nearest = ((along / major) ** 2 + (across / minor) ** 2).min(axis=-1)
+    lost = 1.0 - 0.5 ** (4.0 * nearest.max())
+    return (
+        f"The restoring beam is only {_width_in_pixels(images, beams[channel])} pixels wide"
+        f"{images.in_channel(channel)}: the brightest pixel of a point source between the "
+        f"pixels can be up to {100.0 * lost:.2g} % too faint. Smaller cells avoid it."
+    )
 
 
 _FITTED_BEAMS = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
@@ -1435,8 +1731,32 @@ def _fits_of_beams(images, given_beam):
         fits = fits.expand_dims({images.axis: images.n_channels})
     fits = fits.transpose(images.axis, "polarization", "beam_params_label").values
     fits = np.asarray(fits, dtype=np.float64)
-    # Without a fit the axes are NaN, or 0 in the channel of a run without data.
-    return np.where((fits[..., :2] > 0).all(axis=-1, keepdims=True), fits, np.nan)
+    # Without a fit the axes are NaN or 0, but the restoring beam of a channel without data
+    # is that of another channel.
+    fits = np.where((fits[..., :2] > 0).all(axis=-1, keepdims=True), fits, np.nan)
+    return images.without_empty_channels(fits)
+
+
+def _add_figure_of_beams(
+    document, images, fits, restoring_beam=None, not_contained=None
+):
+    """The figure of the fitted beams ``[n_channels, 3]`` of all channels, NaN without a
+    fit, and of a ``restoring_beam`` that was given to the run."""
+    from astroviper.distributed_applications.reports.report_plots import (
+        plot_restoring_beam_axes,
+    )
+
+    text = f"Fits of {plane_name(images.stokes[0])}, whose beam is used for all planes."
+    document.figure(
+        plot_restoring_beam_axes(
+            images.frequency,
+            fits,
+            restoring_beam,
+            not_contained,
+            subtitle=f"{text} {images.text_on_empty_channels}".rstrip(),
+        ),
+        "beams_of_the_channels",
+    )
 
 
 def add_beams(document, images, given_beam=None):
@@ -1451,9 +1771,6 @@ def add_beams(document, images, given_beam=None):
         The restoring beam that the caller of the run gave, in radians.
     """
     from astroviper.distributed_applications.reports.figure_style import beam_text
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_restoring_beam_axes,
-    )
 
     document.subsection("Beams")
     fits = _fits_of_beams(images, given_beam)
@@ -1472,15 +1789,7 @@ def add_beams(document, images, given_beam=None):
                     f"{beam_text(np.median(fits[has_fit, 0], axis=0))}."
                 )
             else:
-                document.figure(
-                    plot_restoring_beam_axes(
-                        images.frequency,
-                        fits[:, 0],
-                        subtitle=f"Fits of {plane_name(images.stokes[0])}, whose beam is "
-                        "used for all planes",
-                    ),
-                    "beams_of_the_channels",
-                )
+                _add_figure_of_beams(document, images, fits[:, 0])
         _add_beam_table(document, images, fits, is_cube)
     restoring = images.images.get(_RESTORING_BEAMS)
     if restoring is None:
@@ -1553,9 +1862,6 @@ def _add_given_beam(document, images, fits, target):
     import pandas as pd
 
     from astroviper.distributed_applications.reports.figure_style import beam_text
-    from astroviper.distributed_applications.reports.report_plots import (
-        plot_restoring_beam_axes,
-    )
     from astroviper.processing_functions.image_analysis.common_beam import (
         correcting_covariance,
         growth_factor,
@@ -1583,21 +1889,13 @@ def _add_given_beam(document, images, fits, target):
             "of the fitted beams."
         )
     uncorrected = no_fit | not_contained
+    uncorrected[images.channels_without_data] = False
     if not uncorrected.any():
-        text += " It contains the fitted beam of every channel."
+        with_data = " with data" if images.channels_without_data else ""
+        text += f" It contains the fitted beam of every channel{with_data}."
     document.text(text)
     if images.axis == "frequency" and images.n_channels > MAX_CHANNELS_IN_TABLES:
-        document.figure(
-            plot_restoring_beam_axes(
-                images.frequency,
-                beams,
-                target,
-                not_contained,
-                subtitle=f"Fits of {plane_name(images.stokes[0])}, whose beam is used for "
-                "all planes",
-            ),
-            "beams_of_the_channels",
-        )
+        _add_figure_of_beams(document, images, fits[:, 0], target, not_contained)
     if not uncorrected.any():
         return
     growth = np.full(len(beams), np.nan)
@@ -1726,6 +2024,7 @@ def add_image_statistics(document, images, statistics):
             {"image_statistics": statistics},
             image_variable=name,
             statistics=list(_STATISTICS_OF_THE_MODEL if is_model else _STATISTICS),
+            subtitle=images.text_on_empty_channels,
             unit=unit,
         )
         if figure is None:

@@ -67,6 +67,9 @@ _PLACES_OF_THE_ANGLE = {
     "antenna": "the one of each antenna",
     "array": "the middle of the array, for all antennas",
 }
+# A phase of the w term, in turns, that is only the rounding of the uvw coordinates: those
+# with w = 0 have some 1e-16 left after the turn to the plane of the image.
+_ROUNDING_OF_A_PHASE = 1e-9
 
 
 # The step labels of the node task timing for a gridder that makes the images
@@ -202,7 +205,7 @@ def derived_parameters(parameters, grid, measurement_equation=None):
             derived[name] = (
                 f"{grid['n_uv'][0]} x {grid['n_uv'][1]} cells (fft_padding "
                 f"{image_params.get('fft_padding', 1.2)}); the samples within "
-                f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} kilo "
+                f"|u| < {u_limit / 1e3:.6g} and |v| < {v_limit / 1e3:.6g} thousand "
                 "wavelengths are gridded"
             )
     if image_params.get("n_taylor_terms") is not None:
@@ -281,7 +284,7 @@ def _automatic_mask_text(auto_mask_params):
     )
 
 
-def method_rows(images, parameters):
+def method_rows(images, parameters, is_deconvolved=True):
     """How the image was made, for the table of
     :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`.
 
@@ -290,6 +293,9 @@ def method_rows(images, parameters):
     images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
     parameters : dict
         The arguments of the run.
+    is_deconvolved : bool, optional
+        An image of the data as they are has neither a deconvolver nor a clean mask, though
+        the arguments of its run name them.
 
     Returns
     -------
@@ -303,7 +309,10 @@ def method_rows(images, parameters):
         weighting = weighting.replace("briggs", "Briggs", 1)
         if "robust" in weights:
             weighting = f"{weighting}, robust {weights['robust']:g}"
-    if parameters.get("clean_mask") is not None:
+    deconvolver = deconvolver_text(parameters)
+    if not is_deconvolved:
+        deconvolver = mask = "none"
+    elif parameters.get("clean_mask") is not None:
         mask = f"given: {parameters['clean_mask']}"
     elif parameters.get("auto_mask_params") is not None:
         mask = _automatic_mask_text(parameters["auto_mask_params"])
@@ -317,7 +326,7 @@ def method_rows(images, parameters):
         *continuum,
         ("Transform", _GRIDDER_NAMES.get(gridder, str(gridder))),
         ("Weights", weighting),
-        ("Deconvolver", deconvolver_text(parameters)),
+        ("Deconvolver", deconvolver),
         ("Clean mask", mask),
     ]
 
@@ -347,6 +356,8 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
         The effect, and "corrected" or "not corrected" with some words on how, or why
         there is nothing to correct.
     """
+    from astroviper.distributed_applications.reports.figure_style import number_text
+
     gridder_has_w_term = grid["dft"] or grid["gridder"].applies_w_term
     has_polarization = bool({"Q", "U"} & set(images.stokes))
     if measurement_equation is None:
@@ -379,7 +390,7 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
         def of_models(effect, text):
             """``text``, if the beam models have the effect."""
             if None in effects:  # an older run did not record them
-                return f"{text}, as far as it is in the {name}"
+                return f"{text}, as far as it is in the beam models"
             if any(effect in of_model for of_model in effects):
                 return text
             return f"not in the {name}"
@@ -391,15 +402,16 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
                 "corrected in the prediction, exactly for the brightest pixels of the "
                 "sky model and by the degridder for the others"
             )
+        if not gridder_has_w_term:
+            w_term += "; the gridder leaves it out"
+        turns = measurement_equation.get("largest_w_phase")
+        if turns is not None and turns < _ROUNDING_OF_A_PHASE:
+            w_term = "none: its phase is 0 in all data"
+        elif turns is not None:
+            w_term += f"; its largest phase is {number_text(turns, 3)} turns"
         texts = {
-            "w term": w_term
-            + ("" if gridder_has_w_term else "; the gridder leaves it out"),
-            "Primary beam": f"corrected at each frequency, with {_models_text(models)}; "
-            + (
-                "the restored image is divided by the primary beam"
-                if images.corrected
-                else "the images are the sky times the primary beam"
-            ),
+            "w term": w_term,
+            "Primary beam": _beam_of_models_text(images, models),
             "Squint": of_models("squint", "corrected, with a beam for each receptor"),
             "Off-axis leakage": of_models(
                 "leakage", _leakage_text(parameters.get("beam_params"), images.stokes)
@@ -468,6 +480,18 @@ def _round_beam_text(primary_beam_params):
         and model.get("func", "airy") != "none"
     )
     return f"one {'Airy disk' if is_airy_disk else 'round beam'} for all antennas"
+
+
+def _beam_of_models_text(images, models):
+    """How a run with beam models of the antennas treats the primary beam, in words."""
+    # The name of a model of a dish is its function and its diameter.
+    if all(model["name"].split(",")[0] == "none" for model in models):
+        return "none: the beam of the antennas is 1 everywhere"
+    return f"corrected at each frequency, with {_models_text(models)}; " + (
+        "the restored image is divided by the primary beam"
+        if images.corrected
+        else "the images are the sky times the primary beam"
+    )
 
 
 def _models_text(models):
@@ -744,7 +768,7 @@ def add_uv_grid_coverage(document, return_dict, grid):
             grid["cell_size"], grid["n_uv"], grid["support"]
         )
         limit = (
-            f" (|u| < {u_limit / 1e3:.6g}, |v| < {v_limit / 1e3:.6g} kilo "
+            f" (|u| < {u_limit / 1e3:.6g}, |v| < {v_limit / 1e3:.6g} thousand "
             "wavelengths at this cell)"
         )
     if not outside:
@@ -769,7 +793,7 @@ def add_uv_grid_coverage(document, return_dict, grid):
         # At the same size of the grid.
         cell = largest_cell(uv_max, grid["n_uv"], grid["support"])
         text += (
-            f" The samples reach {uv_max / 1e3:.6g} kilo wavelengths: a cell of at "
+            f" The samples reach {uv_max / 1e3:.6g} thousand wavelengths: a cell of at "
             f"most {limit_text(cell * _ARCSEC)} arcsec keeps them all."
         )
     document.note(text)

@@ -449,10 +449,17 @@ def test_spectral_index_and_where_it_is_told(noise_terms):
 
     index = index_of(40 * level, -0.8, terms, noise)
     assert index.why_unknown == ""
-    np.testing.assert_allclose(
-        index.value,
-        (terms[1] - 32 * level) / (terms[0] + 40 * level),
+    # The slope of a straight line through the brightness at the five channels.
+    of_channels = np.stack(
+        [
+            40 * level + terms[0] + x * (terms[1] - 32 * level)
+            for x in (FREQUENCY - NU0) / NU0
+        ]
     )
+    expected = np.polyfit(
+        np.log(FREQUENCY), np.log(of_channels.reshape(len(FREQUENCY), -1)), 1
+    )[0].reshape(terms[0].shape)
+    np.testing.assert_allclose(index.value, expected)
     np.testing.assert_allclose(
         index.value[inside].std(), np.median(index.error[inside]), rtol=0.05
     )
@@ -511,11 +518,16 @@ def test_spectral_index_of_an_mfs_image_away_from_the_centre(
     pixel = np.unravel_index(np.argmin(np.abs(primary_beam - 0.79)), (N_L, N_M))
     true = true_spectral_index(of_sky[(..., *pixel)], noise, False, pixel)
     np.testing.assert_allclose(true, index.value[pixel], rtol=1e-12)
+
+    def slope(brightness):
+        return np.polyfit(np.log(FREQUENCY), np.log(brightness), 1)[0]
+
+    in_the_sky = slope(1.0 + alpha * X)
     if has_polynomial:
-        assert index.value[pixel] == pytest.approx(alpha, abs=0.02)
+        assert index.value[pixel] == pytest.approx(in_the_sky, abs=0.02)
         assert index.name == "spectral index"
     else:
-        steeper = of_beam[(1, *pixel)] / of_beam[(0, *pixel)]
+        steeper = slope(beams.reshape(-1, N_L, N_M)[(slice(None), *pixel)])
         assert steeper < -0.4
-        assert index.value[pixel] == pytest.approx(alpha + steeper, abs=0.05)
+        assert index.value[pixel] == pytest.approx(in_the_sky + steeper, abs=0.05)
         assert index.name == "spectral index of the sky times the primary beam"

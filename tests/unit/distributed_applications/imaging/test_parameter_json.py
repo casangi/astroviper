@@ -26,7 +26,11 @@ SCHEMAS = {
     "find_continuum_ultra": ["find_continuum_ultra", "make_report"],
     "image_continuum_single_field": ["image_continuum_single_field", "make_report"],
     "image_cube_mosaic": ["image_cube_mosaic", "make_report"],
-    "image_cube_single_field": ["image_cube_single_field", "make_report"],
+    "image_cube_single_field": [
+        "compare_runs",
+        "image_cube_single_field",
+        "make_report",
+    ],
     "image_cube_single_field_delphi": ["image_cube_single_field_delphi"],
     "point_spread_function_cube_single_field": [
         "point_spread_function_cube_single_field"
@@ -124,3 +128,23 @@ def test_make_report_refuses_what_it_cannot_make(
     module = importlib.import_module(f"{imaging.__name__}.{module_name}")
     with pytest.raises(ParameterError):  # the "make_report" block of the schema
         module.make_report(return_dict, **options)
+
+
+@pytest.mark.parametrize(
+    "return_dicts, names, options",
+    [
+        ([{"report_arguments": {}}, {"deconvolution": {}}], ["A", "B"], {}),
+        ({"report_arguments": {}}, ["A", "B"], {}),
+        ([{"report_arguments": {}}] * 2, ["A", 2], {}),
+        ([{"report_arguments": {}}] * 2, ["A", "B"], {"report": None}),
+    ],
+    ids=["no report_arguments", "one dict", "a name that is no text", "no format"],
+)
+def test_compare_runs_refuses_what_it_cannot_make(
+    return_dicts, names, options, no_package_search
+):
+    from toolviper.utils.parameter import ParameterError
+
+    module = importlib.import_module(f"{imaging.__name__}.image_cube_single_field")
+    with pytest.raises(ParameterError):  # the "compare_runs" block of the schema
+        module.compare_runs(return_dicts, names, **options)

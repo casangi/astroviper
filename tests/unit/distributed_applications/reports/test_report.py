@@ -19,6 +19,7 @@ from astroviper.distributed_applications.reports.figure_style import page_figure
 from astroviper.distributed_applications.reports.report import (
     Report,
     add_processing_section,
+    add_schema_check,
     captured,
     make_report,
     report_files_directory,
@@ -175,18 +176,23 @@ def test_html_page_has_links_to_its_sections(tmp_path):
 
 def test_numbers_of_a_table(tmp_path):
     """Numbers have four digits and a real minus sign, large and small ones a power of ten;
-    the numbers of a column stand below each other at its right side."""
+    the numbers of a column stand below each other at its right side. On a narrow screen a
+    column with a long name is not as narrow as its numbers, and a value stays on one line
+    with its error."""
+    name = "peak of the true sky with the beam (mJy)"
     frame = pd.DataFrame(
         {
-            "number": [1.23456, -0.5, 1234567.0, 2.5e-7, 12345.6, np.nan],
+            name: [1.23456, -0.5, 1234567.0, 2.5e-7, 12345.6, np.nan],
             "count": [1, 20, 300, 4000, 50000, 6],
-            "text": list("abcdef"),
+            "text": ["1.2 ± 0.1", *"bcdef"],
         }
     )
     path = tmp_path / "x_report.html"
     with Report("title", "html", str(path)) as document:
         document.table(frame)
     text = path.read_text()
+    assert "<td>1.2 ± 0.1</td>".replace(" ", "\N{NO-BREAK SPACE}") in text
+    text = text.replace("\N{NO-BREAK SPACE}", " ")
     numbers = re.findall(r'<td class="number">([^<]*)</td>', text)
     power = " \N{MULTIPLICATION SIGN} 10"
     assert numbers[::2] == [
@@ -198,6 +204,7 @@ def test_numbers_of_a_table(tmp_path):
         "",
     ]
     assert numbers[1::2] == ["1", "20", "300", "4000", "50,000", "6"]
+    assert f'<th class="number long">{name}</th><th class="number">count</th>' in text
 
 
 def test_html_report_is_one_self_contained_file(tmp_path):
@@ -855,6 +862,37 @@ def test_processing_section_of_one_task(tmp_path):
     ((sentences,),) = document.arguments("text")
     assert sentences.endswith("Its node task worked 2 s.")
     plt.close("all")
+
+
+@pytest.mark.parametrize("n_tasks, is_folded", [(3, True), (4, False)])
+def test_the_figures_of_a_few_tasks_are_in_a_fold(n_tasks, is_folded):
+    document = RecordedReport()
+    add_processing_section(
+        document, _return_dict(n_tasks=n_tasks, monitored=False), PHASES
+    )
+    fold = ("fold", ("The figures of the processing",), {"in_pdf": False})
+    assert (fold in document.calls) == is_folded
+    if is_folded:
+        subsection = ("subsection", ("Task stream",), {})
+        assert document.calls.index(fold) == document.calls.index(subsection) - 1
+    plt.close("all")
+
+
+def test_check_against_the_schema():
+    """What differs from the schema is no message for most readers: it is in a fold, with
+    what it means."""
+    document = RecordedReport()
+    add_schema_check(document, [], "The image")
+    assert document.calls == [
+        ("text", ("The image conforms to its XRADIO schema.",), {})
+    ]
+    document = RecordedReport()
+    add_schema_check(document, ["an issue"] * 3, "The image", "It is complete.")
+    assert [name for name, *_ in document.calls] == ["fold", "text", "preformatted"]
+    ((text,),) = document.arguments("text")
+    assert text == (
+        "The image differs from its XRADIO schema at 3 places. It is complete."
+    )
 
 
 def test_processing_section_without_messages():

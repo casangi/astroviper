@@ -8,6 +8,7 @@ sections of the other imaging reports with the axis ``taylor_term``
 
 from __future__ import annotations
 
+import copy
 from functools import cached_property
 from typing import NamedTuple
 
@@ -457,6 +458,24 @@ class TaylorNoise:
         ):
             self.restored_levels = levels_of(restored_noise.residual)
 
+    def with_levels(self, stokes, levels):
+        """A copy with other ``restored_levels`` of some planes.
+
+        Parameters
+        ----------
+        stokes : list of str
+        levels : numpy.ndarray, [n_taylor_terms, n_stokes]
+            In Jy/beam.
+
+        Returns
+        -------
+        TaylorNoise
+        """
+        noise = copy.copy(self)
+        noise.restored_levels = self.restored_levels.copy(deep=True)
+        noise.restored_levels.loc[{"polarization": stokes}] = levels[np.newaxis]
+        return noise
+
     def _residual(self, term, index):
         plane = self.images["SKY_RESIDUAL"].isel(taylor_term=term, polarization=index)
         return plane.transpose("l", "m").values
@@ -679,23 +698,26 @@ class KnownTaylorTerms(KnownSkyComparison):
         those of its pixels and those of its listed point sources, a list
         ``[n_stokes, n_source, 1]`` in the place of an image; ``None`` without a list."""
         margin = self.margin_of_unknown_pixels(0)
-        self._is_known = np.ones((len(self.l), len(self.m)), dtype=bool)
+        # All terms have the same restoring beam.
+        grid = self._pixels(0, around=True)
+        l, m = grid["l"].values, grid["m"].values  # noqa: E741
+        self._is_known = np.ones((len(l), len(m)), dtype=bool)
 
         def planes_of(channel):
-            planes = self.plane_of_the_known_sky(channel, margin=margin)
+            planes = self.plane_of_the_known_sky(channel, grid, margin)
             # A term needs all channels.
             self._is_known &= planes["is_known"].values
             return planes.values
 
         of_pixels = self._terms_of(
-            planes_of, lambda pixels: np.hypot(self.l[pixels[0]], self.m[pixels[1]])
+            planes_of, lambda pixels: np.hypot(l[pixels[0]], m[pixels[1]])
         )
-        first = self.point_sources_at(0)
+        first = self.point_sources_at(0, grid)
         if first is None:
             return of_pixels, None
 
         def flux_of(channel):
-            sources = self.point_sources_at(channel)
+            sources = self.point_sources_at(channel, grid)
             if not np.array_equal(sources.places, first.places):
                 raise ValueError(
                     "The listed point sources of the known sky have other places in other "
@@ -715,9 +737,9 @@ class KnownTaylorTerms(KnownSkyComparison):
             known_sky_taylor_terms,
         )
 
-        radii = np.linspace(
-            0.0, np.hypot(*(np.abs(a).max() for a in (self.l, self.m))), _N_RADII
-        )
+        grid = self._pixels(0, around=True)
+        farthest = np.hypot(*(np.abs(grid[axis].values).max() for axis in ("l", "m")))
+        radii = np.linspace(0.0, farthest, _N_RADII)
         beams = self.channels.primary_beam(radii)
         return known_sky_taylor_terms(
             known_sky_of,
@@ -734,7 +756,7 @@ class KnownTaylorTerms(KnownSkyComparison):
             primary_beam_limit=self.primary_beam_limit,
         )
 
-    def known_sky_plane(self, channel, stokes=None):
+    def known_sky_plane(self, channel, stokes=None, around=False):
         """A Taylor term of the known sky, before the convolution, without the listed point
         sources.
 
@@ -744,22 +766,40 @@ class KnownTaylorTerms(KnownSkyComparison):
             The number of the term.
         stokes : list of str, optional
             Only these planes.
+        around : bool, optional
+            As for a channel.
         """
         import xarray as xr
 
+        values = self.terms[0].planes(channel)  # before its pixels are known
+        grid = self._pixels(0, around=True)
         planes = xr.DataArray(
-            self.terms[0].planes(channel),
+            values,
             dims=("polarization", "l", "m"),
             coords={
                 "polarization": self.stokes,
-                "l": self.l,
-                "m": self.m,
+                "l": grid["l"].values,
+                "m": grid["m"].values,
                 "is_known": (("l", "m"), self._is_known),
             },
         )
-        return planes if stokes is None else planes.sel(polarization=stokes)
+        if stokes is not None:
+            planes = planes.sel(polarization=stokes)
+        return planes if around else planes.isel(self._pixels_of_the_image(grid))
 
-    def known_point_sources(self, channel, stokes=None):
+    def _pixels_of_the_image(self, grid):
+        """The pixels of the image in a ``grid`` that has some around them, ``{"l": slice,
+        "m": slice}``."""
+        from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+            shared_pixels,
+        )
+
+        return {
+            axis: shared_pixels(values, grid[axis].values)[1]
+            for axis, values in (("l", self.l), ("m", self.m))
+        }
+
+    def known_point_sources(self, channel, stokes=None, around=False):
         """The listed point sources of the known sky with the flux of a Taylor term, or
         ``None``.
 
@@ -769,12 +809,26 @@ class KnownTaylorTerms(KnownSkyComparison):
             The number of the term.
         stokes : list of str, optional
             Only these planes.
+        around : bool, optional
+            As for a channel.
         """
         terms = self.terms[1]
         if terms is None:
             return None
         kept = [self.stokes.index(label) for label in stokes or self.stokes]
-        return self.point_sources_at(0)._replace(flux=terms.planes(channel)[kept, :, 0])
+        grid = self._pixels(0, around=True)
+        sources = self.point_sources_at(0, grid)
+        flux = terms.planes(channel)[kept, :, 0]
+        if around:
+            return sources._replace(flux=flux)
+        ends = np.array(
+            [(at.start, at.stop) for at in self._pixels_of_the_image(grid).values()]
+        )
+        pixels = sources.pixels - ends[:, 0]
+        is_inside = np.all((pixels >= 0) & (sources.pixels < ends[:, 1]), axis=1)
+        return type(sources)(
+            flux[:, is_inside], sources.places[is_inside], pixels[is_inside]
+        )
 
     def compare(self, channel, stokes=None, **options):
         """The comparison of one Taylor term.
@@ -795,7 +849,7 @@ class KnownTaylorTerms(KnownSkyComparison):
         comparison = super().compare(
             channel, stokes, peak=self.peak, apply_primary_beam=is_mvc, **options
         )
-        if self.peak is None:
+        if self.peak is None and stokes is None:
             self.peak = float(comparison["PEAK"])
         return comparison
 
@@ -815,6 +869,9 @@ class KnownTaylorTerms(KnownSkyComparison):
     def _choose_images(self):
         if not super()._choose_images():
             return False
+        if self.noise_model is not None and not self.is_without_noise:
+            levels = self.noise_of_errors
+            self.noise_model = self.noise_model.with_levels(self.stokes, levels)
         if self.channels.continuum_mode == "mfs" and self.corrected:
             self._correct_the_model()
         return True
@@ -875,7 +932,9 @@ class SpectralIndex(NamedTuple):
     Attributes
     ----------
     value, error : numpy.ndarray
-        The index and one standard deviation of it; NaN where term 0 is not brighter than
+        The index over the band
+        (:func:`~astroviper.processing_functions.image_analysis.taylor_terms.spectral_index_of_terms`)
+        and one standard deviation of it; NaN where term 0 is not brighter than
         :data:`INDEX_TIMES_NOISE` times its noise, or where the error is above
         :data:`LARGEST_INDEX_ERROR`.
     why_unknown : str
@@ -905,7 +964,7 @@ def spectral_index(terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
     Parameters
     ----------
     terms : list of numpy.ndarray
-        The Taylor terms 0 and 1 of one Stokes plane in Jy/beam, at some pixels.
+        All Taylor terms of one Stokes plane in Jy/beam, at some pixels.
     noise : TaylorNoise
         Of the image.
     stokes : str
@@ -926,10 +985,12 @@ def spectral_index(terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
         part_text,
     )
     from astroviper.processing_functions.image_analysis.taylor_terms import (
-        spectral_index_error,
+        error_of_the_spectral_index,
+        spectral_index_of_terms,
     )
 
-    is_mfs = noise.channels.continuum_mode == "mfs"
+    channels = noise.channels
+    is_mfs = channels.continuum_mode == "mfs"
     has_polynomial = noise.beam_polynomial() is not None
     terms = _terms_of_the_sky(terms, noise, corrected, pixels)
 
@@ -939,25 +1000,35 @@ def spectral_index(terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
         )
         return of_image[pixels] if np.ndim(of_image) else of_image
 
-    both = covariance(0, 1)
-    matrix = [[covariance(0, 0), both], [both, covariance(1, 1)]]
     with np.errstate(divide="ignore", invalid="ignore"):
-        is_bright = terms[0] > INDEX_TIMES_NOISE * np.sqrt(matrix[0][0])
-        error = np.where(is_bright, spectral_index_error(*terms, matrix), np.nan)
-        is_known = error <= LARGEST_INDEX_ERROR
-        value = np.where(is_known, terms[1] / terms[0], np.nan)
+        is_bright = terms[0] > INDEX_TIMES_NOISE * np.sqrt(covariance(0, 0))
+
+    # Only the bright pixels of the other terms and covariances stay in memory.
+    def of_bright(values):
+        return values[is_bright] if np.ndim(values) else values
+
+    x = channels.x[channels.has_weight]
+    bright, orders = [of_bright(term) for term in terms], range(len(terms))
+    matrix = [
+        [of_bright(covariance(i, j)) if i <= j else None for j in orders]
+        for i in orders
+    ]
+    matrix = [[matrix[min(i, j)][max(i, j)] for j in orders] for i in orders]
+    value, error = (np.full(np.shape(terms[0]), np.nan) for _ in range(2))
+    value[is_bright] = spectral_index_of_terms(bright, x)
+    error[is_bright] = error_of_the_spectral_index(bright, x, matrix)
+    is_known = error <= LARGEST_INDEX_ERROR  # false for NaN
     why_unknown = ""
     if not is_bright.any():
         why_unknown = "No source is bright enough for a spectral index."
     elif not is_known.any():
-        band = np.ptp(noise.channels.x[noise.channels.has_weight])
         why_unknown = (
             "The channels lie too close together for a spectral index: they cover "
-            f"{part_text(band)} of the reference frequency, and the error of the "
+            f"{part_text(np.ptp(x))} of the reference frequency, and the error of the "
             f"index is at least {number_text(np.nanmin(error), 2)}."
         )
     return SpectralIndex(
-        value,
+        np.where(is_known, value, np.nan),
         np.where(is_known, error, np.nan),
         why_unknown,
         corrected or not is_mfs or has_polynomial,
@@ -965,17 +1036,22 @@ def spectral_index(terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
 
 
 def true_spectral_index(terms, noise, corrected, pixels):
-    """The spectral index of the known sky, made of its Taylor terms 0 and 1 as that of the
-    image (:func:`spectral_index`, which takes the same parameters).
+    """The spectral index of the known sky, made of its Taylor terms as that of the image
+    (:func:`spectral_index`, which takes the same parameters).
 
     Parameters
     ----------
     terms, noise, corrected, pixels
         As for :func:`spectral_index`.
     """
-    terms = _terms_of_the_sky(terms, noise, corrected, pixels)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        return terms[1] / terms[0]
+    from astroviper.processing_functions.image_analysis.taylor_terms import (
+        spectral_index_of_terms,
+    )
+
+    return spectral_index_of_terms(
+        _terms_of_the_sky(terms, noise, corrected, pixels),
+        noise.channels.x[noise.channels.has_weight],
+    )
 
 
 def _terms_of_the_sky(terms, noise, corrected, pixels):

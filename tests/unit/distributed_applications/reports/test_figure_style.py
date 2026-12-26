@@ -15,6 +15,7 @@ ARCSEC = np.pi / 180.0 / 3600.0
     "largest, unit, factor, name",
     [
         (2.5, "Jy/beam", 1.0, "Jy per beam"),
+        (1.0 - 1e-7, "Jy/beam", 1.0, "Jy per beam"),
         (0.0, "Jy/beam", 1.0, "Jy per beam"),
         (np.nan, "Jy/beam", 1.0, "Jy per beam"),
         (3e-3, "Jy/beam", 1e3, "mJy per beam"),
@@ -65,6 +66,13 @@ def test_brightness_unit(largest, unit, factor, name):
                 "V (\N{MICRO SIGN}Jy)": [3, 0],
             },
         ),
+        # A residual at the start and at the end of a run can be compared.
+        (
+            {"start": [0.9997], "end": [2.951e-4]},
+            "Jy/beam",
+            {"start (mJy per beam)": [999.7], "end (mJy per beam)": [0.2951]},
+        ),
+        ({"flux": [0.05002, 5e-5]}, "Jy", {"flux (mJy)": [50.02, 0.05]}),
         ({"nothing": [0.0, np.nan]}, "Jy/pixel", {"nothing (Jy per pixel)": [0, None]}),
         ({"T": [3e-3]}, "K", {"T (K)": [3e-3]}),
         ({"count": [3000.0]}, "", {"count": [3000]}),
@@ -94,6 +102,22 @@ def test_columns_in_one_unit(columns, unit, expected):
 )
 def test_number_text(value, digits, expected):
     assert style.number_text(value, digits) == expected
+
+
+@pytest.mark.parametrize(
+    "seconds, text",
+    [
+        (0.25, "0.25 seconds"),
+        (1.0, "1 second"),
+        (59.9, "59.9 seconds"),
+        (1609.0, "26.8 minutes"),
+        (7500.0, "2.08 hours"),
+        (1e6, "11.6 days"),
+        (1e8, "3.17 years"),
+    ],
+)
+def test_duration_text(seconds, text):
+    assert style.duration_text(seconds) == text
 
 
 def test_numbers_with_a_power_of_ten():
@@ -182,7 +206,8 @@ def test_wrapped_text_fits_and_keeps_every_letter(weight):
 
 
 @pytest.mark.parametrize(
-    "text", ["Restored image (Stokes I)", "blocks of 9 × 9 pixels"]
+    "text",
+    ["Restored image (Stokes I)", "blocks of 9 × 9 pixels", "a flux of 1.2 ± 0.1 mJy"],
 )
 def test_wrapped_text_keeps_a_name_and_a_size_in_one_line(text):
     for width in np.linspace(0.8, 1.6, 9):
@@ -190,8 +215,17 @@ def test_wrapped_text_keeps_a_name_and_a_size_in_one_line(text):
         assert any(
             part in line
             for line in lines.split("\n")
-            for part in ("(Stokes I)", "9 × 9")
+            for part in ("(Stokes I)", "9 × 9", "1.2 ± 0.1")
         )
+
+
+def test_wrapped_text_keeps_the_words_of_a_long_name():
+    """A narrow image has no room for what else stays on one line."""
+    space = "\N{NO-BREAK SPACE}"
+    text = f"no error above 5.3{space}×{space}the{space}noise"
+    lines = style.wrap_text(text, 0.75).split("\n")
+    assert " ".join(lines) == "no error above 5.3 × the noise"
+    assert max(style.text_width(line) for line in lines) <= 0.75
 
 
 def test_a_large_image_is_drawn_in_blocks_of_their_largest_magnitude():
@@ -471,7 +505,8 @@ def test_numbers_of_an_axis_that_touch_are_a_problem():
         (0.0, "%", "0 %"),
         (np.nan, "%", "nan %"),
         (3.1e-6, "10⁻⁶", "3.1 × 10⁻⁶"),
-        (9e-5, "10⁻⁶", "90 × 10⁻⁶"),
+        (9e-5, "%", "0.009 %"),
+        (9e-6, "10⁻⁶", "9 × 10⁻⁶"),
         (2.8e-7, "10⁻⁶", "0.28 × 10⁻⁶"),
         (5e-9, "10⁻⁹", "5 × 10⁻⁹"),
     ],
@@ -553,6 +588,7 @@ def test_frequencies_of_one_channel_and_of_a_narrow_band():
         ((100, 100), 4, (2, 2, 1.0)),
         ((100, 100), 3, (1, 3, 1.0)),
         ((300, 100), 4, (4, 1, 1.0)),
+        ((302, 100), 4, (4, 1, 1.0)),  # and not "1 times as long"
         ((450, 100), 4, (4, 1, 1.5)),
         ((100, 2000), 2, (1, 2, 0.5)),
         ((2000, 100), 1, (1, 1, 2.0)),
@@ -581,6 +617,7 @@ def test_layout_of_images(shape, n_panels, expected):
 def test_numbers_and_places_in_words():
     assert style.count_text(1, "channels") == "1 channel"
     assert style.count_text(30, "channels") == "30 channels"
+    assert [style.count_text(n, "") for n in (9999, 35207)] == ["9999", "35,207"]
     minus, times = "\N{MINUS SIGN}", "\N{MULTIPLICATION SIGN}"
     assert style.number_text(12350.0) == "12,350"
     assert style.number_text(-2.5e-12) == f"{minus}2.5e{minus}12"
@@ -602,6 +639,9 @@ def test_numbers_and_places_in_words():
         "4 arcsec east and 12.5 arcsec south of the centre"
     )
     assert style.place_text(-600 * ARCSEC, 0.0) == "10 arcmin west of the centre"
+    # The rounding of 0 is no offset.
+    assert style.place_text(-600 * ARCSEC, 6e-22) == "10 arcmin west of the centre"
+    assert style.place_text(1e-20, -1e-19) == "at the centre"
     offsets = np.arange(-600, 600) * ARCSEC  # an image with axes in arcmin
     frame = style.sky_frame(-offsets, offsets)
     text = style.place_text(0.0, 30 * ARCSEC, frame)

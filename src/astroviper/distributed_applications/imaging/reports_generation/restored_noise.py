@@ -9,6 +9,70 @@ from astroviper.distributed_applications.imaging.reports_generation.run_images i
 )
 
 _FITTED_BEAMS = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+# The beam is fitted to pixels that are not farther than this from the centre of a point
+# spread function.
+_PIXELS_OF_THE_FIT = 64
+
+
+def with_fitted_beams(
+    img_xds, fitting_method="astroviper", processing_function_threads=1
+):
+    """The images of a run with the beams of its point spread functions.
+
+    A run that makes no report does not keep these fits. They are then made here of the
+    point spread functions that it kept, as the imager makes them
+    (:func:`~astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit.point_spread_function_gaussian_fit`),
+    one channel after the other.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The opened images of a cube or of Taylor terms. Not changed.
+    fitting_method : {"astroviper", "casa"}, optional
+        The ``psf_fitting_method`` of the run.
+    processing_function_threads : int, optional
+        Threads of the fits.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``img_xds`` itself if it has the fits, or no point spread function.
+    """
+    from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
+        point_spread_function_gaussian_fit,
+    )
+
+    if _FITTED_BEAMS in img_xds or "POINT_SPREAD_FUNCTION" not in img_xds:
+        return img_xds
+    near = {
+        axis: slice(
+            max(0, img_xds.sizes[axis] // 2 - _PIXELS_OF_THE_FIT),
+            img_xds.sizes[axis] // 2 + _PIXELS_OF_THE_FIT,
+        )
+        for axis in ("l", "m")
+    }
+    psf = img_xds["POINT_SPREAD_FUNCTION"].isel(near)
+    # All Taylor terms have one point spread function.
+    axes = [axis for axis in ("time", "frequency", "polarization") if axis in psf.dims]
+    if "frequency" not in axes:
+        psf = psf.drop_vars("frequency", errors="ignore").expand_dims("frequency")
+    psf = psf.transpose("time", "frequency", "polarization", "l", "m")
+    beams = np.empty((*psf.shape[:3], 3))
+    for time, channel in np.ndindex(beams.shape[:2]):
+        fitted = psf[time : time + 1, channel : channel + 1].load().to_dataset()
+        fitted.attrs["data_groups"] = {
+            "image": {"point_spread_function": "POINT_SPREAD_FUNCTION"}
+        }
+        point_spread_function_gaussian_fit(
+            fitted,
+            fitting_method=fitting_method,
+            processing_function_threads=processing_function_threads,
+            input_checked=True,
+        )
+        beams[time, channel] = fitted[_FITTED_BEAMS].values[0, 0]
+    if "frequency" not in axes:
+        beams = beams[:, 0]
+    return img_xds.assign({_FITTED_BEAMS: ((*axes, "beam_params_label"), beams)})
 
 
 class RestoredNoise:
@@ -93,10 +157,7 @@ class RestoredNoise:
         channel : int
         """
         if self._beams is None:
-            return (
-                "the beam fits of the point spread function "
-                "(beam_fit_params_point_spread_function)"
-            )
+            return "the point spread function (point_spread_function) or its beam fits"
         if self._is_changed[channel] and "SKY_RESIDUAL" not in self.images:
             return "the residual (sky_residual)"
         return ""

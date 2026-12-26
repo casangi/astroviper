@@ -6,6 +6,7 @@ report are compared with sums over these sources."""
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.special import erf
 
 from astroviper.distributed_applications.imaging.reports_generation.known_sky_report import (
     KnownSkyComparison,
@@ -14,6 +15,8 @@ from astroviper.distributed_applications.imaging.reports_generation.known_sky_re
     invented_flux_problem,
     known_sky_rows,
     known_sky_sentence,
+    text_on_far_planes,
+    text_on_the_fluxes,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     Sources,
@@ -208,11 +211,11 @@ def test_numbers_and_figures_of_an_image_with_known_errors(tmp_path, size):
     shape = _gaussian(SIZE, ERROR_AT, 3.0)
     compared = comparison.compare(1)["COMPARED"].values
     assert compared.sum() == min(size, SIZE) ** 2
-    rms, _ = _column(numbers, "rms of F")
+    rms, _ = _column(numbers, "rms of F (")
     np.testing.assert_allclose(
         rms, expected * np.sqrt((shape[compared] ** 2).mean()), rtol=1e-6, atol=1e-9
     )
-    noise, _ = _column(numbers, "noise / peak")
+    noise, _ = _column(numbers, "rms of F from the noise")
     np.testing.assert_allclose(noise, 100 * NOISE / peak * np.sqrt([1, 1, 1, 1, 2]))
     np.testing.assert_allclose(
         _column(numbers, "model alone, largest")[0], 0, atol=1e-10
@@ -270,15 +273,24 @@ def test_the_first_sentences_on_the_true_sky(tmp_path):
     assert words(known_sky_sentence(comparison)) == (
         "Against the true sky: largest error of Stokes I 1 % of the peak = 120 × the "
         "noise; Stokes Q 0.25 % of the peak = 30 × the noise; Stokes U 0.33 % of the peak "
-        "= 40 × the noise; no error above 5 × the noise in Stokes V."
+        "= 40 × the noise; no error above 5.3 × the noise in Stokes V."
     )
     assert invented_flux_problem(comparison) == ""
+    # A smaller error in the fainter channel 0 is a larger part of its peak.
     east, north = ERROR_AT
+    xds["SKY_RESTORED"][0, 0, 0] += 0.0114 * _gaussian(SIZE, (-east, -north), 3.0)
+    assert words(known_sky_sentence(_comparison(xds, path, NOISE))).startswith(
+        "Against the true sky: largest error of Stokes I 1.1 % of the peak = 110 × the "
+        "noise (channel 0), clearest 1 % of the peak = 120 × the noise (channel 1); "
+        "Stokes Q 0.25 % of the peak = 30 × the noise; "
+    )
     xds["SKY_MODEL"][0, 1, 1, SIZE // 2 - east, SIZE // 2 + north] = -0.03
     problem = words(invented_flux_problem(_comparison(xds, path, NOISE)))
     assert problem == (
-        "The model has flux where the true sky is empty: 30 mJy of Stokes Q, the most at "
-        "30 arcsec west and 5 arcsec north of the centre in channel 1 (of 0 to 1), 3.1 GHz."
+        "The model has sources that the true sky does not have: 30 mJy of Stokes Q, the "
+        "most at 30 arcsec west and 5 arcsec north of the centre in channel 1 (of 0 to 1), "
+        "3.1 GHz. Counted are its peaks above 5 × the noise where the true sky is fainter "
+        "than this, as sums of absolute values."
     )
 
 
@@ -406,7 +418,8 @@ def test_wide_image_gets_pictures_of_its_sources(tmp_path, has_error):
     assert "the brightest extended source (B)" in explanation
     explanation = figure_texts(figures["true_sky_comparison_extended_source"])[2]
     assert "with the beam in this source, " in explanation
-    middle = "The middle is 140 arcsec west and 120 arcsec north of the centre"
+    # In the unit of the axes of the whole image.
+    middle = "The middle is 2.32 arcmin west and 1.99 arcmin north of the centre"
     assert middle in explanation
 
     of_image, _, of_source, of_cloud, *_, of_sources = _tables(document)
@@ -416,11 +429,9 @@ def test_wide_image_gets_pictures_of_its_sources(tmp_path, has_error):
     np.testing.assert_allclose(values, [5.0, peak], rtol=2e-3)
     if not has_error:
         # One per cent of the peak of the cloud; of the point source 0.002 per cent.
-        largest, unit = _column(of_cloud, "largest error (")
-        assert unit == "%" and largest[0] == pytest.approx(1.0, rel=2e-3)
-        assert _column(of_image, "largest error (")[0][0] * 1e-6 == pytest.approx(
-            0.01 * peak / 5.0, rel=2e-3
-        )
+        for table, expected in ((of_cloud, 1.0), (of_image, peak / 5.0)):
+            largest, unit = _column(table, "largest error (")
+            assert unit == "%" and largest[0] == pytest.approx(expected, rel=2e-3)
     # A compact source has its flux at its place, not the numbers of a region.
     for start in ("true flux", "measured flux"):
         flux, unit = _column(of_source, start)
@@ -502,7 +513,8 @@ def test_true_sources_between_the_pixels(tmp_path):
     assert comparison.notes == []
     document = RecordedReport()
     add_known_sky_comparison(document, comparison)
-    assert "point sources has the beam at its exact place" in str(document.calls)
+    text = "Each point source of the true sky has the beam at its exact place"
+    assert text in str(document.calls)
     (of_sources,) = (table for table in _tables(document) if len(table) == len(flux))
     apparent = SPECTRUM[1] * flux * _primary_beam(offsets.T)
     for name in ("true flux", "measured flux"):
@@ -515,10 +527,40 @@ def test_true_sources_between_the_pixels(tmp_path):
     assert errors.min() > 0.1 and not comparison.lists_point_sources
 
 
+def test_a_true_sky_that_holds_the_integrals_of_its_brightness(tmp_path):
+    """The exact image of a simulated source as wide as the beam has no error: that its
+    pixels smooth the true sky, here 0.64 % of the peak, is taken out if the sky tells it."""
+    offset, known = (10.4, -7.3), _empty(SIZE, FREQUENCY)
+    edges = np.arange(SIZE + 1) - SIZE // 2 - 0.5
+    along_l, along_m = (
+        0.5 * np.diff(erf((edges - place) * 2.0 * np.sqrt(np.log(2.0)) / WIDTH))
+        for place in (-offset[0], offset[1])
+    )
+    flux = np.outer(SPECTRUM, SOURCES[0][1])
+    sky = np.einsum("fp,l,m->fplm", flux, along_l, along_m)
+    known["SKY"] = (DIMS, sky[None])
+    img_xds = _small_image().drop_vars(["PRIMARY_BEAM", "SKY_MODEL"])
+    image = 0.5 * _gaussian(SIZE, offset, np.sqrt(2.0) * WIDTH)
+    img_xds["SKY_RESTORED"] = (DIMS, np.multiply.outer(flux, image)[None])
+    for holds_integrals, error in ((True, 0.0), (False, 0.0064)):
+        known["SKY"].attrs["pixels_hold_integrals"] = holds_integrals
+        path = write_zarr_image_store(known, str(tmp_path / "sky"), overwrite=True)
+        comparison = _comparison(img_xds, path, NOISE)
+        errors = comparison.statistics["LARGEST_ERROR"].sel(polarization="I")
+        np.testing.assert_allclose(errors, error, rtol=0.01, atol=1e-8)
+        document = RecordedReport()
+        add_known_sky_comparison(document, comparison)
+        text = (
+            "The pixels of the true sky smooth its extended sources; this is taken out."
+        )
+        assert (text in str(document.calls)) == holds_integrals
+
+
 def test_faint_extended_source_beside_a_bright_one(tmp_path):
     """The image has 1.001 times the bright source and 0.8 times the faint one, which is
     4 beams away: the first is the largest error of the image, the second that of the
-    faint source, whose view leaves out the pixels about the bright one."""
+    faint source, whose view leaves out the pixels about the bright one. A false source
+    beside it, a larger part of its peak, is told but is not its error."""
     size, cloud, wide, peak = 128, (30, -10), 24.0, 5e-3
     known = _empty(size, 3e9, "I")
     sky = peak * (wide**2 + WIDTH**2) / (wide**2 * AREA) * _gaussian(size, cloud, wide)
@@ -529,6 +571,7 @@ def test_faint_extended_source_beside_a_bright_one(tmp_path):
     # The peak of the convolved cloud is 0.2 % less than ``peak``: it is cut into pixels.
     restored = 10.01 * _gaussian(size, (10, 4), WIDTH)
     restored += 0.8 * peak * _gaussian(size, cloud, np.hypot(wide, WIDTH))
+    restored += 0.3 * peak * _gaussian(size, (30, -50), WIDTH)
     img_xds["SKY_RESTORED"] = (DIMS, restored[None, None, None])
     beam = np.array([WIDTH * CELL, WIDTH * CELL, 0.0])[None, None, None]
     img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = ((*DIMS[:3], "beam_params_label"), beam)
@@ -538,6 +581,11 @@ def test_faint_extended_source_beside_a_bright_one(tmp_path):
     assert "true_sky_comparison_extended_source" in figures
     explanation = figure_texts(figures["true_sky_comparison_extended_source"])[2]
     assert "a brighter source lies there" in explanation
+    assert (
+        "The largest error is sought in the source, where the true sky with the beam is "
+        "above 1 % of its peak. A larger error lies beside the source: Stokes I 30 % of the "
+        "peak = 15 × the noise."
+    ) in explanation.replace("\N{NO-BREAK SPACE}", " ")
     of_image, _, of_cloud, of_its_flux, *_ = _tables(document)
     # 20 % of the cloud are missing below the bright source, too.
     there = 0.2 * peak * 2.0 ** (-4.0 * (20**2 + 14**2) / (wide**2 + WIDTH**2))
@@ -545,8 +593,11 @@ def test_faint_extended_source_beside_a_bright_one(tmp_path):
         [100 * (0.01 - there) / 10.0], rel=1e-3
     )
     assert _column(of_cloud, "largest error (")[0] == pytest.approx([20.0], rel=0.01)
+    # The region of the flux leaves out the bright source, but not the false one.
+    false_flux = 100 * 0.3 * peak / _column(of_its_flux, "true flux")[0]
+    assert 1.7 < false_flux < 2.2
     assert _column(of_its_flux, "difference / true flux")[0] == pytest.approx(
-        [-20.0], rel=0.01
+        false_flux - 20.0, rel=0.01
     )
 
 
@@ -556,10 +607,11 @@ def test_true_sky_fainter_than_the_noise(tmp_path):
     img_xds, noise = _point_source(path, [2e-3], [5.0], noise=1e-3)
     img_xds["SKY_RESTORED"][0, 0, 0, 40, 40] += 4e-3
     comparison = _comparison(img_xds, path, noise)
+    words = "he true sky is fainter than 10 × the noise; no error above 5 × the noise"
     text = dict(known_sky_rows(comparison))["Largest error"]
-    assert text.replace("\N{NO-BREAK SPACE}", " ") == (
-        "The true sky is fainter than 10 × the noise; no error above 5 × the noise"
-    )
+    assert text.replace("\N{NO-BREAK SPACE}", " ") == f"T{words}"
+    sentence = known_sky_sentence(comparison).replace("\N{NO-BREAK SPACE}", " ")
+    assert sentence == f"Against the true sky: t{words}."
     document = RecordedReport()
     add_known_sky_comparison(document, comparison)
     axes = _figures(document)["true_sky_comparison"].axes
@@ -570,6 +622,179 @@ def test_true_sky_fainter_than_the_noise(tmp_path):
     assert not any("%" in name for name in of_image)
     # A flux of 2 times its noise in the beam, and less in a larger region.
     assert not any("%" in name for name in of_fluxes)
+
+
+def test_an_empty_true_sky(tmp_path):
+    """It has no peak: nothing is compared, and a note tells why."""
+    path = tmp_path / "sky.img.zarr"
+    img_xds, noise = _point_source(path, [0.0], [5.0])
+    comparison = _comparison(img_xds, path, noise)
+    assert known_sky_sentence(comparison) == ""
+    assert known_sky_rows(comparison) == [("Error of the image", "not compared")]
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    assert document.arguments("note")[-1] == (
+        "Not compared: channel 0 (3 GHz). The true sky is 0 wherever the image is compared "
+        "with it.",
+    )
+
+
+@pytest.mark.parametrize(
+    "ratio, change, of_which, in_figure",
+    [
+        (
+            2.0,
+            "more",
+            "here that of the weights.",
+            "the errors are multiples of that of the weights",
+        ),
+        (0.5, "less", "here the measured one.", "multiples of it look too large"),
+    ],
+)
+def test_noise_that_is_not_that_of_the_weights(
+    tmp_path, ratio, change, of_which, in_figure
+):
+    """The errors are multiples of the smaller one of the two: a measured noise that holds
+    errors of the image would make them look small. Text, note and figure tell it."""
+    fluxes = [(at, np.outer(SPECTRUM, flux)) for at, flux in SOURCES]
+    path = _write_known_sky(tmp_path / "sky.img.zarr", SIZE, FREQUENCY, fluxes)
+    of_weights = xr.DataArray(np.full((1, 2, 4), NOISE / ratio), dims=DIMS[:3])
+    comparison = _comparison(_small_image(), path, NOISE, noise_of_weights=of_weights)
+    largest = comparison.statistics["LARGEST_ERROR_TIMES_NOISE"].isel(frequency=1)
+    np.testing.assert_allclose(
+        largest.sel(polarization=list("IQU")),
+        np.abs(ERROR[:3]) / (NOISE / max(ratio, 1.0)),
+        rtol=1e-6,
+    )
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    (text,) = (text for (text,) in document.arguments("text") if "F = " in text)
+    assert of_which in text
+    (note,) = (text for (text,) in document.arguments("note") if "weights" in text)
+    assert f"The measured noise is much {change} than the weights" in note
+    texts = " ".join(figure_texts(_figures(document)["true_sky_comparison"]))
+    assert (
+        f"The measured noise is {ratio:g} times that which the weights give: {in_figure}."
+    ) in texts
+
+
+def test_data_without_noise(tmp_path):
+    """What is measured in the residual is no noise: the errors are parts of the peak alone,
+    and no number has one."""
+    fluxes = [(at, np.outer(SPECTRUM, flux)) for at, flux in SOURCES]
+    path = _write_known_sky(tmp_path / "sky.img.zarr", SIZE, FREQUENCY, fluxes)
+    xds = _small_image()
+    xds["SKY_MODEL"][0, 1, 0, 40, 60] = 0.03
+    of_weights = xr.DataArray(np.full((1, 2, 4), 100 * NOISE), dims=DIMS[:3])
+    comparison = _comparison(xds, path, NOISE, noise_of_weights=of_weights)
+    assert comparison.is_without_noise
+    assert known_sky_sentence(comparison).replace("\N{NO-BREAK SPACE}", " ") == (
+        "Against the true sky: largest error of Stokes I 1 % of the peak; Stokes Q 0.25 % "
+        "of the peak; Stokes U 0.33 % of the peak; Stokes V has no error."
+    )
+    # A false source of 30 mJy is far more than what the residual holds.
+    assert "have: 30 mJy of Stokes I, the most at" in invented_flux_problem(comparison)
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    text = " ".join(text for (text,) in document.arguments("text"))
+    assert "The data have less noise than their weights say" in text
+    for table in _tables(document):
+        assert not any("noise" in name for name in table.columns), list(table.columns)
+        assert not table.astype(str).apply(lambda x: x.str.contains("±")).any(axis=None)
+    figures = _figures(document)
+    captions = " ".join(
+        text for figure in figures.values() for text in figure_texts(figure)
+    )
+    assert (
+        "\N{MULTIPLICATION SIGN}\N{NO-BREAK SPACE}the\N{NO-BREAK SPACE}noise"
+        not in captions
+    )
+    level = "polarization is above 5 times the rms of the residual and above 1 %"
+    assert level in " ".join(figure_texts(figures["true_sky_comparison"]))
+    scales = figure_texts(figures["true_sky_comparison_scales"])
+    assert not any("noise" in text for text in scales), scales
+
+
+def test_region_with_the_emission_of_data_without_noise(tmp_path):
+    """It holds a source of a thousandth of the peak, far above what the deconvolution left.
+    The largest error of a plane outside of it is told, but not that of a plane without an
+    error. The noise of the weights is not known: a plane without a residual tells that the
+    data have no noise."""
+    size, width = 256, 4.0
+    points = (((20, 10), 1.0), ((-30, -25), 1e-3))
+    fluxes = [(at, np.array([flux, 0.0, 0.0])) for at, flux in points]
+    path = _write_known_sky(tmp_path / "sky.img.zarr", size, 3e9, fluxes, "IQV")
+    restored = np.zeros((1, 1, 3, size, size))
+    for at, flux in points:
+        restored[0, 0, 0] += 1.01 * flux * _gaussian(size, at, width)
+    restored[0, 0, 2] += 5e-6 * _gaussian(size, (-100, 90), width)
+    img_xds = _empty(size, 3e9, "IQV")
+    img_xds["SKY_RESTORED"] = (DIMS, restored)
+    beam = np.broadcast_to([width * CELL, width * CELL, 0.0], (1, 1, 3, 3)).copy()
+    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = ((*DIMS[:3], "beam_params_label"), beam)
+    comparison = _comparison(img_xds, path, [1e-6, 0.0, 1e-6])
+    assert comparison.is_without_noise
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    text = " ".join(text for (text,) in document.arguments("text"))
+    assert "The data were simulated without noise." in text
+    figures = _figures(document)
+    west, east = sorted(figures["true_sky_comparison"].axes[0].get_xlim())
+    assert -100 < west < -30 and 20 < east < 100
+    explanation = figure_texts(figures["true_sky_comparison"])[2]
+    explanation = explanation.replace("\N{NO-BREAK SPACE}", " ")
+    assert "Shown is the region with the emission" in explanation
+    assert explanation.count("lies outside of it") == 1
+    assert "The largest error of Stokes V lies outside of it: " in explanation
+    assert "1.67 arcmin west and 1.5 arcmin north of the centre" in explanation
+    explanation = figure_texts(figures["true_sky_comparison_scales"])[2]
+    assert "Left out: Stokes Q and V, whose true sky is 0." in explanation
+
+
+def test_missing_and_false_flux(tmp_path):
+    """The image has 90 % of an extended source in I, no Q, and a false V. No pixel tells it:
+    the largest error is a tenth of the peak. The noise of the sums hides an error of U."""
+    size, wide, noise = 96, 30.0, 1e-4
+    flux = np.array([1.0, 0.08, -0.05, 0.0])
+    found = np.array([0.9, 0.0, -0.0495, 0.01])
+    known = _empty(size, 3e9)
+    shape = _gaussian(size, (6, -4), wide)
+    known["SKY"] = (DIMS, np.multiply.outer(flux, shape / shape.sum())[None, None])
+    path = write_zarr_image_store(known, str(tmp_path / "sky.img.zarr"))
+    img_xds = _empty(size, 3e9)
+    wider = _gaussian(size, (6, -4), np.hypot(wide, WIDTH))
+    restored = np.multiply.outer(found, wider * AREA / wider.sum())
+    img_xds["SKY_RESTORED"] = (DIMS, restored[None, None])
+    beam = np.broadcast_to([WIDTH * CELL, WIDTH * CELL, 0.0], (1, 1, 4, 3)).copy()
+    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = ((*DIMS[:3], "beam_params_label"), beam)
+    comparison = _comparison(img_xds, path, noise)
+    text, is_problem = text_on_the_fluxes(comparison)
+    # One standard deviation of the sum: the noise times the root of the number of beams.
+    of_sum = noise * np.sqrt(size**2 / AREA)
+    assert 5 * of_sum > 0.01 * 0.05 and is_problem
+    region = comparison.fluxes[0]
+    assert region.name == "the brightest extended source"
+    np.testing.assert_allclose(comparison.fluxes[1].restored, found, atol=1e-6)
+    np.testing.assert_allclose(comparison.fluxes[1].noise, of_sum)
+    words = text.replace("\N{NO-BREAK SPACE}", " ")
+    assert words.startswith(
+        "Fluxes against the true sky: the brightest extended source misses 10 % of its flux "
+        "in I and 100 % in Q; it has a flux of "
+    )
+    assert words.endswith(
+        "the whole image misses 10 % of its flux in I and 100 % in Q; it has a flux of 10 "
+        "mJy in V (1 % of the true one in I), where the true sky has none."
+    )
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    text = " ".join(text for (text,) in document.arguments("text"))
+    assert "The usual causes of missing flux" in text
+    # The same image with all its flux.
+    img_xds["SKY_RESTORED"] *= xr.DataArray(
+        [1 / 0.9, 1.0, 1.0, 0.0], dims="polarization"
+    )
+    img_xds["SKY_RESTORED"][0, 0, 1] = 0.08 * wider * AREA / wider.sum()
+    assert text_on_the_fluxes(_comparison(img_xds, path, noise)) == ("", False)
 
 
 def test_planes_that_the_true_sky_does_not_have(tmp_path):
@@ -681,6 +906,54 @@ def _point_source(path, flux, widths, stokes="I", noise=1e-3):
     return img_xds, noise * (widths > 0)[None, :, None]
 
 
+def test_the_two_noises_of_the_channels(tmp_path):
+    """The figure shows the measured noise and that of the weights, the errors are multiples
+    of the smaller one."""
+    path, peak = tmp_path / "sky.img.zarr", 2.0
+    ratio = np.array([0.5, 0.9, 1.0, 1.2, 4.0])
+    img_xds, noise = _point_source(path, np.full(5, peak), np.full(5, 5.0))
+    img_xds["SKY_RESTORED"][0, :, 0, 40, 40] += 0.05
+    of_weights = noise / ratio[None, :, None]
+    comparison = _comparison(
+        img_xds,
+        path,
+        noise,
+        noise_of_weights=xr.DataArray(of_weights, dims=DIMS[:3]),
+    )
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    figure = _figures(document)["true_sky_comparison_channels"]
+    which = "The noise is the smaller one of the two that are drawn below."
+    assert which in figure_texts(figure)[2]
+    in_noise, of_f = figure.axes
+    smaller = np.minimum(noise, of_weights).ravel()
+    np.testing.assert_allclose(in_noise.lines[0].get_ydata(), 0.05 / smaller, rtol=1e-6)
+    drawn = [line.get_ydata() for line in of_f.lines]
+    # Of 64 x 64 pixels one has an error.
+    factor = drawn[0][0] / (0.05 / peak / 64)
+    for line, expected in zip(drawn[1:], (noise, of_weights), strict=True):
+        np.testing.assert_allclose(line, factor * expected.ravel() / peak, rtol=1e-6)
+
+
+@pytest.mark.parametrize("error, worst", [(0.014, 0), (0.016, 1)])
+def test_the_channel_with_the_largest_error_has_figures_if_it_is_much_larger(
+    tmp_path, error, worst
+):
+    """The figures of two channels with errors that are alike say the same."""
+    path = tmp_path / "sky.img.zarr"
+    img_xds, noise = _point_source(path, [1.1, 1.0], [5.0, 5.0])
+    img_xds["SKY_RESTORED"][0, :, 0, 40, 40] += np.array([0.01, error])
+    comparison = _comparison(img_xds, path, noise)
+    assert (comparison.brightest, comparison.worst) == (0, worst)
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    has_figures = "true_sky_comparison_worst_channel" in _figures(document)
+    assert has_figures == bool(worst)
+    # The largest error of the cube is told in any case.
+    largest = known_sky_rows(comparison)[0][1].replace("\N{NO-BREAK SPACE}", " ")
+    assert f"= {1e3 * error:.0f} × the noise" in largest and "channel 1" in largest
+
+
 @pytest.mark.parametrize(
     "empty, note",
     [
@@ -700,6 +973,9 @@ def test_channels_without_data_have_no_error(tmp_path, empty, note):
     assert (comparison.brightest, comparison.worst) == (4, 3)
     compared = [channel for channel in range(5) if channel not in empty]
     assert comparison.statistics["channel"].values.tolist() == compared
+    assert known_sky_sentence(comparison).endswith(
+        f"(of the {len(compared)} channels with data)."
+    )
     document = RecordedReport()
     add_known_sky_comparison(document, comparison)
     assert (f"Not compared: {note}",) in document.arguments("note")
@@ -709,9 +985,11 @@ def test_channels_without_data_have_no_error(tmp_path, empty, note):
         )
         assert table.index.get_level_values("channel").tolist() == compared
         return
-    (line, *_) = _figures(document)["true_sky_comparison_channels"].axes[0].lines
+    figure = _figures(document)["true_sky_comparison_channels"]
+    (line, *_) = figure.axes[0].lines
     is_drawn = np.isfinite(np.ma.filled(np.ma.masked_invalid(line.get_ydata()), np.nan))
     assert np.flatnonzero(is_drawn).tolist() == compared
+    assert "Channel 2 (3.02 GHz) has no data." in " ".join(figure_texts(figure))
 
 
 @pytest.mark.parametrize(
@@ -724,20 +1002,67 @@ def test_channels_without_data_have_no_error(tmp_path, empty, note):
         ),
         (
             [3.0, 3.018],
-            "The true sky has 2 planes: each channel is compared with the one "
-            "that is nearest in frequency, at most 8 MHz away.",
+            "The true sky has 2 planes: each channel is compared with the nearest one in "
+            "frequency, up to 8 MHz away.",
         ),
-        ([3.0, 3.01, 3.02], None),
+        ([3.0, 3.01, 3.02], ""),
+        (
+            [2.5],
+            "The true sky has one plane, at 2.5 GHz: all channels are compared with it, up "
+            "to 520 MHz away.",
+        ),
     ],
 )
 def test_planes_of_the_true_sky_at_other_frequencies(tmp_path, of_the_sky, note):
+    """The section tells them, and the start of the report if they are so far away that the
+    brightness of a source can be another one."""
     path = tmp_path / "sky.img.zarr"
     img_xds, noise = _point_source(path, [1.0, 1.0, 1.0], [5.0, 5.0, 5.0])
     source = [((5, 3), np.ones((len(of_the_sky), 1)))]
     _write_known_sky(path, 64, 1e9 * np.array(of_the_sky), source, "I")
-    notes = _comparison(img_xds, path, noise).notes
-    found = [text for text in notes if text.startswith("The true sky has")]
-    assert found == ([] if note is None else [note])
+    comparison = _comparison(img_xds, path, noise)
+    assert comparison.text_on_the_planes == note
+    document = RecordedReport()
+    add_known_sky_comparison(document, comparison)
+    text, *_ = document.arguments("text")
+    assert note in text[0]
+    is_far = of_the_sky == [2.5]
+    assert text_on_far_planes(comparison).startswith(note) == (is_far or not note)
+    assert bool(text_on_far_planes(comparison)) == is_far
+
+
+@pytest.mark.parametrize("is_listed", [False, True])
+def test_wide_channels_are_the_mean_of_the_true_planes_inside(tmp_path, is_listed):
+    """The image of a channel is the mean of the data in it: with the nearest plane alone the
+    edge of a line would look like an error of 40 %."""
+    n_inside, width = 4, 5.0
+    frequency = 3e9 + 1e7 * (np.arange(3) + 0.5)
+    of_the_sky = 3e9 + 1e7 * (np.arange(3 * n_inside) + 0.5) / n_inside
+    flux = np.array([0, 0, 0, 0, 0.1, 0.4, 0.9, 1.0, 1.0, 0.8, 0.7, 0.2])
+    path = str(tmp_path / "sky.img.zarr")
+    known = _empty(64, of_the_sky, "I")
+    sky = np.zeros((1, len(flux), 1, 64, 64))
+    sky[0, :, 0, 32 - 5, 32 + 3] = flux
+    known["SKY"] = (DIMS, sky)
+    if is_listed:
+        known.attrs["data_groups"] = {"base": {"sky": "SKY"}}
+        places = inverse_sin_project(CENTER, np.array([[5.0, 3.0]]) * CELL)
+        add_simulated_point_sources(known, flux[:, None, None], places)
+    write_zarr_image_store(known, path)
+    mean = flux.reshape(3, n_inside).mean(axis=1)
+    img_xds = _empty(64, frequency, "I")
+    restored = np.multiply.outer(mean, _gaussian(64, (5, 3), width))
+    img_xds["SKY_RESTORED"] = (DIMS, restored[None, :, None])
+    beam = np.broadcast_to([width * CELL, width * CELL, 0], (1, 3, 1, 3)).copy()
+    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = ((*DIMS[:3], "beam_params_label"), beam)
+    comparison = _comparison(img_xds, path, 1e-4)
+    assert comparison.statistics["channel"].values.tolist() == [1, 2]
+    np.testing.assert_allclose(comparison.statistics["FLUX"], mean[1:], rtol=1e-6)
+    assert comparison.statistics["LARGEST_ERROR"].max() < 1e-6
+    assert comparison.text_on_the_planes == (
+        "The true sky has 12 planes: a channel is compared with the mean of those inside of "
+        "it, 4 planes."
+    )
 
 
 def test_the_flux_of_a_channel_does_not_depend_on_its_beam(tmp_path):
@@ -761,7 +1086,8 @@ def test_a_cube_with_many_channels(tmp_path):
     flux[line], flux[110:] = 2.0, 2e-3  # the last ones are twice the noise
     widths[[0, 60]] = 0.0
     img_xds, noise = _point_source(path, flux, widths)
-    img_xds["SKY_RESTORED"][0, :, 0, 40, 40] += 2e-4 * np.arange(n_channel)
+    error = 4e-6 * np.arange(n_channel) ** 2
+    img_xds["SKY_RESTORED"][0, :, 0, 40, 40] += error
     comparison = _comparison(img_xds, path, noise)
     with_data = np.delete(np.arange(n_channel), [0, 60])
     channels = comparison.statistics["channel"].values
@@ -776,6 +1102,15 @@ def test_a_cube_with_many_channels(tmp_path):
     assert comparison.brightest == line
     faint = channels >= 110
     assert comparison.worst == channels[~faint][-1]
+    # The rms of F is that of the brightest channel and the median, each of its own peak.
+    name, text = known_sky_rows(comparison)[1]
+    assert name == f"Rms of F, channel {line}"
+    rms = 100 * error / flux / 64  # of 64 x 64 pixels
+    assert text.replace("\N{NO-BREAK SPACE}", " ") == (
+        f"I {rms[line]:.2g} % (noise 0.05 %) of the peak; median of the "
+        f"{np.count_nonzero(~faint)} compared channels, each of its own peak: "
+        f"I {np.median(rms[channels[~faint]]):.2g} %"
+    )
     document = RecordedReport()
     add_known_sky_comparison(document, comparison)
     text = " ".join(text for (text,) in document.arguments("text"))
@@ -896,6 +1231,45 @@ def test_true_sky_that_is_not_known_everywhere(tmp_path):
         "Not compared: channel 0 (3 GHz). More than half of the pixels of the true sky "
         "are not finite."
     )
+
+
+@pytest.mark.parametrize("is_listed", [False, True])
+def test_a_source_beyond_the_edge_of_the_image(tmp_path, is_listed):
+    """Its beam reaches into the image, and the true sky with the beam has this part of it. A
+    source outside of the primary beam is in no image."""
+    size, width, outside = 64, 6.0, 2
+    offsets = np.array([[4.0, -7.0], [size // 2 + outside, 3.0], [-20.0, 25.0]])
+    flux = np.array([0.1, 1.0, 0.5])
+    known = _empty(2 * size, 3e9, "I")
+    sky = np.zeros((1, 1, 1, 2 * size, 2 * size))
+    for (east, north), value in zip(offsets.astype(int), flux, strict=True):
+        sky[0, 0, 0, size - east, size + north] = value
+    known["SKY"] = (DIMS, sky)
+    if is_listed:
+        known.attrs["data_groups"] = {"base": {"sky": "SKY"}}
+        places = inverse_sin_project(CENTER, offsets * CELL)
+        add_simulated_point_sources(known, flux[None, None], places)
+    path = write_zarr_image_store(known, str(tmp_path / "sky.img.zarr"))
+    img_xds = _empty(size, 3e9, "I")
+    level = np.full((size, size), 0.8)
+    level[size // 2 + 12 :, size // 2 + 12 :] = 0.0
+    img_xds["PRIMARY_BEAM"] = (DIMS, level[None, None, None])
+    restored = 0.8 * sum(
+        value * _gaussian(size, offset, width)
+        for offset, value in zip(offsets[:2], flux, strict=False)
+    )
+    img_xds["SKY_RESTORED"] = (DIMS, restored[None, None, None])
+    beam = np.array([width * CELL, width * CELL, 0.0])[None, None, None]
+    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = ((*DIMS[:3], "beam_params_label"), beam)
+    comparison = _comparison(img_xds, path, 1e-4)
+    planes = comparison.compare(0)
+    # The wing of the source outside is the brightest pixel of the image.
+    wing = 0.8 * 2.0 ** (-4.0 * outside**2 / width**2)
+    assert float(planes["PEAK"]) == pytest.approx(wing, rel=1e-6)
+    assert comparison.statistics["LARGEST_ERROR"].max() < 1e-6
+    notes = " ".join(comparison.notes)
+    counted = "1 listed point source of the true sky lies outside of the primary beam"
+    assert (counted in notes) == is_listed
 
 
 def test_true_values_far_below_the_noise():

@@ -44,7 +44,7 @@ N_ANTENNA = 8
 
 def first_number(text):
     """The first number of a cell of a table."""
-    return float(text.replace("\N{MINUS SIGN}", "-").split()[0])
+    return float(text.replace("\N{MINUS SIGN}", "-").replace(",", "").split()[0])
 
 
 def in_jansky(column):

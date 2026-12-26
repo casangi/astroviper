@@ -307,9 +307,7 @@ def add_phase_centers(document, images, channel):
     channel : int
         The channel of the picture and of the numbers of integrations.
     """
-    from astroviper.distributed_applications.imaging.reports_generation.summary_report import (
-        duration_text,
-    )
+    from astroviper.distributed_applications.reports.figure_style import duration_text
     from astroviper.distributed_applications.reports.report import guarded
 
     document.subsection("The phase centres")
@@ -360,7 +358,7 @@ def _add_map_of_phase_centers(document, images, channel):
     )
 
     centers = images.phase_centers
-    level = images.planes("PRIMARY_BEAM", channel).isel(polarization=0, drop=True)
+    level = images.planes("PRIMARY_BEAM", channel, images.stokes[0])
     contours, words = [], []
     for value, dash, name in CONTOURS:
         if float(level.min()) < value < float(level.max()):
@@ -381,6 +379,8 @@ def _add_map_of_phase_centers(document, images, channel):
         label = images.stokes[images.first_plane]
         noise = images.noise_of_restored(channel, [label])
         plane = images.planes(images.restored, channel, label)
+        # A corrected image has no value beyond the limit of the primary beam.
+        lowest = images.primary_beam_limit if images.corrected else 0.0
         panels.insert(
             0,
             {
@@ -391,7 +391,7 @@ def _add_map_of_phase_centers(document, images, channel):
                 # The contour at 0.5 of the primary beam is where the noise is twice the
                 # smallest one.
                 "limit": end_of_scale(plane, images.relative_noise(channel)) or None,
-                "contours": contours,
+                "contours": [line for line in contours if line[1][0] > lowest],
             },
         )
     epochs = _epochs_of_places(centers, channel)
@@ -535,7 +535,7 @@ def _values_at(images, channel, places):
     """The primary beam of a channel at the pixels next to ``places``, as texts."""
     from astroviper.distributed_applications.reports.figure_style import number_text
 
-    level = images.planes("PRIMARY_BEAM", channel).isel(polarization=0).values
+    level = images.planes("PRIMARY_BEAM", channel, images.stokes[0]).values
     texts = []
     for place in places:
         pixel = [

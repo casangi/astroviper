@@ -280,8 +280,10 @@ def simulate_processing_set(
         For an extended component the value of a pixel is the integral of the
         brightness over it; the transform of the image is thus the visibility
         for ``w = 0`` times ``sinc(u dl) sinc(v dm)``: simulate from the
-        components, not from this image.  Stokes V
-        (linear feeds) or U (circular feeds) needs complex cross-hand
+        components, not from this image.  The attribute ``pixels_hold_integrals``
+        of ``SKY`` tells this to the comparison of an image with the true sky:
+        delete it for images of data that are simulated from this image.
+        Stokes V (linear feeds) or U (circular feeds) needs complex cross-hand
         fluxes and is zero otherwise.  Q and U refer to north at each pixel;
         those of an image made from the visibilities refer to north at the
         phase centre, carried to the pixel along a great circle
@@ -1543,7 +1545,7 @@ def _write_sky_image(
     img_xds["SKY"] = xr.DataArray(
         stokes_sky_model_cube(**drawing)[None],
         dims=("time", "frequency", "polarization", "l", "m"),
-        attrs={"units": "Jy/pixel"},
+        attrs={"units": "Jy/pixel", "pixels_hold_integrals": True},
     )
     img_xds.attrs.get("data_groups", {}).pop("base", None)
     modify_data_groups_xds(

@@ -3322,9 +3322,12 @@ def image_continuum_single_field(
         takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
         then compares the restored image with this sky, convolved with the restoring
         beam. Its cells must have the size and the places of those of the image, their
-        number may differ; a run checks this before the imaging. Each frequency of the
-        image takes the plane of the sky that is nearest to it. The point sources that
-        ``sky_image_params`` lists beside the pixels are compared at their exact places.
+        number may differ; a run checks this before the imaging. A channel of the image
+        takes the mean of the planes of the sky inside of it, or the nearest plane. The
+        point sources that ``sky_image_params`` lists beside the pixels are compared at
+        their exact places. The other pixels are point sources at their centres, or, if
+        the attribute ``pixels_hold_integrals`` of ``SKY`` is true, as in the image that
+        ``sky_image_params`` writes, the integrals of the brightness over the pixels.
         The Taylor terms of the image are compared with those of the polynomial that
         is nearest to the spectrum of the sky at the frequencies of the image channels,
         with the weights of the imaging. ``None`` (default): no comparison.

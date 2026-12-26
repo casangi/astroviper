@@ -259,6 +259,7 @@ def _images_of_run(image, parameters, channels, **fft_options):
     )
     from astroviper.distributed_applications.imaging.reports_generation.restored_noise import (
         RestoredNoise,
+        with_fitted_beams,
     )
     from astroviper.distributed_applications.imaging.reports_generation.run_images import (
         RunImages,
@@ -276,6 +277,8 @@ def _images_of_run(image, parameters, channels, **fft_options):
     )
     restored_noise = noise = None
     if parameters.get("restoring_beam") is not None:
+        # They tell the noise of the restored image.
+        img_xds = with_fitted_beams(img_xds)
         restored_noise = RestoredNoise(
             img_xds, parameters["restoring_beam"], **fft_options
         )
@@ -305,7 +308,10 @@ def _images_of_run(image, parameters, channels, **fft_options):
     if noise is not None and images.restored in img_xds and images.n_channels > 1:
         label = images.stokes[images.first_plane]
         images.spectral_index = spectral_index(
-            [images.planes(images.restored, term, label).values for term in (0, 1)],
+            [
+                images.planes(images.restored, term, label).values
+                for term in range(images.n_channels)
+            ],
             noise,
             label,
             images.corrected,

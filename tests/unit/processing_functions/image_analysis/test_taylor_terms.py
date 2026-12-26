@@ -10,8 +10,9 @@ import xarray as xr
 from astroviper.processing_functions.image_analysis.taylor_terms import (
     channel_weights_of_moments,
     covariance_after_beam_division,
+    error_of_the_spectral_index,
     known_sky_taylor_terms,
-    spectral_index_error,
+    spectral_index_of_terms,
     taylor_noise_covariance,
     taylor_variable,
 )
@@ -192,8 +193,27 @@ def test_noise_of_the_terms_and_of_the_spectral_index(mode):
     unit = np.sqrt(np.diag(covariance))
     measured = np.cov(terms.T) / unit / unit[:, None]
     np.testing.assert_allclose(measured, covariance / unit / unit[:, None], atol=0.03)
-    error = spectral_index_error(*terms.mean(axis=0)[:2], covariance[:2, :2])
-    assert np.std(terms[:, 1] / terms[:, 0]) == pytest.approx(error, rel=0.03)
+    x = X[weights > 0]
+    error = error_of_the_spectral_index(terms.mean(axis=0), x, covariance)
+    assert np.std(spectral_index_of_terms(terms.T, x)) == pytest.approx(error, rel=0.03)
+
+
+@pytest.mark.parametrize("n_terms", [2, 3])
+def test_spectral_index_of_a_power_law(n_terms):
+    """The slope of the polynomial over the band is nearly the index of the power law to
+    which it was fitted. The ratio of its terms 1 and 0 is not."""
+    frequency = np.linspace(2.005e9, 3.995e9, 200)
+    x = taylor_variable(frequency, NU0)
+    fluxes = np.array([1.0, 1e-4])
+    fit = np.polynomial.polynomial.polyfit(x, (frequency / NU0) ** -0.7, n_terms - 1)
+    terms = fit[:, None] * fluxes
+    assert fit[1] / fit[0] < -0.72
+    found = spectral_index_of_terms(terms, x)
+    np.testing.assert_allclose(found, -0.7, atol=0.006)
+    straight = np.polyfit(np.log(frequency), np.log(np.polyval(fit[::-1], x)), 1)[0]
+    np.testing.assert_allclose(found, straight, rtol=1e-9)
+    # Below 0 at the end of the band.
+    assert np.isnan(spectral_index_of_terms([1.0, -4.0], x))
 
 
 def test_variable_of_the_terms():

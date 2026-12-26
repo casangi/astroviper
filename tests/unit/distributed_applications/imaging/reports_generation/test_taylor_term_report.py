@@ -17,7 +17,8 @@ from tests.utils.reports import RecordedReport
 
 
 def _images(mode="mvc", corrected=False, has_own_noise=False, **index):
-    """The images of a run with an index of 0.5 at all pixels."""
+    """The images of a run with an index of 0.5 at all pixels, in 3 of 4 channels."""
+    has_weight = np.array([True, False, True, True])
     index = {
         "value": np.full((8, 8), -0.5),
         "error": np.full((8, 8), 0.1),
@@ -27,7 +28,9 @@ def _images(mode="mvc", corrected=False, has_own_noise=False, **index):
     }
     return SimpleNamespace(
         spectral_index=SpectralIndex(**index),
-        noise_model=SimpleNamespace(channels=SimpleNamespace(continuum_mode=mode)),
+        noise_model=SimpleNamespace(
+            channels=SimpleNamespace(continuum_mode=mode, has_weight=has_weight)
+        ),
         corrected=corrected,
         has_own_noise=lambda term: has_own_noise,
     )
@@ -62,10 +65,10 @@ def test_an_image_without_sources():
 @pytest.mark.parametrize(
     "options, told, not_told, in_summary",
     [
-        ({}, "", "primary_beam_taylor", ""),
+        ({}, "at the frequencies of the 3 channels.", "primary beam (", ""),
         (
             {"mode": "mfs"},
-            "both without the primary beam",
+            "divided by the polynomial of the primary beam",
             "restoring beam is larger",
             "",
         ),
@@ -78,7 +81,7 @@ def test_an_image_without_sources():
         (
             {"mode": "mfs", "corrected": True, "has_own_noise": True},
             "more Taylor terms make it smaller",
-            "both without the primary beam",
+            "divided by the polynomial of the primary beam",
             "",
         ),
     ],

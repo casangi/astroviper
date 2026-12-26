@@ -95,6 +95,14 @@ DIRECT_STAGE_IMPORTS = {
         "distributed_applications/imaging/reports_generation/restored_noise.py",
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
     ): "the residual at the restoring beam, as the restored image holds it, for a report",
+    (
+        "distributed_applications/imaging/reports_generation/compare_runs_report.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.primary_beam_correction",
+    ): "the corrected image of a finished run that kept only the apparent one, for a report",
+    (
+        "distributed_applications/imaging/reports_generation/compare_runs_report.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north",
+    ): "the axes to which Q and U refer in this correction",
 }
 
 #: The functions of the stage packages that the public API exports, meant for

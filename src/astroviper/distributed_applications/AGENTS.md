@@ -67,16 +67,27 @@ There are two levels: the tasks of the graph, and the threads of one task.
   application: they take the images as a dataset with the names and dimensions of a
   cube's image store (`frequency` or `taylor_term`), and the return dict.
   `run_report.py` (`RunReport`) puts the sections in their order. The sections are in
-  `imaging_report.py` (summary, images, sources, quality), `known_sky_report.py`,
-  `convergence_report.py`, `method_report.py`, `input_report.py`, `output_report.py`
-  and, for Taylor terms, `taylor_term_report.py`; `run_images.py` reads the images. The
-  file of an application opens its files, and adds only what no other application has.
+  `summary_report.py` (summary), `imaging_report.py` (images, sources, quality),
+  `known_sky_report.py`, `convergence_report.py`, `method_report.py`, `input_report.py`,
+  `output_report.py` and, for Taylor terms, `taylor_term_report.py`; `run_images.py` reads
+  the images. The file of an application opens its files, and adds only what no other
+  application has.
 - Every number of a report has the noise of the image that it is read from.
   `RunImages.noise_of_residual` is that of the residual, on which the deconvolution
   works; `noise_of_restored`, `noise_of` and `noise_on_the_sky` are for the restored
   image. Both noises differ for a run with a `restoring_beam`: the restoration takes the
   residual to this beam. `restored_noise.py` measures it with the function that restores
-  the image; do not write a formula for it.
+  the image; do not write a formula for it. If the deconvolution cleaned noise, the noise
+  of the residual is less than that of the restored image: `has_little_noise` finds these
+  planes with the noise that the weights give, and the report has a note on them.
+- What may be a peak of the noise is told as such. `RunImages.limit_of_noise` gives the
+  multiple of the noise that noise alone passes somewhere in the compared pixels with a
+  chance of 1 % (`processing_functions/image_analysis/noise_peaks.py`): it depends on the
+  number of the pixels and on the beam. Do not write a fixed multiple for this. A largest
+  error is the largest one above this limit at its place, or else the largest multiple of
+  the noise (`known_sky_report.py::LargestError`).
+- A value that is told has its noise (`imaging_report.py::with_noise`,
+  `texts_with_noise`). A part of a flux that is below 5 times its noise is a limit.
 - `taylor_images.py` gives the images of a continuum run the names of a cube's images,
   and calculates the noise of the Taylor terms and of the spectral index. A known sky is
   compared with the terms that the deconvolution fits, with the same weights and primary
@@ -107,13 +118,29 @@ There are two levels: the tasks of the graph, and the threads of one task.
   adds it to the report of a finished run. Its numbers come from
   `processing_functions/image_analysis/known_sky_comparison.py`. Do not write such
   a comparison in a script.
+- `compare_runs`, beside `make_report` of `image_cube_single_field`, compares several runs
+  of the same data, for example with and without a correction, with the sky that was
+  simulated or with the first run (`compare_runs_report.py`). Its tables tell what is
+  different between the runs with the texts of the summary (`RunReport.rows`), so that a
+  new row of the summary is also in the comparison. If the summary leaves out a row for
+  another reason than that the value is not known, give this reason a text in
+  `compare_runs_report.py::_LEFT_OUT`. All runs are compared in the same places: the
+  channels with data and the pixels with a value that each of them has. Runs that read the
+  same data and have the same restoring beam get one noise. The report keeps only texts,
+  numbers and images as small as they are drawn (`report_plots.py::small_plane`) of a run
+  before it reads the next one.
 - An image can be larger than the memory. A section takes the planes of one channel
   through `RunImages` (`planes`, `image_of`), which reads the other channels of the same
   chunk of the file with it and keeps them for the next section. What needs all channels
   takes one of the `blocks_of_channels` after the other, so that each chunk is read once.
+  Take one Stokes plane after the other (`planes(name, channel, label)`) where you do not
+  need them together: only that plane of a large image is read then. `RunReport` releases
+  the large planes at the end of each section.
   Do not copy a plane to change its unit, to leave out pixels or to take the difference of
   two: a figure takes a `figure_style.py::CalculatedPlane`, which is calculated some rows at
-  a time.
+  a time. Do not calculate an image in the threads of dask: each of them keeps the memory
+  that it needed. `compare_runs_report.py::_CorrectedWhenRead` calculates one plane after
+  the other in the thread that reads it.
 - A figure of a report is also a picture for a memo. A reader who sees only this
   picture must understand it. Thus:
   - Make it with `page_figure` and `finish_figure`. It is 7 inches wide, with

@@ -18,6 +18,7 @@ from tests.utils.imaging_runs import (
     primary_beam,
     report_of,
     squared_distance,
+    statistics_of,
     summary_of,
 )
 from tests.utils.reports import RecordedReport
@@ -66,7 +67,7 @@ def test_the_problems_stand_before_the_result(has_mask):
     largest, much = (_words(problem) for (problem,) in document.arguments("problem"))
     value = xds["SKY_RESIDUAL"].values[0, 0, 0].max()
     assert largest == (
-        f"The residual is above 5 × the noise in 1 of 4 planes. Its largest value is "
+        f"The residual is above 5.2 × the noise in 1 of 4 planes. Its largest value is "
         f"{1e3 * value:.3g} mJy per beam = {value / NOISE:.2g} × the noise in Stokes I, "
         "25 arcsec east and 20 arcsec south of the centre"
         f"{', outside of the clean mask' if has_mask else ''}: emission that was not "
@@ -78,26 +79,88 @@ def test_the_problems_stand_before_the_result(has_mask):
     ((result,),) = document.arguments("text")
     assert _words(result).startswith(
         "The noise of Stokes I is 100 µJy per beam before the correction for the primary "
-        f"beam; the largest residual is {value / NOISE:.2g} × the noise. The image is "
-        "that of the data as they are"
+        f"beam; the largest residual of all 4 planes is {value / NOISE:.2g} × the noise. "
+        "The image is that of the data as they are"
     )
-    # 12 mJy of all sources: they have 0.8 (1 + 0.05 + 4 x 0.02) Jy.
+    # 12 mJy of all sources: they have 0.8 (1 + 0.05 + 4 x 0.02) Jy. The error is that of
+    # the area of the sources, of 140 beams.
     text = _words(summary_of(document)["Left in the residual"])
     text = text.removeprefix("of the flux in the sources I ").replace("(", "")
-    part, _, flux, unit = text.split()[:4]
-    assert float(flux) == pytest.approx(12.0, abs=1.0) and unit.startswith("mJy")
+    part, _, flux, _, error, unit = text.split()[:6]
+    assert float(flux) == pytest.approx(12.0, abs=2 * float(error))
+    assert 0.5 < float(error) < 1.5 and unit.startswith("mJy")
     assert float(part) == pytest.approx(1.2 / (0.8 * 1.13), abs=0.1)
 
 
+def _with_a_residual_of(brightness, stokes="I"):
+    """The images of a run with a pixel of this brightness in the residual of Stokes I, and
+    its largest residual."""
+    xds = images_of_a_run(1, stokes)
+    xds["SKY_RESIDUAL"][0, 0, 0, 40, 50] = brightness
+    xds["SKY_RESIDUAL"][0, 0, 1:] = 0.0
+    images = report_of(xds).images
+    return images, images.largest_residual(statistics_of(xds)["sky_residual"]["peak"])
+
+
+@pytest.mark.parametrize(
+    "is_inside, threshold, reason",
+    [
+        (True, 2e-3, "the run deconvolved down to its threshold, 2 mJy per beam, and"),
+        (True, 5e-4, "emission that was not deconvolved, or an error of the"),
+        (True, None, "emission that was not deconvolved, or an error of the"),
+        (False, 2e-3, "emission that was not deconvolved, or an error of the"),
+    ],
+)
+def test_why_the_largest_residual_was_left(is_inside, threshold, reason):
+    """What is fainter than the threshold of the run inside of its mask is no error."""
+    images, largest = _with_a_residual_of(10 * NOISE)
+    mask = np.zeros((SIZE, SIZE), dtype=bool)
+    mask[40, 50] = is_inside
+    problems = summary_report.residual_problems(
+        images, None, largest, lambda *_: mask, threshold
+    )
+    (problem,) = map(_words, problems)
+    assert problem.startswith("The residual is above 5 × the noise. Its largest value")
+    place = "inside" if is_inside else "outside"
+    assert f", {place} of the clean mask: {reason} " in problem
+
+
+def test_first_sentences_on_data_without_noise():
+    """No limit of the noise, but the threshold of the run, tells a residual that is too
+    large."""
+    images, largest = _with_a_residual_of(10 * NOISE, "IV")
+    images.is_simulated = True
+    text = summary_report.noise_sentence(images, 0, largest, 2e-3)
+    assert _words(text) == (
+        "The data were simulated without noise. What the deconvolution left in the "
+        "residual, called noise below, has an rms of 100 µJy per beam in Stokes I; the "
+        "largest residual of all 2 planes is 1 mJy per beam, the threshold of the run "
+        "2 mJy per beam."
+    )
+    assert summary_report.residual_problems(images, None, largest, None, 2e-3) == []
+    problems = summary_report.residual_problems(images, None, largest, None, 5e-4)
+    (problem,) = map(_words, problems)
+    assert problem.startswith(
+        "The largest value of the residual is 1 mJy per beam, 2 times the threshold of the "
+        "run, in Stokes I, "
+    )
+
+
 def test_planes_without_a_source():
-    """The largest value of a plane with nothing but noise is no peak of the image."""
+    """The largest value of a plane with nothing but noise is no peak of the image. A value
+    that is much smaller than those of the other planes has a unit of its own."""
     sources = [(place, (b[0], b[1], 0, 0), width) for place, b, width in SOURCES]
     document = RecordedReport()
-    report_of(images_of_a_run(1, sources=sources)).add_summary(document)
+    run = report_of(images_of_a_run(1, sources=sources))
+    run.statistics["sky_residual"]["sensitivity"][..., 3] = 4e-10
+    run.add_summary(document)
+    of_weights = _words(summary_of(document)["Noise that the weights give"])
+    assert of_weights == "I 80, Q 80, U 80 µJy per beam, V 400 pJy per beam"
     peaks = _words(summary_of(document)["Peak of the image"])
     assert peaks.startswith("I ") and ", Q " in peaks
     assert peaks.endswith(
-        "; no source above 5 × the noise in Stokes U and V; corrected for the primary beam"
+        "; no source above 5.2 × the noise in Stokes U and V; corrected for the primary "
+        "beam"
     )
 
 

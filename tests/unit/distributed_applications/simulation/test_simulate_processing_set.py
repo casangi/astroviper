@@ -930,6 +930,7 @@ def test_sky_image_output(tmp_path):
     img = load_image(store)
     assert img.SKY.dims == ("time", "frequency", "polarization", "l", "m")
     assert img.SKY.attrs["units"] == "Jy/pixel"
+    assert img.SKY.attrs["pixels_hold_integrals"] is True
     assert list(img.polarization.values) == ["I", "Q", "U", "V"]
     assert img.sizes["frequency"] == FREQ_PARAMS["n_channels"]
     assert (img.sizes["l"], img.sizes["m"]) == tuple(image_size)

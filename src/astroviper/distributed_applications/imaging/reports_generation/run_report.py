@@ -3,6 +3,7 @@ the results first, the technique last."""
 
 from __future__ import annotations
 
+import functools
 import os
 
 import numpy as np
@@ -33,13 +34,29 @@ from astroviper.distributed_applications.reports.report import (
 )
 
 
+def _without_large_planes_left(method):
+    """A method of :class:`RunReport` after which no large plane of an image stays in
+    memory."""
+
+    @functools.wraps(method)
+    def section(run, *args, **kwargs):
+        try:
+            return method(run, *args, **kwargs)
+        finally:
+            for images in filter(None, (run.images, run.comparison)):
+                images.release_large_planes()
+
+    return section
+
+
 class RunReport:
     """The report of an imaging run: what its sections share, and the sections.
 
     An application makes it with its images and calls the methods ``add_...`` in the order
     in which they stand here. A section that fails is noted in the report, which keeps its
     other sections. It is a class because the opened stores of the run and what one section
-    finds in them for the next belong together.
+    finds in them for the next belong together. The planes of a large image stay in memory
+    only until the end of a section.
 
     Parameters
     ----------
@@ -63,6 +80,8 @@ class RunReport:
         The brightest sources of this channel.
     comparison : astroviper.distributed_applications.imaging.reports_generation.known_sky_report.KnownSkyComparison or None
     run_input : astroviper.distributed_applications.imaging.reports_generation.input_report.RunInput or None
+    problems : dict
+        What went wrong before the report was open, ``{section: note}``.
     """
 
     def __init__(
@@ -76,10 +95,12 @@ class RunReport:
             statistics = return_dict.get("image_statistics") or {}
         self.statistics = statistics
         self.grid = method_report.grid_of_run(parameters)
-        self.channel = self._channel_with_the_most_flux()
+        self.channel = 0
+        if images.axis == "frequency":
+            self.channel = images.channel_with_the_most(self.flux_of_the_channels())
         self.sources = self.comparison = self.run_input = None
-        # What went wrong before the report was open: {section: note}.
-        self._problems = {}
+        self._sources_are_sought = False
+        self.problems = {}
         self._find_phase_centers()
 
     def _find_phase_centers(self):
@@ -92,16 +113,20 @@ class RunReport:
                 phase_centers, self.images
             )
         except Exception as error:
-            self._problems["phase centres"] = (
+            self.problems["phase centres"] = (
                 f"The phase centres could not be found in the image: {error!r}"
             )
 
-    def _channel_with_the_most_flux(self):
-        """The channel with the most flux in the model, or else with the brightest pixel;
-        the first Taylor term."""
+    @property
+    def turned_to_north(self):
+        """Whether the run restored Q and U relative to the axis ``m`` of its image and then
+        turned them to north at each pixel, as one with beam models of the antennas does."""
+        return self.return_dict.get("measurement_equation") is not None
+
+    def flux_of_the_channels(self):
+        """The flux of the model in each channel (Jy), or else the brightest pixel of
+        another image (Jy/beam); 0 if the statistics have neither."""
         images = self.images
-        if images.axis != "frequency":
-            return 0
         first = {"time": 0, "polarization": images.first_plane}
         brightest = "peak" if images.first_is_signed else "max"
         values = np.zeros(images.n_channels)
@@ -116,8 +141,9 @@ class RunReport:
             values = np.atleast_1d(found[statistic].isel(first).values)
             if np.nanmax(np.abs(values), initial=0.0) > 0:
                 break
-        return images.channel_with_the_most(values)
+        return values
 
+    @_without_large_planes_left
     def compare_with(
         self,
         known_sky_image,
@@ -146,7 +172,7 @@ class RunReport:
             "restored_noise": images.restored_noise,
             "noise_model": images.noise_model,
             "noise_of_weights": images.noise_of_weights,
-            "turned_to_north": self.return_dict.get("measurement_equation") is not None,
+            "turned_to_north": self.turned_to_north,
             "fft_backend": fft_backend,
             "processing_function_threads": processing_function_threads,
         }
@@ -160,31 +186,33 @@ class RunReport:
                     images.img_xds, known_sky_image, continuum_channels, **options
                 )
         except Exception as error:
-            self._problems["comparison"] = (
+            self.problems["comparison"] = (
                 f"The comparison with the true sky could not be made: {error!r}"
             )
             return
         if self.comparison.statistics is not None:
             self.channel = self.comparison.brightest
+            images.is_simulated = True
 
     def read_input(self):
         """Read what the report tells of the input."""
         ps_store = (self.parameters or {}).get("ps_store")
         if ps_store is not None and not os.path.isdir(ps_store):
-            self._problems["input"] = (
+            self.problems["input"] = (
                 f"The input {file_name(ps_store)} is not there any more."
             )
             return
         try:
             self.run_input = read_input(self.parameters)
         except Exception as error:
-            self._problems["input"] = f"The input could not be read: {error!r}"
+            self.problems["input"] = f"The input could not be read: {error!r}"
 
     @property
     def title(self):
         """The title of the report: what was imaged."""
         return summary_report.title_of_report(self.images, self.run_input)
 
+    @_without_large_planes_left
     def add_summary(self, document):
         """The summary: the problems and the result in a few sentences, a picture, and a
         table in words.
@@ -193,12 +221,14 @@ class RunReport:
         ----------
         document : Report
         """
-        self.sources = guarded(
-            document,
-            "The search for sources",
-            lambda _: find_sources(self.images, self.channel),
-        )
+        guarded(document, "The search for sources", lambda _: self._find_sources())
         guarded(document, "The summary", self._add_summary)
+
+    def _find_sources(self):
+        """Find the brightest sources of the channel, once."""
+        if not self._sources_are_sought:
+            self._sources_are_sought = True
+            self.sources = find_sources(self.images, self.channel)
 
     def _problems_and_sentences(self, _):
         """The problems of the run, the gravest ones first, and its result in a few
@@ -206,6 +236,11 @@ class RunReport:
         images, return_dict = self.images, self.return_dict
         peaks = (self.statistics.get("sky_residual") or {}).get("peak")
         largest = images.largest_residual(peaks)
+        threshold = None
+        if largest is not None:
+            threshold = convergence_report.threshold_of_plane(
+                self.parameters, images, largest.channel, largest.stokes
+            )
 
         def mask(channel, label):
             plane, _ = convergence_report.clean_mask(
@@ -215,25 +250,45 @@ class RunReport:
 
         problems = [
             convergence_report.open_planes_problem(return_dict, images),
-            *summary_report.residual_problems(images, self.sources, largest, mask),
+            *summary_report.residual_problems(
+                images, self.sources, largest, mask, threshold
+            ),
+            imaging_report.few_pixels_problem(images),
             images.text_on_much_noise(),
+            images.text_on_little_noise(),
         ]
         sentences = [
-            summary_report.noise_sentence(images, self.channel, largest),
+            summary_report.noise_sentence(images, self.channel, largest, threshold),
             convergence_report.deconvolution_sentence(
                 return_dict, self.parameters, images
             ),
         ]
         if self.comparison is not None:
-            problems.insert(1, known_sky_report.invented_flux_problem(self.comparison))
-            sentences.insert(1, known_sky_report.known_sky_sentence(self.comparison))
+            fluxes, is_problem = known_sky_report.text_on_the_fluxes(self.comparison)
+            problems[1:1] = [
+                known_sky_report.invented_flux_problem(self.comparison),
+                fluxes if is_problem else "",
+            ]
+            sentences[1:1] = [
+                known_sky_report.known_sky_sentence(self.comparison),
+                "" if is_problem else fluxes,
+                known_sky_report.text_on_far_planes(self.comparison),
+            ]
         return list(filter(None, problems)), sentences
 
-    def _add_summary(self, document):
+    def rows(self):
+        """What was imaged, with which result and how much work, how, and which effects of
+        the instrument were corrected, in words.
+
+        Returns
+        -------
+        dict
+            ``{group: [(quantity, text), ...]}`` with the groups ``"What"``, ``"Result"``,
+            ``"True sky"`` after a comparison, ``"Work"``, and with the arguments of the run
+            ``"How"`` and ``"Corrections"``. The text is empty where it is not known.
+        """
         images, parameters = self.images, self.parameters or {}
-        problems, sentences = guarded(
-            document, "The first sentences", self._problems_and_sentences
-        ) or ([], [])
+        self._find_sources()
         n_samples_used = method_report.n_samples_used(self.return_dict)
         rows = {
             "What": summary_report.imaged_rows(images, self.run_input, n_samples_used),
@@ -250,27 +305,37 @@ class RunReport:
             rows["True sky"] = known_sky_report.known_sky_rows(self.comparison)
         rows["Work"] = convergence_report.work_rows(self.return_dict, images)
         if self.parameters is not None:
-            rows["How"] = method_report.method_rows(images, parameters)
+            rows["How"] = method_report.method_rows(
+                images, parameters, bool(self.return_dict.get("deconvolution"))
+            )
             rows["Corrections"] = method_report.correction_rows(
                 images,
                 parameters,
                 self.grid,
                 self.return_dict.get("measurement_equation"),
             )
-        fields = [] if self.run_input is None else self.run_input.fields
+        return rows
+
+    def _add_summary(self, document):
+        images = self.images
+        problems, sentences = guarded(
+            document, "The first sentences", self._problems_and_sentences
+        ) or ([], [])
+        rows = self.rows()
         summary_report.add_summary(
             document,
             images,
             self.channel,
             self.sources,
             rows,
-            fields[0] if len(fields) == 1 else None,
+            summary_report.name_of_the_image(images, self.run_input),
             problems,
             sentences,
         )
         if "Corrections" in rows:
             document.text(method_report.NOT_CORRECTED)
 
+    @_without_large_planes_left
     def add_comparison(self, document):
         """The comparison with the known sky, if there is one.
 
@@ -278,9 +343,9 @@ class RunReport:
         ----------
         document : Report
         """
-        if "comparison" in self._problems:
+        if "comparison" in self.problems:
             document.section("Comparison with the true sky")
-            document.note(self._problems["comparison"])
+            document.note(self.problems["comparison"])
         if self.comparison is None:
             return
         shortest = (
@@ -295,6 +360,7 @@ class RunReport:
             self.sources,
         )
 
+    @_without_large_planes_left
     def add_images(self, document):
         """The images and the brightest sources.
 
@@ -304,22 +370,23 @@ class RunReport:
         """
         images = self.images
         imaging_report.add_images(document, images, self.channel, self.sources)
-        if "phase centres" in self._problems:
-            document.note(self._problems["phase centres"])
+        if "phase centres" in self.problems:
+            document.note(self.problems["phase centres"])
         if (
             self.sources is not None
             and len(self.sources.places)
             and images.axis == "frequency"
-            and images.n_channels > imaging_report.MAX_CHANNELS_IN_TABLES
+            and images.n_channels > 1
         ):
             guarded(
                 document,
-                "The figure of the spectra",
+                "The spectra of the sources",
                 imaging_report.add_spectra_of_sources,
                 images,
                 self.sources,
             )
 
+    @_without_large_planes_left
     def add_quality(self, document):
         """The noise, the point spread function, the beams, the coverage of the uv plane
         and the statistics of the images.
@@ -385,6 +452,7 @@ class RunReport:
         ):
             guarded(document, title, function, *arguments)
 
+    @_without_large_planes_left
     def add_convergence(self, document):
         """The deconvolution.
 
@@ -396,6 +464,7 @@ class RunReport:
             document, self.return_dict, self.parameters, self.images, self.channel
         )
 
+    @_without_large_planes_left
     def add_method(
         self, document, kernels=None, parameter_defaults=None, kernel_selection=None
     ):
@@ -453,7 +522,7 @@ class RunReport:
             return
         document.subsection("Input")
         document.note(
-            self._problems.get(
+            self.problems.get(
                 "input", "The input was not given to the report (no parameters)."
             )
         )

@@ -11,7 +11,6 @@ from astroviper.distributed_applications.imaging.reports_generation.imaging_repo
     SOURCES_PER_FIGURE,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
-    CLEAR_TIMES_NOISE,
     MAX_SOURCES,
     all_text,
     and_text,
@@ -74,6 +73,35 @@ def _threshold(parameters, shape):
         return None
 
 
+def threshold_of_plane(parameters, images, channel, stokes):
+    """The brightness in Jy/beam down to which a run deconvolved a plane, ``None`` without
+    such a threshold.
+
+    Parameters
+    ----------
+    parameters : dict or None
+        The arguments of the run.
+    images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
+    channel : int
+        That of Taylor terms does not count.
+    stokes : str
+    """
+    n_channels = images.n_channels if images.axis == "frequency" else 1
+    threshold = _threshold(parameters, (n_channels, len(images.stokes)))
+    if threshold is None:
+        return None
+    row = channel if images.axis == "frequency" else 0
+    value = float(threshold[row, images.stokes.index(stokes)])
+    return value if value > 0 else None
+
+
+def _name_of_the_area(parameters):
+    """What the pixels are called in which a run sought the emission."""
+    parameters = parameters or {}
+    masks = (parameters.get(name) for name in ("clean_mask", "auto_mask_params"))
+    return "cleaned area" if all(mask is None for mask in masks) else "mask"
+
+
 def _threshold_text(parameters, threshold):
     """What a reader must know of the threshold in the table of the planes: a plane may end
     a little above it."""
@@ -91,7 +119,7 @@ def _threshold_text(parameters, threshold):
     above = f" or at most {part_text(tolerance)} above it" if tolerance else ""
     return (
         " The threshold is that of the run; a plane has reached it when its largest "
-        f"residual inside of the mask is below it{above}."
+        f"residual in the {_name_of_the_area(parameters)} is below it{above}."
     )
 
 
@@ -190,17 +218,18 @@ def _idle_text(record, images):
 
 
 # The stop codes of a plane that is not finished, and what stopped it.
+_DIVERGED = 5
 _STOPPED_BY = {
     0: "were not finished",
     1: "stopped at the limit of the iterations",
-    5: "diverged",
+    _DIVERGED: "diverged",
     9: "stopped at the limit of the cycles",
 }
 
 
 def open_planes_problem(return_dict, images):
-    """A sentence on the planes whose deconvolution stopped at a limit or diverged, and on
-    what the mask still holds there; ``""`` without one.
+    """A sentence on the planes whose deconvolution diverged, or stopped at a limit with more
+    than noise in the area that it cleaned; ``""`` without one.
 
     Parameters
     ----------
@@ -224,11 +253,24 @@ def open_planes_problem(return_dict, images):
     # A plane of zeros has no noise.
     times_noise = np.full(largest.shape, np.nan)
     np.divide(largest, noise, out=times_noise, where=noise > 0)
+    channel = record["chan"].to_numpy(int) * (images.axis == "frequency")
+    # The pixels in which the largest residual was sought: those of the mask.
+    n_pixels = np.full(len(record), len(images.l) * len(images.m))
+    for number, pixels in enumerate(map(_list, record.get("masksum", []))):
+        if pixels.size:
+            n_pixels[number] = pixels[-1]
     texts = []
     n_channels = record["chan"].nunique()
     for code, what in _STOPPED_BY.items():
         is_open = (record["stop_code_imaging"] == code).to_numpy()
         if not np.isfinite(times_noise[is_open]).any():
+            continue
+        largest = np.nanmax(times_noise[is_open])
+        limit = images.limit_of_noise(
+            n_pixels[is_open, np.newaxis], channel[is_open], of_residual=True
+        )
+        is_noise = largest <= limit
+        if is_noise and code != _DIVERGED:
             continue
         n_open = record["stokes"][is_open].value_counts()
         planes = []
@@ -241,11 +283,10 @@ def open_planes_problem(return_dict, images):
                     else f"{count} of the {n_channels} channels"
                 )
             planes.append(text)
-        largest = np.nanmax(times_noise[is_open])
-        still = "still " if largest > CLEAR_TIMES_NOISE else ""
         texts.append(
-            f"{and_text(planes)} {what}; the largest residual in the mask is {still}"
-            f"{times_noise_text(largest)}."
+            f"{and_text(planes)} {what}; the largest residual in the cleaned area is "
+            f"{'' if is_noise else 'still '}{times_noise_text(largest)}"
+            f"{', which noise alone can reach' if is_noise else ''}."
         )
     return " ".join(texts)
 
@@ -349,20 +390,28 @@ def _add_cycles(document, record, threshold, stokes, images):
 
 
 # The statistics of the first residual (the dirty image) and of the last one:
-# (column, record field, index of its cycle: 0 the first, -1 the last).
+# (column, record field, index of its cycle: 0 the first, -1 the last, and whether it is a
+# statistic of the pixels of the mask).
 _FIRST_RESIDUAL_COLUMNS = (
-    ("dirty image, peak", "start_peakres", 0),
-    ("largest in the mask", "start_max_in_mask", 0),
-    ("smallest in the mask", "start_min_in_mask", 0),
-    ("rms in the mask", "start_rms_in_mask", 0),
-    ("rms outside", "start_rms_outside_mask", 0),
-    ("last residual, peak", "peakres", -1),
-    ("its rms in the mask", "rms_in_mask", -1),
-    ("its rms outside", "rms_outside_mask", -1),
+    ("dirty image, peak", "start_peakres", 0, True),
+    ("largest in the {area}", "start_max_in_mask", 0, True),
+    ("smallest in the {area}", "start_min_in_mask", 0, True),
+    ("rms in the {area}", "start_rms_in_mask", 0, True),
+    ("rms outside", "start_rms_outside_mask", 0, False),
+    ("last residual, peak", "peakres", -1, True),
+    ("its rms in the {area}", "rms_in_mask", -1, True),
+    ("its rms outside", "rms_outside_mask", -1, False),
 )
 
 
-def _add_first_residual(document, record):
+def _has_mask(row, cycle):
+    """Whether the mask of a plane had a pixel in a cycle: without one the record has 0
+    for the statistics of its pixels. True if the record does not tell."""
+    pixels = _list(row.get("masksum"))
+    return not pixels.size or bool(pixels[cycle] > 0)
+
+
+def _add_first_residual(document, parameters, record):
     """The statistics of the first residual (the dirty image) next to those
     of the last residual, plane by plane."""
     import pandas as pd
@@ -374,26 +423,26 @@ def _add_first_residual(document, record):
     record = _spread(record, MAX_FIRST_RESIDUAL_PLANES)
     rows = []
     for _, row in record.iterrows():
-        series = [_list(row.get(field)) for _, field, _ in _FIRST_RESIDUAL_COLUMNS]
-        rows.append(
-            [
-                values[cycle] if values.size else np.nan
-                for values, (_, _, cycle) in zip(
-                    series, _FIRST_RESIDUAL_COLUMNS, strict=True
-                )
-            ]
-        )
-    names = [column for column, _, _ in _FIRST_RESIDUAL_COLUMNS]
+        values = []
+        for _, field, cycle, is_of_mask in _FIRST_RESIDUAL_COLUMNS:
+            of_cycles = _list(row.get(field))
+            is_known = of_cycles.size and (not is_of_mask or _has_mask(row, cycle))
+            values.append(of_cycles[cycle] if is_known else np.nan)
+        rows.append(values)
+    area = _name_of_the_area(parameters)
+    names = [column.format(area=area) for column, *_ in _FIRST_RESIDUAL_COLUMNS]
     values = np.asarray(rows, dtype=np.float64).T
     frame = pd.DataFrame(
         columns_in_one_unit(dict(zip(names, values, strict=True))), index=record.index
     )
     document.table(
         frame.dropna(axis="columns", how="all"),
-        caption="The first residual, which is the dirty image, against the last one. The "
-        "imager keeps no dirty image; a run without iterations writes it as its "
-        "residual. The mask is the clean mask; without one it is the area in which the "
-        "deconvolver sought the emission."
+        caption="The first residual, which is the dirty image, against the last one."
+        + (
+            " The cleaned area is that in which the deconvolver sought the emission."
+            if area != "mask"
+            else ""
+        )
         + (
             f" At most {MAX_FIRST_RESIDUAL_PLANES} planes, of channels spread over the "
             "band."
@@ -401,6 +450,11 @@ def _add_first_residual(document, record):
             else ""
         ),
     )
+    with document.fold("How to get the dirty image"):
+        document.text(
+            "The imager keeps no dirty image. A run without iterations writes it as its "
+            "residual."
+        )
 
 
 def _last(value):
@@ -449,9 +503,13 @@ def _deconvolution_table(record, threshold, noise, stokes):
     rows = [row for _, row in record.iterrows()]
     residuals = {
         "largest residual, start": [
-            _magnitude(row.get("peakres_start")) for row in rows
+            _magnitude(row.get("peakres_start")) if _has_mask(row, 0) else np.nan
+            for row in rows
         ],
-        "at the end": [_magnitude(row.get("peakres_final")) for row in rows],
+        "at the end": [
+            _magnitude(row.get("peakres_final")) if _has_mask(row, -1) else np.nan
+            for row in rows
+        ],
         "at the end, whole image": [
             _last_abs(row.get("peakres_nomask")) for row in rows
         ],
@@ -471,9 +529,10 @@ def _deconvolution_table(record, threshold, noise, stokes):
     return frame.dropna(axis="columns", how="all")
 
 
-def _model_table(record, parts):
-    """The pixels of the mask and the flux of the model of each plane. ``parts`` holds the
-    part of the model that lies in sources for some of the planes ``(channel, Stokes)``."""
+def _model_table(record, parts, area):
+    """The pixels of the ``area`` (:func:`_name_of_the_area`) and the flux of the model of
+    each plane. ``parts`` holds the part of the model that lies in sources for some of the
+    planes ``(channel, Stokes)``."""
     import pandas as pd
 
     from astroviper.distributed_applications.reports.figure_style import (
@@ -492,7 +551,7 @@ def _model_table(record, parts):
         title: [_last(row.get(name)) for row in rows] for title, name in fluxes.items()
     }
     columns = {
-        "pixels of the mask, first cycle": pd.array(
+        f"pixels of the {area}, first cycle": pd.array(
             [int(mask[0]) if mask.size else pd.NA for mask in masks], dtype="Int64"
         ),
         "last cycle": pd.array(
@@ -533,6 +592,9 @@ def _add_record(document, record, parameters, threshold, noise, stokes, parts):
 
     ``parts`` is ``{(channel, Stokes): ModelInSources}``."""
     parts = {key: found.part for key, found in parts.items()}
+    area = _name_of_the_area(parameters)
+    changes = ", which an automatic mask changes," if area == "mask" else ""
+    empty = " (empty for a mask without a pixel)" if area == "mask" else ""
     shown = _worst_and_median(record)
     which = (
         "Each plane."
@@ -542,15 +604,15 @@ def _add_record(document, record, parameters, threshold, noise, stokes, parts):
     )
     document.table(
         _deconvolution_table(shown, threshold, noise, stokes),
-        caption=f"{which} The largest residual without its sign: inside of the mask at "
-        "the start of the first model update and at the end, and in the whole image at "
-        f"the end. The noise is the robust rms of the residual."
+        caption=f"{which} The largest residual without its sign: in the {area} at the start "
+        f"of the first model update and at the end{empty}, and in the whole image at the "
+        "end. The noise is the robust rms of the residual."
         f"{_threshold_text(parameters, threshold)}",
     )
     document.table(
-        _model_table(shown, parts),
-        caption="The pixels of the mask, which an automatic mask changes, and the flux of "
-        "the model (the sky times the primary beam) with its positive and its negative part"
+        _model_table(shown, parts, area),
+        caption=f"The pixels of the {area}{changes} and the flux of the model (the sky "
+        "times the primary beam) with its positive and its negative part"
         + (
             ". The part in sources is that of the absolute values of the model that lies "
             "at most one beam away from pixels above 5 times the noise, for the channels "
@@ -563,9 +625,9 @@ def _add_record(document, record, parameters, threshold, noise, stokes, parts):
         with document.fold("Why and where the deconvolution of every plane ended"):
             document.table(_deconvolution_table(record, threshold, noise, stokes))
         with document.fold(
-            "The pixels of the mask and the flux of the model of every plane"
+            f"The pixels of the {area} and the flux of the model of every plane"
         ):
-            document.table(_model_table(record, parts))
+            document.table(_model_table(record, parts, area))
 
 
 def _add_printed_record(document, return_dict, record):
@@ -612,26 +674,31 @@ _ASP_FLUXES = {
 
 
 def _add_asp(document, parameters, record):
-    """The Asp options of the run and the components of every kind of the planes, of a long
-    record those of the worst and the median of every Stokes plane: summed over the model
-    updates, and, for few readers, for each of them."""
+    """In a fold for few readers, the Asp options of the run and the components of every
+    kind of the planes, of a long record those of the worst and the median of every Stokes
+    plane: summed over the model updates, and for each of them."""
+    with document.fold("The options of Asp and the components that it subtracted"):
+        _add_components_of_asp(document, parameters, record)
+
+
+def _add_components_of_asp(document, parameters, record):
+    """What :func:`_add_asp` puts into its fold."""
     import pandas as pd
 
-    document.subsection("Asp")
     controls = (parameters or {}).get("cycle_control_params") or {}
     options = {key: value for key, value in controls.items() if key.startswith("asp_")}
     if options:
         from astroviper.distributed_applications.reports.report import parameter_text
 
-        with document.fold("The options of Asp that the call set"):
-            document.table(
-                pd.DataFrame(
-                    {"value": [parameter_text(value) for value in options.values()]},
-                    index=pd.Index(list(options), name="Asp option"),
-                ),
-                caption="Of the parameter cycle_control_params; the others take the "
-                "deconvolver's defaults (asp_largest_scale -1: Asp's own largest scale).",
-            )
+        document.table(
+            pd.DataFrame(
+                {"value": [parameter_text(value) for value in options.values()]},
+                index=pd.Index(list(options), name="Asp option"),
+            ),
+            caption="The options that the call set in cycle_control_params; the others "
+            "take the deconvolver's defaults (asp_largest_scale -1: Asp's own largest "
+            "scale).",
+        )
     record = _worst_and_median(record)
     updates = _asp_updates(record)
     if updates is None:
@@ -769,6 +836,11 @@ def work_rows(return_dict, images):
         Of the run.
     images : astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages
     """
+    from astroviper.distributed_applications.reports.figure_style import (
+        count_text,
+        duration_text,
+    )
+
     rows = []
     record = _record(return_dict, images)
     if record is None:
@@ -787,16 +859,18 @@ def work_rows(return_dict, images):
         iterations = (
             record.groupby("stokes", sort=False)["iter_total"].sum().astype(int)
         )
-        text = ", ".join(f"{label} {count}" for label, count in iterations.items())
+        text = ", ".join(
+            f"{label} {count_text(count, '')}" for label, count in iterations.items()
+        )
         if len(iterations) > 1:
-            text += f"; together {iterations.sum()}"
+            text += f"; together {count_text(iterations.sum(), '')}"
         if n_channels > 1:
             text += ", of all channels"
         rows.append(("Iterations", text))
         rows.append(("Why it ended", _reasons_text(record)))
     timing = return_dict.get("timing_distributed_application") or {}
     if timing.get("T_total") is not None:
-        text = _duration_text(float(timing["T_total"]))
+        text = duration_text(float(timing["T_total"]))
         tasks = return_dict.get("timing_node_tasks")
         if tasks is not None:
             text += f", {len(tasks)} node task{'s' if len(tasks) != 1 else ''}"
@@ -825,20 +899,10 @@ def _reasons_text(record):
     return ", ".join(texts)
 
 
-def _duration_text(seconds):
-    """``"26 min 49 s"``, ``"2 h 5 min"`` or ``"12.3 s"``."""
-    if seconds < 60:
-        return f"{seconds:.3g} s"
-    minutes, rest = divmod(round(seconds), 60)
-    if minutes < 60:
-        return f"{minutes} min {rest} s"
-    hours, minutes = divmod(round(seconds / 60), 60)
-    return f"{hours} h {minutes} min"
-
-
 def add_convergence(document, return_dict, parameters, images, channel):
     """The section on the deconvolution: why and where it ended, the history of its
-    cycles, the first residual against the last one, the clean mask and the components.
+    cycles, the first residual against the last one, the clean mask and the components. For
+    a run without a deconvolution it is a sentence.
 
     Parameters
     ----------
@@ -863,6 +927,8 @@ def add_convergence(document, return_dict, parameters, images, channel):
         images,
         channel,
     )
+    if not return_dict.get("deconvolution"):
+        return
     guarded(
         document,
         "The section on the clean mask",
@@ -907,6 +973,7 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
             **_without_empty_channels(per_channel, images),
             imaging_stop_descriptions=_IMAGING_STOP_TEXTS,
             model_update_stop_descriptions=_MODEL_UPDATE_STOP_TEXTS,
+            subtitle=images.text_on_empty_channels,
         )
     if summary is not None:
         document.figure(
@@ -914,10 +981,12 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
             "deconvolution_of_the_channels",
             caption="A model update that did not run is not counted.",
         )
-    if not any(
-        "model_update_stop_code" in fields
+    updates = [
+        fields
         for fields in return_dict["deconvolution"].values()
-    ):
+        if _list(fields.get("start_peakres")).size
+    ]
+    if updates and not any("model_update_stop_code" in fields for fields in updates):
         document.note("The deconvolver does not record why each model update ended.")
     record = _record(return_dict, images)
     if record is None:
@@ -982,7 +1051,13 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         stokes,
         images,
     )
-    guarded(document, "The table of the first residual", _add_first_residual, record)
+    guarded(
+        document,
+        "The table of the first residual",
+        _add_first_residual,
+        parameters,
+        record,
+    )
     if "n_residual_components" in record:
         guarded(document, "The Asp section", _add_asp, parameters, record)
 
@@ -1078,6 +1153,9 @@ def _add_mask(document, parameters, images, channel):
         return
     regions, n_regions = label_regions(mask)
     look = noise_and_beam(images, shown, channel, [stokes])
+    beam, beam_name = look.pop("beam", None), "fitted beam"
+    if beam is None and images.beams is not None:
+        beam, beam_name = images.beam(channel), "restoring beam"
     if shown == images.restored:
         look["relative_noise"] = images.relative_noise(channel)
     document.figure(
@@ -1091,7 +1169,8 @@ def _add_mask(document, parameters, images, channel):
             f"{plane_name(stokes)}, {images.channel_text(channel)}. The mask has "
             f"{count_text(int(mask.sum()), 'pixels')} in "
             f"{count_text(n_regions, 'regions')}.",
-            beam=images.beam(channel) if images.beams is not None else None,
+            beam=beam,
+            beam_name=beam_name,
             blank=images.text_on_blank_pixels,
             **look,
         ),

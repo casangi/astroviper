@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 from astropy.coordinates import SkyCoord
+from matplotlib.contour import ContourSet
 
 from astroviper.distributed_applications.imaging.reports_generation import (
     method_report,
@@ -261,6 +262,13 @@ def test_map_and_table_of_the_phase_centres():
     # The mark with the most epochs first; the place without an integration is not drawn.
     np.testing.assert_allclose(marks["o"], PLACES[:3] / ARCMIN, atol=1e-6)
     np.testing.assert_allclose(marks["s"], PLACES[3:] / ARCMIN, atol=1e-6)
+    # The image ends at the limit of the primary beam, 0.1, and with it its contours.
+    n_contours = [
+        sum(isinstance(line, ContourSet) for line in ax.collections)
+        for ax in figure.axes
+        if ax.get_title()
+    ]
+    assert n_contours == [3, 4]
     title, _, explanation, *legend = figure_texts(figure)
     assert title == "The phase centres of the mosaic"
     assert legend == [
@@ -699,8 +707,10 @@ def test_report_of_a_mosaic(mosaic_data, tmp_path, report_figures):
     assert "primary_beam" not in report_figures
     with open(path, encoding="utf-8") as file:
         text = html.unescape(file.read())
-    title = "Mosaic of 6 fields, field_0 to field_5: 2 channels at 2.9 and 3.1 GHz"
-    assert f"<h1>{title}</h1>" in text
+    name = "Mosaic of 6 fields, field_0 to field_5"
+    assert f"<h1>{name}: 2 channels at 2.9 and 3.1 GHz</h1>" in text
+    title = report_figures["summary"][0].replace("\N{NO-BREAK SPACE}", " ")
+    assert title == f"{name}: the image in the channel with the most flux"
     assert "image_cube_mosaic. Image store mosaic.img.zarr, report made " in text
     # The sections of an image of one field that say something wrong about a mosaic.
     assert "The centre field" not in text

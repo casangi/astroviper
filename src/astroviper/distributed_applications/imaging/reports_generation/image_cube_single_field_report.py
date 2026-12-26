@@ -135,9 +135,6 @@ def image_cube_single_field_report(
     from astroviper.distributed_applications.imaging.reports_generation.output_report import (
         add_output_image,
     )
-    from astroviper.distributed_applications.imaging.reports_generation.run_report import (
-        RunReport,
-    )
     from astroviper.distributed_applications.reports.report import (
         Report,
         add_report_time,
@@ -150,15 +147,17 @@ def image_cube_single_field_report(
     available = _available_variables(
         image_store, output_image_format, image_data_variables_keep
     )
-    images = _images_of_run(
+    run = open_run(
         return_dict,
-        _open_images(image_store, output_image_format, available, planes_without_fit),
-        parameters,
+        image_store,
+        output_image_format,
+        available,
         restoring_beam,
+        planes_without_fit,
+        parameters,
         fft_backend=fft_backend,
         processing_function_threads=processing_function_threads,
     )
-    run = RunReport(return_dict, parameters, images, restoring_beam)
     if known_sky_image is not None:
         run.compare_with(known_sky_image, fft_backend, processing_function_threads)
     run.read_input()
@@ -193,30 +192,78 @@ def image_cube_single_field_report(
     return path
 
 
-def _images_of_run(return_dict, img_xds, parameters, restoring_beam, **fft_options):
-    """The images of the run with their noise
-    (:class:`~astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages`)."""
+def open_run(
+    return_dict,
+    image_store,
+    output_image_format="zarr",
+    image_data_variables_keep=None,
+    restoring_beam=None,
+    planes_without_fit=None,
+    parameters=None,
+    *,
+    fft_backend,
+    processing_function_threads,
+):
+    """Open the images of a run that made a cube, with their noise.
+
+    Parameters
+    ----------
+    return_dict : dict
+        Of the run.
+    image_store : str
+    output_image_format, image_data_variables_keep, restoring_beam
+        As for :func:`image_cube_single_field_report`.
+    planes_without_fit, parameters, fft_backend, processing_function_threads
+        As there.
+
+    Returns
+    -------
+    astroviper.distributed_applications.imaging.reports_generation.run_report.RunReport
+        Its images are lazily opened.
+    """
     from astroviper.distributed_applications.imaging.reports_generation.method_report import (
         primary_beam_limit,
     )
     from astroviper.distributed_applications.imaging.reports_generation.restored_noise import (
         RestoredNoise,
+        with_fitted_beams,
     )
     from astroviper.distributed_applications.imaging.reports_generation.run_images import (
         RunImages,
     )
+    from astroviper.distributed_applications.imaging.reports_generation.run_report import (
+        RunReport,
+    )
 
+    available = _available_variables(
+        image_store, output_image_format, image_data_variables_keep
+    )
+    img_xds = _open_images(
+        image_store, output_image_format, available, planes_without_fit
+    )
     residual = (return_dict.get("image_statistics") or {}).get("sky_residual", {})
     restored_noise = None
     if restoring_beam is not None:
-        restored_noise = RestoredNoise(img_xds, restoring_beam, **fft_options)
-    return RunImages(
+        # They tell the noise of the restored image.
+        img_xds = with_fitted_beams(
+            img_xds,
+            (parameters or {}).get("psf_fitting_method", "astroviper"),
+            processing_function_threads,
+        )
+        restored_noise = RestoredNoise(
+            img_xds,
+            restoring_beam,
+            fft_backend=fft_backend,
+            processing_function_threads=processing_function_threads,
+        )
+    images = RunImages(
         img_xds,
         primary_beam_limit=primary_beam_limit(parameters),
         noise=residual.get("mad_sigma"),
         restored_noise=restored_noise,
         noise_of_weights=residual.get("sensitivity"),
     )
+    return RunReport(return_dict, parameters, images, restoring_beam)
 
 
 def _available_variables(image_store, output_image_format, image_data_variables_keep):

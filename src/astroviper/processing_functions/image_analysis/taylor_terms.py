@@ -6,10 +6,11 @@ Continuum imaging describes the spectrum of the sky at each pixel by a polynomia
     I(nu) = sum_t I_t x**t    with    x = (nu - nu_0) / nu_0,
 
 and the reference frequency ``nu_0``: ``I_0`` is the brightness at ``nu_0``, and ``I_1 /
-I_0`` the spectral index. The deconvolution fits the terms to all channels by least
-squares. The terms of a perfect image are therefore those of the polynomial that is
-nearest to the spectrum at the frequencies of the channels, not the derivatives of the
-spectrum at ``nu_0``.
+I_0`` the spectral index of the polynomial there. The deconvolution fits the terms to all
+channels by least squares. The terms of a perfect image are therefore those of the
+polynomial that is nearest to the spectrum at the frequencies of the channels, not the
+derivatives of the spectrum at ``nu_0``, and the index of a power law is nearest to the
+slope of the polynomial over the band (:func:`spectral_index_of_terms`).
 
 The weights of this fit depend on the imager, with the sum ``w`` of the imaging weights of
 a channel and its primary beam ``A``:
@@ -339,23 +340,77 @@ def covariance_after_beam_division(covariance, primary_beam_taylor, term, other)
     return result
 
 
-def spectral_index_error(term_zero, term_one, covariance):
-    """The noise of the spectral index ``I_1 / I_0`` of a Taylor image.
+def spectral_index_of_terms(terms, x):
+    """The spectral index of the polynomial of the Taylor terms over the band of an image:
+    the slope of the straight line through the logarithm of its brightness against that of
+    the frequency, at the frequencies of the channels.
+
+    The ratio ``I_1 / I_0`` is the slope at the reference frequency alone, where a
+    polynomial with few terms is farther from a power law than in the mean over the band.
+    For an index of -0.7 between 2 and 4 GHz and three terms it is -0.74, and this slope is
+    -0.70.
 
     Parameters
     ----------
-    term_zero, term_one : numpy.ndarray, [...]
-        The terms 0 and 1 of an image.
-    covariance : array_like, [2, 2] or [2, 2, ...]
-        Of the noise of these two terms, the same at all places or at each of them.
+    terms : array_like, [n_taylor_terms, ...]
+        The terms at some places.
+    x : array_like, [n_frequency]
+        Of the channels (:func:`taylor_variable`), at least two different ones.
+
+    Returns
+    -------
+    numpy.ndarray, [...] float64
+        NaN where the polynomial is not above 0 at the frequency of a channel.
+    """
+    index = 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for weight, brightness, _ in _brightness_of_the_channels(terms, x):
+            index = index + weight * np.log(brightness)
+    return index
+
+
+def error_of_the_spectral_index(terms, x, covariance):
+    """The noise of the spectral index of Taylor terms (:func:`spectral_index_of_terms`).
+
+    Parameters
+    ----------
+    terms, x
+        As for :func:`spectral_index_of_terms`.
+    covariance : array_like, [n_taylor_terms, n_taylor_terms] or with the places, too
+        Of the noise of the terms, the same at all places or at each of them.
 
     Returns
     -------
     numpy.ndarray, [...]
-        One standard deviation, for a noise that is much smaller than ``term_zero``.
+        One standard deviation, for a noise that is much smaller than the brightness.
     """
-    index = term_one / term_zero
-    variance = (
-        covariance[1][1] + index**2 * covariance[0][0] - 2.0 * index * covariance[0][1]
+    # The change of the index with each term.
+    change = np.zeros(np.shape(terms))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for weight, brightness, powers in _brightness_of_the_channels(terms, x):
+            for order, power in enumerate(powers):
+                change[order] += weight * power / brightness
+    orders = range(len(change))
+    variance = sum(
+        change[i] * change[j] * np.asarray(covariance[i][j])
+        for i in orders
+        for j in orders
     )
-    return np.sqrt(variance) / np.abs(term_zero)
+    return np.sqrt(variance)
+
+
+def _brightness_of_the_channels(terms, x):
+    """For each channel: the weight of the logarithm of its brightness in the slope of the
+    straight line, the brightness (NaN if it is not above 0), and the powers of ``x`` that
+    multiply the ``terms`` in it."""
+    x = np.asarray(x, dtype=np.float64)
+    weights = np.log1p(x) - np.log1p(x).mean()
+    weights /= np.sum(weights**2)
+    for weight, powers in zip(
+        weights, x[:, None] ** np.arange(len(terms)), strict=True
+    ):
+        brightness = sum(
+            power * np.asarray(term, dtype=np.float64)
+            for power, term in zip(powers, terms, strict=True)
+        )
+        yield weight, np.where(brightness > 0.0, brightness, np.nan), powers

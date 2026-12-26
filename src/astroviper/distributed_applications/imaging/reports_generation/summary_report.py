@@ -11,10 +11,11 @@ from astroviper.distributed_applications.imaging.reports_generation.imaging_repo
     draw_sky,
     shown_images,
     statistic_of,
-    with_noise,
+    texts_with_noise,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     CLEAR_TIMES_NOISE,
+    LIKE_NOISE,
     and_text,
     channels_text,
     frequency_range_text,
@@ -25,19 +26,15 @@ from astroviper.distributed_applications.imaging.reports_generation.run_images i
     times_noise_text,
 )
 
-# Units of a duration: their names, seconds, and the smallest number that is written in
-# them.
-_DURATIONS = (
-    ("years", 365.25 * 86400.0, 2.0),
-    ("days", 86400.0, 2.0),
-    ("hours", 3600.0, 1.0),
-    ("minutes", 60.0, 1.0),
-    ("seconds", 1.0, 0.0),
-)
 # The part of the flux of a source in the residual from which on a reader is told of it.
 _MUCH_IS_LEFT = 0.1
 # The most sources that this sentence names.
 _MAX_NAMED_SOURCES = 3
+# So many fields have their names in the titles; of more there are the number and the ends.
+_MAX_NAMED_FIELDS = 3
+# A largest residual that is so many times the threshold of the run is told for data without
+# noise: a plane may end a little above the threshold.
+_ABOVE_THE_THRESHOLD = 1.2
 # The part of the flux of a model outside of all sources from which on the table tells it.
 _MUCH_IS_ELSEWHERE = 0.05
 
@@ -60,7 +57,7 @@ def add_summary(
         ``{group: [(quantity, value), ...]}``, all texts, as :func:`imaged_rows` and
         :func:`result_rows` give them. A row whose value is empty is left out.
     name : str, optional
-        The name of the field for the title of the picture.
+        What was imaged (:func:`name_of_the_image`), for the title of the picture.
     problems : iterable of str, optional
         A paragraph that stands out for each of them (:func:`residual_problems`).
     sentences : iterable of str, optional
@@ -78,7 +75,7 @@ def add_summary(
         document.text(text)
 
     def picture(document):
-        title = f"Field {name}: the image" if name else "The image"
+        title = f"{name}: the image" if name else "The image"
         if images.n_channels > 1 and images.axis == "frequency":
             title += " in the channel with the most flux"
         document.figure(draw_sky(images, channel, title, sources), "summary")
@@ -101,6 +98,25 @@ def add_summary(
 # --------------------------------------------------------------------------------------
 # What was imaged
 # --------------------------------------------------------------------------------------
+
+
+def name_of_the_image(images, run_input):
+    """What the picture of a run shows, as ``"Field 3C147"``, ``"5 fields, C1 to C5"`` or
+    ``"Mosaic of 5 fields, C1 to C5"``; ``None`` without the input.
+
+    Parameters
+    ----------
+    images : RunImages
+    run_input : RunInput or None
+    """
+    if run_input is None or not len(run_input.fields):
+        return None
+    names = _fields_text(run_input.fields)
+    if images.phase_centers is not None:
+        return f"Mosaic of {names}"
+    if len(run_input.fields) > _MAX_NAMED_FIELDS:
+        return names
+    return f"{'Field' if len(run_input.fields) == 1 else 'Fields'} {names}"
 
 
 def title_of_report(images, run_input):
@@ -193,14 +209,17 @@ def _channels_without_data_row(images):
 
 def _fields_text(fields):
     """The names of a few fields, or the number of many."""
-    if len(fields) <= 3:
+    if len(fields) <= _MAX_NAMED_FIELDS:
         return ", ".join(fields)
     return f"{len(fields)} fields, {fields[0]} to {fields[-1]}"
 
 
 def _time_text(run_input):
     """When the data were observed, and for how long."""
-    from astroviper.distributed_applications.reports.figure_style import count_text
+    from astroviper.distributed_applications.reports.figure_style import (
+        count_text,
+        duration_text,
+    )
 
     first, last = run_input.time_range
     text = time_range_text(first, last, with_duration=False)
@@ -241,6 +260,8 @@ def time_range_text(first, last, with_duration=True):
     """
     from astropy.time import Time
 
+    from astroviper.distributed_applications.reports.figure_style import duration_text
+
     start, end = (
         Time(value, format="unix", scale="utc").strftime("%Y-%m-%d %H:%M")
         for value in (first, last)
@@ -251,24 +272,6 @@ def time_range_text(first, last, with_duration=True):
         end = end[11:]
     text = f"{start} to {end} UTC"
     return f"{text}, {duration_text(last - first)}" if with_duration else text
-
-
-def duration_text(seconds):
-    """``"30 seconds"``, ``"22.3 minutes"``, ``"6.04 hours"``, ``"12.5 days"`` or ``"5.31
-    years"``.
-
-    Parameters
-    ----------
-    seconds : float
-    """
-    from astroviper.distributed_applications.reports.figure_style import number_text
-
-    unit, length = next(
-        (unit, length)
-        for unit, length, fewest in _DURATIONS
-        if seconds >= fewest * length
-    )
-    return f"{number_text(seconds / length, 3)} {unit}"
 
 
 def _spectral_windows_text(run_input):
@@ -319,7 +322,8 @@ def _channels_text(images):
 
 def _values_text(labels, values, unit="Jy/beam", digits=3):
     """``"I 22.2, Q 15.5, U 15.4 µJy per beam"``: a value for each Stokes plane, ``""``
-    without a finite one."""
+    without a finite one. One that is much smaller than the others has a unit of its own:
+    ``"I 3.97, Q 0.35 Jy, V 89 µJy"``."""
     from astroviper.distributed_applications.reports.figure_style import (
         brightness_unit,
         number_text,
@@ -329,13 +333,23 @@ def _values_text(labels, values, unit="Jy/beam", digits=3):
     finite = values[np.isfinite(values)]
     if not finite.size:
         return ""
-    factor, name = brightness_unit(np.abs(finite).max(), unit)
-    texts = (
-        "not known" if not np.isfinite(value) else number_text(value * factor, digits)
+    common = brightness_unit(np.abs(finite).max(), unit)
+    units = [
+        brightness_unit(abs(value), unit)
+        if 0.0 < abs(value * common[0]) < 1e-3
+        else common
         for value in values
-    )
-    texts = [f"{label} {text}" for label, text in zip(labels, texts, strict=True)]
-    return f"{', '.join(texts)} {name}"
+    ]
+    texts = []
+    for label, value, own, following in zip(
+        labels, values, units, [*units[1:], None], strict=True
+    ):
+        number = "not known"
+        if np.isfinite(value):
+            number = number_text(value * own[0], digits)
+        # Neighbours with the same unit have it once, behind the last one.
+        texts.append(f"{label} {number}" + ("" if own == following else f" {own[1]}"))
+    return ", ".join(texts)
 
 
 def result_rows(images, channel, statistics, sources=None, given_beam=False):
@@ -373,8 +387,11 @@ def result_rows(images, channel, statistics, sources=None, given_beam=False):
         if name == "mad_sigma":
             if images.noise_model is not None:
                 text += ", of the residual of the fitted Taylor terms"
+            if images.is_without_noise:
+                quantity = "Rms of the residual"
+                text += ": what the deconvolution left, the data have no noise"
         rows.append((quantity, text))
-        if name == "mad_sigma":
+        if name == "mad_sigma" and not images.is_without_noise:
             rows.append(
                 ("Noise of the restored image", _own_noise_text(images, channel))
             )
@@ -431,14 +448,13 @@ def _residual_text(images, channel, statistics):
     values = statistic_of(statistics, "sky_residual", "peak", channel)
     if values is None:
         return ""
-    values = np.abs(values)
     text = f"{_values_text(images.stokes, values)} in the whole image"
     noise = np.array(
         [images.noise_of_residual(channel, [label]) for label in images.stokes]
     )
-    if not (noise > 0).all():
+    if not (noise > 0).all() or images.is_without_noise:
         return text
-    times_noise, of_what = values / noise, "the noise"
+    times_noise, of_what = np.abs(values) / noise, "the noise"
     if images.noise_model is not None:
         # The noise is not the same at all pixels.
         times_noise = [
@@ -451,8 +467,8 @@ def _residual_text(images, channel, statistics):
 
 
 def _left_text(left, images):
-    """What the residual holds of the flux of the sources, a part for each plane that has
-    flux there."""
+    """What the residual holds of the flux of the sources: a part with its flux for each
+    plane that has flux there, and the limit of a plane in which this is no more than noise."""
     from astroviper.distributed_applications.reports.figure_style import (
         brightness_unit,
         number_text,
@@ -461,31 +477,46 @@ def _left_text(left, images):
 
     if left is None:
         return ""
-    texts = []
-    for label, part, total, _ in zip(images.stokes, *left.of_planes(), strict=True):
-        if np.isfinite(total):
-            factor, unit = brightness_unit(abs(part), "Jy")
-            texts.append(
-                f"{label} {part_text(part / total)} ({number_text(part * factor, 3)} "
-                f"{unit})"
-            )
+    flux, totals, noise = left.of_planes()
+    has_flux = np.isfinite(totals)
+    is_clear = has_flux & (np.abs(flux) > CLEAR_TIMES_NOISE * noise)
+    texts, limits = [], []
+    values, unit = texts_with_noise(
+        np.where(is_clear, flux, np.nan),
+        np.full(len(noise), np.nan) if images.is_without_noise else noise,
+        "Jy",
+    )
+    for index, label in enumerate(images.stokes):
+        if is_clear[index]:
+            part = part_text(flux[index] / totals[index])
+            texts.append(f"{label} {part} ({values[index]} {unit})")
+        elif has_flux[index]:
+            limits.append((label, CLEAR_TIMES_NOISE * noise[index], totals[index]))
+    if limits:
+        factor, unit = brightness_unit(max(limit for _, limit, _ in limits), "Jy")
+        of_noise = f"{CLEAR_TIMES_NOISE:g} \N{MULTIPLICATION SIGN} its noise"
+        texts += [
+            f"{label} less than {part_text(limit / total)} "
+            f"({number_text(limit * factor, 2)} {unit}{f', {of_noise}' * (not number)})"
+            for number, (label, limit, total) in enumerate(limits)
+        ]
     return f"of the flux in the sources {', '.join(texts)}" if texts else ""
 
 
 def _peaks_text(images, channel):
     """The brightest pixel of each plane of the restored image that is no noise, with its
     error."""
-    from astroviper.distributed_applications.reports.figure_style import brightness_unit
-
     if images.restored not in images.images:
         return ""
     peaks, errors = [], []
+    n_pixels = np.full((1, len(images.stokes)), len(images.l) * len(images.m))
+    limit = images.limit_of_noise(n_pixels, [channel])
     for label in images.stokes:
         plane = images.planes(images.restored, channel, label).values
         noise = images.noise_of(channel, [label])
         noise = np.broadcast_to(np.asarray(noise, dtype=plane.dtype), plane.shape)
         # Without a noise the comparison is false: all pixels.
-        size = np.where(np.abs(plane) < CLEAR_TIMES_NOISE * noise, np.nan, plane)
+        size = np.where(np.abs(plane) < limit * noise, np.nan, plane)
         size = np.abs(size)
         if not np.nanmax(size, initial=0.0) > 0:
             peaks.append(np.nan)
@@ -500,13 +531,13 @@ def _peaks_text(images, channel):
         for label, is_known in zip(images.stokes, is_peak, strict=True)
         if not is_known
     ]
-    no_source = f"no source above {times_noise_text(CLEAR_TIMES_NOISE)}"
+    no_source = f"no source above {times_noise_text(limit)}"
     if not is_peak.any():
         return no_source
-    factor, unit = brightness_unit(np.nanmax(np.abs(peaks)))
+    values, unit = texts_with_noise(peaks, errors)
     texts = [
-        f"{label} {with_noise(peak * factor, error * factor)}"
-        for label, peak, error in zip(images.stokes, peaks, errors, strict=True)
+        f"{label} {value}"
+        for label, peak, value in zip(images.stokes, peaks, values, strict=True)
         if np.isfinite(peak)
     ]
     text = f"{', '.join(texts)} {unit}"
@@ -521,18 +552,21 @@ def _dynamic_range_text(images, channel):
 
     # The noise is that of an image that is not corrected for the primary beam.
     first = images.first_plane
-    noise = images.noise_of_restored(channel, [images.stokes[first]])
+    noise = images.measured_noise_of_restored(channel, [images.stokes[first]])
+    if images.why_noise_is_unknown(channel):
+        noise = images.noise_of_residual(channel, [images.stokes[first]])
     if images.restored not in images.images or not noise > 0:
         return ""
-    plane = images.apparent(channel)[first]
+    plane = images.apparent(channel, images.stokes[first])
     # The brightest pixel of a plane like Stokes Q can be below 0.
     peak = float((np.abs(plane) if images.first_is_signed else plane).max())
     text = f"the peak of {plane_name(images.stokes[first])}"
     if images.corrected:
         text += " before this correction"
     of_image = "restored image" if images.has_own_noise(channel) else "residual"
+    what = "rms" if images.is_without_noise else "noise"
     ratio = power_text(f"{peak / noise:.3g}")
-    return f"{ratio}, {text} divided by the noise of the {of_image}"
+    return f"{ratio}, {text} divided by the {what} of the {of_image}"
 
 
 def _model_text(images, channel):
@@ -565,45 +599,76 @@ def _model_text(images, channel):
 # --------------------------------------------------------------------------------------
 
 
-def noise_sentence(images, channel, largest):
-    """The noise of the image, its ratio to that of the weights, and the largest residual
-    of all planes; ``""`` if the noise is not known.
+def noise_sentence(images, channel, largest, threshold=None):
+    """The noise of the residual and its ratio to that of the weights, the largest residual
+    of all planes, and the noise of the restored image if it is another one; ``""`` if the
+    noise is not known.
 
     Parameters
     ----------
     images : RunImages
     channel : int
     largest : LargestResidual or None
+    threshold : float, optional
+        Down to which the run deconvolved the plane with the largest residual, in Jy/beam:
+        told for data without noise.
     """
     from astroviper.distributed_applications.reports.figure_style import (
-        brightness_unit,
+        brightness_text,
         number_text,
     )
 
     first = images.first_plane
     label = images.stokes[first]
-    noise = images.noise_of_restored(channel, [label])
+    noise = images.noise_of_residual(channel, [label])
     if not noise > 0:
         return ""
-    factor, unit = brightness_unit(noise)
-    text = (
-        f"The noise of {plane_name(label)} is {number_text(noise * factor, 3)} {unit}"
-    )
-    if images.corrected:
-        text += " before the correction for the primary beam"
+    is_own = images.has_own_noise(channel)
+    why_unknown = images.why_noise_is_unknown(channel)
     ratio = images.times_noise_of_weights[channel, first]
+    n_planes = images.n_channels * len(images.stokes)
+    of_planes = "" if n_planes == 1 else f" of all {n_planes} planes"
+    before = " before the correction for the primary beam" * images.corrected
+    if images.is_without_noise:
+        text = (
+            f"{images.text_without_noise} What the deconvolution left in the residual, "
+            f"called noise below, has an rms of {brightness_text(noise)} in "
+            f"{plane_name(label)}"
+        )
+        if np.isfinite(ratio):
+            text += f", {number_text(ratio, 2)} times the noise that the weights give"
+        if largest is not None:
+            size = brightness_text(abs(largest.brightness))
+            text += f"; the largest residual{of_planes} is {size}"
+            if threshold:
+                text += f", the threshold of the run {brightness_text(threshold)}"
+        return f"{text}."
+    of_what = plane_name(label)
+    if is_own or why_unknown:
+        of_what = f"the residual in {of_what}"
+    text = f"The noise of {of_what} is {brightness_text(noise)}"
+    if not (is_own or why_unknown):
+        text += before
     if abs(ratio - 1) < 0.05:
         text += ", that which the weights give"
     elif np.isfinite(ratio):
         text += f", {number_text(ratio, 3)} times that which the weights give"
     if largest is not None:
-        text += f"; the largest residual is {times_noise_text(largest.times_noise)}"
+        text += f"; the largest residual{of_planes} is {times_noise_text(largest.times_noise)}"
         if largest.n_planes == 0:
-            text += " in all planes"
+            text += ", which noise alone can reach"
+    if is_own:
+        of_restored = images.noise_of_restored(channel, [label])
+        text += (
+            f"; the restored image has a noise of {brightness_text(of_restored)}{before} at "
+            "the given beam"
+        )
+    if why_unknown:
+        text += ". The noise of the restored image is not known: its errors cannot be judged"
     return f"{text}."
 
 
-def residual_problems(images, sources, largest, mask=None):
+def residual_problems(images, sources, largest, mask=None, threshold=None):
     """What the residual holds beside the noise: sentences for the notes at the start of
     the report.
 
@@ -615,50 +680,71 @@ def residual_problems(images, sources, largest, mask=None):
     mask : callable, optional
         ``mask(channel, stokes)`` gives the clean mask of a plane as a bool array ``[n_l,
         n_m]``, or ``None`` without one.
+    threshold : float, optional
+        As for :func:`noise_sentence`.
 
     Returns
     -------
     list of str
     """
     found = [
-        _largest_residual_text(images, largest, mask),
+        _largest_residual_text(images, largest, mask, threshold),
         _much_is_left_text(images, sources),
     ]
     return [text for text in found if text]
 
 
-def _largest_residual_text(images, largest, mask):
-    """Where the largest residual lies, if it is no peak of the noise."""
+def _largest_residual_text(images, largest, mask, threshold=None):
+    """Where the largest residual lies, if it is no peak of the noise, and why it was not
+    deconvolved; for data without noise, only if it is above the threshold of the run."""
     from astroviper.distributed_applications.reports.figure_style import (
-        brightness_unit,
+        brightness_text,
         number_text,
-        place_text,
     )
 
     if largest is None or not largest.n_planes:
         return ""
     n_planes = images.n_channels * len(images.stokes)
     l_pixel, m_pixel = largest.pixel
-    factor, unit = brightness_unit(abs(largest.brightness))
+    where = (
+        f"in {plane_name(largest.stokes)}, "
+        f"{images.place_text(images.l[l_pixel], images.m[m_pixel])}"
+    )
+    size = brightness_text(largest.brightness)
     planes = "" if n_planes == 1 else f" in {largest.n_planes} of {n_planes} planes"
     text = (
         f"The residual is above {times_noise_text(largest.limit)}{planes}. Its largest "
-        f"value is {number_text(largest.brightness * factor, 3)} {unit} = "
-        f"{times_noise_text(largest.times_noise)} in {plane_name(largest.stokes)}, "
-        f"{place_text(images.l[l_pixel], images.m[m_pixel])}"
+        f"value is {size} = {times_noise_text(largest.times_noise)} {where}"
     )
+    if images.is_without_noise:
+        ratio = abs(largest.brightness) / threshold if threshold else 0.0
+        if ratio < _ABOVE_THE_THRESHOLD:
+            return ""
+        text = (
+            f"The largest value of the residual is {size}, {number_text(ratio, 2)} times "
+            f"the threshold of the run, {where}"
+        )
     if images.n_channels > 1:
         text += images.in_channel(largest.channel)
     if "PRIMARY_BEAM" in images.images:
-        level = images.planes("PRIMARY_BEAM", largest.channel).values[
-            (0, *largest.pixel)
-        ]
+        level = images.planes("PRIMARY_BEAM", largest.channel, images.stokes[0])
+        level = level.values[largest.pixel]
         if not level >= images.primary_beam_limit:
             text += f", where the primary beam is {number_text(level, 2)}"
     mask = None if mask is None else mask(largest.channel, largest.stokes)
+    is_inside = mask is None or bool(mask[largest.pixel])
     if mask is not None:
-        where = "inside" if mask[largest.pixel] else "outside"
-        text += f", {where} of the clean mask"
+        text += f", {'inside' if is_inside else 'outside'} of the clean mask"
+    if largest.times_noise < largest.limit + LIKE_NOISE:
+        return (
+            f"{text}: a rare peak of the noise, emission that was not deconvolved, or an "
+            "error of the calibration."
+        )
+    if threshold and is_inside and abs(largest.brightness) <= threshold:
+        return (
+            f"{text}: the run deconvolved down to its threshold, "
+            f"{brightness_text(threshold)}, and left what is fainter."
+        )
     return f"{text}: emission that was not deconvolved, or an error of the calibration."
 
 

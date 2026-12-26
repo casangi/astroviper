@@ -1,13 +1,18 @@
 """Unit tests for the primary beam correction of the restored sky: the model
 divided by the primary beam and convolved with the clean beam, plus the residual
-divided by the primary beam."""
+divided by the primary beam. It is made from the model and the residual, or from the
+restored image of a run that did not keep the residual."""
 
 import numpy as np
 import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imaging_conclude.primary_beam_correction import (
+    correct_restored_image,
     correct_sky_by_primary_beam,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    restore_image,
 )
 
 ARCSEC = np.pi / (180 * 3600)
@@ -75,10 +80,6 @@ def _add_model_and_residual(img_xds, flux=2.0, source=(20, 8)):
 
 
 def test_exact_for_a_point_source():
-    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        restore_image,
-    )
-
     img_xds = _add_model_and_residual(_make_restored_image())
     primary_beam = img_xds["PRIMARY_BEAM"].values
     return_df = correct_sky_by_primary_beam(img_xds)
@@ -165,3 +166,79 @@ def test_the_convolution_runs_in_its_fft_backend(fft_backend, monkeypatch):
         _add_model_and_residual(_make_restored_image()), fft_backend=fft_backend
     )
     assert seen and {value for _, value in seen} == {fft_backend}
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("given_beam", [None, 7.0])
+def test_a_kept_restored_image_gives_the_corrected_image(dtype, given_beam):
+    """Without the residual: the restored image of a run, its model and its beam give the
+    corrected image of the model alone plus the restored residual divided by the primary
+    beam, also with a beam that is given to the run. The restored image divided by the
+    primary beam is another image."""
+    cell = 8.0 * ARCSEC
+    if given_beam is not None:  # it contains the beam of the point spread function
+        given_beam = [given_beam * cell, given_beam * cell, 0.0]
+
+    def run(flux, noise):
+        img_xds = _add_model_and_residual(_make_restored_image(dtype=dtype), flux)
+        residual = np.random.default_rng(1).normal(size=(1, 1, 1, 32, 32))
+        img_xds["SKY_RESIDUAL"].values[...] = noise * residual
+        restore_image(img_xds, restoration_output="both", restoring_beam=given_beam)
+        return img_xds
+
+    img_xds = run(2.0, 1e-2)
+    restored, level, model, beam = (
+        img_xds[name].values
+        for name in (
+            "SKY_RESTORED",
+            "PRIMARY_BEAM",
+            "SKY_MODEL",
+            "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+        )
+    )
+    if given_beam is not None:
+        beam = np.broadcast_to(given_beam, beam.shape)
+    options = {"fft_backend": "scipy", "processing_function_threads": 1}
+    corrected = correct_restored_image(
+        restored, level, 0.2, model, beam, cell, **options
+    )
+
+    inside = level >= 0.2
+    assert corrected.dtype == dtype
+    np.testing.assert_array_equal(np.isnan(corrected), ~inside)
+    level = np.where(inside, level, np.nan)
+    expected = run(2.0, 0.0)["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
+    expected = expected + run(0.0, 1e-2)["SKY_RESTORED"].values / level
+    peak = np.nanmax(expected)
+    rounding = (1e-6 if dtype == np.float32 else 1e-14) * peak
+    np.testing.assert_allclose(corrected, expected, rtol=0, atol=rounding)
+    if given_beam is None:
+        # The run itself makes the same image.
+        own = img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
+        np.testing.assert_allclose(corrected, own, rtol=0, atol=rounding)
+
+    divided = correct_restored_image(restored, level, 0.2, **options)
+    np.testing.assert_array_equal(divided, restored / level)
+    assert np.nanmax(np.abs(divided - expected)) > 0.05 * peak
+
+
+def test_a_plane_without_a_beam_keeps_its_residual():
+    """A plane whose point spread function has no fit was restored without its model. A
+    primary beam and a model without the dimension of the polarization serve all planes."""
+    restored = np.random.default_rng(2).normal(size=(2, 16, 16))
+    model = np.zeros((16, 16))
+    model[8, 8] = 1.0
+    level = np.full((16, 16), 0.5)
+    beams = np.array([[np.nan] * 3, [3.0 * ARCSEC, 3.0 * ARCSEC, 0.0]])
+    corrected = correct_restored_image(
+        restored,
+        level,
+        0.2,
+        model,
+        beams,
+        ARCSEC,
+        fft_backend="numpy",
+        processing_function_threads=1,
+    )
+    # With the same primary beam at all pixels the model has no part in it.
+    np.testing.assert_allclose(corrected, restored / 0.5, rtol=1e-12, atol=1e-14)

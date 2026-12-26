@@ -25,12 +25,12 @@ The first three functions are in
 the last in `src/astroviper/processing_functions/image_analysis/statistics/chauvenet.py`,
 which the automatic mask and the continuum finders share.
 
-Three modules in the same folder have no counterpart in the pipeline.
+Four modules in the same folder have no counterpart in the pipeline.
 `known_sky_comparison.py` compares the restored image of simulated data with the sky
-that was simulated, `bright_sources.py` finds the sources of an image and what the
-model and the residual hold of them, and `taylor_terms.py` gives the noise of a
-continuum image and of its spectral index. The reports of the imaging applications
-use them.
+that was simulated, `noise_peaks.py` tells how high the peaks of the noise of an image
+are, `bright_sources.py` finds the sources of an image and what the model and the
+residual hold of them, and `taylor_terms.py` gives the noise of a continuum image and of
+its spectral index. The reports of the imaging applications use them.
 
 ## Definitions
 
@@ -145,8 +145,10 @@ to the axis `m` of the image and then turns them to north at each pixel; with
 image without I: one peak for all Stokes planes, so that a false Q is a part of
 the total intensity. Only pixels where `P` is not below the limit of the run, and
 that the known sky has, are compared; not those at most one restoring beam away
-from a pixel of the known sky that is not finite, whose flux nobody knows. The error
-of the model `M` alone is
+from a pixel of the known sky that is not finite, whose flux nobody knows. If the
+known sky goes beyond the edge of the image, what the restoring beam brings in from
+there counts, too. A channel is compared with the mean of the planes of the known sky
+inside of it, or with the nearest plane. The error of the model `M` alone is
 `(M - S P) * B / peak`, and `(M / P - S) * B / peak` for a corrected image. It
 tells how well the deconvolution found the sky, without the noise of the residual.
 
@@ -159,14 +161,26 @@ those on the image, `add_to_pixels` takes them out of their pixels, and
 `compare_with_known_sky` adds the restoring beam at their places, times `P` there for an
 apparent image. A sky image without a list is compared as its pixels are.
 
-- `known_sky_error_statistics`: the peaks, the largest error and the rms of `F`
-  of each plane, and the rms error that the noise alone gives, over the same pixels.
-  The largest error is the one that is the largest multiple of the noise at its place,
-  not the largest `|F|`: in an image that is corrected for the primary beam the latter
-  is nearly always a peak of the noise at the edge of the beam. For the linear
-  polarization `|F|` is the length of the difference of the two vectors `(Q, U)`,
-  divided by the same peak. The numbers are taken from some rows of the planes at a
-  time, without copies of the planes.
+The other pixels of this sky image hold the integral of the brightness of extended
+components over the pixel (the attribute `pixels_hold_integrals` of `SKY`). Such an image is
+the sky smoothed by a pixel, its transform that of the sky times `sinc(u dl) sinc(v dm)`:
+for a source as wide as a beam of 4 pixels `T` would be 1.4 % too faint. The transform of
+`B` is therefore divided by that of a pixel. For a beam of 4 pixels the error of `T` is then
+below 1e-5 of its peak for a Gaussian component of at least 2 pixels, 0.8 % for one of 1
+pixel, and 0.2 to 0.6 % for a component with sharp edges such as a disk or an annulus; the
+pixels do not tell the place of a component that is narrower than them (up to 25 %). The
+pixels of a sky image without this attribute, for example of one from which data were
+simulated, are point sources at their centres.
+
+- `known_sky_error_statistics`: the peaks and the rms of `F` of each plane, the rms
+  error that the noise alone gives, and two errors with their places. The largest error
+  is the largest `|F|` among those that are no peaks of the noise at their place, above
+  the limit of the next section. Without such an error it is the clearest one, that with
+  the largest multiple of the noise at its place. The largest `|F|` of all pixels tells
+  little: in an image that is corrected for the primary beam it is nearly always a peak of
+  the noise at the edge of the beam. For the linear polarization `|F|` is the length of the
+  difference of the two vectors `(Q, U)`, divided by the same peak. The numbers are taken
+  from some rows of the planes at a time, without copies of the planes.
 - `polarization_angle_error`: the rms error of the angle of the linear
   polarization, `arctan2(U, Q) / 2`, where the known linear polarization is above
   10 times the noise.
@@ -181,7 +195,10 @@ apparent image. A sky image without a list is compared as its pixels are.
   errors at the large scales only.
 - `brightest_compact_sources`: the places at which the flux of a compact source is
   compared, `R` and `T` at its brightest pixel, or with `values_at_places` at the exact
-  place of a listed point source. A source is compact if at least half
+  place of a listed point source. A value between the pixels comes from a spline through
+  them, which finds less than the brightness of a source with a narrow beam: 0.3 % less for
+  one of 3 pixels, 5 % less for one of 2. The flux is therefore divided by what the spline
+  finds for a source of 1 Jy at this place. A source is compact if at least half
   of its brightness in `T` comes from a square of 3 by 3 pixels that stands out of
   its surroundings, and is compared if it is above 10 times the noise at its place.
 - `without_compact_sources` and `brightest_extended_source`: the region of the
@@ -189,7 +206,9 @@ apparent image. A sky image without a list is compared as its pixels are.
   so that a group of point sources is no extended source and a halo about a point
   source is one.
 - `invented_flux`: the flux of the model in sources that the known sky does not have,
-  where `M * B` is above 5 times the noise and `T` below the noise.
+  where `M * B` is above 5 times the noise and `T` below the noise. For a plane with such a
+  source also all its flux where the sky is empty, with `T` below a fifth of the noise:
+  around a false source a model often has much more, of both signs.
 
 The two images need the same cells at the same places, to a thousandth of a cell
 (`check_known_sky_grid`); the number of pixels may differ.
@@ -198,6 +217,58 @@ The report of a cube compares all its channels, or 64 of them if it has more: ev
 spread over the band, and always with the channel of the known sky that has the most flux.
 The report tells it. Each chunk of the files is read once, and its channels are compared
 one after the other.
+
+The errors of an image are multiples of the smaller one of two noises: that measured in the
+residual, and that which the weights of the visibilities give (`RunImages.noise_of_errors`).
+Errors that are left in the residual make the measured noise larger, and would hide
+themselves. The errors of simulated data without noise are given in per cent alone
+(`RunImages.is_without_noise`): the noise measured in each of their residuals is below 0.3 of
+that which the weights give. If the run did not record the latter, a residual that is 0 at
+every pixel of one Stokes plane, but not of the others, tells such data.
+
+### Noise, or more than noise
+
+An error, or a source, is told as such only above a multiple of the noise that noise alone
+hardly reaches. This multiple depends on how many independent places the image has. The noise
+at two places has the correlation of the beam `B` at their distance, `exp(-4 ln 2 d^2 /
+w^2)` for a Gaussian of the width `w`. The number of its peaks above `u` times the rms in
+`n` pixels is for large `u` (Adler 1981; Worsley 1994)
+
+    2 (n / w^2) 8 ln 2 (2 pi)^(-3/2) u exp(-u^2 / 2)       of the absolute value of a plane
+    (n / w^2) (8 ln 2 / 2 pi) (u^2 - 1) exp(-u^2 / 2)      of the length of the vector (Q, U)
+
+with `w` in pixels. A narrow beam has fewer peaks in its pixels: never more than pixels above
+`u`.
+
+- `limit_of_noise`: the `u` above which one peak is expected in a hundred such images,
+  rounded up to a tenth in the reports, and at least 5. With a beam of 5 pixels it is 5.2 for
+  a plane of 256 x 256 pixels, 6.3 for one of 5400 x 5400 and 6.6 for 64 planes of 2048 x
+  2048. The number of pixels is that of the planes and channels that are compared together.
+- `typical_noise_of_a_block`: a figure shows a block of pixels as its value that is farthest
+  from 0. For noise alone this is a multiple of the rms that grows with the block, and the
+  scales of colors begin above it.
+
+### Several runs of the same data
+
+`compare_runs` compares the images of several runs with the known sky, or with the image
+of the first run: `compare_with_image` takes this image as `T`. The runs can have
+other primary beams, for example one with the beams of the antennas and one with an Airy
+disk. Therefore the brightness on the sky is compared, not the apparent one: each image is
+corrected for the primary beam of its own run. The runs are compared in the same places: in
+the channels that have data in all of them, and at the pixels where each of them has a value
+and a primary beam that is not below the largest one of their limits. The errors over the
+channels are those of the channels in which the known sky is bright enough in every run.
+
+Runs that read the same data and have the same restoring beam, to 5 %, have one noise: the
+smallest one of theirs. The errors of a run make the noise that is measured in its own
+residual larger, and would then look smaller. The difference of two runs that read other
+data has the noise of both, the root of the sum of the squares.
+
+A run that kept only the apparent image gets its corrected one from `correct_restored_image`:
+`(M / P) * B + (R - M * B) / P`, as the imager makes it. `R / P` is not the same, because
+`P` changes across the restoring beam. At half of the primary beam of a 25 m antenna at 3
+GHz and with a beam of 3 arcsec, `R / P` of a point source is wrong by up to 0.3 % of its
+brightness. That would hide smaller errors of the runs.
 
 ### Sources of an image
 
@@ -219,7 +290,12 @@ one after the other.
 ### Taylor terms
 
 A continuum image describes the spectrum of a pixel by `sum_t I_t x**t` with `x = (nu -
-nu_0) / nu_0`; the spectral index is `I_1 / I_0`.
+nu_0) / nu_0`. The spectral index of a source is the slope of this polynomial over the band:
+that of the straight line through the logarithm of the brightness against that of the
+frequency at the channels of the image. The image `ALPHA` of a run is `I_1 / I_0`, the slope
+at `nu_0` alone. There the polynomial with the least error over the band is farther from a
+power law: three terms for an index of -0.7 between 2 and 4 GHz have `I_1 / I_0` = -0.74, and
+the slope over the band is -0.70.
 
 - `known_sky_taylor_terms`: the terms that a perfect image has. They are the weighted
   least-squares fit to the spectrum at the frequencies of the channels, with the
@@ -227,7 +303,8 @@ nu_0) / nu_0`; the spectral index is `I_1 / I_0`.
 - `taylor_noise_covariance`: the covariance of the noise of the terms, from the
   weights and the noise of the channels. `covariance_after_beam_division` gives that of
   terms which were divided by the polynomial of the primary beam.
-- `spectral_index_error`: the noise of `I_1 / I_0`.
+- `spectral_index_of_terms` and `error_of_the_spectral_index`: the slope over the band and
+  its noise.
 
 ## Departures from the pipeline
 
@@ -329,7 +406,14 @@ with the beam agrees to 2e-15 Jy/beam for peaks of 1 to 1.5 Jy/beam, and the err
 that the test puts into an image to a relative 1e-11 (in float32 to 1e-6 of the
 peak). An exact image of listed point sources between the pixels has errors below
 1e-11 of the peak (in float32 below 1e-7), and of 24 to 31 % if only their pixels are
-known.
+known. That of an extended source whose integrals over the pixels are known has errors
+below 1e-8 of the peak, and of 1 to 2 % if these pixels are taken for point sources.
+
+`test_noise_peaks.py` compares the expected number of peaks with that in images of noise
+with the correlation of the beam. Above 3.3 times the rms the expected number is 0 to 1 % above
+the counted one for a beam of 12 pixels, 12 to 16 % for one of 6 pixels, and 47 to 57 % for
+one of 3 pixels, whose noise has fewer peaks on the grid of the pixels: the limit then is too
+high by less than 0.1.
 
 Performance: on a 2048 x 2048 Stokes I cube of 32 channels with about 445000
 annulus pixels per channel, `calculate_primary_beam_annulus_statistics` measures

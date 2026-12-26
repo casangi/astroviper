@@ -520,7 +520,7 @@ def _add_summary(document, observation, noise_params, uvw_params=None):
             "uv distance, centre frequency",
             (
                 f"{uv_distance.min() / 1e3:.4g} to {uv_distance.max() / 1e3:.4g} "
-                "kilo wavelengths"
+                "thousand wavelengths"
                 if uv_distance.size
                 else "no unflagged cross correlation"
             )
@@ -853,9 +853,9 @@ def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
             else ""
         )
         + f") lie beyond its uv grid (|u| < {u_limit / 1e3:.6g}, |v| < "
-        f"{v_limit / 1e3:.6g} kilo wavelengths at this cell) and are left out, so "
+        f"{v_limit / 1e3:.6g} thousand wavelengths at this cell) and are left out, so "
         "its beam is broader than the data's. The samples reach "
-        f'{farthest / 1e3:.6g} kilo wavelengths: a cell of at most {cell}" keeps them all.'
+        f'{farthest / 1e3:.6g} thousand wavelengths: a cell of at most {cell}" keeps them all.'
     )
 
 

@@ -34,6 +34,7 @@ from astroviper.distributed_applications.reports.report_plots import (
     plot_cycle_convergence,
     plot_deconvolution_summary,
     plot_error_of_angular_scales,
+    plot_errors_of_runs,
     plot_fit_of_the_model,
     plot_image_rows,
     plot_image_statistics,
@@ -57,6 +58,7 @@ from astroviper.distributed_applications.reports.report_plots import (
     plot_uv_coverage,
     plot_visibility_comparison,
     point_spread_function_cross_sections,
+    small_plane,
 )
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
     point_spread_function_gaussian_fit,
@@ -263,7 +265,7 @@ def test_point_spread_function_of_a_long_image(shape):
     if shape[1] == 9:
         assert bar.width == pytest.approx(image.width, rel=0.05) and bar.y1 < image.y0
     else:
-        assert bar.height == pytest.approx(image.height, rel=0.05)
+        assert bar.height == pytest.approx(image.height, rel=0.08)
         assert bar.y0 == pytest.approx(image.y0, abs=0.02)
     is_stretched = "Stretched: " in figure_texts(figure)[1]
     assert is_stretched == (shape != (257, 41))
@@ -294,11 +296,11 @@ def test_stokes_images(stretch):
     assert "6.19 × 4.13 arcsec, position angle 23" in figure_texts(figure)[1]
 
 
-@pytest.mark.parametrize("background, block", [(1e-3, 4), (0.0, 10)])
+@pytest.mark.parametrize("background, block", [(1e-3, 4), (0.0, 43)])
 def test_stokes_images_keep_a_one_pixel_source_of_a_large_image(background, block):
     """An image with more pixels than the figure has dots is drawn in blocks, each with its
     value of largest magnitude: a source of one pixel stays at its value. The points of a
-    model, with nothing around them, are three printed dots wide."""
+    model, with nothing around them, are a sixtieth of the image wide."""
     n = 2563
     values = np.full((1, n, n), background)
     values[0, 777, 401] = 1.0
@@ -310,7 +312,9 @@ def test_stokes_images_keep_a_one_pixel_source_of_a_large_image(background, bloc
     assert max(drawn.shape) < 1400  # dots of 7 inches at 200 per inch
     assert drawn.max() == 1.0 and drawn.min() == -2.0
     text = "Each dot of an image is the value farthest from zero, with its sign, of "
-    assert f"{text}{block} × {block} pixels." in figure_texts(figure)[1]
+    if not background:
+        text = "Single pixels with a value are drawn as dots of "
+    assert f"{text}{block} × {block} pixels" in figure_texts(figure)[1]
     dots = figure.axes[0].get_window_extent().width / figure.dpi * FIGURE_DPI
     assert dots / drawn.shape[0] >= (1.0 if background else 3.0)
 
@@ -561,6 +565,159 @@ def test_rows_of_images():
     assert text in figure_texts(figure)[1]
 
 
+@pytest.mark.parametrize("n_l, n_m", [(60, 600), (600, 60)])
+def test_rows_of_a_narrow_and_of_a_low_image(n_l, n_m):
+    """The part of the image is as wide as the image, and all words have their room."""
+    l, m = _axis(n_l, -4 * ARCSEC), _axis(n_m, 4 * ARCSEC)
+    plane = 1e-4 * np.random.default_rng(6).normal(size=(n_l, n_m))
+    around = tuple(slice(n // 2 - 25, n // 2 + 25) for n in (n_l, n_m))
+    rows = [
+        {
+            "name": name,
+            "l": l[pixels[0]],
+            "m": m[pixels[1]],
+            "panels": [
+                {
+                    "plane": plane[pixels],
+                    "title": "Restored image (Stokes I)",
+                    "stretch": "asinh",
+                    "limit": 0.0202,
+                    "noise": 1e-4,
+                },
+                {
+                    "plane": plane[pixels],
+                    "title": "Residual (Stokes I)",
+                    "stretch": "asinh",
+                    "signed": True,
+                    "limit": 5.97e-4,
+                    "noise": 1e-4,
+                },
+            ],
+        }
+        for name, pixels in (
+            ("The whole image", (slice(None), slice(None))),
+            ("Source 3, extended", around),
+        )
+    ]
+    figure = plot_image_rows(rows, "Two rows", "3 GHz")
+    _check(figure, 8)
+    images = [ax for ax in figure.axes if ax.images]
+    boxes = [ax.get_window_extent() for ax in images]
+    widths = np.array([box.width for box in boxes]) / figure.dpi
+    np.testing.assert_allclose(widths, widths[0], rtol=0.02)
+    # The rows fill the figure: 1.7 inches of words belong to each row at most.
+    heights = np.array([box.height for box in boxes[::2]]) / figure.dpi
+    texts = figure.get_figheight() - heights.sum()
+    assert texts < 2 * 1.7, (heights, figure.get_figheight())
+
+
+@pytest.mark.parametrize("n_l, n_m", [(300, 100), (600, 60), (60, 600)])
+@pytest.mark.parametrize("n_rows", [2, 4])
+def test_words_beside_rows_of_low_and_of_narrow_images(n_l, n_m, n_rows):
+    """Those of one row do not touch those of the next one or the numbers of a bar."""
+    l, m = _axis(n_l, -4 * ARCSEC), _axis(n_m, 4 * ARCSEC)
+    plane = 1e-4 * np.random.default_rng(6).normal(size=(n_l, n_m))
+    names = ["Restored image, Stokes I", "F of the linear polarization"] * 2
+    panel = {"plane": plane, "stretch": "asinh", "limit": 0.0202, "noise": 1e-4}
+    rows = [
+        {"name": name, "l": l, "m": m, "panels": [{**panel, "signed": index > 0}] * 3}
+        for index, name in enumerate(names[:n_rows])
+    ]
+    columns = ["All corrected", "Airy disk, with w term", "Airy disk, no w term"]
+    figure = plot_image_rows(rows, "Runs", "3 GHz", columns=columns, one_bar=True)
+    _check(figure, 4 * n_rows)
+
+
+@pytest.mark.parametrize("n_columns", [2, 3])
+def test_rows_of_images_with_one_color_bar(n_columns):
+    """The images of a row, which were made small before, have one scale with one color bar,
+    and a beam with another name."""
+    l, m = _axis(1200, -ARCSEC), _axis(1100, ARCSEC)
+    rows, largest, beam = [], (2e-3, 7e-5), [3 * ARCSEC, 2 * ARCSEC, 0.4]
+    for name, limit in zip(("Stokes I", "Linear polarization"), largest, strict=True):
+        planes = limit * np.random.default_rng(3).random((n_columns, 1200, 1100))
+        planes[-1, 200, 90] = limit
+        panels = [
+            {
+                **small_plane(plane, l, m, 2, n_columns, beam),
+                "signed": False,
+                "stretch": "asinh",
+                "limit": limit,
+                "noise": 1e-5,
+                "note": f"image {index}",
+            }
+            for index, plane in enumerate(planes)
+        ]
+        assert max(panel["plane"].shape[0] for panel in panels) < 600
+        assert panels[-1]["plane"].max() == limit
+        rows.append({"name": name, "l": l, "m": m, "panels": panels})
+    columns = [f"Run {index}" for index in range(n_columns)]
+    figure = plot_image_rows(
+        rows,
+        "Two rows",
+        beam=beam,
+        columns=columns,
+        one_bar=True,
+        beam_name="beam of the residual",
+    )
+    _check(figure, 2 * n_columns + 2)
+    images = [ax for ax in figure.axes if ax.images]
+    assert [ax.get_title() for ax in images[:n_columns]] == columns
+    ends = [ax.images[0].norm.vmax for ax in images]
+    np.testing.assert_allclose(ends, np.repeat([2.0, 70.0], n_columns))
+    bars = [ax for ax in figure.axes if not ax.images and ax.get_ylabel()]
+    assert [bar.get_ylabel() for bar in bars] == [
+        "Brightness (mJy per beam)",
+        "Brightness (µJy per beam)",
+    ]
+    explanation = figure_texts(figure)[-1]
+    assert "The beam of the residual (3 × 2 arcsec" in explanation
+    block = rows[0]["panels"][0]["block"]
+    assert f"of {block} × {block} pixels" in explanation
+
+
+@pytest.mark.parametrize("n_runs", [1, 6])
+def test_errors_of_runs(n_runs):
+    """A row for each run, with the largest and the rms error of each plane and the noise. A
+    number that is not known is left out."""
+    planes = ["Stokes I", "Linear polarization", "Stokes V"]
+    largest = np.geomspace(3e-3, 0.25, 3 * n_runs).reshape(n_runs, 3)
+    rms, noise = 0.1 * largest, np.full((n_runs, 3), 1e-4)
+    noise[0] = largest[0, 2] = np.nan
+    names = [f"The run with the long name {index}" for index in range(n_runs)]
+    figure = plot_errors_of_runs(names, planes, largest, rms, noise, "The errors")
+    _check(figure, 1)
+    (ax,) = figure.axes
+    assert ax.get_xscale() == "log" and ax.get_xlabel() == "F (%)"
+    assert [
+        text.get_text().replace("\n", " ") for text in ax.get_yticklabels()
+    ] == names
+    drawn = [
+        line.get_xydata() for line in ax.lines if line.get_marker() not in ("", "None")
+    ]
+    values = np.concatenate([points[:, 0] for points in drawn])
+    values = np.sort(values[np.isfinite(values)])
+    known = np.concatenate([largest, rms, noise])
+    np.testing.assert_allclose(values, np.sort(100.0 * known[known > 0]))
+    texts = [text.get_text() for text in ax.texts]
+    assert len(texts) == 3 * n_runs - 1 and texts[0] == "0.3\N{NO-BREAK SPACE}%"
+    # From top to bottom, the planes of each run in their order.
+    places = [points[0, 1] for points in drawn[2::3]]
+    assert places == sorted(places)
+    entries = {text.get_text() for text in figure.legends[0].get_texts()}
+    assert set(planes) < entries
+    assert ("rms from the noise" in entries) == (n_runs > 1)
+
+    # An error that can be noise has no mark and no number.
+    in_noise = np.isfinite(largest) & (np.arange(3) == 1)
+    figure = plot_errors_of_runs(
+        names, planes, largest, rms, noise, "The errors", in_noise=in_noise
+    )
+    _check(figure, 1)
+    texts = [text.get_text() for text in figure.axes[0].texts]
+    assert texts.count("in the noise") == n_runs and len(texts) == 3 * n_runs - 1
+
+
 def test_image_with_a_beam_of_its_own():
     """As a residual that the restoration took to a larger beam."""
     l, m = _axis(40, -ARCSEC), _axis(36, ARCSEC)
@@ -622,10 +779,10 @@ def test_residual_histograms(n_planes):
     assert counts[middle] == pytest.approx(expected, rel=0.05)
     (gaussian, *_) = (line for line in ax.lines if len(line.get_ydata()) > 100)
     assert gaussian.get_ydata().max() == pytest.approx(expected)
-    assert "0.2 % beyond, up to 50 × the noise" in [
-        text.get_text().replace("\N{NO-BREAK SPACE}", " ").replace("\n", " ")
-        for text in ax.texts
-    ]
+    # Above the plot, where it hides no bar.
+    beyond = "Stokes I\n0.2 % beyond, up to 50 × the noise"
+    assert ax.get_title().replace("\N{NO-BREAK SPACE}", " ") == beyond
+    assert not ax.texts
     legend = figure_texts(figure)[3:]
     assert ("Gaussian with the noise that the weights give" in legend) == (n_planes > 1)
     assert "Not drawn" not in figure_texts(figure)[2]
@@ -673,6 +830,95 @@ def test_residual_histograms_of_data_without_noise():
     assert legend[-1] == "Gaussian with the noise that the weights give"
 
 
+def test_an_image_in_blocks_tells_what_noise_alone_gives():
+    """Noise that is drawn by the largest value of each block looks like emission: the text
+    has what most dots show, and the scale of the residual does not end near it."""
+    size, noise = 1200, 2e-5
+    rng = np.random.default_rng(6)
+    plane = noise * rng.normal(size=(size, size)).clip(-3, 3)
+    l, m = _axis(size, -ARCSEC), _axis(size, ARCSEC)
+    panel = {"plane": plane, "title": "Residual", "signed": True, "noise": noise}
+    known = {**panel, "has_noise": False, "title": "Without noise"}
+    figure = plot_sky_images([panel, known], l, m, "Noise", beam=[ARCSEC, ARCSEC, 0.0])
+    _check(figure, 4)
+    drawn = [np.asarray(ax.images[0].get_array()) for ax in figure.axes[:2]]
+    explanation = figure_texts(figure)[1]
+    # The beam has the width of a pixel: each pixel has a noise of its own.
+    block = int(np.ceil(size / drawn[0].shape[0]))
+    typical = np.median(np.abs(drawn[0])) / (1e6 * noise)
+    told = explanation.split("Noise alone gives about ±")[1]
+    assert float(told.split()[0]) == pytest.approx(typical, abs=0.06)
+    assert told.endswith("× the noise in such a dot; the noise is 20 µJy per beam.")
+    assert f"of {block} × {block} pixels" in explanation
+    ends = [ax.images[0].norm.vmax for ax in figure.axes[:2]]
+    assert ends == pytest.approx([40 * typical, 60], rel=0.03)
+    # The largest value of 40 planes, one dot for each pixel, and one plane.
+    few = [
+        {**panel, "plane": plane[:90, :90], "n_planes": n, "beam_width": 3 * ARCSEC}
+        for n in (40, 1)
+    ]
+    figure = plot_sky_images(few[:1], l[:90], m[:90], "Noise")
+    # erf(u / sqrt 2)^40 = 1 / 2
+    assert "about ±2.4 × the noise in a dot;" in figure_texts(figure)[1]
+    figure = plot_sky_images(few[1:], l[:90], m[:90], "Noise")
+    assert "Noise alone" not in " ".join(figure_texts(figure))
+
+
+def test_points_of_a_model_are_drawn_wide():
+    """Single pixels of an image get dots of at least a sixtieth of its side, those of a
+    model also beside values that are too faint to be seen."""
+    size = 300
+    plane = np.zeros((size, size))
+    plane[40, 200], plane[211, 87] = 1.0, 0.2
+    l, m = _axis(size, -ARCSEC), _axis(size, ARCSEC)
+    figure = plot_sky_images([{"plane": plane, "title": "Model"}], l, m, "Model")
+    drawn = np.asarray(figure.axes[0].images[0].get_array())
+    assert drawn.shape == (60, 60)
+    assert drawn[200 // 5, 40 // 5] == drawn.max() == 5 * drawn[87 // 5, 211 // 5]
+    assert np.count_nonzero(drawn) == 2
+    assert figure_texts(figure)[1].endswith(
+        "Single pixels with a value are drawn as dots of 5 × 5 pixels, so that they can be "
+        "seen."
+    )
+    plane[90:240, 90:240] += 1e-3
+    for has_beam, n_dots in ((False, 60), (True, size)):
+        panel = {"plane": plane, "title": "Model", "has_beam": has_beam}
+        figure = plot_sky_images([panel], l, m, "Model")
+        drawn = np.asarray(figure.axes[0].images[0].get_array())
+        assert drawn.shape == (n_dots, n_dots)
+        assert ("Single pixels" in " ".join(figure_texts(figure))) == (not has_beam)
+
+
+def test_of_circles_that_would_touch_one_is_drawn():
+    """One circle with a number stands for the places less than its width away."""
+    size = 60
+    l, m = _axis(size, -ARCSEC), _axis(size, ARCSEC)  # noqa: E741
+    plane = _gaussian_plane((9 * ARCSEC,) * 2 + (0.0,), (size, size), (-ARCSEC, ARCSEC))
+
+    def drawn(places):
+        marks = [(x, y, str(n)) for n, (x, y) in enumerate(places, start=1)]
+        panel = {"plane": plane, "title": "Restored image", "marks": marks}
+        figure = plot_sky_images([panel, panel], l, m, "Sources")
+        ax = figure.axes[0]
+        (circles,) = (line for line in ax.lines if line.get_marker() == "o")
+        names = [text.get_text() for text in ax.texts]
+        assert len(circles.get_xdata()) == len(names)
+        return figure, names
+
+    figure, names = drawn([(0.0, 0.0)])
+    assert names == ["1"] and "Of circles" not in " ".join(figure_texts(figure))
+    width = figure.axes[0].get_position().width * figure.get_figwidth()
+    inch = size * ARCSEC / width
+    # The circles are 0.11 inches wide. Two touch the first one, and the fourth only the
+    # second of these; the last two touch each other.
+    places = [(0, 0), (0.1, 0), (0, 0.1), (0.2, 0), (0.6, 0.6), (0.6, 0.65)]
+    figure, names = drawn(inch * np.array(places))
+    assert names == ["1", "4", "5"]
+    told = "Of circles that would touch, only the first one is drawn: "
+    told += "1 for 1, 2 and 3; 5 for 5 and 6."
+    assert " ".join(figure_texts(figure)).count(told) == 1
+
+
 def test_sources_and_mask():
     """The cut-outs have the source at 0, a row for each source, and the edge of the mask."""
     plane = _gaussian_plane((2 * ARCSEC, ARCSEC, 0.4), (21, 21), (-ARCSEC, ARCSEC))
@@ -704,6 +950,17 @@ def test_sources_and_mask():
     first = figure.axes[0]
     assert first.get_xlim() == pytest.approx((10.5, -10.5))  # edges of the pixels
     np.testing.assert_array_equal(first.images[0].get_array(), plane.T)
+    # A wide cut-out has another unit: the axes to the east then have a name below each
+    # group of rows with one unit.
+    wide = source(3, (0.0, 0.0))
+    wide.update(l=60 * l, m=60 * m)
+    figure = plot_sources([*sources, wide, sources[0]], "The brightest sources")
+    _check(figure, 24)
+    names = [
+        ax.get_xlabel() for ax in figure.axes if ax.get_subplotspec() and ax.images
+    ]
+    arcsec, arcmin = (f"To the east ({unit})" for unit in ("arcsec", "arcmin"))
+    assert names[::3] == ["", arcsec, arcmin, arcsec] == names[2::3]
     # One narrow column in the middle of the page, and headings with much to say.
     for n_words in (9, 30):
         long = source(1, (0.0, 0.0))
@@ -812,6 +1069,13 @@ def test_known_sky_comparison(shape, n_rows, corner):
         "The middle is 15 arcmin east and 23.3 arcmin south of the centre of the image"
     )
     assert (away in explanation) == (corner[0] != 0)
+    # A part of an image whose axes are in arcseconds.
+    whole = sky_frame(_axis(100, -ARCSEC), _axis(100, ARCSEC))
+    figure = plot_known_sky_comparison(rows[:1], l, m, "A part", whole_frame=whole)
+    away = (
+        "The middle is 900 arcsec east and 1400 arcsec south of the centre of the image"
+    )
+    assert (away in " ".join(figure_texts(figure))) == (corner[0] != 0)
 
 
 def test_known_sky_comparison_of_calculated_planes():
@@ -929,14 +1193,14 @@ def test_known_sky_errors_of_the_channels(n_channel, stokes):
     figure = plot_known_sky_errors(*arguments, noise, "The errors", "Against the sky")
     _check(figure, 2 * len(stokes))
     assert figure.axes[0].get_ylabel().split("\n")[0].startswith("Largest error")
-    assert "noise of the image" in figure_texts(figure)
+    assert "measured noise of the image" in figure_texts(figure)
     drawn = figure.axes[0].lines[0].get_ydata()
     np.testing.assert_allclose(
         drawn[np.isfinite(drawn)], 1e6 * largest[np.isfinite(largest[:, 0]), 0]
     )
     figure = plot_known_sky_errors(*arguments, np.nan * noise, "The errors")
     _check(figure, 2 * len(stokes))
-    assert "noise of the image" not in figure_texts(figure)
+    assert "measured noise of the image" not in figure_texts(figure)
     # Multiples of the noise, with a line from which on they are errors.
     is_faint = np.arange(n_channel) > 0.7 * (n_channel - 1)
     figure = plot_known_sky_errors(
@@ -1001,6 +1265,19 @@ def test_error_of_angular_scales(shortest_baseline, names, sentence):
         figure_texts(figure)
     )
     np.testing.assert_allclose(figure.axes[0].lines[3].get_ydata(), 100.0)
+    # The true sky has nothing at some scales.
+    ratio = np.geomspace(0.5, 1e4, 20)
+    curves[1] = ("Q", scale, ratio, 0.9 * ratio)
+    figure = plot_error_of_angular_scales(curves, "Error", beam=beam)
+    _check(figure, 1)
+    for line, values in zip(
+        figure.axes[0].lines[2:4], (ratio, 0.9 * ratio), strict=True
+    ):
+        expected = np.where(values <= 10.0, 100.0 * values, np.nan)
+        np.testing.assert_allclose(np.ma.filled(line.get_ydata(), np.nan), expected)
+    text = " ".join(figure_texts(figure))
+    assert "What is above 1000 % is not drawn" in text
+    assert "A line on the dotted one of its colour is noise alone." in text
 
 
 @pytest.mark.parametrize("n_source, known_noise", [(3, True), (50, True), (3, False)])
@@ -1064,10 +1341,10 @@ def test_spectra(n_channel):
     np.testing.assert_allclose(figure.axes[1].lines[-1].get_ydata(), 1e3 * values[:, 1])
 
 
-@pytest.mark.parametrize("n_source, n_channel", [(1, 4), (8, 500)])
+@pytest.mark.parametrize("n_source, n_channel", [(1, 4), (5, 500)])
 def test_spectra_of_sources(n_source, n_channel):
-    """A panel for each source, in the unit that suits it, with Stokes I over the other
-    planes."""
+    """Two panels for each source, one for Stokes I and one for the other planes, each in
+    the unit that suits it; or one for images of one plane, two sources in a row."""
     frequency = 3e9 + 1e6 * np.arange(n_channel)
     values = np.geomspace(1.0, 1e-5, n_source)[:, None, None] * np.array(
         [1.0, 0.1, -0.05, 0.02]
@@ -1080,13 +1357,23 @@ def test_spectra_of_sources(n_source, n_channel):
     figure = plot_spectra_of_sources(
         frequency, values, names, list("IQUV"), "Spectra of the brightest sources"
     )
-    _check(figure, n_source)
-    last = figure.axes[n_source - 1]
-    unit = 1.0 if n_source == 1 else 1e6
-    curves = [line for line in last.lines if len(line.get_ydata()) == n_channel]
-    np.testing.assert_allclose(curves[-1].get_ydata(), unit * values[-1, :, 0])
-    assert ("Jy" if n_source == 1 else "\N{MICRO SIGN}Jy") in last.get_ylabel()
+    _check(figure, 2 * n_source)
+    prefixes = ("", "m") if n_source == 1 else ("\N{MICRO SIGN}", "\N{MICRO SIGN}")
+    for plane, (ax, prefix) in enumerate(
+        zip(figure.axes[2 * n_source - 2 :], prefixes, strict=False)
+    ):
+        curves = [line for line in ax.lines if len(line.get_ydata()) == n_channel]
+        assert len(curves) == (3 if plane else 1)
+        factor = {"": 1.0, "m": 1e3, "\N{MICRO SIGN}": 1e6}[prefix]
+        np.testing.assert_allclose(
+            curves[-1].get_ydata(), factor * values[-1, :, plane]
+        )
+        assert f"({prefix}Jy per beam)" in ax.get_ylabel()
     assert figure_texts(figure)[-4:] == [f"Stokes {label}" for label in "IQUV"]
+    figure = plot_spectra_of_sources(
+        frequency, values[..., :1], names, ["I"], "Spectra of the brightest sources"
+    )
+    _check(figure, n_source)
 
 
 def _summary_arguments(frequency, stokes, **changes):

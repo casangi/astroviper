@@ -27,7 +27,7 @@ from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
 from tests.utils.recording_imager import record_imager_method
-from tests.utils.reports import report_without_times
+from tests.utils.reports import html_tables, report_without_times
 
 ARCSEC = np.pi / (180 * 3600)
 PHASE_CENTER = np.array([5.233686, 0.71094])
@@ -337,10 +337,10 @@ def test_fits_rows_are_filled_before_the_report(
     flagged_processing_set, tmp_path, monkeypatch
 ):
     """With a restoring beam: the report starts once the rows of the flagged
-    channel are filled, and names that channel as without data in the summary
-    and without a PSF fit in the section of the beams. make_report makes the
-    same report later from the return dict, which records those planes and the
-    kept variables."""
+    channel are filled, and names that channel as without data in the summary.
+    The section of the beams has no fitted beam for it, although the file holds
+    one. make_report makes the same report later from the return dict, which
+    records those planes and the kept variables."""
     import html
 
     from astropy.io import fits
@@ -373,7 +373,11 @@ def test_fits_rows_are_filled_before_the_report(
     with open(result["report"], encoding="utf-8") as file:
         text = html.unescape(file.read())
     assert "1 of 2: channel 1 (3.4 GHz)" in text
-    assert text.count("<td>no fit</td>") == 1
+    assert "It contains the fitted beam of every channel with data." in text
+    column = "major axis (arcsec)"
+    tables = html_tables(result["report"])
+    (axes,) = (table[column] for table in tables if column in table)
+    assert float(axes[0]) > 0 and axes[1] == ""
     figures = tmp_path / "target_fits_report_files" / "figures"
     assert [path.name for path in figures.glob("*_images_channel_*.png")] == [
         "02_images_channel_0.png"

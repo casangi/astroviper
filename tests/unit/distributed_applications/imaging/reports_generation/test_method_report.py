@@ -59,6 +59,9 @@ from tests.utils.reports import RecordedReport
 def test_method_in_words(parameters, expected):
     images = types.SimpleNamespace(primary_beam_limit=LIMIT, axis="frequency")
     assert dict(method_report.method_rows(images, parameters)) == expected
+    of_the_data = dict(method_report.method_rows(images, parameters, False))
+    nothing = {"Deconvolver": "none", "Clean mask": "none"}
+    assert of_the_data == {**expected, **nothing}
 
 
 @pytest.mark.parametrize(
@@ -93,13 +96,14 @@ EFFECTS = [
 ]
 
 
-def _corrections(parameters, models=None, stokes="IQUV", corrected=True):
+def _corrections(parameters, models=None, stokes="IQUV", corrected=True, **more):
     """The rows of the effects. ``models`` holds the name and the effects of each beam
-    model of a run."""
+    model of a run, and ``more`` other entries of its record."""
     record = None
     if models is not None:
         names = ("name", "effects")
-        record = {"beam_models": [dict(zip(names, m, strict=False)) for m in models]}
+        models = [dict(zip(names, m, strict=False)) for m in models]
+        record = {"beam_models": models, **more}
     rows = method_report.correction_rows(
         types.SimpleNamespace(
             corrected=corrected,
@@ -151,6 +155,17 @@ def test_corrections_with_beam_models():
         "Pointing of the antennas": f"corrected, from the pointing table, {each}",
         "Direction of Q and U": "corrected, to north at each pixel",
     }
+    for turns, text in (
+        (1.33, "in the prediction; its largest phase is 1.33 turns"),
+        (0.0, "none: its phase is 0 in all data"),
+        (1.8e-16, "none: its phase is 0 in all data"),
+    ):
+        rows = _corrections(projection, [vla], largest_w_phase=turns)
+        assert rows["w term"].endswith(text)
+    # An analytic model is named after its function and its dish.
+    assert _corrections({}, [("none, 25 m", [])])["Primary beam"] == (
+        "none: the beam of the antennas is 1 everywhere"
+    )
     many = _corrections({}, [(name, []) for name in "aabcdef"])["Primary beam"]
     assert "7 beam models for the antennas (a, b, c, d, 2 others);" in many
     # The two parallel hands, a gridder without the w term and no pointing table.
@@ -186,8 +201,8 @@ def test_corrections_with_beam_models():
         ),
         (
             [("of an older run",)],
-            "corrected, with a beam for each receptor, as far as it is in the beam model",
-            "corrected, with all 16 Mueller terms, as far as it is in the beam model",
+            "corrected, with a beam for each receptor, as far as it is in the beam models",
+            "corrected, with all 16 Mueller terms, as far as it is in the beam models",
         ),
     ],
 )

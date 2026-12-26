@@ -195,7 +195,9 @@ imaging_data_variables_and_dims_single_precision = _single_precision(
 # groups the processing functions register on the in-memory per-chunk image
 # dataset (``residual`` / ``model`` / ``restored``) so the driver can stamp
 # the same layout onto the on-disk store. Variables not listed here do not
-# belong to a data group.
+# belong to a data group. The roles ``point_source_flux`` and
+# ``point_source_ra_dec`` and their dimensions ``point_source`` and
+# ``sky_dir_label`` are not in the schema of XRADIO yet.
 imaging_data_variable_data_group_roles = {
     "sky_residual": ("residual", "sky"),
     "point_spread_function": ("residual", "point_spread_function"),

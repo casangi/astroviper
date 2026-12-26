@@ -33,6 +33,7 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     sin_pixel_to_celestial_coord,
 )
+from astroviper.processing_functions.image_analysis.noise_peaks import limit_of_noise
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
@@ -251,13 +252,17 @@ def _check_against_the_known_sky(path, image, weights):
     table = _table(tables, "Taylor term", "rms of F")
     is_total = np.array(table["Stokes"]) == "I"
     unit = 0.01 if any("(%)" in name for name in table) else None
-    # The largest one against the noise, which grows as 1 / primary beam.
+    # The largest one above the limit of the noise, which grows as 1 / primary beam, or
+    # else the largest multiple of the noise.
     level = image["PRIMARY_BEAM"].sel(polarization="I").values[0, 0][compared]
-    np.testing.assert_allclose(
-        unit * _column(table, "largest error (")[is_total],
-        [abs(plane[np.argmax(np.abs(plane) * level)]) for plane in error],
-        rtol=1e-3,
-    )
+    limit = limit_of_noise(compared.sum(), np.sqrt(beam[0] * beam[1]) / CELL[1])
+    largest = unit * _column(table, "largest error (")[is_total]
+    times_noise = _column(table, "largest error / noise")[is_total]
+    for plane, value, multiple in zip(np.abs(error), largest, times_noise, strict=True):
+        at = np.argmin(np.abs(plane - value))
+        multiples = plane * level * multiple / (value * level[at])
+        is_told = multiples > min(limit, multiples.max() * 0.999)
+        assert value == pytest.approx(plane[is_told].max(), rel=1e-3)
     np.testing.assert_allclose(
         unit * _column(table, "rms of F")[is_total],
         np.sqrt((error**2).mean(axis=1)),
@@ -267,15 +272,12 @@ def _check_against_the_known_sky(path, image, weights):
     pixels = tuple(
         np.array([(SIZE[0] // 2 - e, SIZE[1] // 2 + n) for (e, n), *_ in SOURCES]).T
     )
-    np.testing.assert_allclose(
-        _column(table, "true index"),
-        true[(1, *pixels)] / true[(0, *pixels)],
-        atol=5.1e-3,
-    )
-    measured = restored[(1, *pixels)] / restored[(0, *pixels)]
-    np.testing.assert_allclose(
-        _column(table, "index of the image"), measured, atol=5.1e-3
-    )
+    # The slope of the polynomial over the band. That of the spectra is the index itself.
+    for column, planes in (("true index", true), ("index of the image", restored)):
+        spectra = planes[(0, *pixels)] + np.multiply.outer(X, planes[(1, *pixels)])
+        slope = np.polyfit(np.log(FREQUENCY), np.log(spectra), 1)[0]
+        np.testing.assert_allclose(_column(table, column), slope, atol=6e-4)
+    np.testing.assert_allclose(slope, [alpha for *_, alpha, _, _ in SOURCES], atol=0.1)
     return tables
 
 
@@ -521,6 +523,7 @@ def test_report_of_a_dirty_continuum_image(field, tmp_path):
     assert "The primary beam was not kept" in text
     assert "The residual of the Taylor terms is left out: it needs the point" in text
     assert "No deconvolution: the residual is the image of the data" in text
+    assert "Clean mask</h3>" not in text
     # With the images that the run returned
     result["image"] = image
     make_report(result)

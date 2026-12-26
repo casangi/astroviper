@@ -15,6 +15,7 @@ from astroviper.distributed_applications.imaging.reports_generation.known_sky_re
 )
 from astroviper.distributed_applications.imaging.reports_generation.restored_noise import (
     RestoredNoise,
+    with_fitted_beams,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
     RunImages,
@@ -163,19 +164,22 @@ def test_noise_at_a_larger_beam(images_of_noise):
         ("SKY_RESIDUAL", "the residual (sky_residual)", [0]),
         (
             "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-            "the beam fits of the point spread function",
+            "the point spread function (point_spread_function) or its beam fits",
             [0, 1, 2, 3],
         ),
     ],
 )
 def test_noise_that_the_images_do_not_tell(images_of_noise, name, missing, channels):
-    """Then the errors are those of the residual, and a text tells why."""
+    """Then the image has no errors, and a text tells why."""
     images = _images(images_of_noise.drop_vars(name))
     for channel in range(4):
         why = images.why_noise_is_unknown(channel)
         assert (channel in channels) == (missing in why)
         assert not images.has_own_noise(channel)
-        assert images.noise_of_restored(channel, ["I"]) == NOISE
+        noise = images.noise_of_restored(channel, ["I"])
+        assert np.isnan(noise) if channel in channels else noise == NOISE
+        # That of the residual tells what is faint.
+        assert np.min(images.depth_of(channel, ["I"])) == NOISE
     # Without the noise of the residual there are no errors to tell of.
     images.noise = None
     assert not images.why_noise_is_unknown(0)
@@ -412,6 +416,12 @@ def test_errors_in_the_report_of_a_cube(field, tmp_path):
         strict=True,
     ):
         np.testing.assert_allclose(told, of_plane / level, rtol=0.12)
+    # A run without a report does not keep the beams of the point spread function. The
+    # report makes the same ones.
+    beams = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+    store = xr.open_zarr(tmp_path / "cube.img.zarr")
+    fitted = with_fitted_beams(store.drop_vars(beams))
+    np.testing.assert_allclose(fitted[beams].values, store[beams].values, rtol=1e-6)
     # The summary has both noises, and the dynamic range is that of the restored image.
     table = next(
         table for table in html_tables(result["report"]) if "quantity" in table

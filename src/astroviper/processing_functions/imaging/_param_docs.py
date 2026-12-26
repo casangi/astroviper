@@ -973,9 +973,12 @@ _KNOWN_SKY_IMAGE_DOC = (
     "takes it (``sky_model_image``) or writes it (``sky_image_params``). The report\n"
     "then compares the restored image with this sky, convolved with the restoring\n"
     "beam. Its cells must have the size and the places of those of the image, their\n"
-    "number may differ; a run checks this before the imaging. Each frequency of the\n"
-    "image takes the plane of the sky that is nearest to it. The point sources that\n"
-    "``sky_image_params`` lists beside the pixels are compared at their exact places."
+    "number may differ; a run checks this before the imaging. A channel of the image\n"
+    "takes the mean of the planes of the sky inside of it, or the nearest plane. The\n"
+    "point sources that ``sky_image_params`` lists beside the pixels are compared at\n"
+    "their exact places. The other pixels are point sources at their centres, or, if\n"
+    "the attribute ``pixels_hold_integrals`` of ``SKY`` is true, as in the image that\n"
+    "``sky_image_params`` writes, the integrals of the brightness over the pixels."
 )
 
 IMAGING_PARAM_DOCS = {
@@ -2154,6 +2157,25 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``<name>_report_files/figures``. Default ``("png",)``. For memos\n'
         '``("png", "pdf")``: the text and the lines of a PDF file are vectors.\n'
         "With the PDF files the report takes up to one and a half times as long."
+    ),
+    "make_report.known_sky_image": (
+        "An image of the known sky in Jy/pixel, as for ``report_known_sky_image`` of the\n"
+        "application. ``None`` (default): the ``report_known_sky_image`` of the run."
+    ),
+    # The comparison of several runs, a report of its own.
+    "compare_runs.known_sky_image": (
+        "An image of the known sky in Jy/pixel, as for :func:`make_report`. ``None``\n"
+        "(default): the runs are compared with the first one, also if they had a\n"
+        "``report_known_sky_image``."
+    ),
+    "compare_runs.report": (
+        '``"html"`` (default), ``"pdf"`` or ``"notebook"``, displayed in the calling\n'
+        "Jupyter notebook."
+    ),
+    "compare_runs.figure_formats": (
+        "The files that the report writes of each figure into the folder ``figures`` in\n"
+        '``<path without its ending>_files``. Default ``("png",)``. For memos\n'
+        '``("png", "pdf")``: the text and the lines of a PDF file are vectors.'
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
     "log_warnings": (

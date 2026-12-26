@@ -6,6 +6,7 @@ from astroviper.processing_functions.image_analysis.common_beam import (
 )
 from astroviper.processing_functions.image_analysis.known_sky_comparison import (
     check_known_sky_grid,
+    compare_with_image,
     compare_with_known_sky,
     known_point_sources,
     known_sky_error_statistics,
@@ -72,6 +73,7 @@ __all__ = [
     "common_beam",
     "correcting_beam",
     "check_known_sky_grid",
+    "compare_with_image",
     "compare_with_known_sky",
     "known_point_sources",
     "known_sky_error_statistics",

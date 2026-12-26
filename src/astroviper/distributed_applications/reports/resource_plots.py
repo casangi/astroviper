@@ -75,6 +75,7 @@ from astroviper.distributed_applications.reports.figure_style import (
     color_scale,
     count_text,
     finish_figure,
+    image_title,
     in_report_style,
     line_style,
     number_text,
@@ -3164,8 +3165,11 @@ def plot_task_maps(
     n_columns = min(2, len(panels))
     n_rows = int(np.ceil(len(panels) / n_columns))
     width = (FIGURE_WIDTH - 0.3) / n_columns - 0.9
-    # A grid that is much longer than wide is stretched.
+    # A grid that is much longer than wide is stretched; the others are drawn as they are,
+    # and can be narrower than their place.
     height = float(np.clip(width * ratio, 1.0, 2.6))
+    is_stretched = not 0.35 <= ratio <= 3
+    grid_width = width if is_stretched else min(width, height / ratio)
     figure, axes = page_figure(
         n_rows * (height + 0.55), n_rows, n_columns, compress=True
     )
@@ -3184,14 +3188,14 @@ def plot_task_maps(
         image = ax.imshow(
             grid,
             origin="lower",
-            aspect="equal" if 0.35 <= ratio <= 3 else "auto",
+            aspect="auto" if is_stretched else "equal",
             interpolation="nearest",
             **color_scale(shown),
         )
         ax.set_facecolor("#c9ced4")
         _count_ticks(ax.xaxis, max(1, int(width / 0.5)))
         _count_ticks(ax.yaxis, max(1, int(height / 0.3)))
-        panel_title(ax, title_of_panel, width)
+        image_title(ax, title_of_panel, grid_width)
         add_color_bar(figure, image, ax, f"{quantity} ({unit})", height)
         ax.set_xlabel(f"Chunk along {axis_1}")
         ax.set_ylabel(f"Chunk along {axis_0}")

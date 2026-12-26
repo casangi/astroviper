@@ -28,6 +28,7 @@ from tests.utils.imaging_runs import (
     squared_distance,
     statistics_of,
 )
+from tests.utils.traced_memory import traced_memory
 
 
 def _images(xds, **options):
@@ -87,6 +88,31 @@ def test_blocks_of_channels_are_the_chunks_of_the_image():
     assert channels == [slice(channel, channel + 1) for channel in range(5)]
 
 
+def _counted(values, chunks, reads):
+    """An image in ``chunks`` that are copies of the ``values``, made when they are read.
+    ``reads`` gets the place of each chunk that is read."""
+
+    def read(block_info=None):
+        place = block_info[None]["array-location"]
+        reads.append(tuple(start for start, _ in place))
+        return values[tuple(slice(*ends) for ends in place)].copy()
+
+    meta = np.empty((0,) * values.ndim, values.dtype)
+    return map_blocks(read, chunks=chunks, dtype=values.dtype, meta=meta)
+
+
+def _dataset(images):
+    """The images ``{name: image (time, frequency, polarization, l, m)}`` in a dataset."""
+    (_, n_channels, n_stokes, n_l, n_m), *_ = (image.shape for image in images.values())
+    coords = {
+        "frequency": 3e9 + 1e7 * np.arange(n_channels),
+        "polarization": list("IQUV")[:n_stokes],
+        "l": -ARCSEC * np.arange(n_l),
+        "m": ARCSEC * np.arange(n_m),
+    }
+    return xr.Dataset({name: (DIMS, image) for name, image in images.items()}, coords)
+
+
 def test_values_farthest_from_0_over_the_channels():
     """With their sign, and without the pixels that have no value. Each chunk is read once,
     and the memory never holds more than two images and one chunk, twice while it is
@@ -97,23 +123,8 @@ def test_values_farthest_from_0_over_the_channels():
     values[0, [0, 3], 0, 5, 7], values[0, 2, 1, 8, 9] = np.nan, -9.0
     values[0, :, 1, 1, 1] = np.nan
     reads = []
-
-    def read(block_info=None):
-        (_, (start, stop), *_) = block_info[None]["array-location"]
-        reads.append((start, stop))
-        return values[:, start:stop].copy()
-
     chunks = [(1,), (3, 3, 1), *((size,) for size in shape)]
-    image = map_blocks(
-        read, chunks=chunks, dtype=values.dtype, meta=np.empty((0,) * 5, values.dtype)
-    )
-    coords = {
-        "frequency": 3e9 + 1e7 * np.arange(n_channel),
-        "polarization": ["I", "V"],
-        "l": -ARCSEC * np.arange(shape[1]),
-        "m": ARCSEC * np.arange(shape[2]),
-    }
-    xds = xr.Dataset({"SKY_RESIDUAL": (DIMS, image)}, coords)
+    xds = _dataset({"SKY_RESIDUAL": _counted(values, chunks, reads)})
     images = RunImages(xds, primary_beam_limit=LIMIT)
     tracemalloc.start()
     found = images.farthest_from_zero("SKY_RESIDUAL")
@@ -124,8 +135,40 @@ def test_values_farthest_from_0_over_the_channels():
     expected = np.take_along_axis(values[0], place[None], axis=0)[0]
     np.testing.assert_array_equal(found, expected)
     assert np.isnan(found[1, 1, 1]) and found[1, 8, 9] == -9.0
-    assert sorted(reads) == [(0, 3), (3, 6), (6, 7)]
+    assert sorted(reads) == [(0, first, 0, 0, 0) for first in (0, 3, 6)]
     assert most < 1.05 * (2 + 2 * 3) * found.nbytes
+
+
+@pytest.mark.parametrize("n_in_a_chunk", [1, 4])
+def test_planes_of_two_large_images_side_by_side(monkeypatch, n_in_a_chunk):
+    """Who takes them one after the other reads each chunk once, and the memory holds one
+    chunk of each image. After the section nothing of them stays."""
+    shape = (1, 2, 4, 500, 600)
+    rng, reads = np.random.default_rng(3), []
+    values = {
+        name: rng.random(shape, np.float32) for name in ("SKY_MODEL", "SKY_RESTORED")
+    }
+    chunks = [(1,), (1, 1), (n_in_a_chunk,) * (4 // n_in_a_chunk), (500,), (600,)]
+    xds = _dataset(
+        {name: _counted(image, chunks, reads) for name, image in values.items()}
+    )
+    n_bytes = 4 * 500 * 600  # of one plane
+    monkeypatch.setattr(run_images, "_KEPT_BYTES", 2 * n_bytes)
+    images = RunImages(xds, primary_beam_limit=LIMIT)
+
+    def section():
+        reads.clear()
+        for index, label in enumerate(images.stokes):
+            for name, image in values.items():
+                plane = images.planes(name, 1, label)
+                assert np.array_equal(plane, image[0, 1, index])
+        images.release_large_planes()
+
+    most, left = traced_memory(section)
+    places = [(0, 1, first, 0, 0) for first in range(0, 4, n_in_a_chunk)]
+    assert sorted(reads) == sorted(2 * places)
+    # A chunk is copied while it is read, and the test needs a quarter of a plane.
+    assert most < (3 * n_in_a_chunk + 0.4) * n_bytes and left < 0.3 * n_bytes
 
 
 @pytest.mark.parametrize("n_kept, is_kept", [(3, False), (4, True)])
@@ -214,10 +257,13 @@ def test_largest_residual_of_a_cube(beam_width):
     assert largest.brightness == pytest.approx(-20 * NOISE)
     assert (largest.channel, largest.stokes, largest.pixel) == (1, "U", (40, 50))
     assert largest.n_planes == 1
-    n_beams = SIZE**2 / (AREA * (beam_width / WIDTH) ** 2)
-    chance = 0.01 / (2 * 4 * n_beams)
-    assert largest.limit == pytest.approx(max(5.0, norm.isf(chance / 2)))
-    assert (largest.limit > 5) == (beam_width == 1.0)
+    # Rounded up to the tenth: the largest one with more than 0.01 such places is below.
+    n_beams, n_values = 2 * 4 * SIZE**2 / beam_width**2, 2 * 4 * SIZE**2
+    level = np.array([largest.limit, largest.limit - 0.1])
+    peaks = 16 * np.log(2) * n_beams * level * norm.pdf(level) / (2 * np.pi)
+    n_places = np.minimum(peaks, 2 * n_values * norm.sf(level))
+    assert n_places[0] <= 0.01 < n_places[1]
+    assert largest.limit == {6.0: 5.4, 1.0: 5.4}[beam_width]
 
 
 @pytest.mark.parametrize(
@@ -238,15 +284,61 @@ def test_beams_that_are_the_same(beams, expected):
     assert _images(xds).beams_are_the_same == expected
 
 
-def test_noise_that_is_more_than_that_of_the_weights():
-    """The planes whose noise is more than 1.3 times that of the weights are told."""
+@pytest.mark.parametrize(
+    "without_residual, is_simulated, expected",
+    [("V", True, True), ("V", False, False), ("", True, False), ("IV", True, False)],
+)
+def test_data_without_noise_of_unknown_weights(
+    without_residual, is_simulated, expected
+):
+    """Simulated data have no noise if the residual of a Stokes plane is 0 at every pixel,
+    but not that of all: the scale of colors then begins with the rms of what is left."""
+    xds = images_of_a_run(2, "IV")
+    for label in without_residual:
+        xds["SKY_RESIDUAL"].loc[{"polarization": label}] = 0.0
+    images = _images(xds)
+    images.is_simulated = is_simulated
+    assert images.is_without_noise == expected
+    if "I" not in without_residual:
+        assert images.noise_of_colors(0, ["I"]) == {
+            "noise": pytest.approx(NOISE),
+            "has_noise": not expected,
+            "noise_name": "the rms of the residual" if expected else "the noise",
+        }
+    if expected:
+        assert images.text_without_noise == "The data were simulated without noise."
+        of_nothing = images.noise_of_colors(0, ["V"])
+        assert (of_nothing["noise"], of_nothing["has_noise"]) == (None, False)
+
+
+def test_noise_that_is_not_that_of_the_weights():
+    """The planes whose noise is more than 1.3 times that of the weights are told, and those
+    whose noise is less than it by this factor. Only the weights of simulated data are known
+    to be right."""
     xds = images_of_a_run(3, "IQ")
-    of_weights = NOISE / np.array([[2.0, 1.2], [3.0, 1.0], [1.0, 1.5]])
-    of_weights = xr.DataArray(of_weights[None], dims=DIMS[:3])
-    images = _images(xds, noise_of_weights=of_weights)
-    text = images.text_on_much_noise().replace("\N{NO-BREAK SPACE}", " ")
+    ratio = np.array([[2.0, 1.2], [3.0, 1.0], [1.0, 1.5]])
+
+    def texts(noise_of_weights, is_simulated=False):
+        images = _images(xds, noise_of_weights=noise_of_weights)
+        images.is_simulated = is_simulated
+        found = images.text_on_much_noise(), images.text_on_little_noise()
+        return [text.replace("\N{NO-BREAK SPACE}", " ") for text in found]
+
+    of_weights = xr.DataArray((NOISE / ratio)[None], dims=DIMS[:3])
+    much, little = texts(of_weights)
     assert (
         "Stokes I up to 3 times in channels 0 to 1 (3 to 3.1 GHz); Stokes Q 1.5 times in "
         "channel 2 (3.2 GHz)."
-    ) in text
-    assert _images(xds).text_on_much_noise() == ""  # not known
+    ) in much
+    assert much.endswith("emission or its sidelobes, or the weights are too large.")
+    assert texts(of_weights, is_simulated=True)[0].endswith(
+        "emission or its sidelobes."
+    )
+    assert little == ""
+    much, little = texts(xr.DataArray((NOISE * ratio)[None], dims=DIMS[:3]))
+    assert (
+        "Stokes I down to 0.33 times in channels 0 to 1 (3 to 3.1 GHz); Stokes Q 0.67 "
+        "times in channel 2 (3.2 GHz)."
+    ) in little
+    assert much == ""
+    assert texts(None) == ["", ""]  # not known

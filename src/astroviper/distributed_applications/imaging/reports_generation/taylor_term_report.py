@@ -10,9 +10,10 @@ from astroviper.distributed_applications.imaging.reports_generation.known_sky_re
     MAX_BEAMS_IN_IMAGE,
     MAX_LISTED_SOURCES,
     part_of_view,
+    smallest_value,
+    text_on_the_noise,
 )
 from astroviper.distributed_applications.imaging.reports_generation.run_images import (
-    CLEAR_TIMES_NOISE,
     plane_name,
     rms,
     sentence,
@@ -113,17 +114,23 @@ def add_spectral_index(document, images, sources):
 
     index = images.spectral_index
     document.subsection("Spectral index")
-    is_divided = index.is_of_sky and not images.corrected
-    is_mfs = images.noise_model.channels.continuum_mode == "mfs"
-    text = "The spectral index is Taylor term 1 divided by Taylor term 0 of the restored image"
+    channels = images.noise_model.channels
+    is_mfs = channels.continuum_mode == "mfs"
+    is_divided = is_mfs and index.is_of_sky and not images.corrected
+    text = (
+        "The spectral index is the slope over the band: that of the straight line through "
+        "the logarithm of the brightness against that of the frequency, with the "
+        "brightness that the Taylor terms of the restored image give at the frequencies "
+        f"of the {np.count_nonzero(channels.has_weight)} channels"
+    )
     if not index.is_of_sky:
         text += (
             ". This image is not corrected for the primary beam, and the run did not keep "
             "its polynomial (primary_beam_taylor): the index is that of the sky times the "
             "primary beam, and falls with the distance from the centre"
         )
-    elif is_divided and is_mfs:
-        text += ", both without the primary beam (divided by its polynomial)"
+    elif is_divided:
+        text += ". The terms are divided by the polynomial of the primary beam"
     document.text(f"{text}. It is given {_WHERE}. {_text_on_the_error(images)}")
     if sources is None or not len(sources.places):
         document.note("No source was found.")
@@ -134,9 +141,18 @@ def add_spectral_index(document, images, sources):
     shown, regions = cut_outs(images, 0, sources)
     label = images.stokes[images.first_plane]
     planes = images.planes(images.restored, 0, label)
-    name = sentence(index.name)
+    drawn, title = index.value, "Spectral index"
+    text = f"{sentence(index.name)} over the band."
+    if "ALPHA" in images.images and not is_divided:
+        # That of the store, at the pixels where the index is given.
+        drawn = (
+            images.images["ALPHA"].sel(polarization=label).transpose("l", "m").values
+        )
+        drawn = np.where(np.isfinite(index.value), drawn, np.nan)
+        title += " (ALPHA)"
+        text = _text_on_alpha(drawn, index.value, sources.places[0])
     parts = [
-        [plane[region["l"], region["m"]] for plane in (index.value, index.error)]
+        [plane[region["l"], region["m"]] for plane in (drawn, index.error)]
         for region in regions[:SOURCES_PER_FIGURE]
     ]
     shown = shown[:SOURCES_PER_FIGURE]
@@ -147,7 +163,7 @@ def add_spectral_index(document, images, sources):
                 **image_panel(images.restored, planes.isel(region), None),
                 "title": "Taylor term 0",
             },
-            _index_panel(part[0], "Spectral index", limits[0]),
+            _index_panel(part[0], title, limits[0], "Spectral index"),
             _index_panel(part[1], "Error of the index", limits[1], signed=False),
         ]
     n_more = len(sources.places) - len(shown)
@@ -156,12 +172,32 @@ def add_spectral_index(document, images, sources):
             shown,
             "The spectral index of the brightest sources",
             f"{plane_name(label)}. {images.restored_name}.",
-            f"{name}, given {_WHERE}. This error is that of the noise alone."
+            f"{text} It is given {_WHERE}. This error is that of the noise alone."
             + (f" {n_more} more sources are in the table." if n_more > 0 else ""),
             beam=images.beam(0),
         ),
         "spectral_index_of_the_sources",
     )
+
+
+def _text_on_alpha(alpha, index, place):
+    """What the image ``ALPHA`` of the store shows, with its value and that of the ``index``
+    over the band at the ``place`` (l, m) of a source."""
+    from astroviper.distributed_applications.reports.figure_style import number_text
+
+    text = (
+        "Spectral index: the image ALPHA of the store, Taylor term 1 / Taylor term 0. This "
+        "is the slope at the reference frequency alone, where a polynomial with few terms "
+        "is not a power law"
+    )
+    values = [plane[tuple(place)] for plane in (alpha, index)]
+    if np.isfinite(values).all():
+        at_reference, over_band = (number_text(value, 3) for value in values)
+        text += (
+            f": at the brightest source it is {at_reference}, and the index over the band "
+            f"{over_band}"
+        )
+    return f"{text}."
 
 
 def _scale_of(planes):
@@ -197,7 +233,7 @@ def add_known_taylor_terms(document, comparison, views, sources, numbers):
     ----------
     document : astroviper.distributed_applications.reports.report.Report
     comparison : KnownTaylorTerms
-    views : list of _View
+    views : list of View
         The parts of the image that have figures of Taylor term 0.
     sources : numpy.ndarray, [n_source, 2]
         The pixels of the brightest compact sources of the known sky.
@@ -229,12 +265,12 @@ def add_known_taylor_terms(document, comparison, views, sources, numbers):
     is_mfs = comparison.channels.continuum_mode == "mfs"
     has_polynomial = comparison.noise_model.beam_polynomial() is not None
     text = (
-        "The true spectral index is Taylor term 1 divided by Taylor term 0 of the true "
-        "sky with the beam"
+        "The spectral index is the slope over the band, at the same channels for the "
+        "Taylor terms of the image and for those of the true sky with the beam"
     )
     if is_mfs and not comparison.corrected:
         text += (
-            ", both divided by the polynomial of the primary beam, as for the image"
+            ", both divided by the polynomial of the primary beam"
             if has_polynomial
             else ". Both indices are those of the sky times the primary beam"
         )
@@ -270,7 +306,7 @@ def _parts_of_the_terms(comparison, views, sources):
     for term in range(comparison.n_channels):
         planes = comparison.compare(term, [label])
         for view, terms, notes in zip(views, parts, plates, strict=True):
-            part, _, found = part_of_view(comparison, planes, term, view)
+            part, _, found, _ = part_of_view(comparison, planes, term, view)
             terms.append(part.isel(polarization=0).copy(deep=True))
             notes.append(found[label])
         at_sources.append(
@@ -297,8 +333,11 @@ def _draw_known_terms(comparison, view, terms, plates, title):
     peak = float(terms[0]["PEAK"])
     rows = []
     for term, part in enumerate(terms[1:], start=1):
-        noise = comparison.noise_of(term, [label])
-        noise = np.nanmin(noise.isel(view.region) if np.ndim(noise) else noise)
+        of_colors = comparison.noise_of_colors(term, [label])
+        if of_colors["has_noise"]:
+            noise = comparison.noise_of(term, [label])
+            noise = noise.isel(view.region) if np.ndim(noise) else noise
+            of_colors["noise"] = smallest_value(noise)
         relative_noise = comparison.relative_noise(term)
         if relative_noise is not None:
             relative_noise = relative_noise.isel(view.region).values
@@ -310,8 +349,8 @@ def _draw_known_terms(comparison, view, terms, plates, title):
                 "error": part["ERROR"].values,
                 "signed": True,
                 "stretch": "asinh",
-                "noise": float(noise) if np.isfinite(noise) else None,
-                "at_least": max(0.01 * peak, 10.0 * np.nan_to_num(noise)),
+                **of_colors,
+                "at_least": max(0.01 * peak, 10.0 * (of_colors["noise"] or 0.0)),
                 "note": plates[term].text,
                 "circle": plates[term].place,
                 "relative_noise": relative_noise,
@@ -320,9 +359,19 @@ def _draw_known_terms(comparison, view, terms, plates, title):
     factor, unit = brightness_unit(peak)
     where = "" if view.peak is None else " in this source"
     what = "The restored image" if not view.name else view.title
-    circle = ""
+    texts = [
+        "Taylor term 1 is the brightness at the reference frequency times the spectral "
+        "index. F = (restored image \N{MINUS SIGN} true sky with the beam) / peak; the "
+        "peak is the largest value of the true sky with the beam in Taylor term 0"
+        f"{where}, {number_text(peak * factor, 3)} {unit}."
+    ]
     if any(row["circle"] is not None for row in rows):
-        circle = " Circle: the " + ("source." if view.is_source else "largest error.")
+        texts.append(
+            "Circle: the " + ("source." if view.is_source else "largest error.")
+        )
+    texts.append(text_on_the_noise(comparison, range(1, len(terms)), [label]))
+    if len(rows) > 1:
+        texts.append("Each row has scales of its own.")
     return plot_known_sky_comparison(
         rows,
         terms[0]["l"].values,
@@ -330,14 +379,11 @@ def _draw_known_terms(comparison, view, terms, plates, title):
         f"{what} against the true sky: {title}",
         f"{plane_name(label)}, reference frequency "
         f"{comparison.frequency[0] / 1e9:.6g} GHz. {comparison.restored_name}.",
-        "Taylor term 1 is the brightness at the reference frequency times the spectral "
-        "index. F = (restored image \N{MINUS SIGN} true sky with the beam) / peak; the "
-        "peak is the largest value of the true sky with the beam in Taylor term 0"
-        f"{where}, {number_text(peak * factor, 3)} {unit}.{circle}"
-        + (" Each row has scales of its own." if len(rows) > 1 else ""),
+        " ".join(filter(None, texts)),
         comparison.beam(0),
         comparison.why_not_compared(0, terms[0], view.brighter),
         one_scale=False,
+        whole_frame=comparison.frame,
     )
 
 
@@ -363,8 +409,9 @@ def _add_table_of_the_terms(document, comparison):
     columns = {"largest error / noise": times_noise, **columns}
     text = (
         "The errors of all Taylor terms, as parts of the peak of the total intensity of "
-        "Taylor term 0, of all compared pixels of the image. The largest error is that "
-        "with the largest multiple of the noise at its place."
+        "Taylor term 0, of all compared pixels of the image. The largest error is the "
+        "largest one that is no peak of the noise at its place, or without one the largest "
+        "multiple of the noise."
     )
     document.table(
         pd.DataFrame(
@@ -391,7 +438,7 @@ def _add_known_index(document, comparison, view, terms):
     )
 
     restored, known = (
-        [part[name].where(part["COMPARED"]).values for part in terms[:2]]
+        [part[name].where(part["COMPARED"]).values for part in terms]
         for name in ("RESTORED", "KNOWN_SKY")
     )
     label = comparison.stokes[comparison.first_plane]
@@ -403,16 +450,11 @@ def _add_known_index(document, comparison, view, terms):
     true = np.where(np.isfinite(index.value), true, np.nan)
     difference = index.value - true
     limit = _scale_of([true, index.value])
-    in_errors = np.nan_to_num(np.abs(difference) / index.error, nan=0.0)
-    largest = np.unravel_index(in_errors.argmax(), in_errors.shape)
-    times = f"{number_text(in_errors[largest], 2)}\N{NO-BREAK SPACE}\N{MULTIPLICATION SIGN} its error"
-    note = f"largest {number_text(abs(difference[largest]), 2)}\n= {times}"
-    if in_errors[largest] < CLEAR_TIMES_NOISE:
-        note = (
-            f"none above {CLEAR_TIMES_NOISE:g}\N{NO-BREAK SPACE}\N{MULTIPLICATION SIGN} "
-            "its error"
-        )
-    expected = rms(difference / index.error)
+    times = (
+        f"{number_text(rms(difference / index.error), 2)}\N{NO-BREAK SPACE}"
+        "\N{MULTIPLICATION SIGN} its error"
+    )
+    note = f"rms {number_text(rms(difference), 2)} = {times}"
     document.figure(
         plot_sky_images(
             [
@@ -440,9 +482,7 @@ def _add_known_index(document, comparison, view, terms):
             "The spectral index against the true one"
             + (f": {view.title[0].lower()}{view.title[1:]}" if view.name else ""),
             f"{plane_name(label)}. {comparison.restored_name}.",
-            f"The index is given {_WHERE}. The rms of the difference is "
-            f"{number_text(rms(difference), 2)}, and {number_text(expected, 2)} times the "
-            "error from the noise.",
+            f"The index is given {_WHERE}. Its error is that from the noise alone.",
             comparison.beam(0),
         ),
         f"true_sky_comparison{view.name}_spectral_index",
@@ -470,7 +510,7 @@ def _add_index_of_sources(document, comparison, places, numbers, at_sources):
     if not len(places):
         return "The true sky has no bright compact source."
     label = comparison.stokes[comparison.first_plane]
-    known, restored = at_sources[:2, 0], at_sources[:2, 1]
+    known, restored = at_sources[:, 0], at_sources[:, 1]
     noise, pixels = comparison.noise_model, tuple(places.T)
     index = spectral_index(restored, noise, label, comparison.corrected, pixels)
     if index.why_unknown:
