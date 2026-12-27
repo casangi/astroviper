@@ -1309,6 +1309,7 @@ def test_performance_and_wall_clock_figures():
     [
         ("NODE I/O", "Node I/O"),
         ("MVC LOCAL IMAGE FORMATION", "MVC local image formation"),
+        ("Q AND U TO NORTH", "Q and U to north"),
         (
             "RESIDUAL UPDATE (summed over cycles)",
             "Residual update (summed over cycles)",

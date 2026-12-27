@@ -2834,7 +2834,7 @@ def phase_name(name):
 
 
 # They stay in capitals in the name of a phase.
-_ABBREVIATIONS = ("I/O", "FFT", "PSF", "MFS", "MVC")
+_ABBREVIATIONS = ("I/O", "FFT", "PSF", "MFS", "MVC", "Q", "U")
 
 
 def _write_bar_values(ax, y, widths, texts):
