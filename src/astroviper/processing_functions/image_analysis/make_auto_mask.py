@@ -8,14 +8,21 @@ import math
 
 import numpy as np
 import scipy.ndimage
+import scipy.sparse
 import toolviper.utils.logger as logger
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.image_statistics import (
+    SCAN_BLOCK_ELEMENTS,
+    in_threads,
+    plane_extrema,
+    plane_median,
+)
 from astroviper.processing_functions.image_analysis.make_mask import (
     primary_beam_support,
 )
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
-    chauvenet_sample,
+    chauvenet_limits,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -51,6 +58,13 @@ MAD_TO_SIGMA = 1.4826
 KERNEL_HALF_WIDTH = 3.0
 # Rows or columns that the smoothing transforms at a time.
 LINES_AT_ONCE = 32
+# In a plane of fewer pixels the start of the threads takes longer than they save.
+_SMALLEST_IN_THREADS = 1 << 20
+# The regions of a mask come from the list of its pixels when this part of them is set at
+# most: an image of the labels takes 4 bytes for each pixel, set or not. In a small mask the
+# labels are faster.
+_LARGEST_LISTED = 1 / 30
+_SMALLEST_LISTED_MASK = 1 << 18
 # glibc's malloc can keep the memory of freed arrays, but not of those from this size on.
 SMALLEST_RETURNED_ARRAY = 32 << 20
 # The threads and plans of the transforms, and other small things.
@@ -84,6 +98,7 @@ def auto_mask_bytes(
     *,
     beam_major_pixels=10.0,
     fft_backend="scipy",
+    processing_function_threads=1,
 ):
     """Largest memory that :func:`make_auto_mask` takes above its image.
 
@@ -100,13 +115,15 @@ def auto_mask_bytes(
     dtype : numpy.dtype or type
         Type of the residual.
     auto_mask_params : dict, optional
-        As :func:`make_auto_mask` takes them. ``fast_noise`` and ``smooth_factor`` have an
-        effect here, with ``"pyfftw"`` also ``negative_threshold``.
+        As :func:`make_auto_mask` takes them. ``smooth_factor`` has an effect here, with
+        ``"pyfftw"`` also ``negative_threshold``.
     beam_major_pixels : float, optional
         Major axis (FWHM) of the clean beam in pixels, on which the padding of the
         smoothing depends.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library of the smoothing.
+    processing_function_threads : int, optional
+        Each thread has blocks of its own.
 
     Returns
     -------
@@ -117,22 +134,25 @@ def auto_mask_bytes(
     plane = tuple(residual_shape[-2:])
     pixels = math.prod(plane)
     masks = 5 * pixels + math.prod(residual_shape)  # up to five of the plane at a time
-    # The noise takes a copy of the pixels, or two to leave out the outliers.
-    sample = np.dtype(dtype).itemsize * pixels
-    noise = sample if params["fast_noise"] else 2 * sample
-    # The smoothing has its spectrum and three blocks of the columns. The plans of pyFFTW
-    # keep the blocks of all transforms for a moment, up to 12 more for a smoothing.
-    # Features of both signs are smoothed one after the other. malloc can still have arrays
-    # that are free since the steps before: the labels of the regions, and one from the
-    # search for outliers.
+    # The noise takes four arrays of each block of rows, and twice the values that are close
+    # to the median.
+    n_threads = _threads_of(plane, processing_function_threads)
+    noise = np.dtype(dtype).itemsize * (
+        4 * min(pixels, n_threads * SCAN_BLOCK_ELEMENTS) + pixels // 20
+    )
+    # The smoothing has its spectrum, and for each thread three blocks of the columns. The
+    # plans of pyFFTW, which has one thread here, keep the blocks of all transforms for a
+    # moment, up to 12 more for a smoothing. Features of both signs are smoothed one after
+    # the other. malloc can still have the labels of the regions, which are free since the
+    # step before.
     kernel_size = _kernel_size(params["smooth_factor"] * beam_major_pixels)
     rows, columns = _padded_shape(plane, kernel_size)
-    n_blocks = 3
+    n_blocks = 3 * n_threads
     if fft_backend == "pyfftw":
-        n_blocks += 12 * (1 if params["negative_threshold"] == 0 else 2)
+        n_blocks = 3 + 12 * (1 if params["negative_threshold"] == 0 else 2)
     smoothing = 16 * rows * (columns // 2 + 1 + n_blocks * LINES_AT_ONCE)
-    freed = (4 * pixels, noise - sample)
-    smoothing += sum(size for size in freed if size < SMALLEST_RETURNED_ARRAY)
+    if 4 * pixels < SMALLEST_RETURNED_ARRAY:
+        smoothing += 4 * pixels
     return FIXED_BYTES + masks + max(noise, smoothing)
 
 
@@ -183,38 +203,74 @@ def _warn_when_unresolved_sources_are_pruned(sidelobe, params):
 def _bounding_box(mask, margin=0):
     """Slices around the pixels of ``mask``, ``margin`` wider, inside the plane."""
     box = []
-    for axis, size in enumerate(mask.shape):
+    for axis in range(2):
         pixels = np.flatnonzero(mask.any(axis=1 - axis))
-        box.append(
-            slice(max(pixels[0] - margin, 0), min(pixels[-1] + margin + 1, size))
-        )
-    return tuple(box)
+        box.append(slice(int(pixels[0]), int(pixels[-1]) + 1))
+    return _widened(box, margin, mask.shape)
 
 
-def _location_and_noise(plane, support, previous_mask, fast_noise):
+def _widened(box, margin, shape):
+    """``box`` with ``margin`` pixels more on each side, inside a plane of ``shape``."""
+    return tuple(
+        slice(max(pixels.start - margin, 0), min(pixels.stop + margin, size))
+        for pixels, size in zip(box, shape, strict=True)
+    )
+
+
+def _threads_of(plane_shape, processing_function_threads):
+    """How many threads work on one plane."""
+    if math.prod(plane_shape) < _SMALLEST_IN_THREADS:
+        return 1
+    return max(1, processing_function_threads)
+
+
+def _for_blocks(function, n_lines, processing_function_threads=1):
+    """Call a function for each block of rows or columns, several at a time in threads."""
+    for _ in in_threads(function, _blocks(n_lines), processing_function_threads):
+        pass
+
+
+def _location_and_noise(
+    plane, support, previous_mask, fast_noise, processing_function_threads=1
+):
     """Median and MAD based noise of a residual plane.
 
     ``fast_noise`` takes every pixel of ``support``; otherwise those outside
     ``previous_mask`` or, when no such pixels or no mask exist, those Chauvenet's
     criterion leaves.
     """
-    if fast_noise:
-        sample = plane[support]
-    else:
-        outside = support & ~previous_mask
-        if previous_mask.any() and outside.any():
-            sample = plane[outside]
-        else:
-            sample = chauvenet_sample(plane[support])
-    location = float(np.median(sample, overwrite_input=True))
-    sample -= location
-    np.abs(sample, out=sample)
-    noise = MAD_TO_SIGMA * float(np.median(sample, overwrite_input=True))
-    return location, noise
+    location, selected = np.nan, support
+    if fast_noise or previous_mask.any():
+        if not fast_noise:
+
+            def selected(pixels):
+                return support[pixels] & ~previous_mask[pixels]
+
+        location = plane_median(
+            plane, selected, processing_function_threads=processing_function_threads
+        )
+    if np.isnan(location):  # there are no such pixels
+        low, high = chauvenet_limits(plane, support, processing_function_threads)
+
+        def selected(pixels):
+            values = plane[pixels]
+            return support[pixels] & (values >= low) & (values <= high)
+
+        location = plane_median(
+            plane, selected, processing_function_threads=processing_function_threads
+        )
+    deviation = plane_median(
+        plane,
+        selected,
+        location,
+        processing_function_threads=processing_function_threads,
+    )
+    return location, MAD_TO_SIGMA * deviation
 
 
-def _peak_of_the_sidelobes(plane, support, params, stokes):
-    """The peak from which the sidelobe level of a plane follows.
+def _peak_of_the_sidelobes(smallest, largest, params, stokes):
+    """The peak from which the sidelobe level of a plane follows, for its ``smallest`` and
+    its ``largest`` value where it can be cleaned.
 
     With a ``sidelobe_threshold`` of None it is the largest value of the signs that the mask
     takes. The mask of Stokes I takes only positive ones, and there a negative peak is no
@@ -222,13 +278,12 @@ def _peak_of_the_sidelobes(plane, support, params, stokes):
     completely: a level from it would keep the rest of this emission out of the mask, and so
     the bowl would stay.
     """
-    peak = float(plane.max(where=support, initial=-np.inf))
     takes_negative = params["negative_threshold"] or (
         params["negative_threshold"] is None and stokes in ("Q", "U", "V")
     )
     if takes_negative or params["sidelobe_threshold"] is not None:
-        peak = max(peak, -float(plane.min(where=support, initial=np.inf)))
-    return peak
+        return max(largest, -smallest)
+    return largest
 
 
 def _plane_levels(peak, sidelobe, noise, params, stokes):
@@ -276,8 +331,11 @@ def prune(mask, min_pixels):
         Bool, shaped as ``mask``; ``mask`` itself, not a copy, when no pixel is
         set.
     """
-    if not mask.any():
+    n_pixels = np.count_nonzero(mask)
+    if not n_pixels:
         return mask
+    if mask.size >= _SMALLEST_LISTED_MASK and n_pixels <= _LARGEST_LISTED * mask.size:
+        return _prune_listed(mask, min_pixels)
     box = _bounding_box(mask)
     labels, n_regions = scipy.ndimage.label(mask[box])
     n_pixels = np.zeros(n_regions + 1, int)
@@ -290,32 +348,72 @@ def prune(mask, min_pixels):
     return pruned
 
 
-def _convolve(box, kernel, fft_backend="scipy"):
+def _prune_listed(mask, min_pixels):
+    """:func:`prune` from the list of the pixels, without an image of labels."""
+    places = np.flatnonzero(mask)
+    n_pixels, n_columns = places.size, mask.shape[1]
+    # The pairs of neighbours: the next pixel of the list in the same row, and the pixel
+    # one row below.
+    is_beside = np.diff(places) == 1
+    is_beside &= places[1:] % n_columns != 0
+    beside = np.flatnonzero(is_beside)
+    below = np.searchsorted(places, places + n_columns)
+    has_below = np.flatnonzero(below < n_pixels)
+    has_below = has_below[places[below[has_below]] == places[has_below] + n_columns]
+    pairs = scipy.sparse.coo_array(
+        (
+            np.ones(beside.size + has_below.size, dtype=bool),
+            (
+                np.concatenate([beside, has_below]),
+                np.concatenate([beside + 1, below[has_below]]),
+            ),
+        ),
+        shape=(n_pixels, n_pixels),
+    )
+    _, region = scipy.sparse.csgraph.connected_components(pairs, directed=False)
+    keep = np.bincount(region) >= min_pixels
+    pruned = np.zeros(mask.shape, dtype=bool)
+    pruned.reshape(-1)[places[keep[region]]] = True
+    return pruned
+
+
+def _convolve(box, kernel, fft_backend="scipy", processing_function_threads=1):
     """Convolution of a bool ``box`` with ``kernel``, padded to the FFT size.
 
     One half spectrum holds all steps, so that this needs little more than the memory of
     the result: the transforms of the rows of the box, then the columns of its product
-    with the transform of the kernel, and then the rows of the convolution.
+    with the transform of the kernel, and then the rows of the convolution. Each thread
+    takes another block of the rows or columns.
     """
     rows, columns = _padded_shape(box.shape, kernel.shape[0])
     spectrum = np.zeros((rows, columns // 2 + 1), dtype=np.complex128)
-    for some in _blocks(box.shape[0]):
+
+    def rows_of_box(some):
         spectrum[some] = fft.rfft(
             box[some].astype(np.float64), columns, fft_backend=fft_backend
         )
-    kernel_rows = fft.rfft(kernel, columns, fft_backend=fft_backend)
-    for some in _blocks(spectrum.shape[1]):
+
+    def columns_of_product(some):
         product = fft.fft(spectrum[:, some], axis=0, fft_backend=fft_backend)
         product *= fft.fft(kernel_rows[:, some], rows, axis=0, fft_backend=fft_backend)
         spectrum[:, some] = fft.ifft(
             product, axis=0, norm="forward", fft_backend=fft_backend
         )
-    convolution = spectrum.view(np.float64)[:, :columns]
-    for some in _blocks(rows):
+
+    def rows_of_convolution(some):
         convolution[some] = fft.irfft(
             spectrum[some], columns, norm="forward", fft_backend=fft_backend
         )
         convolution[some] *= 1.0 / (rows * columns)
+
+    if fft_backend == "pyfftw":  # its plans can serve one thread at a time
+        processing_function_threads = 1
+
+    _for_blocks(rows_of_box, box.shape[0], processing_function_threads)
+    kernel_rows = fft.rfft(kernel, columns, fft_backend=fft_backend)
+    _for_blocks(columns_of_product, spectrum.shape[1], processing_function_threads)
+    convolution = spectrum.view(np.float64)[:, :columns]
+    _for_blocks(rows_of_convolution, rows, processing_function_threads)
     return convolution
 
 
@@ -337,7 +435,9 @@ def _blocks(n_lines):
     ]
 
 
-def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="scipy"):
+def _smooth_and_cut(
+    mask, kernel, cut_threshold, fft_backend="scipy", processing_function_threads=1
+):
     """``mask`` smoothed with ``kernel`` and cut at a fraction of its peak."""
     if not mask.any():
         return mask
@@ -345,8 +445,8 @@ def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="scipy"):
     # the mask is transformed.
     half_width = kernel.shape[0] // 2
     box = _bounding_box(mask)
-    reach = _bounding_box(mask, half_width)
-    smoothed = _convolve(mask[box], kernel, fft_backend)[
+    reach = _widened(box, half_width, mask.shape)
+    smoothed = _convolve(mask[box], kernel, fft_backend, processing_function_threads)[
         tuple(
             slice(
                 wide.start - narrow.start + half_width,
@@ -355,20 +455,72 @@ def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="scipy"):
             for wide, narrow in zip(reach, box, strict=True)
         )
     ]
+    peaks = in_threads(
+        lambda some: smoothed[some].max(),
+        _blocks(len(smoothed)),
+        processing_function_threads,
+    )
+    level = cut_threshold * max(peaks)
     cut = np.zeros_like(mask)
-    cut[reach] = smoothed > cut_threshold * smoothed.max()
+    in_reach = cut[reach]
+
+    def cut_at_level(some):
+        np.greater(smoothed[some], level, out=in_reach[some])
+
+    _for_blocks(cut_at_level, len(smoothed), processing_function_threads)
     return cut
 
 
-def _grow(mask, constraint, iterations):
+def _grow(mask, constraint, iterations, processing_function_threads=1):
     """``mask`` inside ``constraint``, dilated through ``constraint``, 4-connected."""
     grown = mask & constraint
-    if grown.any():
-        # A dilation stays within ``iterations`` pixels of where it starts.
-        box = _bounding_box(grown, iterations)
-        grown[box] = scipy.ndimage.binary_dilation(
+    if not grown.any():
+        return grown
+    rows, columns = _bounding_box(grown)
+
+    def boxes_of_tiles(n_rows, n_columns):
+        """The boxes in which the pixels of each tile of this size can grow: a dilation
+        stays within ``iterations`` pixels of where it starts."""
+        boxes = []
+        for row in range(rows.start, rows.stop, n_rows):
+            for column in range(columns.start, columns.stop, n_columns):
+                tile = (
+                    slice(row, min(row + n_rows, rows.stop)),
+                    slice(column, min(column + n_columns, columns.stop)),
+                )
+                if grown[tile].any():
+                    box = [
+                        slice(first + inside.start, first + inside.stop)
+                        for first, inside in zip(
+                            (row, column), _bounding_box(grown[tile]), strict=True
+                        )
+                    ]
+                    boxes.append(_widened(box, iterations, mask.shape))
+        return boxes
+
+    def time_of(boxes):
+        n_pixels = sum(math.prod(s.stop - s.start for s in box) for box in boxes)
+        return n_pixels / min(max(1, processing_function_threads), len(boxes))
+
+    # What grows from all pixels is what grows from those of each tile, taken together. A
+    # small mask with some islands has few pixels in boxes of its own, a dense one is
+    # divided into one part for each thread.
+    n_rows = math.ceil((rows.stop - rows.start) / max(1, processing_function_threads))
+    n_small = max(4 * iterations, 256)
+    boxes = min(
+        boxes_of_tiles(n_small, n_small),
+        boxes_of_tiles(n_rows, columns.stop - columns.start),
+        key=time_of,
+    )
+
+    def dilate(box):
+        return scipy.ndimage.binary_dilation(
             grown[box], iterations=iterations, mask=constraint[box]
         )
+
+    dilated = list(in_threads(dilate, boxes, processing_function_threads))
+    for box, of_box in zip(boxes, dilated, strict=True):
+        grown[box] |= of_box
     return grown
 
 
@@ -383,6 +535,7 @@ def _update_plane_mask(
     params,
     stokes,
     fft_backend="scipy",
+    processing_function_threads=1,
 ):
     """The mask of one plane after one residual update.
 
@@ -409,6 +562,8 @@ def _update_plane_mask(
         Stokes parameter of the plane.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library of the smoothing.
+    processing_function_threads : int, optional
+        The mask does not depend on it.
 
     Returns
     -------
@@ -430,10 +585,15 @@ def _update_plane_mask(
         return previous_mask, False
 
     location, noise = _location_and_noise(
-        plane, support, previous_mask, params["fast_noise"]
+        plane,
+        support,
+        previous_mask,
+        params["fast_noise"],
+        processing_function_threads,
     )
+    extrema = plane_extrema(plane, support, processing_function_threads)
     mask_level, grow_level, negative_level, noise_sets_level = _plane_levels(
-        _peak_of_the_sidelobes(plane, support, params, stokes),
+        _peak_of_the_sidelobes(*extrema, params, stokes),
         sidelobe,
         noise,
         params,
@@ -458,33 +618,53 @@ def _update_plane_mask(
         / (4.0 * math.log(2.0) * delta**2)
     )
 
-    def features(beyond):
-        """What the mask takes on one side of the median. ``beyond(level)`` are the pixels
-        on this side that are farther from it than ``level``."""
-        found = beyond(mask_level)
-        if params["min_beam_fraction"] > 0:
-            found = prune(found & support, prune_pixels)
-        found = _smooth_and_cut(found, kernel, params["cut_threshold"], fft_backend)
-        if params["grow_iterations"] > 0 and previous_mask.any():
-            grown = _grow(previous_mask, beyond(grow_level), params["grow_iterations"])
-            if params["min_beam_fraction"] > 0 and params["grow_prune"]:
-                grown = prune(grown, prune_pixels)
-            found |= _smooth_and_cut(
-                grown, kernel, params["cut_threshold"], fft_backend
-            )
-        return found
-
-    mask = features(lambda level: plane > location + level)
-    mask |= previous_mask
-    if negative_level is None:
-        mask |= features(lambda level: plane < location - level)
-    elif math.isfinite(negative_level):
-        mask |= _smooth_and_cut(
-            plane < location - negative_level,
+    def smooth_and_cut(found):
+        return _smooth_and_cut(
+            found,
             kernel,
             params["cut_threshold"],
             fft_backend,
+            processing_function_threads,
         )
+
+    def features(beyond, sign):
+        """What the mask takes on one side of the median: ``beyond`` compares the pixels
+        with a level on this side."""
+
+        def pixels_beyond(level, inside=None):
+            found = np.empty(plane.shape, dtype=bool)
+
+            def compare(rows):
+                beyond(plane[rows], location + sign * level, out=found[rows])
+                if inside is not None:
+                    found[rows] &= inside[rows]
+
+            _for_blocks(compare, len(plane), processing_function_threads)
+            return found
+
+        if params["min_beam_fraction"] > 0:
+            found = prune(pixels_beyond(mask_level, support), prune_pixels)
+        else:
+            found = pixels_beyond(mask_level)
+        found = smooth_and_cut(found)
+        if params["grow_iterations"] > 0 and previous_mask.any():
+            grown = _grow(
+                previous_mask,
+                pixels_beyond(grow_level),
+                params["grow_iterations"],
+                processing_function_threads,
+            )
+            if params["min_beam_fraction"] > 0 and params["grow_prune"]:
+                grown = prune(grown, prune_pixels)
+            found |= smooth_and_cut(grown)
+        return found
+
+    mask = features(np.greater, 1)
+    mask |= previous_mask
+    if negative_level is None:
+        mask |= features(np.less, -1)
+    elif math.isfinite(negative_level):
+        mask |= smooth_and_cut(plane < location - negative_level)
 
     mask &= support
     n_pixels = int(np.count_nonzero(mask))
@@ -663,13 +843,23 @@ def make_auto_mask(
     if planes_without_model is None:
         planes_without_model = np.zeros(planes_shape, dtype=bool)
 
-    with fft.set_workers(processing_function_threads, fft_backend=fft_backend):
+    # In the other libraries each thread has transforms of its own (_convolve).
+    of_transform = processing_function_threads if fft_backend == "pyfftw" else 1
+    n_threads = _threads_of(residual.shape[3:], processing_function_threads)
+    with fft.set_workers(of_transform, fft_backend=fft_backend):
         for index in np.ndindex(planes_shape):
             if planes_stopped[index]:
                 continue
-            support = np.isfinite(residual[index])
-            if primary_beam is not None:
-                support &= primary_beam_support(primary_beam[index], primary_beam_limit)
+            support = np.empty(residual.shape[3:], dtype=bool)
+
+            def find_support(rows, index=index, support=support):
+                np.isfinite(residual[index][rows], out=support[rows])
+                if primary_beam is not None:
+                    support[rows] &= primary_beam_support(
+                        primary_beam[index][rows], primary_beam_limit
+                    )
+
+            _for_blocks(find_support, len(support), n_threads)
             if planes_without_model[index]:
                 mask[index] = False
             mask[index], stop = _update_plane_mask(
@@ -683,6 +873,7 @@ def make_auto_mask(
                 params,
                 stokes[index[2]],
                 fft_backend,
+                n_threads,
             )
             planes_stopped[index] = stop and not planes_without_model[index]
 

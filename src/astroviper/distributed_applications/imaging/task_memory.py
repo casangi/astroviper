@@ -155,7 +155,11 @@ def _model_update_bytes(img_xds, config, of_regions):
         )
         # The mask is ready before the deconvolver starts.
         of_mask = auto_mask_bytes(
-            shape, dtype, mask_params, fft_backend=config["fft_backend"]
+            shape,
+            dtype,
+            mask_params,
+            fft_backend=config["fft_backend"],
+            processing_function_threads=config["processing_function_threads"],
         )
         n_bytes = max(n_bytes, of_mask)
     return n_bytes

@@ -223,7 +223,9 @@ def test_the_model_update_of_one_field():
     )
     # An automatic mask is ready before the deconvolver starts: the larger one counts.
     params = {"fast_noise": False}
-    of_mask = auto_mask_bytes((1, 1, 4, 2000, 2400), np.float32, params)
+    of_mask = auto_mask_bytes(
+        (1, 1, 4, 2000, 2400), np.float32, params, processing_function_threads=2
+    )
     assert of_deconvolver("hogbom") < of_mask < of_deconvolver("asp")
     for deconvolver, larger in (("asp", of_deconvolver()), ("hogbom", of_mask)):
         options = {"deconvolver": deconvolver, "auto_mask_params": params}

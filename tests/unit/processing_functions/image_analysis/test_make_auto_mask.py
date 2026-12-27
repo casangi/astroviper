@@ -6,7 +6,7 @@ import tracemalloc
 
 import numpy as np
 import pytest
-import scipy.fft
+import scipy.ndimage
 import scipy.signal
 import xarray as xr
 
@@ -218,6 +218,25 @@ def test_smoothing_the_box_of_the_mask_is_smoothing_the_plane(rows, columns):
     )
 
 
+@pytest.mark.parametrize("threads", [1, 3])
+def test_growth_in_boxes_is_growth_in_the_plane(threads):
+    """Islands of a mask grow in boxes of their own, a dense mask in one part for each
+    thread."""
+    rng = np.random.default_rng(5)
+    shape = (700, 900)
+    for part_of_mask, part_of_constraint in ((1e-5, 0.7), (1e-3, 0.62), (0.3, 0.5)):
+        mask = rng.random(shape) < part_of_mask
+        mask[3, 5] = mask[-2, -1] = True
+        constraint = rng.random(shape) < part_of_constraint
+        constraint[mask] |= rng.random(np.count_nonzero(mask)) < 0.9
+        expected = scipy.ndimage.binary_dilation(
+            mask & constraint, iterations=20, mask=constraint
+        )
+        grown = _grow(mask, constraint, 20, threads)
+        np.testing.assert_array_equal(grown, expected)
+        assert grown.sum() > np.count_nonzero(mask & constraint)
+
+
 def test_growth_goes_as_far_as_the_iterations():
     constraint = np.zeros((N, N), dtype=bool)
     constraint[40, 10:80] = True
@@ -236,6 +255,57 @@ def test_prune_removes_only_the_pixels_of_a_region():
     expected = np.zeros_like(mask)
     expected[3:12, 1] = True
     np.testing.assert_array_equal(prune(mask, 6), expected)
+
+
+def test_prune_from_the_list_of_the_pixels_removes_the_same_regions():
+    """The masks of a large plane with few pixels, against the regions of its labels. A
+    region ends with its row: the next pixel of the list is the first of the next row."""
+    rng = np.random.default_rng(6)
+    noise = scipy.ndimage.gaussian_filter(rng.standard_normal((900, 1100)), 1.5)
+    noise /= noise.std()
+    rows = np.zeros(noise.shape, dtype=bool)
+    rows[5, -3:] = rows[6, :2] = rows[-1, -2:] = rows[:2, 0] = True
+    for mask in (rows, noise > 2.2, noise > 3.0, np.asfortranarray(noise > 3.5)):
+        assert 0 < mask.sum() < mask.size / 30
+        labels, n_regions = scipy.ndimage.label(mask)
+        n_pixels = np.bincount(labels.ravel())
+        for limit in (2, 3, 9.5):
+            expected = mask & (n_pixels >= limit)[labels]
+            np.testing.assert_array_equal(prune(mask, limit), expected)
+        assert n_regions > 3
+
+
+@pytest.mark.parametrize("fast_noise", [True, False])
+def test_the_threads_do_not_change_the_mask_of_a_large_plane(fast_noise):
+    """The first mask and the next one, which grows. Median and noise against those of an
+    array of the pixels."""
+    rng = np.random.default_rng(7)
+    shape = (1000, 1100)
+    noise = scipy.ndimage.gaussian_filter(rng.standard_normal(shape), 2.0)
+    noise /= noise.std()
+    for row, column in rng.integers(20, 880, (25, 2)):
+        noise[row - 9 : row + 10, column - 9 : column + 10] += gaussian(
+            (9, 9), rng.uniform(4, 40), fwhm=5.0
+        )[:19, :19]
+    params = {"fast_noise": fast_noise, "low_noise_threshold": 2.0}
+    masks = {}
+    for threads in (1, 4):
+        xds = image(noise, sidelobe=0.001)
+        xds["SKY_RESIDUAL"] = xds.SKY_RESIDUAL.astype(np.float32)
+        masks[threads] = []
+        for _ in range(2):
+            make_auto_mask(xds, params, processing_function_threads=threads)
+            masks[threads].append(plane_mask(xds).copy())
+    np.testing.assert_array_equal(masks[4], masks[1])
+    first, second = masks[1]
+    assert 25 * 10 < first.sum() < second.sum()
+
+    support = np.ones(shape, dtype=bool)
+    plane = noise.astype(np.float32)
+    location, sigma = _location_and_noise(plane, support, first, fast_noise, 4)
+    used = plane[support if fast_noise else ~first]
+    assert location == np.median(used)
+    assert sigma == 1.4826 * float(np.median(np.abs(used - float(location))))
 
 
 class TestMaskOfOnePlane:
@@ -767,28 +837,21 @@ def test_the_beam_may_come_in_any_dimension_order():
 
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
 @pytest.mark.parametrize("size", [64, 182])
-def test_mask_convolution_with_three_workers_stays_within_rounding(size, fft_backend):
-    """The smoothing convolution under scipy.fft.set_workers(3) gives the bits of
-    one worker under "pyfftw" (measured at these sizes) and "numpy" (one thread),
-    and stays within 8 eps of the peak of one worker under "scipy", whose bits may
-    depend on the workers at the padded size of the box of 182 (they do on arm64
-    with scipy 1.18.1)."""
-    module = importlib.import_module(
-        "astroviper.processing_functions.image_analysis.make_auto_mask"
-    )
+def test_the_threads_do_not_change_a_bit_of_the_smoothing(size, fft_backend):
+    """One thread transforms each block of rows or columns, so a transform has the same
+    neighbours in its vector for every number of threads."""
+    module = importlib.import_module(make_auto_mask.__module__)
     rng = np.random.default_rng(2)
     kernel = rng.random((37, 37))
     box = rng.random((size, size)) > 0.7
-    results = []
-    for workers in (1, 3):
-        with scipy.fft.set_workers(workers):
-            results.append(module._convolve(box, kernel, fft_backend))
-    one, three = results
-    if fft_backend != "scipy":
-        np.testing.assert_array_equal(three, one)
-        return
-    bound = 8 * np.finfo(one.dtype).eps * np.abs(one).max()
-    assert np.abs(three - one).max() <= bound
+    one, three = (
+        module._convolve(box, kernel, fft_backend, threads) for threads in (1, 3)
+    )
+    np.testing.assert_array_equal(three, one)
+    expected = scipy.signal.fftconvolve(box.astype(np.float64), kernel)
+    np.testing.assert_allclose(
+        one[: size + 36, : size + 36], expected, rtol=0, atol=1e-12 * expected.max()
+    )
 
 
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
@@ -796,11 +859,14 @@ def test_mask_convolution_with_three_workers_stays_within_rounding(size, fft_bac
     "dtype, fast_noise, negative_threshold",
     [("float32", True, 0.0), ("float64", False, 0.0), ("float64", False, None)],
 )
+@pytest.mark.parametrize("threads", [1, 3])
 def test_the_estimate_of_the_memory_is_a_close_upper_limit(
-    dtype, fast_noise, negative_threshold, fft_backend
+    dtype, fast_noise, negative_threshold, fft_backend, threads, monkeypatch
 ):
     """Of the arrays of numpy, for a first mask whose box is the whole plane: its
     smoothing needs the memory of one spectrum, not of two."""
+    module = importlib.import_module(make_auto_mask.__module__)
+    monkeypatch.setattr(module, "_SMALLEST_IN_THREADS", 0)
     rng = np.random.default_rng(4)
     residual = rng.normal(size=(1, 1, 2, 700, 810))
     for row, column in ((0, 0), (300, 400), (690, 800)):
@@ -813,7 +879,9 @@ def test_the_estimate_of_the_memory_is_a_close_upper_limit(
         xds = image(residual)
         xds["SKY_RESIDUAL"] = xds.SKY_RESIDUAL.astype(dtype)
         tracemalloc.start()
-        make_auto_mask(xds, params, fft_backend=fft_backend)
+        make_auto_mask(
+            xds, params, fft_backend=fft_backend, processing_function_threads=threads
+        )
         peak = tracemalloc.get_traced_memory()[1]
         tracemalloc.stop()
         assert xds.MASK.values[..., [0, -1], [0, -1]].all()
@@ -821,13 +889,19 @@ def test_the_estimate_of_the_memory_is_a_close_upper_limit(
 
     peak_of_an_update()  # loads the library
     estimate = auto_mask_bytes(
-        residual.shape, dtype, params, beam_major_pixels=6, fft_backend=fft_backend
+        residual.shape,
+        dtype,
+        params,
+        beam_major_pixels=6,
+        fft_backend=fft_backend,
+        processing_function_threads=threads,
     )
     peak = peak_of_an_update()
     assert peak < estimate
     # With both signs it counts plans of pyFFTW that can be gone when Q has its second one.
+    # Threads do not always have all of their blocks at the same time.
     if negative_threshold is not None:
-        assert 0.6 * estimate < peak
+        assert (0.6 if threads == 1 else 0.4) * estimate < peak
 
 
 def _fft_backends_seen(monkeypatch):

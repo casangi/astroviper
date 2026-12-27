@@ -1,11 +1,15 @@
 """Unit tests for astroviper.processing_functions.image_analysis.statistics.chauvenet."""
 
 import numpy as np
+import pytest
 
+from astroviper.processing_functions.image_analysis import image_statistics
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     CHAUVENET_MAX_ITERATIONS,
+    chauvenet_limits,
     chauvenet_sample,
 )
+from astroviper.utils import pairwise_sum
 
 
 def test_chauvenet_z_score_near_casacore_table_points():
@@ -53,3 +57,34 @@ def test_at_most_six_passes():
     kept = chauvenet_sample(values)
     assert kept.size == values.size - (CHAUVENET_MAX_ITERATIONS + 1)
     assert kept.max() == 1000.0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_limits_of_a_plane_take_the_same_values(dtype, monkeypatch):
+    """Without a copy of the plane, in blocks and threads: with outliers of several passes,
+    with equal values, with NaN and with values whose mean is not one of them."""
+    monkeypatch.setattr(pairwise_sum, "_PART_VALUES", 128)
+    monkeypatch.setattr(image_statistics, "SCAN_BLOCK_ELEMENTS", 700)
+    rng = np.random.default_rng(9)
+    n_with_outliers = 0
+    for number in range(60):
+        shape = rng.integers(1, 90, 2)
+        plane = rng.normal(size=shape) * 10.0 ** rng.integers(-6, 3)
+        plane += (0, 5, -1000)[number % 3]
+        if number % 5 == 0:
+            plane = np.round(plane, 1)
+        if number % 7 == 0:
+            plane[:] = 0.1
+        plane[rng.random(shape) < 0.02] *= rng.choice([20, 300, -5000])
+        plane = plane.astype(dtype)
+        plane[rng.random(shape) < 0.1 * (number % 2)] = np.nan
+        selected = rng.random(shape) < rng.random() if number % 4 else None
+        used = ~np.isnan(plane)
+        if selected is not None:
+            used &= selected
+        expected = chauvenet_sample(plane[used])
+        low, high = chauvenet_limits(plane, selected, 1 + number % 3)
+        found = plane[used & (plane >= low) & (plane <= high)]
+        np.testing.assert_array_equal(found, expected)
+        n_with_outliers += found.size < np.count_nonzero(used)
+    assert n_with_outliers > 30

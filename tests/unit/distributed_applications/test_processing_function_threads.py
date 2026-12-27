@@ -6,13 +6,14 @@ the cube, continuum and simulator applications give the same results with 1 and
 3 threads. The anti-alias gridders are left out of the identity: they add into
 shared grid cells with atomic adds, so their sums depend on the order of the
 threads (``test_anti_alias_grid_cpp.py``). The MT-MFS spatial-Hessian check
-runs its FFTs on one thread. Small simulated inputs, 64 x 64 images, the
-synchronous scheduler.
+runs its FFTs on one thread, the automatic mask runs several FFTs of one thread at the
+same time. Small simulated inputs, 64 x 64 images, the synchronous scheduler.
 """
 
 import importlib
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import pkgutil
@@ -89,9 +90,22 @@ EXTENSIONS = {
     f"{PF}.antenna_beams.beam_model_cpp._beam_model_ext",
     f"{PF}.visibility_prediction.visibility_kernel_cpp._visibility_kernel_ext",
 }
-# Callers that hand the FFT module one thread whatever the count.
+# Functions that give the count to threads of Python.
+PYTHON_THREADS = {f"{PF}.image_analysis.make_auto_mask": ("make_auto_mask",)}
+# Callers that hand the FFT module one thread whatever the count. Those of the automatic
+# mask run in several threads, each with transforms of its own.
 ONE_THREAD = {
     f"{PF}.imaging.config_check.spatial_hessian.check_psf_spatial_hessian",
+    *(
+        f"{PF}.image_analysis.make_auto_mask.{name}"
+        for name in (
+            "make_auto_mask",
+            "_convolve",
+            "rows_of_box",
+            "columns_of_product",
+            "rows_of_convolution",
+        )
+    ),
 }
 FFT = f"{PF}.fft"
 FFT_FUNCTIONS = (
@@ -149,8 +163,9 @@ IMAGE_IFFT2 = "fft.ifft2[scipy]"
 IMAGE_FFT2 = "fft.fft2[scipy]"
 GRIDDED_IMAGING = {AA_GRID, AA_UV_SAMPLING, AA_DEGRID, IMAGE_IFFT2, IMAGE_FFT2}
 RESTORE = {"fft.rfft2[scipy]", "fft.ifft[scipy]", "fft.irfft[scipy]"}
-MASK_FFTS = {
-    f"fft.{name}[scipy]" for name in ("set_workers", "rfft", "fft", "ifft", "irfft")
+AUTO_MASK = {
+    "make_auto_mask.make_auto_mask",
+    *(f"fft.{name}[scipy]" for name in ("set_workers", "rfft", "fft", "ifft", "irfft")),
 }
 SPATIAL_HESSIAN = {"fft.rfft2[scipy]"}
 MTMFS = {"mtmfs.clean", "mtmfs.hessian"}
@@ -159,8 +174,8 @@ VISIBILITY_KERNEL = "visibility_kernel_cpp.calculate_visibilities"
 # point spread function application (uv sampling and ifft2), and R1's
 # convolves the known sky with the restoring beam (RESTORE's FFTs).
 REACHED = {
-    "R1": GRIDDED_IMAGING | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
-    "R2": GRIDDED_IMAGING | WEIGHTS | RESTORE | MASK_FFTS | MTMFS | SPATIAL_HESSIAN,
+    "R1": GRIDDED_IMAGING | WEIGHTS | RESTORE | AUTO_MASK | {"hogbom.clean_cube"},
+    "R2": GRIDDED_IMAGING | WEIGHTS | RESTORE | AUTO_MASK | MTMFS | SPATIAL_HESSIAN,
     "R3": GRIDDED_IMAGING | {"hogbom.clean_cube"},
     "R4": WEIGHTS | {AA_UV_SAMPLING, IMAGE_IFFT2, "_psf_gaussian_fit_ext.fit_psf_beam"},
     "R5": WEIGHTS | {AA_UV_SAMPLING, IMAGE_IFFT2},
@@ -188,7 +203,7 @@ REACHED = {
         "hogbom.clean_cube",
     }
     | RESTORE,
-    "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
+    "I1": DFT_KERNELS | WEIGHTS | RESTORE | AUTO_MASK | {"hogbom.clean_cube"},
     "I2": DFT_KERNELS | {"hogbom.clean_cube_many_threads"},
     "I3": DFT_KERNELS | {"aspclean.clean_cube"},
     "I4": DFT_KERNELS | MTMFS | SPATIAL_HESSIAN,
@@ -230,7 +245,8 @@ class _Recorder:
     """Records (entry point, count, caller) of every call of an entry point.
 
     The callers read each native function at the attribute of ``NATIVE`` and
-    ``NO_COUNT``, and the FFT module's functions at ``FFT``, at call time; an
+    ``NO_COUNT``, those of ``PYTHON_THREADS`` at theirs and the FFT module's
+    functions at ``FFT``, at call time; an
     FFT is labelled with its ``fft_backend``. An FFT called without a count
     records ``scipy.fft.get_workers()``, the count of the module's
     ``set_workers``.
@@ -247,6 +263,13 @@ class _Recorder:
                     if name in NATIVE.get(module_name, ())
                     else None
                 )
+                label = f"{module_name.rsplit('.', 1)[-1]}.{name}"
+                monkeypatch.setattr(module, name, self._native(label, real, position))
+        for module_name, functions in PYTHON_THREADS.items():
+            module = importlib.import_module(module_name)
+            for name in functions:
+                real = getattr(module, name)
+                position = list(inspect.signature(real).parameters).index(COUNT)
                 label = f"{module_name.rsplit('.', 1)[-1]}.{name}"
                 monkeypatch.setattr(module, name, self._native(label, real, position))
         module = importlib.import_module(FFT)

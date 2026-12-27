@@ -1,12 +1,13 @@
 """Public processing-function API for mergeable image statistics.
 
-These functions accept already selected, loaded xarray objects, and
-:func:`chauvenet_sample` a NumPy sample. They do not parse CASA syntax, access
+These functions accept already selected, loaded xarray objects, those of
+Chauvenet's criterion NumPy arrays. They do not parse CASA syntax, access
 storage, or construct GraphVIPER workflows; those responsibilities belong to
 the node-task and distributed-application layers.
 """
 
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
+    chauvenet_limits,
     chauvenet_sample,
 )
 from astroviper.processing_functions.image_analysis.statistics.reductions import (
@@ -33,6 +34,7 @@ from astroviper.processing_functions.image_analysis.statistics.reductions import
 __all__ = [
     "DEFAULT_STATISTICS",
     "STATISTIC_FUNCTIONS",
+    "chauvenet_limits",
     "chauvenet_sample",
     "create_statistics_state",
     "finalize_statistics_state",
