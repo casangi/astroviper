@@ -25,6 +25,7 @@ from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
 from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
     OF_AVERAGED_CHANNELS,
+    OF_SMOOTHED_CHANNELS,
 )
 
 # Pixels beyond the image, not at their centres, and I, Q, U, V in Jy.
@@ -157,9 +158,14 @@ def test_the_image_of_a_field_with_strong_sources_outside():
     assert without["residual"].max() > 1e-3 and without["model"].max() > 1e-2, without
 
 
-def test_a_known_source_with_the_effects_of_measured_data():
-    """In March, with channels of 10 MHz and integrations of 10 s, in each of which the equal
-    antennas move by 1 arcmin."""
+@pytest.mark.parametrize(
+    "effects, channel_width",
+    [(OF_AVERAGED_CHANNELS, 1e7), (OF_SMOOTHED_CHANNELS, 4e6)],
+    ids=["averaged channels", "smoothed channels"],
+)
+def test_a_known_source_with_the_effects_of_measured_data(effects, channel_width):
+    """In March, with averaged channels of 10 MHz or smoothed ones of 4 MHz, and integrations
+    of 10 s, in each of which the equal antennas move by 1 arcmin."""
     observed = field.observe(
         beam_model_map=(1,) * 9,
         n_time=3,
@@ -167,12 +173,13 @@ def test_a_known_source_with_the_effects_of_measured_data():
         sources=[POINT],
         pointing_error=0.0,
         vertical_spread=0.0,
-        channel_width=1e7,
+        channel_width=channel_width,
+        hanning_smoothing="hanning_smoothing" in effects,
         integration_time=10.0,
         scan_rate=[0.08 * field.ARCMIN, 0.06 * field.ARCMIN],
     )
     left = []
-    for data_effects in (OF_AVERAGED_CHANNELS, None):
+    for data_effects in (effects, None):
         ps_xdt = {"ms_0": observed.copy(deep=True)}
         add_data_effects(ps_xdt, "base", data_effects)
         subtract_sky_components(

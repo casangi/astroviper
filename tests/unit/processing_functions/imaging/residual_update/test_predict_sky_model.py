@@ -34,6 +34,10 @@ from astroviper.processing_functions.visibility_prediction.point_source_list imp
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import mosaic_test_data as data
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+    OF_SMOOTHED_CHANNELS,
+)
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
 ARCMIN = np.pi / 180 / 60
@@ -249,11 +253,18 @@ def test_listed_point_sources_are_those_of_the_exact_interferometer(basis):
 
 
 @pytest.mark.parametrize("basis", ["circular", "linear"])
-def test_a_listed_source_and_its_pixel_have_the_same_effects_of_measured_data(basis):
-    """In March, with channels of 10 MHz and integrations of 10 s, in each of which the equal
-    antennas move by 1 arcmin. Two channels of the data belong to the first one of the
-    image. The beam models have a frequency at 3.1 GHz, where their slope makes a step: no
-    channel of the data has it inside."""
+@pytest.mark.parametrize(
+    "effects, channel_width",
+    [(OF_AVERAGED_CHANNELS, 1e7), (OF_SMOOTHED_CHANNELS, 4e6)],
+    ids=["averaged channels", "smoothed channels"],
+)
+def test_a_listed_source_and_its_pixel_have_the_same_effects_of_measured_data(
+    basis, effects, channel_width
+):
+    """In March, with averaged channels of 10 MHz or smoothed ones of 4 MHz, and integrations
+    of 10 s, in each of which the equal antennas move by 1 arcmin. Two channels of the data
+    belong to the first one of the image. The beam models have a frequency at 3.1 GHz, where
+    their slope makes a step: no channel of the data has it inside."""
     source = field.SOURCES[0]
     observed = field.observe(
         basis,
@@ -264,7 +275,8 @@ def test_a_listed_source_and_its_pixel_have_the_same_effects_of_measured_data(ba
         sources=[source],
         pointing_error=0.0,
         vertical_spread=0.0,
-        channel_width=1e7,
+        channel_width=channel_width,
+        hanning_smoothing="hanning_smoothing" in effects,
         integration_time=10.0,
         scan_rate=[0.08 * ARCMIN, 0.06 * ARCMIN],
     )
@@ -280,7 +292,6 @@ def test_a_listed_source_and_its_pixel_have_the_same_effects_of_measured_data(ba
         np.testing.assert_allclose(*found, rtol=0.0, atol=1e-12)
         return np.abs(found[0] - observed.VISIBILITY.values).max()
 
-    effects = ["aberration", "channel_width", "integration_time", "beam_motion"]
     with_effects, without = largest_error(effects), largest_error(None)
     assert with_effects < 1e-5 and without > 1e-3, (with_effects, without)
 
