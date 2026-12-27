@@ -201,6 +201,25 @@ def test_an_error_in_the_middle_of_a_run(one_source, tmp_path, monkeypatch):
     assert list(left.group_keys()) == []
 
 
+def test_image_channels_without_a_valid_sample(one_source, tmp_path):
+    """One of the two is enough for the source. Without both the run ends with an error, and
+    no cache is left."""
+    ps_store = str(shutil.copytree(one_source["ps_store"], tmp_path / "field.ps.zarr"))
+    flag = zarr.open_group(ps_store, mode="r+", use_consolidated=False)["first/FLAG"]
+    flag[:, :, 1] = True
+    image_xds, result = image(one_source, tmp_path, ps_store=ps_store)
+    error = abs(image_xds.SKY_RESTORED_FLAT_SKY.values[0, 0, :, *PIXEL] - STOKES)
+    assert (error < 3e-4).all()
+    n_valid = result["chi_squared_xds"].N_VALID.values[-1]
+    assert n_valid[0] == 0 < n_valid[1]
+
+    flag[:] = True
+    with pytest.raises(ValueError, match="no selected channel has positive effective"):
+        image(one_source, tmp_path, ps_store=ps_store, overwrite=True)
+    left = zarr.open_group(tmp_path / "field.img.zarr", mode="r")
+    assert list(left.group_keys()) == []
+
+
 def test_a_known_source_is_not_in_the_image(one_source, tmp_path):
     """The antennas see it through their beams, and nothing of it is left in the data."""
     sources = ((PIXEL, (STOKES,)),)

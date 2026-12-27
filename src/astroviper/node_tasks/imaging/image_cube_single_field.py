@@ -909,9 +909,9 @@ def image_cube_single_field(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.

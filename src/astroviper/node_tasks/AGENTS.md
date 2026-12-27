@@ -58,3 +58,19 @@ and `wideband_primary_beam_memory_mode`.
 
 `utils/io/continuum_cache.py` has the names of the caches and the policy. The
 constant `caches` of an imager tells which ones it uses.
+
+The imager with `beam_models` does not have these parameters. Its nodes
+(`imaging/image_continuum_wide_field.py`) keep all of it in the image store:
+
+| Cache | Written by | Read by |
+| --- | --- | --- |
+| `imaging_weights` | Setup, but not natural weights, which each task makes again | Residual update |
+| `region_weights` | Setup | PSFs of the regions |
+| `region_functions` | PSFs of the regions | Model update |
+| `clean_mask` | The application (the mask of the user), model update (the automatic one) | Model update |
+| `residual` | Model update | Next model update, the last node |
+| `sky_model` | Model update, if a sky model has more than 50 MB. A smaller one goes through the graph | Residual update, next model update, the last node |
+
+The entries of the last three have the number of their residual update in their names. So a
+model update that failed can run again: it still finds what the last one has left. The
+application removes them when the next graph has ended.

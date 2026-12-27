@@ -127,9 +127,9 @@ def continuum_wide_field_setup_node(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -518,8 +518,10 @@ def residual_update_continuum_wide_field_node(
     It calls
     :func:`~astroviper.processing_functions.imaging.residual_update_continuum_wide_field.residual_update_continuum_wide_field`
     for one block of the data after the other: a part of the data channels of one image
-    channel (``n_data_blocks`` of ``image_channels``). The result does not depend on the
-    blocks, up to the rounding.
+    channel (``n_data_blocks`` of ``image_channels``). With the gridder
+    ``"direct_fourier_transform"`` the result does not depend on the blocks, up to the
+    rounding. The others divide the grid of each block by a sum of their kernel, so it changes
+    by a part of the error of the kernel.
 
     Parameters
     ----------
@@ -544,9 +546,9 @@ def residual_update_continuum_wide_field_node(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
