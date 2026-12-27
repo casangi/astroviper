@@ -891,7 +891,9 @@ def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
 def _known_sky_section(
     tmp_path,
     model_scale,
-    primary_beam=True,
+    primary_beam=0.5,
+    cycle_control_params=None,
+    labels=("I",),
     n=16,
     restored=False,
     fft_backend="scipy",
@@ -899,7 +901,7 @@ def _known_sky_section(
 ):
     """The known sky section of a 2-channel I, Q cube whose model is
     ``model_scale`` times the flat sky (2 Jy in the centre pixel), with a
-    primary beam of 0.5 and a residual of 0.01 Jy/beam."""
+    configurable primary beam (default 0.5) and a residual of 0.01 Jy/beam."""
     from xradio.image import make_empty_sky_image
 
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
@@ -941,8 +943,8 @@ def _known_sky_section(
         corrected[:, :, 0, 8, 8] = 2.02
         img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = (dims, corrected)
         available.add("sky_primary_beam_corrected_restored")
-    if primary_beam:
-        img_xds["PRIMARY_BEAM"] = (dims, np.full(model.shape, 0.5))
+    if primary_beam is not None:
+        img_xds["PRIMARY_BEAM"] = (dims, np.broadcast_to(primary_beam, model.shape))
         available.add("primary_beam")
     store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
     document = _Document()
@@ -951,9 +953,10 @@ def _known_sky_section(
         store,
         "zarr",
         available,
-        _known_sky(tmp_path / "known.img.zarr", n, 1.0),
+        _known_sky(tmp_path / "known.img.zarr", n, 1.0, labels=labels),
         fft_backend,
         processing_function_threads,
+        cycle_control_params=cycle_control_params,
     )
     return document.calls
 
@@ -1007,15 +1010,77 @@ def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch
     assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
 
 
-def test_known_sky_of_an_empty_model_without_a_primary_beam(tmp_path):
-    """No model: |F| reaches 1 at the peak. Without a primary beam the known
-    sky is taken as given (2 Jy/beam at the peak)."""
-    calls = _known_sky_section(tmp_path, 0.0, primary_beam=False)
+def test_known_sky_of_an_empty_model(tmp_path):
+    calls = _known_sky_section(tmp_path, 0.0)
     assert "flat-sky convention" in calls[0][1]
     row = calls[3][2].iloc[0]
     assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
     assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(1.99)
     assert row["largest |F|"] == pytest.approx(1.0)
+
+
+def test_known_sky_requires_the_saved_primary_beam(tmp_path):
+    assert _known_sky_section(tmp_path, 1.0, primary_beam=None) == [
+        ("note", "No comparison with the known sky: primary_beam not written.")
+    ]
+
+
+def test_known_sky_requires_pixels_above_cutoff(tmp_path):
+    assert _known_sky_section(
+        tmp_path, 1.0, cycle_control_params={"primary_beam_limit": 0.5}
+    ) == [("note", "No finite known-sky reference inside PB > 0.5.")]
+
+
+def test_known_sky_errors_and_reference_use_each_planes_pb_support(
+    tmp_path, monkeypatch
+):
+    from astroviper.distributed_applications.reports import report_plots
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        elliptical_gaussian_kernel,
+    )
+
+    # The 2 Jy point source is exactly at the cutoff. Only a different pixel
+    # in its convolved wing is supported in each channel. Q has no support.
+    pb = np.full((1, 2, 2, 16, 16), 0.1)
+    pb[:, :, 0, 8, 8] = 0.4
+    pb[:, :, 0, 7, 8] = np.nan
+    positions = [(8, 9), (10, 8)]
+    for channel, (l_index, m_index) in enumerate(positions):
+        pb[0, channel, 0, l_index, m_index] = 0.41
+
+    maps = []
+
+    def capture(planes, **kwargs):
+        maps.append(planes.values.copy())
+
+    monkeypatch.setattr(report_plots, "plot_stokes_images", capture)
+    calls = _known_sky_section(
+        tmp_path,
+        0.5,
+        primary_beam=pb,
+        labels=("I", "Q"),
+        cycle_control_params={"primary_beam_limit": 0.4},
+    )
+    reference = 2 * elliptical_gaussian_kernel(16, 16, 3.0, 2.0, 0.3, np.float64)
+    for position in positions:
+        index = (0, *position)
+        assert maps[0][index] == pytest.approx(reference[position])
+        assert maps[1][index] == pytest.approx(abs(0.01 - 0.5 * reference[position]))
+        # Each channel has its own peak in support, even when its wing is faint.
+        assert maps[2][index] == pytest.approx(0.5)
+    for values in maps:
+        np.testing.assert_array_equal(np.isfinite(values), (pb[0] > 0.4).any(axis=0))
+    frame = calls[-1][2]
+    peak = max(reference[pos] for pos in positions)
+    assert frame.loc["I", "peak of known sky * beam (Jy/beam)"] == pytest.approx(peak)
+    assert frame.loc["I", "peak of restored (Jy/beam)"] == pytest.approx(
+        0.5 * peak + 0.01
+    )
+    assert frame.loc[
+        "I", "largest |restored - known sky * beam| (Jy/beam)"
+    ] == pytest.approx(max(abs(0.01 - 0.5 * reference[pos]) for pos in positions))
+    assert frame.loc["I", "largest |F|"] == pytest.approx(0.5)
+    assert frame.loc["Q"].isna().all()
 
 
 def test_known_sky_on_another_grid_is_noted(tmp_path):
@@ -1029,15 +1094,21 @@ def test_known_sky_on_another_grid_is_noted(tmp_path):
     ]
 
 
-def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
+@pytest.mark.parametrize("output_image_format", ["zarr", "fits"])
+def test_report_compares_the_run_with_the_known_sky(
+    processing_set, tmp_path, output_image_format
+):
     """report_known_sky_image reaches the report: the 1 Jy point source the
     processing set was simulated from, on the image grid."""
     known = _known_sky(tmp_path / "known.img.zarr", 64, 8.0, flux=1.0)
     result = _image(
         processing_set,
-        str(tmp_path / "cube.img.zarr"),
+        str(tmp_path / f"cube.img.{output_image_format}"),
+        io_engine="chunk",
+        output_image_format=output_image_format,
         report="html",
         report_known_sky_image=known,
+        cycle_control_params={**CYCLE_CONTROL_PARAMS, "primary_beam_limit": 0.37},
     )
     import html
 
@@ -1047,6 +1118,7 @@ def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
         "a perfect deconvolution",
         "The largest absolute difference over the channels of the flat-sky restored image",
         "The largest |F| over the channels",
+        "Both the error and the reference peak use PB > 0.37",
         "The run's images against the known sky",
     ):
         assert caption in text, caption
