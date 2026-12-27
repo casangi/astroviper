@@ -1647,9 +1647,10 @@ def _text_on_the_choice(layout, shared):
     return f"{text}."
 
 
-def _text_on_the_pixels(shared):
-    """Which pixels of the images are compared, to follow "of"."""
-    text = "all pixels that every run has"
+def _text_on_the_pixels(shared, where):
+    """Which pixels of the images are compared, to follow "of". Which channels these are is
+    told by ``where``. Each has its own pixels, those with its primary beam."""
+    text = f"all pixels{where} that every run has"
     if shared.primary_beam_limit > 0:
         text += f", with a primary beam of at least {shared.primary_beam_limit:g}"
     return text
@@ -1776,7 +1777,7 @@ def _add_summary(document, layout, runs, shared):
         for plane, *of_plane in zip(planes, largest.T, in_noise.T, strict=True)
         if np.isfinite(of_plane[0]).all()
     ]
-    pixels = _text_on_the_pixels(shared)
+    pixels = _text_on_the_pixels(shared, where)
     if texts:
         document.text(f"Largest {name}s as parts of the peak: {'; '.join(texts)}.")
         document.figure(
@@ -1789,7 +1790,7 @@ def _add_summary(document, layout, runs, shared):
                 "The errors of the runs against the true sky"
                 if layout.known_sky
                 else f"The differences from {runs[0].name!r}",
-                f"{sentence(pixels)}{where}.",
+                f"{sentence(pixels)}.",
                 " ".join(filter(None, explanation)),
                 layout.symbol,
                 in_noise,
@@ -1801,7 +1802,7 @@ def _add_summary(document, layout, runs, shared):
         layout,
         compared,
         errors,
-        f"Of {pixels}{where}. {_text_on_the_shared_noise(shared, runs)}".rstrip(),
+        f"Of {pixels}. {_text_on_the_shared_noise(shared, runs)}".rstrip(),
     )
 
 

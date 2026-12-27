@@ -326,8 +326,8 @@ def test_a_channel_without_data_in_one_run(tmp_path, report_figures, with_true_s
     assert (
         "'One': Channel 1 (3.1 GHz) has no data. The comparison leaves it out" in text
     )
-    pixels = "all pixels that every run has, with a primary beam of at least 0.2"
-    assert f"Of {pixels} (of the 1 channel with data)." in text
+    pixels = "all pixels (of the 1 channel with data) that every run has"
+    assert f"Of {pixels}, with a primary beam of at least 0.2." in text
     tables = html_tables(path)
     (different,) = (t for t in tables if "Channels without data" in t.get("", ()))
     row = different[""].index("Channels without data")
@@ -643,7 +643,8 @@ def test_runs_with_other_limits_of_the_primary_beam(tmp_path):
         rtol=0.01,
     )
     text = _page(path)
-    assert "with a primary beam of at least 0.2 in all channels." in text
+    pixels = "all pixels in all channels that every run has"
+    assert f"Of {pixels}, with a primary beam of at least 0.2." in text
 
 
 def test_runs_of_data_without_noise(tmp_path, report_figures):
