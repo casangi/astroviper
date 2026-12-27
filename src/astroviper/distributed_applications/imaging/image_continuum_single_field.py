@@ -2552,7 +2552,9 @@ def image_continuum_single_field(
         support, MVC channel correction and spectral fitting, and final
         model-first PB-corrected restoration. Pixels below this limit are
         excluded from cleaning and blanked with NaN in the corrected product.
-        This corresponds to CASA ``pblimit`` / ``pbmask``.
+        This corresponds to CASA ``pblimit`` / ``pbmask``. ``None`` (default) is
+        0.2, or with ``beam_models`` the value in ``cycle_control_params``, 0.05
+        without one.
     instrument_polarization_basis : str
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the
@@ -3450,8 +3452,8 @@ def image_continuum_single_field(
         run that ends without reaching its ``threshold``, for example by ``max_cycles``, has
         the best one, too
         (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_taylor_sky`).
-        ``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all
-        Stokes planes and Taylor terms
+        ``PRIMARY_BEAM`` is the effective primary beam of the whole band and, in a mosaic,
+        of all pointings, one for all Stokes planes and Taylor terms
         (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).
         The sky model and the apparent restored terms are the terms of the sky times this
         beam, and the primary beam corrected ones are those of the sky.
@@ -3465,11 +3467,12 @@ def image_continuum_single_field(
         ``measurement_equation`` and ``taylor_terms`` of the image tell what the images are,
         how far the beams were used, and what was assumed.
         The visibilities must be corrected for the parallactic angle of each antenna at the
-        phase centre, which must be one, at the centre of the image. A sample counts as
-        flagged if in one correlation its weight is not positive or its visibility not
-        finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the
-        cells of the image are too large. A gridder without the ``w`` term is refused if
-        ``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.
+        phase centre, which must be one, at the centre of the image.
+        A sample counts as flagged if in one correlation its weight is not positive or its
+        visibility not finite, if its ``uvw`` is not finite, or if it is beyond the uv grid
+        because the cells of the image are too large. A gridder without the ``w`` term is
+        refused if ``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky
+        model can use.
         The time of the sum is proportional to the visibilities times the pixels that it
         takes, about 2e7 of these products in a second for one thread of the reference
         kernel and 6e8 for one of the fast one (``vis`` of ``kernels``): give a
@@ -3478,10 +3481,10 @@ def image_continuum_single_field(
         ``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,
         ``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their
         default values, and ``image_params`` no key of a round primary beam: these belong to
-        the imagers without beam models. What the nodes keep between two graphs lies in
-        ``image_store`` and is removed at the end, also after an error. With the Jones
-        matrices in the gridder (``mueller_selection``) this has their tables, too, for each
-        image channel.
+        the imagers without beam models.
+        What the nodes keep between two graphs lies in ``image_store`` and is removed at the
+        end, also after an error. With the Jones matrices in the gridder
+        (``mueller_selection``) this has their tables, too, for each image channel.
     beam_model_map : dict of int, sequence of int, or None, optional
         Number in ``beam_models`` of the beam model of each antenna:
         ``{antenna name: number}``, or a list in the order of the antennas of the data.
@@ -3959,7 +3962,10 @@ def run_continuum_imaging(
 ):
     """Run an application that makes a continuum image, with one imager.
 
-    The body of :func:`image_continuum_single_field`, which hands over all its arguments.
+    The body of :func:`image_continuum_single_field`, which hands over all its arguments, and
+    of
+    :func:`~astroviper.distributed_applications.imaging.image_continuum_mosaic.image_continuum_mosaic`,
+    which has a part of them.
 
     Parameters
     ----------
@@ -3973,9 +3979,12 @@ def run_continuum_imaging(
     Returns
     -------
     dict
-        As for :func:`image_continuum_single_field`.
+        As for :func:`image_continuum_single_field`, and ``"phase_centers"`` for a mosaic.
     """
-    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imaging_mode,
+    )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         complete_cycle_control_params,
     )
@@ -3985,6 +3994,7 @@ def run_continuum_imaging(
         processing_function_threads, "dask"
     )
     uses_beam_models = IMAGERS[imager].uses_beam_models
+    mode = imaging_mode(imager)
     if primary_beam_limit is None and uses_beam_models:
         primary_beam_limit = complete_cycle_control_params(cycle_control_params, True)[
             "primary_beam_limit"
@@ -3993,12 +4003,9 @@ def run_continuum_imaging(
         primary_beam_limit = 0.2
 
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_config,
-        )
+        from astroviper.processing_functions.imaging.config_check import check_config
 
-        check_config(locals(), mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
+        check_config(locals(), mode=mode, require_complete=True)
 
     from astroviper.utils.io.image_store import check_image_output_destination
 
@@ -4051,7 +4058,6 @@ def run_continuum_imaging(
     clean_mask_array = load_clean_mask(clean_mask, image_params["image_size"])
 
     from astroviper.processing_functions.imaging.config_check.common import (
-        CONTINUUM_SINGLE_FIELD,
         imaging_weighting_scope,
     )
 
@@ -4190,7 +4196,7 @@ def run_continuum_imaging(
         ps_xdt,
         locals(),
         image_params=image_params,
-        mode=CONTINUUM_SINGLE_FIELD,
+        mode=mode,
         timing=timing_distributed_application,
     )
     img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}

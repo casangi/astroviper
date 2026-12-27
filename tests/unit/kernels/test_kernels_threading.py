@@ -95,6 +95,7 @@ CHAIN = {
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ): KEYWORD,
+    (f"{DA}/imaging/image_continuum_mosaic.py", "image_continuum_mosaic"): KEYWORD,
     (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): KEYWORD,
     (
         f"{DA}/imaging/continuum_wide_field_cycles.py",
@@ -941,6 +942,7 @@ ROOTS = {
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ),
+    (f"{DA}/imaging/image_continuum_mosaic.py", "image_continuum_mosaic"),
     (
         f"{DA}/imaging/image_cube_single_field_delphi.py",
         "image_cube_single_field_delphi",

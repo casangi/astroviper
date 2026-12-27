@@ -123,6 +123,7 @@ def _target_files():
         "distributed_applications/imaging/point_spread_function_cube_single_field.py",
         "node_tasks/imaging/point_spread_function_cube_single_field.py",
         "distributed_applications/imaging/image_continuum_single_field.py",
+        "distributed_applications/imaging/image_continuum_mosaic.py",
         "node_tasks/imaging/image_cube_single_field.py",
         "node_tasks/imaging/image_cube_mosaic.py",
         "node_tasks/imaging/image_continuum_single_field.py",
@@ -188,12 +189,15 @@ def _target_files():
     return [root / r for r in rel]
 
 
-# The application and the node task of a mosaic have the parameters of those of one field.
+# The applications and the node task of a mosaic have the parameters of those of one field.
 # Their texts come from the docstring in the second file, which is synced first. A key
 # "image_cube_mosaic.<parameter name>" of a registry gives a mosaic its own text.
 _TEXTS_FROM = {
     "distributed_applications/imaging/image_cube_mosaic.py": (
         "distributed_applications/imaging/image_cube_single_field.py"
+    ),
+    "distributed_applications/imaging/image_continuum_mosaic.py": (
+        "distributed_applications/imaging/image_continuum_single_field.py"
     ),
     "node_tasks/imaging/image_cube_mosaic.py": (
         "node_tasks/imaging/image_cube_single_field.py"
@@ -219,7 +223,9 @@ def _parameter_texts(path):
     # written, because the descriptions go into another docstring.
     docstring = ast.get_source_segment(source, function.body[0].value)[3:-3]
     docstring = inspect.cleandoc(docstring)
-    section = docstring.split("Parameters\n----------\n")[1].split("\n\nReturns\n")[0]
+    section = docstring.split("Parameters\n----------\n")[1]
+    # Up to the next title with a line below it.
+    section = re.split(r"\n\n\S.*\n-{3,}\n", section)[0]
     # What stands before the first name, and then in turn a name and its description.
     _, *entries = re.split(r"^(\w+) *:.*\n", section, flags=re.MULTILINE)
     return {

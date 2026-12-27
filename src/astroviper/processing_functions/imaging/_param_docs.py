@@ -73,12 +73,19 @@ _CONTINUUM_IMAGE_PARAMS_DOC = (
 )
 
 # With beam models, for the user of the application.
-_TAYLOR_TERMS_DOC = (
-    "With ``beam_models``, ``frequency_coords`` gives only the band: each channel of the\n"
-    "data that is nearest to one of these frequencies is used, and the application makes\n"
-    "the image channels itself. ``direction_reference`` is by default that of the phase\n"
-    "centre of the data. ``n_taylor_terms`` is 1 to 4 then, and the terms are\n"
-    "those of the sky without the primary beam. They describe spectra that are smooth\n"
+_CONTINUUM_VARIABLES_KEEP_DOC = (
+    'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
+    '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
+    "Restoration automatically retains its selected restored Taylor\n"
+    'products, the derived ``"alpha"``, ``"alpha_error"``, and, when\n'
+    'available, ``"beta"``, and ``"beam_fit_params_sky_restored"``, the beam\n'
+    "the restore applied; with a ``restoring_beam`` also\n"
+    '``"beam_fit_params_point_spread_function"``.\n'
+    "Restored and spectral products require ``restore=True``. Alpha products\n"
+    "require at least two Taylor terms; beta requires at least three.\n"
+)
+_SPECTRA_OF_TAYLOR_TERMS_DOC = (
+    "They describe spectra that are smooth\n"
     "over the band. The residual reaches 1e-6 of the brightest source only if the sky is\n"
     "such a polynomial. A power law with a spectral index of -0.7 over 2 to 4 GHz differs\n"
     "from two terms by 2 per cent of the flux, from three terms by 0.3 per cent and from\n"
@@ -101,6 +108,25 @@ _TAYLOR_TERMS_DOC = (
     "Q and U do not measure the rotation measure: for stronger rotation image a part of\n"
     "the band, or a cube with wide channels, and use rotation measure synthesis. More\n"
     "terms need more signal: the third term has about 30 times the noise of the image."
+)
+_TAYLOR_TERMS_DOC = (
+    "With ``beam_models``, ``frequency_coords`` gives only the band: each channel of the\n"
+    "data that is nearest to one of these frequencies is used, and the application makes\n"
+    "the image channels itself. ``direction_reference`` is by default that of the phase\n"
+    "centre of the data. ``n_taylor_terms`` is 1 to 4 then, and the terms are\n"
+    "those of the sky without the primary beam. " + _SPECTRA_OF_TAYLOR_TERMS_DOC
+)
+_CONTINUUM_MOSAIC_IMAGE_PARAMS_DOC = (
+    _MOSAIC_IMAGE_PARAMS_DOC + "\n"
+    "A continuum image also needs ``n_taylor_terms`` (CASA ``nterms``), 1 to 4, and\n"
+    "``reference_frequency`` in Hz. ``frequency_coords`` gives only the band: each channel\n"
+    "of the data that is nearest to one of these frequencies is used, and the application\n"
+    "makes the image channels itself. ``spectral_reference`` is the spectral frame\n"
+    '(default ``"lsrk"``). ``taylor_variable`` is the variable ``x`` of the Taylor terms:\n'
+    '``"frequency"`` (default), ``nu / reference_frequency - 1``, or ``"log_frequency"``,\n'
+    "``ln(nu / reference_frequency)``. The keys of a round primary beam are refused.\n"
+    "The terms are those of the sky without the primary beam.\n"
+    + _SPECTRA_OF_TAYLOR_TERMS_DOC
 )
 
 _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
@@ -576,15 +602,15 @@ _CONTINUUM_BEAM_MODELS_DOC = (
     "centre\n"
     "(:class:`~astroviper.processing_functions.imaging.imager_continuum_mvc_mosaic.ImagerContinuumMvcMosaic`)."
 )
-_CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
+_FORMS_OF_BEAM_MODELS_DOC = (
     "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
     "(:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic\n"
     "dicts, beam polynomial datasets and aperture (Zernike) models, which have a full\n"
     "Jones matrix. An aperture model can be given as its path, too: ``<name>.arm.zarr``\n"
     "for the default model of a store, or ``<name>.arm.zarr/<model>``. Give paths where\n"
     "you can: a dataset goes to every task through the graph, and a path is opened there.\n"
-    "``None`` (default): no beam enters the prediction of the visibilities, and the\n"
-    "primary beam is that of ``image_params``.\n"
+)
+_TAYLOR_SKY_WITH_BEAM_MODELS_DOC = (
     "With beam models every pixel of the sky model is a point source. Its visibilities\n"
     "are the exact sum, in each channel of the data with its own beams and with the flux\n"
     "that the Taylor terms have there: through the Jones matrices of the two antennas,\n"
@@ -606,8 +632,8 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "run that ends without reaching its ``threshold``, for example by ``max_cycles``, has\n"
     "the best one, too\n"
     "(:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_taylor_sky`).\n"
-    "``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all\n"
-    "Stokes planes and Taylor terms\n"
+    "``PRIMARY_BEAM`` is the effective primary beam of the whole band and, in a mosaic,\n"
+    "of all pointings, one for all Stokes planes and Taylor terms\n"
     "(:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).\n"
     "The sky model and the apparent restored terms are the terms of the sky times this\n"
     "beam, and the primary beam corrected ones are those of the sky.\n"
@@ -620,24 +646,44 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "sources with 12 % linear polarization 1.6e-3 of the brightest one. The attributes\n"
     "``measurement_equation`` and ``taylor_terms`` of the image tell what the images are,\n"
     "how far the beams were used, and what was assumed.\n"
-    "The visibilities must be corrected for the parallactic angle of each antenna at the\n"
-    "phase centre, which must be one, at the centre of the image. A sample counts as\n"
-    "flagged if in one correlation its weight is not positive or its visibility not\n"
-    "finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the\n"
-    "cells of the image are too large. A gridder without the ``w`` term is refused if\n"
-    "``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.\n"
+)
+_SAMPLES_WITH_BEAM_MODELS_DOC = (
+    "A sample counts as flagged if in one correlation its weight is not positive or its\n"
+    "visibility not finite, if its ``uvw`` is not finite, or if it is beyond the uv grid\n"
+    "because the cells of the image are too large. A gridder without the ``w`` term is\n"
+    "refused if ``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky\n"
+    "model can use.\n"
     "The time of the sum is proportional to the visibilities times the pixels that it\n"
     "takes, about 2e7 of these products in a second for one thread of the reference\n"
     "kernel and 6e8 for one of the fast one (``vis`` of ``kernels``): give a\n"
     "``threshold`` of some times the noise, or a mask.\n"
-    "``mvc_model_update_approximation``, ``weight_memory_mode``,\n"
+)
+_CACHES_WITH_BEAM_MODELS_DOC = (
+    "What the nodes keep between two graphs lies in ``image_store`` and is removed at the\n"
+    "end, also after an error. With the Jones matrices in the gridder\n"
+    "(``mueller_selection``) this has their tables, too, for each image channel."
+)
+_CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
+    _FORMS_OF_BEAM_MODELS_DOC
+    + "``None`` (default): no beam enters the prediction of the visibilities, and the\n"
+    "primary beam is that of ``image_params``.\n"
+    + _TAYLOR_SKY_WITH_BEAM_MODELS_DOC
+    + "The visibilities must be corrected for the parallactic angle of each antenna at the\n"
+    "phase centre, which must be one, at the centre of the image.\n"
+    + _SAMPLES_WITH_BEAM_MODELS_DOC
+    + "``mvc_model_update_approximation``, ``weight_memory_mode``,\n"
     "``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,\n"
     "``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their\n"
     "default values, and ``image_params`` no key of a round primary beam: these belong to\n"
-    "the imagers without beam models. What the nodes keep between two graphs lies in\n"
-    "``image_store`` and is removed at the end, also after an error. With the Jones\n"
-    "matrices in the gridder (``mueller_selection``) this has their tables, too, for each\n"
-    "image channel."
+    "the imagers without beam models.\n" + _CACHES_WITH_BEAM_MODELS_DOC
+)
+_CONTINUUM_MOSAIC_BEAM_MODELS_DOC = (
+    _FORMS_OF_BEAM_MODELS_DOC
+    + _TAYLOR_SKY_WITH_BEAM_MODELS_DOC
+    + "The visibilities must be corrected for the parallactic angle of each antenna at the\n"
+    "phase centre of the time.\n"
+    + _SAMPLES_WITH_BEAM_MODELS_DOC
+    + _CACHES_WITH_BEAM_MODELS_DOC
 )
 _CONTINUUM_NODE_BEAM_MODELS_DOC = (
     "Beams of the antennas, as the application takes them: analytic dicts, beam\n"
@@ -1338,6 +1384,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC + "\n" + _TAYLOR_TERMS_DOC
     ),
+    "image_continuum_mosaic.image_params": _CONTINUUM_MOSAIC_IMAGE_PARAMS_DOC,
     "residual_update_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
@@ -1370,10 +1417,13 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         + " With ``beam_models`` the frequency channel of a\n"
         "density is an image channel, a group of channels of the data (``beam_models``)."
     ),
-    "image_cube_mosaic.imaging_weights_params": (
-        '``weighting`` must be ``"natural"``. The other weightings are not\n'
-        "implemented for a mosaic."
-    ),
+    **{
+        f"{application}.imaging_weights_params": (
+            '``weighting`` must be ``"natural"``. The other weightings are not\n'
+            "implemented for a mosaic."
+        )
+        for application in ("image_cube_mosaic", "image_continuum_mosaic")
+    },
     "continuum_mode": _CONTINUUM_MODE_DOC,
     "imager": (
         "Registry name of the continuum imager (a key of\n"
@@ -1429,6 +1479,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "continuum_wide_field_setup.beam_models": _CONTINUUM_BEAM_MODELS_DOC,
     "image_continuum_single_field.beam_models": _CONTINUUM_APPLICATION_BEAM_MODELS_DOC,
+    "image_continuum_mosaic.beam_models": _CONTINUUM_MOSAIC_BEAM_MODELS_DOC,
     **{
         f"{function}.beam_models": _CONTINUUM_NODE_BEAM_MODELS_DOC
         for function in _WIDE_FIELD_CONTINUUM_NODES
@@ -1585,8 +1636,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``make_wide_field_products`` also ``"aw_projection"`` and\n'
         '``"a_projection"``.'
     ),
-    "image_cube_mosaic.gridder": _MOSAIC_GRIDDER_DOC,
-    "image_cube_mosaic.gridding_kernel_params": _MOSAIC_GRIDDING_KERNEL_PARAMS_DOC,
+    **{
+        f"{application}.{name}": description
+        for application in ("image_cube_mosaic", "image_continuum_mosaic")
+        for name, description in (
+            ("gridder", _MOSAIC_GRIDDER_DOC),
+            ("gridding_kernel_params", _MOSAIC_GRIDDING_KERNEL_PARAMS_DOC),
+        )
+    },
     "make_undeconvolved_image_continuum_single_field.gridder": (
         _UNDECONVOLVED_IMAGE_GRIDDER_DOC
     ),
@@ -2104,6 +2161,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``"hogbom"`` has one thread only.'
     ),
     "image_continuum_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
+    "image_continuum_mosaic.deconvolver": _WIDE_FIELD_CONTINUUM_DECONVOLVER_DOC,
     "check_continuum_model_products.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "residual_update_continuum_single_field.deconvolver": (_CONTINUUM_DECONVOLVER_DOC),
     "model_update_continuum_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
@@ -2363,17 +2421,14 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "convolved with the clean beam (the Gaussian fit to the PSF) plus the\n"
         "residual, written to the ``sky_restored`` (``SKY_RESTORED``) variable."
     ),
+    "image_continuum_mosaic.image_data_variables_keep": (
+        _CONTINUUM_VARIABLES_KEEP_DOC
+        + "``N_TAYLOR_TERMS`` is always written. Unavailable products are rejected before\n"
+        "anything is read or written."
+    ),
     "image_continuum_single_field.image_data_variables_keep": (
-        'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
-        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
-        "Restoration automatically retains its selected restored Taylor\n"
-        'products, the derived ``"alpha"``, ``"alpha_error"``, and, when\n'
-        'available, ``"beta"``, and ``"beam_fit_params_sky_restored"``, the beam\n'
-        "the restore applied; with a ``restoring_beam`` also\n"
-        '``"beam_fit_params_point_spread_function"``.\n'
-        "Restored and spectral products require ``restore=True``. Alpha products\n"
-        "require at least two Taylor terms; beta requires at least three.\n"
-        "MFS can retain the Taylor UV grids ``visibility`` and ``uv_sampling``;\n"
+        _CONTINUUM_VARIABLES_KEEP_DOC
+        + "MFS can retain the Taylor UV grids ``visibility`` and ``uv_sampling``;\n"
         "MVC cannot publish channel UV grids. Kept UV grids and normalizations\n"
         "are written and returned in the Stokes basis of the image. Unavailable\n"
         "products are rejected before input reads or graph construction."
@@ -2382,6 +2437,32 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``True`` (default): the restored Taylor terms, and with two terms or more the\n"
         "images of the spectral index. ``False``: only the images of the model and of\n"
         "the residual."
+    ),
+    "image_continuum_mosaic.restore": (
+        "If ``True`` write the restored Taylor terms that ``restoration_output`` selects.\n"
+        "With two terms or more also ``ALPHA``, the spectral index, and ``ALPHA_ERROR``, its\n"
+        "standard deviation from the noise of the restored terms, if the weights of the data\n"
+        "are 1 / variance: ``CHI_SQUARED / (2 N_VALID)`` in the ``chi_squared_xds`` of the\n"
+        "record is then near 1 at the end. With three terms or more also ``BETA``, the change\n"
+        "of the index with the frequency."
+    ),
+    "image_continuum_mosaic.restoration_output": (
+        '``"apparent"``: the terms of the sky times ``PRIMARY_BEAM``, with the same noise\n'
+        'everywhere (``SKY_RESTORED_FLAT_NOISE``). ``"primary_beam_corrected"`` (default):\n'
+        "the terms of the sky (``SKY_RESTORED_FLAT_SKY``), NaN where ``PRIMARY_BEAM`` is\n"
+        'below ``primary_beam_limit``. ``"both"``: both. Only with ``restore=True``.'
+    ),
+    "image_continuum_mosaic.primary_beam_limit": (
+        "Where ``PRIMARY_BEAM`` is below this value nothing is cleaned, and the corrected\n"
+        "images are NaN [CASA ``pblimit`` / ``pbmask``]. ``None`` (default): the value in\n"
+        "``cycle_control_params``, or 0.05. Two values that differ are refused."
+    ),
+    "image_continuum_mosaic.n_mapping_parallelism": (
+        'The number of tasks of a graph, as ``{"frequency": count}``: each task makes one\n'
+        "image channel or more. ``None`` (default), also as the count: as many tasks as the\n"
+        "memory of the workers allows, at most one for each Dask thread. A run that does not\n"
+        "fit into a worker is refused before anything is written (see Notes). With a ``count``\n"
+        "it starts, and the same message is a warning."
     ),
     "image_continuum_single_field.restore": (
         "If ``True`` restore every Taylor coefficient after deconvolution and\n"

@@ -250,9 +250,9 @@ def test_the_sums_for_the_terms_of_a_known_sky(one_source, tmp_path, monkeypatch
     prepare = cycles._prepare_run
 
     def keep_sums(*args):
-        img_xds, image_channels, params, stage_memory = prepare(*args)
+        img_xds, image_channels, params, *others = prepare(*args)
         params["keep_weight_sums"] = True
-        return img_xds, image_channels, params, stage_memory
+        return img_xds, image_channels, params, *others
 
     monkeypatch.setattr(cycles, "_prepare_run", keep_sums)
     controls = {**CONTROLS, "max_cycles": 0}

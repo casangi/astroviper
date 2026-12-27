@@ -109,6 +109,10 @@ There are two levels: the tasks of the graph, and the threads of one task.
   give `pointing="phase_center"` if the data have no pointing table; it is never
   assumed. `return_dict["phase_centers"]` tells where and when each Measurement Set
   observed, and how many of its integrations each image channel uses.
+- `image_continuum_mosaic` does the same for a continuum image. It hands over to
+  `run_continuum_imaging`, and has only the parameters of one field that have a choice with
+  `beam_models`; `_NOT_FOR_A_MOSAIC` has the values of the others. Give a new parameter of
+  `image_continuum_single_field` to one of the two.
 - `calculate_mapping_parallelism_for_cube_imaging` chooses the number of tasks from
   the memory of one task. `imaging/task_memory.py` has what a task needs beside its
   images: the model update and, with `beam_models`, the visibilities, the gridder, the

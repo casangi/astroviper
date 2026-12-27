@@ -24,6 +24,7 @@ PARAMETER_JSON = IMAGING / "parameter_json"
 #: {module: the functions its schema describes (toolviper's keys)}.
 SCHEMAS = {
     "find_continuum_ultra": ["find_continuum_ultra", "make_report"],
+    "image_continuum_mosaic": ["image_continuum_mosaic"],
     "image_continuum_single_field": ["image_continuum_single_field"],
     "image_cube_mosaic": ["image_cube_mosaic", "make_report"],
     "image_cube_single_field": ["image_cube_single_field", "make_report"],
@@ -101,6 +102,30 @@ def test_a_mosaic_has_the_parameters_of_one_field():
     gridders = {name for name, gridder in GRIDDERS.items() if gridder.applies_beam}
     assert set(parameters["gridder"]["allowed"]) == gridders
     assert mosaic["make_report"] == one_field["make_report"]
+
+
+def test_a_continuum_mosaic_has_parameters_of_one_field():
+    """Those that have a choice with the beams of the antennas. It differs in the gridders and
+    the deconvolver, and it needs the beams."""
+    names = ("image_continuum_mosaic", "image_continuum_single_field")
+    of_mosaic, of_one = (
+        inspect.signature(getattr(imaging, name)).parameters for name in names
+    )
+    assert list(of_mosaic) == [name for name in of_one if name in of_mosaic]
+    assert {
+        name for name in of_mosaic if of_mosaic[name].default != of_one[name].default
+    } == {"gridder", "deconvolver", "beam_models"}
+    parameters, of_one_field = (
+        json.loads((PARAMETER_JSON / f"{name}.param.json").read_text())[name]
+        for name in names
+    )
+    assert list(parameters) == [name for name in of_one_field if name in of_mosaic]
+    assert {
+        name for name, rule in parameters.items() if rule != of_one_field[name]
+    } == {"gridder", "beam_models"}
+    assert parameters["beam_models"] == {"required": True, "type": ["list"]}
+    gridders = {name for name, gridder in GRIDDERS.items() if gridder.applies_beam}
+    assert set(parameters["gridder"]["allowed"]) == gridders
 
 
 @pytest.mark.parametrize(

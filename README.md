@@ -74,15 +74,17 @@ pre-commit install          # installs ruff + nbstripout git hooks
 | `image_cube_single_field` | one phase centre | a cube; with `beam_models`, in full polarization with the beam, the pointing and the parallactic angle of each antenna |
 | `image_cube_mosaic` | many phase centres in one image, also an observation that scans | a cube with the beams of the antennas (`beam_models`) and the same noise everywhere |
 | `image_continuum_single_field` | one phase centre | one image of all channels, also with Taylor terms; with `beam_models`, in full polarization with the beams of the antennas in each channel |
+| `image_continuum_mosaic` | many phase centres in one image, also an observation that scans | the Taylor terms of all channels with the beams of the antennas (`beam_models`), one primary beam for the whole band and the same noise everywhere |
 
-All three are in `astroviper.distributed_applications.imaging`. An application images all fields and epochs that its
+All four are in `astroviper.distributed_applications.imaging`. An application images all fields and epochs that its
 processing set holds. To image a part of them, select it before.
 
-`image_cube_mosaic` cleans one image of all pointings. They share one uv grid, and the visibilities of the model
-are predicted for each antenna with its own beam and pointing. Its images `SKY_RESIDUAL`, `SKY_MODEL` and
+`image_cube_mosaic` and `image_continuum_mosaic` clean one image of all pointings. They share one uv grid, and the
+visibilities of the model are predicted for each antenna with its own beam and pointing. The images `SKY_RESIDUAL`, `SKY_MODEL` and
 `SKY_RESTORED` are the sky times `PRIMARY_BEAM`, so that their noise is flat. `SKY_RESTORED_PRIMARY_BEAM_CORRECTED`
-is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. See
-[the tutorial](docs/distributed_applications_tutorials/imaging/mosaic_cube.ipynb).
+is the sky, and its noise goes as 1 / `PRIMARY_BEAM`. The restored Taylor terms of a continuum image are
+`SKY_RESTORED_FLAT_NOISE` and `SKY_RESTORED_FLAT_SKY`. See
+[the tutorial on a cube](docs/distributed_applications_tutorials/imaging/mosaic_cube.ipynb).
 
 ## Fast CPU and GPU kernels
 
@@ -188,8 +190,7 @@ preflight reuses the production kernel cache. Direct entry points use
 `input_checked=False`; validated callers pass `True` through the stack. The
 configuration predicates are in the parameter-check package. Actual-product,
 cache-consistency, and native-buffer guards remain active even for checked
-calls. A mosaic is a cube; the continuum of a mosaic remains explicitly
-unsupported.
+calls. A mosaic needs `beam_models`, for a cube and for a continuum image.
 
 See [the configuration-check tutorial](docs/processing_functions_tutorials/imaging/demo_config_check.ipynb)
 for valid and invalid examples.

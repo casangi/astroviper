@@ -129,7 +129,9 @@ def run_wide_field_imaging(ps_xdt, config, timing):
     )
     timing["T_get_compute_resources"] = time.time() - start
     config = {**config, "compute_resources": compute_resources}
-    img_xds, image_channels, params, stage_memory = _prepare_run(ps_xdt, config, timing)
+    img_xds, image_channels, params, stage_memory, phase_centers = _prepare_run(
+        ps_xdt, config, timing
+    )
     # Without a density the weights of a block are made again from its data.
     params["caches_imaging_weights"] = (
         config["imaging_weights_params"].get("weighting", "natural") != "natural"
@@ -215,6 +217,8 @@ def run_wide_field_imaging(ps_xdt, config, timing):
     result["static_xds"] = static_xds
     image = _finish_image(image_store, static_xds, config, ps_xdt)
     timing["T_write_final_image"] = time.time() - start
+    if phase_centers is not None:
+        result["phase_centers"] = phase_centers
     return {
         "image": image,
         **result,
@@ -229,8 +233,8 @@ def run_wide_field_imaging(ps_xdt, config, timing):
 
 def _prepare_run(ps_xdt, config, timing):
     """All that is known before the first write: the empty image with its channels, what of
-    the data belongs to each of them, the parameters of the nodes, and the memory of each
-    stage."""
+    the data belongs to each of them, the parameters of the nodes, the memory of each stage,
+    and the phase centres of a mosaic or ``None``."""
     from astroviper.distributed_applications.imaging.continuum_task_memory import (
         divide_continuum_work,
     )
@@ -278,7 +282,7 @@ def _prepare_run(ps_xdt, config, timing):
     img_xds = make_empty_image_xds(
         image_params,
         config["image_data_variables_keep"],
-        "image_continuum_single_field",
+        f"image_continuum_{mode.field_layout}",
         timing,
         spectral_reference=image_params.get("spectral_reference", "lsrk"),
     )
@@ -295,7 +299,7 @@ def _prepare_run(ps_xdt, config, timing):
     )
     img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}
     start = time.time()
-    measurement_equation, _ = preflight_wide_field_inputs(
+    measurement_equation, phase_centers = preflight_wide_field_inputs(
         band,
         img_xds,
         {**config, "clean_mask": config["clean_mask_array"]},
@@ -341,7 +345,7 @@ def _prepare_run(ps_xdt, config, timing):
     division, stage_memory = divide_continuum_work(
         ps_xdt, img_xds, image_channels, config
     )
-    return img_xds, image_channels, params | division, stage_memory
+    return img_xds, image_channels, params | division, stage_memory, phase_centers
 
 
 def _select_band(ps_xdt, frequency):

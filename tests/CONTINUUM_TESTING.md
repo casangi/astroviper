@@ -157,6 +157,12 @@ Paths below are relative to `tests/`.
   application for five sources, two beam models and dishes of two sizes, against the
   processing functions called one after the other, and what is in the image and in the
   returned dictionary.
+- `unit/distributed_applications/imaging/test_image_continuum_mosaic.py`: the application for
+  3 x 3 phase centres in two Measurement Sets, with other channels and another order of the
+  pointings in the second one, and with integrations 3 degrees away whose visibilities are 100
+  Jy. The residual ends below 1e-6 of the brightest source, and the restored terms are those
+  of the known sky. The images are those of the processing functions called one after the
+  other. The returned dictionary tells which integrations were used.
 - `unit/distributed_applications/imaging/test_continuum_wide_field_cycles.py`: the graphs for
   one source of known flux density: each outcome of a model update, the caches, which are gone
   also after an error in the middle of a run, known sources, weights of the whole band, FITS
