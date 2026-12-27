@@ -2773,7 +2773,10 @@ def image_continuum_single_field(
         are left untransformed. For all other planes, a missing native beam
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
-        restoration checks the supplied metadata before convolution. With
+        restoration checks the supplied metadata before convolution. When a target
+        beam is supplied, the cube imaging driver makes one extra preflight pass
+        over the weights of all selected channels to check their PSF fits before
+        creating the output image. With
         primary-beam correction, both native and target beams require a cutoff
         of at least 1e-3. Near a primary-beam null, division can amplify noise
         enough for float32 convolution errors to spread across the image. The
