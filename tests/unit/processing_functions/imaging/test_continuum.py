@@ -1100,16 +1100,16 @@ def _restore_memory_image(n, n_polarizations):
     )
 
 
-@pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
-def test_mfs_target_restoration_extra_memory_fits_two_taylor_planes_per_polarization(
-    output,
-):
+@pytest.mark.parametrize(
+    "output,limit_planes", [("primary_beam_corrected", 0.25), ("both", 1.1)]
+)
+def test_mfs_target_restoration_extra_peak_memory(output, limit_planes):
     """Bound the extra peak memory needed to publish the residual at the target beam."""
     import tracemalloc
 
     n, n_polarizations = 1024, 2
     peaks = {}
-    for restoring_beam in (None, TARGET_BEAM):
+    for label, restoring_beam in (("native", None), ("target", TARGET_BEAM)):
         image = _restore_memory_image(n, n_polarizations)
         tracemalloc.start()
         try:
@@ -1120,11 +1120,13 @@ def test_mfs_target_restoration_extra_memory_fits_two_taylor_planes_per_polariza
                 continuum_mode="mfs",
                 input_checked=True,
             )
-            peaks[restoring_beam is None] = tracemalloc.get_traced_memory()[1]
+            peaks[label] = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-    # The target publishes its transformed residual as well as the restored image.
-    assert peaks[False] - peaks[True] <= 2 * n_polarizations * n * n * 4
+    plane_bytes = n * n * np.dtype(np.float32).itemsize
+    extra_planes = (peaks["target"] - peaks["native"]) / plane_bytes
+    print(f"{output}: target minus native peak = {extra_planes:+.4f} planes")
+    assert extra_planes <= limit_planes
 
 
 @pytest.mark.parametrize("frequency_shift", [0.0, 1.0e6])
