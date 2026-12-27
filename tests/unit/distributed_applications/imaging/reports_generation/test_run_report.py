@@ -1,9 +1,12 @@
 """Unit tests for the report of an imaging run as a whole
 (astroviper.distributed_applications.imaging.reports_generation.run_report)."""
 
+import types
+
 import numpy as np
 import pytest
 
+from astroviper.distributed_applications.imaging.reports_generation import run_report
 from tests.utils.figures import figure_texts
 from tests.utils.imaging_runs import (
     RESTORED,
@@ -105,6 +108,22 @@ def test_images_that_a_run_may_leave_out(options, without, figures):
         }
         assert titles["images_channel_2"] == "The images of each polarization"
     assert summary["Deconvolution"].startswith("none")
+
+
+@pytest.mark.parametrize("record", [{}, {"measurement_equation": {"gridder": "a"}}])
+def test_the_comparison_knows_how_q_and_u_were_restored(record, monkeypatch):
+    """A run with beam models restores them relative to the image, others to north."""
+    given = {}
+
+    def comparison(*_, **options):
+        given.update(options)
+        return types.SimpleNamespace(statistics=None, release_large_planes=lambda: None)
+
+    monkeypatch.setattr(run_report.known_sky_report, "KnownSkyComparison", comparison)
+    run = report_of(images_of_a_run(1), record)
+    run.compare_with("true_sky.img.zarr", "scipy", 1)
+    assert given["turned_to_north"] == bool(record)
+    assert given["primary_beam_limit"] == run.images.primary_beam_limit
 
 
 @pytest.mark.parametrize("given_beam", [None, np.array([1e-4, 1e-4, 0.0])])

@@ -261,7 +261,7 @@ def area_rows(images, channel):
 
 
 def _has_primary_beam(images, channel):
-    """Whether the primary beam of a channel was kept and is above the limit somewhere."""
+    """Whether the primary beam of a channel was kept and reaches the limit somewhere."""
     if "PRIMARY_BEAM" not in images.images:
         return False
     return bool((images.primary_beam(channel) > 0).any())

@@ -731,7 +731,7 @@ def _square_text(side):
 
 
 def _limit_of_the_search(parameters):
-    """The level of the primary beam above which a run without a clean mask seeks the
+    """The level of the primary beam down to which a run without a clean mask seeks the
     emission; 0 for the whole image."""
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         complete_cycle_control_params,
