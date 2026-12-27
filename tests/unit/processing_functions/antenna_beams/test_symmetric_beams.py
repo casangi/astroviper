@@ -1,8 +1,11 @@
 """The image and the packed form of azimuthally symmetric antenna beams."""
 
+import tracemalloc
+
 import numpy as np
 import pytest
 
+from astroviper.processing_functions.antenna_beams import symmetric_beams
 from astroviper.processing_functions.antenna_beams.airy_disk import (
     airy_disk_response,
     airy_disk_response_from_table,
@@ -82,6 +85,23 @@ def test_image_of_a_beam_polynomial_and_its_dtype():
                 np.float32
             ),
         )
+
+
+@pytest.mark.parametrize("func", ["airy", "casa_airy"])
+def test_an_image_is_made_in_parts_of_its_rows(func, monkeypatch):
+    """With the bits of the whole image, and without arrays in float64 of its size."""
+    model = airy_disk_model("alma", func=func)
+    l, m = _axes(613, 587, 3e-7)  # noqa: E741
+    images = []
+    for n_pixels in (10**7, 2**12):
+        monkeypatch.setattr(symmetric_beams, "_PIXELS_AT_ONCE", n_pixels)
+        tracemalloc.start()
+        images.append(symmetric_beam_image(model, l, m, FREQUENCY[:1], 2, np.float32))
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    np.testing.assert_array_equal(*images)
+    assert 0.1 < images[0].min() < 0.9 < images[0].max() == 1.0
+    assert peak < 1.5 * images[0].nbytes
 
 
 def test_an_aperture_model_is_refused():

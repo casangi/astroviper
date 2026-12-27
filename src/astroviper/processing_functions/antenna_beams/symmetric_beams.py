@@ -10,8 +10,8 @@ import numpy as np
 
 from astroviper.processing_functions.antenna_beams.airy_disk import (
     CASA_AIRY_N_SAMPLE,
+    airy_disk_interpolation,
     airy_disk_response,
-    airy_disk_response_from_table,
     casa_airy_disk_response,
 )
 from astroviper.processing_functions.antenna_beams.beam_models import (
@@ -19,6 +19,9 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
     beam_polynomial_coefficient_index,
     normalize_beam_model,
 )
+
+# An image is made in parts of about so many pixels, with up to five arrays in float64.
+_PIXELS_AT_ONCE = 2**17
 
 
 def polynomial_beam_response(
@@ -250,9 +253,9 @@ def symmetric_beam_response(
 def symmetric_beam_image(beam_model, l, m, frequency, ipower=1, dtype=np.float64):  # noqa: E741
     """Response of an analytic or beam-polynomial model on the pixels of an image.
 
-    The channels are evaluated one at a time. A textbook Airy disk is interpolated
-    from a table along one radius
-    (:func:`~astroviper.processing_functions.antenna_beams.airy_disk.airy_disk_response_from_table`),
+    The channels are evaluated one at a time, and each of them in parts of its rows. A
+    textbook Airy disk is interpolated from a table along one radius
+    (:func:`~astroviper.processing_functions.antenna_beams.airy_disk.airy_disk_interpolation`),
     the other beams are evaluated at every pixel.
 
     Parameters
@@ -277,22 +280,27 @@ def symmetric_beam_image(beam_model, l, m, frequency, ipower=1, dtype=np.float64
     l_grid = np.asarray(l, dtype=np.float64)[:, None]
     m_grid = np.asarray(m, dtype=np.float64)[None, :]
     image = np.empty((frequency.size, l_grid.size, m_grid.size), dtype=dtype)
-    if packed_model["kind"] == "analytic" and packed_model["func"] == "airy":
-        radius = np.sqrt(l_grid**2 + m_grid**2)
-        for plane, channel_frequency in zip(image, frequency, strict=True):
-            plane[...] = airy_disk_response_from_table(
-                radius,
+    is_airy = packed_model["kind"] == "analytic" and packed_model["func"] == "airy"
+    # A multiple of 16 rows: each pixel has its place in the vectors of the processor.
+    n_rows = 16 * max(1, _PIXELS_AT_ONCE // (16 * max(m_grid.size, 1)))
+    parts = [slice(first, first + n_rows) for first in range(0, l_grid.size, n_rows)]
+    for plane, channel_frequency in zip(image, frequency, strict=True):
+        if is_airy:
+            response = airy_disk_interpolation(
+                float(np.sqrt((l_grid**2).max() + (m_grid**2).max())),
                 channel_frequency,
                 packed_model["dish_diameter"],
                 packed_model["blockage_diameter"],
                 ipower,
             )
-            plane[
-                radius >= packed_model["max_rad_1GHz"] / (channel_frequency / 1e9)
-            ] = 0
-    else:
-        for plane, channel_frequency in zip(image, frequency, strict=True):
-            plane[...] = symmetric_beam_response(
-                packed_model, l_grid, m_grid, channel_frequency, ipower
-            )
+            end = packed_model["max_rad_1GHz"] / (channel_frequency / 1e9)
+        for rows in parts:
+            if is_airy:
+                radius = np.sqrt(l_grid[rows] ** 2 + m_grid**2)
+                plane[rows] = response(radius)
+                plane[rows][radius >= end] = 0
+            else:
+                plane[rows] = symmetric_beam_response(
+                    packed_model, l_grid[rows], m_grid, channel_frequency, ipower
+                )
     return image

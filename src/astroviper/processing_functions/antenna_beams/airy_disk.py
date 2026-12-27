@@ -246,9 +246,32 @@ def airy_disk_response_from_table(
     numpy.ndarray
         float64, the shape of ``radius``.
     """
-    radius_max = float(radius.max())
+    return airy_disk_interpolation(
+        float(radius.max()), frequency, dish_diameter, blockage_diameter, ipower
+    )(radius)
+
+
+def airy_disk_interpolation(
+    radius_max, frequency, dish_diameter, blockage_diameter=0.0, ipower=1
+):
+    """The function that :func:`airy_disk_response_from_table` applies to its radii.
+
+    With it an image can be made in parts of its rows from one table.
+
+    Parameters
+    ----------
+    radius_max : float
+        The largest radius, radians.
+    frequency, dish_diameter, blockage_diameter, ipower
+        As for :func:`airy_disk_response_from_table`.
+
+    Returns
+    -------
+    callable
+        Gives the response, float64, for an array of radii up to ``radius_max``.
+    """
     if radius_max == 0.0:
-        return np.ones_like(radius)
+        return np.ones_like
     r_per_radian = np.pi * frequency * dish_diameter / SPEED_OF_LIGHT
     n_table = int(np.ceil(radius_max * r_per_radian / AIRY_TABLE_STEP)) + 2
     table = airy_disk_response(
@@ -259,11 +282,16 @@ def airy_disk_response_from_table(
         blockage_diameter,
         ipower,
     )
-    # Evenly spaced table: the index is arithmetic, not a search.
-    position = radius * ((n_table - 1) / radius_max)
-    index = np.minimum(position.astype(np.intp), n_table - 2)
-    position -= index
-    response = np.take(np.diff(table), index)
-    response *= position
-    response += np.take(table, index)
+    steps = np.diff(table)
+
+    def response(radius):
+        # Evenly spaced table: the index is arithmetic, not a search.
+        position = radius * ((n_table - 1) / radius_max)
+        index = np.minimum(position.astype(np.intp), n_table - 2)
+        position -= index
+        values = np.take(steps, index)
+        values *= position
+        values += np.take(table, index)
+        return values
+
     return response
