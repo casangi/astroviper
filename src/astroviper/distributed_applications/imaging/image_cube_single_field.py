@@ -1558,7 +1558,8 @@ def image_cube_single_field(
           the image statistics of the residual also hold ``entropy``, the
           entropy of every plane's final residual, and ``sensitivity``, the
           noise of every plane in Jy/beam that the imaging weights give (the
-          noise of the image if the weights are absolute).
+          noise of the image if the weights are absolute). With
+          ``beam_models`` it is in ``"deconvolution"``, also without a report.
         * ``"find_continuum_first_round"`` (with
           ``find_continuum_first_round=True``) is ``{"store",
           "primary_beam_limit", "complete", "moments_complete"}``: the path of

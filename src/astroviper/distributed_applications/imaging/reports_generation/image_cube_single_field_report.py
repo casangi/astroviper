@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import numpy as np
+
 
 def image_cube_single_field_report(
     return_dict,
@@ -241,7 +243,8 @@ def open_run(
     img_xds = _open_images(
         image_store, output_image_format, available, planes_without_fit
     )
-    residual = (return_dict.get("image_statistics") or {}).get("sky_residual", {})
+    statistics = _statistics_with_calculated_noise(return_dict)
+    residual = statistics.get("sky_residual", {})
     restored_noise = None
     if restoring_beam is not None:
         # They tell the noise of the restored image.
@@ -263,7 +266,28 @@ def open_run(
         restored_noise=restored_noise,
         noise_of_weights=residual.get("sensitivity"),
     )
-    return RunReport(return_dict, parameters, images, restoring_beam)
+    return RunReport(return_dict, parameters, images, restoring_beam, statistics)
+
+
+def _statistics_with_calculated_noise(return_dict):
+    """The image statistics of a run. Those of the residual get the noise that the weights
+    give (``sensitivity``) from the record of the deconvolution if it is there: a run with
+    beam models calculates it with the beams."""
+    statistics = return_dict.get("image_statistics") or {}
+    noise_of_planes = {
+        key: fields["sensitivity"]
+        for key, fields in (return_dict.get("deconvolution") or {}).items()
+        if np.isfinite(fields.get("sensitivity", np.nan))
+    }
+    if not noise_of_planes or "sky_residual" not in statistics:
+        return statistics
+    residual = statistics["sky_residual"].copy()
+    dims = ("time", "frequency", "polarization")
+    noise = np.full([residual.sizes[dim] for dim in dims], np.nan)
+    for key, value in noise_of_planes.items():
+        noise[key.time, key.chan, key.pol] = value
+    residual["sensitivity"] = (dims, noise)
+    return {**statistics, "sky_residual": residual}
 
 
 def _available_variables(image_store, output_image_format, image_data_variables_keep):

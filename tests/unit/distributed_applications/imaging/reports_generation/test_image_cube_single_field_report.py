@@ -13,6 +13,7 @@ from xradio.measurement_set import open_processing_set
 import astroviper.distributed_applications as distributed_applications
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
+from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from tests.utils.imaging_runs import ARCSEC, FIELD_CENTRE, N_ANTENNA, in_jansky
 from tests.utils.reports import RecordedReport, html_tables
 
@@ -826,6 +827,13 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     assert summary["Pointing of the antennas"].startswith("not corrected")
     assert summary["Mean over an integration"].startswith("not corrected. In ")
     assert "No run corrects Faraday rotation" in text
+    # The noise that the weights give comes from the record, which knows the beams.
+    assert "sensitivity" not in result["image_statistics"]["sky_residual"]
+    noise = [
+        result["deconvolution"][Key(0, pol, 0)]["sensitivity"] * 1e3 for pol in range(2)
+    ]
+    text_of_noise = "I {:.3g}, Q {:.3g} mJy per beam".format(*noise)
+    assert summary["Noise that the weights give"] == text_of_noise
     assert ", the centre of the image." in text
     coordinates = xr.open_zarr(tmp_path / "beam_models.img.zarr").coordinate_system_info
     assert coordinates["reference_direction"]["attrs"]["frame"] == "fk5"

@@ -771,7 +771,8 @@ def image_cube_mosaic(
         RMS) and ``sensitivity``, the noise of every plane in Jy/beam that its
         imaging weights give
         (:func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`;
-        the noise of the image if the weights are absolute), and a gridded
+        the noise of the image if the weights are absolute; with
+        ``beam_models`` the convergence record of a plane has it), and a gridded
         task's timing row holds ``uv_grid_samples``,
         ``uv_grid_samples_outside``, ``uv_grid_weight``,
         ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and

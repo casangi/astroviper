@@ -1612,7 +1612,8 @@ def image_cube_single_field(
         RMS) and ``sensitivity``, the noise of every plane in Jy/beam that its
         imaging weights give
         (:func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`;
-        the noise of the image if the weights are absolute), and a gridded
+        the noise of the image if the weights are absolute; with
+        ``beam_models`` the convergence record of a plane has it), and a gridded
         task's timing row holds ``uv_grid_samples``,
         ``uv_grid_samples_outside``, ``uv_grid_weight``,
         ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
@@ -2551,7 +2552,8 @@ def run_cube_imaging_task(
                     f"The samples beyond the uv grid were not counted: {exc!r}"
                 )
                 uv_grid = None
-        if report_statistics:
+        if report_statistics and beam_models is None:
+            # With beam models the convergence record has the noise.
             sensitivities.append(
                 _sensitivity(ps_chan, img_chan, processing_set_data_group_name)
             )
@@ -2607,8 +2609,9 @@ def run_cube_imaging_task(
         )
         if report_statistics:
             _add_residual_entropy(statistics, chunk_xds, cycle_control_params)
-            _add_sensitivity(statistics, sensitivities)
-            sensitivities = []
+            if sensitivities:
+                _add_sensitivity(statistics, sensitivities)
+                sensitivities = []
         statistics_chunks.append(statistics)
         T_image_statistics += time.time() - start
 
