@@ -47,6 +47,7 @@ from tests.utils.imaging_runs import (
     SPECTRUM,
     WIDTH,
     deconvolution_record,
+    give_list,
     images_of_a_run,
     primary_beam,
     squared_distance,
@@ -371,10 +372,13 @@ def test_what_a_run_did_not_keep(tmp_path, report_figures):
     assert "The runs have different restoring beams." in text
 
 
-def test_corrected_image_of_a_run_that_turned_its_polarization():
+@pytest.mark.parametrize("has_list", [False, True])
+def test_corrected_image_of_a_run_that_turned_its_polarization(has_list):
     """A run with beam models restores Q and U relative to the axis m of the image and turns
     them to north at each pixel afterwards. The corrected image that is made of its apparent
-    one is the one that the run itself makes, also for a source 2 pixels from the pole."""
+    one is the one that the run itself makes, also for a source 2 pixels from the pole, and
+    for a source of the list between two pixels, where the primary beam changes by 1.5 % from
+    one pixel to the next."""
     pole = np.array([1.0, 0.5 * np.pi - 20 * ARCSEC])
     dims, shape = DIMS, (1, 1, 4, 64, 64)
     img_xds = make_empty_sky_image(
@@ -392,7 +396,8 @@ def test_corrected_image_of_a_run_that_turned_its_polarization():
     level = 0.5 ** ((offset[:, None] ** 2 + offset**2) / 30.0**2)
     noise = 1e-3 * np.random.default_rng(3).normal(size=shape)
     beam = np.broadcast_to([5 * ARCSEC, 3 * ARCSEC, 0.4], (1, 1, 4, 3))
-    img_xds["SKY_MODEL"], img_xds["SKY_RESIDUAL"] = (dims, model), (dims, noise)
+    img_xds["SKY_MODEL"] = dims, model
+    img_xds["SKY_RESIDUAL"] = dims, noise, {"linear_polarization_axis": "m"}
     img_xds["PRIMARY_BEAM"] = dims, np.broadcast_to(level, shape)
     fits = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
     img_xds[fits] = (*dims[:3], "beam_params_label"), beam
@@ -404,6 +409,10 @@ def test_corrected_image_of_a_run_that_turned_its_polarization():
             fits.lower(): fits,
         },
     }
+    if has_list:
+        at_source = pole + [0.0, 12.4 * ARCSEC]
+        listed = np.array([[2.0, -0.2, 0.3, 0.1]]), at_source[None]
+        give_list(img_xds, [listed], 3)
     restore_image(img_xds, restoration_output="both")
     turn_polarization_to_north(img_xds)
     expected = img_xds[CORRECTED].values

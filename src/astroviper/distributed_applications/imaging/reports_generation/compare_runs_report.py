@@ -313,7 +313,8 @@ class _CorrectedWhenRead(BackendArray):
 
     One plane is made after the other, in the thread that reads the image: each needs the
     memory of several planes, and the threads of a dask pool would keep that for themselves.
-    Q and U of a run that turned them to north after the restore are made together.
+    Q and U of a run that turned them to north after the restore are made together. The point
+    sources that the sky model lists beside its pixels are corrected at their exact places.
 
     Parameters
     ----------
@@ -337,6 +338,7 @@ class _CorrectedWhenRead(BackendArray):
             ..., "polarization", "beam_params_label"
         )
         self._beams = beams.values
+        self._img_xds_with_list = img_xds if images.max_listed_sources else None
         self._limit, self._cell_size = images.primary_beam_limit, images.cell_size
         self._fft_options = fft_options
         # The planes that were restored relative to the axis m of the image.
@@ -386,6 +388,9 @@ class _CorrectedWhenRead(BackendArray):
     def _corrected_planes(self, place):
         """``{place: plane}`` with the plane at a place, the numbers of its time, channel and
         polarization, and with those that are made together with it."""
+        from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources import (
+            restored_point_sources,
+        )
         from astroviper.processing_functions.imaging.imaging_conclude.primary_beam_correction import (
             correct_restored_image,
         )
@@ -401,13 +406,22 @@ class _CorrectedWhenRead(BackendArray):
         if is_turned:
             restored, model = restored.copy(), model.copy()
             self._turn([restored, model], to_north=False)
+        beam, sources = self._beams[(*channel, 0)], ()
+        if self._img_xds_with_list is not None:
+            sources = (
+                (rows, columns, source[planes], level)
+                for rows, columns, source, level in restored_point_sources(
+                    self._img_xds_with_list, channel, beam, is_finished=not is_turned
+                )
+            )
         corrected = correct_restored_image(
             restored,
             primary_beam,
             self._limit,
             model,
-            None if model is None else self._beams[(*channel, 0)],
+            None if model is None else beam,
             self._cell_size,
+            sources,
             **self._fft_options,
         )
         if is_turned:

@@ -107,6 +107,10 @@ DIRECT_STAGE_IMPORTS = {
         "distributed_applications/imaging/reports_generation/compare_runs_report.py",
         "astroviper.processing_functions.imaging.imaging_conclude.polarization_to_north",
     ): "the axes to which Q and U refer in this correction",
+    (
+        "distributed_applications/imaging/reports_generation/compare_runs_report.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.add_point_sources",
+    ): "the listed point sources in the restored image, which this correction takes out",
 }
 
 #: The functions of the stage packages that the public API exports, meant for

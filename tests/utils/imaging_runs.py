@@ -137,10 +137,9 @@ def give_list(xds, sources_of_channels, max_point_sources=30):
     their flux on the sky ``[n_source, 4]`` in Jy and their right ascension and declination
     ``[n_source, 2]`` in radians."""
     xds["SKY_RESIDUAL"].attrs["sky_convention"] = "flat_noise"
-    xds.attrs["data_groups"] = {
-        "residual": {"sky": "SKY_RESIDUAL"},
-        "model": {"sky": "SKY_MODEL"},
-    }
+    groups = xds.attrs.setdefault("data_groups", {})
+    groups.setdefault("residual", {"sky": "SKY_RESIDUAL"})
+    groups.setdefault("model", {"sky": "SKY_MODEL"})
     make_point_source_list(xds, max_point_sources)
     for channel, sources in enumerate(sources_of_channels):
         set_point_sources_of_channel(xds, (0, channel), PointSources(*sources))

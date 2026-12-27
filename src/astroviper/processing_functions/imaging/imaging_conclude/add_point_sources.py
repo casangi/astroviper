@@ -70,42 +70,86 @@ def add_point_sources(
     ]
     residual_name = img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
     is_finished = "linear_polarization_axis" not in img_xds[residual_name].attrs
-    reference_direction, _ = image_reference_direction(img_xds)
-    stokes = img_xds.polarization.values.tolist()
-    l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
     for channel in zip(*np.nonzero(planes_with_fit(beams)), strict=True):
-        sources = point_sources_of_channel(
-            img_xds, channel, image_data_group_model_name
-        )
-        in_image = point_sources_in_image(
-            sources, img_xds, channel, image_data_group_in_name
-        )
-        major, minor, angle = beams[channel]
-        for place, flux, p in zip(*in_image, strict=True):
-            if np.isnan(p):
-                continue
-            rows, columns = (
-                _pixels_near(axis, at, _BEAM_REACH * major)
-                for axis, at in zip((l, m), place, strict=True)
-            )
-            beam = gaussian_2d(
-                l[rows, None],
-                m[None, columns],
-                1.0,
-                *place,
-                *sigma_from_fwhm([major, minor]),
-                # From the axis l to the axis m, and the position angle is the other way.
-                np.pi / 2.0 - angle,
-            )
-            source = np.multiply.outer(flux, beam)
-            if is_finished:
-                turn_linear_polarization(
-                    [source], stokes, l[rows], m[columns], reference_direction
-                )
+        for rows, columns, source, p in restored_point_sources(
+            img_xds,
+            channel,
+            beams[channel],
+            is_finished,
+            image_data_group_in_name,
+            image_data_group_model_name,
+        ):
             for image, is_flat_noise in images:
                 image[channel][:, rows, columns] += (
                     p * source if is_flat_noise else source
                 )
+
+
+def restored_point_sources(
+    img_xds,
+    channel,
+    beam,
+    is_finished=True,
+    image_data_group_in_name="residual",
+    image_data_group_model_name="model",
+):
+    """What the listed point sources of a channel are in its restored image that is the sky
+    itself (:func:`add_point_sources`), one after the other.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image in Stokes parameters, with a list and a primary beam. Only these are read.
+    channel : tuple of int
+        The numbers of its time and of its frequency.
+    beam : array_like, [3]
+        ``[major, minor, pa]`` (rad) of its restoring beam.
+    is_finished : bool, optional
+        Whether Q and U of the image are relative to north at each pixel, not to its axis
+        ``m``.
+    image_data_group_in_name, image_data_group_model_name : str, optional
+        Data groups with the primary beam and with the list.
+
+    Yields
+    ------
+    rows, columns : slice
+        The pixels of the source along ``l`` and ``m``.
+    source : numpy.ndarray, [n_polarization, n_row, n_column], Jy/beam
+        Its brightness there. A source outside of the image is left out.
+    primary_beam : float
+        At the exact place of the source. The image that is the sky times the primary beam
+        has the source times this number.
+    """
+    sources = point_sources_of_channel(img_xds, channel, image_data_group_model_name)
+    in_image = point_sources_in_image(
+        sources, img_xds, channel, image_data_group_in_name
+    )
+    reference_direction, _ = image_reference_direction(img_xds)
+    stokes = img_xds.polarization.values.tolist()
+    l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
+    major, minor, angle = beam
+    for place, flux, p in zip(*in_image, strict=True):
+        if np.isnan(p):
+            continue
+        rows, columns = (
+            _pixels_near(axis, at, _BEAM_REACH * major)
+            for axis, at in zip((l, m), place, strict=True)
+        )
+        of_beam = gaussian_2d(
+            l[rows, None],
+            m[None, columns],
+            1.0,
+            *place,
+            *sigma_from_fwhm([major, minor]),
+            # From the axis l to the axis m, and the position angle is the other way.
+            np.pi / 2.0 - angle,
+        )
+        source = np.multiply.outer(flux, of_beam)
+        if is_finished:
+            turn_linear_polarization(
+                [source], stokes, l[rows], m[columns], reference_direction
+            )
+        yield rows, columns, source, p
 
 
 def _pixels_near(axis, place, distance):

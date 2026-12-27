@@ -216,6 +216,7 @@ def correct_restored_image(
     model=None,
     beam_fit_params=None,
     cell_size=None,
+    point_sources=(),
     *,
     fft_backend,
     processing_function_threads,
@@ -231,6 +232,9 @@ def correct_restored_image(
     restoring beam this is not the restored image divided by the primary beam: for a source
     at half of the beam of an antenna of 25 m at 3 GHz the two differ by up to 0.3 % of its
     peak with a restoring beam of 3 arcsec.
+
+    The point sources that the sky model lists beside its pixels are taken out of the restored
+    image before, and put into the corrected one afterwards.
 
     Parameters
     ----------
@@ -252,6 +256,10 @@ def correct_restored_image(
         model. NaN for a plane without a beam, whose restored image is the residual alone.
     cell_size : float, optional
         Of a pixel in radians, needed with a model.
+    point_sources : iterable, optional
+        The listed point sources, each as
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.add_point_sources.restored_point_sources`
+        gives it, for the planes of the image.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -279,6 +287,11 @@ def correct_restored_image(
 
     leading, plane_shape = restored.shape[:-2], restored.shape[-2:]
     primary_beam = np.broadcast_to(primary_beam, restored.shape)
+    point_sources = list(point_sources)
+    if point_sources:
+        restored = restored.copy()
+    for rows, columns, source, level in point_sources:
+        restored[..., rows, columns] -= level * source
     no_model = np.zeros(1, restored.dtype)
     if model is not None:
         model = np.broadcast_to(model, restored.shape)
@@ -317,4 +330,6 @@ def correct_restored_image(
             corrected[index],
             fft_backend,
         )
+    for rows, columns, source, _ in point_sources:
+        corrected[..., rows, columns] += source
     return corrected
