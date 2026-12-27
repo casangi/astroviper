@@ -70,6 +70,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         if not input_checked:
             _check(locals())
 
+        from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
+            keep_uv_grid,
+        )
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
@@ -90,6 +93,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         )
         from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
             make_antenna_responses,
+            make_gridder_tables,
         )
         from astroviper.processing_functions.imaging.normalization.weight_matrix import (
             make_weight_sums,
@@ -148,12 +152,33 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         antenna_responses = make_antenna_responses(
             ps_xdt, img_xds, beam_models, beam_params, processing_set_data_group_name
         )
+        gridder_class = GRIDDERS[gridder]
+        beam_of_gridder, products = {}, {}
+        if gridder_class.applies_beam:
+            gcf_xds, beam_of_gridder, tangent_plane = make_gridder_tables(
+                ps_xdt,
+                img_xds,
+                antenna_responses,
+                beam_models,
+                beam_params,
+                processing_set_data_group_name,
+                gridder,
+                processing_function_threads,
+                gridding_kernel_params=gridding_kernel_params,
+                fft_padding=image_params.get("fft_padding"),
+            )
+            for ms_name, geometry_xds in tangent_plane.items():
+                ps_xdt[ms_name]["tangent_plane_geometry_xds"] = geometry_xds
+            # The residual updates get parts of the data.
+            keep_uv_grid(gcf_xds, ps_xdt, img_xds)
+            products["gcf_xds"] = gcf_xds
         weight_sums_xds = make_weight_sums(
             ps_xdt,
             img_xds,
             antenna_responses,
             processing_set_data_group_name,
             processing_function_threads,
+            **beam_of_gridder,
             raster_frequency=image_frequencies.max(),
             beam_frequency="image",
             kernels=kernels,
@@ -166,7 +191,8 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
                 n_taylor_terms,
                 reference_frequency,
                 single_precision_image,
-                n_power=GRIDDERS[gridder].n_power,
+                n_power=gridder_class.n_power,
+                applies_beam=gridder_class.applies_beam,
                 taylor_variable=image_params.get(
                     "taylor_variable", WIDE_FIELD_TAYLOR_VARIABLE
                 ),
@@ -184,6 +210,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             processing_set_data_group_name,
             image_data_group_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
+            beam_of_gridder=beam_of_gridder,
         )
         region_weights = None
         if psf_region_size is not None:
@@ -206,6 +233,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             "antenna_responses": antenna_responses,
             "taylor_setup_sums_xds": taylor_setup_sums_xds,
             "region_weights": region_weights,
+            **products,
         }
 
     @staticmethod
@@ -269,6 +297,8 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         n_taylor_terms, _, complex_dtype, _, gcf_xds, T_gcf = continuum_gridding_inputs(
             image_params, single_precision_image, gridding_kernel_params, gridder
         )
+        # The tables of a gridder with a beam.
+        gcf_xds = (setup_products or {}).get("gcf_xds", gcf_xds)
         ps_data_group_name = processing_set_data_group_name
         uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
         for ms_xdt in ps_xdt.values():

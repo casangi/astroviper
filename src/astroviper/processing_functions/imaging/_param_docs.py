@@ -632,7 +632,9 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their\n"
     "default values, and ``image_params`` no key of a round primary beam: these belong to\n"
     "the imagers without beam models. What the nodes keep between two graphs lies in\n"
-    "``image_store`` and is removed at the end, also after an error."
+    "``image_store`` and is removed at the end, also after an error. With the Jones\n"
+    "matrices in the gridder (``mueller_selection``) this has their tables, too, for each\n"
+    "image channel."
 )
 _CONTINUUM_NODE_BEAM_MODELS_DOC = (
     "Beams of the antennas, as the application takes them: analytic dicts, beam\n"
@@ -793,6 +795,10 @@ _TAYLOR_SETUP_PRODUCTS_DOC = (
     "the antennas for the data of the call. It is in the second return value of the\n"
     "setup of the same data, or, for a part of their channels, from\n"
     ":func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.\n"
+    '``"gcf_xds"``, also for the residual update, has the tables of a gridder with a beam. It is\n'
+    "in the second return value of the setup of all data of the image channel. A part of these\n"
+    "data needs the same tables, and its Measurement Sets need\n"
+    ":func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.\n"
     '``"taylor_normalization_xds"`` is for the whole band. It is from\n'
     ":func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,\n"
     "which makes it of the sums of all setups.\n"

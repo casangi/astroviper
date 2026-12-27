@@ -477,6 +477,10 @@ def continuum_wide_field_setup_node(
         if caches_imaging_weights and not is_global:
             _write_continuum_weights_in_place(ps_xdt, image_store, io_engine)
         number = image_channel["image_channel"]
+        if "gcf_xds" in setup_products:
+            write_cache_dataset(
+                image_store, "gridder_tables", str(number), setup_products["gcf_xds"]
+            )
         for ms_name, weights_xds in (setup_products["region_weights"] or {}).items():
             write_cache_dataset(
                 image_store, "region_weights", f"{number}_{ms_name}", weights_xds
@@ -1039,8 +1043,14 @@ def residual_update_continuum_wide_field_node(
         :data:`~astroviper.processing_functions.imaging.residual_update.taylor_sky_sums.TAYLOR_SUMS`,
         and ``timing_node_tasks``, one row.
     """
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         calculate_imaging_weights,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+        add_tangent_plane_geometry,
     )
     from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
         make_antenna_responses,
@@ -1059,14 +1069,22 @@ def residual_update_continuum_wide_field_node(
     config = {**locals(), "kernels": kernels}
     sky_xds = _from_graph(image_store, sky_xds, OF_MODEL_UPDATE)
     taylor_normalization_xds = setup_products["taylor_normalization_xds"]
+    has_tables = GRIDDERS[gridder].applies_beam
     sums_xds, timing, n_blocks = None, {}, 0
     for image_channel in image_channels:
+        of_channel = {"taylor_normalization_xds": taylor_normalization_xds}
+        if has_tables:
+            start = time.time()
+            of_channel["gcf_xds"] = read_cache_dataset(
+                image_store, "gridder_tables", str(image_channel["image_channel"])
+            )
+            _add_seconds(timing, "T_load", start)
         for data_selection in data_blocks(
             image_channel["data_selection"], image_channel.get("n_data_blocks", 1)
         ):
             img_xds = _make_channel_image(config, image_channel, timing)
             ps_xdt = _load_data(config, img_xds, image_channel, data_selection, timing)
-            products = {"taylor_normalization_xds": taylor_normalization_xds}
+            products = dict(of_channel)
             start = time.time()
             if caches_imaging_weights:
                 _load_weights(config, ps_xdt, timing)
@@ -1083,12 +1101,19 @@ def residual_update_continuum_wide_field_node(
                     kernels=kernels,
                     input_checked=True,
                 )
-            if sky_xds is not None:
+            if sky_xds is not None or has_tables:
                 products["antenna_responses"] = make_antenna_responses(
                     ps_xdt,
                     img_xds,
                     beam_models,
                     beam_params,
+                    processing_set_data_group_name,
+                )
+            if has_tables:
+                add_tangent_plane_geometry(
+                    ps_xdt,
+                    img_xds,
+                    products["antenna_responses"],
                     processing_set_data_group_name,
                 )
             if sums_xds is None:

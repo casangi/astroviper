@@ -318,7 +318,9 @@ def prepare(
                 **options,
             )
             sums_xds = products["taylor_setup_sums_xds"]
-            channels.append((ps_xdt, products["antenna_responses"]))
+            # A gridder with a beam also has tables.
+            names = {"antenna_responses", "gcf_xds"} & set(products)
+            channels.append((ps_xdt, {name: products[name] for name in names}))
             for name, of_data in (products["region_weights"] or {}).items():
                 region_weights[image_channel, name] = of_data
         sums.append(sums_xds)
@@ -404,7 +406,7 @@ def update_residual(prepared, sky_xds=None):
     for task in prepared["tasks"]:
         sums_xds = None
         for image_channel in task:
-            ps_xdt, antenna_responses = prepared["channels"][image_channel]
+            ps_xdt, products = prepared["channels"][image_channel]
             _, img_xds = channels_of(list(ps_xdt.values()), params, image_channel)
             if sums_xds is None:
                 sums_xds = make_taylor_sums(img_xds, normalization, single)
@@ -413,10 +415,7 @@ def update_residual(prepared, sky_xds=None):
                 img_xds,
                 sums_xds,
                 params,
-                {
-                    "antenna_responses": antenna_responses,
-                    "taylor_normalization_xds": normalization,
-                },
+                {**products, "taylor_normalization_xds": normalization},
                 sky_xds,
                 processing_set_data_group_name="base",
                 **prepared["options"],

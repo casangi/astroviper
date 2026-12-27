@@ -328,7 +328,9 @@ def continuum_wide_field_setup(
         and ``"region_weights"``, of which the weights of all image channels together make
         the functions of the regions
         (:mod:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions`),
-        or ``None`` without ``psf_region_size``.
+        or ``None`` without ``psf_region_size``. For a gridder with a beam also ``"gcf_xds"``,
+        its tables for the image channel
+        (:func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_gridder_tables`).
 
     Raises
     ------
@@ -491,6 +493,10 @@ def residual_update_continuum_wide_field(
         the antennas for the data of the call. It is in the second return value of the
         setup of the same data, or, for a part of their channels, from
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.
+        ``"gcf_xds"``, also for the residual update, has the tables of a gridder with a beam. It is
+        in the second return value of the setup of all data of the image channel. A part of these
+        data needs the same tables, and its Measurement Sets need
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.

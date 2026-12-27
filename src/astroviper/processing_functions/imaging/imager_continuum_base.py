@@ -393,7 +393,12 @@ class ImagerContinuum(Imager):
             :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`,
             ``"taylor_setup_sums_xds"`` and ``"region_weights"`` from
             :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_region_weights`,
-            ``None`` without regions.
+            ``None`` without regions; for a gridder with a beam also ``"gcf_xds"``, its tables,
+            from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_gridder_tables`.
+            They have the size of the uv grid that all data of the image channel need
+            (:func:`~astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image.keep_uv_grid`),
+            so that a residual update can take these data in parts.
         """
 
     @staticmethod
@@ -720,6 +725,10 @@ class ImagerContinuum(Imager):
             the antennas for the data of the call. It is in the second return value of the
             setup of the same data, or, for a part of their channels, from
             :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.
+            ``"gcf_xds"``, also for the residual update, has the tables of a gridder with a beam. It is
+            in the second return value of the setup of all data of the image channel. A part of these
+            data needs the same tables, and its Measurement Sets need
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
             ``"taylor_normalization_xds"`` is for the whole band. It is from
             :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
             which makes it of the sums of all setups.

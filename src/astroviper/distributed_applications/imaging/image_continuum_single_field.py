@@ -3479,7 +3479,9 @@ def image_continuum_single_field(
         ``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their
         default values, and ``image_params`` no key of a round primary beam: these belong to
         the imagers without beam models. What the nodes keep between two graphs lies in
-        ``image_store`` and is removed at the end, also after an error.
+        ``image_store`` and is removed at the end, also after an error. With the Jones
+        matrices in the gridder (``mueller_selection``) this has their tables, too, for each
+        image channel.
     beam_model_map : dict of int, sequence of int, or None, optional
         Number in ``beam_models`` of the beam model of each antenna:
         ``{antenna name: number}``, or a list in the order of the antennas of the data.

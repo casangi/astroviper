@@ -23,9 +23,9 @@ _WORK_COPIES = 2.2
 # What does not grow with the images or the data, and the work arrays for the products of
 # Jones matrices in the weight matrix.
 _WIDE_FIELD_BYTES = int(0.1 * _GIB)
-_JONES_WORK_BYTES = int(0.1 * _GIB)
+JONES_WORK_BYTES = int(0.1 * _GIB)
 # The tables of the beams with the arrays that they are made of, over their size.
-_ALL_OF_TABLES = 1.2
+ALL_OF_TABLES = 1.2
 
 
 def memory_beside_images(ps_xdt, img_xds, config, mode):
@@ -381,7 +381,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
         pass
     return (
         of_gridder,
-        int(_ALL_OF_TABLES * tables) + (_JONES_WORK_BYTES if tables else 0),
+        int(ALL_OF_TABLES * tables) + (JONES_WORK_BYTES if tables else 0),
         # The gridder has no uv planes while the degridder works.
         max(0, of_degridder - of_gridder),
         region_psfs,

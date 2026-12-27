@@ -16,9 +16,10 @@ and
 
 The uv grid is wide enough that no copy of a beam reaches the image
 (:func:`~astroviper.processing_functions.imaging.utils.fft_sizing.beam_grid_size`), so
-``fft_padding`` is not used. The beams are smaller at a higher frequency. So a pointing can
-have a beam that reaches the image in one channel only. In the other channels its
-visibilities are not gridded, but their weights count in the normalization, as in
+``fft_padding`` is not used. It has the size that the data of the call need, or that of all
+data of the image (:func:`keep_uv_grid`). The beams are smaller at a higher frequency. So a
+pointing can have a beam that reaches the image in one channel only. In the other channels
+its visibilities are not gridded, but their weights count in the normalization, as in
 :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_weight_sums`.
 The imager of a mosaic takes these weights away before
 (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
@@ -55,6 +56,9 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_t
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
     beam_grid_size,
     beam_reaches_image,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
 )
 from astroviper.processing_functions.imaging.utils.image_blocks import (
     clear_planes,
@@ -594,6 +598,63 @@ def aw_projection_sizes(
     return n_uv, table
 
 
+def keep_uv_grid(gcf_xds, ps_xdt, img_xds):
+    """Keep in the tables of a gridder which uv grid all data of an image need, in place.
+
+    The gridder chooses its uv grid for the data of a call: it grows with the beams, which
+    are widest at the lowest frequency, and with the distance of the pointings. With the
+    variables of this function it takes one uv grid for each image channel. The images of
+    parts of the data then add up to the image of all data to rounding, if all parts are
+    gridded with the same tables.
+
+    Parameters
+    ----------
+    gcf_xds : xarray.Dataset
+        From
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`,
+        for ``img_xds``. It gets ``UV_GRID_SIZE`` ``(frequency, uv_axis)`` and
+        ``LARGEST_BEAM_RADIUS`` ``(frequency)``, rad: where the beams end at the lowest
+        frequency of the data of an image channel. Pointings farther from the image than
+        this are left out.
+    ps_xdt : xarray.DataTree or dict
+        The Measurement Sets ``{name: node}`` with all data of the image and with
+        ``tangent_plane_geometry_xds``.
+    img_xds : xarray.Dataset
+        The image. Its coordinates are read.
+    """
+    radius = np.zeros(img_xds.sizes["frequency"])
+    n_uv = np.zeros((radius.size, 2), dtype=np.int64)
+    frequency_maps = {
+        name: get_frequency_map(img_xds, ms_xdt) for name, ms_xdt in ps_xdt.items()
+    }
+    for name, ms_xdt in ps_xdt.items():
+        _, of_channel = _table_and_radius(
+            gcf_xds, ms_xdt.frequency.values, frequency_maps[name]
+        )
+        np.maximum.at(radius, frequency_maps[name], of_channel)
+    for name, ms_xdt in ps_xdt.items():
+        antenna1, antenna2 = baseline_antennas(ms_xdt)
+        pointing_lm = ms_xdt["tangent_plane_geometry_xds"].POINTING_LM.values
+        pointing_lm = 0.5 * (pointing_lm[:, antenna1] + pointing_lm[:, antenna2])
+        pointing_lm = pointing_lm[np.isfinite(pointing_lm).all(axis=-1)]
+        for channel in np.unique(frequency_maps[name]):
+            size = beam_grid_size(img_xds, pointing_lm, radius[channel])
+            n_uv[channel] = np.maximum(n_uv[channel], size)
+    gcf_xds["UV_GRID_SIZE"] = (("frequency", "uv_axis"), n_uv)
+    gcf_xds["LARGEST_BEAM_RADIUS"] = ("frequency", radius, {"units": "rad"})
+
+
+def _table_and_radius(gcf_xds, frequency, frequency_map):
+    """For each channel of the data the number of the frequency from which it takes its
+    table, and the radius (rad) at which its beams end: they get wider with the wavelength."""
+    table_frequency = gcf_xds.frequency.values
+    table_of_channel = nearest_table(
+        table_frequency, gcf_xds.IMAGE_CHANNEL.values, frequency, frequency_map
+    )
+    radius = gcf_xds.BEAM_RADIUS.values[table_of_channel]
+    return table_of_channel, radius * table_frequency[table_of_channel] / frequency
+
+
 def check_center_of_uv_sampling(img_xds):
     """Refuse an image for the point spread function whose centre is not the tangent point.
 
@@ -700,24 +761,25 @@ def _parts_of_data(
         "circular_receptors": geometry.attrs["circular_receptors"],
         "beam_model_map": geometry.BEAM_MODEL_MAP.values,
     }
-    table_frequency = gcf_xds.frequency.values
-    # The number of the frequency from which a channel of the data takes its table.
-    table_of_channel = nearest_table(
-        table_frequency, gcf_xds.IMAGE_CHANNEL.values, frequency, frequency_map
-    )
-    # The beam gets wider with the wavelength.
-    beam_radius = gcf_xds.BEAM_RADIUS.values[table_of_channel]
-    beam_radius = beam_radius * table_frequency[table_of_channel] / frequency
+    table_of_channel, beam_radius = _table_and_radius(gcf_xds, frequency, frequency_map)
+    # keep_uv_grid: the data can be a part of those of the image.
+    has_uv_grid = "UV_GRID_SIZE" in gcf_xds
     for plane in np.ndindex(time_map.max() + 1, frequency_map.max() + 1):
         channels = np.flatnonzero(frequency_map == plane[1])
         if not channels.size:
             continue
         radius = beam_radius[channels].max()
+        if has_uv_grid:
+            radius = gcf_xds.LARGEST_BEAM_RADIUS.values[plane[1]]
         samples = is_used[:, :, channels] & (time_map == plane[0])[:, None, None]
         reaches_image = beam_reaches_image(img_xds, pointing_lm, radius)
         is_gridded = samples & reaches_image[..., None]
         has_data = is_gridded.any(axis=-1)
-        n_uv = beam_grid_size(img_xds, pointing_lm[has_data], radius)
+        n_uv = (
+            tuple(gcf_xds.UV_GRID_SIZE.values[plane[1]].tolist())
+            if has_uv_grid
+            else beam_grid_size(img_xds, pointing_lm[has_data], radius)
+        )
         # In the order of the kernels, which decide in this way on the layer of a visibility.
         w = np.abs(uvw[..., 2:] * frequency[channels] / SPEED_OF_LIGHT)
         w *= n_center[:, None, None]

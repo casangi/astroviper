@@ -339,7 +339,7 @@ def test_the_files_of_fits(run, one_source, tmp_path):
         ({"image_params": {"list_dish_diameters": [25.0]}}, "list_dish_diameters"),
         ({"write_visibility_model_to_ps": True}, "write_visibility_model_to_ps"),
         ({"visibility_prediction_params": {"predict": "degrid"}}, "'degrid'"),
-        ({"gridder": "aw_projection"}, "gridder.* aw_projection"),
+        ({"gridder": "aw_projection", "cycle_control_params": {"primary_beam_limit": 5e-3}}, "at least 0.006 with gridder='aw_projection'"),
         ({"cycle_control_params": {"clean_box": (1, 5, 2, 9), "psf_region_size": 1e-3}}, "clean_box"),
         ({"cycle_control_params": {"record_iteration_history": True, "psf_region_size": 1e-3}}, "record_iteration_history"),
         ({"cycle_control_params": {"refinement_fraction": 1.5}}, "refinement_fraction .* 1.5"),

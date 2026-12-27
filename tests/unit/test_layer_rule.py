@@ -93,6 +93,10 @@ DIRECT_STAGE_IMPORTS = {
     ): "the beams of the antennas for a block of the data",
     (
         "node_tasks/imaging/image_continuum_wide_field.py",
+        "astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry",
+    ): "the directions of the antennas in the image for a block of the data",
+    (
+        "node_tasks/imaging/image_continuum_wide_field.py",
         "astroviper.processing_functions.imaging.residual_update.taylor_sky_sums",
     ): "the empty sums to which the blocks of a map task are added",
     (

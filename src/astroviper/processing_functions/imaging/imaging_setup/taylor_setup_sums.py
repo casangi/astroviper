@@ -61,6 +61,7 @@ def make_taylor_setup_sums(
     reference_frequency,
     single_precision_image=True,
     n_power=0,
+    applies_beam=False,
     taylor_variable=taylor_planes.WIDE_FIELD_TAYLOR_VARIABLE,
     n_psf_taylor_order=None,
 ):
@@ -83,6 +84,9 @@ def make_taylor_setup_sums(
     n_power : int, optional
         The constant ``n_power`` of the gridder. The sums do not depend on it, but the
         normalization that is made of them does.
+    applies_beam : bool, optional
+        The constant ``applies_beam`` of the gridder: True if it multiplies the images by
+        the beams.
     taylor_variable : {"frequency", "log_frequency"}, optional
         See
         :func:`~astroviper.processing_functions.imaging.utils.taylor_planes.taylor_variable`.
@@ -98,7 +102,8 @@ def make_taylor_setup_sums(
         ``(time, psf_taylor_order, l, m)``, ``CUT_RESPONSE_SUM`` ``(time, l, m)`` and the
         variables of ``weight_sums_xds``, with all image channels as ``frequency``. The
         attribute ``taylor_terms`` has the ``reference_frequency``, the
-        ``n_taylor_terms``, the ``n_power`` and the ``taylor_variable`` of the call, for
+        ``n_taylor_terms``, the ``n_power``, the ``applies_beam`` and the
+        ``taylor_variable`` of the call, for
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`.
         Only sums with the same ones can be added. The attribute ``beam_ends`` has the
         radius, in rad at 1 GHz, of each beam model that ends, by its number.
@@ -120,6 +125,7 @@ def make_taylor_setup_sums(
             "reference_frequency": reference_frequency,
             "n_taylor_terms": n_taylor_terms,
             "n_power": n_power,
+            "applies_beam": applies_beam,
             "taylor_variable": taylor_variable,
         },
     }
@@ -149,6 +155,7 @@ def add_taylor_setup_sums(
     ms_data_group_in_name,
     image_data_group_name="residual",
     processing_function_threads=1,
+    beam_of_gridder=None,
 ):
     """Add an image channel to the sums of the setup.
 
@@ -174,6 +181,10 @@ def add_taylor_setup_sums(
     image_data_group_name : str, optional
         Data group of ``img_xds``.
     processing_function_threads : int, optional
+    beam_of_gridder : dict, optional
+        For a gridder that applies a beam: this beam, as
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_gridder_tables`
+        returns it and ``weight_sums_xds`` has it.
 
     Raises
     ------
@@ -201,7 +212,10 @@ def add_taylor_setup_sums(
         sums[channel] += weight_sums_xds[name].transpose("frequency", ...).values
 
     # How the channel sees the sky, up to the ends of the beams.
-    response = _at_pixels(channel_response(weight_sums_xds), img_xds)
+    terms = taylor_setup_sums_xds.attrs["taylor_terms"]
+    response = _at_pixels(
+        channel_response(weight_sums_xds, terms["applies_beam"]), img_xds
+    )
     cut_primary_beam(
         response,
         ps_xdt,
@@ -209,6 +223,7 @@ def add_taylor_setup_sums(
         antenna_responses,
         ms_data_group_in_name,
         processing_function_threads,
+        **(beam_of_gridder or {}),
     )
     taylor_setup_sums_xds.CUT_RESPONSE_SUM.values[0] += response[0]
     # All tasks have the same list of beam models.
@@ -218,7 +233,6 @@ def add_taylor_setup_sums(
                 end = float(model["max_rad_1GHz"])
                 taylor_setup_sums_xds.attrs["beam_ends"][str(number)] = end
 
-    terms = taylor_setup_sums_xds.attrs["taylor_terms"]
     x = taylor_planes.taylor_variable(
         mean_channel_frequency(weight_sums_xds),
         terms["reference_frequency"],
@@ -288,7 +302,9 @@ def make_taylor_setup_images(
             f"{weight.tolist()} of {taylor_normalization_xds.correlation.values.tolist()}."
         )
     weight_sums_xds = img_xds[list(WEIGHT_SUMS)]
-    response = channel_response(weight_sums_xds)
+    response = channel_response(
+        weight_sums_xds, img_xds.attrs["taylor_terms"]["applies_beam"]
+    )
     (response,) = _at_pixels(response.sum("image_channel").expand_dims("time"), img_xds)
     part = np.zeros_like(response)
     np.divide(

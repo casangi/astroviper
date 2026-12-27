@@ -222,6 +222,36 @@ def test_the_faint_pixels_through_the_degridder(tmp_path):
         assert 0.0 < difference < tolerance * model[0, 0].sum(), name
 
 
+def test_a_gridder_that_applies_the_beams(five_sources, tmp_path):
+    """All blocks of the data use the tables that the setup has made. After ten model updates
+    the residual is below 1e-6 of the brightest source, and the restored terms are those of the
+    true sky."""
+    n_cycles = 10
+    result = image_continuum_single_field(
+        **{
+            **five_sources,
+            "cycle_control_params": {
+                **five_sources["cycle_control_params"],
+                "max_cycles": n_cycles,
+            },
+        },
+        image_store=str(tmp_path / "field.img.zarr"),
+        gridder="aw_projection",
+        thread_info={"n_threads": N_TASKS, "memory_per_thread": 2.0},
+    )
+    assert result["n_cycles"] == n_cycles
+    assert result["measurement_equation"]["gridder"] == "aw_projection"
+    img_xds = result["image"].load()
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    brightest = continuum.brightest_source(primary_beam, SOURCES)
+    seen = primary_beam > 0.1
+    assert np.abs(img_xds.SKY_RESIDUAL.values[0][..., seen]).max() < 1e-6 * brightest
+    found = img_xds.SKY_RESTORED_FLAT_NOISE.values[0]
+    error = np.abs(found - continuum.true_restored_terms(img_xds, SOURCES))
+    limits = np.array([1e-6, 1e-5]) * brightest
+    assert (error[..., seen].max(axis=(1, 2)) < limits).all()
+
+
 def test_a_larger_restoring_beam_with_regions(tmp_path):
     """A source that is only in the residual keeps its flux density and its spectral index. For
     this the setup makes all orders of the point spread function of the image, also where the

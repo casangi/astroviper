@@ -52,6 +52,10 @@ def imaging_conclude_continuum_wide_field(
         the antennas for the data of the call. It is in the second return value of the
         setup of the same data, or, for a part of their channels, from
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.
+        ``"gcf_xds"``, also for the residual update, has the tables of a gridder with a beam. It is
+        in the second return value of the setup of all data of the image channel. A part of these
+        data needs the same tables, and its Measurement Sets need
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.

@@ -87,7 +87,8 @@ def test_the_accepted_parameters():
         ({"cache_directory": "cache"}, "cache_directory must be None with beam_models, got 'cache'"),
         ({"clear_cache": False}, "clear_cache must be True with beam_models, got False"),
         ({"cycle_acceleration": "cg_polish"}, "cycle_acceleration must be 'none' .* 'cg_polish'"),
-        ({"gridder": "aw_projection"}, "gridder='aw_projection' applies a beam .* cannot use it"),
+        ({"gridder": "aw_projection", "primary_beam_limit": 5e-3}, "must be at least 0.006 with gridder='aw_projection'"),
+        ({**WITHOUT, "gridder": "aw_projection"}, "gridder='aw_projection' applies a beam .* needs beam_models"),
     ],
 )  # fmt: skip
 def test_parameters_that_are_refused(changed, message):

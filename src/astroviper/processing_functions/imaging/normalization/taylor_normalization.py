@@ -110,7 +110,7 @@ _LEAST_WEIGHT = 1e-30
 _RESIDUALS = ("SKY_RESIDUAL", "SKY_RESIDUAL_ORTHONORMAL")
 
 
-def make_taylor_normalization(weight_sums_xds, applies_beam=False):
+def make_taylor_normalization(weight_sums_xds):
     """The matrix to flat noise, the primary beam and the moments of the Taylor terms.
 
     Parameters
@@ -128,12 +128,11 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
           are left out everywhere;
         * ``n_power``: int, see
           :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`;
+        * ``applies_beam``: bool, True if the gridder has multiplied its image by the
+          beams: ``g`` is 1. It is also 1 if only one channel has data: ``F`` and ``P`` are
+          then those of ``make_normalization``;
         * ``taylor_variable``: ``"frequency"`` or ``"log_frequency"``, see
           :func:`~astroviper.processing_functions.imaging.utils.taylor_planes.taylor_variable`.
-    applies_beam : bool, optional
-        True if the gridder has multiplied its image by the beams: ``g`` is 1. It is also 1
-        if only one channel has data: ``F`` and ``P`` are then those of
-        ``make_normalization``.
 
     Returns
     -------
@@ -183,6 +182,7 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
     terms = weight_sums_xds.attrs["taylor_terms"]
     reference_frequency = terms["reference_frequency"]
     n_taylor_terms = terms["n_taylor_terms"]
+    applies_beam = terms["applies_beam"]
     if n_taylor_terms < 1:
         raise ValueError(f"n_taylor_terms must be at least 1, got {n_taylor_terms}.")
     if not reference_frequency > 0:
@@ -330,18 +330,20 @@ def mean_channel_frequency(weight_sums_xds):
     )
 
 
-def channel_response(weight_sums_xds):
-    """How much each image channel counts at a place, for a gridder that applies no beam.
+def channel_response(weight_sums_xds, applies_beam=False):
+    """How much each image channel counts at a place.
 
-    This is ``g_j D_j,II`` of the module docstring times the sum of all weights: the sum of
-    the weights of the channel times the square of its mean power beam ``g_j``. It follows
-    from the data of the channel alone.
+    This is ``g_j D_j,II`` of the module docstring times the sum of all weights. For a
+    gridder that applies no beam it is the sum of the weights of the channel times the
+    square of its mean power beam ``g_j``. It follows from the data of the channel alone.
 
     Parameters
     ----------
     weight_sums_xds : xarray.Dataset
         From
         :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_weight_sums`.
+    applies_beam : bool, optional
+        True if the gridder multiplies its images by the beams: ``g_j`` is 1.
 
     Returns
     -------
@@ -360,7 +362,9 @@ def channel_response(weight_sums_xds):
             weight_sums_xds.isel(frequency=one), sum_of_weights[:, one], n_power=0
         )
         beam = matrix[0, 0, ..., 0, 0]
-        response[channel] = sum_of_weights[:, channel].sum() * beam**2
+        response[channel] = sum_of_weights[:, channel].sum() * (
+            beam if applies_beam else beam**2
+        )
     return xr.DataArray(
         response,
         dims=("image_channel", "l_raster", "m_raster"),

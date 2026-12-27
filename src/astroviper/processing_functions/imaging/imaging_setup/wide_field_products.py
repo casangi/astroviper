@@ -114,19 +114,8 @@ def make_wide_field_products(
         and ``normalization_xds`` from
         :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`.
         With a ``margin`` also ``normalization_with_margin_xds``, the same for the larger
-        raster. For a gridder with a beam also ``gcf_xds``: the dataset of its
-        ``make_gcf_xds``, if it makes one, with the beam ``ROUND_BEAM``
-        ``(frequency, radius)``, float64, from
-        :func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.mean_round_beam`,
-        for the channels of the image and the coordinate ``radius`` in rad. It is the mean
-        over the antennas, each with the sum of its imaging weights in the data of this
-        call: tasks that share the times of an image do not have the same beam. A gridder
-        gives the data beams without the ends of the beam models, as the weight matrix
-        has them. If it has ``"a_term"`` in its ``gcf_terms``,
-        ``gcf_xds`` has the variables and attributes of
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`,
-        too: the table of this round beam, or of the Jones matrices that
-        ``mueller_selection`` selects.
+        raster. For a gridder with a beam also ``gcf_xds`` from
+        :func:`make_gridder_tables`.
 
     Raises
     ------
@@ -137,9 +126,8 @@ def make_wide_field_products(
         If the data have more than one phase centre, or one that is not the centre of the
         image, without a data group for this, and in the other cases of
         :func:`~astroviper.processing_functions.imaging.config_check.wide_field.observation_geometries`;
-        for an unknown ``gridder``, or an unknown key or value of ``beam_params``; for a
-        gridder with a beam, if the correlations of a sample have different imaging
-        weights; and as for the functions named above. Then nothing is changed.
+        for an unknown ``gridder``, or an unknown key or value of ``beam_params``; and as
+        for the functions named above. Then nothing is changed.
     """
     gridder_class = check_gridder(gridder)
     for ms_name, ms_xdt in ps_xdt.items():
@@ -157,52 +145,18 @@ def make_wide_field_products(
     )
     beam_of_gridder, tangent_plane, products = {}, {}, {}
     if gridder_class.applies_beam:
-        _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder)
-        kernel_params = (
-            gridder_class.resolve_gridding_kernel_params(gridding_kernel_params) or {}
-        )
-        gcf_xds = _add_round_beam(
-            gridder_class.make_gcf_xds(gridding_kernel_params, fft_padding),
+        products["gcf_xds"], beam_of_gridder, tangent_plane = make_gridder_tables(
             ps_xdt,
             img_xds,
+            antenna_responses,
             beam_models,
             beam_params,
             ms_data_group_in_name,
+            gridder,
             processing_function_threads,
+            gridding_kernel_params=gridding_kernel_params,
+            fft_padding=fft_padding,
         )
-        mueller_selection = kernel_params.get("mueller_selection")
-        if mueller_selection is None:
-            round_beam = (gcf_xds.radius.values, gcf_xds.ROUND_BEAM.values)
-            beam_of_gridder = {"round_beam": round_beam}
-        else:
-            beam_of_gridder = {"gridding_mueller_selection": mueller_selection}
-        # The data get their geometry when nothing can go wrong any more.
-        copies = {ms_name: ms_xdt.copy() for ms_name, ms_xdt in ps_xdt.items()}
-        add_tangent_plane_geometry(
-            copies, img_xds, antenna_responses, ms_data_group_in_name
-        )
-        if "a_term" in gridder_class.gcf_terms:
-            aw_term_xds = make_aw_term(
-                copies,
-                img_xds,
-                {
-                    ms_name: antenna_response_without_ends(response)
-                    for ms_name, response in antenna_responses.items()
-                },
-                ms_data_group_in_name,
-                round_beam=beam_of_gridder.get("round_beam"),
-                mueller_selection=mueller_selection,
-                n_w_layers=kernel_params.get("n_w_layers"),
-                w_term="w_term" in gridder_class.gcf_terms,
-                processing_function_threads=processing_function_threads,
-            )
-            gcf_xds = gcf_xds.assign(aw_term_xds.data_vars)
-            gcf_xds.attrs.update(aw_term_xds.attrs)
-        products["gcf_xds"] = gcf_xds
-        tangent_plane = {
-            ms_name: ms_xdt["tangent_plane_geometry_xds"]
-            for ms_name, ms_xdt in copies.items()
-        }
     weight_sums_xds = make_weight_sums(
         ps_xdt,
         img_xds,
@@ -232,6 +186,7 @@ def make_wide_field_products(
         processing_function_threads,
         **beam_of_gridder,
     )
+    # The data get their geometry when nothing can go wrong any more.
     for ms_name, geometry_xds in tangent_plane.items():
         ps_xdt[ms_name]["tangent_plane_geometry_xds"] = geometry_xds
     add_primary_beam(
@@ -246,6 +201,122 @@ def make_wide_field_products(
         "normalization_xds": normalization_xds,
         **products,
     }
+
+
+def make_gridder_tables(
+    ps_xdt,
+    img_xds,
+    antenna_responses,
+    beam_models,
+    beam_params,
+    ms_data_group_in_name,
+    gridder,
+    processing_function_threads=1,
+    *,
+    gridding_kernel_params=None,
+    fft_padding=None,
+):
+    """Make what a gridder with the beams of the antennas reads beside the data.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}`` as for :func:`make_wide_field_products`. Not
+        changed. The tables fit all of their data.
+    img_xds : xarray.Dataset
+        The image. Its coordinates and its reference direction are read.
+    antenna_responses : dict
+        From :func:`make_antenna_responses`.
+    beam_models : list of dict or xarray.Dataset
+    beam_params : dict or None
+    ms_data_group_in_name : str
+        Data group with the imaging weights.
+    gridder : str
+        One that applies a beam.
+    processing_function_threads : int, optional
+    gridding_kernel_params : dict, optional
+        Its own keys, ``mueller_selection`` and ``n_w_layers``, are for the table of the
+        gridder, and the others for its ``make_gcf_xds``.
+    fft_padding : float, optional
+        For ``make_gcf_xds``.
+
+    Returns
+    -------
+    gcf_xds : xarray.Dataset
+        The dataset of ``make_gcf_xds`` of the gridder, if it makes one, with the beam
+        ``ROUND_BEAM`` ``(frequency, radius)``, float64, from
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.mean_round_beam`,
+        for the channels of the image and the coordinate ``radius`` in rad. It is the mean
+        over the antennas, each with the sum of its imaging weights in ``ps_xdt``: parts of
+        the data do not have the same beam. A gridder gives the data beams without the ends
+        of the beam models, as the weight matrix has them. If it has ``"a_term"`` in its
+        ``gcf_terms``, ``gcf_xds`` has the variables and attributes of
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`,
+        too: the table of this round beam, or of the Jones matrices that
+        ``mueller_selection`` selects.
+    beam_of_gridder : dict
+        This beam as an argument of
+        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_weight_sums`
+        and
+        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.cut_primary_beam`,
+        ``round_beam`` or ``gridding_mueller_selection``.
+    tangent_plane : dict
+        ``{name: xarray.DataTree}``, the sub-dataset ``tangent_plane_geometry_xds`` of each
+        Measurement Set, from
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
+
+    Raises
+    ------
+    ValueError
+        If the correlations of a sample have different imaging weights, and as for the
+        functions named above.
+    """
+    gridder_class = check_gridder(gridder)
+    _check_correlation_weights(ps_xdt, ms_data_group_in_name, gridder)
+    kernel_params = (
+        gridder_class.resolve_gridding_kernel_params(gridding_kernel_params) or {}
+    )
+    gcf_xds = _add_round_beam(
+        gridder_class.make_gcf_xds(gridding_kernel_params, fft_padding),
+        ps_xdt,
+        img_xds,
+        beam_models,
+        beam_params,
+        ms_data_group_in_name,
+        processing_function_threads,
+    )
+    mueller_selection = kernel_params.get("mueller_selection")
+    if mueller_selection is None:
+        round_beam = (gcf_xds.radius.values, gcf_xds.ROUND_BEAM.values)
+        beam_of_gridder = {"round_beam": round_beam}
+    else:
+        beam_of_gridder = {"gridding_mueller_selection": mueller_selection}
+    copies = {ms_name: ms_xdt.copy() for ms_name, ms_xdt in ps_xdt.items()}
+    add_tangent_plane_geometry(
+        copies, img_xds, antenna_responses, ms_data_group_in_name
+    )
+    if "a_term" in gridder_class.gcf_terms:
+        aw_term_xds = make_aw_term(
+            copies,
+            img_xds,
+            {
+                ms_name: antenna_response_without_ends(response)
+                for ms_name, response in antenna_responses.items()
+            },
+            ms_data_group_in_name,
+            round_beam=beam_of_gridder.get("round_beam"),
+            mueller_selection=mueller_selection,
+            n_w_layers=kernel_params.get("n_w_layers"),
+            w_term="w_term" in gridder_class.gcf_terms,
+            processing_function_threads=processing_function_threads,
+        )
+        gcf_xds = gcf_xds.assign(aw_term_xds.data_vars)
+        gcf_xds.attrs.update(aw_term_xds.attrs)
+    tangent_plane = {
+        ms_name: ms_xdt["tangent_plane_geometry_xds"]
+        for ms_name, ms_xdt in copies.items()
+    }
+    return gcf_xds, beam_of_gridder, tangent_plane
 
 
 def make_antenna_responses(

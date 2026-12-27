@@ -105,12 +105,11 @@ def _normalization(
         "reference_frequency": reference_frequency,
         "n_taylor_terms": n_taylor_terms,
         "n_power": 0,
+        "applies_beam": applies_beam,
         "taylor_variable": "frequency",
         **terms,
     }
-    return make_taylor_normalization(
-        sums.assign_attrs(taylor_terms=terms), applies_beam
-    )
+    return make_taylor_normalization(sums.assign_attrs(taylor_terms=terms))
 
 
 def _taylor_image(values, l, m, dtype=np.float64):  # noqa: E741

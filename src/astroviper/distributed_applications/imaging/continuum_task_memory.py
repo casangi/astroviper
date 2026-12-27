@@ -13,7 +13,9 @@ import math
 import numpy as np
 
 from astroviper.distributed_applications.imaging.task_memory import (
+    ALL_OF_TABLES,
     CARD_START_BYTES,
+    JONES_WORK_BYTES,
     has_model_updates,
     mask_box,
     phase_center_lm,
@@ -358,11 +360,11 @@ def continuum_stage_bytes(
         The parameters of the application: ``image_params``, ``gridder``, ``beam_models``,
         ``beam_params``, ``visibility_prediction_params`` with the number of
         :func:`~astroviper.processing_functions.imaging.config_check.wide_field.prediction_params_of_tasks`,
-        ``deconvolver``, ``cycle_control_params`` with ``psf_region_size``,
-        ``imaging_weights_params``, ``clean_mask_array`` (the mask of the user or ``None``),
-        ``auto_mask_params``, ``restore``, ``restoration_output``, ``restoring_beam``,
-        ``single_precision_image``, ``processing_function_threads``, ``fft_backend`` and
-        ``kernels``.
+        ``gridding_kernel_params``, ``deconvolver``, ``cycle_control_params`` with
+        ``psf_region_size``, ``imaging_weights_params``, ``clean_mask_array`` (the mask of the
+        user or ``None``), ``auto_mask_params``, ``restore``, ``restoration_output``,
+        ``restoring_beam``, ``single_precision_image``, ``processing_function_threads``,
+        ``fft_backend`` and ``kernels``.
     n_correlations : int
         Correlations that the image needs.
     n_planes_at_once : int or None, optional
@@ -409,7 +411,11 @@ def continuum_stage_bytes(
     n_orders = 1 if has_one_order else 2 * n_terms - 1
     setup_sums = real * (n_orders + 1) * pixels
     n_uv = padded_grid_size(image_shape, config["image_params"].get("fft_padding", 1.2))
-    gridding, sampling = _gridding_bytes(config, image_shape, n_uv, n_correlations)
+    if pointing_lm is None:
+        pointing_lm = np.zeros((1, 2))
+    gridding, sampling, tables = _gridding_bytes(
+        config, img_xds, pointing_lm, n_uv, n_correlations
+    )
     # The conclusion takes Q and U together: the terms of their model, their residual and each
     # of their restored images.
     n_images = 2
@@ -422,21 +428,18 @@ def continuum_stage_bytes(
         # Two densities in the uv plane, for their sum.
         stages[_WEIGHTS] = 2 * 8 * pixels
     stages |= {
-        "setup": setup_sums + sampling,
+        # The tables are made after the point spread function.
+        "setup": setup_sums + max(sampling, real * pixels + tables),
         # The point spread functions, with 5 bytes for the primary beam and the numbers of
         # terms. The search for the main lobe, before the fit of the clean beam, makes an image
         # of it for each plane, and for one plane three images and 6 bytes of masks and labels.
         "images of the setup": (real * (n_orders + n_plane + 3) + 11) * pixels,
         # The model is predicted before the residual gets its images.
         "residual update": sums
+        + tables
         + max(
             gridding,
-            _degridding_bytes(
-                img_xds,
-                config,
-                np.zeros((1, 2)) if pointing_lm is None else pointing_lm,
-                (n_row, 2, n_correlations),
-            ),
+            _degridding_bytes(img_xds, config, pointing_lm, (n_row, 2, n_correlations)),
         ),
         "sum of two tasks": 2 * sums,
         "model update": sums + _model_update_bytes(img_xds, config, n_planes_at_once),
@@ -447,64 +450,136 @@ def continuum_stage_bytes(
     return {name: int(n_bytes) + _TASK_BYTES for name, n_bytes in stages.items()}
 
 
-def _gridding_bytes(config, image_shape, n_uv, n_correlations):
+def _gridding_bytes(config, img_xds, pointing_lm, n_uv, n_correlations):
     """The bytes of the images of the correlations, and of a point spread function, each with
-    what the gridder holds beside them."""
+    what the gridder holds beside them, and those of the tables of a gridder with a beam."""
     from astroviper.processing_functions.imaging.gridders.gridder_bytes import (
+        KEPT_BYTES,
         gridder_bytes,
+    )
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
     )
 
     is_single = config["single_precision_image"]
     itemsize = 8 if is_single else 16
+    image_shape = [img_xds.sizes[axis] for axis in ("l", "m")]
     pixels = math.prod(image_shape)
     of_image = 1.05 * itemsize * pixels
     # A point spread function has one plane for all correlations, and it is real.
     of_psf = itemsize // 2 * pixels
     if config["gridder"] == "direct_fourier_transform":
-        return n_correlations * of_image, of_image + of_psf
-    if config["gridder"] != "w_projection":
+        return n_correlations * of_image, of_image + of_psf, 0
+    applies_beam = GRIDDERS[config["gridder"]].applies_beam
+    if config["gridder"] != "w_projection" and not applies_beam:
         # The uv planes of all correlations.
         uv_plane = itemsize * math.prod(int(n) for n in n_uv)
-        return n_correlations * (uv_plane + of_image), uv_plane + of_psf
+        return n_correlations * (uv_plane + of_image), uv_plane + of_psf, 0
 
-    # What it holds beside the images of the correlations, and beside that of the function.
+    tables, of_beams, has_jones_matrices = 0, n_uv, False
+    if applies_beam:
+        of_beams, tables = _tables_of_gridder(config, img_xds, pointing_lm)
+        has_jones_matrices = tables > 0
+    # What it holds beside the images of the correlations, and beside that of the function,
+    # which all gridders with layers make like w_projection.
     beside = []
-    for n_image, dtype in (
-        (n_correlations, np.complex64 if is_single else np.complex128),
-        (1, np.float32 if is_single else np.float64),
+    for gridder, n_image, dtype, size in (
+        (
+            config["gridder"],
+            n_correlations,
+            np.complex64 if is_single else np.complex128,
+            of_beams,
+        ),
+        ("w_projection", 1, np.float32 if is_single else np.float64, n_uv),
     ):
         n_bytes, _ = gridder_bytes(
-            "w_projection",
+            gridder,
             (1, 1, n_image, *image_shape),
             dtype,
-            n_uv,
+            size,
             # The visibilities are counted with their size in the store.
             (1, 1, n_image),
+            has_jones_matrices=has_jones_matrices and gridder == config["gridder"],
             processing_function_threads=config["processing_function_threads"],
             kernels=config["kernels"],
         )
-        # These have what each task has beside its images, too.
-        beside.append(n_bytes - _TASK_BYTES)
-    return n_correlations * itemsize * pixels + beside[0], of_psf + beside[1]
+        if gridder == "w_projection":
+            # What the C library keeps of its kernel table: the process of the application
+            # has that already, and a worker of a cluster keeps nothing.
+            n_bytes -= KEPT_BYTES
+        beside.append(n_bytes)
+    return (
+        n_correlations * itemsize * pixels + beside[0],
+        of_psf + beside[1],
+        tables,
+    )
+
+
+def _models_at_ends(img_xds, config):
+    """The numbers of the image channels with the lowest and the highest frequency, and the
+    packed beam models at each of them. The uv planes are largest at the lowest frequency, and
+    the tables of the beams at one of both."""
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        pack_beam_models,
+        packed_model_at_channels,
+    )
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        resolve_imaging_beam_params,
+    )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
+
+    beam_params = resolve_imaging_beam_params(config["beam_params"])
+    frequency = img_xds.frequency.values
+    ends = [int(frequency.argmin()), int(frequency.argmax())]
+    models = pack_beam_models(
+        load_beam_models(config["beam_models"]),
+        frequency[ends],
+        beam_params["frequency_interpolation"],
+        beam_params["beyond_valid_radius"],
+    )
+    return [
+        (channel, [packed_model_at_channels(model, [number]) for model in models])
+        for number, channel in enumerate(ends)
+    ]
+
+
+def _tables_of_gridder(config, img_xds, pointing_lm):
+    """The size of the uv planes of a gridder with a beam, and the bytes of its tables with the
+    arrays that they are made of, 0 for the small one of a round beam."""
+    from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
+        aw_projection_sizes,
+    )
+
+    elements = (config["gridding_kernel_params"] or {}).get("mueller_selection")
+    n_uv, tables = zip(
+        *(
+            aw_projection_sizes(
+                img_xds.isel(frequency=[channel]),
+                pointing_lm,
+                models,
+                0 if elements is None else len(elements),
+                processing_function_threads=config["processing_function_threads"],
+            )
+            for channel, models in _models_at_ends(img_xds, config)
+        ),
+        strict=True,
+    )
+    if not any(tables):
+        return n_uv[0], 0
+    return n_uv[0], int(ALL_OF_TABLES * max(tables)) + JONES_WORK_BYTES
 
 
 def _degridding_bytes(img_xds, config, pointing_lm, visibility_shape):
     """What the degridder of the faint pixels of the sky model holds, 0 if the sky model cannot
     get enough pixels for it. A channel of the data is there twice, once for each of the two
     tables beside it."""
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
-        pack_beam_models,
-        packed_model_at_channels,
-    )
     from astroviper.processing_functions.imaging.config_check.wide_field import (
         most_model_pixels,
-        resolve_imaging_beam_params,
         resolve_visibility_prediction_params,
     )
     from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
         degridder_bytes,
     )
-    from astroviper.utils.io.antenna_response_model import load_beam_models
 
     params = resolve_visibility_prediction_params(
         config["visibility_prediction_params"], {}
@@ -517,28 +592,18 @@ def _degridding_bytes(img_xds, config, pointing_lm, visibility_shape):
     )
     if n_pixels <= params["n_dft_pixels"]:
         return 0
-    beam_params = resolve_imaging_beam_params(config["beam_params"])
-    # The uv planes are largest at the lowest frequency, and the tables at one of both.
-    frequency = img_xds.frequency.values
-    ends = [int(frequency.argmin()), int(frequency.argmax())]
-    models = pack_beam_models(
-        load_beam_models(config["beam_models"]),
-        frequency[ends],
-        beam_params["frequency_interpolation"],
-        beam_params["beyond_valid_radius"],
-    )
     return max(
         degridder_bytes(
             img_xds.isel(frequency=[channel]),
             pointing_lm,
-            [packed_model_at_channels(model, [number]) for model in models],
+            models,
             params["convolution_function_tolerance"],
             visibility_shape,
             2,
             config["processing_function_threads"],
             kernels=config["kernels"],
         )
-        for number, channel in enumerate(ends)
+        for channel, models in _models_at_ends(img_xds, config)
     )
 
 

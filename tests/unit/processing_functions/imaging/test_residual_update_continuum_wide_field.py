@@ -230,7 +230,8 @@ def test_chi_squared_of_the_true_sky_is_that_of_the_noise():
     assert abs(chi_squared.sum() / n_numbers - 1.0) < 4 * np.sqrt(2 / n_numbers)
 
 
-def test_an_image_channel_without_data_adds_nothing():
+@pytest.mark.parametrize("gridder", ["direct_fourier_transform", "aw_projection"])
+def test_an_image_channel_without_data_adds_nothing(gridder):
     """All samples of the first image channel have a flag."""
     measurement_sets = _measurement_sets()
     for ms_xdt in measurement_sets:
@@ -245,7 +246,7 @@ def test_an_image_channel_without_data_adds_nothing():
             else ms_xdt
             for ms_xdt in measurement_sets
         ]
-        img_xds, prepared = continuum.prepare(of_channels, params)
+        img_xds, prepared = continuum.prepare(of_channels, params, gridder=gridder)
         return img_xds, continuum.update_residual(
             prepared, continuum.sky(img_xds, MODEL)
         )
@@ -276,11 +277,11 @@ def test_a_sample_that_is_not_finite_counts_as_flagged():
     found = []
     for ms_xdt in (without_flags, with_flags):
         img_xds, prepared = continuum.prepare([ms_xdt.copy(deep=True)], params)
-        ((_, antenna_responses),) = prepared["channels"]
+        ((_, products),) = prepared["channels"]
         ms_xdt["WEIGHT_IMAGING"] = ms_xdt.WEIGHT.copy()
         ms_xdt.attrs["data_groups"]["base"]["weight_imaging"] = "WEIGHT_IMAGING"
         loaded_again, _ = continuum.channels_of([ms_xdt], params, 0)
-        prepared["channels"] = [(loaded_again, antenna_responses)]
+        prepared["channels"] = [(loaded_again, products)]
         sums = continuum.update_residual(prepared, continuum.sky(img_xds, MODEL))
         found.append(img_xds.merge(sums, compat="override", combine_attrs="override"))
         assert all(np.isfinite(image).all() for image in found[-1].data_vars.values())

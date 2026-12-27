@@ -558,12 +558,6 @@ def check_wide_field_continuum_params(config, imager=None):
             raise ValueError(
                 f"{name} must be {default!r} with beam_models, got {options[name]!r}."
             )
-    gridder = config.get("gridder", "anti_alias")
-    if check_gridder(gridder).applies_beam:
-        raise ValueError(
-            f"gridder={gridder!r} applies a beam to the data: a continuum image cannot "
-            "use it."
-        )
     given = [name for name in _ROUND_PRIMARY_BEAM if image_params.get(name) is not None]
     if given:
         raise ValueError(

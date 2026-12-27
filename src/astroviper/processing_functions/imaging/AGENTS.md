@@ -280,6 +280,14 @@ and adds them to sums:
   the setup has the arguments of `make_taylor_normalization`, which refuses others.
 - `TAYLOR_SKY_SUM` has the moments of the residual times the weights, without a division
   by the beam. The images of Taylor terms are made from it once, after the sum.
+- A gridder that applies the beams (`aw_projection`, `a_projection`) gets its tables once
+  for each image channel, from all data of it (`make_gridder_tables`), with the size of the
+  uv grid (`keep_uv_grid`). Each residual update of these data, or of a part of them, takes
+  these (`setup_products["gcf_xds"]`). Then the sums of the parts are those of all data to
+  1e-7. With tables from its own data a half of them differs by 2.5e-6: another mean of the
+  antennas gives another round beam, and another grid other errors of the interpolation. The
+  images have this beam already, so the sums over the channels are without it
+  (`applies_beam` of `make_taylor_setup_sums`).
 - `CHI_SQUARED`, `CHI_SQUARED_IMAGING` and `N_VALID` count the samples that the gridder
   uses, of all correlations, for each image channel. For the right sky model and right
   weights the first one is twice the number.
