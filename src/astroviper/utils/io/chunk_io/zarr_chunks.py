@@ -18,8 +18,8 @@ running at scale (thousands of cores, ~15000 single/few-channel
   task's chunk by encoding each kept variable's array to its compressed blob and
   writing the file directly -- no ``open_group``/``open_zarr`` and no metadata
   round trip. The empty image (and its Zarr metadata) was already created by the
-  distributed graph. The variables are compressed and written concurrently
-  across ``processing_function_threads`` threads (the compression is the dominant write cost).
+  distributed graph. ``processing_function_threads`` threads compress a large chunk
+  in parts (the compression is the dominant write cost), and one thread writes.
 
 Nothing here uses dask: the node task is already wrapped in dask, and each task
 owns a disjoint set of chunks, so reads and writes are embarrassingly parallel.
@@ -41,9 +41,11 @@ import errno
 import json
 import os
 import struct
+import uuid
 from itertools import product
 
 import numcodecs
+import numcodecs.blosc
 import numpy as np
 from xarray.backends import BackendArray
 
@@ -76,6 +78,16 @@ _READ_CONCURRENCY = 10
 _BLOSC_SHUFFLE = {"noshuffle": 0, "shuffle": 1, "bitshuffle": 2, None: 1}
 
 _UINT64_MAX = (1 << 64) - 1
+
+# Bytes of an image that a writer encodes at a time. The blocks of Blosc are powers of two of
+# at most 1 MiB, so a part has whole blocks.
+PART_BYTES = 1 << 22
+# A file that many tasks write into is opened again after this number of bytes.
+_BYTES_PER_OPEN = 1 << 26
+# Version, version of the compressor, flags, bytes of a number, bytes of the data, of a block
+# and of the frame.
+_BLOSC_HEADER = struct.Struct("<4B3i")
+_BLOSC_NOT_COMPRESSED = 2  # the flag of a frame with the data as they are
 
 # Correlation polarization labels by instrument basis and number of correlations.
 _POL_LABELS = {
@@ -991,38 +1003,157 @@ def load_processing_set(
 # ---------------------------------------------------------------------------
 # Public chunk-engine write
 # ---------------------------------------------------------------------------
-def _encode_chunk_blob(chunk, meta):
-    """Encode a full-chunk array to the on-disk blob for ``meta``'s codecs."""
-    if meta["format"] == 3:
-        b = np.ascontiguousarray(chunk, dtype=meta["dtype"])
-        out = memoryview(b).cast("B")
-        for codec in meta["codecs"]:
-            name = codec["name"]
-            if name in ("bytes", "sharding_indexed"):
-                continue
-            cfg = codec.get("configuration", {})
-            if name == "zstd":
-                out = numcodecs.Zstd(level=cfg.get("level", 0)).encode(out)
-            elif name == "blosc":
-                out = numcodecs.Blosc(
-                    cname=cfg.get("cname", "lz4"),
-                    clevel=cfg.get("clevel", 5),
-                    shuffle=_BLOSC_SHUFFLE.get(cfg.get("shuffle"), 1),
-                ).encode(b)  # ndarray -> correct typesize for shuffle
-            elif name in ("gzip", "gz"):
-                out = numcodecs.GZip(level=cfg.get("level", 5)).encode(out)
-            elif name == "crc32c":
-                from numcodecs import checksum32
+def _encode_chunk_blob(chunk, meta, codecs):
+    """Encode a chunk to its on-disk blob.
 
-                out = checksum32.CRC32C().encode(out)
-            else:
-                raise ValueError(f"Unsupported Zarr v3 codec for encode: {name!r}")
-        return out
+    ``codecs`` is the chain of a Zarr v3 array: its own one, or the inner one of a
+    sharded array, whose own codec is only the sharding. Zarr v2 has a compressor.
+    """
+    if meta["format"] == 2:
+        order = meta.get("order", "C")
+        arr = np.asfortranarray(chunk) if order == "F" else np.ascontiguousarray(chunk)
+        comp = meta.get("compressor")
+        return numcodecs.get_codec(comp).encode(arr) if comp else arr.tobytes()
 
-    order = meta.get("order", "C")
-    arr = np.asfortranarray(chunk) if order == "F" else np.ascontiguousarray(chunk)
-    comp = meta.get("compressor")
-    return numcodecs.get_codec(comp).encode(arr) if comp else arr.tobytes()
+    b = np.ascontiguousarray(chunk, dtype=meta["dtype"])
+    out = memoryview(b).cast("B")
+    did_transform = False  # a byte-transform codec has run
+    for codec in codecs:
+        name = codec["name"]
+        if name == "bytes":
+            continue
+        cfg = codec.get("configuration", {})
+        if name == "blosc":
+            # blosc encodes the ndarray directly (to infer the shuffle typesize),
+            # so it must be the FIRST transform codec (only 'bytes' may precede it),
+            # else a preceding transform's output would be silently discarded.
+            if did_transform:
+                raise ValueError(
+                    "blosc must be the first transform codec in the codec chain (it "
+                    "re-encodes the raw array)."
+                )
+            out = _blosc_codec(cfg).encode(b)
+        elif name == "zstd":
+            out = numcodecs.Zstd(level=cfg.get("level", 0)).encode(out)
+        elif name in ("gzip", "gz"):
+            out = numcodecs.GZip(level=cfg.get("level", 5)).encode(out)
+        elif name == "crc32c":
+            from numcodecs import checksum32
+
+            out = checksum32.CRC32C().encode(out)
+        else:
+            raise ValueError(f"Unsupported Zarr v3 codec for encode: {name!r}")
+        did_transform = True
+    return out
+
+
+def _blosc_codec(configuration):
+    """The Blosc compressor for the configuration of a Zarr v3 codec."""
+    return numcodecs.Blosc(
+        cname=configuration.get("cname", "lz4"),
+        clevel=configuration.get("clevel", 5),
+        shuffle=_BLOSC_SHUFFLE.get(configuration.get("shuffle"), 1),
+    )
+
+
+def _blosc_alone(meta, codecs):
+    """The Blosc compressor of a chunk in C order if there is no other codec, or ``None``."""
+    if meta["format"] == 2:
+        comp = meta.get("compressor")
+        codec = numcodecs.get_codec(comp) if comp and meta["order"] == "C" else None
+        return codec if isinstance(codec, numcodecs.Blosc) else None
+    transforms = [codec for codec in codecs if codec["name"] != "bytes"]
+    if [codec["name"] for codec in transforms] != ["blosc"]:
+        return None
+    return _blosc_codec(transforms[0].get("configuration", {}))
+
+
+def _elements(array, start, stop):
+    """The elements ``start`` to ``stop`` of an array in C order, in one piece of memory.
+
+    An array that is not in one piece, as one plane shown for several polarizations, is
+    copied for these elements only."""
+    if array.flags.c_contiguous:
+        return array.reshape(-1)[start:stop]
+    array = np.atleast_2d(array)
+    n = array.shape[-1]
+    first, last = start // n, -(-stop // n)
+    rows = array[np.unravel_index(np.arange(first, last), array.shape[:-1])]
+    return rows.reshape(-1)[start - first * n : stop - first * n]
+
+
+class _ChunkBlob:
+    """The blob of one chunk, for :func:`encode_and_write`.
+
+    A frame of Blosc is a header, a table with the place of each block, and the blocks, each
+    compressed by itself. So a large chunk with this codec alone is encoded in parts, and
+    their blocks behind a common header and table are the frame of the whole chunk, with the
+    bytes that one thread gives. Every other chunk is one part.
+    """
+
+    def __init__(self, chunk, meta, codecs, file):
+        """``file`` has the methods ``write(offset, data)``, with the offset in the blob, and
+        ``finish(n_bytes)`` for the size of the blob."""
+        self._chunk, self._meta, self._codecs, self._file = chunk, meta, codecs, file
+        self._blosc = _blosc_alone(meta, codecs)
+        self._n_bytes = chunk.size * meta["dtype"].itemsize
+        self.n_part = 1
+        # The numbers in a frame have 32 bits, so Blosc refuses larger chunks.
+        if self._blosc is not None and self._n_bytes <= numcodecs.blosc.MAX_BUFFERSIZE:
+            self.n_part = max(1, self._n_bytes // PART_BYTES)
+        self._places = []
+
+    def encode(self, i):
+        """The blob, or the frame of part ``i``."""
+        if self.n_part == 1:
+            return _encode_chunk_blob(self._chunk, self._meta, self._codecs)
+        dtype = self._meta["dtype"]
+        n = PART_BYTES // dtype.itemsize
+        # The last part has what is left, too.
+        stop = (i + 1) * n if i + 1 < self.n_part else self._chunk.size
+        part = _elements(self._chunk, i * n, stop)
+        return self._blosc.encode(np.ascontiguousarray(part, dtype=dtype))
+
+    def write(self, i, encoded):
+        """Write what :meth:`encode` returned. The parts come in their order."""
+        if self.n_part > 1:
+            self._add_frame(i, encoded)
+            if i + 1 < self.n_part:
+                return
+            if self._places is not None:
+                table = np.concatenate(self._places).astype("<i4").tobytes()
+                header = _BLOSC_HEADER.pack(
+                    *encoded[:4], self._n_bytes, self._block, self._end
+                )
+                self._file.write(0, header + table)
+                self._file.finish(self._end)
+                return
+            encoded = _encode_chunk_blob(self._chunk, self._meta, self._codecs)
+        self._file.write(0, encoded)
+        self._file.finish(len(encoded))
+
+    def _add_frame(self, i, frame):
+        """Write the blocks of a part behind those of the parts before it."""
+        flags, n_bytes, block = (_BLOSC_HEADER.unpack_from(frame)[k] for k in (2, 4, 5))
+        if i == 0:
+            self._block = block
+            self._end = _BLOSC_HEADER.size + 4 * -(-self._n_bytes // block)
+        n_block = -(-n_bytes // block)
+        first = _BLOSC_HEADER.size + 4 * n_block
+        if (
+            self._places is None
+            or flags & _BLOSC_NOT_COMPRESSED
+            or block != self._block
+            or PART_BYTES % block
+            or self._end + len(frame) - first > self._n_bytes + _BLOSC_HEADER.size
+        ):
+            # Without blocks that fit, or not smaller than the chunk: encoded in one part.
+            self._places = None
+            return
+        table = np.frombuffer(frame, "<i4", n_block, _BLOSC_HEADER.size)
+        self._places.append(table + (self._end - first))
+        self._file.write(self._end, memoryview(frame)[first:])
+        self._end += len(frame) - first
 
 
 def _fill_value(meta):
@@ -1077,99 +1208,108 @@ def _task_chunk_grid(dims, shape, chunk_shape, task_coords, array_path):
     return per_axis
 
 
-def _encode_one_variable(dv, image_store, task_coords, img_xds):
-    """Encode (compress) this task's region for one image variable to its
-    on-disk chunk blob(s), WITHOUT writing them.
+def _task_chunks(dv, image_store, task_coords, img_xds, sharded):
+    """Yield the index and the array of each on-disk chunk of one image variable that
+    this task writes, with the metadata of the variable.
 
     The task's write region -- the ``task_coords`` slice on each parallel dim,
-    the full axis elsewhere -- may cover **several** chunks when the store was
-    created with ``image_chunking`` (e.g. l/m sub-chunking, or a
-    frequency chunk finer than the per-task chunk); without it the region is
-    exactly one chunk, as before.  Each covered chunk is encoded with the
-    variable's on-disk codecs and returned as ``(path, blob)`` for
-    ``<store>/<VAR>/c/<i0>/.../<iN>``; the region must be chunk-grid aligned
-    (guarded in :func:`_task_chunk_grid`).  Partial (array-edge) chunks are
-    padded to the full chunk shape with the array's fill value so the blob
-    round-trips through Zarr.  Touches only this variable's own metadata, so it
-    is safe to run for several variables concurrently.  Splitting encode from
-    the disk write lets the CPU-bound compression run concurrently while the
-    writes stay serial (see
-    :func:`write_zarr`).
+    the full axis elsewhere -- may cover **several** chunks (the inner chunks of a
+    sharded array) when the store was created with ``image_chunking`` (e.g. l/m
+    sub-chunking, or a frequency chunk finer than the per-task chunk); without it
+    the region is exactly one chunk. The region must be chunk-grid aligned
+    (guarded in :func:`_task_chunk_grid`). Partial (array-edge) chunks are padded to
+    the full chunk shape with the array's fill value so the blob round-trips
+    through Zarr.
     """
     name = dv.upper()
     array_path = os.path.join(image_store, name)
     meta = _read_array_meta(array_path)
-    oc = meta["outer_chunks"]
+    if sharded:
+        _assert_sharded_no_index_crc(meta, array_path)
+    shape = tuple(meta["sharding"]["chunk_shape"] if sharded else meta["outer_chunks"])
     dims = list(img_xds[name].dims)
-
-    per_axis = _task_chunk_grid(dims, meta["shape"], oc, task_coords, array_path)
+    per_axis = _task_chunk_grid(dims, meta["shape"], shape, task_coords, array_path)
     values = np.asarray(img_xds[name].values)
-    fill = _fill_value(meta)
-
-    encoded = []
     for combo in product(*per_axis):
-        chunk_index = tuple(c[0] for c in combo)
-        piece = values[tuple(slice(c[3], c[4]) for c in combo)]
-        if piece.shape != tuple(oc):
-            chunk = np.full(oc, fill, dtype=meta["dtype"])
+        chunk = values[tuple(slice(c[3], c[4]) for c in combo)]
+        if chunk.shape != shape:
+            piece = chunk
+            chunk = np.full(shape, _fill_value(meta), dtype=meta["dtype"])
             chunk[tuple(slice(0, s) for s in piece.shape)] = piece
-        else:
-            chunk = piece
-        blob = _encode_chunk_blob(chunk, meta)
-        encoded.append((_chunk_path(array_path, meta, chunk_index), blob))
-    return encoded
+        yield tuple(c[0] for c in combo), chunk, array_path, meta
 
 
-def _write_blob(path, blob):
-    """Write one pre-encoded chunk blob to disk (create its parent dir first)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as fh:
-        fh.write(blob)
+class _ChunkFile:
+    """The file of one chunk. It is open from the first part of the blob to the last one, and
+    gets its name after that: an error, or a process that is stopped, leaves no chunk with only
+    some of its data. The context manager removes a file that is not complete."""
+
+    def __init__(self, path):
+        self._path, self._file = path, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self._file is not None:
+            os.remove(self._file.name)
+            self._file.close()
+
+    def write(self, offset, data):
+        if self._file is None:
+            os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            # A name of its own: a scheduler can run a task a second time beside the first.
+            self._file = open(f"{self._path}.{uuid.uuid4().hex}.partial", "wb")
+        self._file.seek(offset)
+        self._file.write(data)
+
+    def finish(self, n_bytes):
+        # Parts can have been written before the chunk was encoded in one part.
+        self._file.truncate(n_bytes)
+        self._file.close()
+        os.replace(self._file.name, self._path)
+        self._file = None
 
 
-@shares_param_docs
-def encode_and_write(variables, encode, write, processing_function_threads):
-    """Encode and write ``variables`` in batches of ``processing_function_threads``.
+def encode_and_write(blobs, processing_function_threads):
+    """Encode blobs part by part in threads and write the parts in their order.
 
-    A batch is encoded concurrently and written serially before the next one
-    is encoded, so a task holds the blobs of one batch at a time, not of every
-    variable.
+    The calling thread writes: a task has one file open at a time. At most
+    ``processing_function_threads`` parts are being encoded or wait to be written, so
+    a task needs memory for these, and not for an image.
 
     Parameters
     ----------
-    variables : list
-        The variables to encode and write, written in this order.
-    encode : callable
-        ``encode(variable)`` returns what ``write`` takes for ``variable``; it
-        runs in a thread pool unless the variables are taken one at a time
-        (see ``processing_function_threads``).
-    write : callable
-        ``write(encoded)`` writes the result of ``encode`` for one variable, in
-        the calling thread; its return value is not used.
+    blobs : iterable
+        Objects with the number of their parts ``n_part``; ``encode(i)``, which
+        returns part ``i`` encoded and runs in any thread; and ``write(i, encoded)``,
+        which the calling thread runs for one part after the other.
     processing_function_threads : int
-        Number of variables in a batch, encoded concurrently by as many threads
-        (at most ``len(variables)``). With 1, a count below 1 or a single
-        variable, each variable is encoded and written in turn in the calling
-        thread.
-
-    Returns
-    -------
-    None
+        Threads that encode. With 1 or a count below 1 the calling thread encodes and
+        writes each part in turn.
     """
-    batch = max(1, int(processing_function_threads))
-    if batch == 1 or len(variables) <= 1:
-        for dv in variables:
-            write(encode(dv))
+    parts = ((blob, i) for blob in blobs for i in range(blob.n_part))
+    n_threads = max(1, int(processing_function_threads))
+    if n_threads == 1:
+        for blob, i in parts:
+            blob.write(i, blob.encode(i))
         return
+    from collections import deque
     from concurrent.futures import ThreadPoolExecutor
 
-    def write_batch(executor, batch_variables):
-        for encoded in executor.map(encode, batch_variables):
-            write(encoded)
+    waiting = deque()
 
-    with ThreadPoolExecutor(max_workers=min(batch, len(variables))) as executor:
-        for start in range(0, len(variables), batch):
-            write_batch(executor, variables[start : start + batch])
+    def write_next():
+        blob, i, encoded = waiting.popleft()
+        blob.write(i, encoded.result())
+
+    with ThreadPoolExecutor(n_threads) as pool:
+        for blob, i in parts:
+            if len(waiting) == n_threads:
+                write_next()
+            waiting.append((blob, i, pool.submit(blob.encode, i)))
+        while waiting:
+            write_next()
 
 
 def write_zarr(
@@ -1181,15 +1321,11 @@ def write_zarr(
 ):
     """Write this task's image chunk(s) directly to their Zarr chunk file(s).
 
-    The variables are taken in batches of ``processing_function_threads``,
-    each in two phases, deliberately decoupled, so a task holds the blobs of
-    one batch at a time:
-
-    1. **Encode (compress)** each variable's chunk of the batch with its on-disk
-       codecs. This is the dominant, CPU-bound, GIL-releasing cost and runs
-       concurrently (one thread per variable).
-    2. **Write** the resulting blobs to disk **serially** -- one open file at a
-       time for this task.
+    The chunks are encoded (compressed) with their on-disk codecs by
+    ``processing_function_threads`` threads, a large one in parts of 4 MiB: this is the
+    dominant, CPU-bound, GIL-releasing cost. The calling thread writes the parts in
+    their order (:func:`encode_and_write`), so a task holds a few parts at a time and
+    no copy of an image.
 
     Keeping the compression threaded but the writes serial is intentional for
     running at scale on a shared parallel filesystem (Lustre), where thousands
@@ -1198,6 +1334,9 @@ def write_zarr(
     compression cost still overlaps.  No ``open_group`` /
     ``open_zarr`` is used -- the empty image and its metadata were created by the
     distributed graph.
+
+    A chunk file gets its name when it is complete. A chunk that could not be written
+    has no file, so the store has the fill value there.
 
     Parameters
     ----------
@@ -1212,21 +1351,24 @@ def write_zarr(
     img_xds : xarray.Dataset
         The computed image holding this task's chunk for each variable.
     processing_function_threads : int, optional
-        Maximum number of threads used to *encode/compress* the variables
+        Threads that *encode/compress* the parts of the chunks
         concurrently (the disk writes are always serial).  Default ``1`` (serial
         encode).
     """
-
-    def write(encoded):
-        for path, blob in encoded:
-            _write_blob(path, blob)
-
-    encode_and_write(
-        list(image_data_variables_keep),
-        lambda dv: _encode_one_variable(dv, image_store, task_coords, img_xds),
-        write,
-        processing_function_threads,
-    )
+    with contextlib.ExitStack() as files:
+        blobs = (
+            _ChunkBlob(
+                chunk,
+                meta,
+                meta.get("codecs"),
+                files.enter_context(_ChunkFile(_chunk_path(array_path, meta, index))),
+            )
+            for dv in image_data_variables_keep
+            for index, chunk, array_path, meta in _task_chunks(
+                dv, image_store, task_coords, img_xds, sharded=False
+            )
+        )
+        encode_and_write(blobs, processing_function_threads)
 
 
 # ---------------------------------------------------------------------------
@@ -1280,54 +1422,12 @@ def _shard_slot_size(meta):
     raw size). This is a comfortable upper bound on the compressed inner-chunk
     size (compression essentially never exceeds the raw size + a tiny header); the
     unused tail of each slot is a sparse hole, so the generous bound costs no real
-    disk space, and :func:`_encode_one_variable_sharded` hard-fails if a blob ever
+    disk space, and :class:`_ShardSlot` hard-fails if a blob ever
     exceeds it (rather than corrupting the shard).
     """
     inner = meta["sharding"]["chunk_shape"]
     nbytes = int(np.prod(inner)) * meta["dtype"].itemsize
     return ((nbytes >> 20) + 2) << 20
-
-
-def _encode_inner_chunk(chunk, meta):
-    """Encode one inner chunk to its on-disk bytes using the SHARDING inner codecs
-    (``meta["sharding"]["codecs"]`` -- e.g. bytes -> blosc), not the array's
-    top-level codec (which for a sharded array is just the sharding codec)."""
-    b = np.ascontiguousarray(chunk, dtype=meta["dtype"])
-    out = memoryview(b).cast("B")
-    did_transform = False  # a byte-transform codec has run
-    for codec in meta["sharding"]["codecs"]:
-        name = codec["name"]
-        if name == "bytes":
-            continue
-        cfg = codec.get("configuration", {})
-        if name == "blosc":
-            # blosc encodes the ndarray directly (to infer the shuffle typesize),
-            # so it must be the FIRST transform codec (only 'bytes' may precede it),
-            # else a preceding transform's output would be silently discarded.
-            if did_transform:
-                raise ValueError(
-                    "blosc must be the first transform codec in the sharding inner "
-                    "codec chain (it re-encodes the raw array)."
-                )
-            out = numcodecs.Blosc(
-                cname=cfg.get("cname", "lz4"),
-                clevel=cfg.get("clevel", 5),
-                shuffle=_BLOSC_SHUFFLE.get(cfg.get("shuffle"), 1),
-            ).encode(b)
-            did_transform = True
-        elif name == "zstd":
-            out = numcodecs.Zstd(level=cfg.get("level", 0)).encode(out)
-            did_transform = True
-        elif name in ("gzip", "gz"):
-            out = numcodecs.GZip(level=cfg.get("level", 5)).encode(out)
-            did_transform = True
-        elif name == "crc32c":
-            from numcodecs import checksum32
-
-            out = checksum32.CRC32C().encode(out)
-        else:
-            raise ValueError(f"Unsupported sharding inner codec for encode: {name!r}")
-    return out
 
 
 def precreate_sharded_files(array_path):
@@ -1371,54 +1471,36 @@ def precreate_sharded_files(array_path):
             os.close(fd)
 
 
-def _encode_one_variable_sharded(dv, image_store, task_coords, img_xds):
-    """Encode this task's inner chunk(s) for one variable and resolve where each
-    goes in its (pre-created) shard file.
+class _ShardSlot:
+    """The place of one inner chunk in its (pre-created) shard file."""
 
-    The task's write region may cover **several** inner chunks when the store
-    was created with ``image_chunking`` (e.g. l/m sub-chunking, or a
-    frequency inner chunk finer than the per-task chunk); without it the region
-    is exactly one inner chunk, as before.  The region must be aligned to the
-    inner-chunk grid (guarded in :func:`_task_chunk_grid`).  Returns a list of
-    ``(shard_path, slot_offset, index_offset, blob)``. Does not write.
-    """
-    name = dv.upper()
-    array_path = os.path.join(image_store, name)
-    meta = _read_array_meta(array_path)
-    _assert_sharded_no_index_crc(meta, array_path)
-    inner = tuple(meta["sharding"]["chunk_shape"])
-    dims = list(img_xds[name].dims)
+    def __init__(self, array_path, meta, chunk_index):
+        ips, n_inner = _shard_inner_per_shard(meta)
+        shard_index = tuple(i // n for i, n in zip(chunk_index, ips, strict=True))
+        within = tuple(i % n for i, n in zip(chunk_index, ips, strict=True))
+        flat = int(np.ravel_multi_index(within, ips))
+        self._name = os.path.basename(array_path)
+        self._size = _shard_slot_size(meta)
+        self._offset = flat * self._size
+        self._index_offset = n_inner * self._size + flat * 16
+        self._file = SharedFile(
+            _chunk_path(array_path, meta, shard_index), "precreate_sharded_files"
+        )
 
-    per_axis = _task_chunk_grid(dims, meta["shape"], inner, task_coords, array_path)
-    values = np.asarray(img_xds[name].values)
-    fill = _fill_value(meta)
-    slot = _shard_slot_size(meta)
-    ips, n_inner = _shard_inner_per_shard(meta)
-
-    encoded = []
-    for combo in product(*per_axis):
-        # Global inner-chunk index of this piece of the region.
-        chunk_index = tuple(c[0] for c in combo)
-        piece = values[tuple(slice(c[3], c[4]) for c in combo)]
-        if piece.shape != inner:
-            chunk = np.full(inner, fill, dtype=meta["dtype"])
-            chunk[tuple(slice(0, s) for s in piece.shape)] = piece
-        else:
-            chunk = piece
-
-        blob = _encode_inner_chunk(chunk, meta)
-        if len(blob) > slot:
+    def write(self, offset, data):
+        if offset + len(data) > self._size:
             raise ValueError(
-                f"{name}: encoded inner chunk is {len(blob)} B but the shard "
-                f"slot is {slot} B. Increase the slot margin in "
+                f"{self._name}: encoded inner chunk is {offset + len(data)} B but the "
+                f"shard slot is {self._size} B. Increase the slot margin in "
                 "_shard_slot_size."
             )
-        shard_index = tuple(chunk_index[i] // ips[i] for i in range(len(chunk_index)))
-        within = tuple(chunk_index[i] % ips[i] for i in range(len(chunk_index)))
-        flat = int(np.ravel_multi_index(within, ips))
-        shard_path = _chunk_path(array_path, meta, shard_index)
-        encoded.append((shard_path, flat * slot, n_inner * slot + flat * 16, blob))
-    return encoded
+        self._file.write(self._offset + offset, data)
+
+    def finish(self, n_bytes):
+        # The index entry is last: a reader never finds one without its blob.
+        entry = struct.pack("<QQ", self._offset, n_bytes)
+        self._file.write(self._index_offset, entry)
+        self._file.flush()
 
 
 def write_zarr_sharded(
@@ -1433,31 +1515,26 @@ def write_zarr_sharded(
     Zarr v3 index entry.
 
     Many single-channel tasks write into one shard file concurrently (disjoint
-    byte ranges -> lock-free, no file creation). Compression of the variables runs
-    concurrently (``processing_function_threads``); the ``pwrite``\\ s are serial per task. The
+    byte ranges -> lock-free, no file creation). The parts of the inner chunks are
+    compressed concurrently (``processing_function_threads``) as in :func:`write_zarr`;
+    the ``pwrite``\\ s are serial per task. The
     shard files must already exist (:func:`precreate_sharded_files`).
 
     Parameters mirror :func:`write_zarr`.
     """
-
-    def write(encoded):
-        # pwrite each inner chunk + its index entry into the shared shard file
-        # (serial per task; disjoint offsets across tasks -> concurrency-safe).
-        for shard_path, slot_offset, index_offset, blob in encoded:
-            # The index entry is last: a reader never finds one without its blob.
-            index_entry = struct.pack("<QQ", slot_offset, len(blob))
-            pwrite_with_retry(
-                shard_path,
-                [(slot_offset, blob), (index_offset, index_entry)],
-                "precreate_sharded_files",
-            )
-
-    encode_and_write(
-        list(image_data_variables_keep),
-        lambda dv: _encode_one_variable_sharded(dv, image_store, task_coords, img_xds),
-        write,
-        processing_function_threads,
+    blobs = (
+        _ChunkBlob(
+            chunk,
+            meta,
+            meta["sharding"]["codecs"],
+            _ShardSlot(array_path, meta, index),
+        )
+        for dv in image_data_variables_keep
+        for index, chunk, array_path, meta in _task_chunks(
+            dv, image_store, task_coords, img_xds, sharded=True
+        )
     )
+    encode_and_write(blobs, processing_function_threads)
 
 
 # Transient-I/O retry schedule for the direct chunk reads and sharded pwrites:
@@ -1573,6 +1650,29 @@ def pwrite_with_retry(path, writes, created_by):
             f"File {path} not found; {created_by} must run in the driver before "
             "the chunk writer."
         ) from exc
+
+
+class SharedFile:
+    """Byte ranges of a file that the driver created and many tasks write into.
+
+    Each attempt to write opens the file (:func:`pwrite_with_retry`), so the ranges are
+    collected and written together, about 64 MiB at a time.
+    """
+
+    def __init__(self, path, created_by):
+        """``created_by`` is the function that creates the file, named when it is absent."""
+        self._path, self._created_by = path, created_by
+        self._ranges, self._n_bytes = [], 0
+
+    def write(self, offset, data):
+        self._ranges.append((offset, data))
+        self._n_bytes += len(data)
+        if self._n_bytes >= _BYTES_PER_OPEN:
+            self.flush()
+
+    def flush(self):
+        pwrite_with_retry(self._path, self._ranges, self._created_by)
+        self._ranges, self._n_bytes = [], 0
 
 
 # ---------------------------------------------------------------------------

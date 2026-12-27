@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -1002,7 +1003,6 @@ def test_write_roundtrip_sharded(tmp_path, compressor, processing_function_threa
     the last (partial) shard and an unwritten channel are handled; the file count
     is reduced (fewer shard files than channels)."""
     import glob
-    from concurrent.futures import ThreadPoolExecutor
 
     nfreq, shard = 5, 2  # 5 channels, 2/shard -> ceil(5/2) = 3 shard files/variable
     freq_chunks = [[c] for c in range(nfreq)]  # 1 channel per imaging chunk (inner=1)
@@ -1062,7 +1062,7 @@ def test_write_roundtrip_sharded(tmp_path, compressor, processing_function_threa
 
 def test_sharded_slot_overflow_raises(tmp_path):
     """A compressed inner chunk that would exceed its fixed slot raises clearly
-    rather than corrupting the shard (guarded in _encode_one_variable_sharded)."""
+    rather than corrupting the shard (guarded in _ShardSlot)."""
     from astroviper.utils.io.chunk_io import zarr_chunks
 
     store = _make_image_store(
@@ -1625,7 +1625,6 @@ def test_write_roundtrip_sharded_image_chunking(tmp_path, processing_function_th
     writes several inner chunks into its shared shard file; readable by stock
     zarr AND our reader; the shard count stays one per image_sharding['frequency']."""
     import glob
-    from concurrent.futures import ThreadPoolExecutor
 
     nfreq, shard = 4, 2
     freq_chunks = [[c] for c in range(nfreq)]
@@ -1687,7 +1686,6 @@ def test_write_roundtrip_sharded_on_l_and_m(tmp_path, processing_function_thread
     variable; four single-channel tasks write their inner chunks into them
     concurrently and everything round-trips through stock zarr and our reader."""
     import glob
-    from concurrent.futures import ThreadPoolExecutor
 
     nfreq = 4
     freq_chunks = [[c] for c in range(nfreq)]
@@ -1962,19 +1960,150 @@ def test_inner_chunks_of_a_shard_are_read_concurrently(tmp_path, monkeypatch):
     assert threads == {threading.get_ident()}
 
 
+@pytest.mark.parametrize("processing_function_threads", [1, 3])
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("cname, shuffle", [("lz4", "shuffle"), ("zstd", "bitshuffle")])
+def test_a_chunk_in_parts_is_the_frame_of_the_whole_chunk(
+    tmp_path, monkeypatch, cname, shuffle, sharded, processing_function_threads
+):
+    """The blocks of the parts behind a common header are the bytes that Blosc gives for the
+    whole chunk with one thread: for an array that is not in one piece, for a mask, and for
+    one with numbers that Blosc cannot make smaller, in all of it or in some parts."""
+    import numcodecs
+
+    from astroviper.utils.io.chunk_io import zarr_chunks
+
+    monkeypatch.setattr(zarr_chunks, "PART_BYTES", 1 << 20)
+    monkeypatch.setattr(zarr_chunks, "_BYTES_PER_OPEN", 1 << 21)
+    n = 700
+    rng = np.random.default_rng(8)
+    noise = rng.standard_normal((1, 1, 2, n, n)).astype("<f4")
+    any_bits = rng.integers(0, 1 << 32, noise.shape, "u4").view("<f4")
+    mixed = noise.copy()
+    mixed[0, 0, 1] = any_bits[0, 0, 1]
+    arrays = {
+        "sky_residual": noise,
+        "point_spread_function": np.broadcast_to(noise[:, :, :1], noise.shape),
+        "sky_model": any_bits,
+        "primary_beam": mixed,
+        "mask": np.repeat(noise > 2.0, 4, axis=0)[:1],
+    }
+    store = _make_image_store(
+        tmp_path,
+        zarr.codecs.BloscCodec(cname=cname, clevel=5, shuffle=shuffle),
+        [[0], [1]],
+        list(arrays),
+        image_sharding={"frequency": 2} if sharded else None,
+        image_size=n,
+    )
+    write = write_zarr_sharded if sharded else write_zarr
+    write(
+        store,
+        list(arrays),
+        {"frequency": {"slice": slice(1, 2)}},
+        xr.Dataset({name.upper(): (IMAGE_DIMS, a) for name, a in arrays.items()}),
+        processing_function_threads=processing_function_threads,
+    )
+
+    codec = numcodecs.Blosc(cname, 5, {"shuffle": 1, "bitshuffle": 2}[shuffle])
+    for name, array in arrays.items():
+        path = os.path.join(store, name.upper(), "c", "0", "0" if sharded else "1")
+        with open(os.path.join(path, "0", "0", "0"), "rb") as fh:
+            if sharded:
+                fh.seek(-16, os.SEEK_END)
+                offset, length = np.frombuffer(fh.read(), "<u8").tolist()
+                fh.seek(offset)
+                blob = fh.read(length)
+            else:
+                blob = fh.read()
+        # Blosc has one thread in all but the main one.
+        with ThreadPoolExecutor(1) as pool:
+            frame = pool.submit(codec.encode, np.ascontiguousarray(array)).result()
+        assert blob == frame, name
+        back, _ = read_array_region(
+            os.path.join(store, name.upper()), {"frequency": slice(1, 2)}
+        )
+        assert _equal(back, array)
+
+
+@pytest.mark.parametrize("processing_function_threads", [1, 3])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_an_error_leaves_no_chunk_with_some_of_its_data(
+    tmp_path, monkeypatch, sharded, processing_function_threads
+):
+    """If a later part of a chunk cannot be encoded, the store has the fill value there and
+    no other file. The chunks before it are complete, and the next try writes this one."""
+    from astroviper.utils.io.chunk_io import zarr_chunks
+
+    monkeypatch.setattr(zarr_chunks, "PART_BYTES", 1 << 20)
+    n = 700
+    images = np.random.default_rng(9).standard_normal((2, 1, 1, 2, n, n)).astype("<f4")
+    names = ["sky_residual", "sky_model"]
+    store = _make_image_store(
+        tmp_path,
+        zarr.codecs.BloscCodec(cname="lz4", clevel=5),
+        [[0]],
+        names,
+        image_sharding={"frequency": 1} if sharded else None,
+        image_size=n,
+    )
+    img_xds = xr.Dataset(
+        {name.upper(): (IMAGE_DIMS, a) for name, a in zip(names, images, strict=True)}
+    )
+
+    def write():
+        writer = write_zarr_sharded if sharded else write_zarr
+        coords = {"frequency": {"slice": slice(0, 1)}}
+        writer(store, names, coords, img_xds, processing_function_threads)
+
+    def stored():
+        group = zarr.open_group(store, mode="r")
+        return [group[name.upper()][...] for name in names]
+
+    def files():
+        folders = os.walk(os.path.join(store, "SKY_MODEL"))
+        return sorted(name for _, _, in_folder in folders for name in in_folder)
+
+    encode = zarr_chunks._ChunkBlob.encode
+    seen = []
+
+    def encode_without_memory(blob, i):
+        if blob._chunk[0, 0, 0, 0, 0] == images[1, 0, 0, 0, 0, 0] and i == 2:
+            seen.append(stored()[1])
+            raise MemoryError("Unable to allocate")
+        return encode(blob, i)
+
+    files_before = files()
+    with monkeypatch.context() as patch:
+        patch.setattr(zarr_chunks._ChunkBlob, "encode", encode_without_memory)
+        with pytest.raises(MemoryError):
+            write()
+    assert files() == files_before
+    residual, model = stored()
+    np.testing.assert_array_equal(residual, images[0])
+    assert np.isnan(model).all()
+    # Nor is a part of it there while the task still writes.
+    assert len(seen) == 1 and np.isnan(seen[0]).all()
+    write()
+    np.testing.assert_array_equal(stored(), images)
+
+
 @pytest.mark.parametrize("processing_function_threads", [1, 2])
 @pytest.mark.parametrize("sharded", [False, True])
-def test_write_holds_one_batch_of_variables(
-    tmp_path, processing_function_threads, sharded
+@pytest.mark.parametrize("n_part", [1, 8])
+def test_write_holds_a_few_parts(
+    tmp_path, monkeypatch, processing_function_threads, sharded, n_part
 ):
-    """The writers encode and write processing_function_threads variables at a
-    time: the traced memory they add stays near that many chunks (each one
-    compressed buffer at its uncompressed size), not one per kept variable."""
+    """The writers hold processing_function_threads parts at a time: the traced memory
+    they add stays near that many (each one a compressed buffer at its uncompressed
+    size), not one chunk per kept variable."""
     import tracemalloc
 
-    from astroviper.utils.io.chunk_io import write_zarr, write_zarr_sharded
+    from astroviper.utils.io.chunk_io import zarr_chunks
 
-    n = 256
+    monkeypatch.setattr(zarr_chunks, "PART_BYTES", 1 << 20)
+    monkeypatch.setattr(zarr_chunks, "_BYTES_PER_OPEN", 1 << 20)
+    n = {1: 256, 8: 725}[n_part]
     keep = ["sky_model", "sky_residual", "primary_beam", "point_spread_function"]
     store = str(tmp_path / "img.zarr")
     zarr.open_group(store, mode="w")
@@ -1993,7 +2122,6 @@ def test_write_holds_one_batch_of_variables(
     xds = xr.Dataset(
         {key.upper(): (dims, rng.standard_normal((1, 1, 2, n, n))) for key in keep}
     )
-    chunk_bytes = 2 * n * n * 8
     writer = write_zarr_sharded if sharded else write_zarr
     tracemalloc.start()
     try:
@@ -2006,10 +2134,12 @@ def test_write_holds_one_batch_of_variables(
             xds,
             processing_function_threads=processing_function_threads,
         )
-        added = (tracemalloc.get_traced_memory()[1] - start) / chunk_bytes
+        added = (tracemalloc.get_traced_memory()[1] - start) / (1 << 20)
     finally:
         tracemalloc.stop()
-    assert added <= processing_function_threads + 0.25, added
+    # A shard file is opened for the parts of 1 MiB: one can wait for the next one.
+    limit = processing_function_threads + (sharded and n_part > 1)
+    assert added <= limit + 0.25, added
     back = zarr.open_array(store + "/SKY_RESIDUAL")[:, 1:2]
     np.testing.assert_array_equal(back, xds.SKY_RESIDUAL.values)
 

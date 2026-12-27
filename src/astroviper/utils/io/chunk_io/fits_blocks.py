@@ -51,12 +51,16 @@ variables have no FITS representation and raise at creation time.
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
+from itertools import product
 
 import numpy as np
 
 from astroviper.utils.io.chunk_io.zarr_chunks import (
+    PART_BYTES,
+    SharedFile,
     encode_and_write,
     pwrite_with_retry,
     retry_transient_io,
@@ -612,37 +616,89 @@ def _fits_file_structure(path):
     return structure
 
 
-def _encode_image_chunk(variable_key, image_store, chan_start, img_xds):
-    """Encode one image variable's chunk to ``(path, offset, blob)``.
+class _ImageBlob:
+    """The channels of a node task in the FITS file of one image variable, for
+    :func:`~astroviper.utils.io.chunk_io.zarr_chunks.encode_and_write`.
 
     The xds plane order ``(frequency, polarization, l, m)`` is transposed to
     FITS order ``(frequency, polarization, m, l)`` (``NAXIS1`` = RA = ``l``
     varies fastest) and converted to the file's big-endian float type; because
     ``FREQ`` is the last FITS axis, the whole channel block is one contiguous
-    byte range at ``data_start + chan_start * plane_bytes``.
+    byte range at ``data_start + chan_start * channel_bytes``. A part is some
+    channels, or some rows of a plane if one channel is larger than a part.
     """
-    name = variable_key.upper()
-    path = os.path.join(image_store, name + ".fits")
-    try:
-        structure = retry_transient_io(
-            f"FITS structure of {path}", lambda: _fits_file_structure(path)
-        )
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(
-            f"FITS file {path} not found; create_empty_fits_images must run "
-            "in the driver before the FITS chunk writer."
-        ) from exc
-    values = np.asarray(img_xds[name].values)
-    chunk = values[0].transpose(0, 1, 3, 2).astype(structure["dtype"])
-    n_chan, n_pol, n_m, n_l = chunk.shape
-    if (n_pol, n_m, n_l) != structure["shape"][1:]:
-        raise ValueError(
-            f"{name}: chunk plane shape {(n_pol, n_m, n_l)} does not match the "
-            f"FITS file's {structure['shape'][1:]}."
-        )
-    plane_bytes = n_pol * n_m * n_l * structure["dtype"].itemsize
-    offset = structure["data_start"] + chan_start * plane_bytes
-    return path, offset, np.ascontiguousarray(chunk).tobytes(), structure
+
+    def __init__(self, variable_key, image_store, chan_start, img_xds, beam_rows):
+        """``beam_rows()`` returns the rows of the channels for the ``BEAMS`` table, or
+        ``None``. It is called if the file has this table."""
+        name = variable_key.upper()
+        path = os.path.join(image_store, name + ".fits")
+        try:
+            self._structure = retry_transient_io(
+                f"FITS structure of {path}", lambda: _fits_file_structure(path)
+            )
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"FITS file {path} not found; create_empty_fits_images must run "
+                "in the driver before the FITS chunk writer."
+            ) from exc
+        # [frequency, polarization, m, l]
+        self._planes = np.asarray(img_xds[name].values)[0].swapaxes(2, 3)
+        n_chan, n_pol, n_m, n_l = self._planes.shape
+        if (n_pol, n_m, n_l) != self._structure["shape"][1:]:
+            raise ValueError(
+                f"{name}: chunk plane shape {(n_pol, n_m, n_l)} does not match the "
+                f"FITS file's {self._structure['shape'][1:]}."
+            )
+        self._path, self._chan_start, self._beam_rows = path, chan_start, beam_rows
+        self._file = SharedFile(path, "create_empty_fits_images")
+        # Bytes of a channel, a plane and a row.
+        row = n_l * self._structure["dtype"].itemsize
+        self._steps = np.array([n_pol * n_m * row, n_m * row, row])
+        if self._steps[0] <= PART_BYTES:
+            size = (PART_BYTES // self._steps[0], n_pol, n_m)
+        else:
+            size = (1, 1, max(1, PART_BYTES // row))
+        self._parts = [
+            [slice(start, start + n) for start, n in zip(starts, size, strict=True)]
+            for starts in product(
+                range(0, n_chan, size[0]),
+                range(0, n_pol, size[1]),
+                range(0, n_m, size[2]),
+            )
+        ]
+        self.n_part = len(self._parts)
+
+    def encode(self, i):
+        """The bytes of part ``i``."""
+        pixels = self._planes[tuple(self._parts[i])]
+        pixels = np.ascontiguousarray(pixels, self._structure["dtype"])
+        return pixels.reshape(-1).view(np.uint8)
+
+    def write(self, i, encoded):
+        """Write what :meth:`encode` returned, and the rows of the beams with the last
+        part."""
+        first = np.array([part.start for part in self._parts[i]])
+        first[0] += self._chan_start
+        offset = self._structure["data_start"] + int(first @ self._steps)
+        self._file.write(offset, encoded)
+        if i + 1 < self.n_part:
+            return
+        self._write_beams()
+        self._file.flush()
+
+    def _write_beams(self):
+        beams = self._structure["beams"]
+        rows = None if beams is None else self._beam_rows()
+        if rows is None:
+            return
+        if beams["row_bytes"] != _BEAMS_ROW_DTYPE.itemsize:
+            raise ValueError(
+                f"{self._path}: BEAMS rows are {beams['row_bytes']} B; expected "
+                f"{_BEAMS_ROW_DTYPE.itemsize} (BMAJ,BMIN,BPA,CHAN,POL)."
+            )
+        first = self._chan_start * beams["n_pol"] * beams["row_bytes"]
+        self._file.write(beams["data_start"] + first, rows)
 
 
 def _encode_beam_rows(beam_variable_key, chan_start, img_xds):
@@ -670,15 +726,14 @@ def write_fits(
 
     FITS counterpart of
     :func:`~astroviper.utils.io.chunk_io.write_zarr`,
-    with the same batches of ``processing_function_threads`` variables and two
-    decoupled phases per batch:
+    with the same two decoupled phases for each part of 4 MiB:
 
-    1. **Encode** each image variable's chunk of the batch (transpose to FITS
-       axis order + convert to the file's big-endian float type) concurrently,
-       one thread per variable. There is no
+    1. **Encode** the part (transpose to FITS
+       axis order + convert to the file's big-endian float type) in one of
+       ``processing_function_threads`` threads. There is no
        compression -- FITS image data is raw -- so this phase is much cheaper
        than the Zarr encode.
-    2. **Write** the blobs serially, one ``pwrite`` per file at this chunk's
+    2. **Write** the parts serially with ``pwrite`` at this chunk's
        fixed offset (channel blocks are contiguous because ``FREQ`` is the last
        FITS axis). Concurrent tasks touch disjoint byte ranges of the shared,
        pre-created files: no locking, no file creation.
@@ -704,7 +759,7 @@ def write_fits(
     img_xds : xarray.Dataset
         The computed image holding this task's chunk for each variable.
     processing_function_threads : int, optional
-        Maximum number of threads used to encode the variables concurrently
+        Threads that encode the parts concurrently
         (the ``pwrite``\\ s are always serial). Default ``1``.
     """
     frequency_slice = task_coords["frequency"].get("slice")
@@ -717,35 +772,22 @@ def write_fits(
         dv for dv in image_data_variables_keep if not dv.startswith("beam_fit_params")
     ]
 
-    # Beam rows go into every kept image file that carries a BEAMS extension,
-    # encoded once per beam variable.
-    rows = {}
+    @functools.cache
+    def rows_of(beam_variable):
+        # They go into every kept image file that carries a BEAMS extension.
+        return _encode_beam_rows(beam_variable, chan_start, img_xds)
 
-    def write(encoded):
-        key, (path, offset, blob, structure) = encoded
-        pwrite_with_retry(path, [(offset, blob)], "create_empty_fits_images")
-        beams = structure["beams"]
+    def beam_rows(key):
         beam_variable = beams_table_variable(key, beam_variables)
-        if beams is None or beam_variable is None:
-            return
-        if beams["row_bytes"] != _BEAMS_ROW_DTYPE.itemsize:
-            raise ValueError(
-                f"{path}: BEAMS rows are {beams['row_bytes']} B; expected "
-                f"{_BEAMS_ROW_DTYPE.itemsize} (BMAJ,BMIN,BPA,CHAN,POL)."
-            )
-        if beam_variable not in rows:
-            rows[beam_variable] = _encode_beam_rows(beam_variable, chan_start, img_xds)
-        offset = beams["data_start"] + chan_start * beams["n_pol"] * beams["row_bytes"]
-        pwrite_with_retry(
-            path, [(offset, rows[beam_variable])], "create_empty_fits_images"
-        )
+        return None if beam_variable is None else rows_of(beam_variable)
 
-    encode_and_write(
-        image_variables,
-        lambda dv: (dv, _encode_image_chunk(dv, image_store, chan_start, img_xds)),
-        write,
-        processing_function_threads,
+    blobs = (
+        _ImageBlob(
+            key, image_store, chan_start, img_xds, functools.partial(beam_rows, key)
+        )
+        for key in image_variables
     )
+    encode_and_write(blobs, processing_function_threads)
 
 
 def write_fits_image(

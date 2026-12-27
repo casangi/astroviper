@@ -1889,12 +1889,6 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "mosaic with the PSFs of its regions (``psf_region_size``) one after the\n"
         "other; they do not use it."
     ),
-    "encode_and_write.processing_function_threads": (
-        "Number of variables in a batch, encoded concurrently by as many threads\n"
-        "(at most ``len(variables)``). With 1, a count below 1 or a single\n"
-        "variable, each variable is encoded and written in turn in the calling\n"
-        "thread."
-    ),
     "apply_flat_noise_matrix.processing_function_threads": (
         "Number of threads, each of which changes another block of rows. A count\n"
         "below 1 runs one thread."
