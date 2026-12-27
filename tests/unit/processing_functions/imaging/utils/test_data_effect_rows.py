@@ -208,6 +208,13 @@ def test_what_the_rows_tell():
         row = unknown[effect]
         assert row["flux_error"] is None and row["residual"] is None
         assert "is not known." in row["text"] and "None" not in row["text"]
+    without_data = _rows(["hanning_smoothing"], longest_baseline=None, distance=None)
+    assert [row["state"] for row in without_data.values()] == [
+        row["state"] for row in smoothed.values()
+    ]
+    assert without_data["channel_width"] == smoothed["channel_width"]
+    assert without_data["hanning_smoothing"]["text"] == ""
+    assert without_data["hanning_smoothing"]["flux_error"] is None
     at_rest = _rows(pointing_motion=0.0)["beam_motion"]
     assert at_rest["flux_error"] == 0.0
     assert at_rest["text"] == "The antennas do not move over the sky."

@@ -17,6 +17,14 @@ from astroviper.processing_functions.visibility_prediction.data_effects import (
     resolve_data_effects,
 )
 
+# The effects in words.
+_NAMES = {
+    "aberration": "Motion of the Earth (aberration)",
+    "channel_width": "Mean over a channel",
+    "hanning_smoothing": "Smoothing of the channels (Hanning)",
+    "integration_time": "Mean over an integration",
+    "beam_motion": "Motion of the antennas in an integration",
+}
 # The velocity of the Earth, over that of light.
 _ABERRATION = 1e-4
 # Mean square of the baselines along one direction, over the square of the longest one.
@@ -45,8 +53,9 @@ def data_effect_rows(
         That of the channels whose means the visibilities are, or which were smoothed. ``None``
         if it is not known, as for ``integration_time`` and ``pointing_motion``.
     integration_time : float, s, or None
-    longest_baseline : float, m
-        Of the data, as the source sees it.
+    longest_baseline : float, m, or None
+        Of the data, as the source sees it. ``None`` if the data are not there any more: then
+        the rows tell the states alone, and ``distance`` and ``beam_width`` do not count.
     distance : float, rad
         Distance of a source from the phase centre, for which the rows tell the sizes. For one
         field this is the reach of the beams in the image. In a mosaic it is 0.42 of
@@ -71,7 +80,8 @@ def data_effect_rows(
         - ``residual``: how much of the source it leaves at most in the residual image. Both are
           parts of the flux density, or ``None`` if they are not known or the effect does not
           apply.
-        - ``text``: what happens, with these numbers.
+        - ``text``: what happens, with these numbers, or why the effect does not apply; empty if
+          the data are not known.
 
     Notes
     -----
@@ -104,67 +114,17 @@ def data_effect_rows(
       between the pointings stays in the residual image, mostly less than a fifth.
     """
     corrected = resolve_data_effects(data_effects)
-    turns = longest_baseline * distance * frequency / SPEED_OF_LIGHT
-    place = f"a source {_angle(distance)} from the phase centre"
-
-    phase_error = 2.0 * np.pi * _ABERRATION * turns * np.sqrt(_MEAN_SQUARE)
-    in_channel = in_time = of_beam = None
-    if channel_width is not None:
-        in_channel = turns * channel_width / frequency
-    if integration_time is not None:
-        in_time = turns * EARTH_ROTATION_RATE * integration_time
-    if pointing_motion is not None:
-        curvature = 8.0 * np.log(2.0)
-        of_beam = curvature / 24.0 * (pointing_motion / beam_width) ** 2
-        of_beam *= max(1.0, curvature * (distance / beam_width) ** 2 - 1.0)
-        of_beam = min(of_beam, 1.0)
-
-    what = {
-        "aberration": (
-            "Motion of the Earth (aberration)",
-            f"The array sees {place} up to {_angle(_ABERRATION * distance)} from its place, "
-            "and each epoch sees it at another one.",
-            (-np.expm1(-0.5 * phase_error**2), min(phase_error * np.exp(-0.5), 1.0)),
-        ),
-        "channel_width": (
-            "Mean over a channel",
-            "The width of the channels is not known."
-            if in_channel is None
-            else f"The mean over {_with_unit(channel_width, 'Hz')} takes "
-            f"{_part(1.0 - np.sinc(min(in_channel, 1.0)))} of {place} on the longest baseline "
-            f"({_with_unit(longest_baseline, 'm')}).",
-            _loss(in_channel),
-        ),
-        "hanning_smoothing": (
-            "Smoothing of the channels (Hanning)",
-            "The width of the channels is not known."
-            if in_channel is None
-            else f"A visibility has a quarter of that of each neighbouring channel, "
-            f"{_with_unit(channel_width, 'Hz')} away. This takes "
-            f"{'all' if in_channel >= 0.5 else _part(np.sin(np.pi * in_channel) ** 2)} of "
-            f"{place} on the longest baseline ({_with_unit(longest_baseline, 'm')}).",
-            _loss(in_channel, smoothed=True),
-        ),
-        "integration_time": (
-            "Mean over an integration",
-            "The length of the integrations is not known."
-            if in_time is None
-            else f"In {integration_time:.3g} s the Earth turns the baselines. This takes up to "
-            f"{_part(1.0 - np.sinc(min(in_time, 1.0)))} of {place} on the longest one "
-            f"({_with_unit(longest_baseline, 'm')}).",
-            _loss(in_time),
-        ),
-        "beam_motion": (
-            "Motion of the antennas in an integration",
-            "The motion of the antennas is not known."
-            if of_beam is None
-            else "The antennas do not move over the sky."
-            if of_beam == 0.0
-            else f"The antennas move by {_angle(pointing_motion)} over the sky in an "
-            f"integration, and {place} through their beams.",
-            (of_beam, of_beam),
-        ),
-    }
+    sizes = dict.fromkeys(DATA_EFFECTS, ("", (None, None)))
+    if longest_baseline is not None:
+        sizes = _sizes_of_effects(
+            frequency,
+            channel_width,
+            integration_time,
+            longest_baseline,
+            distance,
+            beam_width,
+            pointing_motion,
+        )
     only_for = {
         "channel_width": " This is only for channels that are means over their width. Those of "
         "the VLA and of ALMA that nobody averaged, also not the correlator, have no such loss, "
@@ -184,7 +144,7 @@ def data_effect_rows(
         )
     rows = []
     for effect in DATA_EFFECTS:
-        name, text, (flux_error, residual) = what[effect]
+        text, (flux_error, residual) = sizes[effect]
         is_corrected = effect in corrected
         state = "corrected" if is_corrected else "not corrected"
         if flux_error:
@@ -197,13 +157,14 @@ def data_effect_rows(
                 f" {would} the flux density of this source by about {_part(flux_error)} and "
                 f"{leave} up to {_part(residual)} of it in the residual image."
             )
-        text += only_for.get(effect, "")
+        if text:
+            text += only_for.get(effect, "")
         if effect in does_not_apply:
             state, text = "does not apply", does_not_apply[effect]
             flux_error = residual = None
         rows.append(
             {
-                "name": name,
+                "name": _NAMES[effect],
                 "state": state,
                 "flux_error": flux_error,
                 "residual": residual,
@@ -211,6 +172,75 @@ def data_effect_rows(
             }
         )
     return rows
+
+
+def _sizes_of_effects(
+    frequency,
+    channel_width,
+    integration_time,
+    longest_baseline,
+    distance,
+    beam_width,
+    pointing_motion,
+):
+    """What each effect does with the arguments of :func:`data_effect_rows`, ``{effect: (text,
+    (flux_error, residual))}``."""
+    turns = longest_baseline * distance * frequency / SPEED_OF_LIGHT
+    place = f"a source {_angle(distance)} from the phase centre"
+
+    phase_error = 2.0 * np.pi * _ABERRATION * turns * np.sqrt(_MEAN_SQUARE)
+    in_channel = in_time = of_beam = None
+    if channel_width is not None:
+        in_channel = turns * channel_width / frequency
+    if integration_time is not None:
+        in_time = turns * EARTH_ROTATION_RATE * integration_time
+    if pointing_motion is not None:
+        curvature = 8.0 * np.log(2.0)
+        of_beam = curvature / 24.0 * (pointing_motion / beam_width) ** 2
+        of_beam *= max(1.0, curvature * (distance / beam_width) ** 2 - 1.0)
+        of_beam = min(of_beam, 1.0)
+
+    return {
+        "aberration": (
+            f"The array sees {place} up to {_angle(_ABERRATION * distance)} from its place, "
+            "and each epoch sees it at another one.",
+            (-np.expm1(-0.5 * phase_error**2), min(phase_error * np.exp(-0.5), 1.0)),
+        ),
+        "channel_width": (
+            "The width of the channels is not known."
+            if in_channel is None
+            else f"The mean over {_with_unit(channel_width, 'Hz')} takes "
+            f"{_part(1.0 - np.sinc(min(in_channel, 1.0)))} of {place} on the longest baseline "
+            f"({_with_unit(longest_baseline, 'm')}).",
+            _loss(in_channel),
+        ),
+        "hanning_smoothing": (
+            "The width of the channels is not known."
+            if in_channel is None
+            else f"A visibility has a quarter of that of each neighbouring channel, "
+            f"{_with_unit(channel_width, 'Hz')} away. This takes "
+            f"{'all' if in_channel >= 0.5 else _part(np.sin(np.pi * in_channel) ** 2)} of "
+            f"{place} on the longest baseline ({_with_unit(longest_baseline, 'm')}).",
+            _loss(in_channel, smoothed=True),
+        ),
+        "integration_time": (
+            "The length of the integrations is not known."
+            if in_time is None
+            else f"In {integration_time:.3g} s the Earth turns the baselines. This takes up to "
+            f"{_part(1.0 - np.sinc(min(in_time, 1.0)))} of {place} on the longest one "
+            f"({_with_unit(longest_baseline, 'm')}).",
+            _loss(in_time),
+        ),
+        "beam_motion": (
+            "The motion of the antennas is not known."
+            if of_beam is None
+            else "The antennas do not move over the sky."
+            if of_beam == 0.0
+            else f"The antennas move by {_angle(pointing_motion)} over the sky in an "
+            f"integration, and {place} through their beams.",
+            (of_beam, of_beam),
+        ),
+    }
 
 
 def _loss(turns, smoothed=False):

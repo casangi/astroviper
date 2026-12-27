@@ -16,6 +16,8 @@ MAX_CELL_ENTRIES = 12
 # at most so many of them.
 _MAX_UVW_READ = 5_000_000
 _MAX_UVW_KEPT = 200_000
+# The motion of the antennas is found from so many Measurement Sets, spread evenly.
+_MAX_SETS_WITH_POINTINGS = 8
 
 
 class RunInput(NamedTuple):
@@ -42,6 +44,8 @@ class RunInput(NamedTuple):
         Those at the same time in several Measurement Sets count once.
     time_on_source : float
         The seconds that these integrations take together.
+    integration_time : float or None
+        The median of their lengths in seconds.
     n_samples : int
         The visibilities of two different antennas in all channels, also the flagged ones,
         but not those that a Measurement Set lacks: a time without a baseline.
@@ -53,8 +57,13 @@ class RunInput(NamedTuple):
     centre_direction : astropy.coordinates.SkyCoord
     uvw : numpy.ndarray, [n, 3]
         Baselines in metres, a sample of all visibilities.
-    shortest_baseline : float
-        The shortest projected baseline in metres, NaN without any.
+    shortest_baseline, longest_baseline : float
+        The shortest and the longest projected baseline in metres, NaN without any.
+    dish_diameter : float or None
+        The median of the diameters of the antennas in metres.
+    pointing_motion : float or None
+        How far the antennas move over the sky in an integration, in radians. ``None``
+        without a pointing table that tells it.
     """
 
     ps_store: str
@@ -67,18 +76,28 @@ class RunInput(NamedTuple):
     time_range: tuple
     n_integrations: int
     time_on_source: float
+    integration_time: float | None
     n_samples: int
     spectral_windows: list
     centre: str
     centre_direction: object
     uvw: np.ndarray
     shortest_baseline: float
+    longest_baseline: float
+    dish_diameter: float | None
+    pointing_motion: float | None
 
     @property
     def fields(self):
         """The names of the fields."""
         names = [np.ravel(name) for name in self.summary["field_name"]]
         return list(dict.fromkeys(str(name) for name in np.concatenate(names)))
+
+    @property
+    def channel_width(self):
+        """The width of the widest channels in Hz, ``None`` if it is not known."""
+        width = np.max([width for *_, width in self.spectral_windows])
+        return float(width) if width > 0 else None
 
 
 def read_input(parameters):
@@ -105,9 +124,11 @@ def read_input(parameters):
         summary = ps_xdt.xr_ps.summary(data_group_name=group)
         sets = [ps_xdt[name] for name in ps_xdt]
         antennas = [ms_xdt["antenna_xds"] for ms_xdt in sets]
-        time_range, n_integrations, time_on_source = _integrations(sets)
+        lengths = [_lengths_of_the_integrations(ms_xdt) for ms_xdt in sets]
+        time_range, n_integrations, time_on_source = _integrations(sets, lengths)
+        integration_time = float(np.median(np.concatenate(lengths)))
         centre, direction = _centre(ps_xdt, group)
-        uvw, shortest = _baselines(sets, group)
+        uvw, shortest, longest = _baselines(sets, group)
         return RunInput(
             ps_store=parameters["ps_store"],
             scan_intents=parameters.get("scan_intents"),
@@ -121,12 +142,16 @@ def read_input(parameters):
             time_range=time_range,
             n_integrations=n_integrations,
             time_on_source=time_on_source,
+            integration_time=integration_time if integration_time > 0 else None,
             n_samples=sum(_n_samples(ms_xdt, group) for ms_xdt in sets),
             spectral_windows=sorted({_spectral_window(ms_xdt) for ms_xdt in sets}),
             centre=centre,
             centre_direction=direction,
             uvw=uvw,
             shortest_baseline=shortest,
+            longest_baseline=longest,
+            dish_diameter=_dish_diameter(antennas),
+            pointing_motion=_pointing_motion(sets, group),
         )
     finally:
         release_data_tree(ps_xdt)
@@ -149,14 +174,11 @@ def _open(parameters):
     return open_processing_set(ps_store, scan_intents=scan_intents)
 
 
-def _integrations(sets):
+def _integrations(sets, lengths):
     """The start of the first and the end of the last integration, the number of the
-    integrations and the seconds that they take together. No second counts twice."""
+    integrations and the seconds that they take together, from their ``lengths`` in each
+    set. No second counts twice."""
     times = [np.asarray(ms_xdt["time"].values, dtype=np.float64) for ms_xdt in sets]
-    lengths = [
-        _lengths_of_the_integrations(ms_xdt, time)
-        for ms_xdt, time in zip(sets, times, strict=True)
-    ]
     time, length = np.concatenate(times), np.concatenate(lengths)
     # The same time in two sets may differ by its rounding.
     n_integrations = len(np.unique(np.round(time, 3)))
@@ -168,10 +190,11 @@ def _integrations(sets):
     return (float(start[0]), float(end[-1])), n_integrations, seconds
 
 
-def _lengths_of_the_integrations(ms_xdt, time):
+def _lengths_of_the_integrations(ms_xdt):
     """The seconds of each integration of a set: the longest one of its baselines, because
     the last one of a scan of averaged data is shorter than the others. A set that does not
     tell them has one length for all."""
+    time = np.asarray(ms_xdt["time"].values, dtype=np.float64)
     length = ms_xdt["time"].attrs.get("integration_time")
     length = length.get("data") if isinstance(length, dict) else length
     if length is None or not np.ravel(length)[0] > 0:
@@ -221,25 +244,69 @@ def _centre(ps_xdt, group):
     return text, centre
 
 
+def _dish_diameter(antennas):
+    """The median of the diameters of the antennas in metres, ``None`` if a set does not
+    tell them."""
+    name = "ANTENNA_DISH_DIAMETER"
+    if not all(name in antenna_xds for antenna_xds in antennas):
+        return None
+    diameter = np.median(np.concatenate([xds[name].values for xds in antennas]))
+    return float(diameter) if diameter > 0 else None
+
+
+def _pointing_motion(sets, group):
+    """How far the antennas move over the sky in an integration, in radians: the median over
+    the integrations of a few sets, ``None`` if their pointing tables do not tell it."""
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        calculate_observation_geometry,
+        calculate_pointing_motion,
+        interval_width,
+    )
+
+    sets = [ms_xdt for ms_xdt in sets if "pointing_xds" in ms_xdt.children]
+    chosen = np.linspace(0, len(sets) - 1, min(len(sets), _MAX_SETS_WITH_POINTINGS))
+    ways = [np.empty(0)]
+    for number in chosen.round().astype(int):
+        ms_xdt = sets[number]
+        try:
+            pointing = calculate_observation_geometry(ms_xdt, group, "icrs")
+        except (KeyError, ValueError):  # a table that the imagers do not read either
+            continue
+        motion = calculate_pointing_motion(
+            ms_xdt["time"].values,
+            pointing["pointing_ra_dec"],
+            _lengths_of_the_integrations(ms_xdt),
+            interval_width(ms_xdt["time"], "integration_time"),
+        )
+        ways.append(np.hypot(*motion.T))
+    ways = np.concatenate(ways)
+    ways = ways[np.isfinite(ways)]
+    return float(np.median(ways)) if ways.size else None
+
+
 def _baselines(sets, group):
-    """A sample of the baselines ``[n, 3]`` and the length of the shortest one across the
-    line of sight, in metres."""
+    """A sample of the baselines ``[n, 3]`` and the lengths of the shortest and of the
+    longest one across the line of sight, in metres."""
     n_visibilities = sum(
         ms_xdt.sizes["time"] * ms_xdt.sizes["baseline_id"] for ms_xdt in sets
     )
     read = max(1, int(np.ceil(n_visibilities / _MAX_UVW_READ)))
     keep = max(1, int(np.ceil(n_visibilities / read / _MAX_UVW_KEPT)))
-    kept, shortest = [], np.inf
+    kept, shortest, longest = [], np.inf, 0.0
     for ms_xdt in sets:
         uvw = ms_xdt[ms_xdt.attrs["data_groups"][group]["uvw"]]
         uvw = uvw.isel(time=slice(None, None, read)).transpose("time", ..., "uvw_label")
         uvw = np.asarray(uvw.values, dtype=np.float64)
         distance = np.hypot(uvw[..., 0], uvw[..., 1])
         # Not those of an antenna with itself, nor of data that are missing.
-        shortest = min(shortest, np.min(distance[distance > 0], initial=np.inf))
+        distance = distance[distance > 0]
+        shortest = min(shortest, np.min(distance, initial=np.inf))
+        longest = max(longest, np.max(distance, initial=0.0))
         # The first time of each set, so that no field is left out.
         kept.append(uvw[::keep].reshape(-1, 3))
-    return np.concatenate(kept), float(shortest) if np.isfinite(shortest) else np.nan
+    if not longest:
+        shortest = longest = np.nan
+    return np.concatenate(kept), float(shortest), float(longest)
 
 
 def add_input(document, run_input, images):

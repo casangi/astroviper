@@ -810,9 +810,10 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     )
     assumed = dict(zip(*assumed.values(), strict=True))
     assert not any("_" in name for name in assumed)
-    assert assumed["Primary beam"] == (
-        "the smallest noise of Stokes I divided by the noise at the pixel"
+    assert (
+        assumed["Effects of measured data that the model visibilities have"] == "none"
     )
+    assert assumed["Primary beam"].startswith("smallest noise of Stokes I")
     (summary, *_) = html_tables(result["report"])
     summary = dict(zip(summary["quantity"], summary["value"], strict=True))
     assert (
@@ -823,10 +824,57 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     for effect in ("Squint", "Off-axis leakage", "Beam rotation"):
         assert summary[effect] == "not in the beam model"
     assert summary["Pointing of the antennas"].startswith("not corrected")
-    assert "No run corrects smearing in channel and time" in text
+    assert summary["Mean over an integration"].startswith("not corrected. In ")
+    assert "No run corrects Faraday rotation" in text
     assert ", the centre of the image." in text
     coordinates = xr.open_zarr(tmp_path / "beam_models.img.zarr").coordinate_system_info
     assert coordinates["reference_direction"]["attrs"]["frame"] == "fk5"
+
+
+@pytest.mark.parametrize(
+    "corrected, name, other",
+    [
+        (
+            "hanning_smoothing",
+            "Smoothing of the channels (Hanning)",
+            "Mean over a channel",
+        ),
+        (
+            "channel_width",
+            "Mean over a channel",
+            "Smoothing of the channels (Hanning)",
+        ),
+    ],
+)
+def test_channels_are_smoothed_or_averaged(
+    processing_set, tmp_path, pdf_pages, corrected, name, other
+):
+    """The summary tells that one of the two is corrected, and why the other one does not
+    apply, without a number for it. In HTML and in PDF."""
+    from astroviper.distributed_applications.imaging.image_cube_single_field import (
+        make_report,
+    )
+
+    result = _image(
+        processing_set,
+        str(tmp_path / "of_channels.img.zarr"),
+        gridder="aw_projection",
+        beam_models=[airy_disk_model("vla_nvss")],
+        pointing="phase_center",
+        data_effects=[corrected],
+        cycle_control_params={**CYCLE_CONTROL_PARAMS, "max_cycles": 1},
+    )
+    assert result["measurement_equation"]["data_effects"] == [corrected]
+    (summary, *_) = html_tables(make_report(result))
+    rows = dict(zip(summary["quantity"], summary["value"], strict=True))
+    assert rows[name].startswith("corrected. ") and "it would change the" in rows[name]
+    assert rows[other].startswith("does not apply. The prediction is for ")
+    assert not re.search(r"\d|None|nan", rows[other])
+    assert make_report(result, report="pdf").endswith(".pdf")
+    text = " ".join(entry.get_text() for page in pdf_pages for entry in page.texts)
+    text = " ".join(text.replace("\N{NO-BREAK SPACE}", " ").split())
+    for state in (rows[name], rows[other]):
+        assert state in text
 
 
 def test_html_report_of_fits_output_lists_the_files(processing_set, tmp_path):

@@ -57,3 +57,18 @@ def report_figures(_reports_are_complete):
     the text under it, the explanation and the entries of the legend
     (:func:`tests.utils.figures.figure_texts`)."""
     return _TEXTS
+
+
+@pytest.fixture
+def pdf_pages(monkeypatch):
+    """The pages of the PDF files that a test writes, as figures of matplotlib."""
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    pages, save = [], PdfPages.savefig
+
+    def record(self, page, **options):
+        pages.append(page)
+        save(self, page, **options)
+
+    monkeypatch.setattr(PdfPages, "savefig", record)
+    return pages

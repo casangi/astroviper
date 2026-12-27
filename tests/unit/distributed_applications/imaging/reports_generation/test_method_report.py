@@ -8,6 +8,7 @@ import pytest
 
 from astroviper.distributed_applications.imaging.reports_generation import method_report
 from tests.utils.imaging_runs import (
+    ARCSEC,
     LIMIT,
     images_of_a_run,
     report_of,
@@ -94,11 +95,19 @@ EFFECTS = [
     "Pointing of the antennas",
     "Direction of Q and U",
 ]
+# The effects that the simulator leaves out by default.
+OF_MEASURED_DATA = [
+    "Motion of the Earth (aberration)",
+    "Mean over a channel",
+    "Smoothing of the channels (Hanning)",
+    "Mean over an integration",
+    "Motion of the antennas in an integration",
+]
 
 
 def _corrections(parameters, models=None, stokes="IQUV", corrected=True, **more):
-    """The rows of the effects. ``models`` holds the name and the effects of each beam
-    model of a run, and ``more`` other entries of its record."""
+    """The rows of the effects of the instrument. ``models`` holds the name and the effects
+    of each beam model of a run, and ``more`` other entries of its record."""
     record = None
     if models is not None:
         names = ("name", "effects")
@@ -110,13 +119,17 @@ def _corrections(parameters, models=None, stokes="IQUV", corrected=True, **more)
             stokes=list(stokes),
             axis="frequency",
             phase_centers=None,
+            frequency=np.array([3e9]),
+            data_frequency=None,
         ),
         parameters,
         method_report.grid_of_run(parameters),
         record,
     )
-    assert [effect for effect, _ in rows] == EFFECTS
-    return dict(rows)
+    assert [effect for effect, _ in rows] == EFFECTS + OF_MEASURED_DATA
+    # Without the input there are no sizes.
+    assert {text for _, text in rows[len(EFFECTS) :]} == {"not corrected"}
+    return dict(rows[: len(EFFECTS)])
 
 
 def test_corrections_without_beam_models():
@@ -225,6 +238,69 @@ def test_selected_mueller_terms(terms, expected):
     assert rows["Off-axis leakage"] == expected
 
 
+def test_sizes_of_the_effects_of_measured_data():
+    """They are those for a source one width of the beam of a dish from the phase centre, in
+    a small image at its corner, and in a mosaic 0.42 of the width away."""
+    pixel = np.arange(-1024, 1024) * ARCSEC
+    images = types.SimpleNamespace(
+        frequency=np.array([2e9, 4e9]),
+        data_frequency=None,
+        corrected=True,
+        stokes=["I"],
+        axis="frequency",
+        l=-pixel,
+        m=pixel,
+        phase_centers=None,
+    )
+    run_input = types.SimpleNamespace(
+        channel_width=1e6,
+        integration_time=3.0,
+        longest_baseline=1.1e4,
+        dish_diameter=25.0,
+        pointing_motion=None,
+    )
+
+    def rows(**changes):
+        """Of the images and the input with other values."""
+        given = types.SimpleNamespace(**{**vars(run_input), **changes})
+        record = {"beam_models": [{"name": "a"}], "data_effects": ["integration_time"]}
+        grid = method_report.grid_of_run({})
+        found = method_report.correction_rows(images, {}, grid, record, given)
+        return dict(found[-len(OF_MEASURED_DATA) :])
+
+    # 1.1 wavelengths over 25 m.
+    of_field = rows()
+    place = "of a source 15.1 arcmin from the phase centre on the longest"
+    of_channel = of_field["Mean over a channel"]
+    assert of_channel.startswith("not corrected. The mean over 1 MHz takes 4e-2 of")
+    assert place in of_channel and "(11 km)" in of_channel
+    assert of_field["Mean over an integration"].startswith(
+        "corrected. In 3 s the Earth"
+    )
+    assert of_field["Motion of the antennas in an integration"] == (
+        "not corrected. The motion of the antennas is not known."
+    )
+    images.l = images.l / 4
+    images.m = images.m / 4
+    assert "a source 6.03 arcmin from" in rows()["Mean over a channel"]
+    images.phase_centers = object()
+    of_mosaic = rows(pointing_motion=90 * ARCSEC, channel_width=None)
+    assert of_mosaic["Mean over a channel"] == (
+        "not corrected. The width of the channels is not known. This is only for channels "
+        "that are means over their width. Those of the VLA and of ALMA that nobody "
+        "averaged, also not the correlator, have no such loss, or that of smoothed "
+        "channels."
+    )
+    assert (
+        "The antennas move by 1.5 arcmin over the sky in an integration, and a "
+        in (of_mosaic["Motion of the antennas in an integration"])
+    )
+    assert "source 6.35 arcmin from" in of_mosaic["Motion of the Earth (aberration)"]
+    # What the data do not tell leaves no sizes.
+    for unknown in ({"dish_diameter": None}, {"longest_baseline": np.nan}):
+        assert rows(**unknown)["Motion of the Earth (aberration)"] == "not corrected"
+
+
 def test_the_summary_tells_what_is_corrected():
     """The effects stand in one group of its table, and below it those that no run
     corrects."""
@@ -237,8 +313,8 @@ def test_the_summary_tells_what_is_corrected():
         run.add_summary(document)
         table = table_with(document, "quantity")
         group = np.flatnonzero(table.index == "Corrections")[0]
-        rows = table.iloc[group : group + len(EFFECTS)]
-        assert rows["quantity"].tolist() == EFFECTS
-        assert all(value.startswith(first) for value in rows["value"])
+        rows = table.iloc[group:]
+        assert rows["quantity"].tolist() == EFFECTS + OF_MEASURED_DATA
+        assert all(value.startswith(first) for value in rows["value"][: len(EFFECTS)])
         *_, (sentence,) = document.arguments("text")
         assert sentence == method_report.NOT_CORRECTED

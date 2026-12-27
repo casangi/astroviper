@@ -313,6 +313,7 @@ class RunReport:
                 parameters,
                 self.grid,
                 self.return_dict.get("measurement_equation"),
+                self.run_input,
             )
         return rows
 

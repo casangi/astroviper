@@ -4,8 +4,6 @@
   ``logged.read()`` returns those logged since the last read, each followed by
   a newline, and forgets them (as ``capsys.readouterr().out`` does for printed
   text).
-* ``pdf_pages``: the pages of the PDF files that the test writes, as figures of
-  matplotlib.
 
 Only the standard library and pytest are imported at module level, as in
 ``tests/unit/conftest.py``.
@@ -42,17 +40,3 @@ def logged():
     target.addHandler(handler)
     yield handler
     target.removeHandler(handler)
-
-
-@pytest.fixture
-def pdf_pages(monkeypatch):
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    pages, save = [], PdfPages.savefig
-
-    def record(self, page, **options):
-        pages.append(page)
-        save(self, page, **options)
-
-    monkeypatch.setattr(PdfPages, "savefig", record)
-    return pages

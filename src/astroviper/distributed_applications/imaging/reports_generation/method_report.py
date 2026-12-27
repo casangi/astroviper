@@ -15,11 +15,12 @@ _MAX_NAMES = 4
 _WITHOUT_LEAKAGE = (0, 5, 10, 15)
 # Below a table with the rows of correction_rows.
 NOT_CORRECTED = (
-    "No run corrects smearing in channel and time, the motion of the beams within an "
-    "integration, the aberration factor that the uv coordinates of measured data miss, "
-    "Faraday rotation in the ionosphere, errors of the beam models and of the "
-    "calibration, or sources that change."
+    "No run corrects Faraday rotation in the ionosphere, errors of the beam models and of "
+    "the calibration, or sources that change."
 )
+# The width of the beam of an antenna at half power, in wavelengths over the diameter of its
+# dish: 1.02 for the VLA, 1.13 for ALMA.
+_WIDTH_OF_A_BEAM = 1.1
 _DECONVOLVER_NAMES = {
     "hogbom": "Högbom CLEAN (hogbom)",
     "hogbom_many_threads": "Högbom CLEAN (hogbom_many_threads)",
@@ -44,6 +45,7 @@ _ASSUMPTIONS = {
     "prediction": "Model visibilities",
     "gridder": "Transform",
     "beam_params": "Parameters of the beams",
+    "data_effects": "Effects of measured data that the model visibilities have",
     "primary_beam": "Primary beam",
     "primary_beam_limit": "Limit of the primary beam",
     "polarization_frame": "Direction of Stokes Q and U",
@@ -331,13 +333,16 @@ def method_rows(images, parameters, is_deconvolved=True):
     ]
 
 
-def correction_rows(images, parameters, grid, measurement_equation=None):
+def correction_rows(
+    images, parameters, grid, measurement_equation=None, run_input=None
+):
     """Which effects of the instrument the run corrected, for the table of
     :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`.
 
     The effects and their order are the same for all runs, so that the rows of two runs
-    can be compared; a mosaic has two more. :data:`NOT_CORRECTED` names the effects that no
-    run corrects.
+    can be compared; a mosaic has two more. The last rows are those of measured data
+    (:func:`~astroviper.processing_functions.imaging.utils.data_effect_rows.data_effect_rows`).
+    :data:`NOT_CORRECTED` names the effects that no run corrects.
 
     Parameters
     ----------
@@ -349,6 +354,8 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
     measurement_equation : dict, optional
         The attribute of the image of a run with beam models of the antennas
         (:func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`).
+    run_input : astroviper.distributed_applications.imaging.reports_generation.input_report.RunInput, optional
+        For the sizes of the effects of measured data.
 
     Returns
     -------
@@ -435,7 +442,58 @@ def correction_rows(images, parameters, grid, measurement_equation=None):
         texts["Point spread function of each place"] = _regions_text(
             measurement_equation or {}
         )
-    return list(texts.items())
+    return [
+        *texts.items(),
+        *_rows_of_measured_data(images, measurement_equation, run_input),
+    ]
+
+
+def _rows_of_measured_data(images, measurement_equation, run_input):
+    """The effects of measured data: whether the model visibilities have each of them, and
+    how much it changes the image of a source in these data if they do not."""
+    from scipy.constants import speed_of_light
+
+    from astroviper.processing_functions.imaging.utils.data_effect_rows import (
+        data_effect_rows,
+    )
+
+    frequency = images.frequency
+    if images.data_frequency is not None:
+        frequency = images.data_frequency
+    frequency = float(np.mean(frequency))
+    of_data = dict.fromkeys(
+        (
+            "channel_width",
+            "integration_time",
+            "longest_baseline",
+            "distance",
+            "beam_width",
+            "pointing_motion",
+        )
+    )
+    if (
+        run_input is not None
+        and run_input.dish_diameter is not None
+        and np.isfinite(run_input.longest_baseline)
+    ):
+        width = _WIDTH_OF_A_BEAM * speed_of_light / frequency / run_input.dish_diameter
+        farthest = np.hypot(np.abs(images.l).max(), np.abs(images.m).max())
+        of_data = {
+            "channel_width": run_input.channel_width,
+            "integration_time": run_input.integration_time,
+            "longest_baseline": run_input.longest_baseline,
+            # The beams reach about one width far. In a mosaic the sources are nearer.
+            "distance": min(width, float(farthest))
+            if images.phase_centers is None
+            else 0.42 * width,
+            "beam_width": width,
+            "pointing_motion": run_input.pointing_motion,
+        }
+    data_effects = (measurement_equation or {}).get("data_effects")
+    return [
+        (row["name"], ". ".join(filter(None, (row["state"], row["text"]))))
+        for row in data_effect_rows(data_effects, frequency, **of_data)
+    ]
 
 
 def _regions_text(measurement_equation):
@@ -598,9 +656,7 @@ def _assumption_rows(images, measurement_equation):
         return f"{ra_dec.to_string('hmsdms', precision=2)} ({frame})"
 
     in_words = {
-        "primary_beam": lambda _: (
-            "the smallest noise of Stokes I divided by the noise at the pixel"
-        ),
+        "data_effects": lambda names: ", ".join(names) or "none",
         "gridder": lambda name: _GRIDDER_NAMES.get(name, name),
         "pointing": lambda name: _POINTINGS.get(name, name),
         "parallactic_angle_site": lambda name: _PLACES_OF_THE_ANGLE.get(name, name),

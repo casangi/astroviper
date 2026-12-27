@@ -389,7 +389,12 @@ def test_rows_of_the_summary():
 
 def test_effects_that_only_a_mosaic_has():
     images = types.SimpleNamespace(
-        corrected=True, stokes=list("IQUV"), axis="frequency", phase_centers=object()
+        corrected=True,
+        stokes=list("IQUV"),
+        axis="frequency",
+        frequency=np.array([3e9]),
+        data_frequency=None,
+        phase_centers=object(),
     )
     record = {"beam_models": [{"name": "a", "effects": []}]}
     regions = {"psf_region_size": 6.0 * ARCMIN, "n_psf_region": 48}
@@ -405,7 +410,7 @@ def test_effects_that_only_a_mosaic_has():
         rows = method_report.correction_rows(
             images, {}, method_report.grid_of_run({}), {**record, **more}
         )
-        assert [name for name, _ in rows[7:]] == [
+        assert [name for name, _ in rows[7:9]] == [
             "Tangent planes of the pointings",
             "Point spread function of each place",
         ]
@@ -633,7 +638,7 @@ def _whole_run(store):
         "pointing_offset": 10.0 * ARCSEC,
         "polarization_frame": "north at the pixel",
         "parallactic_angle_correction": "assumed: each antenna at its phase centre",
-        "primary_beam": "min(sigma_I) / sigma_I of inv(D) N inv(D)^T",
+        "primary_beam": "smallest noise of Stokes I over its noise at the pixel",
         "primary_beam_limit": LIMIT,
         "polarization_threshold_fraction": 0.5,
         "largest_w_phase": 0.0123456,
@@ -755,8 +760,7 @@ def test_report_of_a_mosaic(mosaic_data, tmp_path, report_figures):
         "Direction of Stokes Q and U": "north at the pixel",
         "Parallactic angle taken out of the data": "assumed: each antenna at its phase "
         "centre",
-        "Primary beam": "the smallest noise of Stokes I divided by the noise at the "
-        "pixel",
+        "Primary beam": return_dict["measurement_equation"]["primary_beam"],
         "Limit of the primary beam": "0.1",
         "Lowest stop level of a Stokes plane": "0.5 of the highest one of the planes of a "
         "channel",
