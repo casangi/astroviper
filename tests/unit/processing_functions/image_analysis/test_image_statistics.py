@@ -51,6 +51,18 @@ def _direct_entropy(plane, spatial_bins=7, flux_bins=10, edge=None):
     return float(-(fraction * np.log(fraction)).sum())
 
 
+def _with_primary_beam(img_xds, method):
+    """The image with a primary beam that is 0 beyond a circle, and which pixels it reaches."""
+    n_l, n_m = img_xds.sizes["l"], img_xds.sizes["m"]
+    r = np.hypot(np.arange(n_l)[:, None] - n_l // 2, np.arange(n_m) - n_m // 2)
+    beam = np.maximum(0.0, 1 - (r / (0.4 * n_l)) ** 2)
+    attrs = {"method": method}
+    values = np.broadcast_to(beam, img_xds.SKY_RESIDUAL.shape)
+    img_xds["PRIMARY_BEAM"] = (DIMS, values, attrs)
+    img_xds.attrs["data_groups"]["residual"]["primary_beam"] = "PRIMARY_BEAM"
+    return beam
+
+
 def test_noise_has_the_entropy_of_a_gaussian_in_every_spatial_bin():
     # Gaussian noise in flux bins 0.1 sigma wide carries
     # 0.5 * ln(2 pi e) - ln(0.1) = 3.7215, the 49 spatial bins add ln(49).
@@ -222,6 +234,24 @@ def test_single_precision_image():
     )
 
 
+def test_the_entropy_of_an_image_that_is_empty_where_no_beam_reaches():
+    """That of an image whose empty pixels are missing. With them the noise comes out so
+    small that the image does not count as noise."""
+    plane = np.random.default_rng(9).standard_normal((240, 250))
+    img_xds = _img_xds(plane)
+    beam = _with_primary_beam(img_xds, "weight_matrix")
+    img_xds.SKY_RESIDUAL.values[..., beam == 0] = 0.0
+    found = image_residual_entropy(img_xds, "residual", primary_beam_limit=0.3)
+    missing = _img_xds(np.where(beam >= 0.3, plane, np.nan))
+    np.testing.assert_equal(found, image_residual_entropy(missing, "residual"))
+    assert np.isfinite(found[0]).all()
+    img_xds.PRIMARY_BEAM.attrs["method"] = "airy_disk"
+    found = image_residual_entropy(img_xds, "residual", primary_beam_limit=0.3)
+    everywhere = _img_xds(img_xds.SKY_RESIDUAL.values)
+    np.testing.assert_equal(found, image_residual_entropy(everywhere, "residual"))
+    assert np.isnan(found[0]).all()
+
+
 class TestResidualStatistics:
     """plane_residual_statistics, cube_residual_statistics, cube_flux_by_sign."""
 
@@ -268,6 +298,23 @@ class TestResidualStatistics:
         assert result["rms_in_mask"] == pytest.approx(np.sqrt(np.nanmean(plane**2)))
         assert np.isnan(result["rms_outside_mask"])
         assert np.isnan(result["mad_rms_outside_mask"])
+
+    def test_a_plane_that_is_empty_where_no_beam_reaches(self):
+        """The statistics of a plane whose empty pixels are missing, with every number of
+        samples for the median."""
+        plane, mask = self._plane()
+        beam = _with_primary_beam(_img_xds(plane), "weight_matrix")
+        missing = np.where(beam >= 0.2, plane, np.nan)
+        for of_mask in (mask, None):
+            found = image_statistics.plane_residual_statistics(
+                np.where(beam > 0, plane, 0.0), of_mask, beam, 0.2
+            )
+            expected = image_statistics.plane_residual_statistics(missing, of_mask)
+            np.testing.assert_equal(found, expected)
+        cube = np.stack([plane, -2 * plane])[:, None]
+        beams = np.broadcast_to(beam, cube.shape)
+        found = image_statistics.cube_residual_statistics(cube, None, 2, beams, 0.2)
+        assert found["rms_in_mask"][0, 0] == expected["rms_in_mask"]
 
     def test_cube_and_flux_by_sign(self):
         from astroviper.processing_functions.image_analysis.image_statistics import (

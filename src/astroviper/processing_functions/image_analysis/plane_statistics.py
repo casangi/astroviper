@@ -90,7 +90,10 @@ def calculate_plane_statistics(
     ``(time, frequency, polarization)`` plane, both over all pixels and --
     with the suffix ``_masked`` -- over the pixels where the mask variable is
     ``True`` (inside the clean/primary-beam mask). NaN pixels are ignored
-    throughout. Each plane is processed on its own so no full-cube copy is made.
+    throughout. If the noise of the images ends with their primary beam
+    (:func:`~astroviper.processing_functions.image_analysis.make_mask.primary_beam_of_noise`),
+    all pixels are those with a primary beam of at least ``primary_beam_limit``.
+    Each plane is processed on its own so no full-cube copy is made.
     The ``median`` and ``mad_sigma`` of a plane of ``n`` pixels are taken on
     every ``ceil(sqrt(n / MAD_SAMPLES))``-th pixel along ``l`` and ``m``
     (:data:`~astroviper.processing_functions.image_analysis.image_statistics.MAD_SAMPLES`,
@@ -121,8 +124,9 @@ def calculate_plane_statistics(
         ``mask_source`` attr.
     primary_beam_limit : float, optional
         Cutoff of the primary beam for the primary-beam
-        fallback mask, matching the cycle control's ``primary_beam_limit``.
-        Default 0.2. ``None`` disables the fallback.
+        fallback mask, and for images whose noise ends with their primary beam,
+        matching the cycle control's ``primary_beam_limit``.
+        Default 0.2. ``None`` disables both.
 
     Returns
     -------
@@ -132,9 +136,10 @@ def calculate_plane_statistics(
         coordinates of ``img_xds``, one float64 data variable per statistic in
         :data:`PLANE_STATISTIC_NAMES` plus its ``_masked`` twin, and the attrs
         ``data_variable`` (the source name, e.g. ``"SKY_RESIDUAL"``),
-        ``mask_present`` and ``mask_source`` (the mask variable name, a
+        ``mask_present``, ``mask_source`` (the mask variable name, a
         ``"PRIMARY_BEAM >= 0.2"``-style description of the fallback, or
-        ``None``).
+        ``None``) and ``pixels_source`` (such a description if not all pixels
+        of the planes count, else ``None``).
 
     Examples
     --------
@@ -148,6 +153,7 @@ def calculate_plane_statistics(
         MAD_SAMPLES,
     )
     from astroviper.processing_functions.image_analysis.make_mask import (
+        primary_beam_of_noise,
         primary_beam_support,
     )
     from astroviper.utils.io.image_store import (
@@ -161,6 +167,17 @@ def calculate_plane_statistics(
     mask_values = None
     mask_source = None
     primary_beam = None
+    primary_beam_name = (
+        img_xds.attrs.get("data_groups", {})
+        .get("residual", {})
+        .get("primary_beam", "PRIMARY_BEAM")
+    )
+    beam_of_noise = None
+    pixels_source = None
+    if primary_beam_limit is not None:
+        beam_of_noise = primary_beam_of_noise(img_xds, "residual")
+    if beam_of_noise is not None:
+        pixels_source = f"{primary_beam_name} >= {primary_beam_limit}"
     if mask_present:
         mask_values = img_xds[mask_name].values
         mask_source = mask_name
@@ -168,11 +185,6 @@ def calculate_plane_statistics(
         # Fallback (e.g. a max_iter=0 run, where no MASK is ever made): the
         # pixels that the deconvolver's make_mask would take. Evaluated per
         # plane in the loop below, so no full boolean cube is allocated.
-        primary_beam_name = (
-            img_xds.attrs.get("data_groups", {})
-            .get("residual", {})
-            .get("primary_beam", "PRIMARY_BEAM")
-        )
         if primary_beam_name in img_xds and primary_beam_limit is not None:
             primary_beam = (
                 img_xds[primary_beam_name].transpose(*plane_dims_order, "l", "m").values
@@ -205,6 +217,10 @@ def calculate_plane_statistics(
                 for p in range(n_pol):
                     plane = data[t, f, p]
                     valid = ~np.isnan(plane)
+                    if beam_of_noise is not None:
+                        valid &= primary_beam_support(
+                            beam_of_noise[t, f, p], primary_beam_limit
+                        )
                     sample = plane[::step, ::step]
                     sample_valid = valid[::step, ::step]
                     # Flatten to float64 once; a single-precision image stays
@@ -243,6 +259,7 @@ def calculate_plane_statistics(
                 "data_variable": variable_name,
                 "mask_present": mask_present,
                 "mask_source": mask_source,
+                "pixels_source": pixels_source,
             },
         )
     return results

@@ -48,6 +48,7 @@ import numpy as np
 
 from astroviper.processing_functions.image_analysis import image_statistics as imgstats
 from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_of_noise,
     primary_beam_support,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
@@ -3056,7 +3057,10 @@ def build_residual_imaging_dict(
     cycle_control_params : dict
         Cycle control parameters; ``gain`` seeds the placeholder
         per-plane field and ``primary_beam_limit`` (default 0) gives the
-        clean mask before the first model update. The entropy of the residual
+        clean mask before the first model update, and the pixels that count in
+        an image whose noise ends with its primary beam
+        (:func:`~astroviper.processing_functions.image_analysis.make_mask.primary_beam_of_noise`).
+        The entropy of the residual
         is worked out with ``entropy_max_snr``, ``entropy_spatial_bins`` and
         ``entropy_flux_bins``.
 
@@ -3091,11 +3095,8 @@ def build_residual_imaging_dict(
     # plane by plane and block by block: no copy of the residual cube
     plane_peak_nomask = imgstats.cube_plane_abs_max(residual)  # (ntime, nfreq, npol)
     ntime, nfreq, npol = plane_peak_nomask.shape
-    mask = _clean_mask(
-        img_xds,
-        image_data_group_in_name,
-        cycle_control_params.get("primary_beam_limit", 0.0),
-    )
+    primary_beam_limit = cycle_control_params.get("primary_beam_limit", 0.0)
+    mask = _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit)
     if mask is None:
         plane_peak = plane_peak_nomask
         masksum = imgstats.get_image_masksum(
@@ -3128,8 +3129,14 @@ def build_residual_imaging_dict(
             flux_bins=entropy_flux_bins,
             max_snr=entropy_max_snr,
             mask=mask,
+            primary_beam_limit=primary_beam_limit,
         )
-        residual_statistics = imgstats.cube_residual_statistics(residual, mask)
+        residual_statistics = imgstats.cube_residual_statistics(
+            residual,
+            mask,
+            primary_beam=primary_beam_of_noise(img_xds, image_data_group_in_name),
+            primary_beam_limit=primary_beam_limit,
+        )
     of_channels = {
         field: img_xds[residual_data_group[field]].values  # (ntime, nfreq)
         for field in CHI_SQUARED_FIELDS

@@ -13,12 +13,18 @@ import xarray as xr
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
+from astroviper.processing_functions.image_analysis.plane_statistics import (
+    calculate_plane_statistics,
+)
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.imaging_conclude import (
     polarization_to_north,
 )
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.residual_update import predict_sky_model
+from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
+    WIDE_FIELD_CYCLE_CONTROL,
+)
 from astroviper.processing_functions.visibility_prediction.data_effects import (
     add_data_effects,
 )
@@ -536,6 +542,38 @@ def test_the_residual_that_tells_of_a_source_that_is_not_cleaned(monkeypatch):
 
     fields, texts = stokes_i(threshold=0.0)
     assert texts == [] and "uncleaned_residual" not in fields
+
+
+@pytest.mark.parametrize("gridder", ["aw_projection", "w_projection"])
+@pytest.mark.parametrize("image_size, share", [([80, 108], 0.67), ([132, 176], 0.25)])
+def test_the_noise_is_that_where_the_beams_reach(image_size, share, gridder):
+    """``share`` of the pixels. The gridder with the beams leaves the others empty, and the
+    one without them gives them the errors of the primary beam. Neither is noise."""
+    noise, pixel = 1e-3, (image_size[0] // 2, image_size[1] // 2 + 4)
+    sources = ((pixel, (0.1, 0.02, 0.0, 0.0)),)
+    ms_xdt = field.observe(sources=sources, image_size=image_size, n_time=20)
+    img_xds, _, record = field.image(
+        [field.with_noise(ms_xdt, noise)],
+        image_size=image_size,
+        gridder=gridder,
+        restore=False,
+        clean_mask=field.mask_of(sources, image_size),
+        cycle_controls={"threshold": 5 * noise},
+    )
+    limit = WIDE_FIELD_CYCLE_CONTROL["primary_beam_limit"]
+    counted = img_xds.PRIMARY_BEAM.values[0, 0, 0] >= limit
+    assert counted.mean() == pytest.approx(share, abs=0.02)
+    statistics = calculate_plane_statistics(img_xds, primary_beam_limit=limit)
+    for plane, fields in enumerate(record.values()):
+        # After the model updates and after the last residual update.
+        of_record = np.array(fields["mad_rms_outside_mask"])
+        assert len(of_record) > 1
+        assert of_record == pytest.approx(noise, rel=0.25)
+        residual = img_xds.SKY_RESIDUAL.values[0, 0, plane][counted]
+        rms = np.sqrt(np.mean(residual**2))
+        assert rms == pytest.approx(noise, rel=0.15)
+        of_plane = statistics["sky_residual"]["rms"].values[0, 0, plane]
+        assert of_plane == pytest.approx(rms, rel=1e-9)
 
 
 def test_only_stokes_i_tells_of_a_source_near_the_null_of_the_beams(monkeypatch):

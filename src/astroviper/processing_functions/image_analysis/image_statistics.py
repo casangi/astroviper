@@ -8,6 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_of_noise,
+    primary_beam_support,
+)
+
 
 def get_image_masksum(image_xds, data_group_name):
     """
@@ -112,7 +117,13 @@ MAX_ENTROPY_CELLS = 1 << 24
 
 
 def image_residual_entropy(
-    image_xds, data_group_name, spatial_bins=7, flux_bins=10, max_snr=6.0, mask=None
+    image_xds,
+    data_group_name,
+    spatial_bins=7,
+    flux_bins=10,
+    max_snr=6.0,
+    mask=None,
+    primary_beam_limit=0.0,
 ):
     """
     Entropy of the residual image, per plane.
@@ -127,10 +138,14 @@ def image_residual_entropy(
     falls again once CLEAN starts to fit the noise inside the clean mask,
     which makes the residual there differ from its surroundings.
 
-    The entropy is taken over the whole plane, as in the paper. It is only
-    worked out for planes whose peak residual is at most ``max_snr`` times
-    their RMS: a stronger peak means the image is dominated by the pattern of
-    the point spread function, where the entropy is not a measure of noise.
+    The entropy is taken over the whole plane, as in the paper. If the noise
+    of the image ends with its primary beam
+    (:func:`~astroviper.processing_functions.image_analysis.make_mask.primary_beam_of_noise`),
+    only the pixels with a primary beam of at least ``primary_beam_limit``
+    count. The entropy is only worked out for planes whose peak residual is
+    at most ``max_snr`` times their RMS: a stronger peak means the image is
+    dominated by the pattern of the point spread function, where the entropy
+    is not a measure of noise.
 
     Parameters
     ----------
@@ -151,6 +166,9 @@ def image_residual_entropy(
         Clean mask of the shape of the residual, used instead of the mask of
         the data group (for example the mask the first model update will
         make, before it exists). Default: the mask of the data group.
+    primary_beam_limit : float, optional
+        Used only for an image whose noise ends with its primary beam.
+        Default 0: all pixels that a beam reaches.
 
     Returns
     -------
@@ -180,6 +198,7 @@ def image_residual_entropy(
         mask_name = data_group.get("mask", None)
         if mask_name is not None and mask_name in image_xds:
             mask = image_xds[mask_name].values
+    primary_beam = primary_beam_of_noise(image_xds, data_group_name)
     plane_shape = residual.shape[:-2]
     n_l, n_m = residual.shape[-2:]
     entropy = np.full(plane_shape, np.nan, dtype=float)
@@ -197,6 +216,15 @@ def image_residual_entropy(
     n_flux = 2 * edge
     rows_per_block = max(1, (1 << 20) // n_m)
 
+    def pixels_that_count(index, start):
+        block = np.s_[start : start + rows_per_block]
+        counted = np.isfinite(residual[index][block])
+        if primary_beam is not None:
+            counted &= primary_beam_support(
+                primary_beam[index][block], primary_beam_limit
+            )
+        return counted
+
     for index in np.ndindex(plane_shape):
         plane = residual[index]
         sum_squares = 0.0
@@ -204,7 +232,7 @@ def image_residual_entropy(
         n_finite = 0
         for start in range(0, n_l, rows_per_block):
             rows = plane[start : start + rows_per_block]
-            finite = np.isfinite(rows)
+            finite = pixels_that_count(index, start)
             values = rows[finite].astype(float)
             n_finite += values.size
             sum_squares += float(np.dot(values, values))
@@ -222,7 +250,7 @@ def image_residual_entropy(
         counts = np.zeros(spatial_bins * spatial_bins * n_flux, dtype=np.int64)
         for start in range(0, n_l, rows_per_block):
             rows = plane[start : start + rows_per_block]
-            finite = np.isfinite(rows)
+            finite = pixels_that_count(index, start)
             flux = np.floor(rows[finite] * (flux_bins / rms)).astype(np.int64)
             np.clip(flux, -edge, edge - 1, out=flux)
             cell = (
@@ -438,7 +466,9 @@ def _mad_step(n_pixels):
     return max(1, math.ceil(math.sqrt(n_pixels / MAD_SAMPLES)))
 
 
-def plane_residual_statistics(plane, mask=None):
+def plane_residual_statistics(
+    plane, mask=None, primary_beam=None, primary_beam_limit=0.0
+):
     """
     Statistics of a residual plane inside and outside a mask, without a copy
     of the plane.
@@ -453,6 +483,11 @@ def plane_residual_statistics(plane, mask=None):
         2-D residual plane.
     mask : numpy.ndarray, optional
         Array of the same shape; the mask is where ``mask > 0.5``.
+    primary_beam : numpy.ndarray, optional
+        Array of the same shape, for a plane whose noise ends with its
+        primary beam: only the pixels with a primary beam of at least
+        ``primary_beam_limit`` count, inside and outside the mask.
+    primary_beam_limit : float, optional
 
     Returns
     -------
@@ -464,13 +499,20 @@ def plane_residual_statistics(plane, mask=None):
         the skew and the excess kurtosis inside it.
     """
     rows = _rows_per_block(plane)
+
+    def pixels_that_count(values, part):
+        counted = np.isfinite(values)
+        if primary_beam is not None:
+            counted &= primary_beam_support(primary_beam[part], primary_beam_limit)
+        return counted
+
     count = {True: 0, False: 0}
     squares = {True: 0.0, False: 0.0}
     total = 0.0
     largest, smallest = -np.inf, np.inf
     for start in range(0, plane.shape[0], rows):
         block = np.asarray(plane[start : start + rows], dtype=np.float64)
-        finite = np.isfinite(block)
+        finite = pixels_that_count(block, np.s_[start : start + rows])
         inside = finite if mask is None else finite & (mask[start : start + rows] > 0.5)
         for region, selected in ((True, inside), (False, finite & ~inside)):
             values = block[selected]
@@ -488,7 +530,7 @@ def plane_residual_statistics(plane, mask=None):
     if n:
         for start in range(0, plane.shape[0], rows):
             block = np.asarray(plane[start : start + rows], dtype=np.float64)
-            inside = np.isfinite(block)
+            inside = pixels_that_count(block, np.s_[start : start + rows])
             if mask is not None:
                 inside &= mask[start : start + rows] > 0.5
             d = block[inside] - mean
@@ -497,7 +539,7 @@ def plane_residual_statistics(plane, mask=None):
     m2, m3, m4 = central / n if n else (np.nan,) * 3
     step = _mad_step(plane.size)
     sample = np.asarray(plane[::step, ::step], dtype=np.float64)
-    outside = np.isfinite(sample)
+    outside = pixels_that_count(sample, np.s_[::step, ::step])
     outside &= False if mask is None else ~(mask[::step, ::step] > 0.5)
     sample = sample[outside]
     mad = (
@@ -520,7 +562,13 @@ def plane_residual_statistics(plane, mask=None):
     }
 
 
-def cube_residual_statistics(cube, mask=None, processing_function_threads=1):
+def cube_residual_statistics(
+    cube,
+    mask=None,
+    processing_function_threads=1,
+    primary_beam=None,
+    primary_beam_limit=0.0,
+):
     """
     :func:`plane_residual_statistics` of every plane of a cube.
 
@@ -532,6 +580,9 @@ def cube_residual_statistics(cube, mask=None, processing_function_threads=1):
         Array of the shape of ``cube``.
     processing_function_threads : int, optional
         Number of planes at a time.
+    primary_beam : numpy.ndarray, optional
+        Array of the shape of ``cube``.
+    primary_beam_limit : float, optional
 
     Returns
     -------
@@ -543,7 +594,10 @@ def cube_residual_statistics(cube, mask=None, processing_function_threads=1):
 
     def of_plane(index):
         stats = plane_residual_statistics(
-            cube[index], None if mask is None else mask[index]
+            cube[index],
+            None if mask is None else mask[index],
+            None if primary_beam is None else primary_beam[index],
+            primary_beam_limit,
         )
         for name, value in stats.items():
             result[name][index] = value

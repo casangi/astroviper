@@ -289,7 +289,9 @@ def image_cube_mosaic(
           imaging reads this key (default 0). With ``beam_models`` the default is
           0.05 and less than 0.005 is refused: where the beams are weaker, the
           errors and the noise of the image make false sources, which grow in every
-          cycle. A gridder that applies a beam needs at least 0.006. Strong sources
+          cycle. The noise of an image, in the record and in the statistics, is then
+          that of the pixels above this limit.
+          A gridder that applies a beam needs at least 0.006. Strong sources
           in the sidelobes of the beam need a lower limit than 0.05: a source that
           is not cleaned leaves its sidelobes in the whole image. A gridder with a
           round beam does not see sources beyond the first minimum of the beams:

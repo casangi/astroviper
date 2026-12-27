@@ -28,6 +28,35 @@ def primary_beam_support(primary_beam, primary_beam_limit):
     return support
 
 
+def primary_beam_of_noise(img_xds, image_data_group_name):
+    """The primary beam with which the noise of an image ends, or ``None``.
+
+    The images of an imager with ``beam_models`` have the same noise at all pixels that its
+    beams reach. Beyond them they go to 0, or, with a gridder that does not use the beams,
+    Stokes Q, U and V have the errors of the primary beam. So the noise of such an image,
+    and what is compared with it, is that of the pixels which :func:`primary_beam_support`
+    takes. Any other image has the same noise at all its pixels.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The attribute ``method`` of its primary beam tells which imager made it.
+    image_data_group_name : str
+        The data group with the primary beam.
+
+    Returns
+    -------
+    numpy.ndarray, [time, frequency, polarization, l, m], or None
+        Not a copy.
+    """
+    data_group = img_xds.attrs.get("data_groups", {}).get(image_data_group_name, {})
+    name = data_group.get("primary_beam")
+    if name not in img_xds or img_xds[name].attrs.get("method") != "weight_matrix":
+        return None
+    dims = ("time", "frequency", "polarization", "l", "m")
+    return img_xds[name].transpose(*dims).values
+
+
 def make_mask(
     img_xds: xr.Dataset,
     primary_beam_limit: float,

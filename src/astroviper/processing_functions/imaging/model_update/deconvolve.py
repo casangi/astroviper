@@ -6,6 +6,9 @@ import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.processing_functions.image_analysis import image_statistics as imgstats
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_of_noise,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers import (
     aspclean,
     hogbom,
@@ -566,7 +569,11 @@ def create_imaging_dict(
         if field in selected_calculations
     }
     residual_statistics = imgstats.cube_residual_statistics(
-        residual_arr, mask_arr, processing_function_threads
+        residual_arr,
+        mask_arr,
+        processing_function_threads,
+        primary_beam_of_noise(img_xds, image_data_group_in_name),
+        deconvolve_params.get("primary_beam_limit", 0.0),
     )
     model_flux_positive, model_flux_negative = imgstats.cube_flux_by_sign(
         model_arr, processing_function_threads

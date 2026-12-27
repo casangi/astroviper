@@ -689,6 +689,19 @@ def image_arguments(
     }
 
 
+def with_noise(ms_xdt, noise):
+    """Add noise to the visibilities in place, and return the Measurement Set. The images of
+    Stokes I and V of a single field get this noise in each channel (Jy per beam)."""
+    rng = np.random.default_rng(5)
+    weight = ms_xdt.WEIGHT.values
+    of_channel = weight[..., [0, 3]].sum(axis=(0, 1, 3))[:, None]
+    noise = np.broadcast_to(noise, len(of_channel))[:, None]
+    parts = rng.normal(size=(2, *weight.shape))
+    sigma = noise * np.sqrt(of_channel / weight)
+    ms_xdt.VISIBILITY.values[:] += sigma * (parts[0] + 1j * parts[1])
+    return ms_xdt
+
+
 def image(measurement_sets, *args, **kwargs):
     """Image Measurement Sets with ``image_cube_single_field``, with the arguments from
     :func:`image_arguments`.

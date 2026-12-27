@@ -75,6 +75,7 @@ def test_statistics_match_numpy_and_ignore_nans():
         "data_variable": "SKY_RESIDUAL",
         "mask_present": True,
         "mask_source": "MASK",
+        "pixels_source": None,
     }
     assert dict(ds.sizes) == {"time": 1, "frequency": 3, "polarization": 2}
     assert set(ds.data_vars) == set(PLANE_STATISTIC_NAMES) | {
@@ -205,6 +206,27 @@ def test_the_pixels_without_a_clean_mask_are_those_of_make_mask(limit, n_pixels)
         assert statistics.attrs["mask_source"] == "MASK"
         assert (statistics.n_pixels_masked == n_pixels).all()
         xr.testing.assert_equal(found[name], statistics)
+
+
+@pytest.mark.parametrize("with_mask", [True, False])
+def test_an_image_that_is_empty_where_no_beam_reaches(with_mask):
+    """Its pixels are those with a primary beam: the statistics of an image in which the
+    others are missing, inside and outside of the mask."""
+    img_xds = _make_image(with_mask=with_mask, with_primary_beam=True)
+    missing = img_xds.copy(deep=True)
+    outside = img_xds.PRIMARY_BEAM.values < 0.2
+    for name in ("SKY_RESIDUAL", "SKY_RESTORED"):
+        img_xds[name].values[outside] = 0.0
+        missing[name].values[outside] = np.nan
+    img_xds.PRIMARY_BEAM.attrs["method"] = "weight_matrix"
+    found = calculate_plane_statistics(img_xds)
+    expected = calculate_plane_statistics(missing)
+    for key, of_image in found.items():
+        assert of_image.attrs["pixels_source"] == "PRIMARY_BEAM >= 0.2"
+        xr.testing.assert_equal(of_image, expected[key])
+    everywhere = calculate_plane_statistics(img_xds, primary_beam_limit=None)
+    assert everywhere["sky_residual"].attrs["pixels_source"] is None
+    assert (everywhere["sky_residual"]["rms"] < found["sky_residual"]["rms"]).all()
 
 
 def test_clean_mask_wins_over_primary_beam_fallback():
