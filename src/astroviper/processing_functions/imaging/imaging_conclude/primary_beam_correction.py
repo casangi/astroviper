@@ -292,7 +292,8 @@ def correct_restored_image(
         restored = restored.copy()
     for rows, columns, source, level in point_sources:
         restored[..., rows, columns] -= level * source
-    no_model = np.zeros(1, restored.dtype)
+    # One value, seen as a plane: the correction takes the model in blocks of rows.
+    no_model = np.broadcast_to(np.zeros((), restored.dtype), plane_shape)
     if model is not None:
         model = np.broadcast_to(model, restored.shape)
         beam_fit_params = np.broadcast_to(beam_fit_params, (*leading, 3))
