@@ -256,8 +256,10 @@ def clean_terms_by_regions(
     processing_function_threads : int, optional
         For all planes together.
     n_planes_at_once : int or None, optional
-        The most planes that are cleaned at the same time; ``None`` for as many as threads.
-        The result does not depend on it.
+        The most planes that a deconvolver of pixels cleans at the same time; ``None`` for as
+        many as threads. One for Taylor terms cleans them one after the other, each with all
+        threads: so they share what it has prepared of the functions. The result does not
+        depend on it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -273,15 +275,21 @@ def clean_terms_by_regions(
         taylor_term]`` orthonormal terms, float64.
     """
     n_terms, n_plane, _, n_column = residual.shape
+    region_of_square = regions_xds.REGION_OF_SQUARE.values[0]
     if n_planes_at_once is None:
         n_planes_at_once = processing_function_threads
-    is_of_terms = DECONVOLVERS[deconvolver].model_basis == "taylor_terms"
-    # One term is an image.
-    clean_square = functools.partial(
-        _clean_square_of_terms if is_of_terms else _clean_square_of_pixels,
-        deconvolver,
-        kernels=kernels,
-    )
+    if DECONVOLVERS[deconvolver].model_basis == "taylor_terms":
+        n_planes_at_once = 1
+        clean_square = functools.partial(
+            _clean_square_of_terms,
+            deconvolver,
+            _PreparedFunctions(deconvolver, region_of_square),
+            kernels=kernels,
+        )
+    else:  # One term is an image.
+        clean_square = functools.partial(
+            _clean_square_of_pixels, deconvolver, kernels=kernels
+        )
     components = [[] for _ in range(n_plane)]
 
     def keep(plane, places, of_turn):
@@ -309,7 +317,7 @@ def clean_terms_by_regions(
             for state in states
             if state.max_iter > 0 and state.is_above_threshold()
         ],
-        regions_xds.REGION_OF_SQUARE.values[0],
+        region_of_square,
         read_region,
         clean_square,
         processing_function_threads,
@@ -616,8 +624,40 @@ def _clean_square_of_pixels(
     plane.add(square, found, here, end, psf.shape)
 
 
+class _PreparedFunctions:
+    """The functions of a region, cut to a window, as the deconvolver has prepared them for
+    the planes of a turn. Only those of the last window are in memory."""
+
+    def __init__(self, deconvolver, region_of_square):
+        self._deconvolver = DECONVOLVERS[deconvolver]
+        self._region_of_square = region_of_square
+        self._window = self._prepared = None
+
+    def of_window(
+        self, square, functions, size, dtype, params, processing_function_threads
+    ):
+        """Those of the region of a square, which come as ``functions [order, l, m]``, for a
+        window with ``size`` pixels along ``l`` and ``m``."""
+        window = (int(self._region_of_square[square]), *size.tolist())
+        if window != self._window:
+            psf = np.empty((len(functions), *size), dtype)
+            for order, function in enumerate(functions):
+                psf[order] = cut_psf(function, size)
+            self._prepared = self._deconvolver.prepare_psf(
+                psf, params, processing_function_threads, earlier=self._prepared
+            )
+            self._window = window
+        return self._prepared
+
+
 def _clean_square_of_terms(
-    deconvolver, plane, square, response, *, kernels: str | dict | None = None
+    deconvolver,
+    prepared_functions,
+    plane,
+    square,
+    response,
+    *,
+    kernels: str | dict | None = None,
 ):
     """The turn of a square with a deconvolver for Taylor terms. ``response`` has the
     functions of its region, one for each order, and the factor.
@@ -638,6 +678,9 @@ def _clean_square_of_terms(
 
     # The window around the box of the mask: the residual as it is, and 0 beyond the image.
     size = DECONVOLVERS[deconvolver].window_size(stop - start, plane.params)
+    psf = prepared_functions.of_window(
+        square, functions, size, residual.dtype, plane.params, plane.n_threads
+    )
     corner = start - (size - (stop - start)) // 2
     window = np.zeros((n_terms, *size), residual.dtype)
     here, end = np.maximum(corner, 0), np.minimum(corner + size, n_pixel)
@@ -646,9 +689,6 @@ def _clean_square_of_terms(
     ]
     mask = np.zeros(size, bool)
     mask[slices(start - corner, stop - corner)] = plane.mask[slices(start, stop)]
-    psf = np.empty((len(functions), *size), residual.dtype)
-    for order, function in enumerate(functions):
-        psf[order] = cut_psf(function, size)
     found, pixels, terms = clean_orthonormal_terms(
         deconvolver,
         window,
@@ -662,7 +702,7 @@ def _clean_square_of_terms(
         update_residual=False,
         kernels=kernels,
     )
-    del window, mask, psf
+    del window, mask
 
     # What the window has of the square.
     here, end = np.clip([first, last], here, end)

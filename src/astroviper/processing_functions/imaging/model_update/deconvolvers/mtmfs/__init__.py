@@ -12,6 +12,10 @@ no copies are made on the C++ side. Every call takes all of its inputs and
 keeps nothing between calls. One to four Taylor terms are supported, requiring
 one, three, five, or seven PSF planes respectively.
 
+``prepare_psf`` makes what ``clean`` needs of the PSF and of the scales: for several
+calls with the same ones a caller holds the object that it returns, and gives it to
+``clean`` in the place of the PSF.
+
 Layout: images are row-major ``(ny, nx)``; Taylor-term stacks are
 ``(nterms, ny, nx)`` and the PSF stack is ``(2 * nterms - 1, ny, nx)``.
 """
@@ -25,8 +29,10 @@ STOP_DIVERGED = 4
 
 try:
     from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs._mtmfs_ext import (
+        PreparedPsf,
         clean,
         hessian,
+        prepare_psf,
         principal_solution,
     )
 except ImportError as e:
@@ -36,8 +42,10 @@ except ImportError as e:
     ) from e
 
 __all__ = [
+    "PreparedPsf",
     "clean",
     "hessian",
+    "prepare_psf",
     "principal_solution",
     "STOP_NONE",
     "STOP_MAX_ITER",

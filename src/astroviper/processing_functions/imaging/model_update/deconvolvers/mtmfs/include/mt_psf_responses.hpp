@@ -85,6 +85,11 @@ public:
     Response& response(int s, int m) { return responses_[index(s, m)]; }
     // Makes those of the scales for which is_searched is true to components of the scale m.
     void make(int m, const std::vector<bool>& is_searched, int threads);
+    // Forgets all of them: make() makes those that are needed again. After an exception one can be unfinished.
+    void forget_responses() {
+        for (Response& response : responses_) response.is_made = false;
+        missing_.clear();
+    }
 
     // The values of the Taylor order 0 in the row dy from the centre on: that at (dx, dy) from the
     // component is [dx], and those of the next orders follow after row_stride() values each.

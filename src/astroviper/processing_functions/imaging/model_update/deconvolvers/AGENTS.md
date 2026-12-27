@@ -94,8 +94,12 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   after the other. `window_size` gives the pixels that a region needs around its mask. The
   components are then subtracted from the whole image, so the clean of a window leaves its
   residual as it was (`update_residual=False`).
-- No bit of a result of the kernel depends on the number of threads: each line of pixels has
-  a transform of its own (`mtmfs/include/mt_spectra.hpp`), and the sums keep their order.
+- Most of the work of a clean with few components is what it makes of the PSF and of the
+  scales: their spectra, and the PSF convolved with each pair of scales. `prepare_psf` makes
+  this once for the planes of a region. They are cleaned one after the other, each with all
+  threads, and the next region gets the memory. No bit of a result depends on this or on the
+  number of threads: each line of pixels has a transform of its own
+  (`mtmfs/include/mt_spectra.hpp`).
 - The convolutions with the components are linear, as those of Asp. The convolutions with
   the scales are periodic: `window_size` leaves room for them.
 - `clean_plane` with `all_terms` stops at the size of the residual of all terms,

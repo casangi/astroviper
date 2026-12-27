@@ -110,8 +110,9 @@ def update_taylor_sky(
         :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_taylor_region_functions`
         makes them. Only those of one region are in memory at a time.
     n_planes_at_once : int or None, optional
-        The most Stokes planes that are cleaned at the same time in a region; ``None`` for
-        as many as threads. Without regions they follow each other.
+        The most Stokes planes that a deconvolver of pixels cleans at the same time in a
+        region; ``None`` for as many as threads. One for Taylor terms cleans them one after
+        the other. Without regions they follow each other, too.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.

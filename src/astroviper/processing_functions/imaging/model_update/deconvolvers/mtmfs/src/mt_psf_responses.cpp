@@ -170,7 +170,7 @@ void PsfResponses<T>::take_pairs(const T* psf, std::ptrdiff_t stride, const std:
     const std::size_t half_row = 2 * SpectrumGrid<T>::kLanes * grid_.row_size();
     holds_half_rows_ = 10 * half_row <= 11 * static_cast<std::size_t>(kept_.width());
     row_stride_ = holds_half_rows_ ? half_row : static_cast<std::size_t>(kept_.width());
-    for (Response& response : responses_) response.is_made = false;
+    forget_responses();
     begin(pairs);
 
     std::vector<Product> products;

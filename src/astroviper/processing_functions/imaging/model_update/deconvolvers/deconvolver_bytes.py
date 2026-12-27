@@ -215,9 +215,11 @@ def _hogbom_bytes(shape, itemsize, params, box, threads, planes, kernel, placeme
 
 
 class _MtmfsArrays:
-    """The bytes of the arrays of ``mtmfs_clean.cpp`` and ``mt_psf_responses.cpp``."""
+    """The bytes of the arrays of ``mtmfs_clean.cpp`` and ``mt_psf_responses.cpp``.
 
-    def __init__(self, terms, image, itemsize, params, box):
+    ``has_reach`` is false for a prepared PSF, whose responses do not depend on a mask."""
+
+    def __init__(self, terms, image, itemsize, params, box, *, has_reach=True):
         scales = [s for s in params.get("scales", ()) if s <= min(image) // 2]
         scales = sorted({0.0, *scales})
         self.n_scales, self.largest_scale = len(scales), scales[-1]
@@ -250,8 +252,9 @@ class _MtmfsArrays:
         # are from each other. A row that is not much shorter than a half spectrum takes its
         # place, else the half spectra of two of them are made at a time.
         kept = [min(n, int(20 * math.hypot(4, scales[-1]))) for n in image]
-        reach = [max(1, 2 * max(sides) - 1) for sides in zip(*boxes, strict=True)]
-        kept = [min(sides) for sides in zip(kept, reach, strict=True)]
+        if has_reach:
+            reach = [max(1, 2 * max(sides) - 1) for sides in zip(*boxes, strict=True)]
+            kept = [min(sides) for sides in zip(kept, reach, strict=True)]
         row, half_row = kept[1] * itemsize, 64 * math.ceil(n_groups / 2)
         is_in_place = 10 * half_row <= 11 * row
         self.of_two = 0 if is_in_place else 2 * kept[0] * half_row
@@ -293,6 +296,51 @@ def _mtmfs_bytes(shape, itemsize, params, box, threads, planes, kernel, placemen
         + (shape[0] * shape[2] + 1) * pixels  # the search regions of the planes
         + _fft_buffers(threads, image, itemsize)
     )
+
+
+def prepared_psf_bytes(
+    deconvolver: str,
+    residual_shape: Sequence[int],
+    dtype,
+    deconvolve_params: dict | None = None,
+    *,
+    mask_box: Sequence[int] | None = None,
+    processing_function_threads: int = 1,
+) -> tuple[int, int]:
+    """Largest memory of a prepared PSF, and of a clean with it.
+
+    A caller of a deconvolver for Taylor terms holds the first
+    (:meth:`~astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base.DeconvolverTaylorTerms.prepare_psf`).
+    The parameters are those of :func:`deconvolver_bytes`.
+
+    Returns
+    -------
+    held : int
+        Bytes of the prepared PSF, when all of its responses are made.
+    of_clean : int
+        Bytes of a clean with it, beside it and the arrays that it receives.
+    """
+    if deconvolver != "mtmfs":
+        raise KeyError(f"No estimate for a PSF that {deconvolver!r} has prepared.")
+    terms, image = residual_shape[1], tuple(residual_shape[-2:])
+    arrays = _MtmfsArrays(
+        terms,
+        image,
+        np.dtype(dtype).itemsize,
+        deconvolve_params or {},
+        image if mask_box is None else tuple(mask_box),
+        has_reach=False,
+    )
+    held = (arrays.n_scales + 2 * terms - 1) * arrays.spectrum + arrays.responses
+    of_clean = arrays.weights + max(
+        2 * arrays.spectrum + arrays.convolved_mask,
+        (terms + 1) * arrays.spectrum + sum(arrays.right_hand_sides),
+        arrays.of_two + arrays.searches,
+    )
+    of_clean += _fft_buffers(
+        max(1, processing_function_threads), image, np.dtype(dtype).itemsize
+    )
+    return int(held), FIXED_BYTES + int(of_clean)
 
 
 _BYTES = {

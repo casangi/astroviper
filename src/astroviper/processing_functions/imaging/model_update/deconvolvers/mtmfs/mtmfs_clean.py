@@ -291,6 +291,31 @@ def model_update_native_mtmfs(
     )
 
 
+def prepare_taylor_psf(
+    psf, deconvolve_params, processing_function_threads=1, earlier=None
+):
+    """What :func:`clean_taylor_plane` can take in the place of a point spread function.
+
+    It implements
+    :meth:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs.DeconvolverMtmfs.prepare_psf`,
+    whose docstring describes the arguments.
+
+    Returns
+    -------
+    mtmfs.PreparedPsf
+        The point spread function convolved with each pair of scales, and its Hessians: most of
+        the work and of the memory of a clean with few components.
+    """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+
+    return mtmfs.prepare_psf(
+        taylor_stack(psf),
+        scales=deconvolve_params.get("scales", [0.0]),
+        processing_function_threads=processing_function_threads,
+        earlier=earlier,
+    )
+
+
 def clean_taylor_plane(
     residual,
     psf,
@@ -343,7 +368,7 @@ def clean_taylor_plane(
     residual_work, model_work = taylor_stack(residual), taylor_stack(model)
     result = mtmfs.clean(
         residual_work,
-        taylor_stack(psf),
+        psf if isinstance(psf, mtmfs.PreparedPsf) else taylor_stack(psf),
         model_work,
         mask=np.ascontiguousarray(mask),
         scales=deconvolve_params.get("scales", [0.0]),

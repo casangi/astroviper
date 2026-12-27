@@ -9,6 +9,9 @@ from astroviper.processing_functions.imaging.model_update import subtract_respon
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
     validate_deconvolve_params,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
+    DeconvolverTaylorTerms,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
 )
@@ -206,6 +209,40 @@ def test_the_number_of_planes_at_once_does_not_change_a_bit(
         found = clean(residual, 3, (0.01, 0.001), reads=reads, params=params, **options)
         runs.append((residual, reads, *found))
     np.testing.assert_equal(*runs)
+
+
+@pytest.mark.parametrize("is_small, n_prepared", [(False, 4), (True, 6)])
+def test_the_planes_share_what_is_prepared_for_a_window(
+    is_small, n_prepared, monkeypatch
+):
+    """The functions of a region are prepared once for the planes of a turn, or for each size
+    of their windows. No bit differs from a clean that gets the functions themselves."""
+    registered, shapes = DECONVOLVERS["mtmfs"], []
+
+    class Counts(registered):
+        @staticmethod
+        def prepare_psf(psf, *arguments, **options):
+            shapes.append(psf.shape)
+            return registered.prepare_psf(psf, *arguments, **options)
+
+    class DoesNotPrepare(registered):
+        prepare_psf = staticmethod(DeconvolverTaylorTerms.prepare_psf)
+
+    mask = np.ones((2, *SHAPE), dtype=bool)
+    if is_small:  # the two sources of Q and few pixels around them
+        mask[1] = False
+        mask[1, 8:30, :22] = True
+    runs = []
+    for deconvolver in (Counts, DoesNotPrepare):
+        monkeypatch.setitem(DECONVOLVERS, "mtmfs", deconvolver)
+        residual, reads = image(3, np.float32), []
+        params = {"scales": [0.0, 3.0]}
+        found = clean(residual, 3, (0.2, 0.01), mask=mask, reads=reads, params=params)
+        runs.append((residual, *found))
+    np.testing.assert_equal(*runs)
+    # Four turns of I, and Q takes part in two of them.
+    assert reads == [3, 0, 1, 4]
+    assert len(shapes) == n_prepared
 
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])

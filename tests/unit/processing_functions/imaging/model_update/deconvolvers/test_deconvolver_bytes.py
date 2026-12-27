@@ -12,6 +12,7 @@ import xarray as xr
 from astroviper.processing_functions.imaging.config_check.common import check_kernels
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
     deconvolver_bytes,
+    prepared_psf_bytes,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
@@ -240,3 +241,5 @@ def test_the_estimate_of_asp_follows_what_limits_the_planes():
 def test_a_deconvolver_without_an_estimate_is_refused():
     with pytest.raises(KeyError, match="No estimate for the deconvolver 'wavelets'"):
         deconvolver_bytes("wavelets", (1, 1, 1, 64, 80), np.float32)
+    with pytest.raises(KeyError, match="No estimate for a PSF that 'asp' has prepared"):
+        prepared_psf_bytes("asp", (1, 1, 1, 64, 80), np.float32)

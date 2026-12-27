@@ -684,8 +684,13 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::Cl
     make_right_hand_sides(images, residual, responses, searches, prepared == nullptr);
 
     Model<T> model_of_call(images, model, update_residual);
-    find_components(images, responses, searches, model_of_call, max_iter_per_cycle_updated, gain, threshold_per_cycle,
-                    divergence, record_iteration_history, all_terms, out);
+    try {
+        find_components(images, responses, searches, model_of_call, max_iter_per_cycle_updated, gain,
+                        threshold_per_cycle, divergence, record_iteration_history, all_terms, out);
+    } catch (...) {
+        responses.forget_responses();  // a prepared PSF can be used again
+        throw;
+    }
     // The residual after the components.
     searches.clear();
     of_call.reset();

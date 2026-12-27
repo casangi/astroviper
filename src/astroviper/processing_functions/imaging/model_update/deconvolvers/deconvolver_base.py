@@ -246,7 +246,8 @@ class DeconvolverTaylorTerms(Deconvolver):
             Residual ``[taylor_term, l, m]``, changed in place.
         psf : numpy.ndarray
             Point spread function ``[psf_taylor_order, l, m]`` of the shape and the type
-            of the residual, its centre at the pixel ``(n_l // 2, n_m // 2)``.
+            of the residual, its centre at the pixel ``(n_l // 2, n_m // 2)``. With
+            ``update_residual=False`` also what :meth:`prepare_psf` has made of it.
         model : numpy.ndarray
             Model, like the residual. The components are added in place.
         mask : numpy.ndarray
@@ -280,6 +281,35 @@ class DeconvolverTaylorTerms(Deconvolver):
             The results of the kernel; ``iterations_performed``, ``stop_code`` and
             ``peak_residual`` are among them.
         """
+
+    @staticmethod
+    def prepare_psf(
+        psf, deconvolve_params, processing_function_threads=1, *, earlier=None
+    ):
+        """What :meth:`clean_plane` can take in the place of a point spread function.
+
+        A deconvolver that needs time for a point spread function does this work here once,
+        for all planes that are cleaned with it. The results are those with the array.
+        Without an own version of this method it is the array.
+
+        Parameters
+        ----------
+        psf : numpy.ndarray
+            As for :meth:`clean_plane`.
+        deconvolve_params : dict
+            As for :meth:`clean_plane`.
+        processing_function_threads : int, optional
+            Threads of the C++ kernel.
+        earlier : object or None, optional
+            The result of an earlier call that is not needed any more. The new one takes its
+            memory if it has the same size.
+
+        Returns
+        -------
+        object
+            For one call of :meth:`clean_plane` at a time.
+        """
+        return psf
 
     @staticmethod
     @abstractmethod

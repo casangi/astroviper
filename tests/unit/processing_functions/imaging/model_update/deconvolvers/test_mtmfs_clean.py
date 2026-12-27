@@ -2279,8 +2279,9 @@ def test_the_components_are_those_of_a_plain_clean(
         mask = mask * np.random.default_rng(8).uniform(0.3, 1.0, shape).astype(dtype)
         if mask_name == "edge":
             mask[mask == 0] = 0.01
+    scales = [0.0, 2.0, 5.0]
     options = {
-        "scales": [0.0, 2.0, 5.0],
+        "scales": scales,
         "gain": 0.2,
         "threshold_per_cycle": 1e-3,
         "max_iter_per_cycle_updated": 40,
@@ -2295,8 +2296,10 @@ def test_the_components_are_those_of_a_plain_clean(
     # Rounding decides whether a pixel far from the pixels of the mask has a weight, too.
     has_rms = not is_weight or mask.all()
     _assert_is_the_plain_clean(run, plain, options, has_rms)
-    for threads in (2, 5):
+    prepared = mtmfs.prepare_psf(psf, scales)
+    for threads in (1, 2, 5):
         _assert_same_bits(run, _clean(residual, psf, mask, options, threads))
+        _assert_same_bits(run, _clean(residual, prepared, mask, options, threads))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -2315,6 +2318,61 @@ def test_several_threads_update_a_large_mask(dtype):
     _assert_is_the_plain_clean(run, _plain_clean(*images, options), options)
     for threads in (2, 5):
         _assert_same_bits(run, _clean(*images, options, threads))
+
+
+def test_a_prepared_psf_serves_several_cleans():
+    """One PSF after the other, and each for cleans at the same time. A PSF gets the memory of
+    the one before it, also where the images are others. The array is not needed any more."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    options = {"scales": [0.0, 3.0, 6.0], "max_iter_per_cycle_updated": 30}
+    prepared = None
+    for nterms, dtype, shape, width in [
+        (3, np.float32, (38, 51), 1.0),
+        (3, np.float32, (38, 51), 1.4),
+        (2, np.float32, (38, 51), 1.0),
+        (2, np.float64, (33, 40), 1.0),
+        (2, np.float64, (33, 40), 1.4),
+    ]:
+        psf = _band_psf(nterms, shape, width).astype(dtype)
+        before = psf.copy()
+        prepared = mtmfs.prepare_psf(before, options["scales"], 2, prepared)
+        before[:] = np.nan
+        masks = [_mask(name, shape) for name in ("pixels", "gaps", "absent")]
+        residuals = [_noise(nterms, shape, dtype, seed)[0] for seed in range(3)]
+        runs = [_clean(residuals[k], psf, masks[k], options) for k in range(3)]
+        assert all(results["n_scale_components"] for _, results in runs)
+        with ThreadPoolExecutor(3) as pool:
+            again = [
+                pool.submit(_clean, residuals[k], prepared, masks[k], options)
+                for k in range(3)
+            ]
+        for run, other in zip(runs, again, strict=True):
+            _assert_same_bits(run, other.result())
+
+
+def test_a_prepared_psf_that_does_not_fit_is_refused():
+    psf = _band_psf(2, (38, 51))
+    prepared = mtmfs.prepare_psf(psf, [0.0, 3.0])
+    residual = np.random.default_rng(7).normal(size=(2, 38, 51))
+
+    def clean(given, message, residual=residual, error=ValueError, **options):
+        options = {"scales": [0.0, 3.0], "update_residual": False} | options
+        before, model = residual.copy(), np.zeros_like(residual)
+        with pytest.raises(error, match=message):
+            mtmfs.clean(residual, given, model, **options)
+        np.testing.assert_array_equal(residual, before)
+        assert not model.any()
+
+    clean(prepared, "update of the residual needs the psf", update_residual=True)
+    clean(prepared, "other images or scales", scales=[0.0, 4.0])
+    clean(prepared, "other images or scales", residual[:, :36].copy())
+    clean(prepared, "other images or scales", residual[:1].copy())
+    clean(prepared, "another dtype", residual.astype(np.float32))
+    clean(psf.tolist(), "psf must be", error=TypeError)
+    with pytest.raises(ValueError, match="psf must be finite"):
+        mtmfs.prepare_psf(np.full_like(psf, np.nan), [0.0, 3.0], earlier=prepared)
+    clean(prepared, "given to prepare_psf as earlier")
 
 
 @pytest.mark.parametrize("max_iter", [0, 50])
