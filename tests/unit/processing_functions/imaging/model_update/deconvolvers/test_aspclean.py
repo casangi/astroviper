@@ -1246,6 +1246,41 @@ def below_the_threshold(seed):
     return psf / psf.max(), residual, mask, 1.01 * np.abs(residual[mask > 0]).max()
 
 
+def broad_emission(seed, shortest_baseline):
+    """A broad Gaussian of 3.5 times the noise, observed with natural weights by an array
+    without short baselines: a negative bowl surrounds it.
+
+    Parameters
+    ----------
+    seed : int
+    shortest_baseline : float
+        In cycles per pixel. The longest one is 0.12.
+
+    Returns
+    -------
+    psf, noise, emission, mask : numpy.ndarray, [n_l, n_m]
+        The noise has the standard deviation 1.
+    """
+    n_l, n_m = 90, 110
+    l_index, m_index = np.mgrid[-n_l:n_l, -n_m:n_m]  # twice the image: nothing wraps
+    r = np.hypot(l_index, m_index)
+    uv = np.hypot(np.fft.fftfreq(2 * n_l)[:, None], np.fft.rfftfreq(2 * n_m))
+    weight = ((uv > shortest_baseline) & (uv < 0.12)).astype(float)
+    white = np.random.default_rng(seed).standard_normal(r.shape)
+    sky = np.exp(-(r**2) / (2 * 11.0**2))
+    psf = np.fft.fftshift(np.fft.irfft2(weight, s=r.shape))
+    noise = np.fft.irfft2(np.fft.rfft2(white) * np.sqrt(weight), s=r.shape)
+    emission = np.fft.irfft2(np.fft.rfft2(sky) * weight, s=r.shape)
+    image = np.s_[n_l // 2 : n_l // 2 + n_l, n_m // 2 : n_m // 2 + n_m]
+    planes = (
+        psf / psf.max(),
+        noise / noise.std(),
+        3.5 * emission / emission.max(),
+        (r < 18).astype(float),
+    )
+    return tuple(np.ascontiguousarray(plane[image]) for plane in planes)
+
+
 def ring_seen_by(n_baselines, seed):
     """A ring of 100 times the noise, observed with natural weights by a few baselines.
 
@@ -1598,6 +1633,64 @@ class TestRingCleaning:
         before, after = np.sum(residual * shape), np.sum(after * shape)
         assert abs(before) > 3 * out["scale_noise"][1]
         np.testing.assert_allclose(after, (1 - gain) * before, atol=1e-6 * abs(before))
+
+    @pytest.mark.parametrize("seed", [1, 3, 5, 10])
+    def test_the_noise_of_a_scale_leaves_out_the_bowl(self, seed):
+        """The bowl around emission that is not cleaned yet makes the smoothed residual
+        beside the mask large, up to 2.4 times the noise here. With natural weights the
+        noise of a scale follows from that of the residual and the PSF: with this one the
+        clean goes on until the emission is at the noise. Before the final threshold the
+        measured noise stays."""
+        psf, noise, emission, mask = broad_emission(seed, 0.008)
+        controls = {
+            "asp_scale_significance": True,
+            "asp_significance": 3.0,
+            "asp_significance_gain": 0.3,
+            "asp_min_mask_coverage": 0.7,
+            "asp_psf_width": 4.0,
+        }
+        before, *_ = self._clean(psf, noise + emission, mask, 5.0, **controls)
+        out, residual, _ = self._clean(
+            psf, noise + emission, mask, 5.0, threshold_reached=True, **controls
+        )
+        n_l, n_m = psf.shape
+        scale_noise = np.asarray(out["scale_noise"])
+        assert before["scale_noise"][2] > 2 * scale_noise[2]
+        np.testing.assert_allclose(scale_noise[0], 1.0, rtol=0.1)
+        for noise_of_scale, scale in zip(scale_noise[1:3], (4.0, 8.0), strict=True):
+            # the PSF and the scale convolved with itself
+            pair = 0.5 * _gauss(n_m, n_l, n_m // 2, n_l // 2, np.sqrt(2) * scale)
+            np.testing.assert_allclose(
+                noise_of_scale, scale_noise[0] * np.sqrt(np.sum(psf * pair)), rtol=1e-6
+            )
+        assert out["stop_code"] == 2
+        left = np.abs((residual - noise)[mask > 0]).max()  # 3.5 before
+        assert left < 1.2
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3])
+    def test_a_scale_that_hardly_any_baseline_measures_is_not_cleaned(self, seed):
+        """The PSF sees 5 % of a component of 8 pixels, compared with one of 4 pixels. A
+        broad error of 0.3 times the noise in the residual, which no baseline can have
+        measured, then stands for a component of 6 times the noise. With such components
+        the sky model grew up to 56 times the noise."""
+        psf, noise, _, mask = broad_emission(seed, 0.04)
+        n_l, n_m = psf.shape
+        residual = noise + 0.3 * _gauss(n_m, n_l, n_m // 2, n_l // 2, 11.0)
+        out, after, model = self._clean(
+            psf,
+            residual,
+            mask,
+            1.01 * np.abs(residual[mask > 0]).max(),
+            asp_scale_significance=True,
+            asp_significance=3.0,
+            asp_significance_gain=0.3,
+            asp_min_mask_coverage=0.7,
+            asp_psf_width=4.0,
+            threshold_reached=True,
+        )
+        assert out["stop_code"] == 2
+        assert np.abs(model).max() < 0.1
+        assert np.abs(after).max() < 1.1 * np.abs(residual).max()
 
     @pytest.mark.parametrize(
         "make_plane, arguments, gain",

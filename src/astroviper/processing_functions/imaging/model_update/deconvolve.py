@@ -1688,12 +1688,19 @@ def asp_clean(
           With fewer than 100 sampled pixels (no mask, or one that covers
           the image, for example), or a noise of 0 there (a residual that is
           mostly 0 outside the mask), nothing is cleaned below
-          ``threshold_per_cycle``. Every component must lower the chi squared
-          of the visibilities. The yardstick is a component with the width of
-          the tested scale and the amplitude that lowers the chi squared most:
-          the smoothed residual at its place, over the smoothed response of the
-          PSF to a component of this width. One of the fit that does less than a
-          tenth of this is replaced by it. Default ``True``.
+          ``threshold_per_cycle``. In a plane that goes down to
+          ``threshold``, the noise of a scale is at most the one that follows
+          from the noise of the residual and the PSF with natural weights:
+          emission that is not cleaned yet leaves a negative bowl around it,
+          which can make the measured noise of a wide scale several times too
+          large. A scale is not used if the PSF sees less than a tenth of what
+          it sees of a narrower one, because hardly any baseline is short
+          enough for it. Every component must lower the chi squared of the
+          visibilities. The yardstick is a component with the width of the tested
+          scale and the amplitude that lowers the chi squared most: the smoothed
+          residual at its place, over the smoothed response of the PSF to a
+          component of this width. One of the fit that does less than a tenth of
+          this is replaced by it. Default ``True``.
         - ``asp_significance`` : float, the significance the smoothed
           residual must reach instead, when ``> 0``. It also needs the noise
           of the residual measured as for ``asp_scale_significance``: without
@@ -1850,6 +1857,11 @@ def asp_clean(
     max_iter_per_cycle_updated, threshold_per_cycle = _per_plane_per_cycle_limits(
         deconvolve_params, nt, nf, npol_img, np.float64
     )
+    threshold = deconvolve_params.get("threshold")
+    threshold = np.broadcast_to(
+        0.0 if threshold is None else threshold, threshold_per_cycle.shape
+    )
+    threshold_reached = (threshold > 0) & (threshold_per_cycle <= threshold)
     # A plane whose search region (mask above the kernel's 0.99) holds a pixel
     # that is not a number gets no iterations, as with the Hogbom kernels.
     search = mask_cube
@@ -1882,6 +1894,7 @@ def asp_clean(
         gain=deconvolve_params["gain"],
         threshold_per_cycle=threshold_per_cycle,
         max_iter_per_cycle_updated=max_iter_per_cycle_updated,
+        threshold_reached=threshold_reached,
         asp_fused_threshold=deconvolve_params.get("asp_fused_threshold", 0.0),
         asp_psf_width=deconvolve_params.get("asp_psf_width", -1.0),
         asp_largest_scale=deconvolve_params.get("asp_largest_scale", -1),

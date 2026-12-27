@@ -148,6 +148,11 @@ struct AspResult {
 //     (no mask, a mask that leaves too few pixels outside, or a residual
 //     mostly 0 outside it) no smoothed residual is, with `asp_significance` >
 //     0 as well.
+//     With threshold_reached the noise of a wider scale is at most the one that
+//     follows from that of scale 0 and the PSF with natural weights: the negative
+//     bowl around emission that is not cleaned yet makes the measured one too
+//     large. A scale of which the PSF sees less than a tenth of what it sees of
+//     a narrower one has no component.
 //   record_components: return the components in AspResult::components.
 //   asp_residual_components: before the Asp iterations of a model update,
 //     clean with components shaped by the residual (Ma, Zhang & Zhang 2026,
@@ -172,6 +177,8 @@ struct AspResult {
 //     mask pixels where it has this share; a fit that falls short of it is
 //     cut back to the widest Gaussian that has it, or to a point, with its
 //     amplitude fitted again. With 0 only the centre must be on the mask.
+//   threshold_reached: the threshold of this model update is the final one, see
+//     asp_scale_significance. aspclean_cube() takes it for each plane.
 struct AspOptions {
     bool asp_scale_significance = false;
     double asp_significance = 0.0;
@@ -190,6 +197,7 @@ struct AspOptions {
     double asp_no_change_tolerance = 0.0;
     bool record_iteration_history = false;
     double asp_min_mask_coverage = 0.995;
+    bool threshold_reached = false;
 };
 
 using deconvolvers::CleanMask;
@@ -242,12 +250,13 @@ AspResult aspclean_plane(T* residual, T* model, const T* psf, const CleanMask<T>
 // Iteration control is independent per plane: `threshold_per_cycle` and
 // `max_iter_per_cycle_updated` are per-plane arrays of length nt*nf*np_img in
 // (t, f, p) C-order, so every (time, frequency, polarization) plane is cleaned
-// with its own threshold and iteration limit.
+// with its own threshold and iteration limit. So is `threshold_reached`, which goes
+// before AspOptions::threshold_reached; nullptr: false for all planes.
 template <typename T>
 void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask,
                    int nt, int nf, int np_img, int np_psf, int nx, int ny,
                    double gain, const double* threshold_per_cycle,
-                   const int* max_iter_per_cycle_updated,
+                   const int* max_iter_per_cycle_updated, const bool* threshold_reached,
                    double asp_fused_threshold, double asp_psf_width, int asp_largest_scale,
                    int asp_stop_point_mode, int asp_scale_normalization_method,
                    bool asp_stop_after_hogbom_run, int processing_function_threads,

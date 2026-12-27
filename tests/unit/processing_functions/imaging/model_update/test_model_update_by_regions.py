@@ -177,6 +177,29 @@ def test_every_call_of_a_kernel_gets_the_limit_of_the_planes(
     assert len(limits) >= 2 and set(limits) == {3}
 
 
+@pytest.mark.parametrize("with_regions", [False, True])
+def test_asp_knows_the_planes_that_go_down_to_the_threshold(with_regions, monkeypatch):
+    """The model update ends at the threshold of I, but above the one of Q."""
+    clean_cube, reached = aspclean.clean_cube, []
+
+    def recorder(**arguments):
+        reached.extend(np.ravel(arguments["threshold_reached"]).tolist())
+        return clean_cube(**arguments)
+
+    monkeypatch.setattr(aspclean, "clean_cube", recorder)
+    img_xds, psf = _image()
+    params = {
+        "max_iter_per_cycle_updated": 1000,
+        "threshold_per_cycle": 0.2,
+        "threshold": [0.2, 0.1],
+    }
+    if with_regions:
+        square = (0, img_xds.sizes["l"], 0, img_xds.sizes["m"])
+        params["region_psf_xds"] = _region_psfs([psf], [square])
+    IMAGERS["cube_mosaic"].model_update(img_xds, "asp", params)
+    assert reached == [True, False]
+
+
 @pytest.mark.parametrize(
     "deconvolver, of_mask, whole",
     [("hogbom", {(12, 13), (10, 13)}, (18, 23)), ("asp", set(), (36, 45))],

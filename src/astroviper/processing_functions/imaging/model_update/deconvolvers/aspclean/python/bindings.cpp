@@ -170,8 +170,10 @@ static py::dict clean_dispatch(py::array residual, py::array psf, py::array mode
                                bool asp_residual_component_floor_at_threshold,
                                bool asp_residual_component_positive_only,
                                double asp_significance_gain, double asp_no_change_tolerance,
-                               bool record_iteration_history, double asp_min_mask_coverage) {
+                               bool record_iteration_history, double asp_min_mask_coverage,
+                               bool threshold_reached) {
     aspclean::AspOptions options;
+    options.threshold_reached = threshold_reached;
     options.asp_scale_significance = asp_scale_significance;
     options.asp_significance = asp_significance;
     options.record_components = record_components;
@@ -209,7 +211,8 @@ static py::dict clean_dispatch(py::array residual, py::array psf, py::array mode
 template <typename T>
 static py::dict cube_impl(py::array residual, py::array psf, py::array model,
                           py::array mask, double gain, py::array threshold_per_cycle,
-                          py::array max_iter_per_cycle_updated, double asp_fused_threshold,
+                          py::array max_iter_per_cycle_updated, py::array threshold_reached,
+                          double asp_fused_threshold,
                           double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
                           int asp_scale_normalization_method,
                           int processing_function_threads, int n_planes_at_once,
@@ -250,6 +253,10 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
         check_array<double>(threshold_per_cycle, "threshold_per_cycle", 3, cshp, false);
     py::buffer_info nit_info =
         check_array<int>(max_iter_per_cycle_updated, "max_iter_per_cycle_updated", 3, cshp, false);
+    const bool* const reached_ptr =
+        threshold_reached.size() == 0
+            ? nullptr
+            : static_cast<const bool*>(check_array<bool>(threshold_reached, "threshold_reached", 3, cshp, false).ptr);
     const double* thr_ptr = static_cast<const double*>(thr_info.ptr);
     const int* nit_ptr = static_cast<const int*>(nit_info.ptr);
 
@@ -264,7 +271,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
         aspclean::aspclean_cube<T>(
             static_cast<T*>(ri.ptr), static_cast<T*>(mi.ptr),
             static_cast<const T*>(pi.ptr), clean_mask, nt, nf, np_img, np_psf, nx,
-            ny, gain, thr_ptr, nit_ptr, asp_fused_threshold, asp_psf_width, asp_largest_scale,
+            ny, gain, thr_ptr, nit_ptr, reached_ptr, asp_fused_threshold, asp_psf_width, asp_largest_scale,
             asp_stop_point_mode, asp_scale_normalization_method, asp_stop_after_hogbom_run,
             processing_function_threads, n_planes_at_once, divergence, results.data(), options);
     }
@@ -358,7 +365,7 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                     bool asp_residual_component_positive_only,
                                     double asp_significance_gain, double asp_no_change_tolerance,
                                     bool record_iteration_history, double asp_min_mask_coverage,
-                                    std::optional<int> n_planes_at_once) {
+                                    std::optional<int> n_planes_at_once, py::array threshold_reached) {
     const int at_once = deconvolvers::planes_at_once(n_planes_at_once, processing_function_threads);
     aspclean::AspOptions options;
     options.asp_scale_significance = asp_scale_significance;
@@ -380,14 +387,14 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
     auto dt = residual.dtype();
     if (dt.equal(py::dtype::of<float>()))
         return cube_impl<float>(residual, psf, model, mask, gain, threshold_per_cycle,
-                                max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
+                                max_iter_per_cycle_updated, threshold_reached, asp_fused_threshold, asp_psf_width,
                                 asp_largest_scale, asp_stop_point_mode,
                                 asp_scale_normalization_method, processing_function_threads, at_once,
                                 max_iter_divergence, divergence_rms_factor,
                                 divergence_peak_factor, asp_stop_after_hogbom_run, options);
     if (dt.equal(py::dtype::of<double>()))
         return cube_impl<double>(residual, psf, model, mask, gain, threshold_per_cycle,
-                                 max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
+                                 max_iter_per_cycle_updated, threshold_reached, asp_fused_threshold, asp_psf_width,
                                  asp_largest_scale, asp_stop_point_mode,
                                  asp_scale_normalization_method, processing_function_threads, at_once,
                                  max_iter_divergence, divergence_rms_factor,
@@ -478,6 +485,8 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           "CASA and LibRA (all off by default here but asp_min_mask_coverage, "
           "see AspOptions in asp_clean.hpp): asp_min_mask_coverage is the least "
           "share of the flux of a Gaussian component on the mask, in [0, 1). "
+          "threshold_reached tells that threshold_per_cycle is the final "
+          "threshold, for asp_scale_significance. "
           "asp_residual_components cleans first with components "
           "shaped by the residual (Ma, Zhang & Zhang 2026), C = R tanh((sR - "
           "T) / eps) on the mask pixels with sR >= T, T = max(frac |R_peak|, "
@@ -515,7 +524,7 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           py::arg("asp_residual_component_positive_only") = false,
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
-          py::arg("asp_min_mask_coverage") = 0.995);
+          py::arg("asp_min_mask_coverage") = 0.995, py::arg("threshold_reached") = false);
 
     m.def("clean_cube", &clean_cube_dispatch,
           "Run the Asp model update independently on every (time, frequency, "
@@ -526,7 +535,8 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           "The PSF cube may be single-polarization (broadcast). "
           "Iteration control is independent per plane: threshold_per_cycle "
           "(float64) and max_iter_per_cycle_updated (int32) are (nt, nf, np) "
-          "arrays giving each plane its own threshold and iteration limit; the "
+          "arrays giving each plane its own threshold and iteration limit, and so "
+          "is threshold_reached (bool), empty for false in all planes; the "
           "divergence test, asp_stop_after_hogbom_run and the options beyond "
           "CASA (asp_residual_components, asp_scale_significance, ...) are those of "
           "clean. "
@@ -550,7 +560,8 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           py::arg("asp_residual_component_positive_only") = false,
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
-          py::arg("asp_min_mask_coverage") = 0.995, py::arg("n_planes_at_once") = py::none());
+          py::arg("asp_min_mask_coverage") = 0.995, py::arg("n_planes_at_once") = py::none(),
+          py::arg("threshold_reached") = py::array());
 
     m.def("psf_gaussian_width", &psf_width_helper,
           "Estimate the PSF Gaussian width (mean FWHM in pixels) used to seed "

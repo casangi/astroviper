@@ -94,6 +94,16 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   lower limit. After some 2000 components in one model update it can fall although
   the true one rises. The exact residual after the model update repairs this. A
   test that calls the kernel several times must calculate it, too.
+- In a model update that goes down to the final threshold (`threshold_reached`),
+  the noise of a scale is the smaller one of two values: the noise measured outside
+  the mask, and `sigma sqrt(K)` with the noise `sigma` of the residual, which holds
+  for natural weights. Emission that is not cleaned yet has a negative bowl around
+  it. There the first value was up to seven times too large, and the clean stopped
+  while the broad emission was still significant. In the earlier model updates the
+  second value alone lets wide components take the flux of compact emission: the
+  largest error in the image of a radio galaxy became 1.8 times as large.
+- A small `K` makes a large component from a small error of the residual. A scale
+  that the PSF hardly sees, less than a tenth of a narrower one, is not used.
 - In Stokes I the components that have the shape of the residual are only for
   positive residual. Q, U and V can be negative. If these wide components had one
   sign there, they would add false flux on the scales that no baseline measures.

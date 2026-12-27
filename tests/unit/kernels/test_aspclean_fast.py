@@ -70,6 +70,7 @@ from tests.unit.kernels import fp_env
 from tests.unit.kernels.conftest import OPTIONS
 from tests.unit.processing_functions.imaging.model_update.deconvolvers.test_aspclean import (
     below_the_threshold,
+    broad_emission,
     ring_seen_by,
 )
 
@@ -842,6 +843,25 @@ def test_every_component_lowers_the_chi_squared(n_baselines, seed):
     assert result["stop_code"] == 2
 
 
+def test_each_plane_of_a_cube_knows_whether_it_reaches_the_threshold():
+    """Two equal planes. Only at the final threshold the noise of the scales follows from
+    the PSF, and then the plane is cleaned deeper."""
+    psf, noise, emission, mask = broad_emission(1, 0.008)
+    cube = {
+        "residual": np.stack([noise + emission] * 2)[None, None],
+        "psf": psf[None, None, None],
+        "mask": np.stack([mask] * 2)[None, None],
+        "model": np.zeros((1, 1, 2, *psf.shape)),
+        "threshold_per_cycle": np.full((1, 1, 2), 5.0),
+        "max_iter_per_cycle_updated": np.full((1, 1, 2), 300, np.int32),
+        "threshold_reached": np.array([[[False, True]]]),
+    }
+    residual, _, result = _check(cube, entry="clean_cube", asp_psf_width=4.0, **SCALES)
+    assert np.all(result["stop_code"] == 2)
+    left = np.abs((residual[0, 0] - noise)[:, mask > 0]).max(axis=1)
+    assert left[1] < 0.7 * left[0]
+
+
 @pytest.mark.parametrize("threads", [0, -3, 2, 3, 12, 24])
 def test_any_thread_count(threads):
     """Below 1 thread the transforms run on one, as in the reference."""
@@ -1274,9 +1294,12 @@ def test_empty_planes(entry, ny, nx):
 # ---------------------------------------------------------------- the entries
 def test_entries_are_the_references():
     """The same names, parameters (types, defaults, order: asp_min_mask_coverage
-    = 0.995 last, and after it the cube's n_planes_at_once) and documentation, as
-    pybind11 writes them."""
-    last = {"clean": "", "clean_cube": r", n_planes_at_once: [^,]+ = None"}
+    = 0.995, the cube's n_planes_at_once and threshold_reached last) and
+    documentation, as pybind11 writes them."""
+    last = {
+        "clean": ", threshold_reached: [^,]+ = False",
+        "clean_cube": ", n_planes_at_once: [^,]+ = None, threshold_reached: .+",
+    }
     for entry in ENTRIES:
         assert FAST[entry].__name__ == REFERENCE[entry].__name__ == entry
         assert FAST[entry].__doc__ == REFERENCE[entry].__doc__

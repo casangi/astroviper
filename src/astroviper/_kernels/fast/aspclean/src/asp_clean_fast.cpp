@@ -1555,10 +1555,31 @@ private:
         return amplitude * (2.0 * smoothed - (ownGain ? options_.asp_significance_gain : gain_) * amplitude * response);
     }
 
-    // The response of each initial scale.
+    // The response of each initial scale. A scale gets 0 if the PSF sees less than a tenth
+    // of what it sees of a narrower one: hardly any baseline is short enough for it, and the
+    // amplitude of its component would be a small error of the residual over a small response.
     void setScaleResponses() {
         scaleResponse_.assign(initScaleSizes_.size(), 0.0);
-        for (std::size_t s = 1; s < scaleResponse_.size(); ++s) scaleResponse_[s] = responseOfWidth(initScaleSizes_[s]);
+        double largest = 0.0;  // of the narrower scales
+        for (std::size_t s = 1; s < scaleResponse_.size(); ++s) {
+            const double response = responseOfWidth(initScaleSizes_[s]);
+            if (response > 0.1 * largest) scaleResponse_[s] = response;
+            largest = std::max(largest, response);
+        }
+    }
+
+    // The noise of a smoothed residual also follows from the noise of the residual and the
+    // PSF: exactly with natural weights, and with others it is smaller. Emission that is not
+    // cleaned yet leaves a negative bowl around it, which can make the measured noise of a
+    // wide scale several times too large. The smaller one of the two is taken, but only at
+    // the final threshold: before, there is compact emission left, and wide components would
+    // take its flux. A scale without a measured noise, too wide for the image, stays without
+    // one.
+    void limitScaleNoise() {
+        if (!options_.threshold_reached || scaleResponse_.empty() || !measuredNoise(noiseScale_[0])) return;
+        for (std::size_t s = 1; s < noiseScale_.size(); ++s)
+            if (scaleResponse_[s] > 0.0 && measuredNoise(noiseScale_[s]))
+                noiseScale_[s] = std::min(noiseScale_[s], noiseScale_[0] * std::sqrt(scaleResponse_[s]));
     }
 
     // The pixels k of row j that estimateScaleNoise samples at scale s: every stride-th pixel of the image, outside
@@ -1644,6 +1665,7 @@ private:
                                                  [&](int r, const double* row) { sampleRow(s, rb[s] + r, row); });
             measure(s);
         });
+        limitScaleNoise();
     }
 
     // The residual-shaped component phase (reference residualComponentPhase).
@@ -2180,7 +2202,7 @@ private:
             int sigScale = -1;
             for (int s = 1; s < nInitScales_; ++s) {
                 // A scale without a measured noise has no significance. One that the PSF
-                // does not see has no component.
+                // hardly sees has no component.
                 if (!measuredNoise(noiseScale_[s]) || !(scaleResponse_[s] > 0.0)) continue;
                 const double sig = std::abs(smoothed[s]) / noiseScale_[s];
                 if (sig > maxSignificance_) { maxSignificance_ = sig; sigScale = s; }
@@ -2305,7 +2327,7 @@ private:
         // place where the smoothed residual is significant: then the search finds the same
         // place, or two in turn, again and again. A component must gain more than a tenth of
         // what the scale of the search does with the amplitude that lowers the chi squared
-        // most. Else this scale is taken, or the strongest pixel where the PSF does not see
+        // most. Else this scale is taken, or the strongest pixel where the PSF hardly sees
         // the scale.
         if (!scaleResponse_.empty() && measuredNoise(noiseScale_[0])) {
             const double known = scaleResponse_[optimumScale], response = responseOfWidth(scale);
@@ -2941,9 +2963,10 @@ AspResult aspclean_plane(T* residual, T* model, const T* psf, const CleanMask<T>
 template <typename T>
 void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask, int nt, int nf, int np_img,
                    int np_psf, int nx, int ny, double gain, const double* threshold_per_cycle,
-                   const int* max_iter_per_cycle_updated, double asp_fused_threshold, double asp_psf_width,
-                   int asp_largest_scale, int asp_stop_point_mode, int asp_scale_normalization_method,
-                   bool asp_stop_after_hogbom_run, int processing_function_threads, int n_planes_at_once,
+                   const int* max_iter_per_cycle_updated, const bool* threshold_reached, double asp_fused_threshold,
+                   double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
+                   int asp_scale_normalization_method, bool asp_stop_after_hogbom_run,
+                   int processing_function_threads, int n_planes_at_once,
                    const deconvolvers::DivergenceControl<double>& divergence, AspResult* results,
                    const AspOptions& options, const ReferencePlanes& reference) {
     check_controls(asp_psf_width, asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
@@ -2985,11 +3008,13 @@ void aspclean_cube(T* residual, T* model, const T* psf, const CleanMask<T>& mask
             const int pidx = (np_psf == 1) ? 0 : pp;
             const std::size_t img_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_img + pp) * plane;
             const std::size_t psf_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_psf + pidx) * plane;
+            AspOptions of_plane = options;
+            of_plane.threshold_reached = threshold_reached != nullptr && threshold_reached[p];
             results[p] = clean_plane<T>(residual + img_off, model + img_off, psf + psf_off, mask.plane(img_off),
                                         spectra.of(p), nx, ny, gain, threshold_per_cycle[p],
                                         max_iter_per_cycle_updated[p], asp_fused_threshold, asp_psf_width,
                                         asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
-                                        asp_stop_after_hogbom_run, false, divergence, fft_threads, options);
+                                        asp_stop_after_hogbom_run, false, divergence, fft_threads, of_plane);
             spectra.done(p);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
@@ -3116,12 +3141,12 @@ template AspResult aspclean_plane<double>(double*, double*, const double*, const
                                           double, int, double, double, int, int, int, bool, bool,
                                           const deconvolvers::DivergenceControl<double>&, int, const AspOptions&);
 template void aspclean_cube<float>(float*, float*, const float*, const CleanMask<float>&, int, int, int, int, int, int,
-                                   double, const double*, const int*, double, double, int, int, int, bool, int, int,
-                                   const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
+                                   double, const double*, const int*, const bool*, double, double, int, int, int, bool,
+                                   int, int, const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                    const ReferencePlanes&);
 template void aspclean_cube<double>(double*, double*, const double*, const CleanMask<double>&, int, int, int, int, int,
-                                    int, double, const double*, const int*, double, double, int, int, int, bool, int,
-                                    int, const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
+                                    int, double, const double*, const int*, const bool*, double, double, int, int, int,
+                                    bool, int, int, const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                     const ReferencePlanes&);
 
 // Lane U1, tests only (_aspclean_fast_ext._pass_check): the box pass on given values, beside the reference's serial

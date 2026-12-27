@@ -897,6 +897,7 @@ _PARAMETERS = {
         "asp_no_change_tolerance": (float, 0.0),
         "record_iteration_history": (bool, False),
         "asp_min_mask_coverage": (float, 0.995),
+        "threshold_reached": (bool, False),
     },
     "clean_cube": {
         "residual": (_ARRAY, None),
@@ -930,6 +931,7 @@ _PARAMETERS = {
         "record_iteration_history": (bool, False),
         "asp_min_mask_coverage": (float, 0.995),
         "n_planes_at_once": (_COUNT, None),
+        "threshold_reached": (_ARRAY, ()),
     },
 }
 
@@ -1034,6 +1036,11 @@ def _bind(entry, args, kwargs):
             return None
         max_iter = limits.ravel()
         arrays = [residual, model, psf, threshold, limits]
+        reached = bound.get("threshold_reached")
+        if reached is not None and reached.size > 0:
+            if not _array(reached, _BOOL, shape[:3], False):
+                return None
+            arrays.append(reached)
     mask = bound.get("mask")
     if mask is not None:
         if mask.size == 0:

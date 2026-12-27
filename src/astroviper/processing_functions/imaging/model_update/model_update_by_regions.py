@@ -162,9 +162,10 @@ def model_update_by_regions(
     }
     squares = region_psf_xds.SQUARE_PIXELS.values
     positive_only = "asp_residual_component_positive_only"
+    thresholds = np.broadcast_to(deconvolve_params.get("threshold", 0.0), planes)
     for plane in np.ndindex(planes):
         time, channel, polarization = plane
-        params = dict(deconvolve_params)
+        params = {**deconvolve_params, "threshold": float(thresholds[plane])}
         if isinstance(params.get(positive_only), tuple):
             params[positive_only] = params[positive_only][polarization]
         found = _clean_plane(
