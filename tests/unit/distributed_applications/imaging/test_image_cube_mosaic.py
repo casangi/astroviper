@@ -28,11 +28,13 @@ from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
 from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
     add_data_effects,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+)
 
 # The images that the application keeps if nothing else is asked for.
 KEEP = (
@@ -479,7 +481,7 @@ def test_the_effects_of_measured_data_in_a_scan(small_mosaic, tmp_path):
         tmp_path / "scan.img.zarr",
         ps_store=ps_store,
         sky_components=None,
-        data_effects=list(DATA_EFFECTS),
+        data_effects=OF_AVERAGED_CHANNELS,
         cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 2},
     )
     assert len(result["timing_node_tasks"]) == 2
@@ -492,7 +494,7 @@ def test_the_effects_of_measured_data_in_a_scan(small_mosaic, tmp_path):
         add_observation_geometry(
             ps_xdt, "base", "icrs", 2, small_mosaic["beam_model_map"]
         )
-        add_data_effects(ps_xdt, "base", list(DATA_EFFECTS))
+        add_data_effects(ps_xdt, "base", OF_AVERAGED_CHANNELS)
         motion = ps_xdt[name]["observation_geometry_xds"].POINTING_MOTION[1:-1]
         if name == "gaps":
             assert np.isnan(motion).all()
@@ -508,7 +510,7 @@ def test_the_effects_of_measured_data_in_a_scan(small_mosaic, tmp_path):
             cycle_controls={"max_cycles": 2},
             single_precision_image=True,
             image_data_variables_keep=KEEP,
-            data_effects=list(DATA_EFFECTS),
+            data_effects=OF_AVERAGED_CHANNELS,
         )
         frequency = field.STORED_FREQUENCY[channel]
         arguments[1].frequency.attrs["frequency_boundaries"] = {

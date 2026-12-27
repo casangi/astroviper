@@ -1,5 +1,6 @@
 """The simulator with the effects of measured data against the exact interferometer."""
 
+import importlib
 import re
 
 import astropy.units as u
@@ -14,6 +15,7 @@ from astroviper.processing_functions.coordinates.calculate_parallactic_angles im
     calculate_zenith_directions,
 )
 from astroviper.processing_functions.simulation import (
+    calculate_visibilities,
     measured_visibilities,
     simulate_processing_set,
 )
@@ -22,9 +24,6 @@ from astroviper.processing_functions.simulation.measured_visibilities import (
 )
 from astroviper.processing_functions.simulation.sky_components import (
     normalize_sky_components,
-)
-from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
 )
 from tests.unit.processing_functions.imaging.exact_small_field import (
     VLA_POSITION,
@@ -35,15 +34,22 @@ from tests.unit.processing_functions.simulation.synthetic_beam_models import (
     aperture_model,
     as_dataset,
 )
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+)
 
 ARCMIN = np.radians(1.0 / 60.0)
 CORRELATIONS = ["RR", "RL", "LR", "LL"]
 # Between two frequencies of the beam models, where their interpolation has a kink.
 FREQUENCY = np.array([1.05e9, 1.1e9])
-CHANNEL_WIDTH = 2e7
+CHANNEL_WIDTH = 2.5e7
 INTEGRATION_TIME = 20.0
 # In August, three integrations and one more after a gap.
 TIME = 1787000000.0 + INTEGRATION_TIME * np.array([0.0, 1.0, 2.0, 30.0])
+# For smoothed channels. In the first three of these integrations the second source has too long a
+# delay on three baselines, with a negative sign on one of them, and three hours later on none.
+TIME_OF_DELAYS = 1787000000.0 + INTEGRATION_TIME * np.array([0.0, 1.0, 2.0, 540.0])
+WIDTH_OF_DELAYS = 3e7
 CENTER = np.array([0.6, 1.1])
 MODELS = [aperture_model(1), aperture_model(2, elevation=(0.5, 0.9, 1.3))]
 BEAM_MODEL_MAP = np.array([0, 1, 1, 0])
@@ -73,11 +79,11 @@ def _antenna_position(scale=1.0):
     return VLA_POSITION + scale * GROUND @ np.stack([east, np.cross(up, east), up])
 
 
-def _pointing(rate):
+def _pointing(rate, time=TIME):
     """``[n_time, n_antenna, 2]`` for a change ``rate`` (rad/s) of the right ascension and
     the declination, with a pointing error of its own for each antenna."""
     error = np.random.default_rng(4).normal(0.0, 2.0 * ARCMIN, (4, 2))
-    way = (TIME - TIME.mean())[:, None] * rate * (np.arange(4) < 3)[:, None]
+    way = (time - time.mean())[:, None] * rate * (np.arange(4) < 3)[:, None]
     return CENTER + error + way[:, None]
 
 
@@ -93,6 +99,7 @@ def _simulate(
     observer="TOPO",
     models=MODELS,
     n_more=0,
+    time=TIME,
     **options,
 ):
     """The dataset and the resolved effects, with ``n_more`` points in each mean than these
@@ -104,7 +111,7 @@ def _simulate(
     )
     params = resolve_data_effects_params(
         data_effects,
-        TIME,
+        time,
         frequency,
         channel_width,
         integration_time,
@@ -121,7 +128,7 @@ def _simulate(
     if n_more:
         params["n_point"] = [n + n_more * (n > 1) for n in params["n_point"]]
     xds, _ = simulate_processing_set(
-        TIME,
+        time,
         frequency,
         CORRELATIONS,
         antenna_position,
@@ -142,14 +149,14 @@ def _simulate(
     return xds, params
 
 
-def _exact_uvw():
+def _exact_uvw(time):
     """The vectors between the antennas, along the axes of the phase centre that were carried
     to the place where the moving array sees it."""
     position = EarthLocation.from_geocentric(*_antenna_position().T, unit=u.m)
-    obstime = Time(TIME[:, None], format="unix", scale="utc")
+    obstime = Time(time[:, None], format="unix", scale="utc")
     position = np.moveaxis(position.get_gcrs_posvel(obstime)[0].xyz.to_value(u.m), 0, 2)
     uvw = []
-    for velocity, of_time in zip(velocity_of_the_vla(TIME), position, strict=True):
+    for velocity, of_time in zip(velocity_of_the_vla(time), position, strict=True):
         toward, (north, east) = exact.seen(exact.unit_vector(CENTER), velocity)
         uvw.append(of_time @ np.stack([east, north, toward], axis=-1))
     antenna1, antenna2 = np.triu_indices(4, 1)
@@ -162,29 +169,38 @@ def _exact_uvw():
         (["aberration"], (0.0, 0.0), 1e-8),
         (["channel_width"], (0.0, 0.0), 1e-8),
         (["aberration", "integration_time"], (0.0, 0.0), 1e-8),
+        (["aberration", "hanning_smoothing", "integration_time"], (0.0, 0.0), 1e-8),
         (["beam_motion", "integration_time"], (-3.0, 2.0), 5e-6),
-        (list(DATA_EFFECTS), (0.0, 2.0), 1e-8),
+        (OF_AVERAGED_CHANNELS, (0.0, 2.0), 1e-8),
     ],
 )
-def test_each_effect_is_exact(data_effects, step, tolerance):
+def test_each_effect_is_exact(data_effects, step, tolerance, monkeypatch):
     """``step`` (arcmin) is the change of the right ascension and of the declination of the
     antennas in an integration. The exact interferometer changes both evenly. This is 1e-7 rad
     beside the great circle on which the antennas move, unless they move to the north."""
     moves = "beam_motion" in data_effects
-    pointing = _pointing(np.array(step) * ARCMIN / INTEGRATION_TIME)
-    xds, params = _simulate(data_effects, pointing)
+    is_smoothed = "hanning_smoothing" in data_effects
+    time, channel_width = TIME, CHANNEL_WIDTH
+    if is_smoothed:
+        time, channel_width = TIME_OF_DELAYS, WIDTH_OF_DELAYS
+    pointing = _pointing(np.array(step) * ARCMIN / INTEGRATION_TIME, time)
+
+    def simulate(data_effects):
+        return _simulate(data_effects, pointing, time=time, channel_width=channel_width)
+
+    xds, params = simulate(data_effects)
     effects = {}
     uvw = xds.UVW.values
     if "aberration" in data_effects:
-        uvw = _exact_uvw()
+        uvw = _exact_uvw(time)
         np.testing.assert_allclose(xds.UVW, uvw, rtol=0, atol=1e-7)
-        effects["velocity"] = velocity_of_the_vla(TIME)
-    if "channel_width" in data_effects:
-        effects["channel_width"] = CHANNEL_WIDTH
+        effects["velocity"] = velocity_of_the_vla(time)
+    if "channel_width" in data_effects or is_smoothed:
+        effects |= {"channel_width": channel_width, "hanning_smoothing": is_smoothed}
     if "integration_time" in data_effects:
         effects["integration_time"] = INTEGRATION_TIME
         north_pole = EarthLocation.from_geocentric(0.0, 0.0, 6356752.3, unit=u.m)
-        obstime = Time(TIME[0], format="unix", scale="utc")
+        obstime = Time(time[0], format="unix", scale="utc")
         pole = north_pole.get_gcrs_posvel(obstime)[0].xyz.to_value(u.m)
         effects["pole"] = pole / np.linalg.norm(pole)
     if moves:
@@ -205,17 +221,22 @@ def test_each_effect_is_exact(data_effects, step, tolerance):
         True,
         FLUX,
         CENTER + OFFSET,
-        np.tile(CENTER, (len(TIME), 1)),
+        np.tile(CENTER, (len(time), 1)),
         pointing,
-        calculate_zenith_directions(TIME, _antenna_position()),
+        calculate_zenith_directions(time, _antenna_position()),
         RECEPTOR_ANGLE,
         MODELS,
         BEAM_MODEL_MAP,
         **effects,
     ).sum(axis=-1)
-    without = _simulate(None, pointing)[0].VISIBILITY.values
+    without = simulate(None)[0].VISIBILITY.values
     assert np.abs(without - expected).max() > 5e-4
     np.testing.assert_allclose(xds.VISIBILITY, expected, rtol=0, atol=tolerance)
+    if is_smoothed:  # the sources that a baseline does not measure, one after the other
+        module = importlib.import_module(calculate_visibilities.__module__)
+        monkeypatch.setattr(module, "UNMEASURED_BLOCK_BYTES", 1)
+        one_by_one = simulate(data_effects)[0].VISIBILITY
+        np.testing.assert_allclose(one_by_one, expected, rtol=0, atol=tolerance)
 
 
 @pytest.mark.filterwarnings("ignore:No velocity defined on frame")
@@ -344,7 +365,7 @@ def test_a_source_that_no_antenna_sees_needs_no_samples():
     }
     components = [*_points(CENTER), behind]
     _, params = _simulate(["channel_width"], components=components)
-    assert params["n_point"][0] < 30 and params["n_point"][1] == 1
+    assert params["n_point"][0] < 40 and params["n_point"][1] == 1
 
 
 def test_the_pixels_of_an_image_have_the_effects():
@@ -387,9 +408,9 @@ def test_the_pixels_of_an_image_have_the_effects():
         "ra_dec": [np.arctan2(direction[1], direction[0]), np.arcsin(direction[2])],
     }
     of_image, _ = _simulate(
-        list(DATA_EFFECTS), pointing, components=[], sky_model_image=image
+        OF_AVERAGED_CHANNELS, pointing, components=[], sky_model_image=image
     )
-    of_source, _ = _simulate(list(DATA_EFFECTS), pointing, components=[source])
+    of_source, _ = _simulate(OF_AVERAGED_CHANNELS, pointing, components=[source])
     np.testing.assert_allclose(
         of_image.VISIBILITY, of_source.VISIBILITY, rtol=0, atol=1e-11
     )

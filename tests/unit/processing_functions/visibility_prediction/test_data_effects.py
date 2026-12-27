@@ -23,13 +23,26 @@ from tests.unit.processing_functions.simulation import exact_interferometer as e
 from tests.unit.utils.io.test_measurement_set_v2_input import RecordingArray
 
 MOTION = 4e-4  # rad, of the antennas in an integration
+# All effects that data can have together: their channels are averaged or smoothed.
+OF_AVERAGED_CHANNELS = [
+    "aberration",
+    "channel_width",
+    "integration_time",
+    "beam_motion",
+]
+OF_SMOOTHED_CHANNELS = [
+    "aberration",
+    "hanning_smoothing",
+    "integration_time",
+    "beam_motion",
+]
 
 
 def test_each_name_comes_once_and_in_the_order_of_a_record():
-    names = list(DATA_EFFECTS)
     assert resolve_data_effects(None) == resolve_data_effects([]) == []
-    assert resolve_data_effects([*names[::-1], names[0]]) == names
-    needing = [name for name in names if needs_integration_times([name])]
+    for names in (OF_AVERAGED_CHANNELS, OF_SMOOTHED_CHANNELS):
+        assert resolve_data_effects([*names[::-1], names[0]]) == names
+    needing = [name for name in DATA_EFFECTS if needs_integration_times([name])]
     assert needing == ["integration_time", "beam_motion"]
     assert not needs_integration_times(None)
 
@@ -40,6 +53,11 @@ def test_each_name_comes_once_and_in_the_order_of_a_record():
         ("aberration", TypeError, "a list of names or None, got 'aberration'"),
         (("aberration",), TypeError, r"a list of names or None, got \('aberration',\)"),
         (["aberration", "speed", 3], ValueError, r"\['speed', 3\]; .*'aberration'"),
+        (
+            ["channel_width", "hanning_smoothing"],
+            ValueError,
+            "not both.* 44 %.* of 2 channels",
+        ),
     ],
 )
 def test_other_values_are_refused(data_effects, error, message):
@@ -86,7 +104,7 @@ def without_pointing_table(ms_xdt):
     "change, effects, message",
     [
         (without_observer, ["aberration"], "observer .*got None"),
-        (without_channel_width, ["channel_width"], "'channel_width' of 'frequency'"),
+        (without_channel_width, ["channel_width", "hanning_smoothing"], "'channel_width' of 'frequency'"),
         (without_integration_time, ["integration_time", "beam_motion"], "'integration_time' of 'time'"),
         (without_pointing_table, ["beam_motion"], "must be 'pointing_table', got 'phase_center'"),
     ],
@@ -94,7 +112,7 @@ def without_pointing_table(ms_xdt):
 def test_data_without_what_an_effect_needs_are_refused(change, effects, message):
     """With the names of the Measurement Set and of the effect, and before anything changes.
     The other effects can have them."""
-    others = [name for name in DATA_EFFECTS if name not in effects]
+    others = [name for name in OF_SMOOTHED_CHANNELS if name not in effects]
     ps_xdt = {"good": moving_antennas(), "bad": moving_antennas()}
     change(ps_xdt["bad"])
     before = {name: ms_xdt.copy(deep=True) for name, ms_xdt in ps_xdt.items()}
@@ -154,11 +172,13 @@ def test_each_effect_gives_the_geometry_its_own_variables(name):
     assert {key: np.shape(value) for key, value in found.items()} == {
         "aberration": {"array_velocity": (n_time, 3), "frequency_factor": (n_time,)},
         "channel_width": {"channel_width": ()},
+        "hanning_smoothing": {"channel_width": (), "hanning_smoothing": ()},
         "integration_time": {"uvw_rotation": (n_time, 3)},
         "beam_motion": {"pointing_motion": (n_time, 2)},
     }[name]
-    if name == "channel_width":
-        assert found["channel_width"] == 2e6
+    assert found.get("channel_width", 2e6) == 2e6 and found.get(
+        "hanning_smoothing", True
+    )
 
 
 def test_the_check_of_a_run_changes_no_baselines():
@@ -167,20 +187,20 @@ def test_the_check_of_a_run_changes_no_baselines():
     stored, reads = ms_xdt.UVW.values, []
     lazy = indexing.LazilyIndexedArray(RecordingArray(stored, reads))
     checked["UVW"] = xr.Variable(ms_xdt.UVW.dims, lazy)
-    check_data_effects({"vla": checked}, "base", list(DATA_EFFECTS))
+    check_data_effects({"vla": checked}, "base", OF_SMOOTHED_CHANNELS)
     assert len(reads) == 1 and stored[reads[0]].size < stored.size
     np.testing.assert_array_equal(checked.UVW.values, stored)
 
-    add_data_effects({"vla": ms_xdt}, "base", list(DATA_EFFECTS))
+    add_data_effects({"vla": ms_xdt}, "base", OF_SMOOTHED_CHANNELS)
     before, after = (
         measurement_effects(node["observation_geometry_xds"].dataset)
         for node in (checked, ms_xdt)
     )
-    assert before.keys() == after.keys() and len(after) == 5
+    assert before.keys() == after.keys() and len(after) == 6
     for name, value in after.items():
         np.testing.assert_array_equal(before[name], value, err_msg=name)
     # A check before the change of the same data does not hide that they have no scale yet.
-    add_data_effects({"vla": checked}, "base", list(DATA_EFFECTS))
+    add_data_effects({"vla": checked}, "base", OF_SMOOTHED_CHANNELS)
     np.testing.assert_array_equal(checked.UVW.values, ms_xdt.UVW.values)
     assert np.nanmax(np.abs(ms_xdt.UVW.values / stored - 1.0)) > 5e-5
 

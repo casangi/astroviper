@@ -62,6 +62,7 @@
             "allowed": [
                 "aberration",
                 "channel_width",
+                "hanning_smoothing",
                 "integration_time",
                 "beam_motion"
             ],

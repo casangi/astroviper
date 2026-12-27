@@ -1,5 +1,5 @@
-"""The exact interferometer against closed formulas: an array that moves, and the mean over a
-channel and over an integration."""
+"""The exact interferometer against closed formulas: an array that moves, the mean over a
+channel and over an integration, and the sum of three channels."""
 
 import numpy as np
 import pytest
@@ -94,6 +94,22 @@ def test_the_mean_over_a_channel_and_an_integration():
     expected = of_channel * of_time * np.exp(2j * np.pi * delay * FREQUENCY)
     assert np.all(1.0 - of_channel > 1e-2) and np.all(1.0 - of_time > 1e-5)
     np.testing.assert_allclose(found, expected, rtol=0, atol=3e-6)
+
+
+def test_the_sum_of_three_channels():
+    """The fringe loses ``1 - cos^2(pi x)`` at ``x`` turns over a channel. A source with half a
+    turn or more is not in the data, although the same sum would bring it back at one turn."""
+    l, m = 4e-3, -3e-3  # noqa: E741
+    turns = np.array([0.03, -0.2, 0.4999, -0.5001, 1.0])
+    width = 2e6
+    uvw = np.outer(turns * exact.SPEED_OF_LIGHT / width / 25e-6, [4e-3, -3e-3, 0.0])
+    found = visibility(uvw, l, m, channel_width=width, hanning_smoothing=True)
+
+    delay, _ = delay_and_rate(uvw, l, m)
+    np.testing.assert_allclose(width * delay, turns, rtol=1e-12)
+    expected = np.cos(np.pi * turns) ** 2 * (np.abs(turns) < 0.5)
+    expected = expected * np.exp(2j * np.pi * delay * FREQUENCY)
+    np.testing.assert_allclose(found, expected, rtol=0, atol=1e-10)
 
 
 def test_the_mean_over_the_motion_of_an_antenna():

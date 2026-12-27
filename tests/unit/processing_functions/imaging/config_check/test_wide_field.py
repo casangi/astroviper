@@ -27,10 +27,12 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     complete_cycle_control_params,
 )
 from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
     effects_of_geometry,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+)
 from tests.utils.traced_memory import traced_memory
 
 AIRY = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": None}
@@ -658,11 +660,11 @@ def test_motion_of_the_beams_that_is_not_known_or_too_long(
     record."""
     with diagnostic_warnings() as messages:
         record = check(
-            with_effects(*DATA_EFFECTS, motion=motion),
+            with_effects(*OF_AVERAGED_CHANNELS, motion=motion),
             beam_models=[{**AIRY, "dish_diameter": 12.0}, AIRY],
-            data_effects=list(DATA_EFFECTS),
+            data_effects=OF_AVERAGED_CHANNELS,
         )
-    assert record["data_effects"] == list(DATA_EFFECTS)
+    assert record["data_effects"] == OF_AVERAGED_CHANNELS
     messages = [item.message for item in messages if "beam_motion" in item.message]
     n_time = 2
     assert f"1 of the {n_time} integrations have no motion" in messages[0]

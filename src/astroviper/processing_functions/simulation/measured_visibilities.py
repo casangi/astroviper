@@ -10,9 +10,14 @@ and in the integration (:func:`make_samples`). There are so many of them that th
 change smoothly. They do not where a beam model ends, at the frequencies of an aperture model,
 between which it is interpolated, and closer to the zenith than the sky moves in an integration.
 
+In channels that were smoothed the sum over the channel has three visibilities: those at the
+middle of the channel and of its two neighbours, which the first and the last channel have here,
+too. The correlator measured each of them at one frequency, from delays up to half of the
+inverse of the channel width. A source with a longer delay on a baseline is not in its data.
+
 So the simulated data do not have the approximations of the imagers, which calculate the same
 effects (:mod:`~astroviper.processing_functions.visibility_prediction.data_effects`) in one call
-of the kernel. What this leaves out: the flux of a source is the same in the whole channel, all
+of the kernel. What this leaves out: the flux of a source is that of the middle of the channel, all
 antennas move by the same way in an integration, the velocity of the array is that of its middle,
 and an aperture model has its coefficients at the frequencies of the data, also where the array
 measures others.
@@ -57,6 +62,8 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 _LARGEST_ERROR = 1e-10
 # The beams change on the way, too.
 _FEWEST_POINTS = 3
+# The weights of the channels in a smoothed one, and their places in units of the width.
+_SMOOTHED_CHANNEL = ((0.25, -1.0), (0.5, 0.0), (0.25, 1.0))
 
 
 def resolve_data_effects_params(
@@ -113,8 +120,8 @@ def resolve_data_effects_params(
         ``None`` without effects. ``data_effects``, the names; ``frequency_observer``;
         ``pointing_motion``, ``[n_time, 2]``, the way (rad) of the antennas to the east and to
         the north in each integration, 0 where it is not known, or ``None`` without
-        ``"beam_motion"``; and ``n_point``, the numbers of points in a channel and in an
-        integration.
+        ``"beam_motion"``; and ``n_point``, the numbers of the frequencies and of the moments
+        that the sum has.
 
     Raises
     ------
@@ -134,6 +141,7 @@ def resolve_data_effects_params(
             reasons.append(str(error).rstrip("."))
     for name, width, parameter in (
         ("channel_width", channel_width, 'frequency_params["channel_width"]'),
+        ("hanning_smoothing", channel_width, 'frequency_params["channel_width"]'),
         ("integration_time", integration_time, 'time_params["time_delta"]'),
         ("beam_motion", integration_time, 'time_params["time_delta"]'),
     ):
@@ -193,7 +201,9 @@ def resolve_data_effects_params(
         "frequency_observer": frequency_observer,
         "pointing_motion": motion,
         "n_point": [
-            _number_of_points(2.0 * np.pi * in_channel / SPEED_OF_LIGHT),
+            len(_SMOOTHED_CHANNEL)
+            if "hanning_smoothing" in data_effects
+            else _number_of_points(2.0 * np.pi * in_channel / SPEED_OF_LIGHT),
             _number_of_points(
                 2.0 * np.pi * in_time * np.max(frequency) / SPEED_OF_LIGHT
             ),
@@ -322,13 +332,23 @@ def make_samples(
             np.polynomial.legendre.leggauss, data_effects_params["n_point"]
         )
     )
+    largest_delay = np.inf
+    if "hanning_smoothing" in data_effects:
+        in_channel, largest_delay = _SMOOTHED_CHANNEL, 0.5 / channel_width
     of_channel, of_time = [], []
     for weight, place in in_channel:
         at = frequency
-        if "channel_width" in data_effects:
+        if len(in_channel) > 1:  # else the width may be unknown
             at = frequency + place * channel_width
         of_channel.append(
-            (weight, {"frequency": at, "packed_beam_models": beams_at(at)})
+            (
+                weight,
+                {
+                    "frequency": at,
+                    "packed_beam_models": beams_at(at),
+                    "largest_delay": largest_delay,
+                },
+            )
         )
     for weight, place in in_time:
         at = time

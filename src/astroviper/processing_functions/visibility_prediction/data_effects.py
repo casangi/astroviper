@@ -5,6 +5,8 @@ The parameter ``data_effects`` of the imagers and of the simulator names them:
 * ``"aberration"``: the array moves with the Earth and sees the distances of the sources from
   the phase centre up to 1e-4 longer or shorter;
 * ``"channel_width"``: a visibility is the mean over its channel, as in averaged channels;
+* ``"hanning_smoothing"``: it has 1/4, 1/2 and 1/4 of three neighbouring channels, as in data
+  of the VLA after its pipeline;
 * ``"integration_time"``: it is the mean over its integration, in which the Earth turns;
 * ``"beam_motion"``: the antennas move over the sky within an integration.
 
@@ -41,10 +43,13 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 _VARIABLE_OF_EFFECT = {
     "aberration": "ARRAY_VELOCITY",
     "channel_width": "CHANNEL_WIDTH",
+    "hanning_smoothing": "HANNING_SMOOTHING",
     "integration_time": "UVW_ROTATION",
     "beam_motion": "POINTING_MOTION",
 }
 DATA_EFFECTS = tuple(_VARIABLE_OF_EFFECT)
+# Those that depend on the width of the channels. Data can have one of them.
+_OF_THE_CHANNELS = ("channel_width", "hanning_smoothing")
 # Those that depend on the length of each integration.
 _IN_AN_INTEGRATION = ("integration_time", "beam_motion")
 
@@ -83,7 +88,7 @@ def resolve_data_effects(data_effects):
     TypeError
         If ``data_effects`` is not a list.
     ValueError
-        For an unknown name.
+        For an unknown name, and for channels that are averaged and smoothed.
     """
     if data_effects is None:
         return []
@@ -96,6 +101,13 @@ def resolve_data_effects(data_effects):
         raise ValueError(
             f"data_effects has the unknown names {unknown}; allowed are "
             f"{list(DATA_EFFECTS)}."
+        )
+    if all(name in data_effects for name in _OF_THE_CHANNELS):
+        raise ValueError(
+            "data_effects can have 'channel_width' or 'hanning_smoothing', not both. Channels "
+            "that were smoothed and then averaged need the width before the average, which the "
+            "data do not tell. 'channel_width' alone has 44 % of their whole loss after an "
+            "average of 2 channels, 76 % after one of 4 and 93 % after one of 8."
         )
     return [name for name in DATA_EFFECTS if name in data_effects]
 
@@ -114,7 +126,8 @@ def add_data_effects(ps_xdt, ms_data_group_in_name, data_effects):
         changed in place. ``"aberration"`` scales the baselines and adds ``ARRAY_VELOCITY``
         and ``FREQUENCY_FACTOR``
         (:func:`~astroviper.processing_functions.coordinates.observation_geometry.scale_uvw_by_aberration`),
-        ``"channel_width"`` adds ``CHANNEL_WIDTH`` (Hz), ``"integration_time"``
+        ``"channel_width"`` adds ``CHANNEL_WIDTH`` (Hz), ``"hanning_smoothing"`` this and
+        ``HANNING_SMOOTHING`` (true), ``"integration_time"``
         ``UVW_ROTATION[time, uvw_label]``, the rotation (rad) of the baselines in an
         integration along the axes of u, v and w, and ``"beam_motion"``
         ``POINTING_MOTION[time, sky_dir_label]``, the way (rad) of the antennas in it
@@ -201,9 +214,11 @@ def _variables_of_effects(ps_xdt, data_effects, integration_time):
         _check_metadata(ms_name, ms_xdt, data_effects)
         variables[ms_name] = of_geometry = {}
         geometry_xds = ms_xdt["observation_geometry_xds"].dataset
-        if "channel_width" in data_effects:
+        if any(name in _OF_THE_CHANNELS for name in data_effects):
             width = interval_width(ms_xdt.frequency, "channel_width")
             of_geometry["CHANNEL_WIDTH"] = xr.Variable((), width, {"units": "Hz"})
+        if "hanning_smoothing" in data_effects:
+            of_geometry["HANNING_SMOOTHING"] = xr.Variable((), True)
         if not needs_integration_times(data_effects):
             continue
         length = integration_time(ms_xdt)
@@ -237,7 +252,7 @@ def _check_metadata(ms_name, ms_xdt, data_effects):
         except ValueError as error:
             reasons.append(str(error))
     for coordinate, width, effects in (
-        ("frequency", "channel_width", ["channel_width"]),
+        ("frequency", "channel_width", _OF_THE_CHANNELS),
         ("time", "integration_time", _IN_AN_INTEGRATION),
     ):
         needed = [name for name in effects if name in data_effects]
@@ -297,11 +312,14 @@ def effects_of_geometry(geometry_xds):
     list of str
         In the order of :data:`DATA_EFFECTS`.
     """
-    return [
+    names = [
         name
         for name, variable in _VARIABLE_OF_EFFECT.items()
         if variable in geometry_xds
     ]
+    if "hanning_smoothing" in names:  # which needs the width, too
+        names.remove("channel_width")
+    return names
 
 
 def measurement_effects(geometry_xds):
@@ -326,6 +344,7 @@ def measurement_effects(geometry_xds):
             "array_velocity",
             "frequency_factor",
             "channel_width",
+            "hanning_smoothing",
             "uvw_rotation",
             "pointing_motion",
         )

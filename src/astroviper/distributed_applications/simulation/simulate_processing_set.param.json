@@ -39,7 +39,7 @@
         "data_effects": {
             "type": ["list"],
             "struct type": ["str"],
-            "allowed": ["aberration", "channel_width", "integration_time", "beam_motion"],
+            "allowed": ["aberration", "channel_width", "hanning_smoothing", "integration_time", "beam_motion"],
             "nullable": true
         },
         "kernels": { "type": ["str", "dict"], "nullable": true },

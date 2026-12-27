@@ -45,11 +45,13 @@ from astroviper.processing_functions.visibility_manipulation import (
     join_measurement_sets,
 )
 from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
     add_data_effects,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+)
 
 CENTERS = {"circular": (1.0, np.radians(-20.0)), "linear": (1.0, np.radians(75.0))}
 # The default is half the width of the beam, 7 arcmin: 4 x 4 regions of 18 x 20 pixels.
@@ -325,7 +327,7 @@ def test_the_effects_of_a_scan():
     )
     error = _errors_with(ms_xdt, None)
     assert error["residual"] > 5e-4 and error["model"] > 3e-3, error
-    error = _errors_with(ms_xdt, list(DATA_EFFECTS))
+    error = _errors_with(ms_xdt, OF_AVERAGED_CHANNELS)
     assert error["residual"] < 1.8e-4 and error["model"] < 7e-5, error
 
 

@@ -30,9 +30,11 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     calculate_uvw_rotation,
+    direction_offset,
 )
 from astroviper.processing_functions.visibility_prediction.antenna_response import (
     make_antenna_response,
+    select_antenna_response,
 )
 from astroviper.processing_functions.visibility_prediction.component_flux import (
     as_correlation_flux,
@@ -42,6 +44,9 @@ from astroviper.processing_functions.visibility_prediction.point_source_visibili
 )
 from astroviper.utils.polarization_labels import normalize_polarization
 from astroviper.utils.value_checks import require_shape
+
+# Memory for a block of the sources that a correlator does not measure on a baseline.
+UNMEASURED_BLOCK_BYTES = 32 << 20
 
 
 def source_frame_uvw(uvw, frequency, phase_center_ra_dec, source_ra_dec):
@@ -80,6 +85,49 @@ def source_frame_uvw(uvw, frequency, phase_center_ra_dec, source_ra_dec):
     return u, v, w
 
 
+def _measured_parts(
+    uvw, antenna1, antenna2, flux, ra_dec, antenna_response, largest_delay
+):
+    """The sums over point sources that together are the data of a correlator that measures
+    delays up to ``largest_delay`` (s).
+
+    Yields for each sum its baselines as an index of ``uvw``, their first and second antennas,
+    the ``flux``, the ``ra_dec`` and the ``antenna_response``. The first one has all baselines
+    and all sources. Each other one takes out what the correlator does not measure on one
+    baseline: it has the sources that have too long a delay there at any time, with the opposite
+    flux at these times and 0 at the others. These sources come in blocks, because their fluxes
+    then have an axis of the times."""
+    yield np.s_[:, :], (antenna1, antenna2), flux, ra_dec, antenna_response
+    if largest_delay == np.inf:
+        return
+    phase_center = antenna_response["phase_center_ra_dec"]
+    largest_path = largest_delay * SPEED_OF_LIGHT
+    longest = np.linalg.norm(uvw, axis=-1).max(axis=0)
+    # Of a source at one time: the offsets and the path, and two copies of the flux.
+    n_bytes = 100 + 128 * flux.shape[2]
+    n_block = max(1, UNMEASURED_BLOCK_BYTES // (n_bytes * len(uvw)))
+    for start in range(0, len(flux), n_block):
+        offset = direction_offset(
+            phase_center[:, None], ra_dec[:, start : start + n_block]
+        )
+        farthest = np.linalg.norm(offset, axis=-1).max()
+        for baseline in np.flatnonzero(longest * farthest >= largest_path):
+            path = np.sum(uvw[:, None, baseline] * offset, axis=-1)  # [n_time, n_block]
+            is_too_long = np.abs(path) >= largest_path
+            sources = np.flatnonzero(is_too_long.any(axis=0))
+            if sources.size == 0:
+                continue
+            sign = np.where(is_too_long[:, sources].T, -1.0, 0.0)
+            antennas = np.array([antenna1[baseline], antenna2[baseline]])
+            yield (
+                np.s_[:, baseline : baseline + 1],
+                (np.array([0]), np.array([1])),
+                flux[start + sources] * sign[..., None, None],
+                ra_dec[:, start + sources],
+                select_antenna_response(antenna_response, antennas=antennas),
+            )
+
+
 def calculate_visibilities(
     uvw: np.ndarray,
     antenna1: np.ndarray,
@@ -111,6 +159,7 @@ def calculate_visibilities(
     *,
     measurement_effects: dict | None = None,
     corrected_angle: np.ndarray | None = None,
+    largest_delay: float = np.inf,
     kernels: str | dict | None = None,
 ) -> np.ndarray:
     """Simulate the visibilities of point sources and analytic extended components for one in-memory chunk.
@@ -202,6 +251,10 @@ def calculate_visibilities(
     corrected_angle : np.ndarray, [n_time, n_antenna], radians, optional
         Position angle of the receptors at the phase centre for which the data are
         corrected. ``None``: that of ``zenith_direction``.
+    largest_delay : float, s, optional
+        The largest delay that the correlator measures. A source has no signal on a baseline
+        while it reaches the two antennas with this difference or a larger one, against a
+        source at the phase centre. An extended component has the delay of its centre.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -269,19 +322,21 @@ def calculate_visibilities(
     def kernel(flux, ra_dec):
         """The sum over a group of point sources, in an array of its own."""
         visibility = np.zeros(visibility_shape, dtype=np.complex128)
-        add_point_source_visibilities(
-            visibility,
-            uvw,
-            antenna1,
-            antenna2,
-            frequency,
-            flux,
-            ra_dec,
-            antenna_response,
-            processing_function_threads=processing_function_threads,
-            implementation=implementation,
-            kernels=kernels,
-        )
+        for baselines, antennas, its_flux, its_ra_dec, its_response in _measured_parts(
+            uvw, antenna1, antenna2, flux, ra_dec, antenna_response, largest_delay
+        ):
+            add_point_source_visibilities(
+                visibility[baselines],
+                uvw[baselines],
+                *antennas,
+                frequency,
+                its_flux,
+                its_ra_dec,
+                its_response,
+                processing_function_threads=processing_function_threads,
+                implementation=implementation,
+                kernels=kernels,
+            )
         return visibility
 
     # All sources as one normalised component list: the bulk arrays are converted

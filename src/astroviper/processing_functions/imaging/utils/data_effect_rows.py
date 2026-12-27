@@ -42,8 +42,8 @@ def data_effect_rows(
         image names them.
     frequency : float, Hz
     channel_width : float, Hz, or None
-        That of the channels whose means the visibilities are. ``None`` if it is not known,
-        as for ``integration_time`` and ``pointing_motion``.
+        That of the channels whose means the visibilities are, or which were smoothed. ``None``
+        if it is not known, as for ``integration_time`` and ``pointing_motion``.
     integration_time : float, s, or None
     longest_baseline : float, m
         Of the data, as the source sees it.
@@ -64,11 +64,13 @@ def data_effect_rows(
         :data:`~astroviper.processing_functions.visibility_prediction.data_effects.DATA_EFFECTS`:
 
         - ``name``: the effect, in words,
-        - ``state``: ``"corrected"`` or ``"not corrected"``,
+        - ``state``: ``"corrected"``, ``"not corrected"``, or ``"does not apply"`` for the mean
+          over a channel if the smoothing of the channels is corrected, and the reverse,
         - ``flux_error``: how much the effect changes the flux density of the source if it is not
           corrected,
         - ``residual``: how much of the source it leaves at most in the residual image. Both are
-          parts of the flux density, or ``None`` if they are not known.
+          parts of the flux density, or ``None`` if they are not known or the effect does not
+          apply.
         - ``text``: what happens, with these numbers.
 
     Notes
@@ -89,6 +91,11 @@ def data_effect_rows(
       source ``1 - sqrt(pi) erf(q / 2) / q`` with ``q = pi y / sqrt(6)``, which is
       ``pi^2 y^2 / 72`` for a small ``y``. The loss grows with the baseline, and so ``2 / e`` of it
       stays when the source is cleaned.
+    - Smoothing of the channels, with the same ``y``: the longest baseline loses
+      ``sin^2(pi y)``, from ``y = 1/2`` on all, and the source
+      ``(1 - exp(-pi^2 y^2 / 6)) / 2``, six times as much as in the mean for a small ``y``. That
+      nothing is left on baselines with more than half a turn adds 4 % to this at ``y = 1``, and
+      70 % at ``y = 5``.
     - Mean over the integration ``T``: the same with ``y = x W T``, ``W`` the rate of the Earth.
       This is for the direction in which the source moves fastest through the fringes.
     - Motion of the antennas by ``d``: the mean of a Gaussian beam of the width ``b`` over this
@@ -128,6 +135,16 @@ def data_effect_rows(
             f"({_with_unit(longest_baseline, 'm')}).",
             _loss(in_channel),
         ),
+        "hanning_smoothing": (
+            "Smoothing of the channels (Hanning)",
+            "The width of the channels is not known."
+            if in_channel is None
+            else f"A visibility has a quarter of that of each neighbouring channel, "
+            f"{_with_unit(channel_width, 'Hz')} away. This takes "
+            f"{'all' if in_channel >= 0.5 else _part(np.sin(np.pi * in_channel) ** 2)} of "
+            f"{place} on the longest baseline ({_with_unit(longest_baseline, 'm')}).",
+            _loss(in_channel, smoothed=True),
+        ),
         "integration_time": (
             "Mean over an integration",
             "The length of the integrations is not known."
@@ -148,10 +165,28 @@ def data_effect_rows(
             (of_beam, of_beam),
         ),
     }
+    only_for = {
+        "channel_width": " This is only for channels that are means over their width. Those of "
+        "the VLA and of ALMA that nobody averaged, also not the correlator, have no such loss, "
+        "or that of smoothed channels.",
+        "hanning_smoothing": " This is only for channels that were smoothed, as those of the VLA "
+        "in its pipeline, and not averaged after it.",
+    }
+    # A correction of one of these two is for channels that do not have the other one.
+    does_not_apply = {}
+    if "hanning_smoothing" in corrected:
+        does_not_apply["channel_width"] = (
+            "The prediction is for smoothed channels, which are not means over their width."
+        )
+    if "channel_width" in corrected:
+        does_not_apply["hanning_smoothing"] = (
+            "The prediction is for channels that are means over their width, not for smoothed ones."
+        )
     rows = []
     for effect in DATA_EFFECTS:
         name, text, (flux_error, residual) = what[effect]
         is_corrected = effect in corrected
+        state = "corrected" if is_corrected else "not corrected"
         if flux_error:
             would, leave = (
                 ("Without the correction it would change", "leave")
@@ -162,16 +197,14 @@ def data_effect_rows(
                 f" {would} the flux density of this source by about {_part(flux_error)} and "
                 f"{leave} up to {_part(residual)} of it in the residual image."
             )
-        if effect == "channel_width":
-            text += (
-                " This is only for channels that are means over their width. Those of the VLA "
-                "and of ALMA that nobody averaged, also not the correlator, have no such loss "
-                "(without a taper) or another one (Hanning)."
-            )
+        text += only_for.get(effect, "")
+        if effect in does_not_apply:
+            state, text = "does not apply", does_not_apply[effect]
+            flux_error = residual = None
         rows.append(
             {
                 "name": name,
-                "state": "corrected" if is_corrected else "not corrected",
+                "state": state,
                 "flux_error": flux_error,
                 "residual": residual,
                 "text": text,
@@ -180,13 +213,17 @@ def data_effect_rows(
     return rows
 
 
-def _loss(turns):
+def _loss(turns, smoothed=False):
     """The part of a source that is lost, and what of it stays in the residual image, for the
-    change of the phase on the longest baseline over which the visibilities are means."""
+    change of the phase on the longest baseline over which the visibilities are means, or from
+    one of the ``smoothed`` channels to the next."""
     if turns is None:
         return None, None
     q = np.sqrt(2.0 * _MEAN_SQUARE) * np.pi * turns
-    loss = 1.0 - np.sqrt(np.pi) * erf(0.5 * q) / q if q > 0.0 else 0.0
+    if smoothed:
+        loss = -0.5 * np.expm1(-(q**2))
+    else:
+        loss = 1.0 - np.sqrt(np.pi) * erf(0.5 * q) / q if q > 0.0 else 0.0
     return loss, 2.0 / np.e * loss
 
 

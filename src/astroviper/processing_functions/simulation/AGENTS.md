@@ -25,12 +25,13 @@ fills its part of `time` and `frequency`.
   point source by that of the profile. It sums each group of points and each
   component in an array of its own: the order of the additions gives the last bits.
 - **Measured data** (`data_effects`, `measured_visibilities.py`): an array that moves
-  with the Earth, and the mean over a channel and over an integration, in which the
-  baselines and the antennas turn and the antennas can move. A visibility is then a
-  weighted sum of exact ones, at places in the channel and in the integration. Do not
-  use the faster means of the imagers here (`visibility_prediction/data_effects.py`):
-  they are approximations that this data must be able to test. The driver resolves the
-  parameter once for the whole observation, so that the chunks do not change the result.
+  with the Earth, the mean over a channel or the smoothing of channels, and the mean over
+  an integration, in which the baselines and the antennas turn and the antennas can move.
+  A visibility is then a weighted sum of exact ones, at places in the channel, or in it and
+  its neighbours, and at moments of the integration. Do not use the faster means of the
+  imagers here (`visibility_prediction/data_effects.py`): they are approximations that this
+  data must be able to test. The driver resolves the parameter once for the whole
+  observation, so that the chunks do not change the result.
 - **Known sources:** the imager takes strong sources outside of the image out of
   the data before it starts (`subtract_sky_components.py`). Their visibilities are
   those of `calculate_visibilities`; the geometry, the beams and their defaults

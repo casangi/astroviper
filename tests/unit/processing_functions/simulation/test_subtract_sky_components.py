@@ -10,11 +10,13 @@ from astroviper.processing_functions.simulation.subtract_sky_components import (
     subtract_sky_components,
 )
 from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
     add_data_effects,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+)
 
 # Pixels beyond the image, not at their centres, and I, Q, U, V in Jy.
 POINT = ((66.3, 12.8), (4.0, 0.5, -0.3, 0.2))
@@ -158,7 +160,7 @@ def test_a_known_source_with_the_effects_of_measured_data():
         scan_rate=[0.08 * field.ARCMIN, 0.06 * field.ARCMIN],
     )
     left = []
-    for data_effects in (list(DATA_EFFECTS), None):
+    for data_effects in (OF_AVERAGED_CHANNELS, None):
         ps_xdt = {"ms_0": observed.copy(deep=True)}
         add_data_effects(ps_xdt, "base", data_effects)
         subtract_sky_components(

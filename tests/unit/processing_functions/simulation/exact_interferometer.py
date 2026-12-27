@@ -11,7 +11,7 @@ no Bessel function. It is slow, and good to about 1e-13.
 An array that moves sees all directions displaced: the wave vector of the light goes through
 a Lorentz transformation. The mean over a channel and over an integration is a sum over
 frequencies and times, between which the baselines and the antennas turn with the Earth and
-the antennas can point to other places.
+the antennas can point to other places. A smoothed channel is the sum of three.
 """
 
 from __future__ import annotations
@@ -252,6 +252,7 @@ def mueller_terms(
     *,
     velocity=None,
     channel_width=0.0,
+    hanning_smoothing=False,
     integration_time=0.0,
     pointing_rate=None,
     pole=(0.0, 0.0, 1.0),
@@ -278,6 +279,10 @@ def mueller_terms(
         centre after they are carried to its apparent place.
     channel_width : float, Hz
         The visibilities are the mean over a channel of this width.
+    hanning_smoothing : bool
+        They are not this mean, but 1/4, 1/2 and 1/4 of those at the middle of the channel
+        before, of the channel itself and of the one after it. The correlator measures delays
+        up to half a turn over a channel: a source with a longer one has no signal in any.
     integration_time : float or [n_time], s
         They are the mean over this time, in which the baselines and the antennas turn with
         the Earth. The fringes are stopped at the phase centre at all times. The correction
@@ -304,6 +309,10 @@ def mueller_terms(
     if pointing_rate is None:
         pointing_rate = np.zeros(np.shape(pointing_ra_dec))
     integration_time = np.broadcast_to(integration_time, n_time)
+    in_channel, largest_path = mean_over(channel_width, n_point), np.inf
+    if hanning_smoothing:
+        in_channel = [(-channel_width, 0.25), (0.0, 0.5), (channel_width, 0.25)]
+        largest_path = SPEED_OF_LIGHT / (2.0 * channel_width)
     for t in range(n_time):
         center, (north, east) = seen(unit_vector(phase_center_ra_dec[t]), velocity[t])
         frame = np.stack([east, north, center])
@@ -335,7 +344,7 @@ def mueller_terms(
                     [source @ east, source @ north, -((source - center) @ (source - center)) / 2]
                 )  # fmt: skip
                 for f, middle in enumerate(frequency):
-                    for above, part_of_channel in mean_over(channel_width, n_point):
+                    for above, part_of_channel in in_channel:
                         nu = middle + above
                         matrices = [
                             at_zero
@@ -356,9 +365,12 @@ def mueller_terms(
                         for b, (a1, a2) in enumerate(
                             zip(antenna1, antenna2, strict=True)
                         ):
+                            path = uvw_now[b] @ offset
+                            if abs(path) >= largest_path:
+                                continue
                             # K1 S K2^H as a matrix that acts on the four elements of S
                             mueller = np.kron(matrices[a1], matrices[a2].conj())
-                            turns = uvw_now[b] @ offset * nu / SPEED_OF_LIGHT
+                            turns = path * nu / SPEED_OF_LIGHT
                             fringe = np.exp(2j * np.pi * turns)
                             part = part_of_time * part_of_channel
                             out[t, b, f] += mueller * flux[s] * (part * fringe)

@@ -439,8 +439,14 @@ def simulate_processing_set(
           default) and ``"lsrd"`` it measures the frequencies that become these channels
           when they are converted, up to 1.7e-4 higher or lower. Another observer is refused.
         - ``"channel_width"``: the mean over the ``channel_width`` of ``frequency_params``, as
-          in channels that were averaged. A correlator that measures delays has channels
-          with another response. The flux of a source is that of the middle of the channel.
+          in channels that were averaged. The flux of a source is that of the middle of the
+          channel.
+        - ``"hanning_smoothing"``: 1/4, 1/2 and 1/4 of the visibilities at three frequencies,
+          that of the channel and those one ``channel_width`` before and after it, as in data of
+          the VLA after its pipeline. As the correlator measures no longer ones, a source has no
+          visibility where its delay is longer than half of the inverse of the width. The flux
+          is that of the middle of the channel, and the noise is not smoothed. It cannot come
+          with ``"channel_width"``.
         - ``"integration_time"``: the mean over the ``time_delta`` of ``time_params``, in
           which the Earth turns the baselines and the antennas, while the fringes are stopped
           at the phase centre.
@@ -558,6 +564,9 @@ def simulate_processing_set(
     )
     from astroviper.processing_functions.simulation.calculate_noise import (
         calculate_noise_sigma,
+    )
+    from astroviper.processing_functions.simulation.calculate_visibilities import (
+        UNMEASURED_BLOCK_BYTES,
     )
     from astroviper.processing_functions.simulation.measured_visibilities import (
         resolve_data_effects_params,
@@ -817,8 +826,7 @@ def simulate_processing_set(
         described += f" (as measured: {effects})"
         logger.info(
             f"simulate_processing_set: with {effects} each visibility is a sum over "
-            f"{n_in_channel} places in its channel and {n_in_integration} moments of its "
-            "integration."
+            f"{n_in_channel} frequencies and {n_in_integration} moments of its integration."
         )
     sky_image = _resolve_sky_image_params(
         sky_image_params, phase_center_ra_dec, polarization, n_time
@@ -899,11 +907,14 @@ def simulate_processing_set(
             n_time * n_frequency
         )
         memory_singleton_chunk = bytes_singleton * 1.5 / 1024**3
+        constant_bytes = _KERNEL_BLOCK_BYTES + sky_image_memory
+        if "hanning_smoothing" in (data_effects or []):
+            constant_bytes += UNMEASURED_BLOCK_BYTES
         suggested = calculate_data_chunking(
             memory_singleton_chunk,
             {"time": n_time, "frequency": n_frequency},
             thread_info,
-            constant_memory=(_KERNEL_BLOCK_BYTES + sky_image_memory) / 1024**3,
+            constant_memory=constant_bytes / 1024**3,
             tasks_per_thread=2,
         )
         if n_time_chunks is None:

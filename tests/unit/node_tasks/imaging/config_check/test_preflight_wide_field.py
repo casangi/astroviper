@@ -27,10 +27,10 @@ from astroviper.processing_functions.simulation.measurement_set_layout import (
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
-from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
-)
 from tests.unit.processing_functions.imaging import exact_small_field as field
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
+)
 from tests.unit.utils.io.test_measurement_set_v2_input import RecordingArray
 
 N_TIME = 5
@@ -129,14 +129,14 @@ def test_the_record_comes_from_the_metadata_and_uvw(monkeypatch, tmp_path):
     model = field.beam_dataset(field.BEAM_MODELS[0], "circular")
     model.to_zarr(path, group="a_dish", consolidated=False)
     record, phase_centers = preflight(
-        ps_xdt, beam_models=[f"{path}/a_dish", AIRY], data_effects=list(DATA_EFFECTS)
+        ps_xdt, beam_models=[f"{path}/a_dish", AIRY], data_effects=OF_AVERAGED_CHANNELS
     )
     assert phase_centers is None
     assert not reads.pop("other")
     for name, of_set in reads.items():
         rows = np.empty((N_TIME, ps_xdt[name].sizes["baseline_id"]), dtype=bool)
         assert max(rows[key[:2]].size for key in of_set) <= 7
-    assert record["data_effects"] == list(DATA_EFFECTS)
+    assert record["data_effects"] == OF_AVERAGED_CHANNELS
     one_minus_n = 1.0 - np.sqrt(1.0 - (40 * field.CELL) ** 2)
     assert record["largest_w_phase"] == pytest.approx(
         400.0 * 3.1e9 / 299792458.0 * one_minus_n, rel=5e-3

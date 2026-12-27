@@ -95,6 +95,10 @@ def test_the_sizes_are_those_of_a_mosaic_of_the_exact_interferometer():
     effects = {
         "aberration": {"velocity": velocity_of_the_vla(time)},
         "channel_width": {"channel_width": CHANNEL_WIDTH},
+        "hanning_smoothing": {
+            "channel_width": CHANNEL_WIDTH,
+            "hanning_smoothing": True,
+        },
         "integration_time": {"integration_time": 9.0},
         "beam_motion": {
             "integration_time": INTEGRATION_TIME,
@@ -147,6 +151,7 @@ def test_what_the_rows_tell():
         "corrected",
         "not corrected",
         "not corrected",
+        "not corrected",
         "corrected",
     ]
     assert rows["aberration"]["text"] == (
@@ -162,6 +167,41 @@ def test_what_the_rows_tell():
         "and leaves up to 2e-2 of it in the residual image."
     )
     assert "only for channels that are means over their width" in channel
+    # Six times as much is lost for a small part, all of it where the correlator does not
+    # measure the delay.
+    smoothed = _rows(["hanning_smoothing"], distance=2.0 * ARCMIN)
+    assert smoothed["hanning_smoothing"]["state"] == "corrected"
+    assert smoothed["hanning_smoothing"]["text"] == (
+        "A visibility has a quarter of that of each neighbouring channel, 2 MHz away. This "
+        "takes 4e-2 of a source 2 arcmin from the phase centre on the longest baseline (15.7 "
+        "km). Without the correction it would change the flux density of this source by about "
+        "3e-3 and leave up to 2e-3 of it in the residual image. This is only for channels that "
+        "were smoothed, as those of the VLA in its pipeline, and not averaged after it."
+    )
+    near = _rows(distance=2.0 * ARCMIN)
+    of_smoothing, of_mean = (
+        near[name]["flux_error"] for name in ("hanning_smoothing", "channel_width")
+    )
+    np.testing.assert_allclose(of_smoothing, 6.0 * of_mean, rtol=0.01)
+    # A channel has one of the two, and the row of the other one tells no size.
+    does_not_apply = {
+        "state": "does not apply",
+        "flux_error": None,
+        "residual": None,
+    }
+    assert smoothed["channel_width"] == does_not_apply | {
+        "name": "Mean over a channel",
+        "text": "The prediction is for smoothed channels, which are not means over their width.",
+    }
+    averaged = _rows(["channel_width"])
+    assert averaged["channel_width"]["state"] == "corrected"
+    assert averaged["hanning_smoothing"] == does_not_apply | {
+        "name": "Smoothing of the channels (Hanning)",
+        "text": "The prediction is for channels that are means over their width, not for "
+        "smoothed ones.",
+    }
+    far = _rows(distance=18.0 * ARCMIN)["hanning_smoothing"]["text"]
+    assert "This takes all of a source 18 arcmin from the phase centre" in far
 
     unknown = _rows(channel_width=None, integration_time=None, pointing_motion=None)
     for effect in DATA_EFFECTS[1:]:

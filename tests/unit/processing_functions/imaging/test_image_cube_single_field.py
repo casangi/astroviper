@@ -20,12 +20,14 @@ from astroviper.processing_functions.imaging.imaging_conclude import (
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.residual_update import predict_sky_model
 from astroviper.processing_functions.visibility_prediction.data_effects import (
-    DATA_EFFECTS,
     add_data_effects,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging.gridders.gridder_pointing_images import (
     GridderPointingImages,
+)
+from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
+    OF_AVERAGED_CHANNELS,
 )
 
 CENTERS = {"circular": field.CENTER, "linear": (1.0, 1.4)}  # near the pole
@@ -1170,11 +1172,11 @@ def test_each_effect_of_measured_data():
         scan_rate=field.ARCMIN / length * np.array([0.8, 0.6]),
         n_point=4,
     )
-    error, record = _errors_with(ms_xdt, list(DATA_EFFECTS))
+    error, record = _errors_with(ms_xdt, OF_AVERAGED_CHANNELS)
     assert error["residual"] < 1.2e-5 and error["model"] < 1.6e-5, error
-    assert record["data_effects"] == list(DATA_EFFECTS)
-    for left_out in DATA_EFFECTS:
-        others = [name for name in DATA_EFFECTS if name != left_out]
+    assert record["data_effects"] == OF_AVERAGED_CHANNELS
+    for left_out in OF_AVERAGED_CHANNELS:
+        others = [name for name in OF_AVERAGED_CHANNELS if name != left_out]
         error, record = _errors_with(ms_xdt, others)
         assert max(error["residual"], error["model"]) > 6e-5, (left_out, error)
         assert record["data_effects"] == others

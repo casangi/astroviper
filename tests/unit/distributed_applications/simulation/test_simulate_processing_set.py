@@ -437,7 +437,7 @@ def test_channels_and_elevations_outside_of_a_model_are_reported(tmp_path, monke
 def test_effects_of_measured_data_do_not_depend_on_the_chunking(tmp_path):
     """Two phase centres, and antennas that move over the first one and stand still at the
     second one. The chunks cut the scan, whose motion comes from the neighbours in time."""
-    names = ["aberration", "channel_width", "integration_time", "beam_motion"]
+    names = ["aberration", "hanning_smoothing", "integration_time", "beam_motion"]
     phase_centers = np.repeat(np.concatenate([PC, PC + [[2e-3, 5e-3]]]), 3, axis=0)
     pointing = phase_centers[:, None].copy()
     pointing[:3, 0, 0] += [-2e-3, 0.0, 2e-3]
@@ -466,7 +466,7 @@ def test_effects_of_measured_data_do_not_depend_on_the_chunking(tmp_path):
         np.testing.assert_array_equal(data[case].UVW, whole.UVW)
     assert np.abs(data["without"].VISIBILITY - whole.VISIBILITY).max() > 1e-3
     description = (
-        "as measured: aberration, channel_width, integration_time, beam_motion"
+        "as measured: aberration, hanning_smoothing, integration_time, beam_motion"
     )
     assert description in whole.attrs["data_groups"]["base"]["description"]
 
@@ -665,19 +665,23 @@ def test_automatic_chunking_and_validation_errors(tmp_path):
         run(tmp_path, implementation="fortran")
 
 
-def test_memory_of_a_task_holds_the_blocks_of_the_kernel_and_of_the_pixels(tmp_path):
-    """16 MiB for the matrices of the antennas, and 32 MiB for the pixels of a sky
-    image as point sources, which a pointing outside its centre needs."""
+def test_memory_of_a_task_holds_the_blocks_of_the_kernel_and_of_the_sources(tmp_path):
+    """16 MiB for the matrices of the antennas, 32 MiB for the pixels of a sky image as
+    point sources, which a pointing outside its centre needs, and as much for the sources
+    that smoothed channels do not have."""
     assert _KERNEL_BLOCK_BYTES == visibility_kernel_cpp.BLOCK_BYTES == 16 << 20
     image = {
         "sky_model_image": _gridded_sky_model_image(tmp_path),
         "pointing_ra_dec": PC[None] + 1e-5,
     }
-    for memory_per_thread, sky, enough in [
+    smoothed = {"data_effects": ["hanning_smoothing"]}
+    for memory_per_thread, options, enough in [
         (0.015, {}, False),
         (0.03, {}, True),
         (0.045, image, False),
         (0.06, image, True),
+        (0.045, smoothed, False),
+        (0.06, smoothed, True),
     ]:
         outcome = (
             contextlib.nullcontext()
@@ -690,7 +694,7 @@ def test_memory_of_a_task_holds_the_blocks_of_the_kernel_and_of_the_pixels(tmp_p
                 n_time_chunks=None,
                 n_frequency_chunks=None,
                 thread_info={"n_threads": 1, "memory_per_thread": memory_per_thread},
-                **sky,
+                **options,
             )
 
 
@@ -1162,6 +1166,7 @@ def test_a_refused_call_writes_nothing(tmp_path):
         ({"ms_v2_path": str(new_ps), "overwrite": True}, ValueError, "another output"),
         ({"ms_v2_path": str(new_image), "overwrite": True}, ValueError, "another output"),
         ({"data_effects": ["aberation"]}, ValueError, "aberation"),
+        ({"data_effects": ["hanning_smoothing", "channel_width"]}, ValueError, "not both"),
         ({"data_effects": ["channel_width"], "uvw_params": {"w_term": False}}, ValueError,
          "w_term"),
         ({"data_effects": ["integration_time"], "time_params": {**TIME_PARAMS,

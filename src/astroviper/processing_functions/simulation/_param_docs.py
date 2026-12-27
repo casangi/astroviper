@@ -216,8 +216,14 @@ SIMULATION_PARAM_DOCS = {
         '  default) and ``"lsrd"`` it measures the frequencies that become these channels\n'
         "  when they are converted, up to 1.7e-4 higher or lower. Another observer is refused.\n"
         '- ``"channel_width"``: the mean over the ``channel_width`` of ``frequency_params``, as\n'
-        "  in channels that were averaged. A correlator that measures delays has channels\n"
-        "  with another response. The flux of a source is that of the middle of the channel.\n"
+        "  in channels that were averaged. The flux of a source is that of the middle of the\n"
+        "  channel.\n"
+        '- ``"hanning_smoothing"``: 1/4, 1/2 and 1/4 of the visibilities at three frequencies,\n'
+        "  that of the channel and those one ``channel_width`` before and after it, as in data of\n"
+        "  the VLA after its pipeline. As the correlator measures no longer ones, a source has no\n"
+        "  visibility where its delay is longer than half of the inverse of the width. The flux\n"
+        "  is that of the middle of the channel, and the noise is not smoothed. It cannot come\n"
+        '  with ``"channel_width"``.\n'
         '- ``"integration_time"``: the mean over the ``time_delta`` of ``time_params``, in\n'
         "  which the Earth turns the baselines and the antennas, while the fringes are stopped\n"
         "  at the phase centre.\n"
