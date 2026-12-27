@@ -1224,23 +1224,55 @@ class TestResolvedSource:
 # ---------------------------------------------------------------------------
 
 
-def noisier_on_the_mask(seed, beside):
-    """Noise of narrow structure that is ``beside`` times as strong beside the mask as on it, so
-    that a smoothed residual can be significant although no pixel is.
+def below_the_threshold(seed):
+    """Noise that is three times as strong on the mask as beside it. Every pixel is below the
+    threshold, but smoothed residuals are significant. The short baselines have little weight.
 
     Returns
     -------
-    residual, psf, mask : numpy.ndarray, [n_l, n_m]
+    psf, residual, mask : numpy.ndarray, [n_l, n_m]
+    threshold : float
     """
     n_l, n_m = 40, 56
     l_index, m_index = np.mgrid[:n_l, :n_m]
     r = np.hypot(l_index - n_l // 2, m_index - n_m // 2)
-    psf = np.exp(-(r**2) / (2 * 1.5**2)) * np.cos(0.55 * r)
-    white = np.random.default_rng(seed).standard_normal((n_l, n_m))
-    spectrum = np.fft.rfft2(white) * np.fft.rfft2(np.fft.ifftshift(psf))
-    noise = np.fft.irfft2(spectrum, s=white.shape)
+    psf = np.exp(-(r**2) / (2 * 2.0**2)) * np.cos(0.8 * r)
+    weight = np.maximum(np.fft.rfft2(np.fft.ifftshift(psf)).real, 0)
+    psf = np.fft.fftshift(np.fft.irfft2(weight, s=r.shape))
+    white = np.random.default_rng(seed).standard_normal(r.shape)
+    noise = np.fft.irfft2(np.fft.rfft2(white) * np.sqrt(weight), s=r.shape)
     mask = (r < 13).astype(float)
-    return noise / noise.std() * np.where(mask > 0, 1.0, beside), psf, mask
+    residual = noise / noise.std() * np.where(mask > 0, 1.0, 0.3)
+    return psf / psf.max(), residual, mask, 1.01 * np.abs(residual[mask > 0]).max()
+
+
+def ring_seen_by(n_baselines, seed):
+    """A ring of 100 times the noise, observed with natural weights by a few baselines.
+
+    Returns
+    -------
+    psf, residual, mask : numpy.ndarray, [n_l, n_m]
+        The noise has the standard deviation 1.
+    threshold : float
+    """
+    n_l, n_m = 90, 110
+    l_index, m_index = np.mgrid[-n_l:n_l, -n_m:n_m]  # twice the image: nothing wraps
+    r = np.hypot(l_index, m_index)
+    rng = np.random.default_rng(seed)
+    weight = np.zeros(r.shape)
+    cells = np.rint(rng.normal(0, 12, (n_baselines, 2))).astype(int)
+    np.add.at(weight, tuple(cells.T), 1.0)
+    weight[0, 0] = 0
+    weight += weight[-np.arange(2 * n_l)][:, -np.arange(2 * n_m)]  # real images
+    white = rng.standard_normal(r.shape)
+    sky = np.exp(-((r - 10) ** 2) / (2 * 2.5**2))
+    psf = np.fft.fftshift(np.fft.ifft2(weight).real)
+    ring = np.fft.ifft2(np.fft.fft2(sky) * weight).real
+    noise = np.fft.ifft2(np.fft.fft2(white) * np.sqrt(weight)).real
+    residual = 100 * ring / np.abs(ring).max() + noise / noise.std()
+    image = np.s_[n_l // 2 : n_l // 2 + n_l, n_m // 2 : n_m // 2 + n_m]
+    planes = (psf / psf.max(), residual, (r < 16).astype(float))
+    return *(np.ascontiguousarray(plane[image]) for plane in planes), 4.5
 
 
 class TestRingCleaning:
@@ -1517,31 +1549,99 @@ class TestRingCleaning:
         )
 
     @pytest.mark.parametrize(
-        "seed, beside, significance, coverage",
-        [(277, 0.5, 2.0, 0.5), (505, 0.3, 3.0, 0.995)],
+        "seed, coverage", [(22, 0.5), (22, 0.7), (20, 0.995), (486, 0.5)]
     )
-    def test_a_component_of_a_significant_scale_keeps_a_width(
-        self, seed, beside, significance, coverage
-    ):
-        """With every pixel below the threshold only smoothed residuals are left to
-        clean. In these planes the fit of one of them ends at a point. When this
-        point was the component, it took the residual of one pixel away again and
-        again, the smoothed residual stayed, and the model update went on to its
-        limit of iterations."""
-        residual, psf, mask = noisier_on_the_mask(seed, beside)
+    def test_a_model_update_below_the_threshold_ends(self, seed, coverage):
+        """The best fit to the residual image can have an amplitude of nearly 0 where a
+        smoothed residual is significant, or end at a point (last plane). In these
+        planes the search then found the same place again up to the limit of iterations.
+        A component that hardly lowers the chi squared must be replaced."""
         out, _, _ = self._clean(
-            psf,
-            residual,
-            mask,
-            1.01 * np.abs(residual[mask > 0]).max(),
+            *below_the_threshold(seed),
             asp_scale_significance=True,
-            asp_significance=significance,
+            asp_significance=3.0,
             asp_significance_gain=0.3,
             asp_min_mask_coverage=coverage,
         )
         assert out["stop_code"] == 2  # the threshold
         assert 0 < out["timing"]["n_significance_components"]
-        assert out["iterations_performed"] < 100
+        assert out["iterations_performed"] < 200
+
+    @pytest.mark.parametrize("method", [1, 2])
+    @pytest.mark.parametrize("gain", [0.3, 1.0])
+    def test_a_component_takes_the_gain_of_the_smoothed_residual(self, gain, method):
+        """In this plane the first fit hardly lowers the chi squared of the visibilities. So
+        the scale of the search is taken, with the amplitude that lowers it most: the
+        residual smoothed with this scale falls by the gain at the place of the component,
+        and by all of it with the gain 1. The normalization of the search has no part in
+        it."""
+        psf, residual, mask, threshold = below_the_threshold(22)
+        after, model = residual.copy(), np.zeros_like(residual)
+        out = aspclean.clean(
+            after,
+            psf,
+            model,
+            mask,
+            gain=0.1,
+            threshold_per_cycle=threshold,
+            max_iter_per_cycle_updated=1,
+            asp_scale_significance=True,
+            asp_significance=3.0,
+            asp_significance_gain=gain,
+            asp_min_mask_coverage=0.7,
+            asp_scale_normalization_method=method,
+            record_components=True,
+        )
+        m, l, scale = out["components"][0, :3]
+        assert scale == out["psf_width"]
+        shape = _gauss(*residual.shape[::-1], m, l, scale)
+        before, after = np.sum(residual * shape), np.sum(after * shape)
+        assert abs(before) > 3 * out["scale_noise"][1]
+        np.testing.assert_allclose(after, (1 - gain) * before, atol=1e-6 * abs(before))
+
+    @pytest.mark.parametrize(
+        "make_plane, arguments, gain",
+        [
+            (ring_seen_by, (60, 0), 0.3),
+            (ring_seen_by, (60, 36), 0.3),
+            (ring_seen_by, (30, 2), 0.3),
+            (below_the_threshold, (12,), 1.0),
+        ],
+    )
+    def test_every_component_lowers_the_chi_squared(self, make_plane, arguments, gain):
+        """With natural weights a change of the model changes the chi squared of the
+        visibilities by the sum of change x (response - 2 residual), calculated here for one
+        component after the other. The best fit to the residual image can raise it. In the
+        second and the third plane such components undid the ones of a significant scale
+        again and again, and the model update went on to its limit of iterations. In the
+        last plane a component would raise it only with the larger gain of the significant
+        scales."""
+        psf, residual, mask, threshold = make_plane(*arguments)
+        out, after, _ = self._clean(
+            psf,
+            residual,
+            mask,
+            threshold,
+            asp_scale_significance=True,
+            asp_significance=3.0,
+            asp_significance_gain=gain,
+            asp_min_mask_coverage=0.7,
+            record_components=True,
+        )
+        assert out["stop_code"] == 2
+        n_l, n_m = psf.shape
+        for m, l, scale, flux in out["components"][:, :4]:
+            change = np.zeros_like(residual)
+            if scale > 0:
+                change += _gauss(
+                    n_m, n_l, m, l, scale, flux / np.sqrt(2 * np.pi) / scale
+                )
+            else:
+                change[int(l), int(m)] = flux
+            response = _linear_convolution(change, psf)
+            assert np.sum(change * (response - 2 * residual)) < 0
+            residual = residual - response
+        np.testing.assert_allclose(after, residual, atol=1e-10)
 
     def test_significance_gain(self):
         """The components cleaned below the threshold for their significance

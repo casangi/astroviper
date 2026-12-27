@@ -69,7 +69,8 @@ from astroviper._kernels import impl, resolve
 from tests.unit.kernels import fp_env
 from tests.unit.kernels.conftest import OPTIONS
 from tests.unit.processing_functions.imaging.model_update.deconvolvers.test_aspclean import (
-    noisier_on_the_mask,
+    below_the_threshold,
+    ring_seen_by,
 )
 
 ext = pytest.importorskip(
@@ -808,25 +809,37 @@ def test_options(options):
 
 
 @pytest.mark.parametrize(
-    "seed, beside, significance, coverage",
-    [(277, 0.5, 2.0, 0.5), (505, 0.3, 3.0, 0.995)],
+    "seed, coverage", [(22, 0.5), (22, 0.7), (20, 0.995), (486, 0.5)]
 )
-def test_a_component_of_a_significant_scale_keeps_a_width(
-    seed, beside, significance, coverage
-):
-    """Planes in which the fit of a significant scale ends at a point."""
-    residual, psf, mask = noisier_on_the_mask(seed, beside)
-    threshold = 1.01 * np.abs(residual[mask > 0]).max()
+@pytest.mark.parametrize("method", [1, 2])
+def test_every_component_is_below_the_threshold(seed, coverage, method):
+    """Planes of which only smoothed residuals are cleaned."""
     options = {
         "asp_scale_significance": True,
-        "asp_significance": significance,
+        "asp_significance": 3.0,
         "asp_significance_gain": 0.3,
         "asp_min_mask_coverage": coverage,
+        "asp_scale_normalization_method": method,
     }
-    _, _, result = _check(
-        _plane(psf, residual, mask, threshold, 300), **options, **RECORD
-    )
-    assert 0 < result["iterations_performed"] < 100
+    _, _, result = _check(_plane(*below_the_threshold(seed), 300), **options, **RECORD)
+    assert 0 < result["iterations_performed"] < 200
+
+
+#: The search of the significant scales, as with beam models.
+SCALES = {
+    "asp_scale_significance": True,
+    "asp_significance": 3.0,
+    "asp_significance_gain": 0.3,
+    "asp_min_mask_coverage": 0.7,
+}
+
+
+@pytest.mark.parametrize("n_baselines, seed", [(60, 36), (30, 2)])
+def test_every_component_lowers_the_chi_squared(n_baselines, seed):
+    """Planes in which other components than those of the fit are taken."""
+    inputs = _plane(*ring_seen_by(n_baselines, seed), 3000)
+    _, _, result = _check(inputs, **SCALES, **RECORD)
+    assert result["stop_code"] == 2
 
 
 @pytest.mark.parametrize("threads", [0, -3, 2, 3, 12, 24])

@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -726,6 +727,9 @@ private:
     std::vector<double> noiseScale_;
     double maxSignificance_ = 0.0;
     bool lastSearchAllScales_ = false;
+    std::vector<double> scaleResponse_;  // setScaleResponses()
+    double smoothedOptimum_ = 0.0;       // the residual (*) the scale of the last search, at its place
+    int peakI_ = 0, peakJ_ = 0;          // the strongest pixel of the residual in the last search
     // The last search took its scale for the significance, with the peak below
     // the threshold.
     bool takenForSignificance_ = false;
@@ -1492,10 +1496,69 @@ private:
         setInitScaleXfrs();
         setInitScaleMasks();
         if (noClean_) return;
+        if (options_.asp_scale_significance) setScaleResponses();
         if (options_.asp_scale_significance || options_.asp_residual_components) estimateScaleNoise();
         std::vector<double> scaleSizes = getActiveSetAspen();
         scaleSizes.push_back(0.0);
         defineAspScales(scaleSizes);
+    }
+
+    // What a component of the width `size` with the amplitude 1 takes from the residual (*)
+    // this Gaussian at its place: the sum over the image of the PSF times (the Gaussian (*)
+    // itself), which is separable. The width 0 is a point.
+    double responseOfWidth(double size) const {
+        if (size == 0.0) return 1.0;
+        if (3.0 * size >= std::min(nx_, ny_)) return 0.0;  // too wide for a measured noise: never taken
+        const int reach = static_cast<int>(std::ceil(8.7 * size));  // beyond it the Gaussian is below 1e-16
+        const int longest = std::min(2 * reach, std::max(nx_, ny_));
+        std::vector<double> profile(2 * static_cast<std::size_t>(reach) + 1);
+        for (int q = -reach; q <= reach; ++q)
+            profile[static_cast<std::size_t>(q + reach)] = std::exp(-0.5 * q * q / (size * size));
+        std::vector<double> twice(static_cast<std::size_t>(longest) + 1, 0.0);  // profile (*) profile
+        for (int d = 0; d <= longest; ++d)
+            for (int q = 0; q + d <= 2 * reach; ++q)
+                twice[static_cast<std::size_t>(d)] += profile[static_cast<std::size_t>(q)] * profile[static_cast<std::size_t>(q + d)];
+        const int ci = nx_ / 2, cj = ny_ / 2;
+        double total = 0.0;
+        for (int j = std::max(0, cj - longest); j <= std::min(ny_ - 1, cj + longest); ++j) {
+            const T* prow = psf_ + static_cast<std::size_t>(j) * nx_;
+            double row = 0.0;
+            for (int i = std::max(0, ci - longest); i <= std::min(nx_ - 1, ci + longest); ++i)
+                row += static_cast<double>(astroviper::scalar_load(prow, i)) * twice[static_cast<std::size_t>(std::abs(i - ci))];
+            total += row * twice[static_cast<std::size_t>(std::abs(j - cj))];
+        }
+        return total / (kTwoPi * size * size);
+    }
+
+    // The residual (*) a Gaussian of the width `size` at the pixel (ci, cj).
+    double smoothedAt(int ci, int cj, double size) const {
+        if (size == 0.0) return dirtyAt(ci, cj);
+        const int reach = static_cast<int>(std::ceil(8.7 * size));
+        std::vector<double> profile(static_cast<std::size_t>(reach) + 1);
+        for (int q = 0; q <= reach; ++q) profile[static_cast<std::size_t>(q)] = std::exp(-0.5 * q * q / (size * size));
+        double total = 0.0;
+        for (int j = std::max(0, cj - reach); j <= std::min(ny_ - 1, cj + reach); ++j) {
+            const T* drow = residual_ + static_cast<std::size_t>(j) * nx_;
+            double row = 0.0;
+            for (int i = std::max(0, ci - reach); i <= std::min(nx_ - 1, ci + reach); ++i)
+                row += static_cast<double>(drow[i]) * profile[static_cast<std::size_t>(std::abs(i - ci))];
+            total += row * profile[static_cast<std::size_t>(std::abs(j - cj))];
+        }
+        return total / (std::sqrt(kTwoPi) * size);
+    }
+
+    // By how much the gain of a component lowers the chi squared of the visibilities, up to
+    // one factor: from the residual (*) the component's Gaussian at its place, and the
+    // response to it.
+    double chiSquaredGain(double amplitude, double smoothed, double response) const {
+        const bool ownGain = takenForSignificance_ && options_.asp_significance_gain > 0.0;
+        return amplitude * (2.0 * smoothed - (ownGain ? options_.asp_significance_gain : gain_) * amplitude * response);
+    }
+
+    // The response of each initial scale.
+    void setScaleResponses() {
+        scaleResponse_.assign(initScaleSizes_.size(), 0.0);
+        for (std::size_t s = 1; s < scaleResponse_.size(); ++s) scaleResponse_[s] = responseOfWidth(initScaleSizes_[s]);
     }
 
     // The pixels k of row j that estimateScaleNoise samples at scale s: every stride-th pixel of the image, outside
@@ -2098,12 +2161,8 @@ private:
             probe_->posJ = posMaxJ;
         }
 #endif
-        for (int s = 0; s < nInitScales_; ++s) {
-            if (normMethod_ == 2 && s > 0) {
-                const double normalization = std::sqrt(kTwoPi * initScaleSizes_[s]);
-                maxima[s] /= normalization;
-            }
-        }
+        const std::vector<double> smoothed = maxima;  // of the residual (*) each scale
+        for (int s = 1; s < nInitScales_ && normMethod_ == 2; ++s) maxima[s] /= std::sqrt(kTwoPi * initScaleSizes_[s]);
         for (int s = 0; s < nInitScales_; ++s) {
             if (std::abs(maxima[s]) > std::abs(strengthOptimum)) {
                 optimumScale = s;
@@ -2112,14 +2171,18 @@ private:
                 posJ = posMaxJ[s];
             }
         }
+        peakI_ = posMaxI[0];
+        peakJ_ = posMaxJ[0];
         lastSearchAllScales_ = nInitScales_ > 1;
         takenForSignificance_ = false;
         if (options_.asp_scale_significance && nInitScales_ > 1 && !noiseScale_.empty()) {
             maxSignificance_ = 0.0;
             int sigScale = -1;
             for (int s = 1; s < nInitScales_; ++s) {
-                if (!measuredNoise(noiseScale_[s])) continue;
-                const double sig = std::abs(maxima[s]) / noiseScale_[s];
+                // A scale without a measured noise has no significance. One that the PSF
+                // does not see has no component.
+                if (!measuredNoise(noiseScale_[s]) || !(scaleResponse_[s] > 0.0)) continue;
+                const double sig = std::abs(smoothed[s]) / noiseScale_[s];
                 if (sig > maxSignificance_) { maxSignificance_ = sig; sigScale = s; }
             }
             if (std::abs(maxima[0]) < threshold_ && sigScale > 0 && significanceReached()) {
@@ -2130,6 +2193,7 @@ private:
                 posJ = posMaxJ[sigScale];
             }
         }
+        smoothedOptimum_ = smoothed[optimumScale];
         if (optimumScale > 0) {
             const double normalization = std::sqrt(
                 kTwoPi / (std::pow(1.0 / psfWidth_, 2) + std::pow(1.0 / initScaleSizes_[optimumScale], 2)));
@@ -2217,16 +2281,7 @@ private:
         // is that of the grid. Like the reference, the two evaluations are not
         // counted in n_fit_evaluations, and their time goes to t_fit.)
         const double least = options_.asp_min_mask_coverage;
-        if (takenForSignificance_ && scale < 0.5 * tested) {
-            // The peak is below the threshold, and what is left to clean is the
-            // emission of the tested scale. The fit can end at a much narrower
-            // Gaussian or at a point. That would take the residual of one pixel
-            // away and leave the emission: the next search would find the same
-            // place again, and the model update would not end.
-            scale = tested;
-            amp = amplitudeOf(tested);
-            timing_.t_fit += lap(clock);
-        } else if (maskCoverage(posI, posJ, scale) < least) {
+        if (maskCoverage(posI, posJ, scale) < least) {
             double lo = tested < scale && maskCoverage(posI, posJ, tested) >= least ? tested : 0.0;
             double hi = scale;
             for (int step = 0; step < 12; ++step) {
@@ -2240,9 +2295,35 @@ private:
             amp = amplitudeOf(scale);
             timing_.t_fit += lap(clock);
         }
-        if (scale < 0.4) {
+        if (scale < 0.4) {  // a point: avoid divergence from huge amp
             scale = 0.0;
-            amp = dirtyAt(posOptI_, posOptJ_);  // avoid divergence from huge amp
+            amp = dirtyAt(posI, posJ);
+        }
+        // The fit minimizes the squares of the residual image. They give the baselines with
+        // much weight a still larger part than the chi squared of the visibilities does. So
+        // its component can raise the chi squared, or have an amplitude of nearly 0 at a
+        // place where the smoothed residual is significant: then the search finds the same
+        // place, or two in turn, again and again. A component must gain more than a tenth of
+        // what the scale of the search does with the amplitude that lowers the chi squared
+        // most. Else this scale is taken, or the strongest pixel where the PSF does not see
+        // the scale.
+        if (!scaleResponse_.empty() && measuredNoise(noiseScale_[0])) {
+            const double known = scaleResponse_[optimumScale], response = responseOfWidth(scale);
+            const double peak = dirtyAt(peakI_, peakJ_);
+            const double least_gain = 0.1 * (known > 0.0 ? chiSquaredGain(smoothedOptimum_ / known, smoothedOptimum_, known)
+                                                         : chiSquaredGain(peak, peak, 1.0));
+            if (!(response > 0.0 && chiSquaredGain(amp, smoothedAt(posI, posJ, scale), response) > least_gain)) {
+                if (known > 0.0) {
+                    scale = tested;
+                    amp = smoothedOptimum_ / known;
+                } else {
+                    scale = 0.0;
+                    amp = peak;
+                    posOptI_ = peakI_;
+                    posOptJ_ = peakJ_;
+                }
+            }
+            timing_.t_fit += lap(clock);
         }
         goodAspAmplitude_.push_back(amp);
         goodAspActiveSet_.push_back(scale);

@@ -76,6 +76,24 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   also cleans smooth emission below the threshold that is significant at its
   scale. The imager sets the two on; `AspOptions` in `include/asp_clean.hpp`
   has them off.
+- Every component must lower the chi squared of the visibilities. The fit to the
+  residual image gives more weight to the baselines that have much of it already.
+  So its component can raise the chi squared, or have an amplitude of nearly 0 at a
+  place with a significant smoothed residual. The search then finds the same place,
+  or two in turn, again and again, and the model update never ends. The yardstick
+  is the amplitude `D / K` at the scale of the search, with the smoothed residual
+  `D` at its place and the smoothed response `K` of the PSF to the scale
+  (`responseOfWidth`): it lowers the chi squared most. A component of the fit that
+  does less than a tenth of this is replaced by it, also if it is a point.
+- Do not take `D / K` for all components below the threshold instead. On most skies
+  the images are as good, and nothing needs to be fitted. But these components are
+  as wide as the scale of the search, and a fit makes them narrower. The model of
+  the source in `test_extended_source_simulated.py` then has four times as much flux
+  outside the mask.
+- The PSF is cut to the size of the image, so the chi squared that Asp sees has no
+  lower limit. After some 2000 components in one model update it can fall although
+  the true one rises. The exact residual after the model update repairs this. A
+  test that calls the kernel several times must calculate it, too.
 - In Stokes I the components that have the shape of the residual are only for
   positive residual. Q, U and V can be negative. If these wide components had one
   sign there, they would add false flux on the scales that no baseline measures.

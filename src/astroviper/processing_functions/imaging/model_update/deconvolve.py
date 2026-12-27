@@ -1688,18 +1688,19 @@ def asp_clean(
           With fewer than 100 sampled pixels (no mask, or one that covers
           the image, for example), or a noise of 0 there (a residual that is
           mostly 0 outside the mask), nothing is cleaned below
-          ``threshold_per_cycle``. A component of a significant scale is at
-          least half as wide as this scale. Default ``True``.
+          ``threshold_per_cycle``. Every component must lower the chi squared
+          of the visibilities. The yardstick is a component with the width of
+          the tested scale and the amplitude that lowers the chi squared most:
+          the smoothed residual at its place, over the smoothed response of the
+          PSF to a component of this width. One of the fit that does less than a
+          tenth of this is replaced by it. Default ``True``.
         - ``asp_significance`` : float, the significance the smoothed
           residual must reach instead, when ``> 0``. It also needs the noise
           of the residual measured as for ``asp_scale_significance``: without
           it nothing is cleaned below ``threshold_per_cycle``. Default 0.0.
         - ``asp_significance_gain`` : float, the gain of the components cleaned
-          below ``threshold_per_cycle`` for their significance. Each is a
-          least-squares fit, so any gain up to 1 lowers the misfit; 0.3 needs
-          about half the iterations of the gain 0.1 for the same deconvolution
-          error (within 3 % on four test skies), 0.5 is worse on
-          crescent-like emission.
+          below ``threshold_per_cycle`` for their significance. The mean error
+          of 120 test images was the same within 3 % for gains from 0.1 to 1.
           Must not exceed 1; ``<= 0`` uses ``gain``. Default 0.3.
         - ``asp_residual_component_min_fraction``,
           ``asp_residual_component_max_epsilon_fraction`` : float, lower bound

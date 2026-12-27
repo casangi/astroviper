@@ -1256,8 +1256,11 @@ def image_cube_single_field(
           at 2048 x 2048). With fewer than 100 sampled pixels (a clean mask
           that covers the image, for example), or a noise of 0 there (a
           residual that is mostly 0 outside the mask), nothing is cleaned
-          below ``threshold_per_cycle``. Asp only. Default ``True``. No CASA
-          equivalent.
+          below ``threshold_per_cycle``. Every component must lower the chi
+          squared of the visibilities: one of the fit that would raise it, or
+          hardly lower it, is replaced by one with the width of the tested
+          scale and the amplitude that lowers the chi squared most. Asp only.
+          Default ``True``. No CASA equivalent.
 
         A plane whose model updates do no iteration any more (two in a row)
         is stopped with the no progress stop code at the next stop test, so
