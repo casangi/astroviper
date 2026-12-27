@@ -1287,7 +1287,7 @@ def imaging_cycle(
     smallest_primary_beam = None
     if beam_models is not None:
         from astroviper.processing_functions.image_analysis.make_auto_mask import (
-            WIDE_FIELD_AUTO_MASK,
+            complete_auto_mask_params,
         )
         from astroviper.processing_functions.imaging.config_check.wide_field import (
             SMALLEST_PRIMARY_BEAM_LIMIT,
@@ -1300,7 +1300,9 @@ def imaging_cycle(
         )
 
         if auto_mask_params is not None:
-            auto_mask_params = {**WIDE_FIELD_AUTO_MASK, **auto_mask_params}
+            auto_mask_params = complete_auto_mask_params(
+                auto_mask_params, wide_field=True
+            )
         img_xds.attrs["measurement_equation"] = check_wide_field_data(
             ps_xdt, img_xds, locals(), log_warnings=log_warnings, mode=mode
         )

@@ -41,8 +41,9 @@ from tests.utils.reports import RecordedReport
                 "Weights": "Briggs, robust 0.5",
                 "Deconvolver": "Asp",
                 "Clean mask": "automatic: what is above 4 \N{MULTIPLICATION SIGN} the noise "
-                "and 3 \N{MULTIPLICATION SIGN} the largest sidelobe, grown down to 1.5 "
-                "\N{MULTIPLICATION SIGN} the noise",
+                "and above 3 \N{MULTIPLICATION SIGN} the largest sidelobe of the largest "
+                "residual, grown down to 1.5 \N{MULTIPLICATION SIGN} the noise; only "
+                "positive emission",
             },
         ),
         (
@@ -69,6 +70,38 @@ def test_method_in_words(parameters, expected):
         "Clean mask": "none",
     }
     assert of_the_data == {**expected, **nothing}
+
+
+@pytest.mark.parametrize(
+    "auto_mask_params, level, signs",
+    [
+        (
+            {},
+            "2 \N{MULTIPLICATION SIGN} the largest sidelobe of the largest residual (in "
+            "Stokes I of the largest positive one)",
+            "positive emission in I, both signs in Q, U and V",
+        ),
+        (
+            {"sidelobe_threshold": 2.5, "negative_threshold": 7.0},
+            "2.5 \N{MULTIPLICATION SIGN} the largest sidelobe of the largest residual",
+            "negative emission above 7 \N{MULTIPLICATION SIGN} the noise, too",
+        ),
+        (
+            {"negative_threshold": 0.0},
+            "2 \N{MULTIPLICATION SIGN} the largest sidelobe of the largest positive "
+            "residual",
+            "only positive emission",
+        ),
+    ],
+)
+def test_automatic_mask_with_beam_models(auto_mask_params, level, signs):
+    """The defaults are those of the imagers with beam models, not those of ``tclean``."""
+    parameters = {"beam_models": [], "auto_mask_params": auto_mask_params}
+    images = types.SimpleNamespace(primary_beam_limit=LIMIT, axis="frequency")
+    assert dict(method_report.method_rows(images, parameters))["Clean mask"] == (
+        f"automatic: what is above 5 \N{MULTIPLICATION SIGN} the noise and above {level}, "
+        f"grown down to 1.5 \N{MULTIPLICATION SIGN} the noise; {signs}"
+    )
 
 
 @pytest.mark.parametrize(

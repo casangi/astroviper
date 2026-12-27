@@ -147,9 +147,9 @@ unchecked entry boundary; checked downstream calls do not repeat it. Actual nois
 remains part of deconvolution.
 
 The model-update checker owns `auto_mask_params`: known keys, values in range, and
-no `clean_mask` beside it. Keys left out take the defaults of `make_auto_mask`, which
-merges them without changing the caller's dictionary. With `beam_models`, those of
-`WIDE_FIELD_AUTO_MASK` come first (`imaging_cycle`): the level of the mask follows from the
+no `clean_mask` beside it. Keys left out take the defaults of `make_auto_mask`
+(`complete_auto_mask_params`), without a change of the caller's dictionary. With
+`beam_models`, those of `WIDE_FIELD_AUTO_MASK` come first: the level of the mask follows from the
 sidelobes of the sources that the mask takes, and Q, U and V have sources of both signs. A
 `sidelobe_threshold` of `None` is refused without `beam_models`.
 

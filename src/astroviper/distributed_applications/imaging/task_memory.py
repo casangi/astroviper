@@ -106,8 +106,8 @@ def _model_update_bytes(img_xds, config, of_regions):
     """Largest memory of a model update beside the images of its channel. ``of_regions`` is
     that of the deconvolver with the PSFs of the regions of a mosaic, ``None`` without."""
     from astroviper.processing_functions.image_analysis.make_auto_mask import (
-        WIDE_FIELD_AUTO_MASK,
         auto_mask_bytes,
+        complete_auto_mask_params,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
         deconvolver_bytes,
@@ -147,8 +147,9 @@ def _model_update_bytes(img_xds, config, of_regions):
         n_bytes = max(n_bytes, of_fit + of_box)
     mask_params = config["auto_mask_params"]
     if mask_params is not None:
-        if config["beam_models"] is not None:
-            mask_params = {**WIDE_FIELD_AUTO_MASK, **mask_params}
+        mask_params = complete_auto_mask_params(
+            mask_params, wide_field=config["beam_models"] is not None
+        )
         # The mask is ready before the deconvolver starts.
         of_mask = auto_mask_bytes(
             shape, dtype, mask_params, fft_backend=config["fft_backend"]

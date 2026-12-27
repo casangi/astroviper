@@ -42,7 +42,7 @@ WIDE_FIELD_AUTO_MASK = {"sidelobe_threshold": None, "negative_threshold": None}
 # In place of a ``sidelobe_threshold`` of None: the default of ``psf_sidelobe_factor``. A
 # model update looks for new sources down to this times the largest sidelobe times the peak, or
 # less deep. A higher level of the mask would hide sources from it.
-_SIDELOBE_THRESHOLD = 2.0
+SIDELOBE_THRESHOLD = 2.0
 # Without pruning a pixel must be above the level, too.
 _SMALLEST_BEAM_FRACTION = 0.1
 
@@ -55,6 +55,26 @@ LINES_AT_ONCE = 32
 SMALLEST_RETURNED_ARRAY = 32 << 20
 # The threads and plans of the transforms, and other small things.
 FIXED_BYTES = 1_000_000
+
+
+def complete_auto_mask_params(auto_mask_params, wide_field=False):
+    """The parameters of an automatic mask with the defaults of those that are left out.
+
+    Parameters
+    ----------
+    auto_mask_params : dict
+        As the imagers take them.
+    wide_field : bool, optional
+        The run has beam models: the defaults of :data:`WIDE_FIELD_AUTO_MASK` come before
+        those of :data:`AUTO_MASK_DEFAULTS`.
+
+    Returns
+    -------
+    dict
+        A new one, with each key of :data:`AUTO_MASK_DEFAULTS`.
+    """
+    of_wide_field = WIDE_FIELD_AUTO_MASK if wide_field else {}
+    return {**AUTO_MASK_DEFAULTS, **of_wide_field, **auto_mask_params}
 
 
 def auto_mask_bytes(
@@ -93,7 +113,7 @@ def auto_mask_bytes(
     int
         Bytes.
     """
-    params = {**AUTO_MASK_DEFAULTS, **(auto_mask_params or {})}
+    params = complete_auto_mask_params(auto_mask_params or {})
     plane = tuple(residual_shape[-2:])
     pixels = math.prod(plane)
     masks = 5 * pixels + math.prod(residual_shape)  # up to five of the plane at a time
@@ -126,7 +146,7 @@ def _sidelobe_fraction(sidelobe, params):
     if params["sidelobe_threshold"] is not None:
         return params["sidelobe_threshold"] * sidelobe
     beam_fraction = max(params["min_beam_fraction"], _SMALLEST_BEAM_FRACTION)
-    return min(_SIDELOBE_THRESHOLD * sidelobe, math.exp(-2.0 * beam_fraction))
+    return min(SIDELOBE_THRESHOLD * sidelobe, math.exp(-2.0 * beam_fraction))
 
 
 def _warn_when_unresolved_sources_are_pruned(sidelobe, params):
@@ -594,7 +614,7 @@ def make_auto_mask(
         check_primary_beam_limit(primary_beam_limit)
         fft.check_fft_backend(fft_backend)
 
-    params = {**AUTO_MASK_DEFAULTS, **auto_mask_params}
+    params = complete_auto_mask_params(auto_mask_params)
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {"mask": "MASK"}
     group, image_data_group_out = create_data_groups_in_and_out(

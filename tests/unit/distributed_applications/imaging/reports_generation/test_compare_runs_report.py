@@ -437,6 +437,10 @@ def test_what_is_different_between_the_runs(tmp_path):
     parameters = second["report_arguments"]["parameters"]
     parameters |= {"gridder": "anti_alias", "single_precision_image": True}
     parameters["cycle_control_params"]["gain"] = 0.2
+    # The automatic mask has other levels with beam models of the antennas.
+    parameters["beam_models"] = []
+    for run in (first, second, third):
+        run["report_arguments"]["parameters"]["auto_mask_params"] = {}
     second["deconvolution"] = deconvolution_record(2, n_cycles=5)
     second["image_statistics"]["sky_model"]["sum"][:, 0] = 100.0
     # A run that did not record its parameters is no other run for that.
@@ -466,6 +470,9 @@ def test_what_is_different_between_the_runs(tmp_path):
     assert different["w term"]["'A' and 'C'"].startswith("corrected")
     assert set(same["Pixels"]) == {"all"} and not set(different) & set(same)
     assert set(results["Deconvolver"]) == {"'A', 'B' and 'C'", "'D'"}
+    mask = different["Clean mask"]
+    assert "3 \N{MULTIPLICATION SIGN} the largest sidelobe" in mask["'A' and 'C'"]
+    assert "2 \N{MULTIPLICATION SIGN} the largest sidelobe" in mask["'B'"]
     assert set(results["Channel of these numbers"]) == {"all"}
     noise = results["Noise of the restored image"]
     assert noise["'A', 'B' and 'D'"] == "that of the residual"
@@ -478,6 +485,7 @@ def test_what_is_different_between_the_runs(tmp_path):
             ("gridder", "'w_projection'", "'anti_alias'"),
             ("cycle_control_params.gain", "0.1", "0.2"),
             ("single_precision_image", "not given", "True"),
+            ("beam_models", "not given", "[]"),
         )
     }
 

@@ -271,18 +271,37 @@ def deconvolver_text(parameters):
     return text
 
 
-def _automatic_mask_text(auto_mask_params):
-    """The thresholds of the automatic mask in words."""
+def _automatic_mask_text(parameters):
+    """The thresholds of the automatic mask in words, and which signs it takes."""
     from astroviper.processing_functions.image_analysis.make_auto_mask import (
-        AUTO_MASK_DEFAULTS,
+        SIDELOBE_THRESHOLD,
+        complete_auto_mask_params,
     )
 
-    params = {**AUTO_MASK_DEFAULTS, **auto_mask_params}
+    params = complete_auto_mask_params(
+        parameters["auto_mask_params"],
+        wide_field=parameters.get("beam_models") is not None,
+    )
     times = "\N{MULTIPLICATION SIGN}"
+    negative_threshold = params["negative_threshold"]
+    if negative_threshold is None:
+        signs = "positive emission in I, both signs in Q, U and V"
+    elif negative_threshold:
+        signs = f"negative emission above {negative_threshold:g} {times} the noise, too"
+    else:
+        signs = "only positive emission"
+    sidelobe_threshold, residual = params["sidelobe_threshold"], "largest residual"
+    if sidelobe_threshold is None:
+        # Then the residual is the largest one of the signs that the mask takes.
+        sidelobe_threshold = SIDELOBE_THRESHOLD
+        if negative_threshold is None:
+            residual += " (in Stokes I of the largest positive one)"
+        elif not negative_threshold:
+            residual = "largest positive residual"
     return (
         f"automatic: what is above {params['noise_threshold']:g} {times} the noise and "
-        f"{params['sidelobe_threshold']:g} {times} the largest sidelobe, grown down to "
-        f"{params['low_noise_threshold']:g} {times} the noise"
+        f"above {sidelobe_threshold:g} {times} the largest sidelobe of the {residual}, "
+        f"grown down to {params['low_noise_threshold']:g} {times} the noise; {signs}"
     )
 
 
@@ -318,7 +337,7 @@ def method_rows(images, parameters, is_deconvolved=True):
     elif parameters.get("clean_mask") is not None:
         mask = f"given: {parameters['clean_mask']}"
     elif parameters.get("auto_mask_params") is not None:
-        mask = _automatic_mask_text(parameters["auto_mask_params"])
+        mask = _automatic_mask_text(parameters)
     else:
         mask = f"none: {searched_area(parameters)}"
     continuum = []
