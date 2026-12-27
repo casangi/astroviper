@@ -99,6 +99,7 @@ class FindContinuumUltraLayout(NamedTuple):
     value_dtypes: dict  # {"sky": ..., "primary_beam": ...} dtype names
     read_unit_planes: int  # channels of a read unit within a task
     flat_sky: bool
+    beam_tile_rows: int  # height of one spatial read unit of the primary beam
 
 
 class PassRecord(NamedTuple):
@@ -271,6 +272,7 @@ def plan_find_continuum_ultra_layout(
         tile_shape=tuple(sky.chunks[-2:]),
         value_dtypes={role: array.dtype.name for role, array in arrays.items()},
         flat_sky=flat_noise_needs_beam(sky.attrs),
+        beam_tile_rows=arrays["primary_beam"].chunks[-2],
         read_unit_planes=min(
             sky.chunks[1], max(map(len, chunks["data_chunks"].values()))
         ),
@@ -289,6 +291,7 @@ def plan_find_continuum_ultra_layout(
             False,
             0.0,
             layout.read_unit_bytes,
+            beam_tile_rows=layout.beam_tile_rows,
         ),
         layout.memory_per_thread_bytes,
     )
@@ -436,6 +439,7 @@ def run_first_round_pass(
             compute_moments,
             0.0,
             layout.read_unit_bytes,
+            beam_tile_rows=None if compute_masks else layout.beam_tile_rows,
         ),
         layout,
     )
@@ -572,7 +576,8 @@ def run_spectrum_pass(
     if scaled_mad:
         regions["SCALED_MAD_REGION"] = spectrum_regions.scaled_mad_region
     levels = spectrum_regions.scaled_mad_primary_beam_levels
-    read_primary_beam = layout.flat_sky or (scaled_mad and levels is not None)
+    normalize_by_beam_level = scaled_mad and levels is not None
+    read_primary_beam = layout.flat_sky or normalize_by_beam_level
     pass_kind = "spectrum"
     planes_per_batch, task_bytes = plan_planes_per_batch(
         lambda planes: find_continuum_ultra_task_bytes(
@@ -586,6 +591,7 @@ def run_spectrum_pass(
             False,
             _gather_fraction(regions),
             layout.read_unit_bytes,
+            beam_tile_rows=None if normalize_by_beam_level else layout.beam_tile_rows,
         ),
         layout,
     )
@@ -729,6 +735,7 @@ def run_selection_moments_pass(
             True,
             _gather_fraction(regions),
             layout.read_unit_bytes,
+            beam_tile_rows=layout.beam_tile_rows,
         ),
         layout,
     )

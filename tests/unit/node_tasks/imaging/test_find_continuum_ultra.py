@@ -574,6 +574,44 @@ def test_first_round_phases_count_the_reader_once(cube, tmp_path, monkeypatch):
     assert row["T_read_masks"] > 22 * 0.02
 
 
+def test_conversion_reads_one_beam_tile_row_at_a_time(tmp_path, monkeypatch):
+    from astroviper.node_tasks.imaging.find_continuum_ultra import (
+        _apply_beam_by_tile_row,
+    )
+    from astroviper.utils.io import chunk_io
+
+    # A final partial tile row, two frequency chunks and a skipped spatial tile.
+    shape = (1, 3, 1, 7, 5)
+    sky = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    beam = 0.1 + sky.astype(np.float64) / 200
+    beam[..., -1, 0] = np.nan
+    path = str(tmp_path / "PRIMARY_BEAM")
+    zarr.create_array(path, data=beam, chunks=(1, 2, 1, 3, 3), dimension_names=DIMS)
+    mask = np.ones((1, 2, 1, 3, 2), dtype=bool)
+    mask[0, 1, 0, 1, 1] = False
+    region = {"frequency": slice(0, 3), "polarization": slice(0, 1)}
+    full_beam, _ = chunk_io.read_array_region(path, region, mask)
+    expected = np.multiply(sky, full_beam, out=sky.copy())
+    read = chunk_io.read_array_region
+    rows = []
+
+    def read_strip(path, region, mask, counters, out, **kwargs):
+        assert out.shape[-2] <= 3
+        rows.append(region["l"])
+        return read(path, region, mask, counters, out, **kwargs)
+
+    monkeypatch.setattr(chunk_io, "read_array_region", read_strip)
+    counters = {"planes": 0}
+    _apply_beam_by_tile_row(
+        path, sky, {"sky_convention": "flat_sky"}, region, mask, 3, beam.dtype, counters
+    )
+    np.testing.assert_array_equal(sky, expected)
+    assert rows == [slice(0, 3), slice(3, 6), slice(6, 7)]
+    assert counters["planes"] == 3
+    assert counters["units_read"] == mask.sum()
+    assert counters["units_skipped"] == 1
+
+
 def test_the_reader_decodes_one_read_unit_at_a_time(cube, tmp_path, monkeypatch):
     """The task's memory bound holds one read unit being decoded: the reader
     reads the inner chunks of a shard one at a time."""
@@ -1332,6 +1370,10 @@ def test_task_memory_counts_its_terms():
     )
     assert task_bytes(sky_itemsize=8) - base == 2 * 4 * 4 * n * n
     assert task_bytes(read_primary_beam=True) - base == 2 * 4 * 4 * n * n
+    assert (
+        task_bytes(read_primary_beam=True, beam_tile_rows=23) - base == 4 * 23 * n * 4
+    )
+    assert task_bytes(beam_tile_rows=23) == base
     assert task_bytes(n_regions=2) - base == 2 * n * n
     assert task_bytes(moments=True) - base == 12 * n * n
     assert (

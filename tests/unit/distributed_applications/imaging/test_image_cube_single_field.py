@@ -1216,11 +1216,10 @@ def test_continuum_selection_on_published_cube(tmp_path, threaded_dask):
         np.testing.assert_array_equal(
             result["continuum_channel_ranges"], expected["continuum_channel_ranges"]
         )
-        np.testing.assert_allclose(
-            result["diagnostics"]["mean_spectrum"],
-            expected["diagnostics"]["mean_spectrum"],
-            rtol=1e-12,
-        )
+        for name in ("mean_spectrum", "spectrum"):
+            np.testing.assert_array_equal(
+                result["diagnostics"][name], expected["diagnostics"][name]
+            )
     np.testing.assert_array_equal(
         zarr.open_group(original, mode="r")[roles["sky"]][:], published
     )

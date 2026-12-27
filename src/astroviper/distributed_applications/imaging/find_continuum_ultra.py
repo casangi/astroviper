@@ -456,6 +456,9 @@ def find_continuum_ultra(
                 True,
                 0.0,
                 layout.read_unit_bytes,
+                beam_tile_rows=layout.beam_tile_rows
+                if store_inputs is not None
+                else None,
             ),
             layout.memory_per_thread_bytes,
         )

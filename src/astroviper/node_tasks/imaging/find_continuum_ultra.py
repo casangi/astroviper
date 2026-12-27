@@ -1161,6 +1161,8 @@ def find_continuum_ultra_task_bytes(
     moments: bool,
     gather_fraction: float,
     read_unit_bytes: int,
+    *,
+    beam_tile_rows: int | None = None,
 ) -> int:
     """Memory bound of a frequency task of find_continuum_ultra.
 
@@ -1188,8 +1190,7 @@ def find_continuum_ultra_task_bytes(
     sky_itemsize, primary_beam_itemsize : int
         Bytes per voxel of the residual and of the primary beam.
     read_primary_beam : bool
-        The task reads the primary beam (the first round without a store, a
-        spectrum pass with primary-beam levels).
+        The task reads the beam for masks, spectrum normalization or flat-noise conversion.
     n_regions : int
         Two-dimensional regions of the task.
     moments : bool
@@ -1198,6 +1199,10 @@ def find_continuum_ultra_task_bytes(
         Largest fraction of a plane that a masked reduction gathers.
     read_unit_bytes : int
         Decoded bytes of the largest read unit of the arrays the task reads.
+    beam_tile_rows : int or None, optional
+        Height of a tile in pixels when only the reader uses the beam to convert
+        flat-sky pixels. Its single scratch buffer holds one tile row per channel
+        in the batch. With None a pass that uses the beam keeps both full batches.
 
     Returns
     -------
@@ -1212,17 +1217,24 @@ def find_continuum_ultra_task_bytes(
     if pass_kind not in _PASS_KINDS:
         raise ValueError(f"pass_kind is one of {_PASS_KINDS}, not {pass_kind!r}")
     pixels = n_l * n_m
-    plane_bytes = sky_itemsize + (primary_beam_itemsize if read_primary_beam else 0)
+    keep_beam = read_primary_beam and beam_tile_rows is None
+    plane_bytes = sky_itemsize + (primary_beam_itemsize if keep_beam else 0)
+    beam_scratch = 0
+    if read_primary_beam and beam_tile_rows is not None:
+        beam_scratch = (
+            planes_per_batch * min(n_l, beam_tile_rows) * n_m * primary_beam_itemsize
+        )
     spectrum = pass_kind == "spectrum"
     packed_bytes = (1 + spectrum) * n_l * -(-n_m // 8)
     if pass_kind == "first_round":
-        bool_planes = 1 + 2 * moments + 2 * read_primary_beam
+        bool_planes = 1 + 2 * moments + 2 * keep_beam
     else:
         bool_planes = 2 + spectrum
     value_bytes = 8 + sky_itemsize
     return int(
         _TASK_BASELINE_BYTES
         + 2 * planes_per_batch * (plane_bytes * pixels + packed_bytes)
+        + beam_scratch
         + (bool_planes + n_regions) * pixels
         + value_bytes * pixels * moments
         + value_bytes * gather_fraction * pixels
@@ -1256,6 +1268,34 @@ def find_continuum_ultra_merge_task_bytes(tile_pixels: int, n_slots: int) -> int
     return int(_TASK_BASELINE_BYTES + (16 * partials + 17) * tile_pixels)
 
 
+def _apply_beam_by_tile_row(
+    path, sky, attrs, region, chunk_mask, tile_rows, dtype, counters
+):
+    """Convert a sky batch in place with one reusable row of spatial beam tiles."""
+    from astroviper.utils.io.chunk_io import read_array_region
+
+    n_l, n_m = sky.shape[-2:]
+    n_tiles = -(-n_l // tile_rows)
+    chunk_mask = np.broadcast_to(
+        chunk_mask, (*chunk_mask.shape[:-2], n_tiles, chunk_mask.shape[-1])
+    )
+    scratch = np.empty((*sky.shape[:-2], min(tile_rows, n_l), n_m), dtype=dtype)
+    for tile, start in enumerate(range(0, n_l, tile_rows)):
+        rows = slice(start, min(start + tile_rows, n_l))
+        strip = sky[..., rows, :]
+        beam = scratch[..., : strip.shape[-2], :]
+        read_array_region(
+            path,
+            {**region, "l": rows},
+            chunk_mask[..., tile : tile + 1, :],
+            counters,
+            beam,
+            concurrency=1,
+        )
+        flat_noise_image(strip, beam, sky_attrs=attrs, out=strip)
+    counters["planes"] += sky.shape[1]
+
+
 def _stream_batches(
     paths,
     polarization_index,
@@ -1287,7 +1327,8 @@ def _stream_batches(
     batch's tile occupancy per mask name, the stored one of ``stored_masks``.
     With ``make_masks``, the masks and their tile occupancy are instead
     ``make_masks(primary_beam, channels)`` of the primary beam, read before
-    the residual.
+    the residual. If only the flat-noise conversion needs the beam, the
+    reader multiplies the sky buffer in place one spatial tile row at a time.
 
     Yields
     ------
@@ -1305,7 +1346,8 @@ def _stream_batches(
     arrays = {role: _open_array(path) for role, path in paths.items()}
     cube = arrays["sky"]
     attrs = dict(cube.attrs)
-    if flat_noise_needs_beam(attrs) and make_masks is None:
+    stream_beam = "primary_beam" in arrays and "primary_beam" not in role_tiles
+    if flat_noise_needs_beam(attrs) and not stream_beam and make_masks is None:
         # Every sky tile needs its beam, including tiles outside the MAD region.
         role_tiles = dict(role_tiles, primary_beam=role_tiles["sky"])
     n_time, _, _, n_l, n_m = cube.shape
@@ -1351,10 +1393,10 @@ def _stream_batches(
     span = max((batch[-1] - batch[0] + 1 for batch in batches), default=0)
     buffers = {
         role: [
-            np.empty((n_time, span, 1, n_l, n_m), dtype=array.dtype)
+            np.empty((n_time, span, 1, n_l, n_m), dtype=arrays[role].dtype)
             for _ in range(min(2, len(batches)))
         ]
-        for role, array in arrays.items()
+        for role in role_tiles
     }
 
     def read(batch, index):
@@ -1393,18 +1435,33 @@ def _stream_batches(
                 masks_seconds = time.perf_counter() - masks_start
             used = tiles_of(tiles)
             used = wanted if used is None else used & wanted
+            chunk_mask = np.logical_or.reduceat(used, starts, axis=0)[None, :, None]
             data[role] = read_array_region(
                 paths[role],
                 region,
-                np.logical_or.reduceat(used, starts, axis=0)[None, :, None],
+                chunk_mask,
                 counters[role],
                 buffers[role][index][:, : channels.size],
                 concurrency=1,
             )[0]
             counters[role]["planes"] += channels.size
-        flat_noise_image(
-            data["sky"], data.get("primary_beam"), sky_attrs=attrs, out=data["sky"]
-        )
+            if stream_beam:
+                # The only buffered role is sky. Apply the beam over its selected tiles.
+                beam = arrays["primary_beam"]
+                _apply_beam_by_tile_row(
+                    paths["primary_beam"],
+                    data["sky"],
+                    attrs,
+                    region,
+                    chunk_mask,
+                    beam.chunks[-2],
+                    beam.dtype,
+                    counters["primary_beam"],
+                )
+        if "primary_beam" in data:
+            flat_noise_image(
+                data["sky"], data["primary_beam"], sky_attrs=attrs, out=data["sky"]
+            )
         reader_seconds["T_read"] += time.perf_counter() - start - masks_seconds
         reader_seconds["T_read_masks"] += masks_seconds
         return data
