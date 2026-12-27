@@ -194,21 +194,49 @@ _RESTORE_ARRAYS_TARGET_BEAM_DOC = (
 
 _COMMON_BEAM_TARGET_BEAM_DOC = "The target ``[major, minor, pa]`` in radians."
 
+_RESTORING_BEAM_DOC = (
+    "``None`` restores each plane with its own PSF fit [CASA ``tclean``\n"
+    "``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle\n"
+    "in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,\n"
+    "``|pa| <= pi``) restores every plane to that beam as ``tclean`` does\n"
+    "since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak\n"
+    "target beam, and the residual with the Gaussian that takes the plane's\n"
+    "PSF beam to the target, times the ratio of the beam areas, so it is in\n"
+    "Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF\n"
+    "beam the target does not contain, or that has no PSF fit, keeps its\n"
+    "residual unconvolved and unscaled, as ``tclean`` does, and is named in a\n"
+    "warning. The continuum imager refuses a target that does not contain its\n"
+    "PSF beam, and any target when its PSF fit failed, right after that fit\n"
+    "in its first imaging cycle: the residual update has run, but no model\n"
+    "update. With primary-beam correction a restore cutoff below 1e-3 is\n"
+    "refused (``primary_beam_limit``; in cube imaging that of\n"
+    "``cycle_control_params``, where 0 restores at 0.2): in the transform to\n"
+    "the target, the float32 rounding of the residual divided by the primary\n"
+    "beam, large near its nulls, would spread over the corrected image. The\n"
+    "beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For\n"
+    "``tclean``'s ``restoringbeam='common'``, see\n"
+    ":func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`."
+)
+# What a larger clean beam does to the flux that is still in the residual.
+_TAYLOR_SKY_LARGER_BEAM_DOC = (
+    "The convolution of the residual lowers a source in the high image channels,\n"
+    "whose PSFs are small, more than in the low ones. The Taylor terms of the\n"
+    "residual allow for it, so a point source has its spectral index there too.\n"
+    "Extended emission does not: in the residual it has the resolution of each\n"
+    "channel, also without a ``restoring_beam``, and its index is too steep. The\n"
+    "beam should be small against the primary beam: at half power the index of a\n"
+    "point source in the residual was wrong by 0.01 for a fifteenth of the\n"
+    "primary beam, and by 0.1 for a fifth."
+)
 _TAYLOR_SKY_TARGET_BEAM_DOC = (
     "``None`` (default): the clean beam is the fit to the PSF. ``[major, minor,\n"
     "pa]`` (FWHM and position angle in radians, as ``BEAM_FIT_PARAMS``;\n"
     "``major >= minor > 0``, ``|pa| <= pi``): the model is convolved with this\n"
     "beam, and the residual with the Gaussian that takes the PSF beam to it,\n"
-    "times the ratio of the beam areas. That lowers a source in the high image\n"
-    "channels, whose PSFs are small, more than in the low ones. The Taylor\n"
-    "terms of the residual allow for it, so a point source has its spectral\n"
-    "index there too. Extended emission does not: in the residual it has the\n"
-    "resolution of each channel, also without a ``restoring_beam``, and its\n"
-    "index is too steep. The beam should be small against the primary beam: at\n"
-    "half power the index of a point source in the residual was wrong by 0.01\n"
-    "for a fifteenth of the primary beam, and by 0.1 for a fifth. A beam that\n"
-    "does not contain the PSF beam, or a PSF without a fit, leaves the\n"
-    "residual as it is, with a warning. With\n"
+    "times the ratio of the beam areas.\n"
+    + _TAYLOR_SKY_LARGER_BEAM_DOC
+    + "\nA beam that does not contain the PSF beam, or a PSF without a fit, leaves\n"
+    "the residual as it is, with a warning. With\n"
     "primary-beam correction a ``primary_beam_limit`` below 1e-3 is refused:\n"
     "the rounding errors of the residual, large where they are divided by a\n"
     "small primary beam, would spread over the image. The beam is recorded as\n"
@@ -2263,29 +2291,27 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``primary_beam_limit`` are blanked with NaN. Imaging workflows use this\n"
         "selector only when ``restore=True``."
     ),
-    "restoring_beam": (
-        "``None`` restores each plane with its own PSF fit [CASA ``tclean``\n"
-        "``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle\n"
-        "in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,\n"
-        "``|pa| <= pi``) restores every plane to that beam as ``tclean`` does\n"
-        "since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak\n"
-        "target beam, and the residual with the Gaussian that takes the plane's\n"
-        "PSF beam to the target, times the ratio of the beam areas, so it is in\n"
-        "Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF\n"
-        "beam the target does not contain, or that has no PSF fit, keeps its\n"
-        "residual unconvolved and unscaled, as ``tclean`` does, and is named in a\n"
-        "warning. The continuum imager refuses a target that does not contain its\n"
-        "PSF beam, and any target when its PSF fit failed, right after that fit\n"
-        "in its first imaging cycle: the residual update has run, but no model\n"
-        "update. With primary-beam correction a restore cutoff below 1e-3 is\n"
-        "refused (``primary_beam_limit``; in cube imaging that of\n"
-        "``cycle_control_params``, where 0 restores at 0.2): in the transform to\n"
-        "the target, the float32 rounding of the residual divided by the primary\n"
-        "beam, large near its nulls, would spread over the corrected image. The\n"
-        "beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For\n"
-        "``tclean``'s ``restoringbeam='common'``, see\n"
-        ":func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`."
+    "restoring_beam": _RESTORING_BEAM_DOC,
+    "image_continuum_single_field.restoring_beam": (
+        _RESTORING_BEAM_DOC + "\n"
+        "With ``beam_models`` a target that does not contain the PSF beam is refused\n"
+        "after the setup, before the first residual update.\n"
+        + _TAYLOR_SKY_LARGER_BEAM_DOC
     ),
+    **{
+        f"{function}.restoring_beam": (
+            "For an imager with beam models: the ``restoring_beam`` of the images, of which\n"
+            "the setup reads only whether there is one. Then it also makes all\n"
+            "``2 n_taylor_terms - 1`` orders of the point spread function for an image with\n"
+            "regions (``psf_region_size``), as the restoration needs them. ``None``\n"
+            "(default): the clean beam is the fit to the PSF."
+        )
+        for function in (
+            "ImagerContinuum.imaging_setup",
+            "continuum_wide_field_setup",
+            "continuum_wide_field_setup_node",
+        )
+    },
     "psf_fitting_method": (
         'Beam-fit algorithm for the PSF: ``"astroviper"`` (default) or\n'
         '``"casa"``, the C++ port of CASA\'s ``StokesImageUtil::FitGaussianPSF``\n'

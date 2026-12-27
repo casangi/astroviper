@@ -3100,6 +3100,16 @@ def image_continuum_single_field(
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+        With ``beam_models`` a target that does not contain the PSF beam is refused
+        after the setup, before the first residual update.
+        The convolution of the residual lowers a source in the high image channels,
+        whose PSFs are small, more than in the low ones. The Taylor terms of the
+        residual allow for it, so a point source has its spectral index there too.
+        Extended emission does not: in the residual it has the resolution of each
+        channel, also without a ``restoring_beam``, and its index is too steep. The
+        beam should be small against the primary beam: at half power the index of a
+        point source in the residual was wrong by 0.01 for a fifteenth of the
+        primary beam, and by 0.1 for a fifth.
 
     gridding_kernel_params : dict, optional
         The gridding convolution kernel the gridder and degridder use:

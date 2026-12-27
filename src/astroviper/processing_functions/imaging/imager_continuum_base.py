@@ -87,6 +87,7 @@ class ImagerContinuum(Imager):
         beam_params=None,
         taylor_setup_sums_xds=None,
         psf_region_size=None,
+        restoring_beam=None,
     ):
         """Prepare the static products of one continuum partition.
 
@@ -372,7 +373,14 @@ class ImagerContinuum(Imager):
         psf_region_size : float or None, optional
             For an imager with beam models: the largest side of the regions of the image
             that have point spread functions of their own, in rad. The point spread
-            function of the image then has only order 0. ``None`` (default) for no regions.
+            function of the image then has only order 0 without a ``restoring_beam``.
+            ``None`` (default) for no regions.
+        restoring_beam : list of float or None, optional
+            For an imager with beam models: the ``restoring_beam`` of the images, of which
+            the setup reads only whether there is one. Then it also makes all
+            ``2 n_taylor_terms - 1`` orders of the point spread function for an image with
+            regions (``psf_region_size``), as the restoration needs them. ``None``
+            (default): the clean beam is the fit to the PSF.
 
         Returns
         -------

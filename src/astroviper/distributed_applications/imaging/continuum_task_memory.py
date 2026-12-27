@@ -337,7 +337,7 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
         The parameters of the application: ``image_params``, ``gridder``, ``deconvolver``,
         ``cycle_control_params`` with ``psf_region_size``, ``imaging_weights_params``,
         ``clean_mask_array`` (the mask of the user or ``None``), ``auto_mask_params``,
-        ``restore``, ``restoration_output``,
+        ``restore``, ``restoration_output``, ``restoring_beam``,
         ``single_precision_image``, ``processing_function_threads``, ``fft_backend`` and
         ``kernels``.
     n_correlations : int
@@ -376,7 +376,8 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
     # The sums of a residual update, and of the setup: the orders of the point spread function
     # and the response.
     sums = real * n_terms * n_plane * pixels
-    n_orders = 1 if has_regions else 2 * n_terms - 1
+    has_one_order = has_regions and config["restoring_beam"] is None
+    n_orders = 1 if has_one_order else 2 * n_terms - 1
     setup_sums = real * (n_orders + 1) * pixels
     n_uv = padded_grid_size(image_shape, config["image_params"].get("fft_padding", 1.2))
     gridding, sampling = _gridding_bytes(config, image_shape, n_uv, n_correlations)

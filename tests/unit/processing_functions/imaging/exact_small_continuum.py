@@ -166,16 +166,19 @@ def write_wide_field(
     models=SCALING_BEAM_MODELS,
     name="frequency",
     effects=None,
+    stretch=1.0,
 ):
     """Write :data:`WIDE_FIELD` as the VLA sees it, and its beam models.
 
     ``measurement_sets`` has the name, the frequencies in equal steps and the number of
     integrations of each one. Antennas with an odd number on their arm have the second beam
     model and another dish diameter. ``name`` is the variable of the Taylor terms, and
-    ``effects`` are those of :func:`.exact_small_field.write_measurement_set`. Returns the
-    arguments of ``image_continuum_single_field``.
+    ``effects`` and ``stretch`` are those of :func:`.exact_small_field.write_measurement_set`.
+    The pixels are ``stretch`` times as small. Returns the arguments of
+    ``image_continuum_single_field``.
     """
     ps_store = str(folder / "wide_field.ps.zarr")
+    geometry = {**WIDE_FIELD, "cell": WIDE_FIELD["cell"] / stretch}
     names = ["N01", "N02", "N03", "N04", "W01", "W02", "W03", "E02", "E03"]
     beam_model_map = {name: int(name[1:]) % 2 for name in names}
     for ms_name, frequency, n_time in measurement_sets:
@@ -186,11 +189,10 @@ def write_wide_field(
             np.asarray(frequency),
             n_time,
             models=models,
-            sources_at=sources_of_channel(
-                sources, field.VLA_CENTER, name, **WIDE_FIELD
-            ),
+            sources_at=sources_of_channel(sources, field.VLA_CENTER, name, **geometry),
             effects=effects,
-            **WIDE_FIELD,
+            stretch=stretch,
+            **geometry,
         )
     zarr.consolidate_metadata(ps_store)
     frequency = np.unique(np.concatenate([nu for _, nu, _ in measurement_sets]))
@@ -203,7 +205,7 @@ def write_wide_field(
             frequency,
             field.VLA_CENTER,
             taylor_variable=name,
-            **WIDE_FIELD,
+            **geometry,
         ),
         "imaging_weights_params": {"weighting": "natural"},
         "cycle_control_params": CYCLE_CONTROLS,

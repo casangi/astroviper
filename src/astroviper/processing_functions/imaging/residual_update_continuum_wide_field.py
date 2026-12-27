@@ -32,6 +32,7 @@ def continuum_wide_field_setup(
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder="anti_alias",
+    restoring_beam=None,
     log_warnings=True,
 ):
     """Make what the residual updates need from the weights and the beams of one image channel.
@@ -302,6 +303,12 @@ def continuum_wide_field_setup(
         the image: give it in ``sky_components``, or image a single field with
         ``"w_projection"`` and a low ``primary_beam_limit``. Their normalization is
         the sum of the imaging weights.
+    restoring_beam : list of float or None, optional
+        For an imager with beam models: the ``restoring_beam`` of the images, of which
+        the setup reads only whether there is one. Then it also makes all
+        ``2 n_taylor_terms - 1`` orders of the point spread function for an image with
+        regions (``psf_region_size``), as the restoration needs them. ``None``
+        (default): the clean beam is the fit to the PSF.
     log_warnings : bool, optional
         Whether an image with ``beam_models`` logs its warnings on the data and on the
         images. Default ``True``. ``False`` is for a caller with a part of the
@@ -391,6 +398,7 @@ def continuum_wide_field_setup(
         beam_params=beam_params,
         taylor_setup_sums_xds=taylor_setup_sums_xds,
         psf_region_size=cycle_control_params.get("psf_region_size"),
+        restoring_beam=restoring_beam,
     )
     return pd.concat(
         [pd.DataFrame({"task_id": [task_id]}), timing_df], axis=1

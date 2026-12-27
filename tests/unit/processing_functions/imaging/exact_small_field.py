@@ -521,6 +521,7 @@ def write_measurement_set(
     cell=CELL,
     sources_at=None,
     effects=None,
+    stretch=1.0,
 ):
     """One Measurement Set v4 of a stored field. ``beam_model_map`` has the names of its
     antennas, and ``phase_center`` ``[n_time, 2]`` (rad) is that of each time. All antennas
@@ -528,9 +529,16 @@ def write_measurement_set(
     function of the frequency, takes the place of ``sources``, whose flux densities are those
     of the two image channels. ``effects``, the options ``channel_width`` and
     ``integration_time`` of :func:`exact_interferometer.mueller_terms`, are those of an array
-    with the velocity of the VLA. Without them it is at rest."""
+    with the velocity of the VLA. Without them it is at rest. The antennas stand ``stretch``
+    times as far from each other as in the configuration D."""
     antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
     antenna_xds = antenna_xds.sel(antenna_name=list(beam_model_map))
+    if stretch != 1.0:
+        position = antenna_xds.ANTENNA_POSITION
+        middle = position.mean("antenna_name")
+        antenna_xds["ANTENNA_POSITION"] = position.copy(
+            data=(middle + stretch * (position - middle)).transpose(*position.dims)
+        )
     n_antenna = len(beam_model_map)
     numbers = np.array(list(beam_model_map.values()))
     receptor_angle = np.array([0.7, -1.2])[numbers]

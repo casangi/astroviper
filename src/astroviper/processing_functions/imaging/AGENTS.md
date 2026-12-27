@@ -128,7 +128,9 @@ parameters. `transform_polarization_basis` converts between the two.
   `normalization_at_restoring_beam` has the matrices for them and for their noise, from the
   values that the PSFs of the image have at their centre after the same convolution
   (`peaks_at_restoring_beam`). Without this the index of a source that is only in the
-  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times.
+  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times. It needs all
+  Taylor orders of these PSFs, of which the setup of an image with regions makes only the
+  first if it gets no `restoring_beam`.
 
 ## The exact PSF subtraction
 

@@ -466,6 +466,7 @@ BEAMS_OF_THE_SETUP = {
     "beam_params": "refused",
     "taylor_setup_sums_xds": "refused",
     "psf_region_size": "refused",
+    "restoring_beam": "refused",
 }
 # The arguments of each imager method that do not reach a stage function
 # under their own names: "unused"; "refused", every value but ``None`` is an
@@ -621,6 +622,7 @@ NOT_FORWARDED = {
             "image_data_variables_keep": "unused",
             "make_primary_beam_taylor": "unused",
             "input_checked": "read",
+            "restoring_beam": "read",
         },
         "residual_update": {
             "model_uv_xds": "unused",

@@ -50,6 +50,7 @@ def config(n_terms=2, has_regions=True, **options):
         "auto_mask_params": {},
         "restore": True,
         "restoration_output": "both",
+        "restoring_beam": None,
         "single_precision_image": True,
         "processing_function_threads": 2,
         "fft_backend": "scipy",
@@ -62,6 +63,7 @@ def config(n_terms=2, has_regions=True, **options):
     }
 
 
+LARGER_BEAM = {"restoring_beam": [2.4e-4, 2.4e-4, 0.0]}
 # The largest resident memory in MB of one task in each of STAGES, above its process, of runs of
 # image_continuum_single_field with few visibilities and the setting of Dask's workers
 # (MALLOC_TRIM_THRESHOLD_).
@@ -86,6 +88,14 @@ PEAKS = [
         (176.0, 250.3, None, 543.8, 645.4, 462.3),
     ),
     (2048, "IV", {}, (103.5, 149.1, 96.2, 205.2, 207.1, 242.3)),
+    (1024, "IQUV", LARGER_BEAM, (45.3, 61.6, 51.5, 121.8, 116.8, 91.6)),
+    (
+        1024,
+        "IQUV",
+        {**LARGER_BEAM, "n_terms": 3},
+        (61.2, 100.1, 66.1, 145.1, 146.9, 131.7),
+    ),
+    (2048, "IQUV", LARGER_BEAM, (170.2, 217.3, 112.3, 473.9, 350.4, 358.7)),
     (
         1024,
         "IQUV",

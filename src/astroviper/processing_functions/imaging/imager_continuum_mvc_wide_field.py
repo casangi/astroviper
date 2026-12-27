@@ -64,6 +64,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         beam_params=None,
         taylor_setup_sums_xds=None,
         psf_region_size=None,
+        restoring_beam=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup` for one image channel and its data: its point spread function, the matrices of its weights and beams, its part of the primary beam, and what the functions of the regions need of its weights. ``img_xds`` keeps none of them."""
         if not input_checked:
@@ -169,7 +170,10 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
                 taylor_variable=image_params.get(
                     "taylor_variable", WIDE_FIELD_TAYLOR_VARIABLE
                 ),
-                n_psf_taylor_order=None if psf_region_size is None else 1,
+                # A restoring_beam needs all orders, the fit of the clean beam only the first.
+                n_psf_taylor_order=(
+                    None if psf_region_size is None or restoring_beam is not None else 1
+                ),
             )
         add_taylor_setup_sums(
             taylor_setup_sums_xds,

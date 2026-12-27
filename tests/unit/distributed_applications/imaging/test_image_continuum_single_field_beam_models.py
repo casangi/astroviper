@@ -173,3 +173,47 @@ def test_the_record_of_a_run(run, five_sources):
     assert len(measured) == len(stages) - 1  # The sums are added in all of the graphs.
     assert (measured > 0).all()
     assert result["timing_distributed_application"]["T_total"] > 0.0
+
+
+def test_a_larger_restoring_beam_with_regions(tmp_path):
+    """A source that is only in the residual keeps its flux density and its spectral index. For
+    this the setup makes all orders of the point spread function of the image, also where the
+    regions have their own. The antennas are three times as far apart as in the other tests, so
+    that the primary beam is nearly the same in the restoring beam."""
+    pixel, index = (58, 44), -0.7
+    ratio = np.array(continuum.WIDE_BAND) / continuum.REFERENCE_FREQUENCY
+    # The polynomial through the power law in all channels.
+    vandermonde = np.vander(ratio - 1.0, len(ratio), increasing=True)
+    terms = np.linalg.solve(vandermonde, ratio**index)
+    stokes = np.array([1.0, 0.1, -0.05, 0.02])
+    arguments = continuum.write_wide_field(
+        tmp_path,
+        ((pixel, np.multiply.outer(terms, stokes)),),
+        n_taylor_terms=3,
+        stretch=3.0,
+    )
+    controls = {**continuum.CYCLE_CONTROLS, "threshold": 10.0}
+    arguments["cycle_control_params"] = {**controls, "psf_region_size": 1.5e-3}
+
+    def image(**options):
+        image_store = str(tmp_path / f"field_{len(options)}.img.zarr")
+        result = image_continuum_single_field(
+            **arguments, image_store=image_store, **options
+        )
+        assert result["n_cycles"] == 0
+        assert result["taylor_terms"]["regions"]["n_psf_region"] > 1
+        return result["image"].load()
+
+    without = image()
+    fitted = without.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.reshape(-1, 3)[0]
+    beam = fitted * [1.3, 1.3, 1.0]
+    larger = image(restoring_beam=beam.tolist())
+    found = larger.BEAM_FIT_PARAMS_SKY_RESTORED.values.reshape(-1, 3)[0]
+    np.testing.assert_allclose(found, beam)
+    assert [one.sizes["psf_taylor_order"] for one in (without, larger)] == [1, 5]
+    assert larger.ALPHA.values[(0, 0, *pixel)] == pytest.approx(index, abs=0.01)
+    found, expected = (
+        one.SKY_RESTORED_FLAT_SKY.values[(0, 0, slice(None), *pixel)]
+        for one in (larger, without)
+    )
+    np.testing.assert_allclose(found, expected, atol=2e-3)

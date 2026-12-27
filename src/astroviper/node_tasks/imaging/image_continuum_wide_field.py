@@ -94,6 +94,7 @@ def continuum_wide_field_setup_node(
     beam_params=None,
     pointing="pointing_table",
     parallactic_angle_site=None,
+    restoring_beam=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -368,6 +369,12 @@ def continuum_wide_field_setup_node(
         parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
         ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
         axis of an equatorial mount is that of the Earth.
+    restoring_beam : list of float or None, optional
+        For an imager with beam models: the ``restoring_beam`` of the images, of which
+        the setup reads only whether there is one. Then it also makes all
+        ``2 n_taylor_terms - 1`` orders of the point spread function for an image with
+        regions (``psf_region_size``), as the restoration needs them. ``None``
+        (default): the clean beam is the fit to the PSF.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -460,6 +467,7 @@ def continuum_wide_field_setup_node(
             kernels=kernels,
             input_checked=input_checked or position > 0,
             gridder=gridder,
+            restoring_beam=restoring_beam,
             # The application gives one warning for all channels of the run.
             log_warnings=False,
         )

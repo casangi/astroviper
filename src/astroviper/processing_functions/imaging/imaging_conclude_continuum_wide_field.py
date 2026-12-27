@@ -95,16 +95,17 @@ def imaging_conclude_continuum_wide_field(
         pa]`` (FWHM and position angle in radians, as ``BEAM_FIT_PARAMS``;
         ``major >= minor > 0``, ``|pa| <= pi``): the model is convolved with this
         beam, and the residual with the Gaussian that takes the PSF beam to it,
-        times the ratio of the beam areas. That lowers a source in the high image
-        channels, whose PSFs are small, more than in the low ones. The Taylor
-        terms of the residual allow for it, so a point source has its spectral
-        index there too. Extended emission does not: in the residual it has the
-        resolution of each channel, also without a ``restoring_beam``, and its
-        index is too steep. The beam should be small against the primary beam: at
-        half power the index of a point source in the residual was wrong by 0.01
-        for a fifteenth of the primary beam, and by 0.1 for a fifth. A beam that
-        does not contain the PSF beam, or a PSF without a fit, leaves the
-        residual as it is, with a warning. With
+        times the ratio of the beam areas.
+        The convolution of the residual lowers a source in the high image channels,
+        whose PSFs are small, more than in the low ones. The Taylor terms of the
+        residual allow for it, so a point source has its spectral index there too.
+        Extended emission does not: in the residual it has the resolution of each
+        channel, also without a ``restoring_beam``, and its index is too steep. The
+        beam should be small against the primary beam: at half power the index of a
+        point source in the residual was wrong by 0.01 for a fifteenth of the
+        primary beam, and by 0.1 for a fifth.
+        A beam that does not contain the PSF beam, or a PSF without a fit, leaves
+        the residual as it is, with a warning. With
         primary-beam correction a ``primary_beam_limit`` below 1e-3 is refused:
         the rounding errors of the residual, large where they are divided by a
         small primary beam, would spread over the image. The beam is recorded as
