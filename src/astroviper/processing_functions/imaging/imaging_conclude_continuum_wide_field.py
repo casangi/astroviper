@@ -255,16 +255,15 @@ def imaging_conclude_continuum_wide_field(
 def _check(config):
     """The checks of the arguments, a mapping."""
     from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
         check_driver_workflow,
     )
     from astroviper.processing_functions.imaging.config_check.common import (
         configured_imager,
+        continuum_imaging_mode,
     )
 
-    imager = configured_imager(
-        {"imager": config["imager"]}, mode=CONTINUUM_SINGLE_FIELD
-    )
+    mode = continuum_imaging_mode(config["imager"])
+    imager = configured_imager({"imager": config["imager"]}, mode=mode)
     if not imager.uses_beam_models:
         raise ValueError(
             f"The imager {imager.name!r} has no beam models: its conclusion is "
@@ -288,5 +287,5 @@ def _check(config):
                 ],
             },
         },
-        mode=CONTINUUM_SINGLE_FIELD,
+        mode=mode,
     )

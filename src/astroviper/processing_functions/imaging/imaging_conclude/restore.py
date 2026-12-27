@@ -1954,13 +1954,17 @@ def check_continuum_restore_configuration(config, img_xds):
         :func:`restore_continuum_image`, or of an imager's
         ``imaging_conclude`` with the imager's ``continuum_mode``. A
         ``continuum_mode`` of ``None`` is not checked: the restore reads it
-        from the image.
+        from the image. The name of the ``imager`` gives the field layout;
+        without it the image has one field.
     img_xds : xarray.Dataset
         The image to restore; a ``restoring_beam`` must fit its grid.
     """
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
         check_driver_workflow,
+    )
+    from astroviper.processing_functions.imaging.config_check.common import (
+        continuum_imaging_mode,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_deconvolver,
@@ -1969,11 +1973,14 @@ def check_continuum_restore_configuration(config, img_xds):
     deconvolver = config["deconvolver"]
     restoring_beam = config["restoring_beam"]
 
-    check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
+    mode = CONTINUUM_SINGLE_FIELD
+    if config.get("imager") is not None:
+        mode = continuum_imaging_mode(config["imager"])
+    check_deconvolver(deconvolver, mode=mode)
     config = {**config, "restore": True}
     if config["continuum_mode"] is None:
         del config["continuum_mode"]
-    check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
+    check_driver_workflow(config, mode=mode)
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam_within_image,
