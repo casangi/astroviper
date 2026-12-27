@@ -439,7 +439,7 @@ class TestPrimaryBeamCorrectionInRestore:
             corrected[inside], expected[inside], rtol=1e-5, atol=1e-6
         )
         assert np.isnan(corrected[~inside]).all()
-        assert xds.attrs["data_groups"]["restored"]["sky_primary_beam_corrected"] == (
+        assert xds.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"] == (
             "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         )
         assert list(return_df.columns) == ["T_restore", "T_correct_sky_by_primary_beam"]
@@ -639,9 +639,16 @@ def test_cube_restoration_selector_matches_both_products(
             else:
                 np.testing.assert_array_equal(image[name], reference[name])
             assert image[name].dtype == dtype
-    assert image.attrs["data_groups"]["restored"]["sky"] == (
-        "SKY_RESTORED" if apparent else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-    )
+    groups = image.attrs["data_groups"]
+    assert ("restored" in groups) == apparent
+    assert ("primary_beam_corrected_restored" in groups) == corrected
+    if apparent:
+        assert groups["restored"]["sky"] == "SKY_RESTORED"
+    if corrected:
+        assert (
+            groups["primary_beam_corrected_restored"]["sky"]
+            == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+        )
     if not apparent or not consume_model:
         xr.testing.assert_identical(image.SKY_MODEL, model)
 

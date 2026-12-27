@@ -238,11 +238,8 @@ def test_annulus_rms_for_saved_restoration_outputs(tmp_path):
                 assert kept.size > 0
                 reference_rms[index] = np.sqrt(np.mean(kept**2))
             assert (reference_rms > 0).all()
-        if output == "primary_beam_corrected":
-            assert cube.attrs["data_groups"]["restored"]["sky"] == (
-                "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-            )
-        groups = ["restored"]
+        # Default group selection must also work for a corrected-only store.
+        groups = [None]
         if output == "both":
             groups.append("primary_beam_corrected_restored")
         for group in groups:

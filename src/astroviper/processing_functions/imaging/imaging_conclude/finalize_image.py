@@ -359,8 +359,8 @@ def restore_finalized_image(
     image_data_group_in_residual_name, image_data_group_in_model_name : str, optional
         Groups containing the finalized inputs.
     image_data_group_out_restore_name : str, optional
-        Group for the requested restored image. With both, a separate
-        primary_beam_corrected_restored group registers the flat-sky product.
+        Group for the apparent restored image. The corrected image uses
+        ``primary_beam_corrected_restored``.
     apparent_inputs : dict or None, optional
         Temporary apparent inputs from finalize_image_products. Entries are
         consumed during restoration and are not retained in the result. When
@@ -391,6 +391,7 @@ def restore_finalized_image(
         _cube_planes_without_data,
         _residual_to_beam,
         _restored_beam_variable,
+        _restored_sky_groups,
         restore_image_arrays,
     )
     from astroviper.utils.io.planes_without_fit import (
@@ -403,6 +404,9 @@ def restore_finalized_image(
         raise ValueError("Restoration requires finalized flat-sky image products")
     if restoration_output not in ("apparent", "primary_beam_corrected", "both"):
         raise ValueError("Unsupported restoration_output")
+    sky_groups = _restored_sky_groups(
+        restoration_output, image_data_group_out_restore_name
+    )
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam,
@@ -459,15 +463,10 @@ def restore_finalized_image(
         # Keeping them on the imager too pins the residual through both FFTs.
         cube_owner.update(img_xds)
         cube_owner.attrs = img_xds.attrs.copy()
-    restored_names = []
-    if restoration_output in ("primary_beam_corrected", "both"):
-        restored_names.append("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
-    if restoration_output in ("apparent", "both"):
-        restored_names.append("SKY_RESTORED")
     # Finish flat-noise restoration first in the cube imager: its temporary
     # model can become the output, and its residual is released before the
     # flat-sky output and convolution scratch are allocated.
-    order = reversed(restored_names) if consume_cube_inputs else restored_names
+    order = reversed(sky_groups) if consume_cube_inputs else sky_groups
     for name in order:
         is_apparent = name == "SKY_RESTORED"
         consume_model = False
@@ -570,13 +569,8 @@ def restore_finalized_image(
         for k, v in out.attrs["data_groups"][rg].items()
         if k not in ("sky", "date", "description", "beam_fit_params_sky")
     }
-    for name in restored_names:
+    for name, group_name in sky_groups.items():
         is_corrected = name == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-        group_name = (
-            "primary_beam_corrected_restored"
-            if is_corrected and restoration_output == "both"
-            else image_data_group_out_restore_name
-        )
         group = {
             **shared,
             "sky": name,

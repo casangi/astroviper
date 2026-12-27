@@ -157,7 +157,6 @@ imaging_data_variable_data_group_roles = {
         "primary_beam_corrected_restored",
         "sky",
     ),
-    "beam_fit_params_sky_restored": ("restored", "beam_fit_params_sky"),
     "beam_fit_params_sky_residual": ("residual", "beam_fit_params_sky"),
 }
 
@@ -178,9 +177,9 @@ def image_data_groups_for_kept_variables(image_data_variables_keep):
         kept variables. The group layout mirrors what the processing
         functions register on the in-memory per-chunk image dataset
         (``residual`` / ``model`` / ``restored``); kept variables with no
-        data-group membership are skipped. A sole restored image belongs to
-        ``restored``. With both restored products, the corrected image belongs
-        to ``primary_beam_corrected_restored`` instead.
+        data-group membership are skipped. Apparent images belong to ``restored``
+        and corrected images to ``primary_beam_corrected_restored``. Each saved
+        restored image references the restoring beam when it is kept.
     """
     registry = imaging_data_variables_and_dims_double_precision
     data_groups = {}
@@ -189,11 +188,6 @@ def image_data_groups_for_kept_variables(image_data_variables_keep):
         if membership is None:
             continue
         group_name, role = membership
-        if (
-            key == "sky_primary_beam_corrected_restored"
-            and "sky_restored" not in image_data_variables_keep
-        ):
-            group_name = "restored"
         data_groups.setdefault(group_name, {})[role] = registry[key]["name"]
     shared = {
         role: value
@@ -203,13 +197,12 @@ def image_data_groups_for_kept_variables(image_data_variables_keep):
     for name in ("model", "restored", "primary_beam_corrected_restored"):
         if name in data_groups:
             data_groups[name] = {**shared, **data_groups[name]}
-    if (
-        "primary_beam_corrected_restored" in data_groups
-        and "beam_fit_params_sky_restored" in image_data_variables_keep
-    ):
-        data_groups["primary_beam_corrected_restored"]["beam_fit_params_sky"] = (
-            "BEAM_FIT_PARAMS_SKY_RESTORED"
-        )
+    if "beam_fit_params_sky_restored" in image_data_variables_keep:
+        for name in ("restored", "primary_beam_corrected_restored"):
+            if name in data_groups:
+                data_groups[name]["beam_fit_params_sky"] = (
+                    "BEAM_FIT_PARAMS_SKY_RESTORED"
+                )
     return data_groups
 
 

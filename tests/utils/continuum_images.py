@@ -390,19 +390,12 @@ def analyze_restored_for_numerics(image):
     )
 
     public = public_continuum_layout(image)
-    group = (
-        "primary_beam_corrected_restored"
-        if "primary_beam_corrected_restored" in public.attrs["data_groups"]
-        else "restored"
-    )
     products = (
         ("ALPHA", "ALPHA_ERROR", "BETA")
         if public.sizes["frequency_polynomial"] >= 3
         else ("ALPHA", "ALPHA_ERROR")
     )
-    analyzed = spectral_products(
-        public, image_data_group_in_name=group, products=products
-    )
+    analyzed = spectral_products(public, products=products)
     for name in products:
         image[name] = analyzed[name].isel(frequency=0, drop=True)
     return image

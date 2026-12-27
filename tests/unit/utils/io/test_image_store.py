@@ -63,7 +63,9 @@ class TestImageDataGroupsForKeptVariables:
             (["sky_restored"], {"restored": "SKY_RESTORED"}),
             (
                 ["sky_primary_beam_corrected_restored"],
-                {"restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"},
+                {
+                    "primary_beam_corrected_restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+                },
             ),
             (
                 ["sky_restored", "sky_primary_beam_corrected_restored"],
@@ -93,6 +95,11 @@ class TestImageDataGroupsForKeptVariables:
                 expected["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
             assert groups[name] == expected
         assert kept == original
+
+    def test_restoring_beam_alone_does_not_create_a_sky_group(self):
+        assert (
+            image_data_groups_for_kept_variables(["beam_fit_params_sky_restored"]) == {}
+        )
 
     def test_variables_without_membership_are_skipped(self):
         # sky_dirty has no data-group membership; only sky_residual registers.

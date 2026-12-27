@@ -68,7 +68,8 @@ The names of the parameters are the same in all functions:
 
 A function with two groups of the same side adds the role at the end:
 `ms_data_group_in_observed`, `ms_data_group_in_model`. The groups of the image
-are `residual`, `model` and `restored`.
+are `residual`, `model`, `restored` (apparent sky) and
+`primary_beam_corrected_restored` (corrected sky).
 
 ## Polarization
 

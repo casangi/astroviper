@@ -8,7 +8,7 @@ import xarray as xr
 
 def spectral_products(
     img_xds,
-    image_data_group_in_name="restored",
+    image_data_group_in_name="primary_beam_corrected_restored",
     image_data_group_in_residual_name="residual",
     products=("ALPHA", "ALPHA_ERROR"),
 ):
@@ -19,8 +19,7 @@ def spectral_products(
     img_xds : xarray.Dataset
         Public continuum image with flat-sky restored coefficients and residual.
     image_data_group_in_name : str, optional
-        Group whose sky role identifies the flat-sky restored stack. A corrected
-        image stored as the sole restored product uses the restored group.
+        Group whose sky role identifies the flat-sky restored coefficients.
     image_data_group_in_residual_name : str, optional
         Group identifying the flat-sky coefficient-space residual.
     products : tuple of str, optional

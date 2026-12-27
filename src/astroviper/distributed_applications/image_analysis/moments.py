@@ -325,7 +325,7 @@ def moments(
         Requires ``psutil``. ``None`` (default) disables monitoring.
     image_data_group_in_role : str, default "sky"
         Role of ``image_data_group_in_name`` whose data variable is collapsed,
-        e.g. ``"sky_primary_beam_corrected"`` of the imager's ``"restored"``
+        e.g. ``"sky"`` of the imager's ``"primary_beam_corrected_restored"``
         group.  Only the default ``"sky"`` falls back to ``"SKY"``.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk

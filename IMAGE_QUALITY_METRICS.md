@@ -57,7 +57,8 @@ middle channel.
 
 `calculate_primary_beam_annulus_statistics(img_xds, annulus_limits, mask_union)`
 measures every `(time, frequency, polarization)` plane of the image of the data
-group (default `restored`) in the pixels where the plane's own primary beam
+group (by default `restored` if present, otherwise
+`primary_beam_corrected_restored`) in the pixels where the plane's own primary beam
 lies strictly between the two levels, compared in double precision as in
 CASA's mask expressions, and where the image is finite. The pipeline measures
 the restored image of its last `tclean` run without primary beam correction
@@ -67,8 +68,9 @@ The metric reads `sky_convention` from the group's sky variable and measures
 flat-noise pixels. For the default `restoration_output="primary_beam_corrected"`,
 it multiplies the flat-sky pixels by the group's power primary beam before
 clipping. Apparent and legacy untagged pixels are already flat-noise.
-With `restoration_output="both"`, the `restored` group names the apparent
-image and `primary_beam_corrected_restored` names the corrected image.
+The `restored` group names the apparent image and
+`primary_beam_corrected_restored` names the corrected image. A group is
+published only when its image is requested.
 On a reopened cube, both groups carry the primary beam and clean mask roles
 when those variables were saved.
 

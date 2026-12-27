@@ -66,7 +66,7 @@ def test_restore_requires_or_infers_consistent_continuum_mode():
     """Restoration infers one mode and rejects absent or contradictory metadata."""
     image = make_continuum_image()
     restore_continuum_image(image)
-    assert image.attrs["data_groups"]["restored"]
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"]
 
     mvc_image = make_continuum_image(continuum_mode="mvc")
     restore_continuum_image(

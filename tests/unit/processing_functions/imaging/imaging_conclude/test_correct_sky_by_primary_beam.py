@@ -97,7 +97,7 @@ def test_exact_for_a_point_source():
     assert inside.any() and (~inside).any()
     # Registered on the data group under the corrected-sky role.
     assert (
-        img_xds.attrs["data_groups"]["restored"]["sky_primary_beam_corrected"]
+        img_xds.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"]
         == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
     assert "T_correct_sky_by_primary_beam" in return_df.columns
@@ -165,3 +165,11 @@ def test_the_convolution_runs_in_its_fft_backend(fft_backend, monkeypatch):
         _add_model_and_residual(_make_restored_image()), fft_backend=fft_backend
     )
     assert seen and {value for _, value in seen} == {fft_backend}
+
+
+def test_correction_cannot_replace_the_apparent_group():
+    image = _add_model_and_residual(_make_restored_image())
+    original = image.copy(deep=True)
+    with pytest.raises(ValueError, match="reserved for apparent images"):
+        correct_sky_by_primary_beam(image, image_data_group_out_name="restored")
+    xr.testing.assert_identical(image, original)

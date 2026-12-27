@@ -493,9 +493,9 @@ def test_corrected_only_continuum_restoration_matches_the_both_product_path():
         corrected_only.ALPHA,
         both.SKY_RESTORED.isel(taylor_term=1) / both.SKY_RESTORED.isel(taylor_term=0),
     )
-    assert corrected_only.attrs["data_groups"]["restored"]["sky"] == (
-        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-    )
+    assert corrected_only.attrs["data_groups"]["primary_beam_corrected_restored"][
+        "sky"
+    ] == ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
 
 
 def test_spectral_product_mask_uses_flat_sky_residual_per_polarization():

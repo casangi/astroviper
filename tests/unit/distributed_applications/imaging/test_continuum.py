@@ -2159,10 +2159,13 @@ def test_tw_hydra_restoration_and_pbcor_apply_the_primary_beam_limit(
 
     assert "SKY_RESTORED" not in image
     assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image
-    assert image.attrs["data_groups"]["restored"]["sky"] == (
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"] == (
         "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
-    assert "sky_flat_sky" not in image.attrs["data_groups"]["restored"]
+    assert (
+        "sky_flat_sky"
+        not in image.attrs["data_groups"]["primary_beam_corrected_restored"]
+    )
     pbcor_finite = np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values)
     assert np.any(pbcor_finite)
     assert np.any(~pbcor_finite)
@@ -2296,7 +2299,9 @@ def test_tw_hydra_mvc_global_cleaning_restoration_and_pbcor(tmp_path, tw_hydra_s
         "m",
     )
     assert image.PRIMARY_BEAM.dtype == np.dtype(np.float32)
-    assert image.attrs["data_groups"]["restored"]["primary_beam"] == ("PRIMARY_BEAM")
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"][
+        "primary_beam"
+    ] == ("PRIMARY_BEAM")
     assert "SKY_RESTORED" not in image
     assert image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.dims == (
         "time",
@@ -2305,10 +2310,13 @@ def test_tw_hydra_mvc_global_cleaning_restoration_and_pbcor(tmp_path, tw_hydra_s
         "l",
         "m",
     )
-    assert image.attrs["data_groups"]["restored"]["sky"] == (
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"] == (
         "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
-    assert "sky_flat_sky" not in image.attrs["data_groups"]["restored"]
+    assert (
+        "sky_flat_sky"
+        not in image.attrs["data_groups"]["primary_beam_corrected_restored"]
+    )
     assert np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values).any()
     assert not np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values).all()
 

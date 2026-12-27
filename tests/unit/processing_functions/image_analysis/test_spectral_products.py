@@ -15,16 +15,19 @@ from tests.unit.processing_functions.imaging.test_public_image_conventions impor
 )
 
 
-def restored_image():
+def restored_image(output="primary_beam_corrected"):
     image, _, _ = image_case("mfs")
     image = finalize_image_products(
         image, prepare_sky=prepare_mfs_sky, deconvolver="mtmfs"
     )
-    return public_continuum_layout(restore_finalized_image(image)[0])
+    return public_continuum_layout(
+        restore_finalized_image(image, restoration_output=output)[0]
+    )
 
 
-def test_spectral_products_are_explicit_and_use_reported_flat_sky_residual():
-    image = restored_image()
+@pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
+def test_spectral_products_are_explicit_and_use_reported_flat_sky_residual(output):
+    image = restored_image(output)
     assert "ALPHA" not in image
     result = spectral_products(image)
     zero = image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(frequency_polynomial=0)

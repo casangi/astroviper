@@ -634,7 +634,9 @@ def test_report_resolves_restored_group_from_saved_metadata(tmp_path, output):
 
     skies = {
         "apparent": {"restored": "SKY_RESTORED"},
-        "primary_beam_corrected": {"restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"},
+        "primary_beam_corrected": {
+            "primary_beam_corrected_restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+        },
         "both": {
             "restored": "SKY_RESTORED",
             "primary_beam_corrected_restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",

@@ -44,6 +44,12 @@ _PLANE_DIMS = _IMAGE_DIMS[:3]
 def _data_group_variables(img_xds, image_data_group_in_name, roles, optional_roles=()):
     """Data variables of the ``roles``, and of the ``optional_roles`` present."""
     data_groups = img_xds.attrs.get("data_groups", {})
+    if image_data_group_in_name is None:
+        image_data_group_in_name = (
+            "restored"
+            if "restored" in data_groups
+            else "primary_beam_corrected_restored"
+        )
     if image_data_group_in_name not in data_groups:
         raise ValueError(f"The image has no data group {image_data_group_in_name!r}.")
     data_group = data_groups[image_data_group_in_name]
@@ -85,7 +91,7 @@ def _clipped_statistics(values):
 def primary_beam_annulus_limits(
     img_xds: xr.Dataset,
     nominal_annulus_limits: Sequence[float],
-    image_data_group_in_name: str = "restored",
+    image_data_group_in_name: str | None = None,
     *,
     input_checked: bool = False,
 ) -> tuple[float, float]:
@@ -108,7 +114,8 @@ def primary_beam_annulus_limits(
         Nominal primary beam levels ``(lower, upper)``, with ``0 <= lower <=
         upper <= 1``. The CASA pipeline passes ``(0.2, 0.3)``.
     image_data_group_in_name : str, optional
-        Data group whose ``"primary_beam"`` role names the primary beam.
+        Data group whose ``"primary_beam"`` role names the primary beam. By default, use
+        ``"restored"`` if present, otherwise ``"primary_beam_corrected_restored"``.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -171,7 +178,7 @@ def calculate_primary_beam_annulus_statistics(
     img_xds: xr.Dataset,
     annulus_limits: Sequence[float],
     mask_union: bool = False,
-    image_data_group_in_name: str = "restored",
+    image_data_group_in_name: str | None = None,
     *,
     input_checked: bool = False,
 ) -> xr.Dataset:
@@ -206,7 +213,8 @@ def calculate_primary_beam_annulus_statistics(
     image_data_group_in_name : str, optional
         Data group whose ``"sky"`` and ``"primary_beam"`` roles name the image
         and its primary beam, and whose optional ``"mask"`` role names the
-        clean mask (``True`` inside), not a primary beam mask.
+        clean mask (``True`` inside). By default, use ``restored`` if present,
+        otherwise ``primary_beam_corrected_restored``.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes

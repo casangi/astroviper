@@ -5,7 +5,7 @@ def correct_sky_by_primary_beam(
     img_xds,
     primary_beam_limit=0.2,
     image_data_group_in_name="restored",
-    image_data_group_out_name="restored",
+    image_data_group_out_name="primary_beam_corrected_restored",
     image_data_group_in_model_name="model",
     image_data_group_in_residual_name="residual",
     beam_fit_params_key="beam_fit_params_point_spread_function",
@@ -45,7 +45,7 @@ def correct_sky_by_primary_beam(
         the model data group and the residual data group with the clean beam
         fit (``beam_fit_params_key`` role).  Changed in place: the corrected
         sky variable is added and registered on the output data group under
-        the ``sky_primary_beam_corrected`` role.
+        the ``sky`` role.
     primary_beam_limit : float, optional
         Primary beam (power) cutoff at or below which the corrected image is blanked
         with NaN, as a fraction of the beam peak.  Default ``0.2`` (the CASA
@@ -56,7 +56,7 @@ def correct_sky_by_primary_beam(
         from the residual group).
     image_data_group_out_name : str, optional
         Data group the corrected sky is registered under.  Default
-        ``"restored"``.
+        ``"primary_beam_corrected_restored"``.
     image_data_group_in_model_name, image_data_group_in_residual_name : str, optional
         Data groups of the model and of the residual.  Defaults ``"model"``
         and ``"residual"``.
@@ -87,6 +87,8 @@ def correct_sky_by_primary_beam(
     """
     import time
 
+    if image_data_group_out_name == "restored":
+        raise ValueError("The restored group is reserved for apparent images")
     if img_xds.attrs.get("public_image_convention") == "flat_sky":
         raise ValueError(
             "Model and residual are already flat sky; use restore_image to restore finalized products."
@@ -111,9 +113,7 @@ def correct_sky_by_primary_beam(
         img_xds,
         data_group_in_name=image_data_group_in_name,
         data_group_out_name=image_data_group_out_name,
-        data_group_out_modified={
-            "sky_primary_beam_corrected": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-        },
+        data_group_out_modified={"sky": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"},
         overwrite=overwrite,
     )
 
@@ -174,7 +174,9 @@ def correct_sky_by_primary_beam(
     img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = xr.DataArray(
         corrected, dims=residual_da.dims
     )
-    img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].attrs["type"] = "sky"
+    img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].attrs.update(
+        type="sky", sky_convention="flat_sky"
+    )
 
     modify_data_groups_xds(
         img_xds,

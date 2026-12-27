@@ -108,3 +108,21 @@ def test_apparent_continuum_restoration_validates_registered_beams(mode, role):
     with pytest.raises(KeyError, match="MISSING_BEAM"):
         restore_continuum_image(image, restoration_output="apparent")
     xr.testing.assert_identical(image, snapshot)
+
+
+@pytest.mark.parametrize("kind", ["cube", "mfs", "mvc"])
+def test_apparent_output_cannot_replace_the_corrected_group(kind):
+    if kind == "cube":
+        image = _make_restore_xds(ny=8, nx=8)
+        restore = restore_image
+    else:
+        image = make_continuum_image(continuum_mode=kind)
+        restore = restore_continuum_image
+    original = image.copy(deep=True)
+    with pytest.raises(ValueError, match="reserved for corrected images"):
+        restore(
+            image,
+            restoration_output="apparent",
+            image_data_group_out_restore_name="primary_beam_corrected_restored",
+        )
+    xr.testing.assert_identical(image, original)

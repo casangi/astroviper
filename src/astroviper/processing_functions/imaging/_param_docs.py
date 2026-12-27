@@ -1250,6 +1250,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``\n'
         '(flat noise), ``"primary_beam_corrected"`` (default) gives\n'
         '``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.\n'
+        "Each product is registered as ``sky`` in its own group: ``restored`` for\n"
+        "apparent images and ``primary_beam_corrected_restored`` for corrected images.\n"
         "Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space\n"
         "``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens\n"
         "before convolution: channel-wise division for cubes, coupled triangular\n"

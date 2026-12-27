@@ -359,20 +359,27 @@ def test_off_axis_workflow_public_outputs(
             for groups in restored_groups
         ]
         assert all(groups == saved_groups for groups in retained_groups)
-        expected_sky = (
-            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-            if output == "primary_beam_corrected"
-            else "SKY_RESTORED"
-        )
-        assert saved_groups["restored"]["sky"] == expected_sky
-        assert ("primary_beam_corrected_restored" in saved_groups) == (output == "both")
         from astroviper.processing_functions.image_analysis.image_statistics import (
             get_image_masksum,
         )
 
-        assert (
-            get_image_masksum(image, "restored").shape == image[expected_sky].shape[:3]
-        )
+        expected = {}
+        if output in ("apparent", "both"):
+            expected["restored"] = ("SKY_RESTORED", "flat_noise")
+        if output in ("primary_beam_corrected", "both"):
+            expected["primary_beam_corrected_restored"] = (
+                "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+                "flat_sky",
+            )
+        assert saved_groups.keys() == expected.keys()
+        for name, (sky, convention) in expected.items():
+            assert saved_groups[name]["sky"] == sky
+            assert (
+                saved_groups[name]["beam_fit_params_sky"]
+                == "BEAM_FIT_PARAMS_SKY_RESTORED"
+            )
+            assert image[sky].attrs["sky_convention"] == convention
+            assert get_image_masksum(image, name).shape == image[sky].shape[:3]
     else:
         assert not saved_groups
         assert not restored_groups

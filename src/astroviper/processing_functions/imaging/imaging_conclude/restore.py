@@ -23,6 +23,22 @@ FWHM_factor = 2.0 * np.sqrt(2.0 * np.log(2.0))
 # -----------------------------------------------------------------------------
 
 
+def _restored_sky_groups(restoration_output, apparent_group):
+    """Map the selected public sky variables to their data groups."""
+    groups = {}
+    if restoration_output in ("primary_beam_corrected", "both"):
+        groups["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = (
+            "primary_beam_corrected_restored"
+        )
+    if restoration_output in ("apparent", "both"):
+        if apparent_group == "primary_beam_corrected_restored":
+            raise ValueError(
+                "The primary_beam_corrected_restored group is reserved for corrected images"
+            )
+        groups["SKY_RESTORED"] = apparent_group
+    return groups
+
+
 def resolve_restoration_product(img_xds, data_group_name, role):
     """Resolve a required restoration role without reading or modifying pixels.
 
@@ -1165,8 +1181,8 @@ def restore_image(
     With ``restoration_output="primary_beam_corrected"`` only the corrected
     image is made; ``"both"`` also retains the apparent image. The corrected
     image is stored as
-    ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (role ``sky_primary_beam_corrected``
-    of the restored group): the model and the residual are divided by the
+    ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (role ``sky`` of the
+    ``primary_beam_corrected_restored`` group): the model and the residual are divided by the
     primary beam before the convolution, ``(SKY_MODEL / P) * B + SKY_RESIDUAL
     / P``, which is exact for the model part (see
     :func:`primary_beam_corrected_plane`; CASA's ``pbcor`` divides the
@@ -1204,8 +1220,8 @@ def restore_image(
     img_xds : xarray.Dataset
         Image dataset with dims ``(time, frequency, polarization, l, m)``
         containing the residual and model data groups (and the residual group's
-        beam-fit parameters).  Changed in place: the restored sky variable is
-        added and ``attrs["data_groups"]`` gains the restored group. It also
+        beam-fit parameters). Changed in place. Each requested restored sky
+        variable is added with its own data group. It also
         gains the restored beam, ``BEAM_FIT_PARAMS_SKY_RESTORED`` unless
         ``image_data_group_out_modified`` names another variable (role
         ``beam_fit_params_sky`` of the restored group): the beams the restore
@@ -1222,8 +1238,8 @@ def restore_image(
         Key of the model input data group.  Supplies the model sky (``"sky"``
         role) that is convolved with the clean beam.  Default ``"model"``.
     image_data_group_out_restore_name : str, optional
-        Key under which the restored output data group is registered.  Default
-        ``"restored"``.
+        Group for the apparent restored image (default ``"restored"``). The
+        corrected image uses ``"primary_beam_corrected_restored"``.
     image_data_group_out_modified : dict, optional
         Role overrides layered on top of the residual group to form the restored
         group.  Default ``{"sky": "SKY_RESTORED"}`` so the restored sky is stored
@@ -1352,6 +1368,9 @@ def restore_image(
     )
 
     check_restoration_output(restoration_output)
+    sky_groups = _restored_sky_groups(
+        restoration_output, image_data_group_out_restore_name
+    )
     if img_xds.attrs.get("public_image_convention") == "flat_sky":
         from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
             restore_finalized_image,
@@ -1364,7 +1383,10 @@ def restore_image(
         if primary_beam_key != "primary_beam":
             raise ValueError("Finalized images use their registered primary_beam role")
         if not overwrite and (
-            image_data_group_out_restore_name in img_xds.attrs.get("data_groups", {})
+            any(
+                name in img_xds.attrs.get("data_groups", {})
+                for name in sky_groups.values()
+            )
             or any(
                 name in img_xds
                 for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
@@ -1413,14 +1435,13 @@ def restore_image(
                 ],
             )
 
-    make_apparent = restoration_output in ("apparent", "both")
-    correct = restoration_output in ("primary_beam_corrected", "both")
+    make_apparent = "SKY_RESTORED" in sky_groups
+    correct = "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in sky_groups
+    primary_sky = (
+        "SKY_RESTORED" if make_apparent else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+    )
     if image_data_group_out_modified is None:
-        image_data_group_out_modified = {
-            "sky": "SKY_RESTORED"
-            if make_apparent
-            else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-        }
+        image_data_group_out_modified = {"sky": primary_sky}
     # The output-variable check of overwrite=False then covers the beam.
     image_data_group_out_modified = {
         "beam_fit_params_sky": "BEAM_FIT_PARAMS_SKY_RESTORED",
@@ -1455,11 +1476,11 @@ def restore_image(
             img_xds, image_data_group_in_residual_name, primary_beam_key
         )
 
-    # The restored output inherits the residual roles and replaces only sky.
+    # The restored outputs inherit the residual roles and share their clean beam.
     _, restored_group = create_data_groups_in_and_out(
         img_xds,
         data_group_in_name=image_data_group_in_residual_name,
-        data_group_out_name=image_data_group_out_restore_name,
+        data_group_out_name=sky_groups[primary_sky],
         data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
     )
@@ -1468,8 +1489,7 @@ def restore_image(
     groups_naming_beam = [
         name
         for name, group in img_xds.attrs["data_groups"].items()
-        if name != image_data_group_out_restore_name
-        and restored_beam_name in group.values()
+        if name not in sky_groups.values() and restored_beam_name in group.values()
     ]
     if groups_naming_beam:
         raise ValueError(
@@ -1485,7 +1505,10 @@ def restore_image(
             if make_apparent
             else restored_sky_name
         )
-        restored_group["sky_primary_beam_corrected"] = corrected_sky_name
+        if make_apparent and not overwrite and corrected_sky_name in img_xds:
+            raise ValueError(
+                f"Output data variable {corrected_sky_name} already exists"
+            )
 
     residual_da = img_xds[residual_sky_name]
     # ``.values`` are views into the dataset; only written to when the model
@@ -1524,9 +1547,10 @@ def restore_image(
     # Store the restored sky, preserving the residual's dims, coords and attrs.
     if make_apparent:
         img_xds[restored_sky_name] = residual_da.copy(data=products["apparent"])
+        img_xds[restored_sky_name].attrs["sky_convention"] = "flat_noise"
     if correct:
         img_xds[corrected_sky_name] = residual_da.copy(data=corrected)
-        img_xds[corrected_sky_name].attrs["type"] = "sky"
+        img_xds[corrected_sky_name].attrs.update(type="sky", sky_convention="flat_sky")
 
     if consume and model_sky_name != restored_sky_name:
         # The model buffer now lives on as the restored sky; drop the stale
@@ -1547,17 +1571,20 @@ def restore_image(
     img_xds[restored_group["beam_fit_params_sky"]] = _restored_beam_variable(
         img_xds[beam_name], restored_beams
     )
-    if correct:
-        description += (
-            " Primary beam corrected restored image "
-            f"(primary_beam_limit {primary_beam_limit})."
+    if make_apparent:
+        modify_data_groups_xds(
+            img_xds,
+            image_data_group_out_restore_name,
+            restored_group.copy(),
+            description=description,
         )
-    modify_data_groups_xds(
-        img_xds,
-        image_data_group_out_restore_name,
-        restored_group,
-        description=description,
-    )
+    if correct:
+        modify_data_groups_xds(
+            img_xds,
+            sky_groups["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"],
+            {**restored_group, "sky": corrected_sky_name},
+            description=f"{description} Primary beam corrected (primary_beam_limit {primary_beam_limit}).",
+        )
 
     timing = {"T_restore": [float(array_timing["apparent"])]}
     if correct:
@@ -1697,7 +1724,8 @@ def restore_continuum_image(
     image_data_group_in_residual_name, image_data_group_in_model_name : str, optional
         Groups identifying the input model and residual.
     image_data_group_out_restore_name : str, optional
-        Group for the requested restored product.
+        Group for the apparent restored image. The corrected image uses
+        ``"primary_beam_corrected_restored"``.
     processing_function_threads : int, optional
         Thread count for the restoration FFTs. Pass a positive integer
         (default 1). The SciPy and pyFFTW backends use this count. The
@@ -1715,6 +1743,8 @@ def restore_continuum_image(
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
         (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Each product is registered as ``sky`` in its own group: ``restored`` for
+        apparent images and ``primary_beam_corrected_restored`` for corrected images.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
         before convolution: channel-wise division for cubes, coupled triangular

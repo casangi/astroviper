@@ -92,10 +92,17 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     if restoration_output == "primary_beam_corrected":
         assert "SKY_RESTORED" not in result["image"]
         assert (
-            result["image"].attrs["data_groups"]["restored"]["sky"]
+            result["image"].attrs["data_groups"]["primary_beam_corrected_restored"][
+                "sky"
+            ]
             == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         )
-        assert "sky_flat_sky" not in result["image"].attrs["data_groups"]["restored"]
+        assert (
+            "sky_flat_sky"
+            not in result["image"].attrs["data_groups"][
+                "primary_beam_corrected_restored"
+            ]
+        )
         assert "T_restore" in result["timing_restore"]
     else:
         assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in result["image"]
@@ -125,10 +132,13 @@ def test_continuum_finalization_exposes_only_the_flat_sky(continuum_mode):
     assert "SKY_RESTORED" not in restored
     assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in restored
     assert (
-        restored.attrs["data_groups"]["restored"]["sky"]
+        restored.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"]
         == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
-    assert "sky_flat_sky" not in restored.attrs["data_groups"]["restored"]
+    assert (
+        "sky_flat_sky"
+        not in restored.attrs["data_groups"]["primary_beam_corrected_restored"]
+    )
 
 
 @pytest.mark.parametrize("io_engine", ["chunk", "xradio"])
