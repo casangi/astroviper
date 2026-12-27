@@ -207,6 +207,81 @@ def select_correlations(node_task_data_mapping, correlation_selections):
                 task["data_selection"][ms_name]["polarization"] = selection
 
 
+def select_integrations(
+    node_task_data_mapping, ps_xdt, reaches_image, sample_step, pointing
+):
+    """Let each task of a mosaic load only the integrations whose beams reach its image.
+
+    A task gets for each Measurement Set
+
+    - in ``data_selection[ms_name]["time"]`` a short list of slices, with one integration
+      more on both sides: the motion of an antenna follows from neighbouring integrations,
+    - in ``data_selection[ms_name]["pointing_xds"]`` the part of the pointing table for them:
+      a list of slices, ``"time"``, and the step of the whole table in s, ``"sample_step"``
+      (:func:`~astroviper.utils.io.measurement_set_v4.select_pointing_samples`). Without
+      this key it loads the whole table,
+
+    and in ``task_coords["frequency"]["beam_radius"]`` how far (rad) the beam of each of its
+    channels reaches from its pointing. A Measurement Set without such an integration leaves
+    the task.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The node-task data mapping, changed in place.
+    ps_xdt : xarray.DataTree
+        The input processing set. Of the pointing tables only the times are read.
+    reaches_image : dict of xarray.DataArray, [time, image_frequency] bool
+        From
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`,
+        with all channels of the image.
+    sample_step : dict of float, s
+        The step of the pointing table of each Measurement Set, from
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
+        One whose geometry is stored with the data has no step here.
+    pointing : {"pointing_table", "phase_center"}
+        The tasks load no pointing table for ``"phase_center"``.
+    """
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        pointing_samples_of_times,
+    )
+    from astroviper.utils.index_slices import slices_of_places
+
+    for ms_name, reaches in reaches_image.items():
+        tasks = []
+        times = []
+        for task in node_task_data_mapping.values():
+            if ms_name not in task["data_selection"]:
+                continue
+            channels = task["task_coords"]["frequency"]["slice"]
+            task["task_coords"]["frequency"]["beam_radius"] = (
+                reaches.beam_radius.values[channels].tolist()
+            )
+            of_task = slices_of_places(
+                reaches.values[:, channels].any(axis=1), n_beside=1
+            )
+            if of_task:
+                tasks.append(task["data_selection"])
+                times.append(of_task)
+            else:
+                del task["data_selection"][ms_name]
+        samples = None
+        if pointing == "pointing_table" and ms_name in sample_step:
+            samples = pointing_samples_of_times(
+                ps_xdt[ms_name]["pointing_xds"].dataset,
+                ps_xdt[ms_name].time,
+                times,
+                sample_step[ms_name],
+            )
+        for number, selection in enumerate(tasks):
+            selection[ms_name]["time"] = times[number]
+            if samples is not None:
+                selection[ms_name]["pointing_xds"] = {
+                    "time": samples[number],
+                    "sample_step": sample_step[ms_name],
+                }
+
+
 def get_data_group_of_tasks(node_task_data_mapping, ps_xdt, data_group_name):
     """The role->variable mapping that the loaders of all node tasks get.
 

@@ -10,8 +10,10 @@ import pytest
 import xarray as xr
 from astropy.coordinates import GCRS, AltAz, EarthLocation, SkyCoord, SpectralCoord
 from astropy.time import Time
+from xarray.core import indexing
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.coordinates import observation_geometry
 from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
     aberration_scale,
 )
@@ -25,6 +27,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
     effective_integration_times,
     interval_width,
     phase_center_frame,
+    pointing_samples_of_times,
     scale_uvw_by_aberration,
 )
 from astroviper.processing_functions.simulation.measurement_set_layout import (
@@ -53,6 +56,7 @@ from tests.unit.processing_functions.simulation.synthetic_beam_models import (
     aperture_model,
     as_dataset,
 )
+from tests.unit.utils.io.test_measurement_set_v2_input import RecordingArray
 
 N_TIME, N_ANTENNA, STEP = 5, 4, 0.9  # STEP in s
 TIME = make_time_coordinate(
@@ -298,6 +302,66 @@ def test_an_antenna_without_samples_has_no_direction(frame):
             rtol=0,
             atol=1e-7,  # the times have a rounding of 2e-7 s
         )
+
+
+@pytest.mark.parametrize("is_sorted", [True, False])
+def test_a_pointing_table_in_blocks_and_a_part_of_it(is_sorted, monkeypatch):
+    """The directions are the same numbers as with the whole table in one block. Samples of
+    all antennas are missing, and two have the same time."""
+    rng = np.random.default_rng(8)
+    table_time = np.append(np.arange(-2, 15) * 0.3, 3.7)  # -0.6 to 4.2 s
+    table_time[9] = table_time[8]
+    table = rng.uniform(0.1, 0.2, (18, 3, 2))
+    table[rng.random((18, 3)) < 0.4] = np.nan
+    order = np.argsort(table_time) if is_sorted else rng.permutation(18)
+    ms_xdt = measurement_set()
+    names = ms_xdt["antenna_xds"].antenna_name.values
+    set_pointing_table(ms_xdt, table_time[order], table[order], names[[3, 0, 2]])
+    pointing_xds = ms_xdt["pointing_xds"].to_dataset(inherit=False)
+
+    def geometry(pointing_xds, times=slice(None)):
+        part = ms_xdt.isel(time=times)
+        part["pointing_xds"] = xr.DataTree(pointing_xds)
+        sample_step = add_observation_geometry({"ms": part}, "base", "fk5", 1)["ms"]
+        return part["observation_geometry_xds"].POINTING_RA_DEC.values, sample_step
+
+    expected, sample_step = geometry(pointing_xds)
+    assert 0.2 < np.isnan(expected).mean() < 0.8
+    assert sample_step == pytest.approx(0.3)
+
+    # A lazy table is read in blocks of whole chunks, here of two samples.
+    monkeypatch.setattr(observation_geometry, "_ANGLES_PER_BLOCK", 18)
+    monkeypatch.setattr(observation_geometry, "_DIRECTIONS_PER_BLOCK", 5)
+    reads = []
+    beam = pointing_xds.POINTING_BEAM
+    lazy_xds = pointing_xds.copy()
+    lazy_xds["POINTING_BEAM"] = xr.Variable(
+        beam.dims,
+        indexing.LazilyIndexedArray(RecordingArray(beam.values, reads)),
+        beam.attrs,
+        {"preferred_chunks": {"time_pointing": 2}},
+    )
+    np.testing.assert_array_equal(geometry(lazy_xds)[0], expected)
+    n_sample = [np.arange(18)[key[0]].size for key in reads]
+    assert max(n_sample) == 2 and sum(n_sample) == 18
+
+    # In another order of the integrations a time can be between those of an earlier part.
+    for order, times, n_part, n_sample in (
+        ([0, 1, 2, 3], [slice(0, 1), slice(3, 4)], 2, 13),
+        ([0, 3, 2, 1], [slice(0, 2), slice(3, 4)], 1, 15),
+    ):
+        samples = pointing_samples_of_times(
+            pointing_xds, ms_xdt.time[order], [[slice(0, 1)], times], sample_step
+        )
+        if not is_sorted:
+            assert samples is None
+            continue
+        assert samples[0][0].start == samples[1][0].start and len(samples[1]) == n_part
+        part_xds = pointing_xds.isel(time_pointing=np.r_[tuple(samples[1])])
+        assert part_xds.sizes["time_pointing"] == n_sample
+        part_xds.attrs["sample_step"] = sample_step
+        places = np.array(order)[np.r_[tuple(times)]]
+        np.testing.assert_array_equal(geometry(part_xds, places)[0], expected[places])
 
 
 def test_an_antenna_without_a_baseline_needs_no_pointing():

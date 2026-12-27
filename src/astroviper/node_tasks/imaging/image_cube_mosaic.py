@@ -528,11 +528,15 @@ def image_cube_mosaic(
         Per-chunk coordinate mapping; ``task_coords[<parallel dim>]`` supplies
         this chunk's parallel coordinate values (``"data"``) and its
         ``"slice"`` into the full output array (for cube imaging the
-        parallel dim is ``frequency``).
+        parallel dim is ``frequency``). The application adds how far (rad) the beam
+        of each channel reaches from its pointing, ``"beam_radius"``.
     data_selection : dict
         Per-chunk ``{ms_name: {dim: slice}}`` selection injected by graphviper;
         used to load this chunk's data and to remap chunk-local channel numbers
-        to global ones.
+        to global ones. The application adds the integrations whose beams reach the
+        image, ``"time"``, and the samples of the pointing table for them,
+        ``"pointing_xds"``
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.select_integrations`).
     image_store : str
         Path/URL of the on-disk Zarr image cube.
     input_data_store : str

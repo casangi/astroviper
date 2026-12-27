@@ -65,6 +65,7 @@ def load_task_visibilities(
     processing_function_threads=1,
     lazy_input_data=None,
     load_sub_datasets=False,
+    load_pointing_table=True,
     load_integration_times=False,
 ):
     """The visibilities of a task, with the intervals that its channels accept.
@@ -76,7 +77,7 @@ def load_task_visibilities(
     input_data : xarray.DataTree, dict or None
         A partition that GraphVIPER already loaded and selected; ``None`` loads
         it.
-    io_engine, input_data_store, data_selection, processing_set_data_group_name, instrument_polarization_basis, data_group, load_correlated_data, processing_function_threads, lazy_input_data, load_sub_datasets, load_integration_times
+    io_engine, input_data_store, data_selection, processing_set_data_group_name, instrument_polarization_basis, data_group, load_correlated_data, processing_function_threads, lazy_input_data, load_sub_datasets, load_pointing_table, load_integration_times
         As for :func:`~astroviper.node_tasks.load_data.load_processing_set`.
     task_coords : dict
         Coordinates of the task.
@@ -111,6 +112,7 @@ def load_task_visibilities(
             processing_function_threads=processing_function_threads,
             lazy_input_data=lazy_input_data,
             load_sub_datasets=load_sub_datasets,
+            load_pointing_table=load_pointing_table,
             load_integration_times=load_integration_times,
         )
     attach_observation_frequency_boundaries(ps_xdt, observation_boundaries)

@@ -534,12 +534,14 @@ def _prepare_wide_field(
     processing_function_threads,
     *,
     is_mosaic,
+    beam_radius=None,
     kernels: str | dict | None = None,
 ):
     """Open the beam models of the task, give its data the geometry of the observation and
     what the prediction needs for ``data_effects``, and take the known sources out of the
-    data. In a mosaic leave out the integrations whose beams do not reach the image. ``ps_xdt``
-    is changed in place. ``kernels`` is that of :func:`image_cube_single_field`.
+    data. In a mosaic leave out the integrations whose beams do not reach the image; how far
+    (rad) they reach in each channel tells ``beam_radius``, if the application knows it.
+    ``ps_xdt`` is changed in place. ``kernels`` is that of :func:`image_cube_single_field`.
 
     Returns the opened beam models and the ``T_*`` times of the steps."""
     import time
@@ -578,7 +580,12 @@ def _prepare_wide_field(
     if is_mosaic:
         # The data that no channel of the task uses go out of the memory.
         _drop_times_outside_image(
-            ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+            ps_xdt,
+            img_xds,
+            beam_models,
+            beam_params,
+            processing_function_threads,
+            beam_radius,
         )
     timing = {"T_observation_geometry": time.time() - start}
     if sky_components is not None:
@@ -598,10 +605,16 @@ def _prepare_wide_field(
 
 
 def _drop_times_outside_image(
-    ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+    ps_xdt,
+    img_xds,
+    beam_models,
+    beam_params,
+    processing_function_threads,
+    beam_radius=None,
 ):
     """Leave the integrations of a mosaic whose beams reach the image in none of its
-    channels out of ``ps_xdt``, in place, and free the memory of their data."""
+    channels out of ``ps_xdt``, in place, and free the memory of their data. ``beam_radius``
+    is that of :func:`_prepare_wide_field`."""
     from astroviper.processing_functions.coordinates.observation_geometry import (
         drop_times_outside_image,
     )
@@ -612,7 +625,12 @@ def _drop_times_outside_image(
 
     before = dict(ps_xdt.items())
     reaches_image = find_times_that_reach_image(
-        ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+        ps_xdt,
+        img_xds,
+        beam_models,
+        beam_params,
+        processing_function_threads,
+        beam_radius,
     )
     drop_times_outside_image(ps_xdt, reaches_image)
     for ms_name, ms_xdt in before.items():
@@ -2309,6 +2327,7 @@ def run_cube_imaging_task(
             lazy_input_data=lazy_input_data,
             processing_function_threads=processing_function_threads,
             load_sub_datasets=beam_models is not None,
+            load_pointing_table=pointing == "pointing_table",
             load_integration_times=needs_integration_times(data_effects),
         )
     except Exception as exc:
@@ -2379,6 +2398,7 @@ def run_cube_imaging_task(
             processing_set_data_group_name,
             processing_function_threads,
             is_mosaic=is_mosaic,
+            beam_radius=task_coords["frequency"].get("beam_radius"),
             kernels=kernels,
         )
     if is_mosaic:

@@ -997,11 +997,15 @@ IMAGING_PARAM_DOCS = {
     "load_sub_datasets": (
         "If true, each MSv4 also gets the sub-datasets that describe its\n"
         "observation: ``antenna_xds``, the field and source dataset of the data\n"
-        "group and, if the data have one, ``pointing_xds``; and the coordinate\n"
-        "``field_name`` on ``time``. The task's selection does not cut the\n"
-        "sub-datasets: one on the axis ``time`` gets an axis of its own\n"
-        "(``time_pointing``, ``time_field_and_source``) if the task selects\n"
-        "times. Default ``False``."
+        "group and, if the data have one, ``pointing_xds`` with its\n"
+        "``POINTING_BEAM``; and the coordinate ``field_name`` on ``time``. The\n"
+        "selection of the main dataset does not cut the sub-datasets: one on the\n"
+        "axis ``time`` gets an axis of its own (``time_pointing``,\n"
+        "``time_field_and_source``) if the task selects times. Default ``False``."
+    ),
+    "load_pointing_table": (
+        "If false, ``load_sub_datasets`` leaves out ``pointing_xds``, which only\n"
+        '``pointing="pointing_table"`` needs. Default ``True``.'
     ),
     "load_integration_times": (
         "If true, each MSv4 also gets the variable ``EFFECTIVE_INTEGRATION_TIME`` (s),\n"
@@ -1225,6 +1229,21 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         f"{_UNDECONVOLVED_IMAGE_GRIDDER_DOC} With the products of\n"
         '``make_wide_field_products`` also ``"aw_projection"`` and\n'
         '``"a_projection"``.'
+    ),
+    "image_cube_mosaic.task_coords": (
+        "Per-chunk coordinate mapping; ``task_coords[<parallel dim>]`` supplies\n"
+        'this chunk\'s parallel coordinate values (``"data"``) and its\n'
+        '``"slice"`` into the full output array (for cube imaging the\n'
+        "parallel dim is ``frequency``). The application adds how far (rad) the beam\n"
+        'of each channel reaches from its pointing, ``"beam_radius"``.'
+    ),
+    "image_cube_mosaic.data_selection": (
+        "Per-chunk ``{ms_name: {dim: slice}}`` selection injected by graphviper;\n"
+        "used to load this chunk's data and to remap chunk-local channel numbers\n"
+        "to global ones. The application adds the integrations whose beams reach the\n"
+        'image, ``"time"``, and the samples of the pointing table for them,\n'
+        '``"pointing_xds"``\n'
+        "(:func:`~astroviper.distributed_applications.imaging.driver_steps.select_integrations`)."
     ),
     "image_cube_mosaic.gridder": _MOSAIC_GRIDDER_DOC,
     "image_cube_mosaic.gridding_kernel_params": _MOSAIC_GRIDDING_KERNEL_PARAMS_DOC,

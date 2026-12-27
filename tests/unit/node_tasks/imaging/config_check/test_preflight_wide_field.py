@@ -85,7 +85,7 @@ def preflight(
     ps_xdt, frequency=(3.0e9, 3.1e9), center=CENTER, mode=CUBE_SINGLE_FIELD, **config
 ):
     """The record for the image of the small field, with an aperture model for the
-    antennas that are not on the north arm, and the phase centres."""
+    antennas that are not on the north arm, the phase centres and the integrations."""
     img_xds = field.empty_image(field.CORRELATIONS["circular"], center, frequency)
     names = {
         name
@@ -128,10 +128,10 @@ def test_the_record_comes_from_the_metadata_and_uvw(monkeypatch, tmp_path):
     path = tmp_path / "synthetic.arm.zarr"
     model = field.beam_dataset(field.BEAM_MODELS[0], "circular")
     model.to_zarr(path, group="a_dish", consolidated=False)
-    record, phase_centers = preflight(
+    record, phase_centers, integrations = preflight(
         ps_xdt, beam_models=[f"{path}/a_dish", AIRY], data_effects=OF_SMOOTHED_CHANNELS
     )
-    assert phase_centers is None
+    assert phase_centers is None and integrations is None
     assert not reads.pop("other")
     for name, of_set in reads.items():
         rows = np.empty((N_TIME, ps_xdt[name].sizes["baseline_id"]), dtype=bool)
@@ -282,10 +282,13 @@ def test_a_mosaic_needs_the_directions_of_the_integrations_that_reach_it(warning
     ms_xdt, pointing, _, weight = set_with_weights()
     pointing[0] = CENTER + [0.0, 0.3]
     pointing[0, 1] = pointing[-1] = np.nan
-    _, phase_centers = preflight(
+    _, phase_centers, integrations = preflight(
         {"ms_0": ms_xdt}, mode=CUBE_MOSAIC, gridder="aw_projection"
     )
     assert phase_centers.N_TIME_USED.values.tolist() == [[N_TIME - 2] * 2]
+    reaches = integrations["reaches_image"]["ms_0"]
+    assert reaches.values.tolist() == [[0 < i < N_TIME - 1] * 2 for i in range(N_TIME)]
+    assert integrations["sample_step"] == {"ms_0": pytest.approx(10.0)}
     (message,) = of_directions(warnings)
     assert "in 1 integrations from 2026-03-01T14:00:45" in message
     assert f"This is {weight[-1].sum() / weight[1:].sum():.2%} of" in message
@@ -300,11 +303,11 @@ def test_only_the_integrations_that_reach_a_mosaic_count(monkeypatch):
     monkeypatch.setattr(config_check, "UVW_ROWS_PER_BLOCK", 7)
     used = measurement_set(w=400.0)
     mosaic = {"mode": CUBE_MOSAIC, "gridder": "aw_projection"}
-    expected, _ = preflight({"used": used}, **mosaic)
+    expected, _, _ = preflight({"used": used}, **mosaic)
     partly = measurement_set(antennas=(2, 7, 20), w=1e5)
     away = [CENTER[0] + np.pi, -CENTER[1]]
     partly["pointing_xds"].POINTING_BEAM[-1] = away
-    record, phase_centers = preflight(
+    record, phase_centers, _ = preflight(
         {
             "away": measurement_set(center=away, w=1e6),
             "partly": partly,
@@ -320,7 +323,8 @@ def test_only_the_integrations_that_reach_a_mosaic_count(monkeypatch):
             phase_centers.N_TIME_USED.values.tolist(),
             strict=True,
         )
-    ) == {"away": [0, 0], "partly": [N_TIME - 1] * 2, "used": [N_TIME] * 2}
+    ) == {"partly": [N_TIME - 1] * 2, "used": [N_TIME] * 2}
+    assert phase_centers.n_phase_center_outside_image == 1
 
 
 def test_a_beam_must_reach_a_mosaic_in_each_of_its_channels():

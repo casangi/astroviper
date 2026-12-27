@@ -741,7 +741,8 @@ def image_cube_single_field(
     scan_intents : list[str] or None
         The scan intents to image. ``None`` images every scan intent (a
         Measurement Set v2 from CASA often lacks the default
-        ``"OBSERVE_TARGET#ON_SOURCE"``).
+        ``"OBSERVE_TARGET#ON_SOURCE"``). The target scans of the VLA have
+        ``"OBSERVE_TARGET#UNSPECIFIED"``.
     field_name : str
         Reserved field-selection argument, retained for future support. It does
         not currently filter fields; prepare a single-field input Processing Set.
@@ -1890,6 +1891,7 @@ def run_cube_imaging(
         make_frequency_parallel_coords,
         map_tasks_to_input,
         select_correlations,
+        select_integrations,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
         check_image_channels_have_data,
@@ -2131,6 +2133,40 @@ def run_cube_imaging(
         },
     )
 
+    spectral_diagnostics = check_task_inputs(
+        node_task_data_mapping,
+        ps_xdt,
+        locals(),
+        image_params=image_params,
+        mode=mode,
+        timing=timing_distributed_application,
+    )
+    img_xds.attrs["input_validation"] = spectral_diagnostics
+    if beam_models is not None:
+        from astroviper.node_tasks.imaging.config_check import (
+            preflight_wide_field_inputs,
+        )
+
+        start = time.time()
+        measurement_equation, phase_centers, integrations = preflight_wide_field_inputs(
+            ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}, mode=mode
+        )
+        img_xds.attrs["measurement_equation"] = measurement_equation
+        if "psf_region_size" in measurement_equation:
+            input_params["cycle_control_params"] = {
+                **cycle_control_params,
+                "psf_region_size": measurement_equation["psf_region_size"],
+            }
+        if sky_components is not None:
+            _give_sky_components_to_tasks(
+                node_task_data_mapping, sky_components, img_xds, correlation_coords
+            )
+        if is_mosaic:
+            select_integrations(
+                node_task_data_mapping, ps_xdt, **integrations, pointing=pointing
+            )
+        timing_distributed_application["T_input_preflight"] += time.time() - start
+
     # Measurement Set v2: every task gets the lazily indexed data-group
     # variables of its final data selection (mapping key "lazy_input_data",
     # forwarded by graphviper's map to the node task), which it reads itself
@@ -2148,39 +2184,10 @@ def run_cube_imaging(
             node_task_data_mapping,
             processing_set_data_group_name,
             load_sub_datasets=beam_models is not None,
+            load_pointing_table=pointing == "pointing_table",
             load_integration_times=needs_integration_times(data_effects),
         )
         timing_distributed_application["T_add_lazy_input_data"] = time.time() - start
-
-    spectral_diagnostics = check_task_inputs(
-        node_task_data_mapping,
-        ps_xdt,
-        locals(),
-        image_params=image_params,
-        mode=mode,
-        timing=timing_distributed_application,
-    )
-    img_xds.attrs["input_validation"] = spectral_diagnostics
-    if beam_models is not None:
-        from astroviper.node_tasks.imaging.config_check import (
-            preflight_wide_field_inputs,
-        )
-
-        start = time.time()
-        measurement_equation, phase_centers = preflight_wide_field_inputs(
-            ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}, mode=mode
-        )
-        img_xds.attrs["measurement_equation"] = measurement_equation
-        if "psf_region_size" in measurement_equation:
-            input_params["cycle_control_params"] = {
-                **cycle_control_params,
-                "psf_region_size": measurement_equation["psf_region_size"],
-            }
-        if sky_components is not None:
-            _give_sky_components_to_tasks(
-                node_task_data_mapping, sky_components, img_xds, correlation_coords
-            )
-        timing_distributed_application["T_input_preflight"] += time.time() - start
 
     # The chunk engine's node-task loader reconstructs the processing set from the
     # data group's variables only, so it needs the resolved role->variable

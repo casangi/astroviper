@@ -151,7 +151,12 @@ def psf_region_size(
 
 
 def find_times_that_reach_image(
-    ps_xdt, img_xds, beam_models, beam_params, processing_function_threads=1
+    ps_xdt,
+    img_xds,
+    beam_models,
+    beam_params,
+    processing_function_threads=1,
+    beam_radius=None,
 ):
     """Find the integrations of a mosaic that each channel of the image uses.
 
@@ -174,11 +179,16 @@ def find_times_that_reach_image(
     beam_params : dict or None
     processing_function_threads : int, optional
         Threads that sample the beam models. The result does not depend on it.
+    beam_radius : sequence of float, [n_frequency_image], rad, optional
+        Where the beam ends in each channel, if ``ps_xdt`` is only a part of the data: the
+        coordinate ``beam_radius`` of the answer for all of them.
 
     Returns
     -------
     dict of xarray.DataArray, [time, image_frequency] bool
-        For each Measurement Set. ``image_frequency`` (Hz) are the channels of the image.
+        For each Measurement Set. ``image_frequency`` (Hz) are the channels of the image,
+        and ``beam_radius`` (rad) tells for each of them how far from the pointing the beam
+        ends.
         A channel without data of the Measurement Set has ``False`` everywhere. The
         attributes are the direction of the centre of the image and half of its width in
         ``l`` and ``m``, in rad.
@@ -245,7 +255,7 @@ def find_times_that_reach_image(
         if numbers.size:
             channels = (has_data.T == has_data_of_channel).all(axis=1)
             nearest[channels] = min(distance[i].min() for i in numbers)
-            if np.isinf(nearest[channels]).all():
+            if np.isinf(nearest[channels]).all() or beam_radius is not None:
                 continue
             radius[channels] = round_beam_radius(
                 {names[i]: ps_xdt[names[i]] for i in numbers},
@@ -254,6 +264,8 @@ def find_times_that_reach_image(
                 frequency[channels],
                 processing_function_threads,
             )
+    if beam_radius is not None:
+        radius[:] = beam_radius
     outside = np.flatnonzero((nearest >= radius) & has_data.any(axis=0))
     if outside.size:
         channel = outside[np.argmax(frequency[outside])]
@@ -275,7 +287,10 @@ def find_times_that_reach_image(
         ms_name: xr.DataArray(
             (of_times[:, None] < radius) & of_channels,
             dims=("time", "image_frequency"),
-            coords={"image_frequency": frequency},
+            coords={
+                "image_frequency": frequency,
+                "beam_radius": ("image_frequency", radius),
+            },
             attrs=place,
         )
         for ms_name, of_times, of_channels in zip(

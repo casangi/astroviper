@@ -604,7 +604,8 @@ def image_cube_mosaic(
     scan_intents : list[str] or None
         The scan intents to image. ``None`` images every scan intent (a
         Measurement Set v2 from CASA often lacks the default
-        ``"OBSERVE_TARGET#ON_SOURCE"``).
+        ``"OBSERVE_TARGET#ON_SOURCE"``). The target scans of the VLA have
+        ``"OBSERVE_TARGET#UNSPECIFIED"``.
     field_name : str
         Must be ``None``: all fields of the input go into one image. To image some of
         them, write a processing set that has only these first.

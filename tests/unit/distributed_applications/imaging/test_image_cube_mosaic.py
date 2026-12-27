@@ -16,8 +16,9 @@ from xradio.measurement_set import open_processing_set
 
 import astroviper.node_tasks.imaging as node_tasks
 import astroviper.processing_functions as pf
-from astroviper.distributed_applications.imaging import image_cube_mosaic
+from astroviper.distributed_applications.imaging import driver_steps, image_cube_mosaic
 from astroviper.distributed_applications.imaging.image_cube_mosaic import make_report
+from astroviper.node_tasks import load_data
 from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
 )
@@ -30,6 +31,7 @@ from astroviper.processing_functions.simulation.subtract_sky_components import (
 from astroviper.processing_functions.visibility_prediction.data_effects import (
     add_data_effects,
 )
+from astroviper.utils.io.measurement_set_v2 import write_measurement_set_v2
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
 from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
@@ -222,6 +224,118 @@ def test_one_task_that_reads_with_xradio(run, small_mosaic, tmp_path):
         n_mapping_parallelism={"frequency": 1},
     )
     xr.testing.assert_equal(one_task, run[0][list(one_task.data_vars)])
+
+
+@pytest.fixture(scope="module")
+def survey(small_mosaic, tmp_path_factory):
+    """8 of 40 integrations look at the image, in two groups. A processing set."""
+    ps_store = str(tmp_path_factory.mktemp("survey") / "survey.ps.zarr")
+    phase_center = np.tile(np.add(field.VLA_CENTER, [0.0, np.radians(3.0)]), (40, 1))
+    of_image = mosaic.phase_centers(field.VLA_CENTER)[[0, 2, 6, 8]]
+    phase_center[10:14] = phase_center[25:29] = of_image
+    antennas = ["N01", "W03", "E02", "N04", "W05"]
+    field.write_measurement_set(
+        ps_store,
+        "all",
+        {name: small_mosaic["beam_model_map"][name] for name in antennas},
+        field.STORED_FREQUENCY,
+        40,
+        phase_center,
+        sources=mosaic.SOURCES,
+        image_size=mosaic.IMAGE_SIZE,
+    )
+    zarr.consolidate_metadata(ps_store)
+    return ps_store
+
+
+def write_changed(ps_store, ms_name, change, path):
+    """Write a processing set of the Measurement Set ``change(ms_xdt)`` alone."""
+    stored = open_processing_set(ps_store).load()
+    changed = xr.DataTree.from_dict({ms_name: change(stored[ms_name].copy())})
+    changed.attrs = stored.attrs
+    changed.to_zarr(path)
+    return path
+
+
+def exchange_scans(ms_xdt):
+    """The integrations of the last scan before those of the second one. The pointing table
+    stays as it is."""
+    pointing_xds = ms_xdt["pointing_xds"].to_dataset().rename(time="time_pointing")
+    del ms_xdt["pointing_xds"]
+    ms_xdt = ms_xdt.isel(time=np.r_[:8, 20:40, 8:20])
+    ms_xdt["pointing_xds"] = xr.DataTree(pointing_xds)
+    return ms_xdt
+
+
+@pytest.mark.parametrize(
+    "data, pointing, n_sample",
+    # One integration more on both sides, and one more sample of the pointing table.
+    [
+        ("processing_set", "pointing_table", 16),
+        ("processing_set", "phase_center", None),
+        ("exchanged_scans", "pointing_table", 16),
+        ("msv2", "pointing_table", 16),
+    ],
+)
+def test_a_task_loads_only_what_its_image_uses(
+    data, pointing, n_sample, small_mosaic, survey, tmp_path, monkeypatch
+):
+    """The images are the same numbers as those of tasks that load all integrations, also
+    with the motion of the antennas, which needs the integrations beside those that are
+    used."""
+    effects = ["integration_time"]
+    if pointing == "pointing_table":
+        effects.append("beam_motion")
+    options = {}
+    if data == "exchanged_scans":
+        path = str(tmp_path / "exchanged.ps.zarr")
+        survey = write_changed(survey, "all", exchange_scans, path)
+    if data == "msv2":
+        pytest.importorskip("arcae")
+        path = str(tmp_path / "survey.ms")
+        write_measurement_set_v2(survey, path)
+        beam_model_map = {  # antenna_station
+            f"{name}_{name}": number
+            for name, number in small_mosaic["beam_model_map"].items()
+        }
+        options = {"scan_intents": None, "beam_model_map": beam_model_map}
+        survey = path
+    loaded = []
+    load = load_data.load_processing_set
+
+    def load_processing_set(*args, **kwargs):
+        ps_xdt = load(*args, **kwargs)
+        (ms_xdt,) = ps_xdt.children.values()
+        n_loaded = None
+        if "pointing_xds" in ms_xdt.children:
+            beam = ms_xdt["pointing_xds"].POINTING_BEAM
+            n_loaded = beam.sizes[beam.dims[0]]
+        loaded.append((ms_xdt.sizes["time"], n_loaded))
+        return ps_xdt
+
+    monkeypatch.setattr(load_data, "load_processing_set", load_processing_set)
+
+    def image_survey(name):
+        img_xds, result = image(
+            small_mosaic,
+            tmp_path / f"{name}.img.zarr",
+            ps_store=survey,
+            sky_components=None,
+            pointing=pointing,
+            data_effects=effects,
+            cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 1},
+            **options,
+        )
+        assert result["measurement_equation"]["n_time_outside_image"] == 32
+        return img_xds
+
+    img_xds = image_survey("part")
+    assert loaded == [(12, n_sample)] * 2
+    monkeypatch.setattr(driver_steps, "select_integrations", lambda *_, **__: None)
+    expected = image_survey("all")
+    assert loaded[2:] == [(40, 40 if n_sample else None)] * 2
+    assert expected.SKY_MODEL.any()
+    xr.testing.assert_equal(img_xds, expected)
 
 
 def test_the_images_do_not_depend_on_the_tasks(small_mosaic, tmp_path):
@@ -647,16 +761,62 @@ def test_a_refused_call_leaves_the_old_image(
     assert list(xr.open_zarr(image_store)) == ["SKY"]
 
 
-def test_data_without_a_pointing_table(small_mosaic, tmp_path):
+@pytest.mark.parametrize("missing", ["./pointing_xds", "pointing_xds/POINTING_BEAM"])
+def test_data_without_a_pointing_table(missing, small_mosaic, tmp_path):
     """Nothing is assumed: the message names the setting for antennas that point at the
-    phase centre."""
-    stored = open_processing_set(small_mosaic["ps_store"]).load()
-    ms_xdt = stored["first"].copy()
-    del ms_xdt["pointing_xds"]
-    without = xr.DataTree.from_dict({"first": ms_xdt})
-    without.attrs = stored.attrs
-    ps_store = str(tmp_path / "without.ps.zarr")
-    without.to_zarr(ps_store)
+    phase centre. With it the image needs no table."""
+
+    def without(ms_xdt):
+        dataset, name = missing.split("/")
+        del ms_xdt[dataset][name]
+        return ms_xdt
+
+    first = small_mosaic["ps_store"]
+    ps_store = write_changed(first, "first", without, str(tmp_path / "without.ps.zarr"))
     with pytest.raises(ValueError, match="pointing='phase_center'"):
         image(small_mosaic, tmp_path / "none.img.zarr", ps_store=ps_store)
     assert not (tmp_path / "none.img.zarr").exists()
+    img_xds, _ = image(
+        small_mosaic,
+        tmp_path / "center.img.zarr",
+        ps_store=ps_store,
+        pointing="phase_center",
+        cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 1},
+    )
+    residual = img_xds.SKY_RESIDUAL
+    assert np.isfinite(residual).all() and residual.any()
+
+
+@pytest.mark.parametrize("pointing", ["pointing_table", "phase_center"])
+def test_data_with_the_geometry_of_the_observation(
+    pointing, small_mosaic, survey, tmp_path
+):
+    """A processing set can have ``observation_geometry_xds`` in its store. The tasks load
+    the pointing table all the same."""
+
+    def with_geometry(ms_xdt):
+        pointing_xds = ms_xdt["pointing_xds"].to_dataset(inherit=False)
+        names = ms_xdt["antenna_xds"].antenna_name.values
+        beam_model_map = {name: small_mosaic["beam_model_map"][name] for name in names}
+        add_observation_geometry(
+            {"all": ms_xdt}, "base", "icrs", 2, beam_model_map, pointing
+        )
+        ms_xdt["pointing_xds"] = xr.DataTree(pointing_xds)
+        return ms_xdt
+
+    path = str(tmp_path / "geometry.ps.zarr")
+    expected, found = (
+        image(
+            small_mosaic,
+            tmp_path / f"{number}.img.zarr",
+            ps_store=ps_store,
+            sky_components=None,
+            pointing=pointing,
+            cycle_control_params={**field.CYCLE_CONTROLS, "max_cycles": 1},
+        )[0]
+        for number, ps_store in enumerate(
+            (survey, write_changed(survey, "all", with_geometry, path))
+        )
+    )
+    assert expected.SKY_MODEL.any()
+    xr.testing.assert_equal(found, expected)

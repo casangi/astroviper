@@ -198,7 +198,13 @@ There are two levels: the tasks of the graph, and the threads of one task.
   not choose fields or epochs: a user selects them before. An error tells the user to
   give `pointing="phase_center"` if the data have no pointing table; it is never
   assumed. `return_dict["phase_centers"]` tells where and when each Measurement Set
-  observed, and how many of its integrations each image channel uses.
+  observed the image, and how many of its integrations each image channel uses.
+- A task of a mosaic loads only the integrations whose beams reach the image in one of its
+  channels. `driver_steps.py::select_integrations` puts them into the `data_selection` of
+  the task, as at most 64 slices: only small objects go through the graph. The loaders
+  take them for Measurement Sets v2 and v4. What a task calculates from all integrations of
+  a Measurement Set must come from the application, as the step of the pointing table and
+  the end of the beams do. Otherwise the images depend on this selection.
 - `calculate_mapping_parallelism_for_cube_imaging` chooses the number of tasks from
   the memory of one task. `imaging/task_memory.py` has what a task needs beside its
   images: the model update and, with `beam_models`, the visibilities, the gridder, the

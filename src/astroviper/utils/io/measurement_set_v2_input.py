@@ -222,6 +222,13 @@ def open_processing_set_msv2(ms_path, scan_intents=None, msv2_open_options=None)
         scan_intents,
         lambda: open_msv2(ms_path, array_backend="xarray", **{**defaults, **options}),
     )
+    for ms_xdt in ps_xdt.children.values():
+        if "pointing_xds" in ms_xdt.children:
+            # The engine names the whole table as its chunk. But its rows can be read in
+            # parts of any size.
+            beam = ms_xdt["pointing_xds"].dataset.get("POINTING_BEAM")
+            if beam is not None:
+                beam.encoding.pop("preferred_chunks", None)
     return ps_xdt
 
 
@@ -265,6 +272,7 @@ def add_lazy_input_data(
     node_task_data_mapping,
     processing_set_data_group_name,
     load_sub_datasets=False,
+    load_pointing_table=True,
     load_integration_times=False,
 ):
     """Add every node task's lazily indexed data to the graph mapping, in place.
@@ -275,8 +283,8 @@ def add_lazy_input_data(
 
     * the four variables of the data group (``correlated_data``, ``flag``,
       ``weight``, ``uvw``), indexed with the task's selection (its
-      ``frequency`` slice and, when present, its ``polarization`` index list)
-      but not read;
+      ``frequency`` slice and, when present, its ``polarization`` index list
+      and its times) but not read;
     * only the coordinates the imaging reads: ``frequency``,
       ``polarization``, and the baseline antenna names as integer codes
       (``baseline_antenna1_code`` and ``baseline_antenna2_code``, of the
@@ -287,11 +295,12 @@ def add_lazy_input_data(
     With ``load_sub_datasets`` it also has the coordinates ``time`` and
     ``field_name`` (as ``field_code`` into ``attrs["field_name_table"]``), and
     the key gets one more entry ``"<ms_name>/<name>": xarray.Dataset`` for each
-    sub-dataset, which no selection of the task cuts. The task reads the
-    directions of the pointing table. The rest of the sub-datasets is in memory
-    and goes through the graph with every task, above all the times of the
-    pointing table, 8 bytes each: 19 MB for an MSv4 of VLASS with 1.8 million of
-    these times and 12 000 fields.
+    sub-dataset, whole apart from the samples of the pointing table
+    (:func:`~astroviper.utils.io.measurement_set_v4.select_pointing_samples`). The task
+    reads the directions of the pointing table. The rest of the sub-datasets is in memory
+    and goes through the graph with every task, above all the times of the samples,
+    8 bytes each. All of them, for an image of one field, are 19 MB for an MSv4 of VLASS
+    with 1.8 million of these times and 12 000 fields.
 
     The codes keep the graph payload small: GraphVIPER copies and pickles
     every task's parameters, and the names, repeated per baseline, would
@@ -318,6 +327,9 @@ def add_lazy_input_data(
         (:func:`load_processing_set_msv2`): ``antenna_xds``, the field and source
         dataset of the data group and, if the processing set was opened with
         ``with_pointing=True`` and has one, ``pointing_xds``. Default ``False``.
+    load_pointing_table : bool, optional
+        If false, ``load_sub_datasets`` leaves out ``pointing_xds``, which only
+        ``pointing="pointing_table"`` needs. Default ``True``.
     load_integration_times : bool, optional
         If true, the datasets also have the variable ``EFFECTIVE_INTEGRATION_TIME``
         (s), if the MSv4 has it. Default ``False``.
@@ -332,6 +344,11 @@ def add_lazy_input_data(
         If ``load_sub_datasets`` is true and a selected MSv4 does not have its
         antenna or its field and source dataset.
     """
+    from astroviper.utils.io.measurement_set_v4 import (
+        select_main_dataset,
+        select_pointing_samples,
+    )
+
     kept_coordinates = _KEPT_COORDINATES
     if load_sub_datasets:
         kept_coordinates += _OBSERVATION_COORDINATES
@@ -354,15 +371,24 @@ def add_lazy_input_data(
                 )
                 sub_datasets[ms_name] = (
                     _observation_sub_datasets(
-                        ps_xdt[ms_name], ms_name, processing_set_data_group_name
+                        ps_xdt[ms_name],
+                        ms_name,
+                        processing_set_data_group_name,
+                        load_pointing_table,
                     )
                     if load_sub_datasets
                     else {}
                 )
             lazy_input_data[ms_name] = data_group_datasets[ms_name].isel(
-                selection or {}
+                select_main_dataset(selection)
             )
             lazy_input_data.update(sub_datasets[ms_name])
+            pointing_name = f"{ms_name}/pointing_xds"
+            if pointing_name in lazy_input_data:
+                lazy_input_data[pointing_name] = select_pointing_samples(
+                    lazy_input_data[pointing_name],
+                    (selection or {}).get("pointing_xds"),
+                )
         task["lazy_input_data"] = lazy_input_data
 
 
@@ -467,7 +493,7 @@ def _data_group_dataset(
     return dataset
 
 
-def _observation_sub_datasets(ms_xdt, ms_name, data_group_name):
+def _observation_sub_datasets(ms_xdt, ms_name, data_group_name, load_pointing_table):
     """The sub-datasets that describe the observation of one MSv4, not read.
 
     Parameters
@@ -478,6 +504,8 @@ def _observation_sub_datasets(ms_xdt, ms_name, data_group_name):
         Its name.
     data_group_name : str
         Data group that names the field and source dataset.
+    load_pointing_table : bool
+        If false, ``pointing_xds`` is left out.
 
     Returns
     -------
@@ -490,7 +518,10 @@ def _observation_sub_datasets(ms_xdt, ms_name, data_group_name):
 
     sub_datasets = {}
     for name in observation_sub_dataset_names(
-        ms_name, ms_xdt.attrs["data_groups"][data_group_name], ms_xdt.children
+        ms_name,
+        ms_xdt.attrs["data_groups"][data_group_name],
+        ms_xdt.children,
+        load_pointing_table,
     ):
         sub_xds = ms_xdt[name].to_dataset(inherit=False)
         if "time" in sub_xds.dims:  # the axis of the main dataset
@@ -613,11 +644,11 @@ def load_processing_set_msv2(lazy_input_data, load_sub_datasets=False):
     load_sub_datasets : bool, optional
         If true, each MSv4 also gets the sub-datasets that describe its
         observation: ``antenna_xds``, the field and source dataset of the data
-        group and, if the data have one, ``pointing_xds``; and the coordinate
-        ``field_name`` on ``time``. The task's selection does not cut the
-        sub-datasets: one on the axis ``time`` gets an axis of its own
-        (``time_pointing``, ``time_field_and_source``) if the task selects
-        times. Default ``False``.
+        group and, if the data have one, ``pointing_xds`` with its
+        ``POINTING_BEAM``; and the coordinate ``field_name`` on ``time``. The
+        selection of the main dataset does not cut the sub-datasets: one on the
+        axis ``time`` gets an axis of its own (``time_pointing``,
+        ``time_field_and_source``) if the task selects times. Default ``False``.
 
     Returns
     -------

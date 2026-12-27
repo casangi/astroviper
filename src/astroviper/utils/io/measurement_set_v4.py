@@ -6,6 +6,8 @@ from collections.abc import Callable, Container
 import numpy as np
 import xarray as xr
 
+from astroviper.utils.index_slices import places_of_slices
+
 
 def create_empty_measurement_set_v4_on_disk(
     ps_store: str,
@@ -189,7 +191,10 @@ def require_measurement_sets(
 
 
 def observation_sub_dataset_names(
-    ms_name: str, data_group: dict, sub_datasets: Container[str]
+    ms_name: str,
+    data_group: dict,
+    sub_datasets: Container[str],
+    load_pointing_table: bool = True,
 ) -> list[str]:
     """Names of the sub-datasets that describe the observation of an MSv4.
 
@@ -201,6 +206,8 @@ def observation_sub_dataset_names(
         Data group that names the field and source dataset.
     sub_datasets : container of str
         What the MSv4 has: the children of its ``DataTree`` or its Zarr group.
+    load_pointing_table : bool, optional
+        If false, ``pointing_xds`` is left out.
 
     Returns
     -------
@@ -223,13 +230,44 @@ def observation_sub_dataset_names(
     missing = [name for name in names if name not in sub_datasets]
     if missing:
         raise KeyError(f"{ms_name} does not have the sub-datasets {missing}.")
-    if "pointing_xds" in sub_datasets:
+    if load_pointing_table and "pointing_xds" in sub_datasets:
         names.append("pointing_xds")
     return names
 
 
+def select_main_dataset(selection: dict | None) -> dict:
+    """The part of a task's selection of an MSv4 that is for its main dataset.
+
+    Parameters
+    ----------
+    selection : dict or None
+        ``{dimension: selector}``. The selector of the times can be a list of slices
+        (:func:`~astroviper.utils.index_slices.slices_of_places`). The key
+        ``"pointing_xds"`` is for :func:`select_pointing_samples`.
+
+    Returns
+    -------
+    dict
+        ``{dimension: selector}`` for ``isel``: slices and integers of places.
+    """
+    selectors = {
+        dimension: selector
+        for dimension, selector in (selection or {}).items()
+        if dimension != "pointing_xds"
+    }
+    times = selectors.get("time")
+    if isinstance(times, list) and all(isinstance(part, slice) for part in times):
+        selectors["time"] = places_of_slices(times)
+    return selectors
+
+
 def attach_sub_datasets(
-    ms_xdt: xr.DataTree, ms_path: str, data_group_name: str, selection: dict | None
+    ms_xdt: xr.DataTree,
+    ms_path: str,
+    data_group_name: str,
+    selection: dict | None,
+    pointing_selection: dict | None = None,
+    load_pointing_table: bool = True,
 ) -> None:
     """Load the sub-datasets that describe the observation of an MSv4 into memory.
 
@@ -248,6 +286,11 @@ def attach_sub_datasets(
     selection : dict or None
         ``{dimension: selector}`` with which ``ms_xdt`` was read. The
         sub-datasets are read whole.
+    pointing_selection : dict, optional
+        The samples of ``pointing_xds`` that are read instead of all of them, for
+        :func:`select_pointing_samples`.
+    load_pointing_table : bool, optional
+        If false, ``pointing_xds`` is left out.
 
     Raises
     ------
@@ -263,16 +306,25 @@ def attach_sub_datasets(
             ms_path,
             ms_xdt.attrs["data_groups"][data_group_name],
             zarr.open_group(ms_path, mode="r", use_consolidated=False),
+            load_pointing_table,
         )
 
-    def load(group=None, variables=None):
-        xds = xr.open_zarr(ms_path, group=group, chunks=None, consolidated=False)
-        return (xds if variables is None else xds[variables]).load()
+    def open_dataset(group=None):
+        return xr.open_zarr(ms_path, group=group, chunks=None, consolidated=False)
+
+    def load_sub_dataset(name):
+        sub_xds = open_dataset(name)
+        if "time" in sub_xds.dims and "time" not in sub_xds.coords:
+            # A store has the axis that a group shares with the main dataset once.
+            sub_xds = sub_xds.assign_coords(time=main_xds["time"].variable)
+        if name == "pointing_xds":
+            sub_xds = select_pointing_samples(sub_xds, pointing_selection)
+        return sub_xds.load()
 
     names = retry_transient_io(f"groups of {ms_path}", sub_dataset_names)
     main_xds = retry_transient_io(
         f"times and frequencies of {ms_path}",
-        lambda: load(variables=["time", "frequency", "field_name"]),
+        lambda: open_dataset()[["time", "frequency", "field_name"]].load(),
     )
     of_times = {"time": selection["time"]} if "time" in (selection or {}) else {}
     ms_xdt.coords["field_name"] = main_xds["field_name"].variable.isel(of_times)
@@ -280,12 +332,41 @@ def attach_sub_datasets(
         ms_xdt[name].attrs = {**main_xds[name].attrs, **ms_xdt[name].attrs}
     for name in names:
         sub_xds = retry_transient_io(
-            f"{name} of {ms_path}", lambda name=name: load(group=name)
+            f"{name} of {ms_path}", lambda name=name: load_sub_dataset(name)
         )
-        if "time" in sub_xds.dims and "time" not in sub_xds.coords:
-            # A store has the axis that a group shares with the main dataset once.
-            sub_xds = sub_xds.assign_coords(time=main_xds["time"].variable)
         add_sub_dataset(ms_xdt, name, sub_xds)
+
+
+def select_pointing_samples(
+    pointing_xds: xr.Dataset, selection: dict | None = None
+) -> xr.Dataset:
+    """What the directions of the antennas need of a pointing table, not read.
+
+    Parameters
+    ----------
+    pointing_xds : xr.Dataset
+        A pointing table, lazy or in memory.
+    selection : dict or None
+        ``"time"``, a list of slices of the samples, and ``"sample_step"``, the step of the
+        whole table in s. ``None`` takes all samples.
+
+    Returns
+    -------
+    xr.Dataset
+        ``POINTING_BEAM`` alone, with these samples, or nothing if the table does not have
+        it. The attribute ``sample_step`` tells that they are only a part
+        (:func:`~astroviper.processing_functions.coordinates.observation_geometry.pointing_samples_of_times`).
+    """
+    pointing_xds = pointing_xds[
+        [name for name in pointing_xds if name == "POINTING_BEAM"]
+    ]
+    if selection is None:
+        return pointing_xds
+    dims = pointing_xds.POINTING_BEAM.dims
+    samples = places_of_slices(selection["time"])
+    return pointing_xds.isel(
+        {"time" if "time" in dims else "time_pointing": samples}
+    ).assign_attrs(sample_step=selection["sample_step"])
 
 
 def attach_integration_times(

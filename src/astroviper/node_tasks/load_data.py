@@ -75,6 +75,7 @@ def load_processing_set(
     processing_function_threads=1,
     lazy_input_data=None,
     load_sub_datasets=False,
+    load_pointing_table=True,
     load_integration_times=False,
 ):
     """Load a node task's selection of a processing set.
@@ -91,7 +92,10 @@ def load_processing_set(
     input_data_store : str
         Path of the processing-set Zarr store.
     data_selection : dict
-        ``{ms_name: {dimension: selector}}`` of the task.
+        ``{ms_name: {dimension: selector}}`` of the task. The selector of the times can be
+        a list of slices, and the key ``"pointing_xds"`` tells which samples of the pointing
+        table are loaded
+        (:func:`~astroviper.utils.io.measurement_set_v4.select_pointing_samples`).
     processing_set_data_group_name : str
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     frequency_coords : array-like
@@ -142,11 +146,14 @@ def load_processing_set(
     load_sub_datasets : bool, optional
         If true, each MSv4 also gets the sub-datasets that describe its
         observation: ``antenna_xds``, the field and source dataset of the data
-        group and, if the data have one, ``pointing_xds``; and the coordinate
-        ``field_name`` on ``time``. The task's selection does not cut the
-        sub-datasets: one on the axis ``time`` gets an axis of its own
-        (``time_pointing``, ``time_field_and_source``) if the task selects
-        times. Default ``False``.
+        group and, if the data have one, ``pointing_xds`` with its
+        ``POINTING_BEAM``; and the coordinate ``field_name`` on ``time``. The
+        selection of the main dataset does not cut the sub-datasets: one on the
+        axis ``time`` gets an axis of its own (``time_pointing``,
+        ``time_field_and_source``) if the task selects times. Default ``False``.
+    load_pointing_table : bool, optional
+        If false, ``load_sub_datasets`` leaves out ``pointing_xds``, which only
+        ``pointing="pointing_table"`` needs. Default ``True``.
     load_integration_times : bool, optional
         If true, each MSv4 also gets the variable ``EFFECTIVE_INTEGRATION_TIME`` (s),
         if the data have it. Default ``False``.
@@ -157,6 +164,11 @@ def load_processing_set(
     """
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         attach_observation_frequency_boundaries,
+    )
+    from astroviper.utils.io.measurement_set_v4 import (
+        attach_integration_times,
+        attach_sub_datasets,
+        select_main_dataset,
     )
 
     check_io_engine(io_engine)
@@ -178,6 +190,10 @@ def load_processing_set(
             processing_set_data_group_name,
         )
 
+    selections = {
+        ms_name: select_main_dataset(selection)
+        for ms_name, selection in data_selection.items()
+    }
     if io_engine == "chunk":
         from astroviper.processing_functions.imaging.utils.frequency_mapping import (
             map_visibility_frequencies_to_image,
@@ -186,7 +202,7 @@ def load_processing_set(
 
         ps_xdt = chunk_io.load_processing_set(
             input_data_store,
-            sel_parms=data_selection,
+            sel_parms=selections,
             data_group=data_group,
             processing_set_data_group_name=processing_set_data_group_name,
             frequency_coords=frequency_coords,
@@ -204,7 +220,7 @@ def load_processing_set(
 
         ps_xdt = xradio_load_processing_set(
             input_data_store,
-            sel_parms=data_selection,
+            sel_parms=selections,
             data_group_name=processing_set_data_group_name,
             drop_variables=(
                 None if load_correlated_data else [data_group["correlated_data"]]
@@ -212,19 +228,17 @@ def load_processing_set(
             load_sub_datasets=False,
         )
     if load_sub_datasets:
-        from astroviper.utils.io.measurement_set_v4 import attach_sub_datasets
-
-        for ms_name, selection in data_selection.items():
+        for ms_name, selection in selections.items():
             attach_sub_datasets(
                 ps_xdt[ms_name],
                 os.path.join(input_data_store, ms_name),
                 processing_set_data_group_name,
                 selection,
+                (data_selection[ms_name] or {}).get("pointing_xds"),
+                load_pointing_table,
             )
     if load_integration_times:
-        from astroviper.utils.io.measurement_set_v4 import attach_integration_times
-
-        for ms_name, selection in data_selection.items():
+        for ms_name, selection in selections.items():
             attach_integration_times(
                 ps_xdt[ms_name], os.path.join(input_data_store, ms_name), selection
             )

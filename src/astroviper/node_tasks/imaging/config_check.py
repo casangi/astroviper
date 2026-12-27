@@ -202,6 +202,13 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     phase_centers : xarray.Dataset or None
         For a mosaic, from
         :func:`~astroviper.processing_functions.imaging.config_check.mosaic.describe_phase_centers`.
+    integrations : dict or None
+        For a mosaic, what
+        :func:`~astroviper.distributed_applications.imaging.driver_steps.select_integrations`
+        needs: ``reaches_image``, from
+        :func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`,
+        and ``sample_step``, from
+        :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`.
 
     Raises
     ------
@@ -272,7 +279,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         if selected.any():
             ps_xdt[ms_name] = ms_xdt.isel(frequency=np.flatnonzero(selected))
     check_selected_samples(ps_xdt)
-    add_observation_geometry(
+    sample_step = add_observation_geometry(
         ps_xdt,
         group_name,
         frame,
@@ -306,7 +313,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     )
 
     is_mosaic = mode.field_layout == "mosaic"
-    reaches_image = phase_centers = None
+    reaches_image = phase_centers = integrations = None
     if is_mosaic:
         reaches_image = find_times_that_reach_image(
             ps_xdt,
@@ -316,6 +323,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
             config.get("processing_function_threads", 1),
         )
         phase_centers = describe_phase_centers(ps_xdt, reaches_image)
+        integrations = {"reaches_image": reaches_image, "sample_step": sample_step}
     check_directions(ps_xdt, group_name, reaches_image)
 
     uv_grid = uv_grid_of_image(
@@ -385,7 +393,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         )
         if size is not None:
             measurement_equation["psf_region_size"] = size
-    return measurement_equation, phase_centers
+    return measurement_equation, phase_centers, integrations
 
 
 def _read_uvw(uvw, is_cross, phase_center, tangent_point, uv_grid):

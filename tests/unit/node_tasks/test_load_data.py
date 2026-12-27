@@ -10,6 +10,7 @@ import xarray as xr
 import zarr
 
 from astroviper.node_tasks import load_data
+from astroviper.processing_functions.coordinates import observation_geometry
 from astroviper.processing_functions.coordinates.observation_geometry import (
     calculate_observation_geometry,
 )
@@ -223,8 +224,15 @@ def _load_ms(io_engine, store, selection, **options):
     [
         {"frequency": slice(1, 3), "polarization": [0, 3]},
         {"time": slice(2, 5), "baseline_id": [4, 1]},
+        {
+            "time": [slice(0, 2), slice(4, 5)],
+            "pointing_xds": {
+                "time": [slice(0, 2), slice(3, 5)],
+                "sample_step": 600.0,
+            },
+        },
     ],
-    ids=["channels", "times_and_baselines"],
+    ids=["channels", "times_and_baselines", "parts_of_the_times"],
 )
 @pytest.mark.parametrize(
     "io_engine, store",
@@ -238,8 +246,9 @@ def _load_ms(io_engine, store, selection, **options):
 def test_sub_datasets_give_the_geometry_of_the_observation(
     io_engine, store, selection, request
 ):
-    """The sub-datasets are whole; the geometry is that of the task's times and
-    baselines, as it was given to the simulator. The visibilities follow from it."""
+    """The sub-datasets are whole, but for the pointings that the task leaves out; the
+    geometry is that of the task's times and baselines, as it was given to the simulator.
+    The visibilities follow from it."""
     from astroviper.processing_functions.antenna_beams.jones_beams import (
         pack_beam_models,
     )
@@ -254,13 +263,22 @@ def test_sub_datasets_give_the_geometry_of_the_observation(
         "field_and_source_base_xds",
         "pointing_xds",
     }
+    options = {"load_sub_datasets": True, "load_pointing_table": False}
+    without_table = _load_ms(io_engine, store, selection, **options)
+    assert set(ms_xdt.children) - set(without_table.children) == {"pointing_xds"}
     assert ms_xdt["field_and_source_base_xds"].sizes["field_name"] == 2
-    assert ms_xdt["pointing_xds"].POINTING_BEAM.shape == POINTING.shape
+    pointing_xds = ms_xdt["pointing_xds"]
+    assert list(pointing_xds.data_vars) == ["POINTING_BEAM"]
+    n_sample = 4 if "pointing_xds" in selection else 6
+    assert pointing_xds.POINTING_BEAM.shape == (n_sample, *POINTING.shape[1:])
     of_channels = ms_xdt.frequency.attrs
     assert of_channels["observer"] == "lsrk"
     assert of_channels["channel_width"]["data"] == 1e6
 
     times = selection.get("time", slice(None))
+    if isinstance(times, list):
+        times = np.r_[tuple(times)]
+    np.testing.assert_allclose(np.diff(ms_xdt.time), 600 * np.diff(np.arange(6)[times]))
     baselines = selection.get("baseline_id", slice(None))
     geometry = calculate_observation_geometry(ms_xdt, "base", "fk5")
     antenna1, antenna2 = np.triu_indices(4, 1)
@@ -288,6 +306,27 @@ def test_sub_datasets_give_the_geometry_of_the_observation(
     # The Measurement Set v2 stores complex64.
     tolerance = 5e-7 if isinstance(store, xr.DataTree) else 1e-12
     np.testing.assert_allclose(ms_xdt.VISIBILITY, visibility, rtol=0, atol=tolerance)
+
+
+@requires_msv2_engine
+def test_the_pointings_of_a_measurement_set_v2_are_read_in_blocks(
+    mosaic_msv2, monkeypatch
+):
+    """The whole table of a survey can be larger than the image."""
+    n_read = []
+    read_angles = observation_geometry._read_angles
+
+    def spy(direction, *args):
+        n_read.append(direction.sizes.get("time_pointing"))
+        return read_angles(direction, *args)
+
+    monkeypatch.setattr(observation_geometry, "_ANGLES_PER_BLOCK", 16)
+    monkeypatch.setattr(observation_geometry, "_read_angles", spy)
+    (ms_xdt,) = mosaic_msv2.children.values()
+    geometry = calculate_observation_geometry(ms_xdt, "base", "fk5")
+    np.testing.assert_array_equal(geometry["pointing_ra_dec"], POINTING)
+    # None: the phase centres. 0: the units and the frame.
+    assert n_read == [None, 0, 2, 2, 2]
 
 
 @pytest.mark.parametrize(

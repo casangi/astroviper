@@ -228,7 +228,8 @@ calls the processing function with `log_warnings=False`.
 For a mosaic, `preflight_wide_field_inputs` reads `uvw` only of the integrations that a
 channel uses. It also returns what `describe_phase_centers` finds: the place, the mean
 pointing, the times, the number of integrations that each channel uses and the number of
-those that are left out, for each phase centre of each Measurement Set.
+those that are left out, for each phase centre that the image uses. And it returns which
+integrations each channel uses, so that a task loads no others.
 
 ## Units and numerical policies
 
