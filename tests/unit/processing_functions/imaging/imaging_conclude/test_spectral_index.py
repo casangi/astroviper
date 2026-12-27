@@ -13,6 +13,7 @@ from astroviper.processing_functions.imaging.imaging_conclude.spectral_index imp
     spectral_index_from_taylor_terms,
 )
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    normalization_at_restoring_beam,
     orthonormal_covariance,
     taylor_term_noise,
 )
@@ -210,14 +211,16 @@ def test_places_without_an_index():
 @pytest.mark.parametrize("name", ["frequency", "log_frequency"])
 def test_images_of_the_index(name):
     """Every pixel has its own power law. The channels have the round beams and the weights
-    of the sums; between the nodes the image has them from the raster."""
+    of the sums; between the nodes the image has them from the raster. The data of a channel
+    have another mean frequency than its middle."""
     sums = _sums(raster_step=2.5e-4)
-    frequency = sums.frequency.values
+    frequency = sums.frequency.values * (1.0 + 0.03 * (-1.0) ** np.arange(6))
+    sums["FREQUENCY_SUM"] = sums.SUM_OF_WEIGHTS.sum("correlation") * frequency
     normalization = _normalization(sums, REFERENCE_FREQUENCY, 3, taylor_variable=name)
     l = np.linspace(-4.9e-4, 7.4e-4, 23)  # noqa: E741
     m = np.linspace(-2.4e-4, 7.4e-4, 31)
     distance = np.hypot(l[:, None], m)
-    width = 1.6e-3 * 3e9 / frequency
+    width = 1.6e-3 * 3e9 / sums.frequency.values
     beam = np.exp(-(distance**2) / (2 * width[:, None, None] ** 2))
     # The two parallel hands measure the total intensity.
     weight = (
@@ -256,18 +259,19 @@ def test_images_of_the_index(name):
     # The same from terms with flat sky, with two threads and in single precision.
     primary_beam = beam[2]
     of_sky = (terms / primary_beam).astype(np.float32)
-    again = make_spectral_index(
-        of_sky, n_terms, l, m, normalization, primary_beam, 1.0, 2
-    )
+    again = make_spectral_index(of_sky, n_terms, l, m, normalization, primary_beam, 2)
     for image, expected in zip(again, images, strict=True):
         assert image.dtype == np.float32
         np.testing.assert_allclose(image, expected, rtol=1e-4, atol=1e-4)
     # With twice the noise fewer pixels have an index, with twice the error.
-    more_noise = make_spectral_index(
-        terms, n_terms, l, m, normalization, noise_growth=2.0
+    powers = of_band(frequency, name) ** np.arange(5)[:, None]
+    of_orders = powers @ normalization.CHANNEL_WEIGHT.values
+    normalization = normalization_at_restoring_beam(
+        normalization, [of_orders, 4.0 * of_orders]
     )
+    more_noise = make_spectral_index(terms, n_terms, l, m, normalization)
     has_index = flux > 10 * noise
     np.testing.assert_array_equal(np.isfinite(more_noise[0]), has_index & (n_terms > 1))
     np.testing.assert_allclose(
-        more_noise[1], np.where(has_index, 2 * alpha_error, np.nan), rtol=1e-10
+        more_noise[1], np.where(has_index, 2 * alpha_error, np.nan), rtol=1e-6
     )

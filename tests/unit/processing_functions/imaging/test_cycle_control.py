@@ -421,6 +421,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "t_residual_update",
             "t_model_update",
             "gridded_model_flux",
+            "model_step",
             *TAYLOR_TERM_FIELDS,
         }
         self.assertEqual(FIELD_ACCUM, expected_fields)
@@ -434,7 +435,6 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "threshold",
             "max_cycles_auto",
             "gridded_prediction_error",
-            "model_step",
             "n_model_updates_kept",
             "one_level_after",
             "peakres_empty_mask",
@@ -491,7 +491,6 @@ class TestImagingDictFieldClassification(unittest.TestCase):
                 "threshold": 0.01,
                 "max_cycles_auto": 7,
                 "gridded_prediction_error": 1e-4,
-                "model_step": 0.4,
                 "n_model_updates_kept": 5,
                 "one_level_after": 4,
                 "peakres_empty_mask": 0.3,

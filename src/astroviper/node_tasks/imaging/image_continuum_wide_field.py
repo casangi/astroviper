@@ -1401,6 +1401,7 @@ def continuum_wide_field_setup_append_node(input_data, input_params):
         )
     if (
         "regions_xds" not in setup_products
+        or input_params["restoring_beam"] is not None
         or "point_spread_function" in input_params["image_data_variables_keep"]
     ):
         names.append("POINT_SPREAD_FUNCTION")
@@ -1955,6 +1956,12 @@ def continuum_wide_field_finalize_node(
         planes = slice(planes[0], planes[-1] + 1)
         start_load = time.time()
         img_xds = _with_static_images(static_xds, image_store, names, planes)
+        if input_params["restoring_beam"] is not None:
+            # The restoration reads only the middle of it.
+            stored_xds = xr.open_zarr(image_store, chunks=None, consolidated=False)
+            img_xds["POINT_SPREAD_FUNCTION"] = stored_xds.POINT_SPREAD_FUNCTION.isel(
+                polarization=planes
+            )
         img_xds[_RESIDUAL] = (
             _IMAGE_DIMS,
             read_cache_planes(

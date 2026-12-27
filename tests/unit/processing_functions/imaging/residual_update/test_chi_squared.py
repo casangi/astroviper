@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.residual_update import chi_squared
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     remember_model_step,
@@ -32,9 +33,11 @@ def test_the_sum_over_the_samples_that_enter_the_image(monkeypatch):
         "a": field.observe(n_time=5, frequency=channels),
         "b": field.observe(n_time=3, frequency=channels[1:], seed=2),
     }
-    expected = {frequency: [0.0, 0.0] for frequency in channels}
-    for ms_xdt in measurement_sets.values():
+    expected = {frequency: [0.0, 0.0, 0.0] for frequency in channels}
+    for name, ms_xdt in measurement_sets.items():
         ms_xdt["WEIGHT_IMAGING"] = ms_xdt.WEIGHT.copy(deep=True)
+        if name == "a":
+            ms_xdt.WEIGHT_IMAGING.values[:] *= rng.random(ms_xdt.WEIGHT.shape)
         ms_xdt.attrs["data_groups"]["base"]["weight_imaging"] = "WEIGHT_IMAGING"
         for name, values in (
             ("WEIGHT", (np.nan, 0.0, -1.0)),
@@ -49,12 +52,18 @@ def test_the_sum_over_the_samples_that_enter_the_image(monkeypatch):
         ms_xdt.baseline_antenna2_name.values[4] = names[4]
         for t, b, f, p in np.ndindex(ms_xdt.VISIBILITY.shape):
             weight = ms_xdt.WEIGHT.values[t, b, f, p]
+            weight_imaging = ms_xdt.WEIGHT_IMAGING.values[t, b, f, p]
             is_flagged = ms_xdt.FLAG.values[t, b, f, p]
-            is_gridded = np.isfinite(ms_xdt.WEIGHT_IMAGING.values[t, b, f, p])
-            if weight > 0.0 and is_gridded and not is_flagged and b != 4:
+            if (
+                weight > 0.0
+                and np.isfinite(weight_imaging)
+                and not (is_flagged or b == 4)
+            ):
                 sums = expected[ms_xdt.frequency.values[f]]
-                sums[0] += weight * abs(ms_xdt.VISIBILITY.values[t, b, f, p]) ** 2
-                sums[1] += 1
+                squared = abs(ms_xdt.VISIBILITY.values[t, b, f, p]) ** 2
+                sums[0] += weight * squared
+                sums[1] += weight_imaging * squared
+                sums[2] += 1
 
     img_xds = field.empty_image(field.CORRELATIONS["circular"], frequency=channels)
     img_xds.attrs["data_groups"] = {"residual": {}}
@@ -63,12 +72,17 @@ def test_the_sum_over_the_samples_that_enter_the_image(monkeypatch):
 
     assert with_the_same_groups.attrs["data_groups"] == {"residual": {}}
     group = img_xds.attrs["data_groups"]["residual"]
-    for i, role in enumerate(("chi_squared", "n_valid")):
+    for i, role in enumerate(("chi_squared", "chi_squared_imaging", "n_valid")):
         found = img_xds[group[role]]
         assert found.dims == ("time", "frequency") and found.dtype == np.float64
         np.testing.assert_allclose(
             found.values[0], [expected[f][i] for f in channels], rtol=1e-12
         )
+
+    # The imaging weights of the second one are natural.
+    chi_squared.add_chi_squared({"b": measurement_sets["b"]}, img_xds, "base")
+    assert img_xds.CHI_SQUARED.values[0, 1] > 0.0
+    np.testing.assert_array_equal(img_xds.CHI_SQUARED_IMAGING, img_xds.CHI_SQUARED)
 
 
 # Chi squared of a channel after 0 to 5 model updates and one more residual update, and the stop
@@ -108,11 +122,11 @@ def test_a_channel_gets_its_best_sky_model_back():
     models[0] = 0.0
     img_xds = xr.Dataset(
         {
-            "CHI_SQUARED": (("time", "frequency"), np.zeros((1, n_channel))),
+            "CHI_SQUARED_IMAGING": (("time", "frequency"), np.zeros((1, n_channel))),
             "SKY_RESIDUAL": (DIMS, np.zeros_like(models[0])),
         }
     )
-    residual = {"sky": "SKY_RESIDUAL", "chi_squared": "CHI_SQUARED"}
+    residual = {"sky": "SKY_RESIDUAL", "chi_squared_imaging": "CHI_SQUARED_IMAGING"}
     img_xds.attrs["data_groups"] = {"residual": residual}
     history, previous = {}, None
     going_on = np.ones(n_channel, dtype=bool)
@@ -134,7 +148,7 @@ def test_a_channel_gets_its_best_sky_model_back():
             if value.startswith("="):
                 models[n, 0, channel] = models[n - 1, 0, channel]
             whole, _, left = value.strip("=").partition(">")
-            img_xds.CHI_SQUARED.values[0, channel] = float(whole)
+            img_xds.CHI_SQUARED_IMAGING.values[0, channel] = float(whole)
             excess[0, channel] = float(whole) - float(left or whole)
         if n == 1:
             img_xds["SKY_MODEL"] = xr.zeros_like(img_xds.SKY_RESIDUAL)
@@ -185,9 +199,10 @@ def test_a_continuum_image_gets_its_best_sky_model_back(
     warning names the update once, and only if the best one comes back."""
     warnings = []
     monkeypatch.setattr(chi_squared.logger, "warning", warnings.append)
+    residual = {"chi_squared_imaging": "CHI_SQUARED_IMAGING"}
     img_xds = xr.Dataset(
-        {"CHI_SQUARED": (("time", "image_channel"), np.zeros((1, 3)))},
-        attrs={"data_groups": {"residual": {"chi_squared": "CHI_SQUARED"}}},
+        {"CHI_SQUARED_IMAGING": (("time", "image_channel"), np.zeros((1, 3)))},
+        attrs={"data_groups": {"residual": residual}},
     )
     history, sky_xds, come_back = {}, None, []
 
@@ -202,7 +217,7 @@ def test_a_continuum_image_gets_its_best_sky_model_back(
 
     for n, value in enumerate(values.split()):
         whole, _, left = value.strip("=").partition(">")
-        img_xds.CHI_SQUARED.values[0] = float(whole) * np.array([0.5, 0.2, 0.3])
+        img_xds.CHI_SQUARED_IMAGING.values[0] = float(whole) * np.array([0.5, 0.2, 0.3])
         is_new = n > 0 and not value.startswith("=")
         if is_new:
             sky_xds = xr.Dataset(attrs={"update": n})
@@ -255,12 +270,12 @@ def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
     models[0] = 0.0
     img_xds = xr.Dataset(
         {
-            "CHI_SQUARED": (("time", "frequency"), np.zeros((1, 2))),
+            "CHI_SQUARED_IMAGING": (("time", "frequency"), np.zeros((1, 2))),
             "SKY_RESIDUAL": (DIMS, np.zeros_like(models[0])),
             "SKY_MODEL": (DIMS, models[0].copy()),
         }
     )
-    residual = {"sky": "SKY_RESIDUAL", "chi_squared": "CHI_SQUARED"}
+    residual = {"sky": "SKY_RESIDUAL", "chi_squared_imaging": "CHI_SQUARED_IMAGING"}
     img_xds.attrs["data_groups"] = {"residual": residual, "model": {"sky": "SKY_MODEL"}}
     state = make_cycle_control_state(threshold=1e-3, refinement_fraction=0.1)
     ensure_planes(state, 1, 2, 1)
@@ -277,7 +292,7 @@ def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
     for n, *values in updates:
         if n > n_before:
             img_xds.SKY_MODEL.values[...] = models[n]
-        img_xds.CHI_SQUARED.values[0] = values
+        img_xds.CHI_SQUARED_IMAGING.values[0] = values
         chi_squared.remember_best_model(img_xds, history, n, np.zeros((1, 2)), previous)
         has_returned = chi_squared.return_to_best_model(
             img_xds, history, has_two_levels=True
@@ -322,7 +337,7 @@ def test_a_run_whose_last_model_update_is_worse(threshold, stop_code, monkeypatc
         add_chi_squared(ps_xdt, img_xds, *args)
         n_calls.append(1)
         if len(n_calls) == 5:
-            img_xds.CHI_SQUARED[:] *= 1e6
+            img_xds.CHI_SQUARED_IMAGING[:] *= 1e6
 
     monkeypatch.setattr(chi_squared, "add_chi_squared", with_a_worse_end)
     img_xds, timing_df, record = image(4)
@@ -345,7 +360,8 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
 ):
     """Nine equal antennas follow a field through the zenith for 14 minutes. Their beams make
     half a turn there, and the uv coverage is thin. The images do not tell that the sky model
-    gets worse. A run with two levels of the cleaning goes on with one before it stops."""
+    gets worse. A run with two levels of the cleaning goes on with one before it stops, from
+    its best sky model until then."""
     center = (1.0, 0.6)
     ms_xdt = field.observe(
         beam_model_map=(0,) * 9,
@@ -374,11 +390,19 @@ def test_a_run_that_gets_worse_ends_with_its_best_model(
     # One value for the residual update before each model update, and one for the last.
     values = fields["chi_squared"]
     assert fields["n_valid"] == [ms_xdt.VISIBILITY.size] * (n_cycles + 1)
-    assert np.argmin(fields["chi_squared_kept"][:-1]) == n_best
-    assert values[-1] < largest_part * values[0]
+    n_two = fields.get("one_level_after", 0)
+    assert n_two + np.argmin(fields["chi_squared_kept"][n_two:-1]) == n_best
+    assert values[-1] <= values[n_two] and values[-1] < largest_part * values[0]
     for key, of_plane in record.items():
         assert of_plane["stop_code"].imaging == 5, key
         assert of_plane["chi_squared"] == values
+        if n_two > 0:
+            upper, lower = (
+                np.array(of_plane[name])
+                for name in ("threshold_per_cycle", "refinement_threshold_per_cycle")
+            )
+            assert lower[0] < upper[0]
+            np.testing.assert_array_equal(lower[n_two:], upper[n_two:])
 
     best_xds, _, best_record = image(n_best)
     assert "n_model_updates_kept" not in best_record[0, 0, 0]
@@ -407,29 +431,41 @@ def image_with_four_antennas(factor, n_time, cycle_controls):
     )
 
 
-def test_a_run_goes_on_with_one_level_when_its_fit_gets_worse():
-    """If the run ends there, it has its best sky model, and the record says so."""
+def test_a_long_change_does_not_count_as_growth_with_briggs_weights(monkeypatch):
+    """The first change of the sky model is 6 times too long, and a sixth of it stays. The
+    weights of the data tell nothing of what the images gained by it: with them, the sum for
+    the whole change would seem to be left."""
+    imager = IMAGERS["cube_single_field"]
+    lengths, n_grown, kept = [6.0], [], []
 
-    def image(max_cycles):
-        controls = {"min_psf_fraction": 0.5, "max_psf_fraction": 0.8}
-        return image_with_four_antennas(2.0, 2, {**controls, "max_cycles": max_cycles})
+    def too_long(img_xds, *args, **kwargs):
+        before = img_xds.SKY_MODEL.values.copy() if "SKY_MODEL" in img_xds else 0.0
+        result = imager.model_update(img_xds, *args, **kwargs)
+        length = lengths.pop() if lengths else 1.0
+        img_xds.SKY_MODEL.values[:] = before + length * (img_xds.SKY_MODEL - before)
+        return result
 
-    _, _, record = image(16)
-    fields = record[0, 0, 0]
-    n_two, values = fields["one_level_after"], fields["chi_squared_kept"]
-    assert values[-1] < 0.1 * min(values[: n_two + 1])
-    n_best = np.argmin(values[:n_two])
-    of_end, _, record_of_end = image(n_two)
-    np.testing.assert_array_equal(of_end.SKY_MODEL, image(n_best)[0].SKY_MODEL)
-    for key, of_plane in record.items():
-        assert record_of_end[key]["n_model_updates_kept"] == n_best < n_two
-        assert "n_model_updates_kept" not in of_plane
-        upper, lower = (
-            np.array(of_plane[name])
-            for name in ("threshold_per_cycle", "refinement_threshold_per_cycle")
-        )
-        assert lower[0] < upper[0]
-        np.testing.assert_array_equal(lower[n_two:], upper[n_two:])
+    remember_best_model = chi_squared.remember_best_model
+
+    def recorded(img_xds, history, *args, **kwargs):
+        remember_best_model(img_xds, history, *args, **kwargs)
+        n_grown.append(history[0, 0]["n_grown"])
+        kept.append(history[0, 0]["last"])
+
+    changed = type(imager)(
+        "Changed", (imager,), {"model_update": staticmethod(too_long)}
+    )
+    monkeypatch.setitem(IMAGERS, "cube_single_field", changed)
+    monkeypatch.setattr(chi_squared, "remember_best_model", recorded)
+    _, _, record = field.image(
+        [field.with_spread_weights(field.observe())],
+        gridder="w_projection",
+        weighting={"weighting": "briggs", "robust": -2.0},
+        cycle_controls={"max_cycles": 4, "refinement_fraction": None},
+    )
+    assert record[0, 0, 0]["stop_description"] == "Reached max_cycles"
+    assert n_grown == [0] * 5
+    assert kept == sorted(kept, reverse=True) and kept[-1] < 1e-3 * kept[0]
 
 
 def test_a_run_whose_shortened_changes_explode_ends_with_its_best_model():

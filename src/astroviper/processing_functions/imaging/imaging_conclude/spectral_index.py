@@ -30,7 +30,7 @@ import numpy as np
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
     factor_at,
     moments_to_orthonormal,
-    orthonormal_covariance,
+    orthonormal_covariance_at,
     taylor_term_noise,
     taylor_to_orthonormal_terms,
     values_at_rows,
@@ -216,7 +216,6 @@ def make_spectral_index(
     m,
     taylor_normalization_xds,
     primary_beam=None,
-    noise_growth=1.0,
     processing_function_threads=1,
 ):
     """The images of the spectral index, of its error and of the curvature.
@@ -232,12 +231,12 @@ def make_spectral_index(
         Axes of the image, inside of the raster.
     taylor_normalization_xds : xarray.Dataset
         From
-        :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`.
+        :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
+        or for the noise of an image that is restored to a larger beam from
+        :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.normalization_at_restoring_beam`.
     primary_beam : numpy.ndarray, [n_l, n_m], optional
         For terms with flat sky: the primary beam by which they are divided. ``None``
         (default) for terms with flat noise.
-    noise_growth : float, optional
-        The noise of the restored image is this times that of the residual.
     processing_function_threads : int, optional
         Number of threads, each of which makes another block of rows. A count
         below 1 runs one thread.
@@ -259,14 +258,16 @@ def make_spectral_index(
     )
     # Fainter pixels do not have to be looked at: between the nodes the noise is hardly
     # smaller than at the best one.
-    least = 0.9 * _SMALLEST_SIGNAL * noise_growth * noise[0].min()
-    of_first_term = noise_growth * taylor_normalization_xds.SENSITIVITY.values[0, 0]
+    least = 0.9 * _SMALLEST_SIGNAL * noise[0].min()
     names = (
         "TAYLOR_MOMENTS",
         "TAYLOR_NOISE_MOMENTS",
         "PRIMARY_BEAM",
         "TAYLOR_FIT_WEIGHT",
+        "TAYLOR_MOMENTS_RESTORED",
+        "TAYLOR_NOISE_MOMENTS_RESTORED",
     )
+    names = [name for name in names if name in taylor_normalization_xds]
     values_of_rows = values_at_rows(taylor_normalization_xds, names, l, m)
 
     def make(rows):
@@ -284,8 +285,8 @@ def make_spectral_index(
             block = slice(start, start + _BLOCK_PIXELS)
             of_block = {name: values[..., block] for name, values in at_pixels.items()}
             factor, _ = factor_at(taylor_normalization_xds, of_block.__getitem__)
-            covariance = orthonormal_covariance(
-                factor, of_block["TAYLOR_NOISE_MOMENTS"], of_first_term
+            covariance = orthonormal_covariance_at(
+                taylor_normalization_xds, of_block.__getitem__, factor
             )
             result[:, block] = spectral_index_from_taylor_terms(
                 terms[:, block],

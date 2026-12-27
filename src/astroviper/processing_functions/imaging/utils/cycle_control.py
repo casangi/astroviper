@@ -3257,7 +3257,7 @@ def record_model_step(cycle_control_state, imaging_dict, part, chi_squared_exces
     _ensure_state(cycle_control_state, imaging_dict)
     cycle_control_state["divergence_stopped"][part == 0.0] = True
     for key, fields in imaging_dict.items():
-        fields["model_step"] = float(part[_key_index(key)])
+        fields["model_step"] = [float(part[_key_index(key)])]
         chi_squared = np.sum(fields["chi_squared"][-1])
         kept = chi_squared - chi_squared_excess[key.time, key.chan]
         fields["chi_squared_kept"] = [float(kept)]
@@ -3270,9 +3270,9 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
     residual it started from belong to the residual update before it, which
     :func:`build_residual_imaging_dict` has measured. This copies ``entropy``,
     ``residual_snr``, ``t_residual_update``, ``gridded_model_flux``,
-    ``gridded_prediction_error`` and, if there are any, the fields of chi squared
-    (``CHI_SQUARED_FIELDS``) of every plane into ``imaging_dict``, and the residual
-    statistics
+    ``gridded_prediction_error`` and, if there are any, ``model_step`` and the fields of
+    chi squared (``CHI_SQUARED_FIELDS``) of every plane into ``imaging_dict``, and the
+    residual statistics
     (:data:`~astroviper.processing_functions.image_analysis.image_statistics.RESIDUAL_STATISTICS`,
     and ``peakres_taylor_terms``)
     with the prefix ``start_``, so that the merged record holds one value per
@@ -3292,6 +3292,7 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
             "residual_snr",
             "t_residual_update",
             "gridded_model_flux",
+            "model_step",
             *CHI_SQUARED_FIELDS,
         )
     }

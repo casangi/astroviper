@@ -4,7 +4,6 @@ hand."""
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.image_analysis.common_beam import noise_growth
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
@@ -37,11 +36,11 @@ N_GOOD_TERMS = np.full((20, 24), N_TERMS)
 N_GOOD_TERMS[:, :4], N_GOOD_TERMS[:, 4:11] = 1, 2
 
 
-def source_at_its_pixel(major, minor):
-    """1 Jy at :data:`SOURCE` with this beam along ``m`` and ``l``."""
+def source_at_its_pixel(major, minor, pixel=SOURCE):
+    """1 Jy at this pixel with this beam along ``m`` and ``l``."""
     l, m = np.meshgrid(*AXES, indexing="ij")  # noqa: E741
-    l = (l - l[SOURCE]) / minor  # noqa: E741
-    m = (m - m[SOURCE]) / major
+    l = (l - l[pixel]) / minor  # noqa: E741
+    m = (m - m[pixel]) / major
     return np.exp(-4.0 * np.log(2.0) * (l**2 + m**2))
 
 
@@ -53,7 +52,8 @@ def image():
 
 
 def image_of(left, beam=BEAM):
-    """The image with the moments of ``left``, and a model with a source."""
+    """The image with the moments of ``left``, and a model with a source. All channels have the
+    point spread function ``beam``."""
     normalization = _normalization(_sums(), REFERENCE_FREQUENCY, N_TERMS)
     l, m = AXES  # noqa: E741
     img_xds = _taylor_image(left, l, m)
@@ -75,6 +75,15 @@ def image_of(left, beam=BEAM):
         ("time", "polarization", "l", "m"),
         np.broadcast_to(N_GOOD_TERMS.astype(np.uint8), (1, 4, l.size, m.size)),
     )
+    powers = normalization.TAYLOR_VARIABLE.values ** np.arange(5)[:, None]
+    of_orders = powers @ normalization.CHANNEL_WEIGHT.values
+    img_xds["POINT_SPREAD_FUNCTION"] = (
+        ("time", "psf_taylor_order", "polarization", "l", "m"),
+        np.broadcast_to(
+            np.multiply.outer(of_orders, source_at_its_pixel(*beam, (10, 12)))[:, None],
+            (1, 5, 4, l.size, m.size),
+        ),
+    )
     img_xds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"] = (
         ("time", "frequency", "polarization", "beam_params_label"),
         np.broadcast_to([*beam, 0.0], (1, 1, 4, 3)),
@@ -95,6 +104,7 @@ def image_of(left, beam=BEAM):
                 "sky": "SKY_RESIDUAL",
                 "primary_beam": "PRIMARY_BEAM",
                 "n_taylor_terms": "N_TAYLOR_TERMS",
+                "point_spread_function": "POINT_SPREAD_FUNCTION",
                 "beam_fit_params_point_spread_function": "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
             },
             "model": {"sky": "SKY_MODEL"},
@@ -208,9 +218,17 @@ def test_restored_terms_with_another_beam():
         expected[:, 0], N_GOOD_TERMS, *AXES, normalization
     )
     assert np.isfinite(alpha_error[SOURCE])
+    # The noise is correlated as the beam. The correcting Gaussian convolves it from both sides.
+    growth = np.prod(
+        [
+            new / old * np.sqrt(old / np.sqrt(2.0 * new**2 - old**2))
+            for old, new in zip(beam, target, strict=True)
+        ]
+    )
+    assert growth > 1.1
     np.testing.assert_allclose(
         img_xds.ALPHA_ERROR.values[(0, 0, *SOURCE)] / alpha_error[SOURCE],
-        noise_growth([*beam, 0.0], [*target, 0.0]),
+        growth,
         rtol=1e-4,
     )
 

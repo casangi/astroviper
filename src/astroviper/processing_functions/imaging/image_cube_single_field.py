@@ -1132,25 +1132,27 @@ def image_cube_single_field(
         with ``max_cycles="auto"`` it holds ``max_cycles_auto``, the limit
         predicted for the plane (the channel's limit is the largest of its
         planes'). With ``beam_models`` it has the fields of
-        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`
-        and ``model_step``, the part of its last change that the sky model of the
-        plane has kept: 1 for the whole change, and 0 if no part of it was
-        useful, which stops the plane as diverged (stop code 5).
+        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`,
+        and every entry has ``model_step``, the part of its last change that the sky
+        model of the plane has kept: 1 for the whole change and before the first one,
+        and 0 if no part of it was useful, which stops the plane as diverged (stop
+        code 5).
         With ``beam_models`` every entry also tells how well the sky model fits
         the data of the channel, with the same numbers for all its planes:
         ``chi_squared``, the sum of ``WEIGHT`` times the squared residual
         visibility after the residual update; ``n_valid``, the samples in this
         sum; and ``chi_squared_kept``, the sum for the part of the change that
-        the sky model has kept, estimated from the images. Noise alone gives 2
-        ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that stays far above
-        this means that the beams, the calibration or the sky model do not fit
-        the data; the largest residual alone does not show it. If the sum grows
-        in two model updates one after the other, the channel gets its best sky
-        model back. If its model updates had two levels
-        (``refinement_fraction``) it goes on with one, and ``one_level_after``
-        tells after how many of them; else it stops as diverged. A channel that
-        ends without reaching its ``threshold`` gets the best one back, too, if
-        the last one is worse, but keeps its stop code.
+        the sky model has kept. After a shortened change this is an estimate from
+        the images, which is good only if the imaging weights are nearly natural.
+        Noise alone gives 2 ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that
+        stays far above this means that the beams, the calibration or the sky
+        model do not fit the data; the largest residual alone does not show it.
+        If the same sum with the imaging weights grows in two model updates one
+        after the other, the channel gets its best sky model back. If its model
+        updates had two levels (``refinement_fraction``) it goes on with one, and
+        ``one_level_after`` tells after how many of them; else it stops as
+        diverged. A channel that ends without reaching its ``threshold`` gets the
+        best one back, too, if the last one is worse, but keeps its stop code.
         ``n_model_updates_kept`` then tells after how many model updates the
         channel had this sky model.
     """

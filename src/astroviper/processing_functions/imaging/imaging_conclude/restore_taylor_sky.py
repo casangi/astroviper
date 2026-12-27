@@ -5,8 +5,8 @@ import time
 import numpy as np
 import xarray as xr
 
-from astroviper.processing_functions.image_analysis.common_beam import noise_growth
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    peaks_at_restoring_beam,
     resolve_continuum_restoration_products,
     resolve_restoration_product,
     restore_image_arrays,
@@ -17,6 +17,7 @@ from astroviper.processing_functions.imaging.imaging_conclude.spectral_index imp
     make_spectral_index,
 )
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    normalization_at_restoring_beam,
     principal_taylor_residual,
 )
 from astroviper.utils.param_docs import shares_param_docs
@@ -26,14 +27,24 @@ _POWER_LAW = (
     "reference frequency, whose Taylor terms are nearest to the restored ones, with the "
     "weights of the image channels at the pixel"
 )
+_RESIDUAL_EMISSION = (
+    "extended emission that is still in the residual has the resolution of each image channel, "
+    "which makes its index too steep"
+)
 # Role: the least number of Taylor terms, the type and the description of the image, in the
 # order of make_spectral_index.
 _SPECTRAL_PRODUCTS = {
-    "alpha": (2, "spectral_index", f"alpha {_POWER_LAW}. With two terms beta is 0."),
+    "alpha": (
+        2,
+        "spectral_index",
+        f"alpha {_POWER_LAW}. With two terms beta is 0. Not corrected: {_RESIDUAL_EMISSION}.",
+    ),
     "alpha_error": (
         2,
         "spectral_index_error",
-        "The standard deviation of ALPHA from the noise of the restored terms.",
+        "The standard deviation of ALPHA from the noise of the restored terms, as WEIGHT gives "
+        "it: where WEIGHT is not 1/sigma^2 of the data, the error is wrong by the same factor as "
+        f"their noise. Not in it: {_RESIDUAL_EMISSION}.",
     ),
     "beta": (3, "spectral_curvature", f"beta {_POWER_LAW}."),
 }
@@ -64,19 +75,24 @@ def restore_taylor_sky(
     With two Taylor terms or more the restored Stokes I gives the spectral index, its error
     and, with three or more, the curvature
     (:mod:`~astroviper.processing_functions.imaging.imaging_conclude.spectral_index`), from
-    the terms with flat sky if they are made. With a ``restoring_beam`` the noise of the
-    restored terms is that of the residual times
-    :func:`~astroviper.processing_functions.image_analysis.common_beam.noise_growth`.
+    the terms with flat sky if they are made.
+
+    With a ``restoring_beam`` the terms of the residual and their noise are those after its
+    convolution
+    (:func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.normalization_at_restoring_beam`).
+    The point spread functions of the centre of the image give them for the whole image, also
+    if the model update has others for its regions.
 
     Parameters
     ----------
     img_xds : xarray.Dataset
         Continuum image with one time, all its Taylor terms and any of its Stokes
         parameters, with residual, model, the fitted beam, the primary beam and
-        ``N_TAYLOR_TERMS``. Changed in place: ``SKY_RESTORED_FLAT_NOISE`` and
-        ``SKY_RESTORED_FLAT_SKY`` ``(time, taylor_term, polarization, l, m)`` as
-        ``restoration_output`` asks for, ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` ``(time,
-        polarization, l, m)``, which are NaN for all but Stokes I,
+        ``N_TAYLOR_TERMS``, and for a ``restoring_beam`` the ``POINT_SPREAD_FUNCTION`` with
+        all Taylor orders, of which only the middle is read. Changed in place:
+        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY`` ``(time, taylor_term,
+        polarization, l, m)`` as ``restoration_output`` asks for, ``ALPHA``, ``ALPHA_ERROR``
+        and ``BETA`` ``(time, polarization, l, m)``, which are NaN for all but Stokes I,
         ``BEAM_FIT_PARAMS_SKY_RESTORED`` and their data group are added.
     setup_products : dict
         ``taylor_normalization_xds`` from
@@ -111,27 +127,24 @@ def restore_taylor_sky(
         ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
         selector only when ``restore=True``.
     restoring_beam : array_like, [3], optional
-        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
-        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
-        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
-        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
-        target beam, and the residual with the Gaussian that takes the plane's
-        PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
-        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
-        ``tclean``'s ``restoringbeam='common'``, see
-        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+        ``None`` (default): the clean beam is the fit to the PSF. ``[major, minor,
+        pa]`` (FWHM and position angle in radians, as ``BEAM_FIT_PARAMS``;
+        ``major >= minor > 0``, ``|pa| <= pi``): the model is convolved with this
+        beam, and the residual with the Gaussian that takes the PSF beam to it,
+        times the ratio of the beam areas. That lowers a source in the high image
+        channels, whose PSFs are small, more than in the low ones. The Taylor
+        terms of the residual allow for it, so a point source has its spectral
+        index there too. Extended emission does not: in the residual it has the
+        resolution of each channel, also without a ``restoring_beam``, and its
+        index is too steep. The beam should be small against the primary beam: at
+        half power the index of a point source in the residual was wrong by 0.01
+        for a fifteenth of the primary beam, and by 0.1 for a fifth. A beam that
+        does not contain the PSF beam, or a PSF without a fit, leaves the
+        residual as it is, with a warning. With
+        primary-beam correction a ``primary_beam_limit`` below 1e-3 is refused:
+        the rounding errors of the residual, large where they are divided by a
+        small primary beam, would spread over the image. The beam is recorded as
+        ``BEAM_FIT_PARAMS_SKY_RESTORED``.
     fft_backend : str, optional
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -182,9 +195,28 @@ def restore_taylor_sky(
     primary_beam = primary_beam.transpose("l", "m").values
     n_good_terms = img_xds[count_name].isel(time=0, polarization=0)
     n_good_terms = n_good_terms.transpose("l", "m").values
+    pixel_size = abs(float(l[1] - l[0]))
+    timing = {"apparent": 0.0, "primary_beam_corrected": 0.0, "spectral_index": 0.0}
+    if restoring_beam is not None:
+        start = time.time()
+        point_spread_function_name = resolve_restoration_product(
+            img_xds, image_data_group_in_residual_name, "point_spread_function"
+        )
+        peaks = peaks_at_restoring_beam(
+            img_xds[point_spread_function_name].isel(time=0, polarization=0),
+            beam,
+            restoring_beam,
+            pixel_size,
+            processing_function_threads,
+            fft_backend,
+        )
+        if peaks is not None:
+            taylor_normalization_xds = normalization_at_restoring_beam(
+                taylor_normalization_xds, peaks
+            )
+        timing["apparent"] += time.time() - start
 
     products, index_images = {}, None
-    timing = {"apparent": 0.0, "primary_beam_corrected": 0.0, "spectral_index": 0.0}
     for parameter, stokes in enumerate(img_xds.polarization.values.tolist()):
         plane = slice(parameter, parameter + 1)
         start = time.time()
@@ -201,7 +233,7 @@ def restore_taylor_sky(
             terms[None, :, None],
             model.values[:, :, plane],
             np.broadcast_to(beam, (1, n_terms, 1, 3)),
-            abs(float(l[1] - l[0])),
+            pixel_size,
             processing_function_threads=processing_function_threads,
             primary_beam=np.broadcast_to(
                 primary_beam, (1, n_terms, 1, *primary_beam.shape)
@@ -223,7 +255,6 @@ def restore_taylor_sky(
                 m,
                 taylor_normalization_xds,
                 primary_beam if has_flat_sky else None,
-                1.0 if restoring_beam is None else noise_growth(beam, restoring_beam),
                 processing_function_threads,
             )
         timing["spectral_index"] += time.time() - start

@@ -92,7 +92,13 @@ Paths below are relative to `tests/`.
   Taylor terms of `taylor_terms_of_sky.py` to 1e-3, 6e-3 and 3e-2, where a term counts.
   What three terms cannot describe of a spectrum stays in the residual image, and its
   sidelobes are most of this error: a sky model that has the true terms has the same one.
-  Noise alone gives restored terms with the noise that the normalization says.
+  Noise alone gives restored terms with the noise that the normalization says, also after
+  the convolution to a larger beam. There a source that is only in the residual keeps its
+  terms to 2e-3 and its spectral index to 0.005, for a spiral of nine antennas and for
+  three arms like those of the VLA. This beam is small against the primary beam: the error
+  grows with the square of their ratio, and at half power it is 0.1 in the index for a
+  beam of a fifth of the primary beam. With the fitted beam as `restoring_beam` no value
+  changes.
 - `unit/processing_functions/imaging/model_update/test_update_taylor_sky.py`: one model
   update of the imager with beam models. The residual that it leaves is that of before
   without its components through the point spread functions, and the sky model has these
@@ -116,10 +122,12 @@ Paths below are relative to `tests/`.
   those of the centre alone ten skies with 20 sources ended at 1e-8 to 2e-5 and at 2e-10 to
   3e-5, seven of the ten with false components.
 
-  Here are also the tests of a sky model that gets worse. A change made three, two or five
-  times too long is shortened to the best length of the change itself, in each Stokes
-  plane alone; one in the wrong direction is taken back and stops only its plane. Changes
-  that stay too long end with the sky model that had the smallest chi squared.
+  Here are also the tests of a sky model that gets worse. A change made 2 to 40 times too
+  long is shortened to the best length of the change itself, in each Stokes plane alone,
+  and chi squared of what is left is estimated to 5 per cent; one in the wrong direction
+  is taken back and stops only its plane. Changes that stay too long end with the sky
+  model that had the smallest chi squared. Runs with Briggs weights and long changes go on
+  to their end.
 - `unit/processing_functions/imaging/residual_update/test_take_model_step.py` and
   `.../test_chi_squared.py`: these two rules on numbers made by hand, for a cube and for
   Taylor terms. The residual comes from a random matrix, so the best part of each change is

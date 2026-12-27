@@ -123,6 +123,12 @@ parameters. `transform_polarization_basis` converts between the two.
   `spectral_index.py` finds the power law whose terms in this image are nearest to the
   restored ones, and the error of its index from the noise of all terms. A pixel without a
   good index has NaN: an image of pure noise has no index anywhere.
+- A `restoring_beam` larger than the PSF lowers a source in the residual more in the high
+  channels than in the low ones, so `L` does not give its Taylor terms any more.
+  `normalization_at_restoring_beam` has the matrices for them and for their noise, from the
+  values that the PSFs of the image have at their centre after the same convolution
+  (`peaks_at_restoring_beam`). Without this the index of a source that is only in the
+  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times.
 
 ## The exact PSF subtraction
 
@@ -219,13 +225,15 @@ parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, 
   shortened change makes one more residual update.
 - With beams that turn fast on the sky the images do not see that a change is wrong.
   So each residual update writes chi squared of the visibilities into the image, for
-  each channel, and the record has it. A channel in which it grows in two model
-  updates one after the other gets the best model back that it had
-  (`return_to_best_model` in `chi_squared.py`). Two levels of a model update go deeper
-  than one, so a channel that has them goes on with one; else it stops. After a
-  shortened change it is chi squared of the whole change; the part that is left has a
-  smaller one, which the two residual images tell to some per cent. A run that ends
-  without reaching its threshold also gives the best model back.
+  each channel, once with their weights (`CHI_SQUARED`, for the record) and once with the
+  imaging weights (`CHI_SQUARED_IMAGING`), because a model update makes this one smaller. A
+  channel in which it grows in two model updates one after the other gets the best model
+  back that it had (`return_to_best_model` in `chi_squared.py`). Two levels of a model
+  update go deeper than one, so a channel that has them goes on with one; else it stops.
+  After a shortened change it is chi squared of the whole change; that of the part that is
+  left is estimated from it, from the one before, and from the two residual images
+  (`squares_after_part`). A run that ends without reaching its threshold also gives the best
+  model back.
 - The beams bring the emission of Stokes I into the first residuals of Q, U and V. So a
   plane without a sky model gets a new automatic mask after each residual update
   (`planes_without_model` of `make_auto_mask`), and it waits when its mask is empty.
@@ -261,9 +269,9 @@ and adds them to sums:
   the setup has the arguments of `make_taylor_normalization`, which refuses others.
 - `TAYLOR_SKY_SUM` has the moments of the residual times the weights, without a division
   by the beam. The images of Taylor terms are made from it once, after the sum.
-- `CHI_SQUARED` and `N_VALID` count the samples that the gridder uses, of all
-  correlations, for each image channel. For the right sky model and right weights chi
-  squared is twice the number.
+- `CHI_SQUARED`, `CHI_SQUARED_IMAGING` and `N_VALID` count the samples that the gridder
+  uses, of all correlations, for each image channel. For the right sky model and right
+  weights the first one is twice the number.
 - A sample that one correlation cannot use is left out in all of them, before the
   weighting (`leave_out_unusable_samples`): the matrices of the weights need one set of
   baselines for all correlations.

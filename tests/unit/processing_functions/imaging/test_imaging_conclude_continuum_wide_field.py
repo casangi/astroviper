@@ -7,7 +7,11 @@ judged relative to north, and the spectral index by the spectra of the sources.
 
 import numpy as np
 import pytest
+import xarray as xr
 
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    peaks_at_restoring_beam,
+)
 from astroviper.processing_functions.imaging.imaging_conclude.spectral_index import (
     spectral_index_from_taylor_terms,
 )
@@ -18,6 +22,7 @@ from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_func
     point_spread_function_gaussian_fit_continuum,
 )
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    normalization_at_restoring_beam,
     taylor_factor,
     taylor_term_noise,
     turn_taylor_residual,
@@ -44,14 +49,16 @@ ALPHA = np.array([-0.7, -0.4, 0.6, -0.9, 0.3])
 RESTORED = {"SKY_RESTORED_FLAT_NOISE": True, "SKY_RESTORED_FLAT_SKY": False}
 
 
-def image_of(sources, n_terms=3, n_time=6, **geometry):
-    """The image of these sources after the setup and the fit of the beam."""
+def image_of(sources, n_terms=3, n_time=6, array=None, weighting=None, **geometry):
+    """The image of these sources after the setup and the fit of the beam. ``array`` are other
+    arguments of :func:`.exact_small_field.observe`."""
     geometry = {"center": CENTER, **(geometry or continuum.WIDE_FIELD)}
     ms_xdt = continuum.observe(
         FREQUENCY,
         sources,
         models=continuum.SCALING_BEAM_MODELS,
         n_time=n_time,
+        **(array or {}),
         **geometry,
     )
     img_xds, prepared = continuum.prepare(
@@ -61,9 +68,19 @@ def image_of(sources, n_terms=3, n_time=6, **geometry):
             field.beam_dataset(model, "circular", np.inf)
             for model in continuum.SCALING_BEAM_MODELS
         ],
+        weighting=weighting,
     )
     point_spread_function_gaussian_fit_continuum(img_xds)
     return img_xds, prepared
+
+
+def as_taylor_terms(flux):
+    """The coefficients ``[taylor_term, ...]`` of the polynomial through ``flux``
+    ``[channel, ...]``."""
+    vandermonde = np.vander(RATIO - 1.0, len(RATIO), increasing=True)
+    return np.linalg.solve(vandermonde, flux.reshape(len(RATIO), -1)).reshape(
+        flux.shape
+    )
 
 
 def places(img_xds, prepared, sources):
@@ -152,10 +169,7 @@ def test_power_laws_in_whole_imaging_cycles():
     sky model that has these terms. Where a term does not count, both are much worse."""
     powers = np.log(RATIO)[:, None] * ALPHA
     flux = np.array([terms[0] for _, terms in SOURCES]) * np.exp(powers)[..., None]
-    # A polynomial through all eight channels.
-    vandermonde = np.vander(RATIO - 1.0, len(RATIO), increasing=True)
-    terms = np.linalg.solve(vandermonde, flux.reshape(len(RATIO), -1))
-    terms = np.moveaxis(terms.reshape(flux.shape), 1, 0)
+    terms = np.moveaxis(as_taylor_terms(flux), 1, 0)
     pixels = [pixel for pixel, _ in SOURCES]
     img_xds, prepared = image_of(list(zip(pixels, terms, strict=True)))
     products = prepared["config"]["setup_products"]
@@ -200,15 +214,65 @@ def test_power_laws_in_whole_imaging_cycles():
     np.testing.assert_allclose(beta[:2], 0.0, atol=0.005)
 
 
+@pytest.mark.parametrize(
+    "ground, robust", [(field.spiral(), None), (field.three_arms(), 0.0)]
+)
+def test_flux_in_the_residual_with_a_larger_beam(ground, robust):
+    """A source that the sky model does not have. The convolution takes more of its peak in the
+    high channels, whose point spread functions are small, but its Taylor terms and its index
+    stay. The baselines are three times as long as in the other tests, so that the primary beam
+    is nearly the same in the restoring beam."""
+    geometry = continuum.WIDE_FIELD | {"cell": continuum.WIDE_FIELD["cell"] / 3.0}
+    pixel, index = (58, 44), -0.7
+    flux = RATIO[:, None] ** index * np.array([1.0, 0.1, -0.05, 0.0])
+    beam_model_map = np.arange(len(ground)) % len(continuum.SCALING_BEAM_MODELS)
+    img_xds, prepared = image_of(
+        [(pixel, as_taylor_terms(flux))],
+        array={"ground": 3.0 * ground, "beam_model_map": beam_model_map},
+        weighting=robust is not None and {"weighting": "briggs", "robust": robust},
+        **geometry,
+    )
+    continuum.add_residual(img_xds, prepared)
+    beam = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.reshape(-1, 3)[0]
+    without, *found = (img_xds.copy(deep=True) for _ in range(4))
+    for image, larger in zip((without, *found), (None, 1.0, 1.3, 2.2), strict=True):
+        imaging_conclude_continuum_wide_field(
+            image,
+            prepared["config"]["setup_products"],
+            None,
+            restoring_beam=larger and beam * [larger, larger, 1.0],
+            restoration_output="both",
+        )
+    xr.testing.assert_equal(found[0], without)
+    for image in found:
+        assert image.ALPHA.values[(0, 0, *pixel)] == pytest.approx(index, abs=0.005)
+        for name in RESTORED:
+            terms, expected = (
+                one[name].values[(0, 0, slice(None), *pixel)]
+                for one in (image, without)
+            )
+            np.testing.assert_allclose(terms, expected, atol=2e-3)
+
+
 def test_noise_alone():
     """Four times other noise in the visibilities: the restored terms have the noise that the
-    normalization says, and no pixel gets a spectral index."""
+    normalization says, also with a larger beam, and no pixel gets a spectral index."""
     img_xds, prepared = image_of([((50, 43), np.zeros((1, 4)))])
     products = prepared["config"]["setup_products"]
+    normalization = products["taylor_normalization_xds"]
+    beam = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.reshape(-1, 3)[0]
+    larger = beam * [1.6, 1.6, 1.0]
+    peaks = peaks_at_restoring_beam(
+        img_xds.POINT_SPREAD_FUNCTION[0, :, 0],
+        beam,
+        larger,
+        continuum.WIDE_FIELD["cell"],
+    )
+    restored_at = (
+        (None, normalization),
+        (larger, normalization_at_restoring_beam(normalization, peaks)),
+    )
     axes = np.meshgrid(img_xds.l.values, img_xds.m.values, indexing="ij")
-    noise = taylor_term_noise(
-        products["taylor_normalization_xds"], *(axis.ravel() for axis in axes)
-    ).reshape(3, *axes[0].shape)
     term_counts = img_xds.N_TAYLOR_TERMS.values[0, 0] > np.arange(3)[:, None, None]
     rng = np.random.default_rng(11)
     draws = []
@@ -220,13 +284,20 @@ def test_noise_alone():
                 ms_xdt.VISIBILITY.values[...] *= ms_xdt.WEIGHT.values**-0.5
         draw_xds = img_xds.copy()
         continuum.add_residual(draw_xds, prepared)
-        imaging_conclude_continuum_wide_field(draw_xds, products, None)
-        for name in ("ALPHA", "ALPHA_ERROR", "BETA"):
-            assert np.isnan(draw_xds[name]).all()
-        draws.append(draw_xds.SKY_RESTORED_FLAT_NOISE.values[0, :, 0] / noise)
-    for of_term, counts in zip(np.moveaxis(draws, 1, 0), term_counts, strict=True):
+        for restoring_beam, of_beam in restored_at:
+            image = draw_xds.copy(deep=True)
+            imaging_conclude_continuum_wide_field(
+                image, products, None, restoring_beam=restoring_beam
+            )
+            for name in ("ALPHA", "ALPHA_ERROR", "BETA"):
+                assert np.isnan(image[name]).all()
+            noise = taylor_term_noise(of_beam, *(axis.ravel() for axis in axes))
+            restored = image.SKY_RESTORED_FLAT_NOISE.values[0, :, 0]
+            draws.append(restored / noise.reshape(restored.shape))
+    draws = np.reshape(draws, (4, 2, *restored.shape))
+    for of_term, counts in zip(np.moveaxis(draws, 2, 0), term_counts, strict=True):
         assert counts.sum() > 1000
-        np.testing.assert_allclose(of_term[:, counts].std(), 1.0, atol=0.1)
+        np.testing.assert_allclose(of_term[..., counts].std(axis=(0, 2)), 1.0, atol=0.1)
 
 
 @pytest.fixture(scope="module")
@@ -271,16 +342,23 @@ def test_images_without_restoration(small, has_model, orthonormal):
         np.testing.assert_allclose(img_xds[name].values[0], expected, atol=1e-13)
 
 
-def test_stokes_parameters_one_after_the_other(small):
+@pytest.mark.parametrize("larger", [None, 1.5])
+def test_stokes_parameters_one_after_the_other(small, larger):
     """I, then V, then Q with U, as it needs less memory: every bit is that of one call, and
     the image that they are parts of stays as it is."""
     img_xds, products, sky_xds = small
+    beam = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.reshape(-1, 3)[0]
+    restoring_beam = larger and beam * [larger, larger, 1.0]
     whole_xds = img_xds.copy(deep=True)
     parts = [whole_xds.sel(polarization=list(stokes)) for stokes in ("I", "V", "QU")]
     for part_xds in (*parts, whole_xds):
         assert whole_xds.identical(img_xds)
         imaging_conclude_continuum_wide_field(
-            part_xds, products, sky_xds, restoration_output="both"
+            part_xds,
+            products,
+            sky_xds,
+            restoration_output="both",
+            restoring_beam=restoring_beam,
         )
     images = [
         name
@@ -355,11 +433,28 @@ def test_a_second_call_is_refused(small):
 
 
 def test_an_image_without_a_product_of_the_setup_is_refused(small):
+    """Only a larger beam needs the point spread functions, and then all their orders."""
     img_xds, products, sky_xds = small
-    for role in ("n_taylor_terms", "beam_fit_params_point_spread_function"):
+    larger_beam = {"restoring_beam": [1e-3, 1e-3, 0.0]}
+    for role, options in (
+        ("n_taylor_terms", {}),
+        ("beam_fit_params_point_spread_function", {}),
+        ("point_spread_function", larger_beam),
+    ):
         other_xds = img_xds.copy(deep=True)
         del other_xds.attrs["data_groups"]["residual"][role]
         before = other_xds.copy(deep=True)
         with pytest.raises(KeyError, match=role):
-            imaging_conclude_continuum_wide_field(other_xds, products, sky_xds)
+            imaging_conclude_continuum_wide_field(
+                other_xds, products, sky_xds, **options
+            )
         assert other_xds.identical(before)
+    imaging_conclude_continuum_wide_field(other_xds, products, sky_xds)
+
+    other_xds = img_xds.isel(psf_taylor_order=[0, 1])
+    before = other_xds.copy(deep=True)
+    with pytest.raises(ValueError, match="needs all 3 Taylor orders .* got 2"):
+        imaging_conclude_continuum_wide_field(
+            other_xds, products, sky_xds, **larger_beam
+        )
+    assert other_xds.identical(before)

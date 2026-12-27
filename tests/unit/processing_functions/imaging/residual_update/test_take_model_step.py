@@ -7,9 +7,13 @@ import xarray as xr
 
 from astroviper.processing_functions.imaging import utils
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-from astroviper.processing_functions.imaging.residual_update import take_model_step
+from astroviper.processing_functions.imaging.residual_update import (
+    chi_squared,
+    take_model_step,
+)
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     remember_model_step,
+    squares_after_part,
 )
 from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
@@ -26,7 +30,7 @@ def measurement_set():
 def _whole_changes(img_xds, previous):
     """In place of ``take_model_step``: without the rule."""
     shape = img_xds.SKY_MODEL.shape[:3]
-    return np.ones(shape), np.zeros(shape)
+    return np.ones(shape), np.zeros((2, *shape))
 
 
 def _replace_method(monkeypatch, imager, name, method):
@@ -74,19 +78,36 @@ def planes_with_changes(is_first_update):
         missing[1] / 0.76,  # a little too long
         0.0 * missing[2],  # none
         -missing[3],  # the wrong way
-        other * best / 0.4,  # 0.4 of it is the best
+        other * best / 0.6,  # 0.6 of it is the best
         missing[5],  # its residual is not finite
     ]
-    return response, sky, old, old + changes, [1 / 3, 1.0, 1.0, 0.0, 0.4, 0.0]
+    return response, sky, old, old + changes, [1 / 3, 1.0, 1.0, 0.0, 0.6, 0.0]
 
 
-def check_the_parts(is_first_update, model, residual_of_part, excess):
-    """Compare the result of a step rule on :func:`planes_with_changes` with the parabolas."""
-    response, sky, old, new, expected_part = planes_with_changes(is_first_update)
-    of_all, of_part = (
-        np.sum((sky - m) @ response * (sky - m), 1) for m in (new, model)
+def check_the_squares(is_first_update, model, part, slopes):
+    """Compare the estimates of the sum of the squares of :func:`planes_with_changes` with
+    the parabolas: for a plane alone, and for some as the planes of one channel. Nothing is
+    left of plane 0, so it cannot be alone."""
+    response, sky, old, new, _ = planes_with_changes(is_first_update)
+    before, after, of_part = (
+        np.sum((sky - m) @ response * (sky - m), 1) for m in (old, new, model)
     )
-    np.testing.assert_allclose(excess[:5], (of_all - of_part)[:5], rtol=0, atol=1e-12)
+    after[5] = np.nan
+    for planes in ([1], [2], [3], [4], [5], [0, 1, 2, 3, 4], [1, 2, 4]):
+        found = squares_after_part(
+            before[planes].sum(), after[planes].sum(), part[planes], slopes[:, planes]
+        )
+        expected = of_part[planes].sum()
+        assert found == pytest.approx(expected, rel=1e-12, abs=1e-12), planes
+    # The whole changes of all of these planes have made the sum larger, and those of the
+    # last ones smaller.
+    assert after[:5].sum() > before[:5].sum()
+    assert after[planes].sum() < before[planes].sum()
+
+
+def check_the_parts(is_first_update, model, residual_of_part):
+    """Compare the result of a step rule on :func:`planes_with_changes` with its parts."""
+    response, sky, old, new, expected_part = planes_with_changes(is_first_update)
     for i in (1, 2):
         assert np.array_equal(model[i], new[i])
         assert np.array_equal(residual_of_part[i], ((sky - new) @ response)[i])
@@ -102,6 +123,19 @@ def check_the_parts(is_first_update, model, residual_of_part, excess):
         rtol=0,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize("length, largest_error", [(1.2, 0.004), (3, 0.03), (40, 0.05)])
+def test_an_error_of_the_slopes(length, largest_error):
+    """A change that is so many times too long would take 9 of 10 with its best part. The
+    images tell its slopes to 2 %."""
+    before, decrease = 10.0, 9.0
+    slopes = decrease * length * np.array([[1.0], [1.0 - length]])
+    after = before - slopes.sum()
+    found = squares_after_part(
+        before, after, np.array([1.0 / length]), slopes * [[1.02], [0.98]]
+    )
+    assert abs(found - (before - decrease)) < largest_error * decrease
 
 
 @pytest.mark.parametrize("is_first_update", [False, True])
@@ -127,15 +161,12 @@ def test_the_best_part_of_a_change_stays(is_first_update):
 
     has_changed = take_model_step.find_changed_planes(img_xds, previous)
     assert has_changed.ravel().tolist() == [True, True, False, True, True, True]
-    part, excess = take_model_step.take_model_step(img_xds, previous)
+    part, slopes = take_model_step.take_model_step(img_xds, previous)
 
     np.testing.assert_allclose(part.reshape(6), expected_part, rtol=1e-12)
-    check_the_parts(
-        is_first_update,
-        img_xds.SKY_MODEL.values.reshape(6, 20),
-        img_xds.SKY_RESIDUAL.values.reshape(6, 20),
-        excess.reshape(6),
-    )
+    model = img_xds.SKY_MODEL.values.reshape(6, 20)
+    check_the_parts(is_first_update, model, img_xds.SKY_RESIDUAL.values.reshape(6, 20))
+    check_the_squares(is_first_update, model, part.reshape(6), slopes.reshape(2, 6))
 
 
 @pytest.mark.parametrize("is_first_update", [False, True])
@@ -183,26 +214,23 @@ def test_the_best_part_of_a_change_of_taylor_terms_stays(is_first_update, monkey
 
     has_changed = take_model_step.find_changed_taylor_planes(sky_xds)
     assert has_changed.tolist() == [[[True, True, False, True, True, True]]]
-    judged_xds, part, excess = take_model_step.take_taylor_model_step(
+    judged_xds, part, slopes = take_model_step.take_taylor_model_step(
         img_xds, sky_xds, read_rows, processing_function_threads=2
     )
 
     assert read == 2 * [(0, 2), (2, 4), (4, 5)]
     xr.testing.assert_identical(sky_xds, given)
-    assert part.shape == excess.shape == (1, 1, 6)
-    np.testing.assert_allclose(part.ravel(), expected_part, rtol=1e-12)
+    np.testing.assert_allclose(part, np.reshape(expected_part, (1, 1, 6)), rtol=1e-12)
     assert set(judged_xds.data_vars) == {"SKY", "L_INDEX", "M_INDEX"}
     assert (judged_xds.SKY != 0).any(("taylor_term", "polarization")).all()
     # Back to the numbers of the planes. A pixel that is not in the list has no flux.
     model = np.zeros((10, 2, 6))
     where = 2 * judged_xds.L_INDEX.values + judged_xds.M_INDEX.values
     model[where] = np.einsum("qt,pqu->ptu", np.linalg.inv(to_sky), judged_xds.SKY)
-    check_the_parts(
-        is_first_update,
-        model.transpose(2, 1, 0).reshape(6, 20),
-        img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0].swapaxes(0, 1).reshape(6, 20),
-        excess.ravel(),
-    )
+    model = model.transpose(2, 1, 0).reshape(6, 20)
+    residual = img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0].swapaxes(0, 1)
+    check_the_parts(is_first_update, model, residual.reshape(6, 20))
+    check_the_squares(is_first_update, model, part[0, 0], slopes[:, 0, 0])
 
 
 def image_with_a_change():
@@ -232,10 +260,10 @@ def image_with_a_change():
 def test_a_whole_change_of_taylor_terms_keeps_every_bit():
     img_xds, sky_xds, old_residual = image_with_a_change()
     given = img_xds.copy(deep=True)
-    judged_xds, part, excess = take_model_step.take_taylor_model_step(
+    judged_xds, part, _ = take_model_step.take_taylor_model_step(
         img_xds, sky_xds, lambda rows: old_residual[..., rows, :]
     )
-    assert (part == 1.0).all() and (excess == 0.0).all()
+    assert (part == 1.0).all()
     xr.testing.assert_identical(img_xds, given)
     expected = sky_xds.drop_vars(["ORTHONORMAL_STEP", "PREVIOUS_SKY"])
     xr.testing.assert_identical(judged_xds, expected)
@@ -255,10 +283,16 @@ def test_a_residual_of_other_rows_is_refused(monkeypatch):
     xr.testing.assert_identical(sky_xds, given[1])
 
 
-def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
-    """Of one source Q is missing, and of another one a tenth of I, which stays missing."""
+@pytest.mark.parametrize("robust", [None, -2.0])
+def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set, robust):
+    """Of one source Q is missing, and of another one a tenth of I, which stays missing. The
+    weights are natural, or far from it."""
     imager = IMAGERS["cube_single_field"]
-    arguments, options = field.image_arguments([measurement_set])
+    weighting = None
+    if robust is not None:
+        weighting = {"weighting": "briggs", "robust": robust}
+        measurement_set = field.with_spread_weights(measurement_set)
+    arguments, options = field.image_arguments([measurement_set], weighting=weighting)
     ps_xdt, img_xds, image_params, weighting, _ = arguments
     shared = {
         "processing_set_data_group_name": "base",
@@ -302,11 +336,15 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
     residual_image()
 
     previous = remember_model_step(img_xds)
+    history = {(0, 0): {"last": img_xds.CHI_SQUARED_IMAGING.item()}}
     img_xds.SKY_MODEL.values[missing_q] = 3.0 * missing
     of_the_whole_change = residual_image()
-    chi_squared = img_xds.CHI_SQUARED.item()
-    part, excess = take_model_step.take_model_step(img_xds, previous)
+    part, slopes = take_model_step.take_model_step(img_xds, previous)
     of_the_part = img_xds.SKY_RESIDUAL.values[0, 0].copy()
+    whole = img_xds.CHI_SQUARED_IMAGING.item(), img_xds.CHI_SQUARED.item()
+    excess = chi_squared.chi_squared_excess(
+        img_xds, history, part, slopes, products["normalization_xds"]
+    )
 
     np.testing.assert_allclose(part[0, 0], [1.0, 1.0 / 3.0, 1.0, 1.0], rtol=1e-2)
     kept = part[0, 0, 1] * 3.0 * missing
@@ -315,11 +353,12 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set):
     assert np.all(part[0, 0, others] == 1.0)
     assert np.array_equal(of_the_part[others], of_the_whole_change[others])
     np.testing.assert_allclose(of_the_part[1], residual_image()[1], rtol=0, atol=1e-10)
-    # The visibilities also hold the leakage of what is missing in I.
-    decrease = np.sum(
-        excess[0, 0] / products["normalization_xds"].SENSITIVITY.values[0] ** 2
-    )
-    assert chi_squared - img_xds.CHI_SQUARED.item() == pytest.approx(decrease, rel=0.1)
+    # The visibilities also hold the leakage of what is missing in I. The images tell only
+    # the sum with the weights that they have.
+    exact = img_xds.CHI_SQUARED_IMAGING.item(), img_xds.CHI_SQUARED.item()
+    n_exact = 2 if robust is None else 1
+    decrease = np.subtract(whole, exact)[:n_exact]
+    np.testing.assert_allclose(excess.ravel()[:n_exact], decrease, rtol=0.03)
 
 
 def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
@@ -356,8 +395,10 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
 
     restored, residual, record = image(5)
     assert len(calls) == 7
-    step = [fields["model_step"] for fields in record.values()]
-    assert 0.4 < step[0] < 0.75
+    # One value before the first model update, and one after each of the five.
+    of_dirty_image, first, *later = record[0, 0, 0]["model_step"]
+    assert of_dirty_image == first == 1.0 and len(later) == 4
+    assert 0.4 < min(later) and max(later) < 0.75
 
     # The images and the visibilities of the result are those of its sky model.
     (ps_xdt, _, *args), kwargs = calls[-1]
@@ -370,6 +411,13 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
     again = [img_xds.SKY_RESIDUAL.values, ms_xdt_of_the_run.VISIBILITY_MODEL.values]
     for a, b in zip(found, again, strict=True):
         np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
+
+    # The estimate after a shortened change, and the sum in a run that ends there.
+    _, _, record_of_2 = image(2)
+    whole, kept = (record[0, 0, 0][name][2] for name in ("chi_squared", "chi_squared_kept"))  # fmt: skip
+    exact = record_of_2[0, 0, 0]["chi_squared"][-1]
+    assert kept == pytest.approx(exact, rel=0.03)
+    assert exact < 0.8 * whole
 
     monkeypatch.setattr(take_model_step, "take_model_step", _whole_changes)
     restored_after_2, residual_after_2, _ = image(2)
@@ -397,7 +445,7 @@ def test_a_run_that_converges_keeps_every_bit(measurement_set, monkeypatch):
     for name in expected.data_vars:
         assert np.array_equal(img_xds[name], expected[name], equal_nan=True), name
     for key, fields in expected_record.items():
-        assert fields["model_step"] == 1.0
+        assert fields["model_step"] == [1.0] * len(fields["iter_done"])
         for name in ("iter_done", "peakres", "stop_code", "model_step"):
             assert record[key][name] == fields[name], name
 
@@ -434,7 +482,8 @@ def test_a_plane_whose_change_has_no_useful_part_stops(measurement_set, monkeypa
     for key, fields in record.items():
         is_q = key.pol == 1
         assert fields["stop_code"].imaging == (5 if is_q else 9)
-        assert fields["model_step"] == (0.0 if is_q else 1.0)
+        assert fields["model_step"][:2] == [1.0, 1.0]
+        assert set(fields["model_step"][2:]) == {0.0 if is_q else 1.0}
         assert np.all(np.array(fields["iter_done"][2:-1]) == 0) == is_q
     error = field.errors(img_xds)["residual"][0]
     assert error[0] < 0.1 * error[1]

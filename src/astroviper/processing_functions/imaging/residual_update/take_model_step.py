@@ -145,15 +145,13 @@ def take_model_step(
     part : numpy.ndarray, [n_time, n_frequency, n_polarization]
         The part of the change that each plane has kept: 1 for the whole change, also where
         there was none, and 0 where no part of it was useful.
-    excess : numpy.ndarray, [n_time, n_frequency, n_polarization]
-        How much larger the weighted sum of the squared residual visibilities is with the
-        whole change than with this part, times the square of the noise (Jy/beam) that the
-        weights give the plane: 0 for a whole change.
+    slopes : numpy.ndarray, [2, n_time, n_frequency, n_polarization]
+        ``b_0`` and ``b_1``, for :func:`squares_after_part`.
     """
     data_groups = img_xds.attrs["data_groups"]
     models = image_planes(img_xds, data_groups[image_data_group_model_name])
     residuals = image_planes(img_xds, data_groups[image_data_group_residual_name])
-    part, excess = np.ones(models.shape[:3]), np.zeros(models.shape[:3])
+    part, slopes = np.ones(models.shape[:3]), np.zeros((2, *models.shape[:3]))
     for plane in np.ndindex(part.shape):
         model, residual = models[plane], residuals[plane]
         old_residual = previous["residual"][plane]
@@ -165,12 +163,65 @@ def take_model_step(
         change = model.flat[pixels] - old_model
         b_0 = np.sum(change * old_residual.flat[pixels])
         b_1 = np.sum(change * residual.flat[pixels])
-        kept, excess[plane] = _judge_change(b_0, b_1)
+        kept = _part_to_keep(b_0, b_1)
         if kept < 1.0:
             model.flat[pixels] = _mixture(kept, old_model, change)
             _mix_residual(kept, old_residual, residual)
         part[plane] = kept
-    return part, excess
+        slopes[:, *plane] = b_0, b_1
+    return part, slopes
+
+
+def squares_after_part(before, after, part, slopes):
+    """The weighted sum of the squared residual visibilities after a part of a change.
+
+    It is known before the change and after the whole change, and estimated in between: along
+    the change of each plane it is a parabola, whose slopes at both ends are those of the
+    residual images. They are right to a few per cent, because each sample sees a source with
+    its own beam.
+
+    - If the whole change has made the sum smaller, the part is more than about half of it.
+      The estimate is the sum after the whole change, minus the integral of the slope from the
+      part to there.
+    - If it has made the sum larger, this integral can be many times the sum that is left, and
+      so can its error. The parabola then goes through the sums at both ends, with the slope
+      at the start. The error of this slope counts less than twice then, relative to the
+      decrease of the sum, however long the change was.
+
+    If the planes keep other parts, the leakage between them that goes with the difference is
+    missing. After a change that is many times too long the estimate can be below 0 for this
+    reason. It says nothing then, and the sum from before the change stands for it.
+
+    Parameters
+    ----------
+    before, after : float
+        The sum before the change and after the whole change.
+    part : numpy.ndarray, [n_polarization]
+        The part of the change that each plane of the channel has kept.
+    slopes : numpy.ndarray, [2, n_polarization]
+        ``b_0`` and ``b_1`` of :func:`take_model_step`, times the factor that makes them
+        slopes of half this sum.
+
+    Returns
+    -------
+    float
+        ``after`` itself if all planes have kept the whole change.
+    """
+    if np.all(part == 1.0):
+        return after
+    b_0, b_1 = slopes
+    if after <= before:
+        squares = after + np.sum(
+            (1.0 - part) * ((1.0 - part) * b_0 + (1.0 + part) * b_1)
+        )
+    else:
+        # What the visibilities of the whole change alone add to the sum, and the part of it
+        # that stays: it goes with the square of the part of a plane.
+        of_change = after - before + 2.0 * np.sum(b_0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            stays = np.sum(part**2 * (b_0 - b_1)) / np.sum(b_0 - b_1)
+            squares = before - 2.0 * np.sum(part * b_0) + stays * of_change
+    return squares if squares > 0.0 else before
 
 
 def take_taylor_model_step(
@@ -215,7 +266,7 @@ def take_taylor_model_step(
         A new dataset, the sky model with the part of the change that each Stokes parameter
         has kept. It has no ``ORTHONORMAL_STEP`` and no ``PREVIOUS_SKY``, as nothing is left to
         judge, and no pixel without flux if a change was too long.
-    part, excess : numpy.ndarray, [n_time, 1, n_polarization]
+    part, slopes : numpy.ndarray, [n_time, 1, n_polarization] and [2, n_time, 1, n_polarization]
         As those of :func:`take_model_step`.
     """
     data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
@@ -247,17 +298,12 @@ def take_taylor_model_step(
             of_block = l_index[here] - rows.start, m_index[here]
             old[:, :, here] = previous_terms(rows)[:, :, *of_block]
     b_0, b_1 = (np.einsum("ptu,tup->u", step, values) for values in (old, new))
-    n_polarization = len(b_0)
-    part, excess = np.ones((1, 1, n_polarization)), np.zeros((1, 1, n_polarization))
-    shortened = {}
-    for polarization in range(n_polarization):
-        kept, larger = _judge_change(b_0[polarization], b_1[polarization])
-        part[0, 0, polarization], excess[0, 0, polarization] = kept, larger
-        if kept < 1.0:
-            shortened[polarization] = kept
+    part = np.array([_part_to_keep(*slopes) for slopes in zip(b_0, b_1, strict=True)])
+    shortened = {i: kept for i, kept in enumerate(part) if kept < 1.0}
+    judged = part[None, None], np.stack([b_0, b_1])[:, None, None]
     judged_xds = sky_xds.drop_vars(["ORTHONORMAL_STEP", "PREVIOUS_SKY"])
     if not shortened:
-        return judged_xds, part, excess
+        return judged_xds, *judged
 
     for rows in blocks:
         for_row_blocks(
@@ -273,7 +319,7 @@ def take_taylor_model_step(
         change = sky[..., polarization] - old_sky[..., polarization]
         sky[..., polarization] = _mixture(kept, old_sky[..., polarization], change)
     judged_xds["SKY"] = (of_pixels, sky)
-    return judged_xds.isel(pixel=(sky != 0).any(axis=(1, 2))), part, excess
+    return judged_xds.isel(pixel=(sky != 0).any(axis=(1, 2))), *judged
 
 
 def find_changed_taylor_planes(sky_xds):
@@ -290,16 +336,6 @@ def find_changed_taylor_planes(sky_xds):
     """
     has_changed = sky_xds.SKY != sky_xds.PREVIOUS_SKY
     return has_changed.any(("pixel", "taylor_term")).values[None, None]
-
-
-def _judge_change(b_0, b_1):
-    """The part of a change to keep, from ``b_0`` before and ``b_1`` after it, and how much
-    larger the sum of the squares is with the whole change than with this part."""
-    kept = _part_to_keep(b_0, b_1)
-    if kept == 1.0:
-        return 1.0, 0.0
-    # The integral of the slope from the part to the whole change.
-    return kept, (kept - 1.0) * ((1.0 - kept) * b_0 + (1.0 + kept) * b_1)
 
 
 def _mixture(kept, old_model, change):

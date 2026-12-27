@@ -26,6 +26,11 @@ source has the value ``P S``. ``F I_W / P`` is the **flat sky** image, with the 
 below, which is a little larger than the image: if the best place is outside of the image,
 ``P`` is below 1 everywhere in it.
 
+The flat noise image also tells how much a change ``x`` of ``P S`` lowers the sum of
+``W_k`` times the squared residual visibilities: by ``2 B sum x F I_W`` over the pixels for
+a small one, where ``B`` is the sum of ``W_k |M_k,II|^2`` over the parallel hands at the best
+place. With natural weights ``B`` is ``1 / min(sigma_I)^2``.
+
 In Q, U and V the noise of ``F I_W`` is about the same where ``P`` is above 0.01. Near the
 first null of the beams a gridder without a beam makes it many times larger: for a Stokes
 parameter of the cross hands ``D`` has the mean of the product of the beams of the two
@@ -571,7 +576,9 @@ def make_weight_sums(
     )
 
 
-def make_normalization(weight_sums_xds, n_power=0, with_margin=False):
+def make_normalization(
+    weight_sums_xds, n_power=0, with_margin=False, applies_beam=False
+):
     """The matrix to flat noise, the effective primary beam and the noise of an image.
 
     Parameters
@@ -588,6 +595,9 @@ def make_normalization(weight_sums_xds, n_power=0, with_margin=False):
         result is the same as if they had none. ``True``: it ends with the margin, for
         images of places beside the image. Then ``P`` is 1 at the best place of the
         larger raster, and the splines are a little different at the edge of the image.
+    applies_beam : bool, optional
+        True if the gridder has multiplied its image by the beams, ``applies_beam`` of its
+        class. Only ``WEIGHT_AT_BEST_PLACE`` depends on it.
 
     Returns
     -------
@@ -596,11 +606,11 @@ def make_normalization(weight_sums_xds, n_power=0, with_margin=False):
         stokes_in, l_raster, m_raster)``, ``F`` of the module docstring, and
         ``PRIMARY_BEAM`` ``(time, frequency, l_raster, m_raster)``, ``P``.
         ``SENSITIVITY`` ``(frequency, polarization)``, Jy/beam, is the noise of the flat
-        noise image where ``P`` is 1; in Stokes I it is the noise everywhere. All are
-        float64.
+        noise image where ``P`` is 1; in Stokes I it is the noise everywhere.
+        ``WEIGHT_AT_BEST_PLACE`` ``(time, frequency)`` is ``B``. All are float64.
 
         A channel in which a correlation has no weights, or no beam reaches the raster,
-        has zeros in ``F`` and ``P`` and an infinite ``SENSITIVITY``.
+        has zeros in ``F``, ``P`` and ``B`` and an infinite ``SENSITIVITY``.
 
     Raises
     ------
@@ -629,6 +639,12 @@ def make_normalization(weight_sums_xds, n_power=0, with_margin=False):
                 ("frequency", "polarization"),
                 sensitivity[0],
                 {"units": "Jy/beam"},
+            ),
+            "WEIGHT_AT_BEST_PLACE": (
+                planes,
+                weight_at_best_place(
+                    weight_sums_xds, flat_noise_matrix, primary_beam, applies_beam
+                ),
             ),
         },
         coords={
@@ -793,6 +809,38 @@ def make_flat_noise_matrix(weight_matrix, noise_matrix, noise_limit):
     primary_beam[empty] = 0.0
     sensitivity[empty] = np.inf
     return primary_beam[..., None, None] * to_flat_sky, primary_beam, sensitivity
+
+
+def weight_at_best_place(
+    weight_sums_xds, flat_noise_matrix, primary_beam, has_squared_beams
+):
+    """``B`` of the module docstring from ``F`` and ``P``.
+
+    Parameters
+    ----------
+    weight_sums_xds : xarray.Dataset
+        ``SUM_OF_WEIGHTS`` from :func:`make_weight_sums`, for the channels of the two arrays:
+        for a continuum image their sum over all channels.
+    flat_noise_matrix, primary_beam : numpy.ndarray
+        From :func:`make_flat_noise_matrix`.
+    has_squared_beams : bool
+        Whether ``D`` has the power beam of the data twice, as with a gridder that applies
+        it, and not once.
+
+    Returns
+    -------
+    numpy.ndarray, [n_time, n_frequency]
+        0 in a plane that no beam reaches.
+    """
+    correlations = polarization_index(weight_sums_xds.correlation.values)
+    of_hands = weight_sums_xds.SUM_OF_WEIGHTS.values[..., np.isin(correlations, (0, 3))]
+    # F is 1 / D there.
+    is_best = primary_beam == 1.0
+    to_flat_sky = np.max(flat_noise_matrix[..., 0, 0] * is_best, axis=(2, 3))
+    response = np.divide(
+        1.0, to_flat_sky, out=np.zeros_like(to_flat_sky), where=to_flat_sky > 0
+    )
+    return of_hands.sum(axis=2) * response ** (1 if has_squared_beams else 2)
 
 
 def effective_primary_beam(normalization_xds, img_xds):

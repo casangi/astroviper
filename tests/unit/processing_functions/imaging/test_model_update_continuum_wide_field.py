@@ -6,6 +6,7 @@ an image is judged by the restored terms of the known sky and by its component p
 """
 
 import copy
+import functools
 from itertools import pairwise
 
 import numpy as np
@@ -60,8 +61,11 @@ N_TERMS = 3
 NO_FILES = {"read_previous_residual": None, "write_previous_residual": None}
 
 
-def observe_and_prepare(sources, n_terms=N_TERMS, psf_region_size=None, n_time=6):
-    """The image of the sources after the setup and the fit of the beam."""
+def observe_and_prepare(
+    sources, n_terms=N_TERMS, psf_region_size=None, n_time=6, robust=None
+):
+    """The image of the sources after the setup and the fit of the beam, with natural weights
+    or, with a number for ``robust``, with Briggs weights that are far from them."""
     ms_xdt = continuum.observe(
         continuum.WIDE_BAND,
         sources,
@@ -69,6 +73,10 @@ def observe_and_prepare(sources, n_terms=N_TERMS, psf_region_size=None, n_time=6
         n_time=n_time,
         **continuum.WIDE_FIELD,
     )
+    weighting = None
+    if robust is not None:
+        ms_xdt = field.with_spread_weights(ms_xdt)
+        weighting = {"weighting": "briggs", "robust": robust}
     img_xds, prepared = continuum.prepare(
         [ms_xdt],
         continuum.image_params(
@@ -79,6 +87,7 @@ def observe_and_prepare(sources, n_terms=N_TERMS, psf_region_size=None, n_time=6
             for model in continuum.SCALING_BEAM_MODELS
         ],
         psf_region_size=psf_region_size,
+        weighting=weighting,
     )
     if psf_region_size is None:
         point_spread_function_gaussian_fit_continuum(img_xds)
@@ -87,13 +96,21 @@ def observe_and_prepare(sources, n_terms=N_TERMS, psf_region_size=None, n_time=6
 
 @pytest.fixture(scope="module")
 def observed():
-    return observe_and_prepare(SOURCES)
+    """A function that gives the image of :data:`SOURCES`, for each ``robust`` made once."""
+    after_setup = functools.cache(
+        lambda robust: observe_and_prepare(SOURCES, robust=robust)
+    )
+
+    def image(robust=None):
+        img_xds, prepared = after_setup(robust)
+        return img_xds.copy(deep=True), prepared
+
+    return image
 
 
 @pytest.fixture
 def prepared(observed):
-    img_xds, prepared = observed
-    return img_xds.copy(deep=True), prepared
+    return observed()
 
 
 def boxes(sources=SOURCES):
@@ -180,7 +197,7 @@ def test_ten_sources_in_regions(observed, n_terms, with_boxes, n_updates):
     """With point spread functions of their own in each region, the residual of many sources
     falls below 1e-6, too, and each source has one component pixel. With those of the centre
     it ends at 6e-5 and 9e-5, with 27 and 68 pixels."""
-    primary_beam = observed[0].PRIMARY_BEAM.values[0, 0, 0]
+    primary_beam = observed()[0].PRIMARY_BEAM.values[0, 0, 0]
     sources = ten_sources(primary_beam, n_terms)
     # Half of the width of the beams at the highest frequency: 8 x 7 squares.
     img_xds, prepared = observe_and_prepare(
@@ -208,8 +225,8 @@ def test_ten_sources_in_regions(observed, n_terms, with_boxes, n_updates):
 
 
 def lengthen(monkeypatch, factors):
-    """Make the change of the sky model in each model update so many times longer, for each
-    Stokes parameter."""
+    """Make the change of the sky model in each model update so many times longer. ``factors``
+    is a number, or one for each Stokes parameter."""
     update = update_taylor_sky.update_taylor_sky
 
     def update_with_long_change(*args, **kwargs):
@@ -229,12 +246,16 @@ def fields_of(result, name, position=-1):
     return [value[position] if isinstance(value, list) else value for value in values]
 
 
-def test_a_change_that_is_too_long(prepared, monkeypatch):
-    """The first changes of I, Q and U are three, two and five times as long as they should be.
-    What is left is the best length of the change itself, one part for all Taylor terms. If the
-    run ends there, the residual update of this sky model comes first."""
-    img_xds, prepared = prepared
-    factors = np.array([3.0, 2.0, 5.0, 1.0])
+@pytest.mark.parametrize(
+    "robust, factors",
+    [(None, (3, 2, 5, 1)), (0.0, (3, 2, 5, 1)), (None, (1, 1, 40, 1))],
+)
+def test_a_change_that_is_too_long(observed, monkeypatch, robust, factors):
+    """The first changes of some Stokes parameters are ``factors`` times as long as they should
+    be. What is left is the best length of the change itself, one part for all Taylor terms. If
+    the run ends there, the residual update of this sky model comes first."""
+    img_xds, prepared = observed(robust)
+    factors = np.array(factors, dtype=float)
     # Q and U do not wait for the brighter I.
     controls = {"max_cycles": 1, "polarization_threshold_fraction": 0.0}
     results = []
@@ -265,9 +286,9 @@ def test_a_change_that_is_too_long(prepared, monkeypatch):
     assert plain_end["outcome"] == "converged"
     assert fields_of(plain_end, "model_step") == [1.0] * 4
 
-    part = np.array(fields_of(second, "model_step"))
-    np.testing.assert_allclose(part[:3], best[:3] / factors[:3], rtol=0.05)
-    assert part[3] == 1.0
+    part, is_long = np.array(fields_of(second, "model_step")), factors > 1.0
+    np.testing.assert_allclose(part[is_long], (best / factors)[is_long], rtol=0.05)
+    assert (part[~is_long] == 1.0).all()
     sky = part * factors * plain["sky_xds"].SKY.values
     np.testing.assert_allclose(second["sky_xds"].SKY.values, sky, rtol=1e-12)
 
@@ -290,12 +311,41 @@ def test_a_change_that_is_too_long(prepared, monkeypatch):
     np.testing.assert_allclose(residual, other.SKY_RESIDUAL_ORTHONORMAL, atol=1e-7)
     # The mixture of the two images is near it, and tells its chi squared.
     assert 1e-5 < abs(mixed - residual).max() < 0.03
-    of_whole_change, exact = (
-        fields_of(result, "chi_squared")[0].sum() for result in (second, third)
-    )
-    kept = fields_of(second, "chi_squared_kept")[0]
-    assert kept == pytest.approx(exact, abs=0.05 * of_whole_change)
+    exact = image.CHI_SQUARED_IMAGING.sum().item()
+    kept = second["model_history"]["best_models"][0, 0]["last"]
+    assert kept == pytest.approx(exact, rel=0.05)
+    exact = fields_of(third, "chi_squared")[0].sum()
+    if robust is None:
+        kept = fields_of(second, "chi_squared_kept")[0]
+        assert kept == pytest.approx(exact, rel=0.05)
     assert fields_of(third, "chi_squared_kept") == [exact] * 4
+
+
+@pytest.mark.parametrize("robust", [0.0, -2.0])
+def test_a_run_with_long_changes_and_briggs_weights(observed, monkeypatch, robust):
+    """The first changes are 6, 40 and 40 times too long. The part of the third one that stays
+    makes the fit worse, because the Stokes parameters keep other parts. The run goes on, and
+    ends with the sky model of all its model updates."""
+    img_xds, prepared = observed(robust)
+    files, result = continuum.keep_in_memory(), None
+    controls = {"max_cycles": 7, "refinement_fraction": None}
+    lengths, sums, parts = [6.0, 40.0, 40.0], [], []
+    while result is None or result["outcome"] != "converged":
+        with monkeypatch.context() as patch:
+            lengthen(patch, lengths.pop(0) if lengths else 1.0)
+            result = continuum.imaging_cycle(
+                img_xds, prepared, result, controls, boxes(), **files
+            )
+        sums.append(result["model_history"]["best_models"][0, 0]["last"])
+        parts.append(fields_of(result, "model_step"))
+    assert result["stopdesc"] == "Reached max_cycles"
+    assert "n_model_updates_kept" not in result["residual_statistics"][Key(0, 0, 0)]
+    assert len(sums) == 8 and sums[-1] == min(sums) < 0.02 * sums[0]
+    # The record has the part of each change, and not only of the last one.
+    fields = result["imaging_dict"].values()
+    recorded = np.transpose([of_plane["model_step"] for of_plane in fields])
+    np.testing.assert_array_equal(recorded, parts[:7])
+    assert (recorded.min(axis=1)[1:4] < 0.4).all()
 
 
 def test_a_change_in_the_wrong_direction(prepared, monkeypatch):
@@ -353,6 +403,8 @@ def test_a_run_ends_with_an_old_sky_model_and_its_residual(prepared, monkeypatch
     assert outcomes == ["continue", "repeat", "converged"]
     assert result["stopdesc"] == "Imaging cycles diverged"
     assert not result["sky_xds"].sizes["pixel"]
+    # It is still that of no model update.
+    assert result["model_history"]["best_models"][0, 0]["n_last"] == 0
     np.testing.assert_array_equal(
         img_xds.SKY_RESIDUAL_ORTHONORMAL.values,
         files["read_previous_residual"](slice(None)),
@@ -439,7 +491,7 @@ def test_a_run_that_converges_keeps_every_bit(prepared, monkeypatch):
     img_xds, prepared = prepared
     plain_xds, controls = img_xds.copy(deep=True), {"max_cycles": 4}
     sky_xds, result = continuum.clean(img_xds, prepared, controls, boxes())
-    whole_change = np.ones((1, 1, 4)), np.zeros((1, 1, 4))
+    whole_change = np.ones((1, 1, 4)), np.zeros((2, 1, 1, 4))
     names = ["ORTHONORMAL_STEP", "PREVIOUS_SKY"]
     monkeypatch.setattr(
         take_model_step,

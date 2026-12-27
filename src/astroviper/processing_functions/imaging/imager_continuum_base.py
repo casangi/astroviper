@@ -1141,7 +1141,7 @@ class ImagerContinuum(Imager):
         timing_df : pandas.DataFrame
             ``T_restore`` and, with a primary-beam corrected product,
             ``T_correct_sky_by_primary_beam``. An imager with :attr:`uses_beam_models` also
-            has ``T_spectral_index``.
+            has ``T_spectral_index`` with two Taylor terms or more.
         """
 
 

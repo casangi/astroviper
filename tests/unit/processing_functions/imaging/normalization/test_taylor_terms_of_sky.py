@@ -57,7 +57,7 @@ def test_terms_of_any_spectrum_solve_the_equations(n_terms, applies_beam, monkey
 
 
 def test_polynomials_have_their_own_terms():
-    """At any place. A term that is left out is 0, and far from the pointing there is none."""
+    """At any place. A term that is left out is 0, and where the beams end there is none."""
     sums, normalization = _sums_and_normalization(3, raster_step=1.5e-3)
     rng = np.random.default_rng(4)
     l = rng.uniform(sums.l_raster[0], sums.l_raster[-1], 200)  # noqa: E741
@@ -66,9 +66,7 @@ def test_polynomials_have_their_own_terms():
     sky = rng.normal(size=(200, 3, 4))
     flux = np.einsum("tj,pts->pjs", x ** np.arange(3)[:, None], sky)
     found = taylor_terms_of_sky.taylor_terms_of_sky(flux, l, m, sums, normalization)
-    distance = np.hypot(l, m)
-    assert np.isnan(found[distance > 6.5e-3]).all()
-    near = distance < 4e-3
+    near = np.hypot(l, m) < 4e-3
     np.testing.assert_allclose(found[near], sky[near], atol=1e-9)
 
     # With two channels there are two terms.
@@ -82,6 +80,16 @@ def test_polynomials_have_their_own_terms():
     np.testing.assert_allclose(found[:, 1], line, atol=1e-9)
     np.testing.assert_allclose(found[:, 0], flux[near][:, 0] - x[0] * line, atol=1e-9)
     np.testing.assert_array_equal(found[:, 2], 0.0)
+
+    # The beam of the highest channel ends before the corner.
+    sums, normalization = _sums_and_normalization(
+        1, True, channels=[5], raster_step=1.5e-3
+    )
+    corner = sums.l_raster.values[-1:], sums.m_raster.values[-1:]
+    found = taylor_terms_of_sky.taylor_terms_of_sky(
+        flux[:1, [5]], *corner, sums, normalization
+    )
+    assert np.isnan(found).all()
 
 
 def test_other_channels_are_refused():

@@ -105,6 +105,8 @@ FIELD_ACCUM = {
     # Level of the point sources that were in the sky model already (Jy)
     "refinement_threshold_per_cycle",
     "gridded_model_flux",  # Model flux the degridder predicted for the residual (Jy)
+    # Part of its last change that the sky model has kept, 1 before the first one (beam_models)
+    "model_step",
     *RESIDUAL_STATISTICS,
     *(f"start_{field}" for field in RESIDUAL_STATISTICS),
     *ITERATION_HISTORY_FIELDS,
@@ -124,7 +126,6 @@ FIELD_SINGLE_VALUE = {
     "max_cycles_auto",  # Imaging cycles max_cycles="auto" gives the plane
     "peakres_empty_mask",  # Peak residual at the end if the clean mask is empty (Jy, beam_models)
     "gridded_prediction_error",  # Error of the degridder in its last use (part of 1)
-    "model_step",  # Part of its last change that the sky model has kept (beam_models)
     "n_model_updates_kept",  # Model updates in the sky model that came back (beam_models)
     "one_level_after",  # Model updates with two levels before the channel got one (beam_models)
 }

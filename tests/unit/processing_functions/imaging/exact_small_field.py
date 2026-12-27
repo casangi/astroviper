@@ -198,6 +198,7 @@ def observe(
     image_size=IMAGE_SIZE,
     cell=CELL,
     longest_hour_angle=1.1,
+    ground=None,
     time=None,
     scan_rate=None,
     **effects,
@@ -212,7 +213,8 @@ def observe(
     ``image_size`` pixels of the size ``cell`` (rad) that have the sources, and
     ``phase_center`` ``[n_time, 2]`` (rad) is that of each time, by default the same.
     ``longest_hour_angle`` (rad) is that of the first and of the last time, at the latitude
-    0.6.
+    0.6. ``ground`` ``[n_antenna, 2]`` (m) are the places of the antennas to the north and to
+    the east, by default those of :func:`spiral`.
 
     By default the array is at rest. With ``time`` ``[n_time]`` (unix seconds, UTC) it has the
     velocity of the VLA at these times, and the frequencies are those that it measures.
@@ -237,10 +239,7 @@ def observe(
         ),
         axis=-1,
     )
-    # On a spiral with the golden angle.
-    number = np.arange(n_antenna)
-    radius = 15.0 + 200.0 * (number / (n_antenna - 1)) ** 1.5
-    ground = radius[:, None] * np.stack([np.cos(2.4 * number), np.sin(2.4 * number)], 1)
+    ground = spiral(n_antenna) if ground is None else ground
     antenna1, antenna2 = np.triu_indices(n_antenna, 1)
     uvw = np.empty((n_time, antenna1.size, 3))
     for t in range(n_time):
@@ -368,6 +367,34 @@ def observe(
                 "parallactic_angle_site": "antenna",
             },
         )
+    )
+    return ms_xdt
+
+
+def spiral(n_antenna=9):
+    """Places on the ground (m) up to 215 m from the centre, with the golden angle."""
+    number = np.arange(n_antenna)
+    radius = 15.0 + 200.0 * (number / (n_antenna - 1)) ** 1.5
+    return radius[:, None] * np.stack([np.cos(2.4 * number), np.sin(2.4 * number)], 1)
+
+
+def three_arms():
+    """Places on the ground (m) of 27 antennas on three arms of 215 m, spaced as those of the
+    VLA. The point spread function of such an array has a wide foot."""
+    radius = 215.0 * (np.arange(1, 10) / 9.0) ** 1.716
+    angle = np.deg2rad([-5.0, 115.0, 236.0])[:, None]
+    places = np.stack([radius * np.cos(angle), radius * np.sin(angle)], axis=-1)
+    return places.reshape(-1, 2)
+
+
+def with_spread_weights(ms_xdt, spread=1.5, seed=3):
+    """A copy of a Measurement Set whose weights have a factor for each time and baseline, with
+    a log-normal distribution of the width ``spread``. Briggs weights are far from natural
+    ones then."""
+    ms_xdt = ms_xdt.copy(deep=True)
+    shape = (ms_xdt.sizes["time"], ms_xdt.sizes["baseline_id"], 1, 1)
+    ms_xdt.WEIGHT.values[:] *= np.exp(
+        spread * np.random.default_rng(seed).normal(size=shape)
     )
     return ms_xdt
 

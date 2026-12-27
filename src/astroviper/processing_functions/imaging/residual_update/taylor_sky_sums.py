@@ -26,6 +26,7 @@ from astroviper.processing_functions.imaging.normalization.weight_matrix import 
     splines_at_pixels,
 )
 from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+    SUMS_OF_SQUARES,
     valid_samples_in_blocks,
 )
 from astroviper.processing_functions.imaging.utils import taylor_planes
@@ -39,7 +40,7 @@ from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blo
 from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
 #: The variables of a continuum map task that can be added over the tasks.
-TAYLOR_SUMS = ("TAYLOR_SKY_SUM", "CHI_SQUARED", "N_VALID")
+TAYLOR_SUMS = ("TAYLOR_SKY_SUM", *SUMS_OF_SQUARES.values())
 
 
 def make_taylor_sums(img_xds, taylor_normalization_xds, single_precision_image=True):
@@ -60,8 +61,9 @@ def make_taylor_sums(img_xds, taylor_normalization_xds, single_precision_image=T
     xarray.Dataset
         Zeros with the names :data:`TAYLOR_SUMS`: ``TAYLOR_SKY_SUM`` ``(time, taylor_term,
         polarization, l, m)`` for the Taylor terms and the Stokes parameters of
-        ``taylor_normalization_xds``, and for each of its image channels ``CHI_SQUARED``
-        and ``N_VALID`` ``(time, image_channel)`` float64, with the roles that
+        ``taylor_normalization_xds``, and for each of its image channels ``CHI_SQUARED``,
+        ``CHI_SQUARED_IMAGING`` and ``N_VALID`` ``(time, image_channel)`` float64, with the
+        roles that
         :func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.add_chi_squared`
         gives them in the data group ``"residual"``.
     """
@@ -73,19 +75,15 @@ def make_taylor_sums(img_xds, taylor_normalization_xds, single_precision_image=T
             for name in ("taylor_term", "polarization", "image_channel")
         }
     )
-    image = ("time", "taylor_term", "polarization", "l", "m")
-    channels = ("time", "image_channel")
-    float_dtype = np.float32 if single_precision_image else np.float64
-    for name, dims, dtype in zip(
-        TAYLOR_SUMS,
-        (image, channels, channels),
-        (float_dtype, float, float),
-        strict=True,
-    ):
-        sums_xds[name] = (dims, np.zeros([sums_xds.sizes[dim] for dim in dims], dtype))
-    set_data_group_roles_xds(
-        sums_xds, "residual", {"chi_squared": "CHI_SQUARED", "n_valid": "N_VALID"}
+    of_image = (
+        ("time", "taylor_term", "polarization", "l", "m"),
+        np.float32 if single_precision_image else np.float64,
     )
+    of_channels = ("time", "image_channel"), np.float64
+    for name in TAYLOR_SUMS:
+        dims, dtype = of_image if name == "TAYLOR_SKY_SUM" else of_channels
+        sums_xds[name] = (dims, np.zeros([sums_xds.sizes[dim] for dim in dims], dtype))
+    set_data_group_roles_xds(sums_xds, "residual", SUMS_OF_SQUARES)
     return sums_xds
 
 
@@ -149,7 +147,8 @@ def add_taylor_sky_sums(
     img_xds : xarray.Dataset
         Images of the correlations, as ``uv_to_image`` of a gridder leaves them, with one
         time and with frequencies that ``taylor_normalization_xds`` has. The data group has
-        the roles ``sky``, ``sum_of_weights``, ``chi_squared`` and ``n_valid``.
+        the roles ``sky``, ``sum_of_weights`` and those of
+        :func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.add_chi_squared`.
     taylor_normalization_xds : xarray.Dataset
         From
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`.
@@ -214,7 +213,7 @@ def add_taylor_sky_sums(
                 )
 
     for_row_blocks(add, image.shape[-2:], processing_function_threads)
-    for name, role in (("CHI_SQUARED", "chi_squared"), ("N_VALID", "n_valid")):
+    for role, name in SUMS_OF_SQUARES.items():
         values = img_xds[data_group[role]].transpose("time", "frequency").values
         np.add.at(
             taylor_sums_xds[name].transpose("time", "image_channel").values,

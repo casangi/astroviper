@@ -661,16 +661,19 @@ def model_update_continuum_wide_field(
           :func:`~astroviper.processing_functions.imaging.model_update.update_taylor_sky.update_taylor_sky`
           adds for the next call, which the residual update does not need.
         - ``cycle_control_state``, ``auto_mask_state``, ``model_history`` : for the next call.
-        - ``imaging_dict`` : the record with this model update.
+        - ``imaging_dict`` : the record with this model update and the statistics of the
+          residual before it.
         - ``residual_statistics`` : the statistics of the residual before the model update, ``{}``
           if the best sky model came back before they were made. ``model_step`` is the part of
           its last change that a plane has kept: 0 stops it as diverged. ``chi_squared``, the
           sum of ``WEIGHT`` times the squared residual visibility, and ``n_valid``, the
           number of samples in it, have a value for each image channel, and noise alone gives
           2 ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. ``chi_squared_kept`` is the sum over
-          the channels for the part of the change that stays, as the images tell it.
-          ``one_level_after`` is the number of model updates after which chi squared had
-          grown and the second level (``refinement_fraction``) was left out.
+          the channels for the part of the change that stays. After a shortened change this is
+          an estimate from the images, which is good only if the imaging weights are nearly
+          natural. ``one_level_after`` is the number of model updates after which this sum,
+          with the imaging weights, had grown and the second level (``refinement_fraction``)
+          was left out.
           ``n_model_updates_kept`` is the number of those in the sky model that came back at
           the end.
         - ``timing_model_update`` : pandas.DataFrame, one row. ``T_model_step`` has both rules
@@ -684,6 +687,7 @@ def model_update_continuum_wide_field(
 
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+        chi_squared_excess,
         record_best_model,
         remember_best_taylor_sky,
         return_to_best_taylor_sky,
@@ -750,27 +754,35 @@ def model_update_continuum_wide_field(
     timing = dict.fromkeys(["T_model_step", "T_auto_mask", "T_cycle_control"], 0.0)
 
     start = time.time()
-    part, excess, has_changed = np.ones(planes), np.zeros(planes), False
+    part, has_changed = np.ones(planes), False
+    excess_imaging, excess = np.zeros((2, *planes[:2]))
     if sky_xds is not None and "ORTHONORMAL_STEP" in sky_xds:
         changed_planes = find_changed_taylor_planes(sky_xds)
-        sky_xds, part, excess = take_taylor_model_step(
+        sky_xds, part, slopes = take_taylor_model_step(
             img_xds,
             sky_xds,
             read_previous_residual,
             image_data_group_in_name,
             processing_function_threads,
         )
+        excess_imaging, excess = chi_squared_excess(
+            img_xds,
+            best_models,
+            part,
+            slopes,
+            taylor_normalization_xds,
+            image_data_group_in_name,
+        )
         has_changed = bool(np.any(changed_planes & (part > 0.0)))
         # The model update did not change the planes that had stopped before it.
         is_running = cycle_control_state["stop_code_imaging"] == 0
         model_step = np.where(is_running, part, model_step)
-    chi_squared_excess = np.sum(excess / sensitivity**2, axis=2)
     remember_best_taylor_sky(
         img_xds,
         sky_xds,
         best_models,
         cycle_control_state["cycles_done"],
-        float(chi_squared_excess.sum()),
+        excess_imaging.item(),
         has_changed,
         image_data_group_in_name,
     )
@@ -817,9 +829,7 @@ def model_update_continuum_wide_field(
         residual_statistics = imager.residual_imaging_dict(
             img_xds, image_data_group_in_name, cycle_control_params
         )
-        record_model_step(
-            cycle_control_state, residual_statistics, model_step, chi_squared_excess
-        )
+        record_model_step(cycle_control_state, residual_statistics, model_step, excess)
         record_best_model(cycle_control_state, residual_statistics, best_models)
         record_peaks_without_mask(
             residual_statistics,

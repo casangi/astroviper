@@ -36,9 +36,11 @@ def imaging_conclude_continuum_wide_field(
     img_xds : xarray.Dataset
         Continuum image with one time, all its Taylor terms and any of its Stokes
         parameters, Q and U together. Its data group ``"residual"`` has the residual of
-        ``sky_xds``, as moments or as orthonormal terms, and the images and the beam fit of
-        the setup. Changed in place: ``SKY_RESIDUAL`` gets the moments, ``SKY_MODEL`` is
-        added, and with ``restore`` the images of
+        ``sky_xds``, as moments or as orthonormal terms, and the primary beam, the number of
+        the terms and the beam fit of the setup, for a ``restoring_beam`` also its
+        ``POINT_SPREAD_FUNCTION`` with all Taylor orders. Only the middle of this one is
+        read, so it can be a variable of a store. Changed in place: ``SKY_RESIDUAL`` gets
+        the moments, ``SKY_MODEL`` is added, and with ``restore`` the images of
         :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore_taylor_sky.restore_taylor_sky`.
         Q and U of all of them refer to north. The attribute ``imager`` gets the name of
         the imager:
@@ -89,27 +91,24 @@ def imaging_conclude_continuum_wide_field(
         ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
         selector only when ``restore=True``.
     restoring_beam : array_like, [3], optional
-        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
-        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
-        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
-        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
-        target beam, and the residual with the Gaussian that takes the plane's
-        PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
-        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
-        ``tclean``'s ``restoringbeam='common'``, see
-        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+        ``None`` (default): the clean beam is the fit to the PSF. ``[major, minor,
+        pa]`` (FWHM and position angle in radians, as ``BEAM_FIT_PARAMS``;
+        ``major >= minor > 0``, ``|pa| <= pi``): the model is convolved with this
+        beam, and the residual with the Gaussian that takes the PSF beam to it,
+        times the ratio of the beam areas. That lowers a source in the high image
+        channels, whose PSFs are small, more than in the low ones. The Taylor
+        terms of the residual allow for it, so a point source has its spectral
+        index there too. Extended emission does not: in the residual it has the
+        resolution of each channel, also without a ``restoring_beam``, and its
+        index is too steep. The beam should be small against the primary beam: at
+        half power the index of a point source in the residual was wrong by 0.01
+        for a fifteenth of the primary beam, and by 0.1 for a fifth. A beam that
+        does not contain the PSF beam, or a PSF without a fit, leaves the
+        residual as it is, with a warning. With
+        primary-beam correction a ``primary_beam_limit`` below 1e-3 is refused:
+        the rounding errors of the residual, large where they are divided by a
+        small primary beam, would spread over the image. The beam is recorded as
+        ``BEAM_FIT_PARAMS_SKY_RESTORED``.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -170,10 +169,20 @@ def imaging_conclude_continuum_wide_field(
     roles = ["sky", "primary_beam"]
     if restore:
         roles += ["n_taylor_terms", "beam_fit_params_point_spread_function"]
-    residual_name, *_ = (
-        resolve_restoration_product(img_xds, "residual", role) for role in roles
-    )
+        if restoring_beam is not None:
+            roles += ["point_spread_function"]
+    names = {
+        role: resolve_restoration_product(img_xds, "residual", role) for role in roles
+    }
     taylor_normalization_xds = setup_products["taylor_normalization_xds"]
+    if "point_spread_function" in names:
+        n_orders = img_xds[names["point_spread_function"]].sizes["psf_taylor_order"]
+        n_needed = taylor_normalization_xds.sizes["psf_taylor_order"]
+        if n_orders < n_needed:
+            raise ValueError(
+                f"A restoring_beam needs all {n_needed} Taylor orders of the point spread "
+                f"function of the image, got {n_orders}."
+            )
     data_groups = img_xds.attrs["data_groups"]
     if data_groups.get("model", {}).get("sky") in img_xds:
         raise ValueError(
@@ -213,7 +222,7 @@ def imaging_conclude_continuum_wide_field(
             )
         )
     start = time.time()
-    if residual_name == "SKY_RESIDUAL_ORTHONORMAL":
+    if names["sky"] == "SKY_RESIDUAL_ORTHONORMAL":
         # After the restoration, which is less exact from the rounded moments.
         turn_taylor_residual(
             img_xds,
