@@ -800,7 +800,8 @@ def _add_model_fit(document, record):
     fields ``chi_squared``, the sum over the samples of the weight times the square of the
     absolute value of the residual visibility, and ``n_valid``, the number of the samples
     that are not flagged. A run that can take a model update back records in
-    ``chi_squared_kept`` what the kept model has."""
+    ``chi_squared_kept`` what the kept model has, which is an estimate where only a part of
+    the change of the sky model was kept (``model_step``)."""
     from astroviper.distributed_applications.reports.report_plots import (
         plot_fit_of_the_model,
     )
@@ -808,6 +809,7 @@ def _add_model_fit(document, record):
     if not {"chi_squared", "n_valid"} <= set(record):
         return
     kept = "chi_squared_kept" if "chi_squared_kept" in record else "chi_squared"
+    is_estimate = _estimated_fits(record)
     lines = {}
     for _, row in _spread(record, MAX_FIT_LINES).iterrows():
         chi_squared, n_valid = _list(row[kept]), _list(row["n_valid"])
@@ -829,11 +831,34 @@ def _add_model_fit(document, record):
         name = ", ".join([plane_name(labels[0]), *labels[1:]])
         if n_channels > 1:
             name = f"channel {channel}" + (f", {name}" if len(labels) == 1 else "")
-        named.append({"name": name, "values": np.asarray(values)})
+        named.append(
+            {
+                "name": name,
+                "values": np.asarray(values),
+                "is_estimate": is_estimate.get(channel),
+            }
+        )
     document.figure(
         plot_fit_of_the_model(named, "How well the model fits the data"),
         "fit_of_the_model",
     )
+
+
+def _estimated_fits(record):
+    """Which values of ``chi_squared_kept`` of each channel are estimates: only a part of
+    the change of the sky model of one of its planes was kept (``model_step`` below 1). An
+    older record has a single number, that of the last change."""
+    if not {"model_step", "chi_squared_kept"} <= set(record):
+        return {}
+    found = {}
+    for channel, planes in record.groupby("chan"):
+        for _, row in planes.iterrows():
+            of_plane = np.zeros(len(_list(row["chi_squared_kept"])), dtype=bool)
+            steps = np.atleast_1d(np.asarray(row["model_step"], dtype=np.float64))
+            n_known = min(len(steps), len(of_plane))
+            of_plane[len(of_plane) - n_known :] = steps[len(steps) - n_known :] < 1.0
+            found[int(channel)] = found.get(int(channel), False) | of_plane
+    return found
 
 
 def _tell_models_without_sources(document, images, parts):

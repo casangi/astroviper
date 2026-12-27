@@ -2959,8 +2959,9 @@ def plot_fit_of_the_model(lines, title, subtitle=None):
     Parameters
     ----------
     lines : list of dict
-        For each line its ``"name"`` in the legend and its ``"values"``, one for each
-        residual update.
+        For each line its ``"name"`` in the legend, its ``"values"``, one for each
+        residual update, and optionally ``"is_estimate"``, which of them are estimates from
+        the images. They have open circles.
     title : str
     subtitle : str, optional
 
@@ -2978,8 +2979,22 @@ def plot_fit_of_the_model(lines, title, subtitle=None):
         for index in range(len(lines))
     ]
     values = [np.asarray(line["values"], dtype=np.float64) for line in lines]
-    for value, look in zip(values, looks, strict=True):
+    has_estimates = False
+    for value, look, line in zip(values, looks, lines, strict=True):
         _draw_line(ax, np.arange(value.size), np.where(value > 0, value, np.nan), look)
+        is_estimate = line.get("is_estimate")
+        if is_estimate is not None and np.any(is_estimate & (value > 0)):
+            has_estimates = True
+            ax.plot(
+                np.flatnonzero(is_estimate),
+                value[is_estimate],
+                linestyle="none",
+                marker="o",
+                markersize=6.0,
+                markerfacecolor="white",
+                markeredgecolor=look["color"],
+                zorder=3,
+            )
     ax.axhline(1.0, **_LEVEL)
     logarithmic_axis(ax)
     count_axis(ax, *(np.arange(value.size) for value in values), name="x", most=10)
@@ -3000,6 +3015,10 @@ def plot_fit_of_the_model(lines, title, subtitle=None):
         "The sum of the squares of the residual visibilities times their weights, divided "
         "by the number of their real and imaginary parts."
         + (f" One line for each of {len(lines)} planes." if thin else "")
+        + " Open circle: only a part of the last change of the sky model was kept, and the "
+        "value is an estimate from the images, which is good if the weights are nearly "
+        "natural."
+        * has_estimates
         + " A value that stays far above 1 means that the beams, the calibration or the "
         "sky model do not fit the data; the largest residual alone does not show this.",
         handles,

@@ -29,6 +29,40 @@ from tests.utils.imaging_runs import (
 from tests.utils.reports import RecordedReport
 
 
+@pytest.mark.parametrize(
+    "steps, estimates",
+    [
+        ([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]], []),
+        ([[1.0, 1.0, 0.4, 1.0], [1.0, 1.0, 1.0, 0.0]], [2, 3]),
+        ([1.0, 0.4], [3]),
+    ],
+    ids=["all kept", "parts kept", "record of an older version"],
+)
+def test_fits_that_are_estimated(steps, estimates):
+    """Where a plane of the channel has kept only a part of the change of its model, the fit
+    is an estimate from the images: an open circle, which the text explains."""
+    chi_squared = [9e4, 3e4, 2.1e4, 2.04e4]
+    record = deconvolution_record(
+        stokes="IQ",
+        chi_squared=lambda *_: [9e4, 3e4, 2.2e4, 2.05e4],
+        chi_squared_kept=lambda *_: chi_squared,
+        n_valid=lambda *_: [10_000] * 4,
+        model_step=lambda pol, channel: steps[pol],
+    )
+    run = report_of(images_of_a_run(1, "IQ"), {"deconvolution": record})
+    document = RecordedReport()
+    run.add_convergence(document)
+    figure = figures_of(document)["fit_of_the_model"]
+    line, *others = figure.axes[0].lines
+    np.testing.assert_allclose(line.get_ydata(), np.array(chi_squared) / 2e4)
+    circles = [other for other in others if other.get_marker() == "o"]
+    assert [list(points.get_xdata()) for points in circles] == [estimates] * bool(
+        estimates
+    )
+    texts = " ".join(figure_texts(figure))
+    assert ("Open circle: only a part of the last change" in texts) == bool(estimates)
+
+
 def test_fit_of_the_model():
     """Chi squared divided by the number of the real values, a line for each set of planes
     that have the same; nothing without these fields of the record."""
