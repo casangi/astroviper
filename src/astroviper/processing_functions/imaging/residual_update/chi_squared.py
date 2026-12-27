@@ -309,14 +309,33 @@ def return_to_best_taylor_sky(sky_xds, history, stop_codes=None, has_two_levels=
     """
     if not _channels_that_return(history, stop_codes, has_two_levels):
         return sky_xds, False
+    warning = warning_of_best_taylor_sky(history)
+    if warning is not None:
+        logger.warning(warning)
+    return history[_CONTINUUM_CHANNEL]["model"], True
+
+
+def warning_of_best_taylor_sky(history):
+    """What the user should know if the imaging cycles end with an earlier sky model.
+
+    Parameters
+    ----------
+    history : dict
+        As :func:`return_to_best_taylor_sky` leaves it.
+
+    Returns
+    -------
+    str or None
+        ``None`` if they do not.
+    """
     kept = history[_CONTINUUM_CHANNEL]
-    if kept["stop_code"] is not None:
-        logger.warning(
-            f"The imaging cycles end with the sky model of {kept['n_best']} model updates, "
-            f"because the residual visibilities got larger after that: their chi squared was "
-            f"{kept['smallest']:.6g} then, and is {kept['last']:.6g} after {kept['n_last']}."
-        )
-    return kept["model"], True
+    if kept["stop_code"] is None:
+        return None
+    return (
+        f"The imaging cycles end with the sky model of {kept['n_best']} model updates, "
+        f"because the residual visibilities got larger after that: their chi squared was "
+        f"{kept['smallest']:.6g} then, and is {kept['last']:.6g} after {kept['n_last']}."
+    )
 
 
 def _new_channel(chi_squared, n_model_updates):
