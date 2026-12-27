@@ -150,8 +150,8 @@ The model-update checker owns `auto_mask_params`: known keys, values in range, a
 no `clean_mask` beside it. Keys left out take the defaults of `make_auto_mask`, which
 merges them without changing the caller's dictionary. With `beam_models`, those of
 `WIDE_FIELD_AUTO_MASK` come first (`imaging_cycle`): the level of the mask follows from the
-sidelobes, and Q, U and V have sources of both signs. A `sidelobe_threshold` of `None` is
-refused without `beam_models`.
+sidelobes of the sources that the mask takes, and Q, U and V have sources of both signs. A
+`sidelobe_threshold` of `None` is refused without `beam_models`.
 
 A deconvolver without the control `refinement_fraction` (Asp) refuses it, also `None`. An
 imager whose model updates have one level (`uses_refinement_fraction = False`) refuses a

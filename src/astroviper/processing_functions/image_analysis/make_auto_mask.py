@@ -193,6 +193,24 @@ def _location_and_noise(plane, support, previous_mask, fast_noise):
     return location, noise
 
 
+def _peak_of_the_sidelobes(plane, support, params, stokes):
+    """The peak from which the sidelobe level of a plane follows.
+
+    With a ``sidelobe_threshold`` of None it is the largest value of the signs that the mask
+    takes. The mask of Stokes I takes only positive ones, and there a negative peak is no
+    source. It is, for example, the bowl around extended emission that no baseline measures
+    completely: a level from it would keep the rest of this emission out of the mask, and so
+    the bowl would stay.
+    """
+    peak = float(plane.max(where=support, initial=-np.inf))
+    takes_negative = params["negative_threshold"] or (
+        params["negative_threshold"] is None and stokes in ("Q", "U", "V")
+    )
+    if takes_negative or params["sidelobe_threshold"] is not None:
+        peak = max(peak, -float(plane.min(where=support, initial=np.inf)))
+    return peak
+
+
 def _plane_levels(peak, sidelobe, noise, params, stokes):
     """How far from the median of a plane the mask starts and grows, and how far below it
     a negative feature starts.
@@ -395,10 +413,7 @@ def _update_plane_mask(
         plane, support, previous_mask, params["fast_noise"]
     )
     mask_level, grow_level, negative_level, noise_sets_level = _plane_levels(
-        max(
-            float(plane.max(where=support, initial=-np.inf)),
-            -float(plane.min(where=support, initial=np.inf)),
-        ),
+        _peak_of_the_sidelobes(plane, support, params, stokes),
         sidelobe,
         noise,
         params,
@@ -495,10 +510,11 @@ def make_auto_mask(
     With a ``sidelobe_threshold`` of ``None`` the sidelobe level is 2 times the
     largest PSF sidelobe times the peak, but low enough that pruning keeps the
     strongest unresolved source: at most exp(-2 ``min_beam_fraction``) of the
-    peak. With ``negative_threshold`` above 0 the mask takes the negative features
-    too, smoothed only. With ``None`` the planes Q, U and V treat them exactly as
-    the positive ones. A mask never loses pixels, except in
-    ``planes_without_model``.
+    peak. This peak is that of the signs which the mask takes, so a negative bowl
+    around extended emission keeps nothing out of the mask of Stokes I. With
+    ``negative_threshold`` above 0 the mask takes the negative features too,
+    smoothed only. With ``None`` the planes Q, U and V treat them exactly as the
+    positive ones. A mask never loses pixels, except in ``planes_without_model``.
 
     Parameters
     ----------

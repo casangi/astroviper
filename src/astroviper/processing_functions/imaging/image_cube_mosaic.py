@@ -674,7 +674,10 @@ def image_cube_mosaic(
           sidelobe times the peak, because a model update does not look for new
           sources deeper (``psf_sidelobe_factor``), but at most
           exp(-2 ``min_beam_fraction``) of the peak: pruning never removes the
-          strongest unresolved source. A snapshot of an array can have sidelobes of
+          strongest unresolved source. The peak is then that of the signs which
+          the mask takes. In I it is the largest positive value, so the negative
+          bowl that missing short baselines leave around extended emission keeps
+          nothing out of the mask. A snapshot of an array can have sidelobes of
           0.25 and more, for which 3.0 leaves out all unresolved sources.
         - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
           1.4826 times the median absolute deviation; every threshold is

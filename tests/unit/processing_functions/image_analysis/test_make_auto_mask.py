@@ -355,6 +355,16 @@ class TestMaskOfOnePlane:
         make_auto_mask(xds, {})
         assert not plane_mask(xds)[40, 60]
 
+    def test_a_negative_bowl_keeps_no_emission_out_of_the_mask(self):
+        """Without a ``sidelobe_threshold``. In Stokes Q the bowl is a source, too."""
+        plane = noise_plane() + gaussian((40, 60), 30.0) - gaussian((70, 20), 300.0)
+        planes = np.broadcast_to(plane, (1, 1, 2, N, N))
+        params = {"sidelobe_threshold": None, "negative_threshold": None}
+        xds = image(planes, sidelobe=np.full((1, 2), 0.1))
+        make_auto_mask(xds, params)
+        assert xds.MASK.values[0, 0, :, 40, 60].tolist() == [True, False]
+        assert xds.MASK.values[0, 0, :, 70, 20].tolist() == [False, True]
+
     def test_a_plane_without_finite_pixels_stays_empty(self):
         xds = image(np.full((N, N), np.nan))
         stopped = make_auto_mask(xds, {})
