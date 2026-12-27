@@ -25,9 +25,11 @@ from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometr
 )
 from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
     install_taylor_regions,
+    join_round_beams,
     largest_side_lobe_of_terms,
     make_region_weights,
     make_taylor_region_functions,
+    needs_round_beam,
 )
 from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
     make_antenna_responses,
@@ -309,6 +311,46 @@ def _mosaic():
     return ps_xdt, img_xds
 
 
+def test_the_round_beams_of_a_mosaic():
+    """The tables of three image channels, two of them made together, on common radii. One
+    image channel has no data."""
+    tables = [
+        xr.Dataset(
+            {"ROUND_BEAM": (("frequency", "radius"), beams)},
+            {"frequency": frequency, "radius": radius},
+        )
+        for beams, frequency, radius in (
+            ([[1.0, 0.5, 0.0], [1.0, 0.4, 0.0]], [3.0e9, 3.2e9], [0.0, 2.0, 4.0]),
+            ([[1.0, 0.0]], [2.0e9], [0.0, 6.0]),
+        )
+    ]
+    radius, power_beam = join_round_beams(
+        tables, np.array([2.0e9, 2.5e9, 3.0e9, 3.2e9])
+    )
+    np.testing.assert_array_equal(radius, [0.0, 2.0, 4.0, 6.0])
+    np.testing.assert_allclose(
+        power_beam,
+        [
+            [1.0, 2 / 3, 1 / 3, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0, 0.0],
+            [1.0, 0.4, 0.0, 0.0],
+        ],
+        atol=1e-15,
+    )
+
+
+def test_one_phase_centre_needs_no_round_beam():
+    centers = {name: np.full((3, 2), 0.01) for name in ("first", "second")}
+    region_weights = {
+        name: xr.Dataset({"PHASE_CENTER_LM": (("time", "lm"), of_times)})
+        for name, of_times in centers.items()
+    }
+    assert not needs_round_beam(region_weights)
+    centers["second"][1, 0] = 0.02
+    assert needs_round_beam(region_weights)
+
+
 def _change_of_path(ms_xdt, place, steps):
     """``[time, baseline, step]`` how far the path of a source changes with the ``steps``
     ``[n, 2]`` (pixels), if it changes everywhere as at the pixel ``place`` (m)."""
@@ -403,7 +445,8 @@ def test_the_sums_over_the_samples_of_a_mosaic(
             phase = 2 * np.pi * path * frequency / SPEED_OF_LIGHT
             sums[j] += np.einsum("tb,tbd->d", weight, np.cos(phase))
             weights[j] += weight.sum()
-    overlap = round_beam_overlap(radius, power_beam[1], field.CELL * np.hypot(*steps.T))
+    mean_beam = part @ power_beam
+    overlap = round_beam_overlap(radius, mean_beam, field.CELL * np.hypot(*steps.T))
     of_order = part * x ** np.arange(3)[:, None]
     expected = overlap * (of_order @ (sums / weights[:, None]))
     found = functions[:, *(steps + (40, 36)).T]

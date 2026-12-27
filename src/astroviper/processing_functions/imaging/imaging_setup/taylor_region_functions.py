@@ -21,9 +21,10 @@ pixel has ``L_R^-1 [Q_(t+q)(d)] L_R^-T c`` around it.
 ``i`` is a baseline at one time with a few channels of the data, which have the sum ``W_i`` of
 imaging weights (:func:`make_region_weights`). ``(u_i, v_i)`` is the change of its phase with
 the direction at ``s_R``, in turns. ``A_ij`` is the round beam of the gridder, seen from the
-mean pointing of the antennas, and ``O`` the overlap of two such beams with the distance
-``|d|``. Both are 1 for a gridder without a beam. The sums over ``i`` are made with a grid and
-FFTs, without the beams of the antennas and without visibilities.
+mean pointing of the antennas. ``O`` is the overlap of two beams with the distance ``|d|``. It
+has one beam for all channels, their mean with the weights ``omega_j``. Both are 1 for a
+gridder without a beam. The sums over ``i`` are made with a grid and FFTs, without the beams of
+the antennas and without visibilities.
 
 At ``s_R`` itself this is wrong by a few per cent of the peak beside the main lobe, because the
 residual image is divided by its noise at each pixel anew. For another source of the region it
@@ -204,6 +205,64 @@ def _mean_pointing(pointing_lm):
     return np.where(number > 0, total / np.maximum(number, 1), np.nan)
 
 
+def needs_round_beam(region_weights):
+    """Whether the functions of the regions of a mosaic need the round beam of its gridder.
+
+    With one phase centre the normalization of the image takes the beam out of it at each
+    pixel, and the sources are those of an image of one field.
+
+    Parameters
+    ----------
+    region_weights : dict of xarray.Dataset
+        From :func:`make_region_weights`, with the data of all image channels.
+
+    Returns
+    -------
+    bool
+        Whether the data have more than one phase centre.
+    """
+    phase_center = np.concatenate(
+        [xds.PHASE_CENTER_LM.values for xds in region_weights.values()]
+    )
+    return bool((phase_center != phase_center[0]).any())
+
+
+def join_round_beams(tables, image_frequency):
+    """The round beams of image channels whose tables were made one by one, on the same radii.
+
+    Parameters
+    ----------
+    tables : iterable of xarray.Dataset
+        ``ROUND_BEAM`` ``(frequency, radius)`` of
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_gridder_tables`,
+        of different image channels, in any order.
+    image_frequency : numpy.ndarray, [n_image_channel], Hz
+        The image channels of the result.
+
+    Returns
+    -------
+    radius : numpy.ndarray, [n_radius], rad
+        All radii of the tables. Between them the beams are linear, as before.
+    power_beam : numpy.ndarray, [n_image_channel, n_radius]
+        0 beyond the end of each beam, and for an image channel without a table.
+    """
+    of_channel = {
+        frequency.item(): (beam_xds.radius.values, power_beam)
+        for beam_xds in tables
+        for frequency, power_beam in zip(
+            beam_xds.frequency.values, beam_xds.ROUND_BEAM.values, strict=True
+        )
+    }
+    radius = np.unique(np.concatenate([radius for radius, _ in of_channel.values()]))
+    power_beam = np.zeros((len(image_frequency), len(radius)))
+    for number, frequency in enumerate(np.asarray(image_frequency)):
+        if frequency.item() in of_channel:
+            power_beam[number] = np.interp(
+                radius, *of_channel[frequency.item()], right=0.0
+            )
+    return radius, power_beam
+
+
 def make_taylor_region_functions(
     region_weights,
     regions_xds,
@@ -234,9 +293,8 @@ def make_taylor_region_functions(
     img_xds : xarray.Dataset
         The image. Only its axes ``l`` and ``m`` count.
     round_beam : tuple of numpy.ndarray, optional
-        For a gridder with a beam: the radii ``[n_radius]`` (rad) and the power beams
-        ``[n_image_channel, n_radius]`` of
-        :func:`~astroviper.processing_functions.imaging.imaging_setup.mosaic_beam.mean_round_beam`,
+        For a mosaic (:func:`needs_round_beam`): the radii ``[n_radius]`` (rad) and the power
+        beams ``[n_image_channel, n_radius]`` of the gridder, from :func:`join_round_beams`
         for the image channels of ``taylor_normalization_xds``.
     processing_function_threads : int, optional
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
@@ -357,12 +415,9 @@ def make_taylor_region_functions(
     )
     functions = window_xds.POINT_SPREAD_FUNCTION.values[0, :, 0]
     if round_beam is not None:
-        reference = taylor_normalization_xds.frequency.item()
-        nearest = np.argmin(np.abs(image_frequency - reference))
+        radius, power_beam = round_beam
         offsets = window_xds.l.values[:, None], window_xds.m.values
-        functions *= round_beam_overlap(
-            round_beam[0], round_beam[1][nearest], np.hypot(*offsets)
-        )
+        functions *= round_beam_overlap(radius, part @ power_beam, np.hypot(*offsets))
     peak = tuple(n // 2 for n in functions.shape[1:])
     functions /= functions[(0, *peak)]
     at_peak = functions[(slice(None), *peak)]
