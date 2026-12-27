@@ -608,6 +608,20 @@ def model_update_continuum_wide_field(
         n_m]``, before the model update changes this array in place, and keeps the values, in
         memory or in a file. A file must not take the place of the one that
         ``read_previous_residual`` reads: a task that failed runs again.
+    n_planes_at_once : int or None, optional
+        The most image planes (one for each time, frequency and polarization)
+        that a model update cleans at the same time, at least 1. ``None``
+        (default) cleans as many as ``processing_function_threads``. The images
+        do not depend on it. With ``asp`` every plane that is being cleaned has
+        work arrays of its own, so fewer planes at once need less memory; the
+        threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
+        ``kernels`` it is also the largest number of planes on the device.
+        ``hogbom`` has no such arrays, and fewer planes at once only take longer.
+        ``hogbom_many_threads`` cleans all planes together, and a mosaic with the
+        PSFs of its regions (``psf_region_size``) one after the other; they do not
+        use it. In a continuum image with regions these are the Stokes planes that
+        are cleaned at the same time in one region; without regions ``mtmfs`` cleans
+        them one after the other.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
