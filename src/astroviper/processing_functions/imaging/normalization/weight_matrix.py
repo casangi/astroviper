@@ -262,12 +262,11 @@ def make_weight_sums(
     beam_frequency : {"data", "image"}, optional
         ``"data"`` (default): each channel of the data has its own beams. ``"image"``:
         one set of beams for all channels of a Measurement Set that go into the same
-        image channel, and one ``round_beam``, at the mean of their frequencies, weighted
-        with the imaging weights. For a continuum image: this is much faster, and an image
-        channel that is 6.5 % of its frequency wide gets an error of about 1e-3 of the sum
-        of weights, which the imaging cycles take out. The sums of an image channel then do
-        not depend on the other channels in ``ps_xdt``. Not with
-        ``gridding_mueller_selection``.
+        image channel, and one beam of the gridder, at the mean of their frequencies,
+        weighted with the imaging weights. For a continuum image: this is much faster, and
+        an image channel that is 6.5 % of its frequency wide gets an error of about 1e-3 of
+        the sum of weights, which the imaging cycles take out. The sums of an image channel
+        then do not depend on the other channels in ``ps_xdt``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -348,11 +347,6 @@ def make_weight_sums(
         raise ValueError(
             f"beam_frequency must be one of {BEAM_FREQUENCIES}, got {beam_frequency!r}."
         )
-    if beam_frequency == "image" and gridding_mueller_selection is not None:
-        raise ValueError(
-            "beam_frequency='image' is not possible with gridding_mueller_selection: such "
-            "a gridder has other beams for each channel of the data."
-        )
     highest_frequency = img_xds.frequency.values.max()
     if raster_frequency is not None and not raster_frequency >= highest_frequency:
         raise ValueError(
@@ -412,7 +406,6 @@ def make_weight_sums(
         gridder_elements = elements_of_table(
             gridding_mueller_selection, responses, "gridding_mueller_selection"
         )
-        beams_of_gridder = beam_models_of_table(ps_xdt, img_xds, responses)
         round_beam = _cut_of_table(ps_xdt, img_xds, responses)
     reference_direction = _reference_direction(img_xds)
     to_stokes, correlations, stokes = select_transform_matrix(
@@ -530,7 +523,12 @@ def make_weight_sums(
                 # Its beams are at the directions of the catalogue.
                 for effect in EFFECTS_IN_TIME:
                     response.pop(effect, None)
-                response["beam_models"] = beams_of_gridder[name]
+                response["beam_models"] = beam_models_of_table(
+                    ps_xdt,
+                    img_xds,
+                    responses,
+                    {name: (part.image_channel, part.frequency)},
+                )[name]
                 response["mueller_selection"] = gridder_elements
                 of_gridder = mean_antenna_response(response, antenna_weight, group)
                 _add_products_of_mueller_matrices(
@@ -1257,7 +1255,7 @@ def _at_mean_frequencies(data, beam_models):
             frequency,
             data.pair_weight[:, :, one].sum(axis=2, keepdims=True),
             data.antenna_weight[:, :, one].sum(axis=2, keepdims=True),
-            data.noise[:, one].sum(axis=1, keepdims=True),
+            data.noise[..., one, :].sum(axis=-2, keepdims=True),
             [
                 beam_without_end(beam_at_frequencies(model, frequency))
                 for model in beam_models

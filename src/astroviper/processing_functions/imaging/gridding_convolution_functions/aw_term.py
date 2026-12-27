@@ -1149,7 +1149,7 @@ def _tables_for_interpolation(frequency, products, tolerance):
     return tables
 
 
-def beam_models_of_table(ps_xdt, img_xds, antenna_responses):
+def beam_models_of_table(ps_xdt, img_xds, antenna_responses, channels=None):
     """The beams that a gridder with a table of Jones matrices gives to the data.
 
     The table has the beam models at one frequency for each channel of the image. For data
@@ -1160,28 +1160,37 @@ def beam_models_of_table(ps_xdt, img_xds, antenna_responses):
     ----------
     ps_xdt, img_xds, antenna_responses
         As for :func:`make_aw_term`.
+    channels : dict, optional
+        ``{name: (image_channel, frequency)}``, both ``[n_channel]``: the channels that the
+        beam models are packed for, each with the number of its image channel and its
+        frequency (Hz). ``None`` (default): those of each Measurement Set.
 
     Returns
     -------
     dict
-        ``{name: list of dict}``: the beam models of each antenna response, packed for the
-        channels of its Measurement Set, with the values that the table has.
+        ``{name: list of dict}``: the beam models of each antenna response, packed for these
+        channels, with the values that the table has.
     """
     nearest = [
         _nearest_channel(ps_xdt, frequency) for frequency in img_xds.frequency.values
     ]
+    if channels is None:
+        channels = {
+            name: (get_frequency_map(img_xds, ms_xdt), ms_xdt.frequency.values)
+            for name, ms_xdt in ps_xdt.items()
+        }
     beam_models = {}
-    for name, ms_xdt in ps_xdt.items():
-        channels = [nearest[channel] for channel in get_frequency_map(img_xds, ms_xdt)]
+    for name, (image_channel, frequency) in channels.items():
+        of_table = [nearest[channel] for channel in image_channel]
         beam_models[name] = [
             join_packed_models(
                 [
                     packed_model_at_channels(
                         antenna_responses[of_name]["beam_models"][i_model], [channel]
                     )
-                    for of_name, channel in channels
+                    for of_name, channel in of_table
                 ],
-                ms_xdt.frequency.values,
+                frequency,
             )
             for i_model in range(len(antenna_responses[name]["beam_models"]))
         ]
