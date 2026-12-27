@@ -57,7 +57,7 @@ _ASSUMPTIONS = {
     "largest_w_phase": "Largest phase of the w term",
     "sky_components": "Known sources taken out of the data",
     "tangent_point_ra_dec": "Tangent point of the image",
-    "n_phase_center": "Different phase centres in the data",
+    "n_phase_center": "Phase centres whose beams reach the image",
     "n_time_outside_image": "Integrations whose beams do not reach the image",
     "n_psf_region": "Point spread functions",
 }

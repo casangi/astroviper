@@ -372,7 +372,7 @@ def test_noise_map_of_a_run_with_a_restoring_beam(is_kept):
 def test_rows_of_the_summary():
     run = _run(_phase_centers(_two_epochs()))
     assert mosaic_report.phase_center_rows(run.images) == [
-        ("Phase centres", "7, observed in 2 epochs"),
+        ("Phase centres", "7, observed in 2 epochs; the image uses 6"),
         (
             "Integrations",
             "18 to 30 used in a channel, of 3 Measurement Sets; 8 left out, whose beams "
@@ -768,7 +768,7 @@ def test_report_of_a_mosaic(mosaic_data, tmp_path, report_figures):
         "model can use",
         "Known sources taken out of the data": f"bright at {direction}, 1.25 Jy",
         "Tangent point of the image": direction,
-        "Different phase centres in the data": "6",
+        "Phase centres whose beams reach the image": "6",
         "Integrations whose beams do not reach the image": "0",
         "Point spread functions": "9 for the model updates, each for a region of 4 "
         "\N{MULTIPLICATION SIGN} 4 arcmin",

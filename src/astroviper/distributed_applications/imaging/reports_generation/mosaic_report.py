@@ -221,6 +221,9 @@ def phase_center_rows(images):
     text = f"{len(centers.places):,}"
     if centers.n_epochs > 1:
         text += f", observed in {centers.n_epochs} epochs"
+    n_reached = centers.entries["place"][centers.n_time_used.any(axis=1)].nunique()
+    if n_reached < len(centers.places):
+        text += f"; the image uses {n_reached:,}"
     n_used = centers.n_time_used.sum(axis=0)
     fewest, most = (f"{int(number):,}" for number in (n_used.min(), n_used.max()))
     integrations = f"{span_text(fewest, most)} used"
