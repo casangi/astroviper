@@ -57,6 +57,8 @@ _NOT_KNOWN = "not known"
 _LEFT_OUT = {
     "Channels without data": "none",
     "Noise of the restored image": "that of the residual",
+    "Point sources of the model": "none beside its pixels",
+    "Fit of the point sources": "none",
 }
 # The parameters that do not change the image.
 _OF_THE_OUTPUT = {"image_store", "overwrite", "report", "report_known_sky_image"}
@@ -1278,6 +1280,7 @@ def _part_of_run(number, comparison, images, planes, view, layout, shared):
                 left = more.pop("noise")
                 noise = np.nan if left is None else left
             if quantity.image == "RESTORED" and labels == [first]:
+                more |= images.rings(channel)
                 at_least = peak
             if quantity.image == "ERROR":
                 noise = noise / peak

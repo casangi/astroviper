@@ -621,6 +621,7 @@ def compare_with_known_sky(
     apply_primary_beam=True,
     pixels=None,
     pixels_hold_integrals=False,
+    model_point_sources=None,
     *,
     fft_backend,
     processing_function_threads,
@@ -676,6 +677,9 @@ def compare_with_known_sky(
     pixels_hold_integrals : bool, optional
         As for :func:`convolve_with_restoring_beam`, for the pixels of ``known_sky``. Those
         of the ``model`` are always point sources.
+    model_point_sources : KnownPointSources, optional
+        As ``point_sources``: those that the sky model lists beside the pixels of ``model``,
+        with their flux on the sky, and Q and U relative to north.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -763,10 +767,10 @@ def compare_with_known_sky(
         _compare_inside(level, primary_beam_limit, compared, factor_of)
         if is_multiplied:
             _times_the_beam_at_the_edge(sky, level, inside)
-        if point_sources is not None:
-            point_sources = _seen_by_the_beam(
-                point_sources, level, l[inside[0]], m[inside[1]], is_multiplied
-            )
+        point_sources, model_point_sources = (
+            _seen_by_the_beam(sources, level, l[inside[0]], m[inside[1]], is_multiplied)
+            for sources in (point_sources, model_point_sources)
+        )
     if not (is_applied and primary_beam_corrected):
         level = None  # its memory is needed for the other images
     sky_model = None
@@ -799,10 +803,10 @@ def compare_with_known_sky(
             processing_function_threads=processing_function_threads,
         )
         turn(to_north=False)
-        if point_sources is not None:
-            point_sources = _turned_to_the_axis_m(
-                point_sources, stokes, reference_direction
-            )
+        point_sources, model_point_sources = (
+            _turned_to_the_axis_m(sources, stokes, reference_direction)
+            for sources in (point_sources, model_point_sources)
+        )
     convolve = functools.partial(
         convolve_with_restoring_beam,
         cell_size=abs(float(l[1] - l[0])),
@@ -824,6 +828,9 @@ def compare_with_known_sky(
             # The model has the sources in its pixels: they are a part of its error.
             for part, factor in zip(parts, (1.0, -1.0), strict=False):
                 _add_with_beam(part[index], sources, beam, l, m, factor)
+        if model_point_sources is not None and sky_model is not None:
+            sources = model_point_sources.of_channel(index)
+            _add_with_beam(sky_model[index], sources, beam, l, m)
     if turn is not None:
         turn()
     sky = sky[in_image]
@@ -1035,7 +1042,9 @@ def _model_minus_sky(model, sky, level, primary_beam_limit):
 def _seen_by_the_beam(point_sources, level, l, m, is_multiplied):  # noqa: E741
     """Point sources times the primary beam (..., polarization, l, m) at their places if it
     ``is_multiplied``. One where it is 0 or not known has no flux then, in either case. For
-    one beyond the edge of the image, that at the edge counts."""
+    one beyond the edge of the image, that at the edge counts. ``None`` stays ``None``."""
+    if point_sources is None:
+        return None
     flux = np.empty_like(point_sources.flux)
     ends = np.sort([[axis[0], axis[-1]] for axis in (l, m)])
     for index in np.ndindex(level.shape[:-2]):
@@ -1055,12 +1064,14 @@ def _seen_by_the_beam(point_sources, level, l, m, is_multiplied):  # noqa: E741
 
 def _turned_to_the_axis_m(point_sources, stokes, reference_direction):
     """Point sources with their Q and U, relative to north at their exact places, relative to
-    the axis ``m`` of the image."""
+    the axis ``m`` of the image. ``None`` stays ``None``."""
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         inverse_sin_project,
         meridian_convergence,
     )
 
+    if point_sources is None:
+        return None
     q, u = (stokes.index(label) for label in ("Q", "U"))
     turn = meridian_convergence(
         reference_direction,

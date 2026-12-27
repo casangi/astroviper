@@ -68,6 +68,7 @@ There are two levels: the tasks of the graph, and the threads of one task.
   cube's image store (`frequency` or `taylor_term`), and the return dict.
   `run_report.py` (`RunReport`) puts the sections in their order. The sections are in
   `summary_report.py` (summary), `imaging_report.py` (images, sources, quality),
+  `point_source_report.py` (the point sources beside the pixels of the model),
   `known_sky_report.py`, `convergence_report.py`, `method_report.py`, `input_report.py`,
   `output_report.py` and, for Taylor terms, `taylor_term_report.py`; `run_images.py` reads
   the images. The file of an application opens its files, and adds only what no other
@@ -88,6 +89,12 @@ There are two levels: the tasks of the graph, and the threads of one task.
   the noise (`known_sky_report.py::LargestError`).
 - A value that is told has its noise (`imaging_report.py::with_noise`,
   `texts_with_noise`). A part of a flux that is below 5 times its noise is a limit.
+- A sky model can list point sources beside its pixels (`max_point_sources`). In
+  `RunImages.images` the `SKY_MODEL` has them, too, in the nearest pixels and times the
+  primary beam. In the image store, in `RunImages.img_xds` and in the statistics of the run
+  it has only its pixels. If you need the exact places, take `RunImages.listed_sources`. An
+  image shows them with small rings: add `RunImages.rings` to the entries of its panel. The
+  report of a run without a list has nothing on it.
 - `taylor_images.py` gives the images of a continuum run the names of a cube's images,
   and calculates the noise of the Taylor terms and of the spectral index. A known sky is
   compared with the terms that the deconvolution fits, with the same weights and primary

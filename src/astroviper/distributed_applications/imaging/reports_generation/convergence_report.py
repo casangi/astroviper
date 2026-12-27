@@ -370,6 +370,12 @@ def _add_cycles(document, record, threshold, stokes, images):
         if len(chosen) < len(record)
         else ""
     )
+    explanation = None
+    if "n_fitted_point_sources" in record:
+        explanation = (
+            "Iterations are the components that a model update puts on the pixels of the "
+            "model; its flux also has the point sources that are fitted beside them."
+        )
     # {ending of the name of the figure: (what it shows, its planes)}
     figures = {}
     if n_channels <= MAX_CHANNELS_WITH_IMAGES:
@@ -390,7 +396,9 @@ def _add_cycles(document, record, threshold, stokes, images):
         if spread:
             subtitle = f"{subtitle}.{spread}" if subtitle else spread.strip()
         document.figure(
-            plot_cycle_convergence(shown, title, subtitle or None),
+            plot_cycle_convergence(
+                shown, title, subtitle or None, explanation=explanation
+            ),
             f"imaging_cycles{ending}",
         )
     idle = _idle_text(record, images)
@@ -579,6 +587,7 @@ def _model_table(record, parts, area):
         "last cycle": pd.array(
             [int(mask[-1]) if mask.size else pd.NA for mask in masks], dtype="Int64"
         ),
+        **_columns_of_the_list(rows),
         **columns_in_one_unit(fluxes, "Jy"),
         "part of the flux in sources": [
             "" if not np.isfinite(parts.get(key, np.nan)) else part_text(parts[key], 3)
@@ -589,6 +598,18 @@ def _model_table(record, parts, area):
     if not any(frame["part of the flux in sources"]):
         frame = frame.drop(columns="part of the flux in sources")
     return frame
+
+
+def _columns_of_the_list(rows):
+    """The number of the point sources that the sky model lists beside its pixels at the end,
+    for a run with such a list."""
+    import pandas as pd
+
+    listed = [_last(row.get("n_listed_point_sources")) for row in rows]
+    if not np.isfinite(listed).any():
+        return {}
+    numbers = [int(number) if np.isfinite(number) else pd.NA for number in listed]
+    return {"listed point sources": pd.array(numbers, dtype="Int64")}
 
 
 def _number(value):
@@ -645,7 +666,9 @@ def _add_record(
     document.table(
         _model_table(shown, parts, area),
         caption=f"The pixels of the {area}{changes} and the flux of the model (the sky "
-        "times the primary beam) with its positive and its negative part"
+        "times the primary beam"
+        + ", with the listed point sources" * ("n_listed_point_sources" in shown)
+        + ") with its positive and its negative part"
         + (
             ". The part in sources is that of the absolute values of the model that lies "
             "at most one beam away from pixels above 5 times the noise, for the channels "
@@ -927,6 +950,7 @@ def work_rows(return_dict, images):
         rows.append(("Iterations", text))
         rows.append(("Why it ended", _reasons_text(record)))
         rows += _changed_course_rows(record, images)
+        rows += _fit_of_point_sources_rows(record, return_dict)
     timing = return_dict.get("timing_distributed_application") or {}
     if timing.get("T_total") is not None:
         text = duration_text(float(timing["T_total"]))
@@ -978,6 +1002,35 @@ def _changed_course_rows(record, images):
             texts[_MAX_NAMED_CHANNELS:] = [f"{others} other{'s' * (others > 1)}"]
         rows.append((quantity, f"{and_text(texts)}: {why}"))
     return rows
+
+
+def _fit_of_point_sources_rows(record, return_dict):
+    """How often the run fitted the point sources that its sky model lists beside its pixels,
+    and how long this took; ``[]`` for a run without a list."""
+    from astroviper.distributed_applications.reports.figure_style import (
+        count_text,
+        duration_text,
+    )
+
+    if "n_fitted_point_sources" not in record:
+        return []
+    fitted = [_list(value) for value in record["n_fitted_point_sources"]]
+    n_updates = max(values.size for values in fitted)
+    of_updates = np.zeros((len(fitted), n_updates))
+    for of_plane, values in zip(of_updates, fitted, strict=True):
+        of_plane[: values.size] = values
+    n_fits = np.count_nonzero(of_updates.any(axis=0))
+    text = "no source was found"
+    if n_fits:
+        text = (
+            f"up to {count_text(int(of_updates.max()), 'sources')} of a plane at once, in "
+            f"{n_fits} of the {count_text(n_updates, 'model updates')}"
+        )
+    tasks = return_dict.get("timing_node_tasks")
+    if tasks is not None and "T_fit_point_sources" in tasks:
+        text += f"; {duration_text(float(tasks['T_fit_point_sources'].sum()))}"
+        text += " in all node tasks together" * (len(tasks) > 1)
+    return [("Fit of the point sources", text)]
 
 
 def _reasons_text(record):

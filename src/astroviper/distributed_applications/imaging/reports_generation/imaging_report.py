@@ -336,6 +336,7 @@ def _field_panels(images, channel):
             "title": "Total intensity (Stokes I)",
             **images.noise_of_colors(channel, [label]),
             **of_both,
+            **images.rings(channel),
         },
         {
             "plane": np.hypot(stokes_q, stokes_u),
@@ -473,7 +474,14 @@ def _first_plane_panels(images, channel):
     ]
     for panel in panels:
         panel["title"] += f" ({plane_name(label)})"
+    panels[0] |= images.rings(channel)
     return panels
+
+
+def _image_with_rings(names):
+    """The image of some that has rings at the point sources that the model lists beside its
+    pixels: the model, or the first one if it is not among them."""
+    return "SKY_MODEL" if "SKY_MODEL" in names else next(iter(names))
 
 
 def draw_planes(
@@ -492,7 +500,8 @@ def draw_planes(
 
     The restored images of Stokes Q, U and V have one scale of colors, and so have their
     models and all residuals: a plane with nothing but noise looks faint beside the
-    others.
+    others. The point sources that the model lists beside its pixels have rings in its
+    image, or in the first one if there is none of the model.
 
     Parameters
     ----------
@@ -541,10 +550,14 @@ def draw_planes(
     polarized = [
         k for k, label in enumerate(images.stokes) if images.is_signed(0, label)
     ]
+    with_rings = _image_with_rings(planes_of)
     rows = []
     for index, label in enumerate(images.stokes):
         panels = []
         for name, planes in planes_of.items():
+            rings = {}
+            if name == with_rings and n_channels == 1:
+                rings = images.rings(channel, label)
             is_residual = name == "SKY_RESIDUAL"
             limit = None
             if is_residual:
@@ -565,6 +578,7 @@ def draw_planes(
                     beam_width=images.beam_width(channel)
                     if images.beams is not None
                     else np.nan,
+                    **rings,
                 )
             )
         rows.append(
@@ -1121,7 +1135,8 @@ def with_noise(value, noise):
         return number_text(value)
     decimals = max(0, 1 - int(np.floor(np.log10(noise))))
     comma = "," if abs(value) >= 1e4 else ""
-    text = f"{value + 0.0:{comma}.{decimals}f}"
+    # The sum has no sign for a value that is rounded to 0.
+    text = f"{round(float(value), decimals) + 0.0:{comma}.{decimals}f}"
     text += f" \N{PLUS-MINUS SIGN} {noise:.{decimals}f}"
     return text.replace("-", "\N{MINUS SIGN}")
 
@@ -1259,6 +1274,8 @@ def _add_cut_outs(document, images, channel, sources):
         wanted = [label, "Q", "U"] if has_field and name == images.restored else [label]
         planes = [images.planes(name, channel, plane) for plane in wanted]
         own = noise_and_beam(images, name, channel, [label])
+        if name == _image_with_rings(shown_images(images)):
+            own |= images.rings(channel, label)
         if name == images.restored:
             noise = images.noise_of(channel, [label])
         for cut_out, region in zip(shown, regions, strict=True):
@@ -2014,6 +2031,8 @@ def add_image_statistics(document, images, statistics):
                 "The flux is the sum of the pixels of the model, which is the sky times "
                 "the primary beam."
             )
+            if images.max_listed_sources:
+                flux += " The point sources that it lists beside them are not in it."
         mask = _mask_in_words(of_image)
         unit = "Jy/pixel" if is_model else "Jy/beam"
         # The noise and the largest residual are what most readers want.

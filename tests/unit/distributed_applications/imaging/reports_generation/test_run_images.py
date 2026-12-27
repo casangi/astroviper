@@ -15,6 +15,9 @@ from astroviper.distributed_applications.imaging.reports_generation.run_images i
     channels_text,
     find_sources,
 )
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    sin_pixel_to_celestial_coord,
+)
 from tests.utils.imaging_runs import (
     ARCSEC,
     AREA,
@@ -23,6 +26,7 @@ from tests.utils.imaging_runs import (
     NOISE,
     SIZE,
     WIDTH,
+    give_list,
     images_of_a_run,
     primary_beam,
     squared_distance,
@@ -185,6 +189,77 @@ def test_images_of_a_channel(monkeypatch, n_kept, is_kept):
         np.testing.assert_array_equal(found[name], xds[name][0, 4])
     level = xds["PRIMARY_BEAM"][0, 4, 0]
     np.testing.assert_array_equal(images.primary_beam(4), level.where(level >= LIMIT))
+
+
+def _listed(xds, pixels, flux):
+    """A list of the point sources ``flux`` in Jy at some ``pixels`` ``(l, m)``."""
+    cell = [np.diff(xds[axis].values[:2])[0] for axis in ("l", "m")]
+    return flux, sin_pixel_to_celestial_coord(
+        np.array([1.0, 0.2]), np.array([SIZE, SIZE]), np.array(cell), np.array(pixels)
+    )
+
+
+@pytest.mark.parametrize("is_stored", [False, True])
+def test_model_with_the_listed_point_sources(is_stored):
+    """Each part of the model that is read has their flux times the primary beam in the
+    pixels nearest to them, as an image in memory and as one in a store, of which no more is
+    read. The model of the run stays as it is."""
+    xds = images_of_a_run(2)
+    rng = np.random.default_rng(3)
+    # The first two have the same nearest pixel.
+    pixels = np.array([[60.2, 70.4], [59.6, 69.7], [100.0, 20.6]])
+    flux = rng.normal(size=(3, 4))
+    give_list(xds, [_listed(xds, pixels, flux), _listed(xds, pixels[:1], 2 * flux[:1])])
+    stored = xds["SKY_MODEL"].values.copy()
+    expected, level = stored[0].copy(), xds["PRIMARY_BEAM"].values[0]
+    for channel, sources in enumerate((flux, 2 * flux[:1])):
+        for of_source, (row, column) in zip(
+            sources, [(60, 70), (60, 70), (100, 21)], strict=False
+        ):
+            at = (channel, slice(None), row, column)
+            expected[at] += of_source * level[at]
+    reads = []
+    if is_stored:
+        chunks = ((1,), (1, 1), (4,), (50, 50, 28), (64, 64))
+        xds["SKY_MODEL"] = DIMS, _counted(stored, chunks, reads)
+        # A coordinate with chunks of its own.
+        velocity = xr.DataArray(np.arange(2.0), dims="frequency").chunk(frequency=2)
+        xds = xds.assign_coords(velocity=velocity)
+    images = RunImages(xds, primary_beam_limit=LIMIT)
+    model = images.images["SKY_MODEL"]
+    assert bool(model.chunks) == is_stored
+    reads.clear()
+    part = model.isel(frequency=1, polarization=slice(1, 3), l=slice(40, 90), m=70)
+    np.testing.assert_allclose(part, expected[1, 1:3, 40:90, 70], atol=1e-15)
+    assert len(reads) == (2 if is_stored else 0)
+    np.testing.assert_allclose(model, expected, atol=1e-15)
+    np.testing.assert_array_equal(xds["SKY_MODEL"], stored)
+    np.testing.assert_array_equal(images.n_listed_sources, [3, 1])
+    np.testing.assert_allclose(
+        images.flux_of_listed_sources, [flux[:, 0].sum(), 2 * flux[0, 0]]
+    )
+
+
+def test_rings_at_the_listed_point_sources():
+    """Those with a flux in a plane, at most the 100 brightest ones."""
+    xds = images_of_a_run(2)
+    flux = np.outer(np.geomspace(1.0, 0.1, 110), [1.0, 0.1, 0.0, 0.0])
+    flux[3, 1] = 0.0
+    pixels = np.random.default_rng(5).uniform(10, SIZE - 10, (110, 2))
+    give_list(xds, [_listed(xds, pixels, flux)], max_point_sources=120)
+    images = RunImages(xds, primary_beam_limit=LIMIT)
+    places = (pixels - SIZE // 2) * [-ARCSEC, ARCSEC]
+    name = "point sources that the sky model lists beside its pixels"
+    for stokes, expected, number in (
+        (None, places, 110),
+        ("Q", np.delete(places, 3, axis=0), 109),
+    ):
+        rings = images.rings(0, stokes)
+        assert rings["name_of_rings"] == f"the 100 brightest of the {number} {name}"
+        np.testing.assert_allclose(rings["rings"], expected[:100], atol=1e-3 * ARCSEC)
+    assert images.rings(0, "V") == images.rings(1) == {}
+    without = RunImages(images_of_a_run(1), primary_beam_limit=LIMIT)
+    assert without.rings(0) == {}
 
 
 def test_sources_in_the_order_of_their_brightness_on_the_sky():

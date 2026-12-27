@@ -14,6 +14,7 @@ from functools import cached_property
 from typing import NamedTuple
 
 import numpy as np
+from xarray.backends import BackendArray
 
 # The restored images in the order in which they are taken, and what they are.
 RESTORED_IMAGES = {
@@ -54,6 +55,8 @@ TIMES_FLUX_OF_BEAM = 1.5
 _SAME_BEAM = 0.01
 # Of more ranges of channels than this a text tells only where they start and end.
 _MAX_RANGES = 6
+# At most so many of the listed point sources have a ring in an image, the brightest ones.
+_MAX_RINGS = 100
 # The planes that were read last are kept for the next section, up to so many bytes.
 _KEPT_BYTES = 250_000_000
 # A chunk of a file that holds several channels is read whole. Those of them that follow the
@@ -426,6 +429,91 @@ class LargestResidual(NamedTuple):
     n_planes: int
 
 
+class _ModelWithList(BackendArray):
+    """The sky model of a run ``(frequency, polarization, l, m)`` with the point sources that
+    it lists beside its pixels: a part that is read has their flux, times the primary beam,
+    in the pixels nearest to them.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The images of the run with the primary beam.
+    """
+
+    def __init__(self, img_xds):
+        self.dims = ("frequency", "polarization", "l", "m")
+        self._img_xds = img_xds
+        self._model, self._primary_beam = (
+            img_xds[name].isel(time=0).transpose(*self.dims)
+            for name in ("SKY_MODEL", "PRIMARY_BEAM")
+        )
+        self.shape, self.dtype = self._model.shape, self._model.dtype
+        self._is_in_memory = not self._model.chunks
+        # {channel: what _in_pixels found}
+        self._listed = {}
+
+    def __getitem__(self, key):
+        from xarray.core import indexing
+
+        return indexing.explicit_indexing_adapter(
+            key, self.shape, indexing.IndexingSupport.BASIC, self._read
+        )
+
+    def _read(self, key):
+        """The part of the model at a whole number or a slice for each dimension."""
+        # In the thread that reads the image, which can be one of dask.
+        part = self._model[key].compute(scheduler="synchronous").values
+        if self._is_in_memory or not part.flags.writeable:
+            part = part.copy()
+        channels, planes, rows, columns = (
+            np.atleast_1d(np.arange(size)[of_axis])
+            for size, of_axis in zip(self.shape, key, strict=True)
+        )
+        of_channels = part.reshape(*map(len, (channels, planes, rows, columns)))
+        for in_channel, channel in zip(of_channels, channels.tolist(), strict=True):
+            for (row, column), flux in zip(*self._in_pixels(channel), strict=True):
+                pixel = np.ix_(np.arange(len(planes)), rows == row, columns == column)
+                in_channel[pixel] += flux[planes, None, None]
+        return part
+
+    def _in_pixels(self, channel):
+        """The pixels ``(l, m)`` nearest to the listed sources of a channel, and the flux of
+        each source there times the primary beam, ``[n_source, n_stokes]``."""
+        import xarray as xr
+
+        from astroviper.processing_functions.image_analysis.known_sky_comparison import (
+            known_point_sources,
+        )
+
+        if channel not in self._listed:
+            flux, _, pixels = known_point_sources(
+                self._img_xds, (0, channel), "model", self._img_xds
+            )
+            if len(pixels):
+                rows, columns = (xr.DataArray(axis, dims="source") for axis in pixels.T)
+                level = self._primary_beam.isel(frequency=channel, l=rows, m=columns)
+                level = level.compute(scheduler="synchronous").values
+                flux = flux * np.nan_to_num(level)
+            self._listed[channel] = pixels, flux.T
+        return self._listed[channel]
+
+
+def _model_with_list(img_xds):
+    """The :class:`_ModelWithList` as an ``xarray.Variable`` with the chunks of the model."""
+    import uuid
+
+    import xarray as xr
+    from xarray.core import indexing
+
+    image = _ModelWithList(img_xds)
+    model = xr.Variable(image.dims, indexing.LazilyIndexedArray(image))
+    # Those of the variable: a coordinate can have other ones.
+    chunks = img_xds["SKY_MODEL"].variable.isel(time=0).chunksizes
+    # Dask would make a name from the values of the image.
+    name = f"model_with_list_{uuid.uuid4().hex}"
+    return model.chunk(chunks, name=name) if chunks else model
+
+
 class RunImages:
     """The images of a run at its first time, with their beams and their noise.
 
@@ -461,7 +549,9 @@ class RunImages:
     ----------
     img_xds : xarray.Dataset
     images : xarray.Dataset
-        The images at the first time.
+        The images at the first time. ``SKY_MODEL`` of a run that lists point sources beside
+        the pixels of its sky model has them, too, in the pixels nearest to them, if the run
+        kept the primary beam. That of ``img_xds`` has only the pixels.
     stokes : list of str
     axis : str
         ``"frequency"`` or ``"taylor_term"``. What the sections call a channel is a place
@@ -560,6 +650,8 @@ class RunImages:
         self._models = {}
         # {channel: the listed point sources of the sky model}
         self._listed = {}
+        if self.has_list_in_model:
+            self.images = self.images.assign(SKY_MODEL=_model_with_list(img_xds))
 
     @property
     def restored_name(self):
@@ -616,13 +708,31 @@ class RunImages:
         for a run without a list."""
         return self.img_xds.sizes.get("point_source", 0)
 
+    @property
+    def has_list_in_model(self):
+        """Whether the ``SKY_MODEL`` of the :attr:`images` has the listed point sources: not
+        without the primary beam, which their flux needs."""
+        needed = {"SKY_MODEL", "PRIMARY_BEAM"}
+        return self.max_listed_sources > 0 and needed <= set(self.img_xds)
+
     @cached_property
-    def n_listed_sources(self):
-        """The number of the point sources in the list of each channel, ``[n_channels]``."""
+    def _flux_of_the_lists(self):
+        """The flux of the listed sources ``[n_channels, n_source, n_stokes]`` in Jy on the
+        sky, NaN after the end of a list."""
         name = self.img_xds.attrs["data_groups"]["model"]["point_source_flux"]
         flux = self.img_xds[name].isel(time=0)
-        flux = flux.transpose(self.axis, "point_source", "polarization").values
-        return np.isfinite(flux).any(axis=2).sum(axis=1)
+        return flux.transpose(self.axis, "point_source", "polarization").values
+
+    @property
+    def n_listed_sources(self):
+        """The number of the point sources in the list of each channel, ``[n_channels]``."""
+        return np.isfinite(self._flux_of_the_lists).any(axis=2).sum(axis=1)
+
+    @property
+    def flux_of_listed_sources(self):
+        """The flux of the first plane in the list of each channel in Jy on the sky,
+        ``[n_channels]``."""
+        return np.nansum(self._flux_of_the_lists[..., self.first_plane], axis=1)
 
     def listed_sources(self, channel):
         """The point sources that the sky model of a channel lists beside its pixels, the
@@ -645,6 +755,33 @@ class RunImages:
                 self.img_xds, (0, channel), "model", self.img_xds
             )
         return self._listed[channel]
+
+    def rings(self, channel, stokes=None):
+        """The entries of a panel with a ring at each listed point source of a channel
+        (:func:`~astroviper.distributed_applications.reports.report_plots.plot_sky_images`),
+        a ``dict``; empty without any.
+
+        Parameters
+        ----------
+        channel : int
+        stokes : str, optional
+            Only those with a flux in this plane.
+        """
+        sources = self.listed_sources(channel)
+        if sources is None:
+            return {}
+        flux = (
+            sources.flux
+            if stokes is None
+            else sources.flux[[self.stokes.index(stokes)]]
+        )
+        places = sources.places[(flux != 0).any(axis=0)]
+        which = "the"
+        if len(places) > _MAX_RINGS:
+            which = f"the {_MAX_RINGS} brightest of the {len(places)}"
+        name = f"{which} point sources that the sky model lists beside its pixels"
+        places = places[:_MAX_RINGS]
+        return {"rings": places, "name_of_rings": name} if len(places) else {}
 
     @property
     def text_on_empty_channels(self):

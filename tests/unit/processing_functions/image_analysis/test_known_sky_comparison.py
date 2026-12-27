@@ -361,6 +361,20 @@ def test_point_sources_between_the_pixels(corrected, size):
             rtol=0,
             atol=1e-9,
         )
+        # A model that lists the sources with half of their flux.
+        found = compare_with_known_sky(
+            planes.assign(SKY_MODEL=xr.zeros_like(planes["SKY_MODEL"])),
+            sky,
+            sources,
+            model_point_sources=sources._replace(flux=0.5 * sources.flux),
+            **options,
+        )
+        np.testing.assert_allclose(
+            found["MODEL_ERROR"].values[:, compared],
+            -0.5 * exact[0, channel][:, compared] / peak,
+            rtol=0,
+            atol=1e-9,
+        )
         # From the pixels alone, the same image would look wrong.
         add_to_pixels(sky.values, sources)
         alone = compare_with_known_sky(planes, sky, **options)
@@ -474,7 +488,7 @@ def test_mean_of_point_sources_at_other_places():
 def test_listed_sources_at_the_centres_of_pixels():
     """They give the same image as their pixels, also beside the edges of the image and in
     single precision; those outside of the image and unused places of the list do not
-    count."""
+    count. So do those that the model lists beside its pixels."""
     sources = (
         *SOURCES,
         ((48, -40), (0.3, 0.0, 0.1, 0.0)),  # the first pixels of both axes
@@ -496,6 +510,19 @@ def test_listed_sources_at_the_centres_of_pixels():
     for name in ("KNOWN_SKY", "ERROR", "MODEL_ERROR"):
         assert found[name].dtype == np.float32
         np.testing.assert_allclose(found[name], expected[name], rtol=0, atol=6e-7)
+
+    in_model = known_point_sources(
+        simulated_sky(SIZE, SOURCES), (0, 1), "base", img_xds
+    )
+    level = img_xds["PRIMARY_BEAM"].values[(slice(None), *in_model.pixels.T)]
+    apparent = in_model._replace(flux=level * in_model.flux)
+    add_to_pixels(img_xds["SKY_MODEL"].values, apparent, -1.0)
+    found = compare_with_known_sky(
+        img_xds, sky, listed, model_point_sources=in_model, **FFT
+    )
+    np.testing.assert_allclose(
+        found["MODEL_ERROR"], expected["MODEL_ERROR"], rtol=0, atol=6e-7
+    )
 
 
 def test_values_near_pixels_that_are_not_finite():

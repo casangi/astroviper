@@ -181,6 +181,7 @@ def test_numbers_of_a_polarized_field():
         (np.nan, 1.0, "not known"),
         (1.020019, 9.6e-5, "1.020019 \N{PLUS-MINUS SIGN} 0.000096"),
         (0.578643, np.nan, "0.5786"),
+        (-0.0032, 0.21, "0.00 \N{PLUS-MINUS SIGN} 0.21"),
     ],
 )
 def test_value_with_its_noise(value, noise, text):

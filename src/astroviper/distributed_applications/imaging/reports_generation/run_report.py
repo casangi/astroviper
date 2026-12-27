@@ -14,6 +14,7 @@ from astroviper.distributed_applications.imaging.reports_generation import (
     known_sky_report,
     method_report,
     mosaic_report,
+    point_source_report,
     summary_report,
     taylor_images,
     taylor_term_report,
@@ -139,6 +140,10 @@ class RunReport:
             if found is None or statistic not in found:
                 continue
             values = np.atleast_1d(found[statistic].isel(first).values)
+            if name == "sky_model" and images.max_listed_sources:
+                # The statistics are those of the pixels. The listed sources count with their
+                # flux on the sky: the primary beam of all channels would have to be read.
+                values = values + images.flux_of_listed_sources
             if np.nanmax(np.abs(values), initial=0.0) > 0:
                 break
         return values
@@ -296,7 +301,8 @@ class RunReport:
                 self.sources,
                 self.given_beam is not None,
             )
-            + taylor_term_report.spectral_index_rows(images, self.sources),
+            + taylor_term_report.spectral_index_rows(images, self.sources)
+            + point_source_report.listed_source_rows(images, self.channel),
         }
         if self.comparison is not None:
             rows["True sky"] = known_sky_report.known_sky_rows(self.comparison)

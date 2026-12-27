@@ -296,7 +296,7 @@ def test_stokes_images(stretch):
     assert "6.19 × 4.13 arcsec, position angle 23" in figure_texts(figure)[1]
 
 
-@pytest.mark.parametrize("background, block", [(1e-3, 4), (0.0, 43)])
+@pytest.mark.parametrize("background, block", [(1e-3, 4), (0.0, 44)])
 def test_stokes_images_keep_a_one_pixel_source_of_a_large_image(background, block):
     """An image with more pixels than the figure has dots is drawn in blocks, each with its
     value of largest magnitude: a source of one pixel stays at its value. The points of a
@@ -316,7 +316,9 @@ def test_stokes_images_keep_a_one_pixel_source_of_a_large_image(background, bloc
         text = "Single pixels with a value are drawn as dots of "
     assert f"{text}{block} × {block} pixels" in figure_texts(figure)[1]
     dots = figure.axes[0].get_window_extent().width / figure.dpi * FIGURE_DPI
-    assert dots / drawn.shape[0] >= (1.0 if background else 3.0)
+    assert dots / drawn.shape[0] >= 1.0
+    # A dot of the figure has 4 x 4 pixels.
+    assert np.count_nonzero(drawn == 1.0) == (block // 4) ** 2
 
 
 @pytest.mark.parametrize("shape", [(40, 40), (300, 24), (16, 200)])
@@ -930,27 +932,35 @@ def test_an_image_in_blocks_tells_what_noise_alone_gives():
 
 
 def test_points_of_a_model_are_drawn_wide():
-    """Single pixels of an image get dots of at least a sixtieth of its side, those of a
-    model also beside values that are too faint to be seen."""
+    """Single pixels of an image get dots of at least a sixtieth of its side about them,
+    together with the beam that they have, those of a model also beside values that are too
+    faint to be seen. The value farthest from zero lies on top, and a pixel without a value
+    stays free."""
     size = 300
     plane = np.zeros((size, size))
-    plane[40, 200], plane[211, 87] = 1.0, 0.2
+    plane[40, 200], plane[43, 200], plane[211, 87] = 1.0, -3.0, 0.2
+    plane[39, 199] = np.nan
     l, m = _axis(size, -ARCSEC), _axis(size, ARCSEC)
-    figure = plot_sky_images([{"plane": plane, "title": "Model"}], l, m, "Model")
-    drawn = np.asarray(figure.axes[0].images[0].get_array())
-    assert drawn.shape == (60, 60)
-    assert drawn[200 // 5, 40 // 5] == drawn.max() == 5 * drawn[87 // 5, 211 // 5]
-    assert np.count_nonzero(drawn) == 2
-    assert figure_texts(figure)[1].endswith(
-        "Single pixels with a value are drawn as dots of 5 × 5 pixels, so that they can be "
-        "seen."
-    )
+    for beam, half in ((np.array([3.0, 3.0, 0.0]) * ARCSEC, 1), (None, 2)):
+        panel = {"plane": plane, "title": "Model"}
+        figure = plot_sky_images([panel], l, m, "Model", beam=beam)
+        drawn = figure.axes[0].images[0].get_array()
+        dots = np.zeros((size, size))
+        for value, row, column in ((1.0, 200, 40), (-3.0, 200, 43), (0.2, 87, 211)):
+            around = (slice(at - half, at + half + 1) for at in (row, column))
+            dots[tuple(around)] = value
+        dots[199, 39] = np.nan
+        drawn = np.ma.filled(drawn, np.nan) / drawn.max()
+        np.testing.assert_allclose(drawn, dots, 1e-6)
+        side = 2 * half + 1
+        text = f"Single pixels with a value are drawn as dots of {side} × {side} pixels"
+        assert text in figure_texts(figure)[1]
     plane[90:240, 90:240] += 1e-3
-    for has_beam, n_dots in ((False, 60), (True, size)):
+    for has_beam, n_pixels in ((False, 5 * 5), (True, 1)):
         panel = {"plane": plane, "title": "Model", "has_beam": has_beam}
         figure = plot_sky_images([panel], l, m, "Model")
-        drawn = np.asarray(figure.axes[0].images[0].get_array())
-        assert drawn.shape == (n_dots, n_dots)
+        drawn = figure.axes[0].images[0].get_array()
+        assert np.count_nonzero(drawn == drawn.min()) == n_pixels
         assert ("Single pixels" in " ".join(figure_texts(figure))) == (not has_beam)
     # An image of zeros has no point, also if some of its pixels have no value.
     empty = np.where(plane == 1.0, np.nan, 0.0)
@@ -986,6 +996,67 @@ def test_of_circles_that_would_touch_one_is_drawn():
     told = "Of circles that would touch, only the first one is drawn: "
     told += "1 for 1, 2 and 3; 5 for 5 and 6."
     assert " ".join(figure_texts(figure)).count(told) == 1
+
+
+def test_rings_are_smaller_than_circles():
+    """In an image, in a cut-out about a source and in the restored image of a comparison
+    with the true sky. One sentence tells what they are, but not if all are outside. The
+    name of a circle stands on its other side if a ring is on the right."""
+    size = 60
+    l, m = _axis(size, -ARCSEC), _axis(size, ARCSEC)  # noqa: E741
+    plane = _gaussian_plane((9 * ARCSEC,) * 2 + (0.0,), (size, size), (-ARCSEC, ARCSEC))
+    places = np.array(
+        [[3.3, -7.6], [-12.2, 5.1], [400.0, 0.0]]
+    )  # the last one is outside
+    rings = {"rings": places * ARCSEC, "name_of_rings": "the listed sources"}
+
+    def drawn(ax):
+        return {
+            line.get_markersize(): np.transpose(line.get_data())
+            for line in ax.lines
+            if line.get_marker() == "o"
+        }
+
+    def n_sentences(figure):
+        return " ".join(figure_texts(figure)).count("Small rings: the listed sources.")
+
+    panel = {"plane": plane, "title": "Model", **rings}
+    panel["circles"] = places[:1] * ARCSEC
+    outside = {**panel, "rings": rings["rings"][2:]}
+    figure = plot_sky_images([panel, panel, outside], l, m, "Model")
+    small, large = sorted(drawn(figure.axes[0]).items())
+    assert small[0] < 0.6 * large[0]
+    np.testing.assert_allclose(small[1], places[:2])
+    assert len(drawn(figure.axes[2])) == 1 and n_sentences(figure) == 1
+    assert n_sentences(plot_sky_images([outside], l, m, "Model")) == 0
+
+    del panel["circles"]
+    panel["marks"] = [(*places[0] * ARCSEC, "1")]
+    # The axis l grows to the left. The name takes 0.15 inches.
+    width = figure.axes[0].bbox.width / figure.dpi
+    right_of_it = places[:1] - [0.15 * size / width, 0]
+    rings_there = {**panel, "rings": right_of_it * ARCSEC}
+    figure = plot_sky_images(
+        [outside | {"marks": panel["marks"]}, rings_there], l, m, ""
+    )
+    sides = [ax.texts[0].get_position()[0] for ax in figure.axes[:2]]
+    assert sides[0] > 0 > sides[1]
+
+    del panel["marks"]
+    centre = (20 * ARCSEC, -10 * ARCSEC)
+    source = {"title": "Source 1", "l": l, "m": m, "centre": centre, "panels": [panel]}
+    figure = plot_sources([source], "Sources")
+    ((_, found),) = drawn(figure.axes[0]).items()
+    np.testing.assert_allclose(found, places[:2] - [20, -10])
+    assert n_sentences(figure) == 1
+
+    planes = dict(known_sky=plane, restored=plane, error=1e-3 * plane)
+    row = {"name": "Stokes I", "signed": False, "stretch": "asinh", **planes}
+    figure = plot_known_sky_comparison([{**row, **rings}], l, m, "Comparison")
+    true_sky, restored, errors = figure.axes[:3]
+    assert drawn(true_sky) == drawn(errors) == {}
+    np.testing.assert_allclose(drawn(restored)[small[0]], places[:2])
+    assert n_sentences(figure) == 1
 
 
 def test_sources_and_mask():

@@ -9,6 +9,7 @@ import tracemalloc
 
 import numpy as np
 import pytest
+import xarray as xr
 from xradio.image import make_empty_sky_image
 
 from astroviper.distributed_applications.imaging.reports_generation import (
@@ -434,6 +435,50 @@ def test_corrected_image_of_a_run_that_turned_its_polarization(has_list):
     assert np.nanmax(wrong[:, :, 1:3]) > 1e-3 and np.nanmax(wrong[:, :, ::3]) < 1e-12
 
 
+def _values_of_the_runs(path):
+    """The tables ``{quantity: {runs: value}}`` of what the runs have in common and what is
+    different."""
+    tables = []
+    for table in html_tables(path):
+        if list(table) != ["", "runs", "value"]:
+            continue
+        tables.append({})
+        quantity = None
+        for name, *value in zip(*table.values(), strict=True):
+            quantity = name or quantity
+            tables[-1].setdefault(quantity, {}).update([value])
+    return tables
+
+
+def test_a_run_that_lists_point_sources(tmp_path, report_figures):
+    """It has rings in its restored image, and the rows on its list say that the other run has
+    none. The source is once in the list and once on the pixels of the model: both models
+    have the same flux."""
+    runs = [_return_dict(tmp_path, name) for name in "ab"]
+    store = runs[0]["report_arguments"]["image_store"]
+    xds = xr.open_zarr(store).load()
+    xds["SKY_MODEL"][..., SIZE // 2, SIZE // 2] = 0.0
+    (_, flux), centre = SOURCES[0], np.array([[1.0, 0.2]])
+    give_list(xds, [(part * np.array([flux]), centre) for part in SPECTRUM[:2]])
+    write_zarr_image_store(xds, store, overwrite=True)
+    runs[0]["image_statistics"] = statistics_of(xds)
+    for row in runs[0]["deconvolution"].values():
+        row["n_fitted_point_sources"] = [1, 1, 1]
+    path = str(tmp_path / "compared.html")
+    compare_runs_report(runs, ["A", "B"], _known_sky(tmp_path), path=path)
+    assert "Small rings: the point sources" in " ".join(report_figures["runs"])
+    values = {}
+    for table in _values_of_the_runs(path):
+        values |= table
+    assert values["Point sources of the model"] == {
+        "'A'": "1 beside its pixels in each channel, together 1 Jy of Stokes I on the sky",
+        "'B'": "none beside its pixels",
+    }
+    assert values["Fit of the point sources"]["'B'"] == "none"
+    for quantity in ("Flux of the model", "Channel of these numbers"):
+        assert set(values[quantity]) == {"all"}
+
+
 def test_what_is_different_between_the_runs(tmp_path):
     """The corrections, the parameters and the results that differ stand in a table with the
     names of the runs; what is the same stands in another one. The results are those of one
@@ -456,18 +501,7 @@ def test_what_is_different_between_the_runs(tmp_path):
     fourth["report_arguments"]["parameters"] = None
     runs = [first, second, third, fourth]
     compare_runs_report(runs, ["A", "B", "C", "D"], path=path)
-
-    def entries(table):
-        found, quantity = {}, None
-        for name, runs, value in zip(
-            table[""], table["runs"], table["value"], strict=True
-        ):
-            quantity = name or quantity
-            found.setdefault(quantity, {})[runs] = value
-        return found
-
-    tables = [entries(t) for t in html_tables(path) if list(t) == ["", "runs", "value"]]
-    different, results, same, parameters = tables
+    different, results, same, parameters = _values_of_the_runs(path)
     # The full paths stand in a fold of their own.
     stores = parameters.pop("image_store")
     assert (stores["'A'"], stores["'D'"]) == ("'a.img.zarr'", "not known")

@@ -33,7 +33,8 @@ def image_cube_single_field_report(
 
     1. a summary: a picture and a table of what was imaged, how, with which result and
        with how much work;
-    2. with ``known_sky_image``, the comparison of the restored image with this sky
+    2. with ``known_sky_image``, the comparison of the restored image and of the listed
+       point sources with this sky
        (:func:`~astroviper.distributed_applications.imaging.reports_generation.known_sky_report.add_known_sky_comparison`);
     3. the images: restored image, residual and model of each Stokes plane, in each channel
        with data of a cube with at most 4 channels, else in the channel with the most flux
@@ -43,7 +44,8 @@ def image_cube_single_field_report(
        the brightest sources with their places, brightness, polarization, cut-outs and,
        for more than 3 channels, spectra; and the point sources that the sky model lists
        beside its pixels (``max_point_sources``), with their places, flux and polarization
-       (:func:`~astroviper.distributed_applications.imaging.reports_generation.point_source_report.add_listed_sources`);
+       (:func:`~astroviper.distributed_applications.imaging.reports_generation.point_source_report.add_listed_sources`)
+       and with rings in the images;
     4. their quality: the pixels of the residual against the noise, the noise at each place
        of a mosaic
        (:func:`~astroviper.distributed_applications.imaging.reports_generation.mosaic_report.add_noise_map`),

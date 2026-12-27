@@ -23,7 +23,6 @@ import numpy as np
 
 from astroviper.distributed_applications.reports.figure_style import (
     COLORS,
-    FIGURE_DPI,
     FIGURE_WIDTH,
     GRID,
     INK,
@@ -162,6 +161,9 @@ _LOOKS_LIKE_ZERO = 0.1
 _MOSTLY_NOISE = 0.2
 # A text covers at most so many times as much of an image as in the best corner.
 _NEARLY_AS_FREE = 1.1
+# The rings at the point sources of a sky model: their diameter and the width of their line
+# in points. They fit into the circles about sources.
+_RING, _LINE_OF_A_RING = 4.4, 0.6
 # Of circles with names that are closer than this, in inches, only the first one is drawn.
 _CIRCLES_TOUCH = 0.14
 # The scale of an image with both signs ends at least at so many times what noise alone
@@ -320,6 +322,8 @@ def plot_sky_images(
           ``"the rms of the residual"`` for data without noise;
         - ``"circles"``, places ``[n, 2]`` (l and m in radians) with a small circle, for
           sources of one pixel in a large image;
+        - ``"rings"``, places ``[n, 2]`` with a ring that is smaller than all circles, and
+          ``"name_of_rings"``, what they are, for the sentence on them;
         - ``"beam"``, that of this image if it is another one than that of the figure,
           and ``"beam_name"``, what it is and where, as ``"in the residual the fitted
           beam"``; ``"has_beam"``, false for an image without the beam, such as a model;
@@ -630,9 +634,9 @@ class _Drawn(NamedTuple):
     those of single points; pixels without a value, lines along the electric field, the
     beam, and the line where the noise is :data:`_MUCH_NOISE` times the smallest one; the
     names of circles that would touch, the first of which is drawn; the multiple of the
-    noise that noise alone gives in most dots with this noise, or ``None``; and the name of
-    an image of lengths whose colors do not start at 0, with the start and the end of its
-    scale, or ``None``."""
+    noise that noise alone gives in most dots with this noise, or ``None``; the name of an
+    image of lengths whose colors do not start at 0, with the start and the end of its scale,
+    or ``None``; and what the rings are, or ``None`` without any."""
 
     block: int
     has_points: bool
@@ -643,6 +647,7 @@ class _Drawn(NamedTuple):
     groups: tuple
     noise_of_a_dot: tuple | None
     start_of_colors: tuple | None
+    name_of_rings: str | None
 
 
 def _notes_on_images(
@@ -661,7 +666,8 @@ def _notes_on_images(
     pixels without a value, ``whole_frame`` the :class:`SkyFrame` whose unit the place of the
     middle gets, and ``noise_name`` what the noise is, by default in these ``panels``.
     """
-    notes = []
+    rings = dict.fromkeys(panel.name_of_rings for panel in drawn if panel.name_of_rings)
+    notes = [f"Small rings: {' and '.join(rings)}."] if rings else []
     noise_name = noise_name or _name_of_noise(panels)
     if any(panel.n_lines for panel in drawn):
         noises = [
@@ -804,8 +810,8 @@ def _draw_panel(
     # The points of a model get dots that can be seen.
     has_points = _has_only_points(drawn, signed, panel)
     if has_points:
-        dots = 1.0 / (_WIDTH_OF_A_POINT * max(width, height))
-        drawn, block = reduce_plane(plane, width, height, min(dots, FIGURE_DPI))
+        drawn, side = _widen_points(drawn, beam, frame, (width, height))
+        block *= side
     block *= panel.get("block", 1)
     noise = panel.get("noise")
     times_noise = None if has_points else _noise_of_a_dot(panel, block, beam, frame)
@@ -864,14 +870,18 @@ def _draw_panel(
             (width, height),
         )
     marks = panel.get("marks", ())
-    circles, places, free_places = (
+    circles, rings, places, free_places = (
         (np.reshape(points, (-1, 2)) - frame.origin) * frame.factor
         for points in (
             panel.get("circles", ()),
+            panel.get("rings", ()),
             [mark[:2] for mark in marks],
             panel.get("free_places", ()),
         )
     )
+    rings = rings[_in_image(ax, rings)]
+    if len(rings):
+        _draw_circles(ax, rings, signed, _RING, _LINE_OF_A_RING)
     circles = circles[_in_image(ax, circles)]
     is_shown = _in_image(ax, places)
     if len(circles):
@@ -889,14 +899,15 @@ def _draw_panel(
             [names[group[0]] for group in members],
         )
         _draw_circles(ax, places, signed)
-        _name_circles(ax, places, names, circles, (width, height))
+        others = np.concatenate([circles, rings])
+        _name_circles(ax, places, names, others, (width, height))
     note = panel.get("note")
     if not value_range.n_finite:
         note = "no finite value"
     elif not value_range.has_value:
         note = "0 in all pixels"
     if note:
-        marked = np.concatenate([circles, places, free_places])
+        marked = np.concatenate([circles, rings, places, free_places])
         note = wrap_text(note, 0.9 * width)
         plate(ax, note, *_free_corner(ax, marked, has_beam, note, (width, height)))
     is_known = times_noise is not None and unit == "Jy/beam"
@@ -910,6 +921,7 @@ def _draw_panel(
         groups,
         (times_noise, float(noise)) if is_known else None,
         None if start is None else (panel["length_name"], start, limit or largest),
+        panel["name_of_rings"] if len(rings) else None,
     )
 
 
@@ -941,6 +953,28 @@ def _has_only_points(drawn, signed, panel):
         zero, end = norm(0.0), norm(norm.vmax)
         is_seen = np.abs(norm(drawn) - zero) > _LOOKS_LIKE_ZERO * (end - zero)
     return 0 < np.count_nonzero(is_seen) < _SINGLE_POINTS * drawn.size
+
+
+def _widen_points(drawn, beam, frame, size):
+    """An image of single points, ``size`` inches wide and high, with each value as a dot
+    about its own pixel, so that a point lies in the middle of a ring at its place. A point
+    that has the width of the beam already is widened by less. Where dots overlap, the value
+    farthest from zero is drawn, and a pixel without a value stays without one. Returns the
+    image and the pixels along a side of a dot, an odd number."""
+    from scipy.ndimage import maximum_filter, minimum_filter
+
+    pixels = np.asarray(drawn.shape) / size  # in an inch
+    wanted = _WIDTH_OF_A_POINT * max(size) * pixels.max()
+    if beam is not None and np.isfinite(beam[0]):
+        first_l, last_l, _, _ = frame.extent
+        width = np.sqrt(beam[0] * beam[1]) * frame.factor / abs(last_l - first_l)
+        wanted -= max(width * drawn.shape[0] - 1.0, 0.0)
+    side = 2 * max(int(np.ceil((wanted - 1.0) / 2.0 - 1e-6)), 0) + 1
+    has_value = np.isfinite(drawn)
+    high = maximum_filter(np.where(has_value, drawn, -np.inf), side)
+    low = minimum_filter(np.where(has_value, drawn, np.inf), side)
+    wide = np.where(np.abs(low) > np.abs(high), low, high)
+    return np.where(has_value, wide, np.nan), side
 
 
 def _noise_of_a_dot(panel, block, beam, frame):
@@ -1142,13 +1176,13 @@ def _in_image(ax, places):
     return ((places >= low) & (places <= high)).all(axis=1)
 
 
-def _draw_circles(ax, places, on_white, size=8.0):
-    """Circles with a diameter of ``size`` points about places in the units of the axes:
-    dark on a signed image and light on another one, with a rim of the other color, so that
-    they are seen on each color of the image."""
+def _draw_circles(ax, places, on_white, size=8.0, width=0.9):
+    """Circles with a diameter of ``size`` points and lines of a ``width`` about places in the
+    units of the axes: dark on a signed image and light on another one, with a rim of the
+    other color, so that they are seen on each color of the image."""
     from matplotlib.patheffects import Normal, Stroke
 
-    rim = Stroke(linewidth=1.9, foreground="white" if on_white else "black")
+    rim = Stroke(linewidth=width + 1.0, foreground="white" if on_white else "black")
     ax.plot(
         places[:, 0],
         places[:, 1],
@@ -1157,7 +1191,7 @@ def _draw_circles(ax, places, on_white, size=8.0):
         markersize=size,
         markerfacecolor="none",
         markeredgecolor=INK if on_white else "white",
-        markeredgewidth=0.9,
+        markeredgewidth=width,
         path_effects=[rim, Normal()],
         scalex=False,
         scaley=False,
@@ -1344,6 +1378,8 @@ def plot_sources(
         for ax in row_axes[len(source["panels"]) :]:
             ax.set_visible(False)
         for ax, panel in zip(row_axes, source["panels"], strict=False):
+            if "rings" in panel:
+                panel = {**panel, "rings": panel["rings"] - np.array(source["centre"])}
             inches = size_in_box(frame, size, size)
             drawn.append(_draw_panel(figure, ax, panel, frame, inches, beam))
             panel_title(ax, panel["title"])
@@ -1756,6 +1792,8 @@ def plot_known_sky_comparison(
         - ``"at_least"``, a value that the scale reaches also if the images do not;
         - ``"relative_noise"``, that entry of a panel for all three images;
         - ``"electric_field"``, that entry of a panel for each of the two images;
+        - ``"rings"`` and ``"name_of_rings"``, those entries of a panel for the restored
+          image;
         - ``"is_length"``, true for the length of a vector: its error is never below 0;
         - ``"note"``, a text over the image of the error, and ``"circle"``, ``l`` and ``m``
           in radians of a circle there. ``explanation`` tells what it is.
@@ -1834,6 +1872,9 @@ def plot_known_sky_comparison(
             }
             for plane, field in zip(pair, fields, strict=True)
         ]
+        shown[1] |= {
+            name: row[name] for name in ("rings", "name_of_rings") if name in row
+        }
         factor, unit = (1.0, error_unit) if error_unit else part_unit(error_limit)
         shown.append(
             {
@@ -2697,7 +2738,9 @@ def plot_restoring_beam_axes(
 
 
 @in_report_style
-def plot_cycle_convergence(planes, title, subtitle=None, unit="Jy/beam"):
+def plot_cycle_convergence(
+    planes, title, subtitle=None, unit="Jy/beam", explanation=None
+):
     """The imaging cycles of a deconvolution: the largest residual at the start of each
     cycle and at the end, the iterations of each model update, the flux of the model after
     it and, if the mask changes, the number of its pixels.
@@ -2724,6 +2767,8 @@ def plot_cycle_convergence(planes, title, subtitle=None, unit="Jy/beam"):
     subtitle : str, optional
     unit : str, optional
         Of the residual and of the thresholds.
+    explanation : str, optional
+        A text behind the one that the function makes.
 
     Returns
     -------
@@ -2820,29 +2865,29 @@ def plot_cycle_convergence(planes, title, subtitle=None, unit="Jy/beam"):
         if not one_channel and not has_mask and number + n_columns < len(panels):
             ax.set_xlabel("")
         _style_plot(ax)
-    explanation = [
+    notes = [
         "The residual is that inside of the mask at the start of each imaging cycle "
         "(cycle 0: the dirty image) and at the end; each cycle has one model update."
     ]
     if any(len(plane["cycle_threshold"]) for plane in planes):
-        explanation.append("Dashed steps: level to which a model update cleans.")
+        notes.append("Dashed steps: level to which a model update cleans.")
     if any(np.isfinite(_refinement_levels(plane)).any() for plane in planes):
-        explanation.append(
+        notes.append(
             "Dash-dotted steps: the lower level, to which it cleans the point sources that "
             "the model has already (refinement_threshold_per_cycle)."
         )
     if any(plane.get("threshold") for plane in planes):
-        explanation.append("Dotted: threshold of the run.")
-    explanation.append(
-        "Flux: the sum of the model, which is the sky times the primary beam."
-    )
+        notes.append("Dotted: threshold of the run.")
+    notes.append("Flux: the sum of the model, which is the sky times the primary beam.")
+    if explanation:
+        notes.append(explanation)
     handles = [_line_handle(looks[label], name) for label, name in names.items()]
     if thin:
         numbers = ", ".join(name.removeprefix("channel ") for name in channels)
-        explanation.append(f"The lines are those of channels {numbers}.")
+        notes.append(f"The lines are those of channels {numbers}.")
         others = next(look for label, look in looks.items() if label not in names)
         handles.append(_line_handle(others, "the other channels"))
-    finish_figure(figure, title, subtitle, " ".join(explanation), handles)
+    finish_figure(figure, title, subtitle, " ".join(notes), handles)
     return figure
 
 

@@ -159,7 +159,9 @@ to a third of the brightness of the source away from `S * B`. The sky image that
 places (`visibility_prediction/point_source_list.py`). `known_point_sources` finds
 those on the image, `add_to_pixels` takes them out of their pixels, and
 `compare_with_known_sky` adds the restoring beam at their places, times `P` there for an
-apparent image. A sky image without a list is compared as its pixels are.
+apparent image. A sky image without a list is compared as its pixels are. The sky model of
+a run can list point sources beside its pixels, too (`max_point_sources`): `M * B` then
+has them at their exact places (`model_point_sources`).
 
 The other pixels of this sky image hold the integral of the brightness of extended
 components over the pixel (the attribute `pixels_hold_integrals` of `SKY`). Such an image is
@@ -209,6 +211,11 @@ simulated, are point sources at their centres.
   where `M * B` is above 5 times the noise and `T` below the noise. For a plane with such a
   source also all its flux where the sky is empty, with `T` below a fifth of the noise:
   around a false source a model often has much more, of both signs.
+- The report of a run compares each point source that its sky model lists with the
+  brightest true one at most half a beam away: the flux in each Stokes plane, and the place
+  (`compare_listed_sources` in `reports_generation/point_source_report.py`). The listed flux
+  is only what was subtracted from the data. What the residual still has at this place is an
+  error of it, but not of the restored image.
 
 The two images need the same cells at the same places, to a thousandth of a cell
 (`check_known_sky_grid`); the number of pixels may differ.

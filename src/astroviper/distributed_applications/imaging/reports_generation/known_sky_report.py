@@ -615,6 +615,7 @@ class KnownSkyComparison(RunImages):
         self.text_on_the_planes, self.is_far_in_frequency = "", False
         # {channel: what known_sources found}
         self._known_sources = {}
+        self._listed_and_true = None
         # The pixels of the known sky that are not finite, the most of any channel.
         self._n_unknown = 0
         if not self._open_known_sky(img_xds) or not self._choose_images():
@@ -1099,9 +1100,21 @@ class KnownSkyComparison(RunImages):
         """
         from astroviper.processing_functions.image_analysis.known_sky_comparison import (
             compare_with_known_sky,
+            known_point_sources,
         )
 
         images = self.images_of(channel)
+        listed = None
+        if self.max_listed_sources and "SKY_MODEL" in images:
+            # The comparison takes them at their exact places.
+            listed = known_point_sources(
+                self.img_xds,
+                (0, channel),
+                "model",
+                self._pixels(channel, stokes, around=True),
+            )
+            model = self.img_xds["SKY_MODEL"].isel(time=0, frequency=channel)
+            images = images.assign(SKY_MODEL=model)
         pixels = self._compared_pixels
         return compare_with_known_sky(
             images if stokes is None else images.sel(polarization=stokes),
@@ -1114,6 +1127,7 @@ class KnownSkyComparison(RunImages):
             turned_to_north=self.turned_to_north,
             pixels=None if pixels is None else pixels(channel),
             pixels_hold_integrals=self.pixels_hold_integrals,
+            model_point_sources=listed,
             **self.fft,
             **options,
         )
@@ -1153,8 +1167,25 @@ class KnownSkyComparison(RunImages):
         self.known_sources(self.brightest)
         return self._fluxes_of(self.brightest, self.compare(self.brightest))
 
+    @property
+    def listed_and_true(self):
+        """The point sources that the sky model lists beside its pixels and the true ones in
+        the ``brightest`` channel, a
+        :class:`~astroviper.distributed_applications.imaging.reports_generation.point_source_report.ListedAndTrue`;
+        ``None`` for a run without such a list."""
+        if self.max_listed_sources:
+            _ = self.fluxes  # They come from the same comparison of the images.
+        return self._listed_and_true
+
     def _fluxes_of(self, channel, planes):
-        """The :attr:`fluxes` from the comparison ``planes`` of a channel."""
+        """The :attr:`fluxes` from the comparison ``planes`` of a channel, which also gives
+        :attr:`listed_and_true`."""
+        if self.max_listed_sources:
+            from astroviper.distributed_applications.imaging.reports_generation.point_source_report import (
+                compare_listed_sources,
+            )
+
+            self._listed_and_true = compare_listed_sources(self, planes, channel)
         _, extended = self.known_sources(channel)
         whole = _region((slice(0, len(self.l)), slice(0, len(self.m))))
         fluxes = []
@@ -1539,6 +1570,10 @@ def add_known_sky_comparison(
         (:class:`~astroviper.distributed_applications.imaging.reports_generation.run_images.Sources`):
         the compact sources of the known sky get the same numbers.
     """
+    from astroviper.distributed_applications.imaging.reports_generation.point_source_report import (
+        add_errors_of_listed_sources,
+    )
+
     document.section("Comparison with the true sky")
     if comparison.statistics is None:
         for note in comparison.notes:
@@ -1565,6 +1600,8 @@ def add_known_sky_comparison(
             )
             numbers = _numbers_of_the_sources(comparison, channel, compact, sources)
             _add_source_fluxes(document, comparison, planes, channel, compact, numbers)
+            if comparison.listed_and_true is not None:
+                add_errors_of_listed_sources(document, comparison)
         del planes  # before the images of the next channel are read
     if comparison.axis == "taylor_term":
         from astroviper.distributed_applications.imaging.reports_generation.taylor_term_report import (
@@ -1955,6 +1992,10 @@ def known_sky_rows(comparison):
     ----------
     comparison : KnownSkyComparison
     """
+    from astroviper.distributed_applications.imaging.reports_generation.point_source_report import (
+        true_sky_rows,
+    )
+
     if comparison.statistics is None:
         return [("Error of the image", "not compared")]
     rows = []
@@ -1966,7 +2007,7 @@ def known_sky_rows(comparison):
             rows.append((f"Rms of F{found.of}", _rms_text(found.errors)))
     if has_channels:
         rows.append(_rms_of_a_cube(comparison))
-    return rows
+    return [*rows, *true_sky_rows(comparison)]
 
 
 def _rms_text(errors):
@@ -2224,9 +2265,22 @@ def brightest_source(comparison, place, compact, width):
     )
 
 
-def _faintest_source(comparison, channel, peak):
-    """How bright a source of the known sky is at least in Jy/beam: a number, or a plane
-    for an image that is corrected for the primary beam."""
+def faintest_source(comparison, channel, peak):
+    """How bright a source of the known sky is at least, to be clearly above the noise.
+
+    Parameters
+    ----------
+    comparison : KnownSkyComparison
+    channel : int
+    peak : float
+        That of the known sky with the beam in Jy/beam, for an image whose noise is not
+        known.
+
+    Returns
+    -------
+    float or xarray.DataArray
+        In Jy/beam: a number, or a plane for an image that is corrected for the primary beam.
+    """
     stokes = [comparison.stokes[comparison.first_plane]]
     depth = comparison.depth_of(channel, stokes)
     if not np.isfinite(depth).any():
@@ -2273,7 +2327,7 @@ def _compact_sources(comparison, first, channel):
         brightest_compact_sources,
     )
 
-    faintest = _faintest_source(comparison, channel, first.peak)
+    faintest = faintest_source(comparison, channel, first.peak)
     if np.ndim(faintest):
         # No source where the image has no noise, and no value.
         faintest = faintest.transpose("l", "m").fillna(np.inf).values
@@ -2298,7 +2352,7 @@ def _extended_source(comparison, first, channel):
         without_compact_sources,
     )
 
-    faintest = float(np.nanmin(_faintest_source(comparison, channel, first.peak)))
+    faintest = float(np.nanmin(faintest_source(comparison, channel, first.peak)))
     with_beam = first.with_beam
     extended = without_compact_sources(first.sky, with_beam, faintest, first.level)
     if extended is not None:
@@ -2498,7 +2552,7 @@ def _plates_at_the_source(comparison, planes, channel, place):
     from astroviper.distributed_applications.reports.figure_style import part_text
 
     pixel = _region(place)
-    (error,), _ = _at_exact_places(comparison, planes, channel, place, ["ERROR"])
+    (error,), _ = at_exact_places(comparison, planes, channel, place, ["ERROR"])
     stokes = [str(label) for label in planes["polarization"].values]
     error = dict(zip(stokes, error[:, 0], strict=True))
     groups = {label: [label] for label in stokes}
@@ -2895,6 +2949,7 @@ def _draw_known_sky(
         }
         for label in stokes
     ]
+    rows[0] |= comparison.rings(channel, stokes[0])
     if has_peak:
         factor, unit = brightness_unit(peak)
         explanation = [
@@ -3134,7 +3189,7 @@ def _errors_of_scales(comparison, part, channel):
     return curves, left_out, plane_of_noise
 
 
-def _at_exact_places(comparison, planes, channel, pixels, names):
+def at_exact_places(comparison, planes, channel, pixels, names):
     """The fluxes of point sources at the exact places of compact sources in the images of a
     comparison.
 
@@ -3197,7 +3252,7 @@ def _add_source_fluxes(document, comparison, planes, channel, places, numbers):
     noise = (
         noise.values[tuple(places.T)] if np.ndim(noise) else np.full(len(places), noise)
     )
-    values, places = _at_exact_places(
+    values, places = at_exact_places(
         comparison, planes, channel, places, ["KNOWN_SKY", "RESTORED"]
     )
     true, measured = (of_planes[first] for of_planes in values)
@@ -3446,7 +3501,7 @@ def _add_table_of_the_source(document, comparison, planes, channel, view):
     )
 
     pixel = _region(view.place)
-    values, _ = _at_exact_places(
+    values, _ = at_exact_places(
         comparison, planes, channel, view.place, ["KNOWN_SKY", "RESTORED"]
     )
     known, restored = (of_planes[:, 0] for of_planes in values)

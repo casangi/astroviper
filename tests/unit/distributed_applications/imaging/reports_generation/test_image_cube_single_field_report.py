@@ -880,7 +880,7 @@ def test_report_of_a_run_with_beam_models(processing_set, tmp_path):
     )
     assert text.count(axes) == 1
     assert "direct sum over the pixels of the sky model, through the beam" in text
-    assert "lists 1 point source in each channel (median 1), at most 100" in text
+    assert "lists 1 point source in each channel, at most 100" in text
     tables = html_tables(result["report"])
     beams = next(table for table in tables if "known out to (arcmin)" in table)
     # An Airy disk has no limit; its radii are those at the highest frequency.
