@@ -28,12 +28,33 @@ def _role(image, group, role):
 
 
 def _divide_by_beam(image, beam, limit, outside):
-    supported = np.isfinite(beam) & (beam > 0) & (beam >= limit)
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        result = xr.where(supported, image / beam, outside).astype(image.dtype)
-    result = result.where(np.isfinite(result), outside).transpose(*image.dims)
-    result.attrs = dict(image.attrs)
-    return result
+    """Divide into a new image using only one spatial plane of scratch."""
+
+    def divide_planes(values, beams):
+        beams = np.broadcast_to(beams, values.shape)
+        divided = np.empty_like(values)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for index in np.ndindex(values.shape[:-2]):
+                response, target = beams[index], divided[index]
+                np.divide(values[index], response, out=target)
+                inside = np.isfinite(response)
+                inside &= response > 0
+                inside &= response >= limit
+                inside &= np.isfinite(target)
+                np.copyto(target, outside, where=~inside)
+        return divided
+
+    # Put l and m last even for transposed input. Xarray aligns the beam by
+    # name and runs the same plane loop within each block of a lazy image.
+    divided = xr.apply_ufunc(
+        divide_planes,
+        image.transpose(..., "l", "m"),
+        beam,
+        dask="parallelized",
+        output_dtypes=[image.dtype],
+    ).transpose(*image.dims)
+    divided.attrs = dict(image.attrs)
+    return divided
 
 
 def multiply_taylor_polynomials(image, beam):

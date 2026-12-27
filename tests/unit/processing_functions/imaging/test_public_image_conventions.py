@@ -5,6 +5,7 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
+    _divide_by_beam,
     finalize_image_products,
     multiply_taylor_polynomials,
     prepare_cube_sky,
@@ -15,6 +16,35 @@ from astroviper.processing_functions.imaging.imaging_conclude.finalize_image imp
 )
 
 PREPARE_SKY = {None: prepare_cube_sky, "mfs": prepare_mfs_sky, "mvc": prepare_mvc_sky}
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("outside", [0.0, np.nan], ids=["model", "residual"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_beam_division_preserves_pixel_bits(dtype, outside, lazy):
+    # The common beam broadcasts across Taylor orders and polarizations.
+    data = np.arange(1, 49, dtype=dtype).reshape(2, 2, 2, 6)
+    data[0, 0, 0, :3] = [-0.0, np.nan, np.inf]
+    data[1, 1, 0, 0] = np.finfo(dtype).max
+    image = xr.DataArray(
+        data, dims=("taylor_term", "polarization", "l", "m"), attrs={"units": "Jy/beam"}
+    ).transpose("m", "polarization", "l", "taylor_term")
+    beam = xr.DataArray(
+        [[0.25, 0.5, 1.0, 0.0, -1.0, 0.24], [np.inf, np.nan, 0.75, 2.0, 0.25, 1.0]],
+        dims=("l", "m"),
+    ).transpose()
+    # Reference expression used by the public finalizer before plane-wise division.
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        ref = xr.where(
+            np.isfinite(beam) & (beam > 0) & (beam >= 0.25), image / beam, outside
+        ).astype(dtype)
+        ref = ref.where(np.isfinite(ref), outside).transpose(*image.dims)
+    if lazy:
+        image = image.chunk({"taylor_term": 1, "m": 3})
+    result = _divide_by_beam(image, beam, 0.25, outside)
+    assert result.dims == image.dims and result.attrs == image.attrs
+    assert result.dtype == ref.dtype and (result.chunks is not None) == lazy
+    assert result.values.tobytes() == ref.values.tobytes()
 
 
 def image_case(mode, *, n_taylor_terms=2):
