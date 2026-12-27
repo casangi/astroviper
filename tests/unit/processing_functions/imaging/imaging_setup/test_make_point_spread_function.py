@@ -152,9 +152,10 @@ def test_point_spread_function_timing_columns(psf_result):
 @pytest.mark.parametrize(
     "gridder", ["anti_alias", "w_projection", "direct_fourier_transform"]
 )
-def test_copies_of_equal_planes(gridder, weights_are_equal):
+def test_equal_planes_are_one_in_memory(gridder, weights_are_equal):
     """One thread gives the same bits to planes made one by one. The images have the same
-    arrays and data groups, also if the weights of one correlation differ."""
+    arrays and data groups, also if the weights of one correlation differ. Planes with the
+    same bits share their memory, however they were made."""
     (ps_xdt, img_xds, image_params, weighting, _), _ = field.image_arguments(
         [field.observe(n_time=4)]
     )
@@ -180,10 +181,11 @@ def test_copies_of_equal_planes(gridder, weights_are_equal):
         )
         del image.attrs["data_groups"]["residual"]["date"]
     xr.testing.assert_identical(*images)
-    psf = images[0].POINT_SPREAD_FUNCTION.values[0, 0]
-    assert psf.shape[0] == 4
-    assert np.array_equal(psf[1], psf[0]) == weights_are_equal
-    assert images[1].POINT_SPREAD_FUNCTION.values.flags.c_contiguous
+    for image in images:
+        psf = image.POINT_SPREAD_FUNCTION.values[0, 0]
+        assert psf.shape[0] == 4
+        assert np.array_equal(psf[1], psf[0]) == weights_are_equal
+        assert np.shares_memory(psf[1], psf[0]) == weights_are_equal
 
 
 def test_the_setup_with_beam_models_makes_one_plane():

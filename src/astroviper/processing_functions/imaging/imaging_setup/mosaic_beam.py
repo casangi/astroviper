@@ -20,6 +20,9 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     resolve_imaging_beam_params,
 )
+from astroviper.processing_functions.imaging.utils.shared_planes import (
+    one_of_shared_planes,
+)
 from astroviper.processing_functions.imaging.weight_statistics import (
     BLOCK_SAMPLES,
     valid_sample_mask,
@@ -298,7 +301,8 @@ def apply_beam_overlap(img_xds, gcf_xds, image_data_group_name="residual"):
     ----------
     img_xds : xarray.Dataset
         Image with ``l = m = 0`` at the peak of the PSF. Changed in place: the
-        ``point_spread_function`` of the data group gets new values, of the same type.
+        ``point_spread_function`` of the data group gets new values, of the same type. If
+        its polarizations share one plane, they still do.
     gcf_xds : xarray.Dataset
         ``ROUND_BEAM`` ``(frequency, radius)`` of
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`,
@@ -306,7 +310,8 @@ def apply_beam_overlap(img_xds, gcf_xds, image_data_group_name="residual"):
     image_data_group_name : str, optional
     """
     name = img_xds.attrs["data_groups"][image_data_group_name]["point_spread_function"]
-    of_weights = img_xds[name].transpose("time", "frequency", "polarization", "l", "m")
+    psf = img_xds[name].transpose("time", "frequency", "polarization", "l", "m")
+    of_weights = one_of_shared_planes(psf.values)
     of_mosaic = np.empty(of_weights.shape, of_weights.dtype)
     l, m = img_xds.l.values, img_xds.m.values
     n_rows = max(1, _BLOCK_PIXELS // m.size)
@@ -317,5 +322,5 @@ def apply_beam_overlap(img_xds, gcf_xds, image_data_group_name="residual"):
                 gcf_xds.radius.values, power_beam, np.hypot(l[rows, None], m)
             )
             block = (slice(None), i_channel, slice(None), rows)
-            of_mosaic[block] = of_weights.values[block] * overlap
-    img_xds[name] = of_weights.copy(data=of_mosaic)
+            of_mosaic[block] = of_weights[block] * overlap
+    img_xds[name] = psf.copy(data=np.broadcast_to(of_mosaic, psf.shape))

@@ -30,6 +30,9 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from astroviper.processing_functions.imaging.utils.shared_planes import (
+    share_equal_planes,
+)
 from astroviper.utils.data_tree import release_data_tree
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -422,10 +425,12 @@ def make_point_spread_function_single_field(
         for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     copy_equal_planes : bool, optional
         If the imaging weights are equal in all correlations (``NaN`` at the same
-        samples), make the PSF of the first correlation only, and copy it to the others.
+        samples), make the PSF of the first correlation only, for all of them.
         This saves their FFTs, and all planes have the same bits. Made one by one with
         several threads they differ by rounding errors. ``False`` (default) makes every
         plane by itself.
+        In both cases planes with the same bits are one plane in memory: the
+        ``point_spread_function`` is then a read-only view of it for all correlations.
 
     Returns
     -------
@@ -494,7 +499,15 @@ def make_point_spread_function_single_field(
         kernels=kernels,
     )
     if image_of_all is not None:
-        _copy_to_all_correlations(img_xds, image_of_all)
+        _show_to_all_correlations(img_xds, image_of_all)
+    else:
+        name = img_xds.attrs["data_groups"][image_data_group_out_name][
+            "point_spread_function"
+        ]
+        cube = img_xds[name].transpose("time", "frequency", "polarization", "l", "m")
+        img_xds[name] = cube.copy(
+            data=share_equal_planes(cube.values, processing_function_threads)
+        )
     timing_df["T_fft_norm"] = time.time() - T_start_fft_norm
     return timing_df
 
@@ -907,7 +920,8 @@ def make_subtraction_point_spread_function_single_field(
     )
     point_spread_function = psf_xds["POINT_SPREAD_FUNCTION"].values
     if made_once:
-        point_spread_function = np.repeat(point_spread_function, n_correlation, axis=2)
+        shape = (*point_spread_function.shape[:2], n_correlation, *image_size)
+        point_spread_function = np.broadcast_to(point_spread_function, shape)
     return point_spread_function, return_df
 
 
@@ -949,16 +963,13 @@ def _first_correlation(ps_xdt, img_xds, ms_data_group_in_name):
     return first
 
 
-def _copy_to_all_correlations(plane_xds, img_xds):
-    """Give every correlation of ``img_xds`` the arrays of ``plane_xds``, which has one."""
-    n_correlation = img_xds.sizes["polarization"]
+def _show_to_all_correlations(plane_xds, img_xds):
+    """Give every correlation of ``img_xds`` the arrays of ``plane_xds``, which has one, as
+    read-only views."""
     for name, plane in plane_xds.data_vars.items():
-        axis = plane.get_axis_num("polarization")
-        img_xds[name] = (
-            plane.dims,
-            np.repeat(plane.values, n_correlation, axis=axis),
-            plane.attrs,
-        )
+        shape = list(plane.shape)
+        shape[plane.get_axis_num("polarization")] = img_xds.sizes["polarization"]
+        img_xds[name] = plane.dims, np.broadcast_to(plane.values, shape), plane.attrs
     img_xds.attrs["data_groups"] = plane_xds.attrs["data_groups"]
 
 

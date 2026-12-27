@@ -24,6 +24,9 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     ITERATION_HISTORY_FIELDS,
     add_to_imaging_dict,
 )
+from astroviper.processing_functions.imaging.utils.shared_planes import (
+    one_of_shared_planes,
+)
 from astroviper.processing_functions.visibility_prediction.point_source_list import (
     point_source_flux_by_sign,
 )
@@ -941,7 +944,7 @@ def deconvolve(
         )
 
     residual_arr = img_xds[residual_name].values
-    psf_arr = (
+    psf_arr = one_of_shared_planes(
         img_xds[psf_name].values
         if subtraction_psf_cube is None
         else subtraction_psf_cube

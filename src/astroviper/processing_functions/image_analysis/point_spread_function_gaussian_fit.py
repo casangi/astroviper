@@ -14,6 +14,10 @@ from astroviper.utils.data_group_tools import (
 
 beam_initial_guess = [2.5, 2.5, 0.0]  # initial guess for [bmaj, bmin, pa]
 expand_pixel = 5  # expand the fitting window by this many pixels on each side
+# A Gaussian is 0 in double precision beyond this number of standard deviations.
+_GAUSSIAN_REACH = 39.0
+# Pixels of a PSF that one thread takes at a time.
+_BLOCK_PIXELS = 1 << 18
 
 
 def point_spread_function_gaussian_fit(
@@ -103,7 +107,7 @@ def point_spread_function_gaussian_fit(
       has unequal axis scales. The major-axis direction is
       ``(sin(pa), -cos(pa))`` in the physical ``(l, m)`` pixel-axis frame.
     - The maximum sidelobe level is a fraction of the PSF peak (dimensionless);
-      it is ``0.0`` for an all-zero slice.
+      it is 0 for a slice without a positive pixel, which is no PSF.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -114,6 +118,9 @@ def point_spread_function_gaussian_fit(
         check_model_update(
             {**locals(), "psf_fitting_method": fitting_method}, mode=CUBE_SINGLE_FIELD
         )
+    from astroviper.processing_functions.imaging.utils.shared_planes import (
+        one_of_shared_planes,
+    )
 
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {
@@ -141,13 +148,10 @@ def point_spread_function_gaussian_fit(
         ]
     )
 
-    # Only the per-slice boxes and sidelobe levels are needed here; the main-lobe
-    # cube extract_main_lobe also returns (one PSF-sized array) is dropped at once
-    # instead of being held through the fit and the sidelobe measurement.
-    psf_shape = img_xds[psf_name].shape
-    blc, trc, max_sidelobe = extract_main_lobe(
-        npix_window, cutoff, img_xds[psf_name].values
-    )[1:]
+    # One fit serves for all polarizations if they share one plane.
+    psf = one_of_shared_planes(img_xds[psf_name].values)
+    psf_shape = psf.shape
+    blc, trc, max_sidelobe = find_main_lobe(npix_window, cutoff, psf)
     # blc/trc are per-slice arrays of shape (time, frequency, polarization, 2).
     # Expand each slice's fitting window and clamp it to the image bounds.
     blc = blc - expand_pixel
@@ -161,7 +165,6 @@ def point_spread_function_gaussian_fit(
             fit_psf_beam,
         )
 
-        psf = img_xds[psf_name].values
         # The fit of CASA refuses a plane without data.
         has_data = np.array([psf[plane].any() for plane in np.ndindex(psf.shape[:3])])
         has_data = has_data.reshape(psf.shape[:3])
@@ -175,7 +178,7 @@ def point_spread_function_gaussian_fit(
             ).reshape(-1, 3)
     elif fitting_method == "astroviper":
         ellipse_params = psf_gaussian_fit_core(
-            img_xds[psf_name].values,
+            psf,
             blc,
             trc,
             sampling,
@@ -186,11 +189,15 @@ def point_spread_function_gaussian_fit(
             input_checked=True,
         )
     max_sidelobe = _max_sidelobe_after_gaussian_subtraction(
-        img_xds[psf_name].values,
+        psf,
         ellipse_params,
         delta,
         fallback=max_sidelobe,
+        processing_function_threads=processing_function_threads,
     )
+    n_shared = img_xds[psf_name].shape[2] // psf_shape[2]
+    ellipse_params = np.repeat(ellipse_params, n_shared, axis=2)
+    max_sidelobe = np.repeat(max_sidelobe, n_shared, axis=2)
 
     img_xds.coords["beam_params_label"] = ["major", "minor", "pa"]
 
@@ -221,6 +228,7 @@ def _max_sidelobe_after_gaussian_subtraction(
     ellipse_params,
     delta,
     fallback=None,
+    processing_function_threads=1,
 ):
     """Measure CASA-style PSF sidelobes after removing the fitted main beam."""
     psf_image = np.asarray(psf_image)
@@ -228,7 +236,9 @@ def _max_sidelobe_after_gaussian_subtraction(
     output = np.zeros(psf_image.shape[:3], dtype=np.float64)
 
     for index in np.ndindex(psf_image.shape[:3]):
-        sidelobe = _max_sidelobe_2d(psf_image[index], ellipse_params[index], delta)
+        sidelobe = _max_sidelobe_2d(
+            psf_image[index], ellipse_params[index], delta, processing_function_threads
+        )
         if sidelobe is None:
             if fallback is not None:
                 output[index] = fallback[index]
@@ -238,28 +248,39 @@ def _max_sidelobe_after_gaussian_subtraction(
     return output
 
 
-def _max_sidelobe_2d(psf_2d, beam, delta):
+def _max_sidelobe_2d(psf_2d, beam, delta, processing_function_threads=1):
     """Sidelobe level of one (l, m) PSF slice after subtracting its fitted beam.
 
     Returns ``None`` when the slice has no finite pixel, no valid beam or no
-    positive peak. Every plane-sized array lives in this function, so nothing
-    is carried from one slice to the next, and every plane-sized step writes
-    into an existing buffer: the peak is two planes and a boolean mask, the
-    same whether or not NumPy can reuse the temporaries of a chained
-    expression (it cannot on the GitHub Linux runner builds of Python 3.12 and
-    3.13). The arithmetic is the same, element by element, as evaluating
+    positive peak. The slice is read in blocks of its rows, and the beam is made
+    only where it is not 0. The result is, bit for bit, that of
     ``peak * exp(-((major / sigma_major)**2 + (minor / sigma_minor)**2) / 2)``
-    on meshgrids, so the result is identical.
+    on meshgrids of the whole slice.
     """
-    finite = np.isfinite(psf_2d)
-    valid_beam = np.all(np.isfinite(beam)) and np.all(beam[:2] > 0.0)
-    if not np.any(finite) or not valid_beam:
+    from astroviper.processing_functions.imaging.utils.row_blocks import (
+        for_row_blocks,
+    )
+
+    if not (np.all(np.isfinite(beam)) and np.all(beam[:2] > 0.0)):
         return None
 
-    finite_psf = psf_2d if finite.all() else np.where(finite, psf_2d, 0.0)
-    peak_l, peak_m = np.unravel_index(np.argmax(finite_psf), psf_2d.shape)
-    peak = finite_psf[peak_l, peak_m]
-    del finite_psf
+    def in_blocks(function):
+        return for_row_blocks(
+            function, psf_2d.shape, processing_function_threads, _BLOCK_PIXELS
+        )
+
+    def minimum_and_peak(rows):
+        block = psf_2d[rows]
+        finite = np.isfinite(block)
+        # A pixel that is not finite counts as 0 for the peak.
+        finite_psf = block if finite.all() else np.where(finite, block, 0.0)
+        i_l, i_m = np.unravel_index(np.argmax(finite_psf), block.shape)
+        minimum = np.min(block, where=finite, initial=np.inf)
+        return minimum, (finite_psf[i_l, i_m], rows.start + i_l, i_m)
+
+    minima, peaks = zip(*in_blocks(minimum_and_peak), strict=True)
+    # max takes the first of equal peaks, as argmax of the whole slice does.
+    peak, peak_l, peak_m = max(peaks, key=lambda peak_and_place: peak_and_place[0])
     if peak <= 0.0:
         return None
 
@@ -272,66 +293,28 @@ def _max_sidelobe_2d(psf_2d, beam, delta):
     sin_theta = np.sin(theta)
     sigma_major = beam[0] / SIG2FWHM
     sigma_minor = beam[1] / SIG2FWHM
+    reach = _GAUSSIAN_REACH * max(sigma_major, sigma_minor)
+    m_near = np.flatnonzero(np.abs(m_offset) <= reach)
+    m_near = slice(m_near[0], m_near[-1] + 1)
 
-    # (major / sigma_major)**2 with major = l cos(theta) - m sin(theta)
-    work = np.subtract.outer(l_offset * cos_theta, m_offset * sin_theta)
-    work /= sigma_major
-    np.square(work, out=work)
-    # (minor / sigma_minor)**2 with minor = l sin(theta) + m cos(theta)
-    minor = np.add.outer(l_offset * sin_theta, m_offset * cos_theta)
-    minor /= sigma_minor
-    np.square(minor, out=minor)
-    work += minor
-    del minor
-    # fitted main beam, then the PSF minus the fitted main beam
-    work *= -0.5
-    np.exp(work, out=work)
-    work *= peak
-    np.subtract(psf_2d, work, out=work)
+    def delobed_maximum(rows):
+        block = psf_2d[rows].astype(np.float64)
+        finite = np.isfinite(block)
+        l_near = np.abs(l_offset[rows]) <= reach
+        if l_near.any():
+            l, m = l_offset[rows][l_near], m_offset[m_near]  # noqa: E741
+            major = np.subtract.outer(l * cos_theta, m * sin_theta)
+            minor = np.add.outer(l * sin_theta, m * cos_theta)
+            exponent = (major / sigma_major) ** 2 + (minor / sigma_minor) ** 2
+            block[l_near, m_near] -= peak * np.exp(-0.5 * exponent)
+        return np.max(block, where=finite, initial=-np.inf)
 
-    delobed_maximum = np.max(work, where=finite, initial=-np.inf)
-    original_minimum = np.min(psf_2d, where=finite, initial=np.inf)
-    return max(abs(original_minimum), abs(delobed_maximum))
+    return max(abs(min(minima)), abs(max(in_blocks(delobed_maximum))))
 
 
-def _get_main_lobe_bounding_box(masked_psf_2d, peak):
+def _find_main_lobe_2d(npix_window, threshold, psf_2d):
     """
-    Given a 2D image of the main lobe with zero values outside the lobe, find the
-    bounding box that encloses all of its non-zero pixels. On each side of the
-    peak the box reaches at least as many pixels along l as along m, within the
-    image.
-
-    Args:
-        masked_psf_2d (np.ndarray): A 2D (l, m) image where the main lobe is
-            non-zero and all other pixels are zero.
-        peak (tuple): Pixel (l, m) of the peak.
-    Returns:
-        tuple: Bounding box corners (blc, trc) as
-            (np.array([l_min, m_min]), np.array([l_max, m_max])), or (None, None)
-            when there are no non-zero pixels.
-    """
-    valid_pixels = masked_psf_2d != 0
-
-    valid_indices = np.where(valid_pixels)
-
-    if len(valid_indices[0]) == 0:
-        return None, None  # No valid pixels found
-
-    l_min, l_max = valid_indices[0].min(), valid_indices[0].max()
-    m_min, m_max = valid_indices[1].min(), valid_indices[1].max()
-
-    # The distances from the peak are compared, not the pixel numbers: the peak
-    # has another number along l than along m if the image is not square.
-    peak_l, peak_m = peak
-    l_min = max(min(l_min, peak_l - (peak_m - m_min)), 0)
-    l_max = min(max(l_max, peak_l + (m_max - peak_m)), masked_psf_2d.shape[0] - 1)
-
-    return np.array([l_min, m_min]), np.array([l_max, m_max])
-
-
-def _extract_main_lobe_2d(npix_window, threshold, psf_2d):
-    """
-    Extract the main lobe from a single 2D (l, m) PSF slice.
+    Find the main lobe of a single 2D (l, m) PSF slice.
 
     Args:
         npix_window (tuple): The size of the search window in pixels.
@@ -340,70 +323,66 @@ def _extract_main_lobe_2d(npix_window, threshold, psf_2d):
         psf_2d (np.ndarray): A single 2D PSF slice with dimensions (l, m).
 
     Returns:
-        main_lobe_only (np.ndarray): The 2D slice with everything outside the
-            main lobe zeroed out.
-        blc (np.ndarray): Bottom-left corner of the main lobe as [l, m].
+        blc (np.ndarray): Bottom-left corner of the main lobe as [l, m]. On each
+            side of the peak the box reaches at least as many pixels along l as
+            along m, within the image.
         trc (np.ndarray): Top-right corner of the main lobe as [l, m].
-        max_sidelobe (float): Largest value outside the main lobe.
+        max_sidelobe (float): Largest magnitude outside the main lobe.
     """
     n_l, n_m = psf_2d.shape
 
-    # Find the peak intensity of this slice
-    peak_intensity = np.max(psf_2d)
+    # argmax of a whole read-only slice would copy it.
+    peak_l = np.argmax(psf_2d.max(axis=1))
+    peak_m = np.argmax(psf_2d[peak_l])
+    peak_intensity = psf_2d[peak_l, peak_m]
     if peak_intensity == 0:
-        return (
-            np.zeros_like(psf_2d),
-            np.array([0, 0]),
-            np.array([n_l - 1, n_m - 1]),
-            0.0,  # max_sidelobe is 0.0 if peak_intensity is 0
-        )
+        return np.array([0, 0]), np.array([n_l - 1, n_m - 1]), 0.0
 
-    # Locate the peak within this slice
-    peak_l, peak_m = np.unravel_index(np.argmax(psf_2d), psf_2d.shape)
-
-    # Zero everything outside a window centred on the peak to limit the search.
-    # npix_window is enforced odd upstream, so peak +/- npix_window // 2 (with an
-    # inclusive upper bound) yields exactly npix_window pixels centred on the peak.
-    windowed_psf = np.zeros_like(psf_2d)
+    # A window centred on the peak limits the search. npix_window is enforced odd
+    # upstream, so peak +/- npix_window // 2 (with an inclusive upper bound) yields
+    # exactly npix_window pixels centred on the peak.
     l0 = max(0, peak_l - npix_window[0] // 2)
     l1 = min(n_l, peak_l + npix_window[0] // 2 + 1)
     m0 = max(0, peak_m - npix_window[1] // 2)
     m1 = min(n_m, peak_m + npix_window[1] // 2 + 1)
-    windowed_psf[l0:l1, m0:m1] = psf_2d[l0:l1, m0:m1]
+    window = psf_2d[l0:l1, m0:m1]
 
-    # Determine a threshold based on the peak intensity
-    abs_threshold = peak_intensity * threshold
+    # The main lobe is the connected component of the pixels above the threshold
+    # that contains the peak.
+    labels, _ = label(window > peak_intensity * threshold)
+    main_lobe_label = labels[peak_l - l0, peak_m - m0]
+    in_lobe = labels == main_lobe_label
 
-    # Create a binary mask where pixels above the threshold are True and use
-    # SciPy's `label` to find connected components within this slice only.
-    binary_mask = windowed_psf > abs_threshold
-    labels, num_features = label(binary_mask)
+    has_lobe = in_lobe & (window != 0)
+    l_min, l_max = l0 + np.flatnonzero(has_lobe.any(axis=1))[[0, -1]]
+    m_min, m_max = m0 + np.flatnonzero(has_lobe.any(axis=0))[[0, -1]]
+    # The distances from the peak are compared, not the pixel numbers: the peak
+    # has another number along l than along m if the image is not square.
+    l_min = max(min(l_min, peak_l - (peak_m - m_min)), 0)
+    l_max = min(max(l_max, peak_l + (m_max - peak_m)), n_l - 1)
 
-    # The main lobe is the connected component containing this slice's peak.
-    main_lobe_label = labels[peak_l, peak_m]
-    main_lobe_only = np.where(labels == main_lobe_label, windowed_psf, 0)
-
-    # The per cycle threshold depends on the largest sidelobe magnitude. A negative
-    # sidelobe is just as capable of destabilizing a model update as a positive
-    # one, so do not discard it when estimating the safe cycle threshold.
-    # In place, so that no third plane is made whether or not NumPy reuses the
-    # temporary of a chained expression.
-    sidelobes = np.abs(psf_2d)
-    sidelobes *= labels != main_lobe_label
-    max_sidelobe = np.max(sidelobes)
-    del sidelobes
-
-    blc, trc = _get_main_lobe_bounding_box(main_lobe_only, (peak_l, peak_m))
-    if blc is None:
-        # No non-zero pixels survived; fall back to the full slice.
-        blc = np.array([0, 0])
-        trc = np.array([n_l - 1, n_m - 1])
-    return main_lobe_only, blc, trc, max_sidelobe
+    if main_lobe_label == 0:
+        # No pixel is above the threshold, or the peak is not a number.
+        max_sidelobe = 0.0 * peak_intensity
+    else:
+        # The per cycle threshold depends on the largest sidelobe magnitude. A
+        # negative sidelobe is just as capable of destabilizing a model update as
+        # a positive one, so do not discard it when estimating the safe cycle
+        # threshold.
+        outside = [psf_2d[:l0], psf_2d[l1:], psf_2d[l0:l1, :m0], psf_2d[l0:l1, m1:]]
+        outside.append(np.where(in_lobe, 0, window))
+        max_sidelobe = max(
+            abs(extreme(part))
+            for part in outside
+            if part.size
+            for extreme in (np.min, np.max)
+        )
+    return np.array([l_min, m_min]), np.array([l_max, m_max]), max_sidelobe
 
 
-def extract_main_lobe(npix_window, threshold, psf_image):
+def find_main_lobe(npix_window, threshold, psf_image):
     """
-    Extracts the main lobe from a PSF image independently for every
+    Finds the main lobe of a PSF image independently for every
     (time, frequency, polarization) slice.
 
     Each 2D (l, m) slice is processed on its own, so the returned bounding box
@@ -417,8 +396,6 @@ def extract_main_lobe(npix_window, threshold, psf_image):
         psf_image (np.ndarray): The input PSF image with 5 dimensions (time, frequency, polarization, l, m).
 
     Returns:
-        main_lobe_only (np.ndarray): A 5D array containing only each slice's main
-            lobe, with other regions zeroed out.
         blc (np.ndarray): Per-slice bottom-left corners of the bounding box,
             shape (time, frequency, polarization, 2) as [l, m].
         trc (np.ndarray): Per-slice top-right corners of the bounding box,
@@ -426,32 +403,17 @@ def extract_main_lobe(npix_window, threshold, psf_image):
         max_sidelobe (np.ndarray): Per-slice maximum sidelobe level,
             shape (time, frequency, polarization).
     """
-    n_time, n_freq, n_pol = psf_image.shape[0:3]
+    planes = psf_image.shape[:3]
+    blc = np.zeros((*planes, 2), dtype=int)
+    trc = np.zeros((*planes, 2), dtype=int)
+    max_sidelobe = np.zeros(planes, dtype=np.float64)
 
-    main_lobe_only = np.zeros_like(psf_image)
-    blc = np.zeros((n_time, n_freq, n_pol, 2), dtype=int)
-    trc = np.zeros((n_time, n_freq, n_pol, 2), dtype=int)
-    max_sidelobe = np.zeros((n_time, n_freq, n_pol), dtype=np.float64)
+    for index in np.ndindex(planes):
+        blc[index], trc[index], max_sidelobe[index] = _find_main_lobe_2d(
+            npix_window, threshold, psf_image[index]
+        )
 
-    for itime in range(n_time):
-        for ifreq in range(n_freq):
-            for ipol in range(n_pol):
-                (
-                    lobe_2d,
-                    slice_blc,
-                    slice_trc,
-                    slice_sidelobe,
-                ) = _extract_main_lobe_2d(
-                    npix_window, threshold, psf_image[itime, ifreq, ipol]
-                )
-                main_lobe_only[itime, ifreq, ipol] = lobe_2d
-                # free the slice before the next one is extracted
-                del lobe_2d
-                blc[itime, ifreq, ipol] = slice_blc
-                trc[itime, ifreq, ipol] = slice_trc
-                max_sidelobe[itime, ifreq, ipol] = slice_sidelobe
-
-    return main_lobe_only, blc, trc, max_sidelobe
+    return blc, trc, max_sidelobe
 
 
 def beam_chi2(params, psf_ravel_masked, x_grid, y_grid, psf_mask):
@@ -524,9 +486,10 @@ def psf_gaussian_fit_core(
     sampling = np.asarray(sampling)
 
     ellipse_params = np.zeros(image_to_fit.shape[0:3] + (3,), dtype=np.float64)
-    if np.all(np.isnan(image_to_fit)):
+    # fmax skips NaN, so it is NaN only if all pixels are.
+    if np.isnan(np.fmax.reduce(image_to_fit, axis=None)):
         return ellipse_params + np.nan
-    elif np.all(image_to_fit == 0):
+    elif not image_to_fit.any():
         return ellipse_params
 
     n_time, n_chan, n_pol = image_to_fit.shape[0:3]

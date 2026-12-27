@@ -1,11 +1,16 @@
+import tracemalloc
+
 import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis import (
+    point_spread_function_gaussian_fit as fit_module,
+)
 from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
     _max_sidelobe_after_gaussian_subtraction,
-    extract_main_lobe,
+    find_main_lobe,
     psf_gaussian_fit_core,
 )
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
@@ -473,94 +478,91 @@ def test_psf_gaussian_fit_core_all_zero():
     assert np.all(result == 0)
 
 
-def test_extract_main_lobe():
-    """
-    Test the extraction of the main lobe from a PSF image.
-    """
-    # Simple test case with a main lobe with sidelobes
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "npix_window, threshold, reach, max_sidelobe",
+    [
+        # The Gaussian is above the threshold out to 4 sqrt(2 ln(1 / 0.35)) = 5.8 pixels.
+        ((41, 41), 0.35, 5, 0.55),
+        # The window ends inside the lobe: the next pixel is at one standard deviation.
+        ((7, 7), 0.35, 3, np.exp(-0.5)),
+        # No pixel is above the threshold.
+        ((41, 41), 1.5, 20, 0.0),
+    ],
+)
+def test_main_lobe_of_a_gaussian(npix_window, threshold, reach, max_sidelobe, dtype):
+    """The lobe is what is connected with the peak above the threshold within the window. A
+    negative side lobe counts, inside and outside of the window."""
+    psf = np.exp(
+        -0.5
+        * ((np.arange(100)[:, None] - 55) ** 2 + (np.arange(90) - 40) ** 2)
+        / 4.0**2
+    )
+    psf[55 + 12, 40 - 9] = 0.5  # above the threshold, not connected
+    psf[90, 80] = -0.55
+    cube = np.zeros((1, 1, 3, *psf.shape), dtype)
+    cube[0, 0, 0] = psf
+    cube[0, 0, 2] = psf
+    cube[0, 0, 2, 3, 4] = np.nan
 
-    shape = (1, 1, 1, 100, 100)
-    x = np.linspace(-1, 1, shape[-2])
-    y = np.linspace(-1, 1, shape[-1])
-    xv, yv = np.meshgrid(x, y, indexing="ij")
-    gaussian = np.exp(-(xv**2 + yv**2) / (2 * 0.2**2))
-    sidelobe1 = 0.3 * np.exp(-((xv - 0.5) ** 2 + (yv - 0.5) ** 2) / (2 * 0.1**2))
-    sidelobe2 = 0.2 * np.exp(-((xv + 0.5) ** 2 + (yv + 0.5) ** 2) / (2 * 0.1**2))
-    psf_image = gaussian + sidelobe1 + sidelobe2
+    blc, trc, level = find_main_lobe(npix_window, threshold, cube)
 
-    # for verification purposes, plot the psf_image
-    import matplotlib.pyplot as plt
+    np.testing.assert_array_equal(blc[0, 0, 0], [55 - reach, 40 - reach])
+    np.testing.assert_array_equal(trc[0, 0, 0], [55 + reach, 40 + reach])
+    # A plane of zeros gives the box of the whole plane.
+    np.testing.assert_array_equal([blc[0, 0, 1], trc[0, 0, 1]], [[0, 0], [99, 89]])
+    np.testing.assert_allclose(level[0, 0], [max_sidelobe, 0.0, np.nan], rtol=1e-7)
 
-    plt.imshow(psf_image, origin="lower", cmap="gray")
-    plt.colorbar()
-    plt.title("PSF Image")
-    plt.show(block=False)  # change to True to pause the test to see the plot
 
-    data = np.zeros(shape)
-    data[0, 0, 0, :, :] = psf_image
-    npix_window = np.array([41, 41])
-    cutoff = 0.1
-    main_lobe_only, blc, trc, __ = extract_main_lobe(npix_window, cutoff, data)
-    print("test_extract_main_lobe: blc, trc=", blc, trc)
-    # blc/trc are now per-slice arrays of shape (time, frequency, polarization, 2).
-    assert blc.shape == (1, 1, 1, 2)
-    assert trc.shape == (1, 1, 1, 2)
-    # Check that the main lobe is extracted correctly by comparing total main lobe pixels
-    # with model main lobe (gaussian) pixels with cutoff applied
-    total_main_lobe = np.sum(main_lobe_only)
-    model_main_lobe = np.sum(gaussian[gaussian >= cutoff * np.max(gaussian)])
-    assert np.isclose(total_main_lobe, model_main_lobe, rtol=0.1)
-    assert blc[0, 0, 0, 0] < trc[0, 0, 0, 0] and blc[0, 0, 0, 1] < trc[0, 0, 0, 1]
-    # Check that sidelobes are zeroed out
-    assert np.all(
-        main_lobe_only[0, 0, 0, :, :][psf_image < cutoff * np.max(psf_image)] == 0
+@pytest.mark.parametrize("fitting_method", ["astroviper", "casa"])
+def test_shared_planes_are_fitted_once(monkeypatch, fitting_method):
+    """Polarizations that share one plane in memory get the numbers of planes of their own.
+    The fit needs less memory than a copy of a plane."""
+    n = 1200
+    offset = np.arange(n) - n // 2
+    psf = np.exp(-0.5 * (offset[:, None] ** 2 / 9.0 + offset**2 / 4.0))
+    psf[100, 200] = -0.1
+    images = {}
+    for name, cube in (
+        ("shared", np.broadcast_to(psf.astype(np.float32), (1, 1, 4, n, n))),
+        ("own", np.repeat(psf.astype(np.float32)[None, None, None], 4, axis=2)),
+    ):
+        images[name] = create_test_xds((1, 1, 4, n, n))
+        images[name]["POINT_SPREAD_FUNCTION"] = (
+            images[name].POINT_SPREAD_FUNCTION.dims,
+            cube,
+        )
+    fitted = []
+    monkeypatch.setattr(
+        fit_module,
+        "find_main_lobe",
+        lambda *args: fitted.append(args[-1].shape[2]) or find_main_lobe(*args),
+    )
+    # Leave tracing that someone else started (e.g. pytest -X tracemalloc) on.
+    was_tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    before = tracemalloc.get_traced_memory()[0]
+    tracemalloc.reset_peak()
+    psf_gaussian_fit(images["shared"], fitting_method=fitting_method)
+    bytes_per_pixel = (tracemalloc.get_traced_memory()[1] - before) / n**2
+    if not was_tracing:
+        tracemalloc.stop()
+    psf_gaussian_fit(images["own"], fitting_method=fitting_method)
+
+    assert fitted == [1, 4]
+    assert bytes_per_pixel < 4.0
+    for name in (
+        "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+        "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+    ):
+        np.testing.assert_array_equal(images["shared"][name], images["own"][name])
+    np.testing.assert_allclose(
+        images["shared"].MAX_SIDELOBE_POINT_SPREAD_FUNCTION, 0.1, rtol=1e-6
     )
 
 
-def test_extract_main_lobe_offset_peak():
-    """
-    Test the case where the psf peak is not at the center of the image
-    """
-    shape = (1, 1, 1, 100, 100)
-    x = np.linspace(-1, 1, shape[-2])
-    y = np.linspace(-1, 1, shape[-1])
-    xv, yv = np.meshgrid(x, y, indexing="ij")
-    gaussian = np.exp(-((xv - 0.1) ** 2 + (yv) ** 2) / (2 * 0.2**2))
-    sidelobe1 = 0.3 * np.exp(-((xv - 0.5) ** 2 + (yv - 0.5) ** 2) / (2 * 0.1**2))
-    sidelobe2 = 0.2 * np.exp(-((xv + 0.5) ** 2 + (yv + 0.5) ** 2) / (2 * 0.1**2))
-    psf_image = gaussian + sidelobe1 + sidelobe2
-
-    # for verification purposes, plot the psf_image (set plt.show(block=True) to pause the test)
-    import matplotlib.pyplot as plt
-
-    plt.imshow(psf_image, origin="lower", cmap="gray")
-    plt.colorbar()
-    plt.title("PSF Image with Offset Peak")
-    plt.show(block=False)  # change to True to pause the test to see the plot
-
-    data = np.zeros(shape)
-    data[0, 0, 0, :, :] = psf_image
-    npix_window = np.array([41, 41])
-    cutoff = 0.1
-    main_lobe_only, blc, trc, __ = extract_main_lobe(npix_window, cutoff, data)
-    print("test_extract_main_lobe_offset_peak: blc, trc=", blc, trc)
-    # blc/trc are now per-slice arrays of shape (time, frequency, polarization, 2).
-    assert blc.shape == (1, 1, 1, 2)
-    assert trc.shape == (1, 1, 1, 2)
-    # Check that the main lobe is extracted correctly by comparing total main lobe pixels
-    # with model main lobe (gaussian) pixels with cutoff applied
-    total_main_lobe = np.sum(main_lobe_only)
-    model_main_lobe = np.sum(gaussian[gaussian >= cutoff * np.max(gaussian)])
-    assert np.isclose(total_main_lobe, model_main_lobe, rtol=0.1)
-    assert blc[0, 0, 0, 0] < trc[0, 0, 0, 0] and blc[0, 0, 0, 1] < trc[0, 0, 0, 1]
-    # Check that sidelobes are zeroed out
-    assert np.all(
-        main_lobe_only[0, 0, 0, :, :][psf_image < cutoff * np.max(psf_image)] == 0
-    )
-
-
-def test_extract_main_lobe_per_slice_independent():
-    """extract_main_lobe must return an independent bounding box per slice."""
+def test_main_lobe_per_slice_independent():
+    """find_main_lobe must return an independent bounding box per slice."""
     shape = (1, 2, 1, 81, 81)
     x = np.linspace(-1, 1, shape[-2])
     y = np.linspace(-1, 1, shape[-1])
@@ -571,9 +573,7 @@ def test_extract_main_lobe_per_slice_independent():
     data[0, 1, 0] = np.exp(-(xv**2 + yv**2) / (2 * 0.3**2))  # wide
     npix_window = np.array([61, 61])
     cutoff = 0.1
-    main_lobe_only, blc, trc, max_sidelobe = extract_main_lobe(
-        npix_window, cutoff, data
-    )
+    blc, trc, max_sidelobe = find_main_lobe(npix_window, cutoff, data)
     assert blc.shape == (1, 2, 1, 2)
     assert trc.shape == (1, 2, 1, 2)
     assert max_sidelobe.shape == (1, 2, 1)
@@ -617,18 +617,6 @@ def test_the_beam_does_not_depend_on_the_shape_of_the_image(shape):
     np.testing.assert_allclose(
         img_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.values, 0.2, atol=0.01
     )
-
-
-def test_extract_main_lobe_uses_largest_absolute_sidelobe():
-    """A negative sidelobe controls the model update safety threshold."""
-    data = np.zeros((1, 1, 1, 9, 9), dtype=np.float64)
-    data[0, 0, 0, 4, 4] = 1.0
-    data[0, 0, 0, 1, 1] = 0.2
-    data[0, 0, 0, 7, 7] = -0.4
-
-    _, _, _, max_sidelobe = extract_main_lobe(np.array([9, 9]), 0.35, data)
-
-    np.testing.assert_allclose(max_sidelobe, [[[0.4]]])
 
 
 def test_gaussian_subtraction_removes_main_beam_before_sidelobe_measurement():
@@ -754,9 +742,14 @@ def _max_sidelobe_reference(psf_image, ellipse_params, delta, fallback):
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_gaussian_subtraction_matches_whole_plane_formula(dtype):
+@pytest.mark.parametrize("threads, block_pixels", [(1, 1 << 18), (3, 200)])
+def test_gaussian_subtraction_matches_whole_plane_formula(
+    monkeypatch, threads, block_pixels, dtype
+):
     """Bitwise the same as the whole-plane formula, slice by slice, with
-    non-finite pixels, a zero slice and an invalid beam falling back."""
+    non-finite pixels, a zero slice, an invalid beam falling back, and a beam that
+    ends within the image."""
+    monkeypatch.setattr(fit_module, "_BLOCK_PIXELS", block_pixels)
     rng = np.random.default_rng(7)
     n_l, n_m = 61, 47
     l_grid, m_grid = np.meshgrid(
@@ -779,11 +772,12 @@ def test_gaussian_subtraction_matches_whole_plane_formula(dtype):
     psf[0, 1, 0, 20:25, 30] = -np.inf
     psf[0, 1, 1] = 0.0  # no positive peak: fallback
     beam[0, 2, 0, 0] = np.nan  # invalid beam: fallback
+    beam[0, 2, 1, :2] = 0.02, 0.01  # less than half a pixel
     delta = np.array([-0.05, 0.07])
     fallback = rng.uniform(0.1, 0.2, size=psf.shape[:3])
 
     result = _max_sidelobe_after_gaussian_subtraction(
-        psf, beam, delta, fallback=fallback
+        psf, beam, delta, fallback=fallback, processing_function_threads=threads
     )
 
     np.testing.assert_array_equal(
@@ -791,36 +785,6 @@ def test_gaussian_subtraction_matches_whole_plane_formula(dtype):
     )
     assert result[0, 1, 1] == fallback[0, 1, 1]
     assert result[0, 2, 0] == fallback[0, 2, 0]
-
-
-def test_gaussian_subtraction_peak_memory():
-    """The sidelobe measurement holds two planes and a mask at its peak,
-    whether or not NumPy reuses the temporaries of chained expressions (the
-    whole-plane formula held eight planes, nine without that reuse)."""
-    import tracemalloc
-
-    n = 600
-    plane_bytes = n * n * 8
-    psf = np.zeros((1, 1, 2, n, n))
-    axis = np.arange(n) - n // 2
-    psf[..., :, :] = np.exp(-0.5 * (axis[:, None] ** 2 + axis[None, :] ** 2) / 9.0)
-    psf[0, 0, 1, 0, 0] = np.nan
-    beam = np.tile([3.0 * SIG2FWHM, 3.0 * SIG2FWHM, 0.0], (1, 1, 2, 1))
-
-    # Leave tracing that someone else started (e.g. pytest -X tracemalloc) on.
-    was_tracing = tracemalloc.is_tracing()
-    if not was_tracing:
-        tracemalloc.start()
-    try:
-        before, _ = tracemalloc.get_traced_memory()
-        tracemalloc.reset_peak()
-        _max_sidelobe_after_gaussian_subtraction(psf, beam, np.array([1.0, 1.0]))
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        if not was_tracing:
-            tracemalloc.stop()
-
-    assert (peak - before) / plane_bytes < 2.5, (peak - before) / plane_bytes
 
 
 def test_psf_gaussian_fit_core_per_slice_boxes():
@@ -836,7 +800,7 @@ def test_psf_gaussian_fit_core_per_slice_boxes():
     cutoff = 0.1
     delta = np.array([np.abs(x[1] - x[0]), np.abs(y[1] - y[0])])
 
-    _, blc, trc, _ = extract_main_lobe(np.array([61, 61]), cutoff, data)
+    blc, trc, _ = find_main_lobe(np.array([61, 61]), cutoff, data)
     result = psf_gaussian_fit_core(data, blc, trc, sampling, cutoff, delta)
 
     assert result.shape == (1, 2, 1, 3)

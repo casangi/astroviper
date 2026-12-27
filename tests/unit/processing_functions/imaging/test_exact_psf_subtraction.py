@@ -168,7 +168,7 @@ def test_the_psf_of_twice_the_image_size(
 
     assert psf.shape == (1, 1, 2, 2 * n, 2 * n)
     assert psf.dtype == (np.float32 if single_precision_image else np.float64)
-    assert psf.flags.c_contiguous
+    assert np.shares_memory(psf[0, 0, 0], psf[0, 0, 1])
     ((sizes, cell, params),) = grids
     assert (sizes["l"], sizes["m"]) == (2 * n, 2 * n)
     # the imaging weights are equal in both correlations: one is gridded
@@ -281,7 +281,7 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
 
     assert grids == [gridded]
     assert psf.shape == (1, 1, 2, 2 * n, 2 * n)
-    assert psf.flags.c_contiguous
+    assert np.shares_memory(psf[0, 0, 0], psf[0, 0, 1]) == (gridded == 1)
     reference = _empty_image(2 * n)
     reference.attrs["type"] = "image_dataset"
     reference.xr_img.add_data_group(
@@ -391,7 +391,8 @@ def test_equals_the_image_sized_kernel_on_an_embedded_image(
             new_data_group={"description": "test", "date": "2026"},
         )
         original_psf(ps_xdt, psf_xds, {**image_params, "image_size": size}, **kwargs)
-        made.append(psf_xds["POINT_SPREAD_FUNCTION"].values)
+        # The kernel takes no planes that share their memory.
+        made.append(np.ascontiguousarray(psf_xds["POINT_SPREAD_FUNCTION"].values))
         return out
 
     def embedded(residual_cube, psf_cube, model_cube, mask_cube, clean_box, **kw):

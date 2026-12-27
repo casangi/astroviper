@@ -25,6 +25,11 @@ def for_row_blocks(function, shape, processing_function_threads=1, block_pixels=
         calls of NumPy for each block needs larger ones, because the threads run what is
         between them one at a time.
 
+    Returns
+    -------
+    list
+        What ``function`` returns for each block, in the order of the rows.
+
     Raises
     ------
     Exception
@@ -35,9 +40,7 @@ def for_row_blocks(function, shape, processing_function_threads=1, block_pixels=
     n_rows = max(1, block_pixels // shape[1])
     blocks = [slice(row, row + n_rows) for row in range(0, shape[0], n_rows)]
     if len(blocks) <= 2 or processing_function_threads <= 1:
-        for block in blocks:
-            function(block)
-        return
+        return [function(block) for block in blocks]
     with ThreadPoolExecutor(processing_function_threads) as pool:
         # The list raises the errors of the threads.
-        list(pool.map(function, blocks))
+        return list(pool.map(function, blocks))

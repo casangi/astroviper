@@ -63,7 +63,9 @@ def image_cube_single_field(
     img_xds : xarray.Dataset
         Empty image dataset for this chunk. Changed in place: it ends with the
         final residual image, sky model, PSF and primary beam (in the Stokes
-        basis), and -- when ``restore`` is ``True`` -- the restored image.
+        basis), and -- when ``restore`` is ``True`` -- the restored image. The PSF
+        and the primary beam can be one plane that a read-only array shows for all
+        polarizations; ``img_xds.copy(deep=True)`` has planes that can be changed.
     image_params : dict
         Image geometry and output coordinates: ``image_size`` (pixels), ``cell_size``
         and ``phase_direction`` (rad), ``frequency_coords``, the centres of the image

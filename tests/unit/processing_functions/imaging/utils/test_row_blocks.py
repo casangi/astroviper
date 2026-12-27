@@ -25,16 +25,19 @@ from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blo
 def test_each_row_is_there_once(
     monkeypatch, threads, by_default, block_pixels, n_block
 ):
-    """Other threads run the function only if there are three blocks or more."""
+    """Other threads run the function only if there are three blocks or more. The results
+    are in the order of the rows."""
     monkeypatch.setattr(row_blocks, "_BLOCK_PIXELS", by_default)
     image, of_blocks = np.zeros((11, 5)), []
 
     def add_one(rows):
         of_blocks.append(threading.get_ident())
         image[rows] += 1.0
+        return rows.start
 
-    for_row_blocks(add_one, image.shape, threads, block_pixels)
+    first_rows = for_row_blocks(add_one, image.shape, threads, block_pixels)
     np.testing.assert_array_equal(image, 1.0)
+    assert first_rows == sorted(set(first_rows))
     assert len(of_blocks) == n_block and len(set(of_blocks)) <= max(threads, 1)
     in_other_threads = threads > 1 and n_block > 2
     assert (threading.get_ident() not in of_blocks) == in_other_threads
